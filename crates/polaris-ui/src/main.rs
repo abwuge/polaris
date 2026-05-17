@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::cell::Cell;
+use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use polaris_core::{
@@ -15,9 +17,11 @@ use polaris_runtime::settings::{
 };
 use polaris_runtime::telemetry::RuleConfig;
 use polaris_runtime::{CancelHandle, Orchestrator, OrchestratorConfig, Store};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use tokio::sync::Mutex;
 use tracing_subscriber::EnvFilter;
+
+mod mac_window;
 
 slint::include_modules!();
 
@@ -580,8 +584,54 @@ fn main() -> Result<()> {
         );
     }
 
-    window.run()?;
+    // Materialise the platform window synchronously so we can position it
+    // before AppKit commits the first frame, avoiding the "appear at default
+    // origin then jump to center" flash. show() creates the NSWindow but
+    // the actual on-screen composition happens on the next vsync, so a
+    // setFrameOrigin in the same tick is invisible to the user.
+    window.show()?;
+    if !center_on_active_display(&window) {
+        // Defensive fallback: some backends defer NSWindow creation past
+        // show(); retry from the event loop a few times.
+        let timer = Rc::new(Timer::default());
+        let timer_cb = timer.clone();
+        let weak = window.as_weak();
+        let attempts = Cell::new(0u32);
+        timer.start(
+            TimerMode::Repeated,
+            Duration::from_millis(20),
+            move || {
+                attempts.set(attempts.get() + 1);
+                let done = match weak.upgrade() {
+                    Some(w) => center_on_active_display(&w),
+                    None => true,
+                };
+                if done || attempts.get() >= 10 {
+                    timer_cb.stop();
+                }
+            },
+        );
+        // The closure holds an Rc<Timer>, keeping the timer alive until it
+        // stops itself.
+    }
+
+    slint::run_event_loop()?;
     Ok(())
+}
+
+/// Center the window on the display under the cursor; returns false if the
+/// platform window doesn't exist yet.
+fn center_on_active_display(window: &MainWindow) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac_window::center_on_active_display(window.window())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        // Other platforms rely on the windowing system's default placement.
+        true
+    }
 }
 
 async fn launch_task(
