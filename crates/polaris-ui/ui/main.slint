@@ -131,9 +131,10 @@ component Btn inherits Rectangle {
     in property <bool> primary;
     in property <bool> danger;
     in property <bool> active: true;
+    in property <bool> compact: false;
     callback clicked;
 
-    height: 30px;
+    height: compact ? 30px : 36px;
     border-radius: 6px;
     background: !active ? Theme.surface
               : danger && ta.has-hover ? #c93c3c
@@ -146,8 +147,8 @@ component Btn inherits Rectangle {
     border-color: Theme.border;
 
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
+        padding-left: 14px;
+        padding-right: 14px;
         Text {
             text: root.label;
             color: !active ? Theme.text-muted
@@ -168,10 +169,11 @@ component Btn inherits Rectangle {
 
 component IconBtn inherits Rectangle {
     in property <string> glyph;
+    in property <length> size: 32px;
     callback clicked;
 
-    width: 28px;
-    height: 28px;
+    width: size;
+    height: size;
     border-radius: 4px;
     background: ta.has-hover ? Theme.surface-hover : transparent;
     Text {
@@ -269,11 +271,16 @@ export component MainWindow inherits Window {
     title: "Polaris";
     preferred-width: 1320px;
     preferred-height: 840px;
-    min-width: 960px;
-    min-height: 640px;
+    min-width: 320px;
+    min-height: 480px;
     background: Theme.bg;
     default-font-family: "Inter";
     default-font-size: 13px;
+
+    // Responsive breakpoint.
+    property <bool> is-mobile: self.width < 720px;
+    property <bool> is-narrow: self.width < 1080px;
+    in-out property <bool> mobile-drawer-open: false;
 
     // ---- Bindings ----
     in-out property <string> goal-text;
@@ -344,8 +351,8 @@ export component MainWindow inherits Window {
     HorizontalLayout {
         spacing: 0px;
 
-        // ===== SIDEBAR =====
-        Rectangle {
+        // ===== SIDEBAR (desktop only) =====
+        if !is-mobile : Rectangle {
             width: 240px;
             background: Theme.bg;
             Rectangle {
@@ -476,15 +483,52 @@ export component MainWindow inherits Window {
             VerticalLayout {
                 spacing: 0px;
 
+                // Mobile-only top header: brand + drawer toggle.
+                if is-mobile : Rectangle {
+                    height: 52px;
+                    background: Theme.bg;
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 8px;
+                        spacing: 10px;
+                        Rectangle {
+                            width: 18px;
+                            height: 18px;
+                            border-radius: 4px;
+                            background: Theme.accent;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Text {
+                            text: "Polaris";
+                            color: Theme.text;
+                            font-size: 15px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        IconBtn {
+                            glyph: "≡";
+                            size: 40px;
+                            clicked => { mobile-drawer-open = !mobile-drawer-open; }
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+                }
+
                 if needs-onboarding : Rectangle {
-                    height: 44px;
+                    height: is-mobile ? 84px : 44px;
                     background: Theme.warning.with-alpha(0.10);
                     Rectangle {
                         y: parent.height - 1px;
                         height: 1px;
                         background: Theme.warning.with-alpha(0.3);
                     }
-                    HorizontalLayout {
+                    if !is-mobile : HorizontalLayout {
                         padding-left: 24px;
                         padding-right: 16px;
                         spacing: 12px;
@@ -507,10 +551,32 @@ export component MainWindow inherits Window {
                             y: (parent.height - self.height) / 2;
                         }
                     }
+                    if is-mobile : VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: "Finish setup before running a task.";
+                            color: Theme.warning;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Btn {
+                                label: "Providers";
+                                clicked => { current-page = 1; }
+                            }
+                            Btn {
+                                label: "Settings";
+                                primary: true;
+                                clicked => { current-page = 2; }
+                            }
+                        }
+                    }
                 }
 
                 // ===== TASKS PAGE =====
-                if current-page == 0 : Rectangle {
+                if current-page == 0 && !is-mobile : Rectangle {
                     background: Theme.bg;
                     HorizontalLayout {
                         padding: 24px;
@@ -878,105 +944,542 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // ===== PROVIDERS PAGE =====
-                if current-page == 1 : Rectangle {
+                // ===== TASKS PAGE (mobile) =====
+                if current-page == 0 && is-mobile : Rectangle {
                     background: Theme.bg;
-                    HorizontalLayout {
-                        padding: 24px;
-                        spacing: 16px;
+                    vertical-stretch: 1;
+                    ScrollView {
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 12px;
 
-                        Card {
-                            width: 280px;
-                            VerticalLayout {
-                                padding: 16px;
-                                spacing: 12px;
-                                HorizontalLayout {
-                                    Text { text: "Providers"; color: Theme.text; font-size: 15px; font-weight: 600; }
-                                    Rectangle { horizontal-stretch: 1; }
-                                    Btn {
-                                        label: "+ New";
-                                        primary: true;
-                                        clicked => { new-provider(); }
+                            // Status card
+                            Card {
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        StatusDot {
+                                            dot-color: status.status == "running" ? Theme.info
+                                                     : status.status == "succeeded" ? Theme.success
+                                                     : status.status == "failed" || status.status == "aborted" ? Theme.error
+                                                     : status.status == "halted" ? Theme.warning
+                                                     : Theme.text-muted;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                        Text {
+                                            text: status.status;
+                                            color: Theme.text;
+                                            font-size: 14px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        if status.task-id != "" : Btn {
+                                            label: "👍";
+                                            compact: true;
+                                            clicked => { give-feedback("good"); }
+                                        }
+                                        if status.task-id != "" : Btn {
+                                            label: "👎";
+                                            compact: true;
+                                            clicked => { give-feedback("bad"); }
+                                        }
+                                    }
+                                    Text {
+                                        text: status.task-id == "" ? "no active task" : status.task-id;
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        font-family: "JetBrains Mono";
+                                        overflow: elide;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 14px;
+                                        KeyValue { key: "steps"; value: status.steps; }
+                                        KeyValue { key: "tok"; value: status.tokens-used; }
+                                        KeyValue { key: "elapsed"; value: status.seconds + "s"; }
+                                        KeyValue {
+                                            key: "budget";
+                                            value: status.pct-used + "%";
+                                            value-color: status.pct-used >= 80 ? Theme.warning : Theme.text;
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: 4px;
+                                        background: Theme.bg;
+                                        border-radius: 2px;
+                                        Rectangle {
+                                            x: 0;
+                                            width: parent.width * status.pct-used / 100;
+                                            height: parent.height;
+                                            border-radius: 2px;
+                                            background: status.pct-used >= 80 ? Theme.warning : Theme.accent;
+                                        }
+                                    }
+                                    if status.qa-line != "" : Text {
+                                        text: status.qa-line;
+                                        color: Theme.text-secondary;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
                                     }
                                 }
+                            }
 
-                                ScrollView {
-                                    VerticalLayout {
-                                        spacing: 2px;
-                                        for p[i] in providers: Rectangle {
-                                            height: 52px;
-                                            border-radius: 6px;
-                                            background: i == provider-selected-index ? Theme.surface-hover
-                                                       : ta-p.has-hover ? Theme.surface : transparent;
-                                            HorizontalLayout {
-                                                padding-left: 12px;
-                                                padding-right: 12px;
-                                                spacing: 10px;
-                                                VerticalLayout {
-                                                    spacing: 2px;
-                                                    horizontal-stretch: 1;
-                                                    HorizontalLayout {
-                                                        spacing: 6px;
+                            // Telemetry (live event stream)
+                            Card {
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        Text { text: "Telemetry"; color: Theme.text; font-size: 14px; font-weight: 600; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Text {
+                                            text: events.length;
+                                            color: Theme.text-muted;
+                                            font-size: 11px;
+                                            font-family: "JetBrains Mono";
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Rectangle {
+                                        background: #0D0D0F;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        border-radius: 6px;
+                                        height: 280px;
+                                        ScrollView {
+                                            VerticalLayout {
+                                                padding: 6px;
+                                                for e in events: Rectangle {
+                                                    height: 36px;
+                                                    border-radius: 4px;
+                                                    background: ta-em.has-hover ? Theme.surface
+                                                              : e.kind == "anomaly" ? Theme.error.with-alpha(0.07)
+                                                              : transparent;
+                                                    VerticalLayout {
+                                                        padding-left: 8px;
+                                                        padding-right: 8px;
+                                                        padding-top: 3px;
+                                                        spacing: 1px;
+                                                        HorizontalLayout {
+                                                            spacing: 8px;
+                                                            Text {
+                                                                text: "#" + e.seq;
+                                                                color: Theme.text-muted;
+                                                                font-size: 10px;
+                                                                font-family: "JetBrains Mono";
+                                                            }
+                                                            Text {
+                                                                text: e.kind;
+                                                                color: e.kind == "anomaly" ? Theme.error
+                                                                     : e.kind == "tool" ? Theme.info
+                                                                     : e.kind == "report" ? Theme.text-secondary
+                                                                     : e.kind == "intervention" ? Theme.warning
+                                                                     : e.kind == "checkpoint" ? Theme.success
+                                                                     : e.kind == "exit" ? Theme.warning
+                                                                     : Theme.text-muted;
+                                                                font-size: 10px;
+                                                                font-weight: 500;
+                                                                font-family: "JetBrains Mono";
+                                                            }
+                                                            Rectangle { horizontal-stretch: 1; }
+                                                            Text {
+                                                                text: e.timestamp;
+                                                                color: Theme.text-muted;
+                                                                font-size: 10px;
+                                                                font-family: "JetBrains Mono";
+                                                            }
+                                                        }
                                                         Text {
-                                                            text: p.name;
+                                                            text: e.summary;
                                                             color: Theme.text;
-                                                            font-size: 13px;
-                                                            font-weight: 500;
+                                                            font-size: 12px;
+                                                            font-family: "JetBrains Mono";
                                                             overflow: elide;
                                                         }
-                                                        if p.has-key : StatusDot { dot-color: Theme.success; y: (parent.height - self.height) / 2; }
                                                     }
+                                                    ta-em := TouchArea { clicked => { open-event(e.seq); } }
+                                                }
+                                                if events.length == 0 : Rectangle {
+                                                    height: 60px;
                                                     Text {
-                                                        text: p.protocol + " · " + (p.default-model == "" ? "no model" : p.default-model);
+                                                        text: "No events yet.";
                                                         color: Theme.text-muted;
-                                                        font-size: 11px;
-                                                        overflow: elide;
+                                                        font-size: 12px;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
                                                     }
                                                 }
-                                            }
-                                            ta-p := TouchArea { clicked => { select-provider(i); } }
-                                        }
-                                        if providers.length == 0 : Rectangle {
-                                            height: 80px;
-                                            Text {
-                                                text: "No providers yet. Click + New.";
-                                                color: Theme.text-muted;
-                                                font-size: 12px;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        Card {
-                            horizontal-stretch: 1;
-                            VerticalLayout {
-                                padding: 24px;
-                                spacing: 16px;
-
+                            // Decisions
+                            Card {
                                 VerticalLayout {
-                                    spacing: 4px;
-                                    Text {
-                                        text: provider-draft.id == "" ? "New provider" : "Edit provider";
-                                        color: Theme.text;
-                                        font-size: 15px;
-                                        font-weight: 600;
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        Text { text: "Decisions"; color: Theme.text; font-size: 14px; font-weight: 600; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Text {
+                                            text: decisions.length;
+                                            color: Theme.text-muted;
+                                            font-size: 11px;
+                                            font-family: "JetBrains Mono";
+                                            vertical-alignment: center;
+                                        }
                                     }
-                                    Text {
-                                        text: "Configure where Polaris sends LLM requests. Endpoint is optional — leave blank to use the protocol's official URL.";
+                                    for d[i] in decisions: Rectangle {
+                                        border-radius: 6px;
+                                        background: i == decisions.length - 1 ? Theme.surface-hover : transparent;
+                                        border-width: i == decisions.length - 1 ? 1px : 0px;
+                                        border-color: Theme.border;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 6px;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                Pill {
+                                                    label: d.level;
+                                                    tint: d.level == "terminate" ? Theme.error
+                                                        : d.level == "correct" ? Theme.warning
+                                                        : d.level == "remind" ? Theme.info
+                                                        : Theme.success;
+                                                }
+                                                Text {
+                                                    text: "@" + d.applies-at + " · " + d.deviation;
+                                                    color: Theme.text-muted;
+                                                    font-size: 11px;
+                                                    font-family: "JetBrains Mono";
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Text {
+                                                text: d.rationale;
+                                                color: Theme.text;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                            if d.instruction != "" : Text {
+                                                text: "→ " + d.instruction;
+                                                color: Theme.info;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                    if decisions.length == 0 : Text {
+                                        text: "No supervisor activity yet.";
                                         color: Theme.text-muted;
                                         font-size: 12px;
-                                        wrap: word-wrap;
+                                        horizontal-alignment: center;
                                     }
                                 }
+                            }
 
+                            // Recent tasks
+                            Card {
                                 VerticalLayout {
-                                    spacing: 12px;
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    Text { text: "Recent"; color: Theme.text; font-size: 14px; font-weight: 600; }
+                                    for h in history: Rectangle {
+                                        height: 44px;
+                                        border-radius: 6px;
+                                        background: h.id == status.task-id ? Theme.surface-hover
+                                                   : ta-mh.has-hover ? Theme.surface : transparent;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 6px;
+                                            spacing: 8px;
+                                            StatusDot {
+                                                dot-color: h.status == "succeeded" ? Theme.success
+                                                         : h.status == "failed" || h.status == "aborted" ? Theme.error
+                                                         : h.status == "running" ? Theme.info
+                                                         : h.status == "halted" ? Theme.warning
+                                                         : Theme.text-muted;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                            Text {
+                                                text: h.goal;
+                                                color: Theme.text-secondary;
+                                                font-size: 12px;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                            }
+                                            IconBtn {
+                                                glyph: "↻";
+                                                size: 36px;
+                                                clicked => { prefill-from-task(h.id); }
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                        }
+                                        ta-mh := TouchArea { clicked => { open-task(h.id); } }
+                                    }
+                                    if history.length == 0 : Text {
+                                        text: "No tasks yet.";
+                                        color: Theme.text-muted;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
 
+                            // New task form
+                            Card {
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 12px;
+                                    Text { text: "New task"; color: Theme.text; font-size: 14px; font-weight: 600; }
+
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        Text { text: "Goal"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                        TextEdit {
+                                            height: 80px;
+                                            text <=> goal-text;
+                                            wrap: word-wrap;
+                                            placeholder-text: "Fix the off-by-one in src/range.rs::clamp";
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        Text { text: "Acceptance criteria"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                        TextEdit {
+                                            height: 64px;
+                                            text <=> criteria-text;
+                                            wrap: word-wrap;
+                                            placeholder-text: "One per line.";
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        Text { text: "DoD checks"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                        TextEdit {
+                                            height: 64px;
+                                            text <=> checks-text;
+                                            wrap: word-wrap;
+                                            placeholder-text: "cargo test";
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        Text { text: "Workspace"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            LineEdit {
+                                                text <=> workspace-path;
+                                                placeholder-text: "/path/to/repo";
+                                                horizontal-stretch: 1;
+                                            }
+                                            IconBtn { glyph: "▭"; size: 36px; clicked => { pick-workspace(); } }
+                                        }
+                                    }
                                     HorizontalLayout {
+                                        spacing: 8px;
+                                        Btn {
+                                            label: "Run";
+                                            primary: true;
+                                            active: can-run;
+                                            clicked => { start-task(); }
+                                        }
+                                        Btn {
+                                            label: "Stop";
+                                            danger: true;
+                                            active: can-stop;
+                                            clicked => { stop-task(); }
+                                        }
+                                    }
+                                    if error-banner != "" : Rectangle {
+                                        border-radius: 6px;
+                                        background: Theme.error.with-alpha(0.10);
+                                        border-width: 1px;
+                                        border-color: Theme.error.with-alpha(0.3);
+                                        HorizontalLayout {
+                                            padding: 10px;
+                                            Text {
+                                                text: error-banner;
+                                                color: Theme.error;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                    if info-banner != "" : Rectangle {
+                                        border-radius: 6px;
+                                        background: Theme.success.with-alpha(0.10);
+                                        border-width: 1px;
+                                        border-color: Theme.success.with-alpha(0.3);
+                                        HorizontalLayout {
+                                            padding: 10px;
+                                            Text {
+                                                text: info-banner;
+                                                color: Theme.success;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Spacer for bottom tab bar.
+                            Rectangle { height: 70px; }
+                        }
+                    }
+                }
+
+                // ===== PROVIDERS PAGE =====
+                if current-page == 1 : Rectangle {
+                    background: Theme.bg;
+                    vertical-stretch: 1;
+                    ScrollView {
+                        VerticalLayout {
+                            padding: is-mobile ? 12px : 24px;
+                            spacing: is-mobile ? 12px : 16px;
+
+                            // List card (full width on mobile, fixed 280 on desktop)
+                            if !is-mobile : Card {
+                                width: 280px;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+                                    HorizontalLayout {
+                                        Text { text: "Providers"; color: Theme.text; font-size: 15px; font-weight: 600; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Btn {
+                                            label: "+ New";
+                                            primary: true;
+                                            compact: true;
+                                            clicked => { new-provider(); }
+                                        }
+                                    }
+                                    for p[i] in providers: Rectangle {
+                                        height: 56px;
+                                        border-radius: 6px;
+                                        background: i == provider-selected-index ? Theme.surface-hover
+                                                   : ta-pp1.has-hover ? Theme.surface : transparent;
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 12px;
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                horizontal-stretch: 1;
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    Text {
+                                                        text: p.name;
+                                                        color: Theme.text;
+                                                        font-size: 13px;
+                                                        font-weight: 500;
+                                                        overflow: elide;
+                                                    }
+                                                    if p.has-key : StatusDot { dot-color: Theme.success; y: (parent.height - self.height) / 2; }
+                                                }
+                                                Text {
+                                                    text: p.protocol + " · " + (p.default-model == "" ? "no model" : p.default-model);
+                                                    color: Theme.text-muted;
+                                                    font-size: 11px;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                        ta-pp1 := TouchArea { clicked => { select-provider(i); } }
+                                    }
+                                    if providers.length == 0 : Text {
+                                        text: "No providers yet. Click + New.";
+                                        color: Theme.text-muted;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+                            if is-mobile : Card {
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+                                    HorizontalLayout {
+                                        Text { text: "Providers"; color: Theme.text; font-size: 15px; font-weight: 600; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Btn {
+                                            label: "+ New";
+                                            primary: true;
+                                            compact: true;
+                                            clicked => { new-provider(); }
+                                        }
+                                    }
+                                    for p[i] in providers: Rectangle {
+                                        height: 56px;
+                                        border-radius: 6px;
+                                        background: i == provider-selected-index ? Theme.surface-hover
+                                                   : ta-pp2.has-hover ? Theme.surface : transparent;
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 12px;
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                horizontal-stretch: 1;
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    Text {
+                                                        text: p.name;
+                                                        color: Theme.text;
+                                                        font-size: 13px;
+                                                        font-weight: 500;
+                                                        overflow: elide;
+                                                    }
+                                                    if p.has-key : StatusDot { dot-color: Theme.success; y: (parent.height - self.height) / 2; }
+                                                }
+                                                Text {
+                                                    text: p.protocol + " · " + (p.default-model == "" ? "no model" : p.default-model);
+                                                    color: Theme.text-muted;
+                                                    font-size: 11px;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                        ta-pp2 := TouchArea { clicked => { select-provider(i); } }
+                                    }
+                                    if providers.length == 0 : Text {
+                                        text: "No providers yet. Tap + New.";
+                                        color: Theme.text-muted;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+
+                            // Editor card
+                            Card {
+                                horizontal-stretch: 1;
+                                VerticalLayout {
+                                    padding: is-mobile ? 14px : 24px;
+                                    spacing: 14px;
+
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: provider-draft.id == "" ? "New provider" : "Edit provider";
+                                            color: Theme.text;
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: "Configure where Polaris sends LLM requests. Endpoint optional.";
+                                            color: Theme.text-muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+
+                                    if !is-mobile : HorizontalLayout {
                                         spacing: 16px;
                                         VerticalLayout {
                                             spacing: 6px;
@@ -999,6 +1502,27 @@ export component MainWindow inherits Window {
                                             }
                                         }
                                     }
+                                    if is-mobile : VerticalLayout {
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            Text { text: "Name"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                            LineEdit {
+                                                text: provider-draft.name;
+                                                edited(s) => { provider-draft.name = s; }
+                                                placeholder-text: "Anthropic Prod";
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            Text { text: "Protocol"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                            ComboBox {
+                                                model: protocol-list;
+                                                current-value: provider-draft.protocol;
+                                                selected(v) => { provider-draft.protocol = v; }
+                                            }
+                                        }
+                                    }
 
                                     VerticalLayout {
                                         spacing: 6px;
@@ -1009,7 +1533,6 @@ export component MainWindow inherits Window {
                                             placeholder-text: "https://api.example.com/v1/  (optional)";
                                         }
                                     }
-
                                     VerticalLayout {
                                         spacing: 6px;
                                         Text { text: "Default model"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
@@ -1019,10 +1542,9 @@ export component MainWindow inherits Window {
                                             placeholder-text: "claude-sonnet-4-6 / gpt-5 / qwen3:14b";
                                         }
                                     }
-
                                     VerticalLayout {
                                         spacing: 6px;
-                                        Text { text: "API key · stored in OS keychain"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                        Text { text: "API key"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
                                         LineEdit {
                                             text: provider-draft.api-key;
                                             edited(s) => { provider-draft.api-key = s; }
@@ -1030,39 +1552,40 @@ export component MainWindow inherits Window {
                                             placeholder-text: "leave blank to keep existing";
                                         }
                                     }
-                                }
 
-                                Rectangle {
-                                    background: Theme.bg;
-                                    border-radius: 6px;
-                                    border-width: 1px;
-                                    border-color: Theme.border;
+                                    Rectangle {
+                                        background: Theme.bg;
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        HorizontalLayout {
+                                            padding: 12px;
+                                            Text {
+                                                text: "Tip · For OpenAI-compatible gateways pick protocol = openai and set endpoint to the gateway base URL.";
+                                                color: Theme.text-muted;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
                                     HorizontalLayout {
-                                        padding: 12px;
-                                        Text {
-                                            text: "Tip · For OpenAI-compatible gateways (OpenRouter, Together, Fireworks, vLLM, llama.cpp, LiteLLM, Ollama-OpenAI), pick protocol = openai and set endpoint to the gateway base URL.";
-                                            color: Theme.text-muted;
-                                            font-size: 11px;
-                                            wrap: word-wrap;
+                                        spacing: 8px;
+                                        Btn {
+                                            label: "Save";
+                                            primary: true;
+                                            clicked => { save-provider(); }
+                                        }
+                                        Btn {
+                                            label: "Delete";
+                                            danger: true;
+                                            active: provider-draft.id != "";
+                                            clicked => { delete-provider(); }
                                         }
                                     }
                                 }
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Btn {
-                                        label: "Save";
-                                        primary: true;
-                                        clicked => { save-provider(); }
-                                    }
-                                    Btn {
-                                        label: "Delete";
-                                        danger: true;
-                                        active: provider-draft.id != "";
-                                        clicked => { delete-provider(); }
-                                    }
-                                }
                             }
+                            if is-mobile : Rectangle { height: 70px; }
                         }
                     }
                 }
@@ -1072,8 +1595,8 @@ export component MainWindow inherits Window {
                     background: Theme.bg;
                     ScrollView {
                         VerticalLayout {
-                            padding: 24px;
-                            spacing: 24px;
+                            padding: is-mobile ? 12px : 24px;
+                            spacing: is-mobile ? 16px : 24px;
 
                             VerticalLayout {
                                 spacing: 4px;
@@ -1088,7 +1611,7 @@ export component MainWindow inherits Window {
                             // Roles
                             Card {
                                 VerticalLayout {
-                                    padding: 20px;
+                                    padding: is-mobile ? 14px : 20px;
                                     spacing: 16px;
                                     Text { text: "Roles"; color: Theme.text; font-size: 15px; font-weight: 600; }
 
@@ -1100,7 +1623,7 @@ export component MainWindow inherits Window {
                                             StatusDot { dot-color: Theme.info; y: 8px; }
                                             Text { text: "Executor"; color: Theme.text; font-size: 13px; font-weight: 500; vertical-alignment: center; }
                                         }
-                                        HorizontalLayout {
+                                        if !is-mobile : HorizontalLayout {
                                             spacing: 12px;
                                             padding-left: 16px;
                                             VerticalLayout {
@@ -1124,6 +1647,27 @@ export component MainWindow inherits Window {
                                                 }
                                             }
                                         }
+                                        if is-mobile : VerticalLayout {
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                Text { text: "Provider"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                ComboBox {
+                                                    model: provider-id-list;
+                                                    current-value: app-settings.executor.profile-id;
+                                                    selected(v) => { app-settings.executor.profile-id = v; }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                Text { text: "Model override"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                LineEdit {
+                                                    text: app-settings.executor.model-override;
+                                                    edited(s) => { app-settings.executor.model-override = s; }
+                                                    placeholder-text: "(use provider default)";
+                                                }
+                                            }
+                                        }
                                     }
                                     // Supervisor
                                     VerticalLayout {
@@ -1133,7 +1677,7 @@ export component MainWindow inherits Window {
                                             StatusDot { dot-color: Theme.warning; y: 8px; }
                                             Text { text: "Supervisor"; color: Theme.text; font-size: 13px; font-weight: 500; vertical-alignment: center; }
                                         }
-                                        HorizontalLayout {
+                                        if !is-mobile : HorizontalLayout {
                                             spacing: 12px;
                                             padding-left: 16px;
                                             VerticalLayout {
@@ -1157,6 +1701,27 @@ export component MainWindow inherits Window {
                                                 }
                                             }
                                         }
+                                        if is-mobile : VerticalLayout {
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                Text { text: "Provider"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                ComboBox {
+                                                    model: provider-id-list;
+                                                    current-value: app-settings.supervisor.profile-id;
+                                                    selected(v) => { app-settings.supervisor.profile-id = v; }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                Text { text: "Model override"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                LineEdit {
+                                                    text: app-settings.supervisor.model-override;
+                                                    edited(s) => { app-settings.supervisor.model-override = s; }
+                                                    placeholder-text: "(use provider default)";
+                                                }
+                                            }
+                                        }
                                     }
                                     // QA
                                     VerticalLayout {
@@ -1166,7 +1731,7 @@ export component MainWindow inherits Window {
                                             StatusDot { dot-color: Theme.success; y: 8px; }
                                             Text { text: "QA"; color: Theme.text; font-size: 13px; font-weight: 500; vertical-alignment: center; }
                                         }
-                                        HorizontalLayout {
+                                        if !is-mobile : HorizontalLayout {
                                             spacing: 12px;
                                             padding-left: 16px;
                                             VerticalLayout {
@@ -1190,6 +1755,27 @@ export component MainWindow inherits Window {
                                                 }
                                             }
                                         }
+                                        if is-mobile : VerticalLayout {
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                Text { text: "Provider"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                ComboBox {
+                                                    model: provider-id-list;
+                                                    current-value: app-settings.qa.profile-id;
+                                                    selected(v) => { app-settings.qa.profile-id = v; }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                Text { text: "Model override"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                LineEdit {
+                                                    text: app-settings.qa.model-override;
+                                                    edited(s) => { app-settings.qa.model-override = s; }
+                                                    placeholder-text: "(use provider default)";
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1197,7 +1783,7 @@ export component MainWindow inherits Window {
                             // Defaults
                             Card {
                                 VerticalLayout {
-                                    padding: 20px;
+                                    padding: is-mobile ? 14px : 20px;
                                     spacing: 14px;
                                     Text { text: "Defaults"; color: Theme.text; font-size: 15px; font-weight: 600; }
 
@@ -1215,7 +1801,7 @@ export component MainWindow inherits Window {
                                             IconBtn { glyph: "▭"; clicked => { pick-default-workspace(); } }
                                         }
                                     }
-                                    HorizontalLayout {
+                                    if !is-mobile : HorizontalLayout {
                                         spacing: 16px;
                                         VerticalLayout {
                                             spacing: 6px;
@@ -1248,17 +1834,47 @@ export component MainWindow inherits Window {
                                             }
                                         }
                                     }
+                                    if is-mobile : VerticalLayout {
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            Text { text: "Max steps"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                            LineEdit {
+                                                input-type: number;
+                                                text: app-settings.default-max-steps;
+                                                edited(s) => { app-settings.default-max-steps = s.to-float(); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            Text { text: "Supervise / N"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                            LineEdit {
+                                                input-type: number;
+                                                text: app-settings.default-supervise-every;
+                                                edited(s) => { app-settings.default-supervise-every = s.to-float(); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            Text { text: "Checkpoint / N"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                            LineEdit {
+                                                input-type: number;
+                                                text: app-settings.default-checkpoint-every;
+                                                edited(s) => { app-settings.default-checkpoint-every = s.to-float(); }
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
                             // Sandbox
                             Card {
                                 VerticalLayout {
-                                    padding: 20px;
+                                    padding: is-mobile ? 14px : 20px;
                                     spacing: 14px;
                                     Text { text: "Sandbox"; color: Theme.text; font-size: 15px; font-weight: 600; }
 
-                                    HorizontalLayout {
+                                    if !is-mobile : HorizontalLayout {
                                         spacing: 16px;
                                         VerticalLayout {
                                             spacing: 6px;
@@ -1281,6 +1897,26 @@ export component MainWindow inherits Window {
                                             horizontal-stretch: 1;
                                         }
                                     }
+                                    if is-mobile : VerticalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            Text { text: "Kind"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                            ComboBox {
+                                                model: sandbox-kind-list;
+                                                current-value: app-settings.sandbox-kind;
+                                                selected(v) => { app-settings.sandbox-kind = v; }
+                                            }
+                                        }
+                                        Text {
+                                            text: app-settings.sandbox-kind == "docker"
+                                                  ? "Docker: fresh container per command. Requires docker on PATH."
+                                                  : "Local: runs on host, no isolation.";
+                                            color: Theme.text-muted;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
                                     if app-settings.sandbox-kind == "docker" : VerticalLayout {
                                         spacing: 12px;
                                         VerticalLayout {
@@ -1292,7 +1928,7 @@ export component MainWindow inherits Window {
                                                 placeholder-text: "alpine:3.20";
                                             }
                                         }
-                                        HorizontalLayout {
+                                        if !is-mobile : HorizontalLayout {
                                             spacing: 16px;
                                             VerticalLayout {
                                                 spacing: 6px;
@@ -1315,6 +1951,27 @@ export component MainWindow inherits Window {
                                                 }
                                             }
                                         }
+                                        if is-mobile : VerticalLayout {
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                Text { text: "Memory MB"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                LineEdit {
+                                                    input-type: number;
+                                                    text: app-settings.docker-memory-mb;
+                                                    edited(s) => { app-settings.docker-memory-mb = s.to-float(); }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                Text { text: "CPUs"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                LineEdit {
+                                                    input-type: number;
+                                                    text: app-settings.docker-cpus;
+                                                    edited(s) => { app-settings.docker-cpus = s.to-float(); }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1328,9 +1985,193 @@ export component MainWindow inherits Window {
                                     clicked => { save-app-settings(); }
                                 }
                             }
+                            if is-mobile : Rectangle { height: 70px; }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // ===== Mobile drawer (recent tasks + nav) =====
+    if is-mobile && mobile-drawer-open : Rectangle {
+        background: #000000aa;
+        TouchArea { clicked => { mobile-drawer-open = false; } }
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: min(280px, root.width - 60px);
+            height: root.height;
+            background: Theme.bg-elevated;
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                background: Theme.border;
+            }
+            // Block clicks on the panel itself.
+            TouchArea {}
+            VerticalLayout {
+                padding: 16px;
+                spacing: 4px;
+                HorizontalLayout {
+                    height: 36px;
+                    spacing: 8px;
+                    Rectangle {
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 4px;
+                        background: Theme.accent;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    Text {
+                        text: "Polaris";
+                        color: Theme.text;
+                        font-size: 15px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    IconBtn {
+                        glyph: "✕";
+                        size: 36px;
+                        clicked => { mobile-drawer-open = false; }
+                    }
+                }
+                Rectangle { height: 8px; }
+
+                Text { text: "Recent"; color: Theme.text-muted; font-size: 11px; font-weight: 500; height: 18px; }
+                ScrollView {
+                    VerticalLayout {
+                        spacing: 1px;
+                        for h in history: Rectangle {
+                            height: 44px;
+                            border-radius: 6px;
+                            background: h.id == status.task-id ? Theme.surface-hover
+                                       : ta-dh.has-hover ? Theme.surface : transparent;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 6px;
+                                spacing: 8px;
+                                StatusDot {
+                                    dot-color: h.status == "succeeded" ? Theme.success
+                                             : h.status == "failed" || h.status == "aborted" ? Theme.error
+                                             : h.status == "running" ? Theme.info
+                                             : h.status == "halted" ? Theme.warning
+                                             : Theme.text-muted;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                Text {
+                                    text: h.goal;
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                IconBtn {
+                                    glyph: "↻";
+                                    size: 36px;
+                                    clicked => { prefill-from-task(h.id); mobile-drawer-open = false; }
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+                            ta-dh := TouchArea { clicked => { open-task(h.id); mobile-drawer-open = false; } }
+                        }
+                        if history.length == 0 : Text {
+                            text: "No tasks yet";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ===== Mobile bottom tab bar =====
+    if is-mobile : Rectangle {
+        x: 0;
+        y: parent.height - 60px;
+        width: parent.width;
+        height: 60px;
+        background: Theme.bg-elevated;
+        Rectangle {
+            y: 0;
+            height: 1px;
+            background: Theme.border;
+        }
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            Rectangle {
+                horizontal-stretch: 1;
+                background: ta-tab0.has-hover ? Theme.surface : transparent;
+                border-radius: 6px;
+                VerticalLayout {
+                    padding-top: 8px;
+                    spacing: 2px;
+                    Text {
+                        text: "▸";
+                        color: current-page == 0 ? Theme.accent : Theme.text-muted;
+                        font-size: 18px;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "Tasks";
+                        color: current-page == 0 ? Theme.text : Theme.text-muted;
+                        font-size: 10px;
+                        font-weight: current-page == 0 ? 600 : 400;
+                        horizontal-alignment: center;
+                    }
+                }
+                ta-tab0 := TouchArea { clicked => { current-page = 0; } }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                background: ta-tab1.has-hover ? Theme.surface : transparent;
+                border-radius: 6px;
+                VerticalLayout {
+                    padding-top: 8px;
+                    spacing: 2px;
+                    Text {
+                        text: "◇";
+                        color: current-page == 1 ? Theme.accent : Theme.text-muted;
+                        font-size: 18px;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "Providers";
+                        color: current-page == 1 ? Theme.text : Theme.text-muted;
+                        font-size: 10px;
+                        font-weight: current-page == 1 ? 600 : 400;
+                        horizontal-alignment: center;
+                    }
+                }
+                ta-tab1 := TouchArea { clicked => { current-page = 1; } }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                background: ta-tab2.has-hover ? Theme.surface : transparent;
+                border-radius: 6px;
+                VerticalLayout {
+                    padding-top: 8px;
+                    spacing: 2px;
+                    Text {
+                        text: "⚙";
+                        color: current-page == 2 ? Theme.accent : Theme.text-muted;
+                        font-size: 18px;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "Settings";
+                        color: current-page == 2 ? Theme.text : Theme.text-muted;
+                        font-size: 10px;
+                        font-weight: current-page == 2 ? 600 : 400;
+                        horizontal-alignment: center;
+                    }
+                }
+                ta-tab2 := TouchArea { clicked => { current-page = 2; } }
             }
         }
     }
