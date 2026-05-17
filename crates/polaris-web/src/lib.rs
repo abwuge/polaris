@@ -762,12 +762,30 @@ fn read_global(name: &str) -> Option<String> {
 /// Push the current CSS viewport size into the Slint window so its
 /// `width`/`height` properties match what the user actually sees.
 ///
-/// On mobile we ignore height-only changes, because the on-screen keyboard
-/// causes resize events that shrink innerHeight by half; reacting to those
-/// would shrink the canvas, blur the focused input, and the keyboard
-/// would dismiss itself in a flicker loop.
+/// Mobile keyboards cause two flavors of viewport churn:
+///   - Android Chrome shrinks `window.innerHeight` when the soft keyboard
+///     appears (the layout viewport itself shrinks).
+///   - iOS Safari leaves layout-viewport alone but shrinks `visualViewport`.
+///   - Both can also briefly fire resize with bogus values during the
+///     transition.
+///
+/// To stop the canvas from flickering / dropping focus while typing, we:
+///   1. Skip every push while a text input is focused (Slint puts the
+///      hidden capture <input> into document.activeElement).
+///   2. Require a "meaningful" width delta (>16px) before re-laying out;
+///      browsers sometimes report sub-pixel jitter.
+///   3. Refuse to shrink height alone — only width-driven layouts matter for
+///      our responsive breakpoint, and ignoring height-only events sidesteps
+///      the keyboard entirely.
 fn push_viewport_size(ui: &MainWindow) {
     let Some(win) = web_sys::window() else { return };
+
+    // Bail if a text input has focus — typically means the keyboard is up
+    // and resize events are spurious.
+    if is_text_input_focused() {
+        return;
+    }
+
     let w = win
         .inner_width()
         .ok()
@@ -782,22 +800,34 @@ fn push_viewport_size(ui: &MainWindow) {
     let cur_w = ui.get_viewport_width();
     let cur_h = ui.get_viewport_height();
 
-    let width_changed = (cur_w - w).abs() > 0.5;
-    let height_changed = (cur_h - h).abs() > 0.5;
+    let width_delta = (cur_w - w).abs();
+    let height_delta = (cur_h - h).abs();
 
-    // Heuristic: width unchanged but height shrank significantly = soft
-    // keyboard / browser chrome. Skip — let the page stay sized to the
-    // pre-keyboard viewport so the input retains focus.
-    if !width_changed && height_changed && h < cur_h - 80.0 {
+    // Sub-pixel / browser-chrome jitter — ignore.
+    if width_delta < 16.0 && height_delta < 80.0 {
         return;
     }
 
-    ui.window()
-        .set_size(LogicalSize::new(w, h));
+    // Width unchanged + height shrank = keyboard or browser chrome.
+    // Don't propagate; let the layout stay sized to the pre-keyboard
+    // viewport so the focused input keeps getting drawn at the same place.
+    if width_delta < 16.0 && h < cur_h - 80.0 {
+        return;
+    }
+
+    ui.window().set_size(LogicalSize::new(w, h));
     ui.set_viewport_width(w);
     ui.set_viewport_height(h);
     ui.set_is_mobile(w < 720.0);
     ui.set_is_narrow(w < 1080.0);
+}
+
+fn is_text_input_focused() -> bool {
+    let Some(win) = web_sys::window() else { return false };
+    let Some(doc) = win.document() else { return false };
+    let Some(active) = doc.active_element() else { return false };
+    let tag = active.tag_name().to_uppercase();
+    matches!(tag.as_str(), "INPUT" | "TEXTAREA")
 }
 
 /// Listen for browser resize events and forward them. The closure is
@@ -805,13 +835,63 @@ fn push_viewport_size(ui: &MainWindow) {
 fn install_resize_listener(ui: &MainWindow) {
     let Some(win) = web_sys::window() else { return };
     let weak: Weak<MainWindow> = ui.as_weak();
-    let cb = Closure::<dyn FnMut()>::new(move || {
-        if let Some(ui) = weak.upgrade() {
-            push_viewport_size(&ui);
-        }
-    });
-    let _ = win.add_event_listener_with_callback("resize", cb.as_ref().unchecked_ref());
-    cb.forget();
+
+    // Debounce + rAF: coalesce resize bursts during the keyboard animation.
+    let pending = std::rc::Rc::new(std::cell::Cell::new(false));
+
+    {
+        let weak = weak.clone();
+        let pending = pending.clone();
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            if pending.replace(true) {
+                return; // Already scheduled.
+            }
+            let weak2 = weak.clone();
+            let pending2 = pending.clone();
+            let raf_cb = Closure::once_into_js(move || {
+                pending2.set(false);
+                if let Some(ui) = weak2.upgrade() {
+                    push_viewport_size(&ui);
+                }
+            });
+            if let Some(win) = web_sys::window() {
+                let _ = win.request_animation_frame(raf_cb.as_ref().unchecked_ref());
+            }
+        });
+        let _ = win.add_event_listener_with_callback("resize", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    // When an input loses focus (keyboard goes down), schedule a re-push
+    // so the page can re-sync if the keyboard had been up.
+    {
+        let weak = weak.clone();
+        let cb = Closure::<dyn FnMut(web_sys::FocusEvent)>::new(move |_ev| {
+            let weak = weak.clone();
+            let raf_cb = Closure::once_into_js(move || {
+                if let Some(ui) = weak.upgrade() {
+                    push_viewport_size(&ui);
+                }
+            });
+            if let Some(win) = web_sys::window() {
+                let _ = win.request_animation_frame(raf_cb.as_ref().unchecked_ref());
+            }
+        });
+        let _ = win.add_event_listener_with_callback("focusout", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    // Visual viewport (iOS Safari) — when keyboard goes down, push.
+    if let Some(vv) = win.visual_viewport() {
+        let weak = weak.clone();
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            if let Some(ui) = weak.upgrade() {
+                push_viewport_size(&ui);
+            }
+        });
+        let _ = vv.add_event_listener_with_callback("resize", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
 }
 
 #[allow(dead_code)]

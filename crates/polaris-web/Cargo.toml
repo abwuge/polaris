@@ -25,11 +25,14 @@ web-sys = { version = "0.3", features = [
     "Element",
     "HtmlElement",
     "HtmlCanvasElement",
+    "HtmlInputElement",
     "DomRect",
     "EventTarget",
     "Event",
+    "FocusEvent",
     "Location",
     "Storage",
+    "VisualViewport",
 ] }
 console_error_panic_hook = "0.1"
 getrandom = { version = "0.2", features = ["js"] }
