@@ -1,0 +1,256 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use axum::Router;
+use axum::extract::{State, WebSocketUpgrade};
+use axum::response::{IntoResponse, Json};
+use axum::routing::{any, get};
+use clap::Parser;
+use fs2::FileExt;
+use polaris_runtime::Store;
+use serde_json::json;
+use tokio::sync::broadcast;
+use tower_http::cors::CorsLayer;
+use tower_http::services::ServeDir;
+use tower_http::trace::TraceLayer;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+use polaris_server::app::AppState;
+use polaris_server::paths;
+use polaris_server::runtime_pool::RuntimePool;
+use polaris_server::ws::handle_ws;
+
+#[derive(Parser, Debug)]
+#[command(name = "polaris-server", about = "Polaris runtime server")]
+struct Args {
+    /// Address to bind. Use 0.0.0.0:0 to listen on all interfaces with an
+    /// OS-allocated port. Default: 127.0.0.1:0.
+    #[arg(long, default_value = "127.0.0.1:0")]
+    bind: String,
+
+    /// Override data directory (default: $POLARIS_HOME or ~/.polaris).
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Static directory served at /. Empty = ~/.polaris/web.
+    #[arg(long)]
+    web_dir: Option<PathBuf>,
+
+    /// Print bind addr + token on a single line for parent processes to parse,
+    /// in addition to writing server.json.
+    #[arg(long, default_value_t = false)]
+    print_endpoint: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+
+    let home = args
+        .data_dir
+        .clone()
+        .unwrap_or_else(paths::polaris_home);
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(home.join("logs")).ok();
+
+    init_tracing(&home);
+
+    // Single-instance lock.
+    let lock_path = paths::server_lock_path(&home);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    if lock_file.try_lock_exclusive().is_err() {
+        anyhow::bail!(
+            "another polaris-server is running (lock: {}); shut it down first",
+            lock_path.display()
+        );
+    }
+
+    let bind: SocketAddr = args.bind.parse().context("--bind must be host:port")?;
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("binding {bind}"))?;
+    let local = listener.local_addr()?;
+
+    let token = generate_token();
+    let store = Arc::new(
+        Store::open(paths::db_path(&home))
+            .await
+            .context("opening Store")?,
+    );
+
+    let (global_tx, _) = broadcast::channel(256);
+    let server_id = uuid::Uuid::new_v4();
+    let server_version = env!("CARGO_PKG_VERSION").to_string();
+
+    let state = AppState {
+        store: store.clone(),
+        pool: Arc::new(RuntimePool::new()),
+        global_tx,
+        token: token.clone(),
+        server_id,
+        server_version: server_version.clone(),
+    };
+
+    write_server_json(
+        &home,
+        &local,
+        &token,
+        &server_id.to_string(),
+        &server_version,
+    )?;
+
+    if args.print_endpoint {
+        println!(
+            "POLARIS_ENDPOINT host={} port={} token={}",
+            local.ip(),
+            local.port(),
+            token
+        );
+    }
+
+    info!(
+        "polaris-server listening on {}, token written to {}",
+        local,
+        paths::server_json_path(&home).display()
+    );
+
+    let static_dir = args
+        .web_dir
+        .clone()
+        .unwrap_or_else(|| paths::web_dir(&home));
+    if !static_dir.exists() {
+        warn!(
+            "web dir {} does not exist — serving JSON 404 at /",
+            static_dir.display()
+        );
+    }
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/info", get(info_handler))
+        .route("/auth.js", get(auth_js))
+        .route("/ws", any(ws_handler))
+        .fallback_service(ServeDir::new(&static_dir).append_index_html_on_directories(true))
+        .with_state(state.clone())
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http());
+
+    // Graceful shutdown on Ctrl-C / SIGTERM.
+    let shutdown = async {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        #[cfg(unix)]
+        let term = async {
+            let mut s = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM");
+            s.recv().await;
+        };
+        #[cfg(not(unix))]
+        let term = std::future::pending::<()>();
+        tokio::select! {
+            _ = ctrl_c => info!("Ctrl-C received, shutting down"),
+            _ = term => info!("SIGTERM received, shutting down"),
+        }
+    };
+
+    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown);
+    let result = server.await;
+
+    let _ = std::fs::remove_file(paths::server_json_path(&home));
+    fs2::FileExt::unlock(&lock_file).ok();
+
+    result.context("axum server")?;
+    Ok(())
+}
+
+async fn health() -> impl IntoResponse {
+    Json(json!({"ok": true}))
+}
+
+async fn info_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(json!({
+        "server_id": state.server_id,
+        "version": state.server_version,
+        "protocol": polaris_protocol::PROTOCOL_VERSION,
+    }))
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, state))
+}
+
+async fn auth_js(State(state): State<AppState>) -> impl IntoResponse {
+    let body = format!(
+        "window.POLARIS_TOKEN={};window.POLARIS_SERVER_ID={};window.POLARIS_PROTOCOL_VERSION={};\n",
+        serde_json::to_string(&state.token).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::to_string(&state.server_id.to_string()).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::to_string(polaris_protocol::PROTOCOL_VERSION).unwrap_or_else(|_| "\"\"".into()),
+    );
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/javascript")],
+        body,
+    )
+}
+
+fn init_tracing(home: &PathBuf) {
+    let _ = home;
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+}
+
+fn generate_token() -> String {
+    use rand::RngCore;
+    let mut buf = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+fn write_server_json(
+    home: &PathBuf,
+    addr: &SocketAddr,
+    token: &str,
+    server_id: &str,
+    version: &str,
+) -> Result<()> {
+    use std::io::Write;
+
+    let path = paths::server_json_path(home);
+    let pid = std::process::id();
+    let host = if addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+        "127.0.0.1".to_string()
+    } else {
+        addr.ip().to_string()
+    };
+    let json = serde_json::json!({
+        "host": host,
+        "bound_ip": addr.ip().to_string(),
+        "port": addr.port(),
+        "token": token,
+        "pid": pid,
+        "server_id": server_id,
+        "version": version,
+        "started_at": chrono::Utc::now().to_rfc3339(),
+    });
+    let mut f = std::fs::File::create(&path)?;
+    f.write_all(serde_json::to_string_pretty(&json)?.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o600);
+        let _ = std::fs::set_permissions(&path, perms);
+    }
+    Ok(())
+}
