@@ -98,6 +98,7 @@ async fn main() -> Result<()> {
         token: token.clone(),
         server_id,
         server_version: server_version.clone(),
+        index_html: None, // populated below once we know the static dir
     };
 
     write_server_json(
@@ -134,6 +135,13 @@ async fn main() -> Result<()> {
         );
     }
 
+    // Pre-render index.html with token + server_id baked in. This eliminates
+    // the /auth.js round-trip and lets the browser kick off the wasm preload
+    // as soon as it parses the HTML head.
+    let index_html = render_index_html(&static_dir, &token, &server_id, &server_version);
+    let mut state = state;
+    state.index_html = index_html.clone();
+
     // Static asset serving:
     //   /pkg/*  immutable wasm bundle, served pre-compressed (.br/.gz next to
     //           the file) and with Cache-Control: immutable so a reload doesn't
@@ -156,6 +164,8 @@ async fn main() -> Result<()> {
         .route("/info", get(info_handler))
         .route("/auth.js", get(auth_js))
         .route("/ws", any(ws_handler))
+        .route("/", get(index_handler))
+        .route("/index.html", get(index_handler))
         .nest_service("/pkg", pkg_router)
         .fallback_service(
             ServeDir::new(&static_dir)
@@ -223,6 +233,60 @@ async fn auth_js(State(state): State<AppState>) -> impl IntoResponse {
         [(axum::http::header::CONTENT_TYPE, "application/javascript")],
         body,
     )
+}
+
+async fn index_handler(State(state): State<AppState>) -> axum::response::Response {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+
+    if let Some(html) = &state.index_html {
+        let body = (**html).clone();
+        let mut resp = (
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            body,
+        )
+            .into_response();
+        // Don't cache the rendered HTML — it changes per server boot
+        // (server_id) and per token rotation.
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        return resp;
+    }
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "no index.html template",
+    )
+        .into_response()
+}
+
+fn render_index_html(
+    static_dir: &std::path::Path,
+    token: &str,
+    server_id: &uuid::Uuid,
+    _server_version: &str,
+) -> Option<std::sync::Arc<String>> {
+    let path = static_dir.join("index.html");
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| {
+            warn!(
+                "could not read index.html at {}: {e}",
+                path.display()
+            );
+            e
+        })
+        .ok()?;
+    let server_id_s = server_id.to_string();
+    let html = raw
+        .replace("__POLARIS_TOKEN__", token)
+        .replace("__POLARIS_SERVER_ID__", &server_id_s)
+        .replace(
+            "__POLARIS_PROTOCOL_VERSION__",
+            polaris_protocol::PROTOCOL_VERSION,
+        )
+        .replace("__V__", &server_id_s);
+    Some(std::sync::Arc::new(html))
 }
 
 fn init_tracing(home: &PathBuf) {

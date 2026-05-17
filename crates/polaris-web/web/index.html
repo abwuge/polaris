@@ -4,6 +4,16 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, viewport-fit=cover">
   <title>Polaris</title>
+  <!--
+    polaris-server replaces __POLARIS_TOKEN__, __POLARIS_SERVER_ID__,
+    __POLARIS_PROTOCOL_VERSION__ and __V__ inline so a single round-trip
+    delivers HTML + token + cache-bust key. The two preload tags below
+    let the browser kick off wasm and JS fetches in parallel with HTML
+    parsing — without them the script tag is the gate and adds an extra
+    RTT serially.
+  -->
+  <link rel="preload" href="/pkg/polaris_web_bg.wasm?v=__V__" as="fetch" type="application/wasm" crossorigin>
+  <link rel="modulepreload" href="/pkg/polaris_web.js?v=__V__">
   <style>
     html, body {
       margin: 0;
@@ -77,6 +87,13 @@
     #loader.fail .fill { background: #F85149; }
     #loader.fail .label { color: #F85149; }
   </style>
+  <script>
+    // Inlined by the server so the wasm/JS loader doesn't have to wait
+    // for a separate /auth.js fetch.
+    window.POLARIS_TOKEN = "__POLARIS_TOKEN__";
+    window.POLARIS_SERVER_ID = "__POLARIS_SERVER_ID__";
+    window.POLARIS_PROTOCOL_VERSION = "__POLARIS_PROTOCOL_VERSION__";
+  </script>
 </head>
 <body>
   <canvas id="canvas"></canvas>
@@ -85,13 +102,8 @@
     <div class="bar"><div class="fill indeterminate" id="fill"></div></div>
     <div class="label" id="label">Loading…</div>
   </div>
-  <!-- Server injects window.POLARIS_TOKEN here. -->
-  <script src="/auth.js"></script>
   <script type="module">
-    // Cache-bust the wasm bundle on each server boot. /pkg/* is immutable
-    // long-cache, but the URL changes whenever the server restarts so the
-    // browser fetches the new bundle automatically.
-    const v = encodeURIComponent(window.POLARIS_SERVER_ID || 'dev');
+    const v = "__V__";
     const init = (await import(`./pkg/polaris_web.js?v=${v}`)).default;
 
     const fill = document.getElementById('fill');
@@ -109,6 +121,8 @@
     }
 
     async function fetchWasmWithProgress() {
+      // Same URL as the <link rel=preload> so the browser dedupes —
+      // the connection is reused and the body may already be in flight.
       const resp = await fetch(`./pkg/polaris_web_bg.wasm?v=${v}`, {
         cache: 'force-cache',
       });
