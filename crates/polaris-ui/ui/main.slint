@@ -1,0 +1,361 @@
+// Polaris desktop UI — single-window layout.
+//
+// Left:  task form (goal / DoD / models) + Run/Stop controls + status card
+// Right: Supervisor decisions (top) + Telemetry event stream (bottom)
+
+import { Button, LineEdit, TextEdit, ScrollView, ListView, ComboBox,
+         StandardListView, GroupBox, HorizontalBox, VerticalBox } from "std-widgets.slint";
+
+export struct EventRow {
+    seq: int,
+    timestamp: string,
+    kind: string,    // "tool" | "report" | "anomaly" | "intervention" | "checkpoint" | "exit"
+    summary: string,
+    intent: string,
+}
+
+export struct DecisionRow {
+    applies-at: int,
+    deviation: string,    // "none" | "slight" | "moderate" | "severe"
+    level: string,        // "allow" | "remind" | "correct" | "terminate"
+    rationale: string,
+    instruction: string,
+    confidence: float,
+}
+
+export struct StatusCard {
+    task-id: string,
+    status: string,         // "idle" | "running" | "halted" | "succeeded" | "failed"
+    branch: string,
+    steps: int,
+    tokens-used: int,
+    seconds: int,
+    qa-line: string,
+    final-sha: string,
+}
+
+export component MainWindow inherits Window {
+    title: "Polaris";
+    preferred-width: 1280px;
+    preferred-height: 820px;
+    background: #14171c;
+
+    // ---- Form bindings ----
+    in-out property <string> goal-text;
+    in-out property <string> criteria-text;     // newline-separated
+    in-out property <string> checks-text;       // newline-separated
+    in-out property <string> workspace-path;
+    in-out property <string> executor-model: "claude-sonnet-4-6";
+    in-out property <string> supervisor-model: "claude-haiku-4-5";
+    in-out property <string> qa-model: "claude-haiku-4-5";
+    in-out property <int> max-steps: 30;
+    in-out property <int> supervise-every: 5;
+
+    // ---- State from backend ----
+    in property <[EventRow]> events;
+    in property <[DecisionRow]> decisions;
+    in property <StatusCard> status: { status: "idle" };
+    in property <bool> can-run: true;
+    in property <bool> can-stop: false;
+    in property <string> error-banner;
+
+    // ---- Callbacks fired by buttons ----
+    callback start-task();
+    callback stop-task();
+    callback pick-workspace();
+    callback give-feedback(string /* kind */);
+
+    HorizontalBox {
+        padding: 12px;
+        spacing: 12px;
+
+        // ===================== LEFT PANE =====================
+        VerticalBox {
+            width: 420px;
+            spacing: 10px;
+
+            Rectangle {
+                background: #1c2027;
+                border-radius: 6px;
+                VerticalBox {
+                    padding: 12px;
+                    spacing: 8px;
+
+                    Text { text: "Task"; font-size: 16px; color: #e6e6e6; }
+
+                    Text { text: "Goal"; color: #9aa3ad; }
+                    TextEdit {
+                        height: 70px;
+                        text <=> goal-text;
+                        wrap: word-wrap;
+                        placeholder-text: "Fix the off-by-one in src/range.rs::clamp";
+                    }
+
+                    Text { text: "Acceptance criteria (one per line)"; color: #9aa3ad; }
+                    TextEdit {
+                        height: 60px;
+                        text <=> criteria-text;
+                        wrap: word-wrap;
+                    }
+
+                    Text { text: "DoD checks — shell, exit 0 required"; color: #9aa3ad; }
+                    TextEdit {
+                        height: 60px;
+                        text <=> checks-text;
+                        wrap: word-wrap;
+                        placeholder-text: "cargo test\ncargo clippy -- -D warnings";
+                    }
+
+                    HorizontalBox {
+                        spacing: 6px;
+                        padding: 0px;
+                        LineEdit {
+                            placeholder-text: "Workspace path";
+                            text <=> workspace-path;
+                        }
+                        Button { text: "…"; clicked => { pick-workspace(); } }
+                    }
+                }
+            }
+
+            Rectangle {
+                background: #1c2027;
+                border-radius: 6px;
+                VerticalBox {
+                    padding: 12px;
+                    spacing: 8px;
+                    Text { text: "Models"; font-size: 16px; color: #e6e6e6; }
+                    HorizontalBox {
+                        Text { text: "Executor"; color: #9aa3ad; width: 90px; vertical-alignment: center; }
+                        LineEdit { text <=> executor-model; }
+                    }
+                    HorizontalBox {
+                        Text { text: "Supervisor"; color: #9aa3ad; width: 90px; vertical-alignment: center; }
+                        LineEdit { text <=> supervisor-model; }
+                    }
+                    HorizontalBox {
+                        Text { text: "QA"; color: #9aa3ad; width: 90px; vertical-alignment: center; }
+                        LineEdit { text <=> qa-model; }
+                    }
+                    HorizontalBox {
+                        Text { text: "Max steps"; color: #9aa3ad; width: 90px; vertical-alignment: center; }
+                        LineEdit {
+                            input-type: number;
+                            text: max-steps;
+                            edited(s) => { max-steps = s.to-float(); }
+                        }
+                    }
+                    HorizontalBox {
+                        Text { text: "Supervise/N"; color: #9aa3ad; width: 90px; vertical-alignment: center; }
+                        LineEdit {
+                            input-type: number;
+                            text: supervise-every;
+                            edited(s) => { supervise-every = s.to-float(); }
+                        }
+                    }
+                }
+            }
+
+            HorizontalBox {
+                spacing: 8px;
+                padding: 0px;
+                Button {
+                    text: "▶ Run";
+                    enabled: can-run;
+                    clicked => { start-task(); }
+                }
+                Button {
+                    text: "■ Stop";
+                    enabled: can-stop;
+                    clicked => { stop-task(); }
+                }
+            }
+
+            // Status card
+            Rectangle {
+                background: #1c2027;
+                border-radius: 6px;
+                VerticalBox {
+                    padding: 12px;
+                    spacing: 6px;
+                    HorizontalBox {
+                        Text {
+                            text: "Status:";
+                            color: #9aa3ad;
+                        }
+                        Text {
+                            text: status.status;
+                            color: status.status == "running" ? #62d28a :
+                                   status.status == "succeeded" ? #62d28a :
+                                   status.status == "failed" ? #e25c5c :
+                                   status.status == "halted" ? #e0a96d : #c8c8c8;
+                            font-weight: 700;
+                        }
+                    }
+                    Text { text: "Task: " + status.task-id; color: #9aa3ad; }
+                    Text { text: "Branch: " + status.branch; color: #9aa3ad; }
+                    Text {
+                        text: "Steps: " + status.steps + "    Tokens: " + status.tokens-used + "    " + status.seconds + "s";
+                        color: #9aa3ad;
+                    }
+                    if status.qa-line != "" : Text {
+                        text: status.qa-line;
+                        color: #e6e6e6;
+                        wrap: word-wrap;
+                    }
+                    if status.final-sha != "" : Text {
+                        text: "sha " + status.final-sha;
+                        color: #9aa3ad;
+                        font-size: 11px;
+                    }
+                    if error-banner != "" : Text {
+                        text: error-banner;
+                        color: #e25c5c;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalBox {
+                        spacing: 6px;
+                        padding: 0px;
+                        Button {
+                            text: "👍 Good";
+                            enabled: status.task-id != "";
+                            clicked => { give-feedback("good"); }
+                        }
+                        Button {
+                            text: "👎 Bad";
+                            enabled: status.task-id != "";
+                            clicked => { give-feedback("bad"); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ===================== RIGHT PANE =====================
+        VerticalBox {
+            spacing: 10px;
+
+            // Decisions
+            Rectangle {
+                background: #1c2027;
+                border-radius: 6px;
+                height: 240px;
+                VerticalBox {
+                    padding: 10px;
+                    spacing: 6px;
+                    Text { text: "Supervisor decisions"; font-size: 16px; color: #e6e6e6; }
+                    ScrollView {
+                        VerticalBox {
+                            spacing: 4px;
+                            padding: 0px;
+                            for d[i] in decisions: Rectangle {
+                                background: i == decisions.length - 1 ? #232a33 : transparent;
+                                border-radius: 4px;
+                                VerticalBox {
+                                    padding: 6px;
+                                    spacing: 2px;
+                                    HorizontalBox {
+                                        spacing: 6px;
+                                        padding: 0px;
+                                        Text {
+                                            text: "@" + d.applies-at;
+                                            color: #9aa3ad;
+                                            font-size: 11px;
+                                        }
+                                        Text {
+                                            text: d.level;
+                                            font-weight: 700;
+                                            color: d.level == "terminate" ? #e25c5c :
+                                                   d.level == "correct" ? #e0a96d :
+                                                   d.level == "remind" ? #ddc55a : #62d28a;
+                                        }
+                                        Text {
+                                            text: "dev=" + d.deviation;
+                                            color: #9aa3ad;
+                                            font-size: 11px;
+                                        }
+                                        Text {
+                                            text: "conf " + d.confidence;
+                                            color: #9aa3ad;
+                                            font-size: 11px;
+                                        }
+                                    }
+                                    Text {
+                                        text: d.rationale;
+                                        color: #c8c8c8;
+                                        wrap: word-wrap;
+                                    }
+                                    if d.instruction != "" : Text {
+                                        text: "→ " + d.instruction;
+                                        color: #9ec1ff;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            if decisions.length == 0 : Text {
+                                text: "(no decisions yet)";
+                                color: #6b7079;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Telemetry event stream
+            Rectangle {
+                background: #1c2027;
+                border-radius: 6px;
+                VerticalBox {
+                    padding: 10px;
+                    spacing: 6px;
+                    Text { text: "Telemetry stream"; font-size: 16px; color: #e6e6e6; }
+                    ScrollView {
+                        VerticalBox {
+                            spacing: 2px;
+                            padding: 0px;
+                            for e in events: Rectangle {
+                                background: e.kind == "anomaly" ? #2a1d1d : transparent;
+                                border-radius: 3px;
+                                HorizontalBox {
+                                    padding: 4px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "#" + e.seq;
+                                        color: #6b7079;
+                                        width: 50px;
+                                        font-size: 11px;
+                                    }
+                                    Text {
+                                        text: e.kind;
+                                        width: 90px;
+                                        font-weight: 700;
+                                        font-size: 11px;
+                                        color: e.kind == "anomaly" ? #e25c5c :
+                                               e.kind == "tool" ? #9ec1ff :
+                                               e.kind == "report" ? #c8c8c8 :
+                                               e.kind == "intervention" ? #e0a96d :
+                                               e.kind == "checkpoint" ? #62d28a :
+                                               e.kind == "exit" ? #ddc55a : #c8c8c8;
+                                    }
+                                    Text {
+                                        text: e.summary;
+                                        color: #c8c8c8;
+                                        wrap: no-wrap;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            if events.length == 0 : Text {
+                                text: "(no events yet — start a task to see live telemetry)";
+                                color: #6b7079;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

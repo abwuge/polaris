@@ -4,6 +4,7 @@ members = [
     "crates/polaris-core",
     "crates/polaris-runtime",
     "crates/polaris-cli",
+    "crates/polaris-ui",
 ]
 
 [workspace.package]

@@ -1,0 +1,499 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use polaris_core::{
+    Budget, DefinitionOfDone, Event, EventKind, EventSeq, InterventionLevel, TaskId, TaskStatus,
+};
+use polaris_runtime::executor::ExecutorStep;
+use polaris_runtime::llm::genai_client::GenaiClient;
+use polaris_runtime::llm::{LlmClient, ModelId};
+use polaris_runtime::sandbox::{SandboxConfig, SandboxKind};
+use polaris_runtime::telemetry::RuleConfig;
+use polaris_runtime::{CancelHandle, Orchestrator, OrchestratorConfig, Store};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
+use tokio::sync::{Mutex, mpsc};
+use tracing_subscriber::EnvFilter;
+
+slint::include_modules!();
+
+#[derive(Default)]
+struct Active {
+    task_id: Option<TaskId>,
+    cancel: Option<CancelHandle>,
+    started: Option<Instant>,
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_target(false)
+        .init();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime")?;
+    let _enter = runtime.enter();
+
+    let home = std::env::var("POLARIS_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(".polaris"));
+    std::fs::create_dir_all(&home)?;
+
+    let store = runtime.block_on(async { Store::open(home.join("polaris.db")).await })?;
+    let store = Arc::new(store);
+    let llm: Arc<dyn LlmClient> = Arc::new(GenaiClient::new());
+    let active = Arc::new(Mutex::new(Active::default()));
+
+    let window = MainWindow::new()?;
+
+    // Initial form defaults
+    window.set_workspace_path(
+        std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+
+    // ---- Run -------------------------------------------------------------
+    {
+        let window_weak: Weak<MainWindow> = window.as_weak();
+        let store = store.clone();
+        let llm = llm.clone();
+        let active = active.clone();
+        let runtime_handle = runtime.handle().clone();
+        window.on_start_task(move || {
+            let Some(window) = window_weak.upgrade() else { return };
+            let goal = window.get_goal_text().to_string();
+            if goal.trim().is_empty() {
+                window.set_error_banner("goal cannot be empty".into());
+                return;
+            }
+            window.set_error_banner("".into());
+            let criteria = lines_of(&window.get_criteria_text());
+            let checks = lines_of(&window.get_checks_text());
+            let workspace = PathBuf::from(window.get_workspace_path().to_string());
+            let executor_model = window.get_executor_model().to_string();
+            let supervisor_model = window.get_supervisor_model().to_string();
+            let qa_model = window.get_qa_model().to_string();
+            let max_steps = window.get_max_steps().max(1) as u64;
+            let supervise_every = window.get_supervise_every().max(1) as u64;
+
+            window.set_can_run(false);
+            window.set_can_stop(true);
+            window.set_events(empty_events());
+            window.set_decisions(empty_decisions());
+            window.set_status(StatusCard {
+                status: "running".into(),
+                ..Default::default()
+            });
+
+            let store = store.clone();
+            let llm = llm.clone();
+            let active = active.clone();
+            let window_weak = window_weak.clone();
+            runtime_handle.spawn(async move {
+                let dod = DefinitionOfDone { criteria, checks };
+                let cfg = OrchestratorConfig {
+                    workspace: workspace.clone(),
+                    budget: Budget {
+                        max_tokens: 1_000_000,
+                        max_wall_clock_secs: 60 * 60,
+                        max_steps,
+                        degrade_at_pct: 80,
+                    },
+                    rule_config: RuleConfig::default(),
+                    supervisor_every_n_steps: supervise_every,
+                    checkpoint_every_n_steps: 5,
+                    supervisor_prompt: locate_prompts().join("supervisor.md"),
+                    supervisor_model: ModelId::new(supervisor_model),
+                    executor_model: ModelId::new(executor_model),
+                    qa_model: ModelId::new(qa_model),
+                    sandbox: SandboxConfig {
+                        workspace: workspace.clone(),
+                        kind: SandboxKind::Local,
+                    },
+                };
+                let orchestrator = Orchestrator::new(store.clone(), llm, cfg);
+                let cancel = orchestrator.cancel_handle();
+
+                {
+                    let mut a = active.lock().await;
+                    a.cancel = Some(cancel);
+                    a.started = Some(Instant::now());
+                    a.task_id = None;
+                }
+
+                let result = orchestrator.run(goal, dod).await;
+                let mut a = active.lock().await;
+                a.cancel = None;
+
+                match result {
+                    Ok(report) => {
+                        a.task_id = Some(report.task_id);
+                        let qa_line = report
+                            .qa
+                            .as_ref()
+                            .map(|q| format!("QA {}: {}", if q.passed { "PASS" } else { "FAIL" }, q.reason))
+                            .unwrap_or_default();
+                        let card = StatusCard {
+                            task_id: report.task_id.to_string().into(),
+                            status: format!("{:?}", report.status).to_lowercase().into(),
+                            branch: report.branch.into(),
+                            steps: report.steps as i32,
+                            tokens_used: 0,
+                            seconds: a.started.map(|t| t.elapsed().as_secs() as i32).unwrap_or(0),
+                            qa_line: qa_line.into(),
+                            final_sha: report.final_sha.unwrap_or_default().into(),
+                        };
+                        push_status(&window_weak, card);
+                    }
+                    Err(e) => {
+                        push_error(&window_weak, format!("run failed: {e}"));
+                    }
+                }
+                push_can_run(&window_weak, true, false);
+            });
+        });
+    }
+
+    // ---- Stop ------------------------------------------------------------
+    {
+        let active = active.clone();
+        let runtime_handle = runtime.handle().clone();
+        window.on_stop_task(move || {
+            let active = active.clone();
+            runtime_handle.spawn(async move {
+                let a = active.lock().await;
+                if let Some(c) = &a.cancel {
+                    c.cancel();
+                }
+            });
+        });
+    }
+
+    // ---- Workspace picker (text-only fallback for v0.1) ------------------
+    {
+        let window_weak: Weak<MainWindow> = window.as_weak();
+        window.on_pick_workspace(move || {
+            // v0.1 has no native dialog; user types the path. This callback
+            // exists so the [...] button doesn't dangle. We at least
+            // canonicalise the current value if present.
+            if let Some(window) = window_weak.upgrade() {
+                let raw = window.get_workspace_path().to_string();
+                if !raw.is_empty() {
+                    if let Ok(canon) = PathBuf::from(&raw).canonicalize() {
+                        window.set_workspace_path(canon.display().to_string().into());
+                    }
+                }
+            }
+        });
+    }
+
+    // ---- Feedback -------------------------------------------------------
+    {
+        let store = store.clone();
+        let active = active.clone();
+        let runtime_handle = runtime.handle().clone();
+        let window_weak: Weak<MainWindow> = window.as_weak();
+        window.on_give_feedback(move |kind| {
+            let store = store.clone();
+            let active = active.clone();
+            let window_weak = window_weak.clone();
+            let kind = kind.to_string();
+            runtime_handle.spawn(async move {
+                let task = { active.lock().await.task_id };
+                if let Some(task) = task {
+                    if let Err(e) = store.put_feedback(task, &kind, None).await {
+                        push_error(&window_weak, format!("feedback failed: {e}"));
+                    }
+                }
+            });
+        });
+    }
+
+    // ---- Polling loop: refresh events / decisions / status from the store
+    let timer = slint::Timer::default();
+    {
+        let window_weak: Weak<MainWindow> = window.as_weak();
+        let store = store.clone();
+        let active = active.clone();
+        let runtime_handle = runtime.handle().clone();
+        let last_seen = Arc::new(Mutex::new(EventSeq::ZERO));
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(500),
+            move || {
+                let window_weak = window_weak.clone();
+                let store = store.clone();
+                let active = active.clone();
+                let last_seen = last_seen.clone();
+                runtime_handle.spawn(async move {
+                    let task_id_opt = {
+                        let a = active.lock().await;
+                        a.task_id
+                            .or_else(|| {
+                                // While running we don't yet know the task id (orchestrator
+                                // only returns it on completion). Fall back to "most recent".
+                                None
+                            })
+                    };
+
+                    // Pull latest task id when not yet known by polling Store::list_tasks.
+                    let task_id = match task_id_opt {
+                        Some(id) => Some(id),
+                        None => {
+                            let tasks = store.list_tasks().await.ok().unwrap_or_default();
+                            tasks.first().map(|(t, _)| t.id)
+                        }
+                    };
+
+                    let Some(task_id) = task_id else { return };
+
+                    let after = { *last_seen.lock().await };
+                    let new_events = match store.events_after(task_id, after).await {
+                        Ok(e) => e,
+                        Err(_) => return,
+                    };
+                    if let Some(tail) = new_events.last() {
+                        *last_seen.lock().await = tail.seq;
+                    }
+
+                    let decisions = store.list_decisions(task_id).await.ok().unwrap_or_default();
+                    let task_status = store
+                        .get_task(task_id)
+                        .await
+                        .ok()
+                        .map(|(t, _)| (t.status, t.branch));
+
+                    let started = active.lock().await.started;
+
+                    push_incremental(
+                        &window_weak,
+                        new_events,
+                        decisions,
+                        task_id,
+                        task_status,
+                        started,
+                    );
+                });
+            },
+        );
+    }
+
+    window.run()?;
+    Ok(())
+}
+
+fn lines_of(s: &SharedString) -> Vec<String> {
+    s.as_str()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn empty_events() -> ModelRc<EventRow> {
+    ModelRc::new(VecModel::<EventRow>::default())
+}
+fn empty_decisions() -> ModelRc<DecisionRow> {
+    ModelRc::new(VecModel::<DecisionRow>::default())
+}
+
+fn push_status(window: &Weak<MainWindow>, card: StatusCard) {
+    let window = window.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(w) = window.upgrade() {
+            w.set_status(card);
+        }
+    });
+}
+
+fn push_error(window: &Weak<MainWindow>, msg: String) {
+    let window = window.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(w) = window.upgrade() {
+            w.set_error_banner(msg.into());
+            w.set_can_run(true);
+            w.set_can_stop(false);
+        }
+    });
+}
+
+fn push_can_run(window: &Weak<MainWindow>, can_run: bool, can_stop: bool) {
+    let window = window.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(w) = window.upgrade() {
+            w.set_can_run(can_run);
+            w.set_can_stop(can_stop);
+        }
+    });
+}
+
+fn push_incremental(
+    window: &Weak<MainWindow>,
+    new_events: Vec<Event>,
+    decisions: Vec<polaris_core::Decision>,
+    task_id: TaskId,
+    task_status: Option<(TaskStatus, String)>,
+    started: Option<Instant>,
+) {
+    let window = window.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(w) = window.upgrade() else { return };
+
+        // Append events. ModelRc on this Slint version doesn't expose a
+        // generic append, so we rebuild from the latest cap of 200.
+        let mut current = collect_events(&w);
+        current.extend(new_events.into_iter().map(event_to_row));
+        if current.len() > 200 {
+            let drop = current.len() - 200;
+            current.drain(..drop);
+        }
+        w.set_events(ModelRc::new(VecModel::from(current)));
+
+        // Decisions
+        let drows: Vec<DecisionRow> = decisions.into_iter().map(decision_to_row).collect();
+        w.set_decisions(ModelRc::new(VecModel::from(drows)));
+
+        // Status card
+        let status_str = match task_status.as_ref().map(|(s, _)| *s) {
+            Some(TaskStatus::Running) => "running",
+            Some(TaskStatus::Succeeded) => "succeeded",
+            Some(TaskStatus::Failed) => "failed",
+            Some(TaskStatus::Halted) => "halted",
+            Some(TaskStatus::Aborted) => "aborted",
+            Some(TaskStatus::Pending) => "pending",
+            None => "idle",
+        };
+        let branch = task_status
+            .as_ref()
+            .map(|(_, b)| b.clone())
+            .unwrap_or_default();
+        let mut existing = w.get_status();
+        existing.task_id = task_id.to_string().into();
+        existing.status = status_str.into();
+        existing.branch = branch.into();
+        existing.steps = w.get_status().steps; // we update steps elsewhere
+        if let Some(s) = started {
+            existing.seconds = s.elapsed().as_secs() as i32;
+        }
+        w.set_status(existing);
+    });
+}
+
+fn collect_events(w: &MainWindow) -> Vec<EventRow> {
+    let model = w.get_events();
+    let mut out = Vec::new();
+    for i in 0..model.row_count() {
+        if let Some(r) = model.row_data(i) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn event_to_row(e: Event) -> EventRow {
+    let (kind, summary) = match &e.kind {
+        EventKind::ToolCall(tc) => {
+            let mut s = format!("{}", tc.tool);
+            if let Some(f) = &tc.file {
+                s.push_str(&format!(" {}", f));
+            }
+            if let Some(c) = &tc.command {
+                s.push_str(&format!(" `{}`", truncate(c, 80)));
+            }
+            if let Some(err) = &tc.error {
+                s.push_str(&format!(" ⚠ {}", truncate(err, 80)));
+            }
+            ("tool", s)
+        }
+        EventKind::SelfReport {
+            current_action,
+            self_assessment,
+            ..
+        } => (
+            "report",
+            format!(
+                "{} | {}",
+                current_action,
+                self_assessment.clone().unwrap_or_default()
+            ),
+        ),
+        EventKind::AnomalySignal { rule, details } => (
+            "anomaly",
+            format!("{}: {}", rule, truncate(details, 120)),
+        ),
+        EventKind::InterventionApplied { decision_id } => (
+            "intervention",
+            format!("decision {}", decision_id),
+        ),
+        EventKind::CheckpointCreated { checkpoint_id } => (
+            "checkpoint",
+            format!("checkpoint {}", checkpoint_id.0),
+        ),
+        EventKind::ExecutorExited { exit_code, reason } => {
+            ("exit", format!("exit={} {}", exit_code, reason))
+        }
+    };
+    EventRow {
+        seq: e.seq.0 as i32,
+        timestamp: e.timestamp.format("%H:%M:%S").to_string().into(),
+        kind: kind.into(),
+        summary: summary.into(),
+        intent: e.executor_intent.unwrap_or_default().into(),
+    }
+}
+
+fn decision_to_row(d: polaris_core::Decision) -> DecisionRow {
+    DecisionRow {
+        applies_at: d.applies_at.0 as i32,
+        deviation: format!("{:?}", d.deviation).to_lowercase().into(),
+        level: format!("{:?}", d.level).to_lowercase().into(),
+        rationale: d.rationale.into(),
+        instruction: d.instruction.unwrap_or_default().into(),
+        confidence: d.confidence,
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        s.to_string()
+    } else {
+        let mut end = n;
+        while !s.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        format!("{}…", &s[..end])
+    }
+}
+
+fn locate_prompts() -> PathBuf {
+    if let Ok(env) = std::env::var("POLARIS_PROMPTS") {
+        return PathBuf::from(env);
+    }
+    if let Ok(p) = std::env::current_dir() {
+        let candidate = p.join("prompts");
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut anc = exe.as_path();
+        while let Some(parent) = anc.parent() {
+            let cand = parent.join("prompts");
+            if cand.is_dir() {
+                return cand;
+            }
+            anc = parent;
+        }
+    }
+    PathBuf::from("prompts")
+}
+
+// Silence unused warnings if some modules aren't reached
+#[allow(dead_code)]
+fn _unused(_: ExecutorStep, _: InterventionLevel, _: mpsc::Sender<()>) {}
