@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use polaris_core::{
@@ -75,6 +76,24 @@ pub struct Orchestrator {
     store: Arc<Store>,
     llm: Arc<dyn LlmClient>,
     config: OrchestratorConfig,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Lightweight handle returned to the UI / caller so external code can
+/// request cancellation. Cloneable; flips a shared atomic the orchestrator
+/// loop checks every step.
+#[derive(Clone, Default)]
+pub struct CancelHandle {
+    flag: Arc<AtomicBool>,
+}
+
+impl CancelHandle {
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
 }
 
 impl Orchestrator {
@@ -83,6 +102,13 @@ impl Orchestrator {
             store,
             llm,
             config,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle {
+            flag: self.cancel.clone(),
         }
     }
 
@@ -138,6 +164,10 @@ impl Orchestrator {
         let mut halt_reason: Option<&'static str> = None;
 
         loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                halt_reason = Some("user_cancelled");
+                break;
+            }
             if usage.exhausted(&self.config.budget) {
                 halt_reason = Some("budget_exhausted");
                 break;

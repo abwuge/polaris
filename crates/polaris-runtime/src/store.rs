@@ -278,6 +278,39 @@ impl Store {
         Ok(out)
     }
 
+    /// All events with seq strictly greater than `after`. Used by the UI to
+    /// poll for incremental updates without rescanning the whole stream.
+    pub async fn events_after(
+        &self,
+        task_id: TaskId,
+        after: EventSeq,
+    ) -> Result<Vec<Event>> {
+        let rows = sqlx::query(
+            "SELECT seq, timestamp, kind_json, executor_intent
+             FROM events WHERE task_id = ? AND seq > ?
+             ORDER BY seq ASC",
+        )
+        .bind(task_id.0.to_string())
+        .bind(after.0 as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let kind: EventKind = serde_json::from_str(r.get::<&str, _>("kind_json"))?;
+            let timestamp: DateTime<Utc> = DateTime::parse_from_rfc3339(r.get::<&str, _>("timestamp"))
+                .map_err(|e| StoreError::Invalid(e.to_string()))?
+                .with_timezone(&Utc);
+            out.push(Event {
+                seq: EventSeq(r.get::<i64, _>("seq") as u64),
+                task_id,
+                timestamp,
+                kind,
+                executor_intent: r.get("executor_intent"),
+            });
+        }
+        Ok(out)
+    }
+
     pub async fn truncate_events_after(
         &self,
         task_id: TaskId,
@@ -331,6 +364,30 @@ impl Store {
             instruction: r.get("instruction"),
             confidence: r.get("confidence"),
         }))
+    }
+
+    pub async fn list_decisions(&self, task_id: TaskId) -> Result<Vec<Decision>> {
+        let rows = sqlx::query(
+            "SELECT id, applies_at, deviation, level, rationale, instruction, confidence
+             FROM decisions WHERE task_id = ? ORDER BY applies_at ASC",
+        )
+        .bind(task_id.0.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(Decision {
+                id: DecisionId(parse_uuid(r.get("id"))?),
+                task_id,
+                applies_at: EventSeq(r.get::<i64, _>("applies_at") as u64),
+                deviation: parse_deviation(r.get("deviation"))?,
+                level: parse_intervention(r.get("level"))?,
+                rationale: r.get("rationale"),
+                instruction: r.get("instruction"),
+                confidence: r.get("confidence"),
+            });
+        }
+        Ok(out)
     }
 
     // ----- Checkpoints ------------------------------------------------------
