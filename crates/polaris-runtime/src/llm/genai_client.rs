@@ -1,30 +1,117 @@
-//! [`LlmClient`] backed by the [`genai`] crate.
+//! [`LlmClient`] backed by the [`genai`] crate, configured per provider.
+//!
+//! Multiple [`ProviderProfile`]s can co-exist; each role picks one by id,
+//! and the matching `GenaiClient` is built lazily. Custom endpoints and
+//! API keys flow through `ServiceTargetResolver` so any OpenAI-compatible
+//! gateway, self-hosted Ollama, vLLM, llama.cpp, OpenRouter, etc. just
+//! works.
 
 use async_trait::async_trait;
 use genai::Client;
+use genai::adapter::AdapterKind;
 use genai::chat::{ChatMessage, ChatOptions, ChatRequest};
+use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
+use genai::{ModelIden, ServiceTarget};
+
+use crate::settings::{Protocol, ProviderProfile, load_api_key};
 
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUsage};
 
 pub struct GenaiClient {
     inner: Client,
+    /// Optional override for the model name passed to genai. When set, the
+    /// caller's `LlmRequest::model` is replaced before dispatch (used so
+    /// the role's free-form model id can be remapped to whatever the
+    /// provider actually accepts).
+    forced_model: Option<String>,
 }
 
 impl GenaiClient {
     pub fn new() -> Self {
         Self {
             inner: Client::default(),
+            forced_model: None,
         }
     }
 
     pub fn with_client(client: Client) -> Self {
-        Self { inner: client }
+        Self {
+            inner: client,
+            forced_model: None,
+        }
+    }
+
+    /// Build a client wired to a [`ProviderProfile`]. Looks up the API key
+    /// in the OS keychain by the profile id.
+    pub fn from_profile(profile: &ProviderProfile) -> Result<Self, LlmError> {
+        let key = load_api_key(&profile.id)
+            .map_err(|e| LlmError::Provider(format!("keychain: {e}")))?
+            .unwrap_or_default();
+
+        let endpoint_owned: Option<String> = if profile.endpoint.trim().is_empty() {
+            None
+        } else {
+            // Endpoint::from_owned wants a path with trailing slash for some
+            // adapters; normalise here once.
+            let mut e = profile.endpoint.trim().to_string();
+            if !e.ends_with('/') {
+                e.push('/');
+            }
+            Some(e)
+        };
+
+        let adapter = adapter_for(profile.protocol);
+
+        let resolver_owned_endpoint = endpoint_owned.clone();
+        let resolver_key = key.clone();
+        let resolver = ServiceTargetResolver::from_resolver_fn(
+            move |target: ServiceTarget| -> Result<ServiceTarget, genai::resolver::Error> {
+                let model = ModelIden::new(adapter, target.model.model_name);
+                let endpoint = match &resolver_owned_endpoint {
+                    Some(e) => Endpoint::from_owned(e.clone()),
+                    None => target.endpoint,
+                };
+                let auth = if resolver_key.is_empty() {
+                    target.auth
+                } else {
+                    AuthData::from_single(resolver_key.clone())
+                };
+                Ok(ServiceTarget {
+                    endpoint,
+                    auth,
+                    model,
+                })
+            },
+        );
+
+        let client = Client::builder().with_service_target_resolver(resolver).build();
+
+        Ok(Self {
+            inner: client,
+            forced_model: None,
+        })
+    }
+
+    pub fn with_forced_model(mut self, model: String) -> Self {
+        self.forced_model = Some(model);
+        self
     }
 }
 
 impl Default for GenaiClient {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn adapter_for(p: Protocol) -> AdapterKind {
+    match p {
+        Protocol::Anthropic => AdapterKind::Anthropic,
+        Protocol::OpenAi => AdapterKind::OpenAI,
+        Protocol::Gemini => AdapterKind::Gemini,
+        Protocol::Ollama => AdapterKind::Ollama,
+        Protocol::Xai => AdapterKind::Xai,
+        Protocol::DeepSeek => AdapterKind::DeepSeek,
     }
 }
 
@@ -50,9 +137,10 @@ impl LlmClient for GenaiClient {
             options = options.with_max_tokens(max);
         }
 
+        let model = self.forced_model.as_deref().unwrap_or(request.model.0.as_str());
         let response = self
             .inner
-            .exec_chat(request.model.0.as_str(), chat_req, Some(&options))
+            .exec_chat(model, chat_req, Some(&options))
             .await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
 

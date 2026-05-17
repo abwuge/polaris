@@ -25,3 +25,4 @@ git2 = { version = "0.19", default-features = false }
 regex = "1.10"
 tempfile = "3.10"
 which = "6.0"
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service"] }

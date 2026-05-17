@@ -31,7 +31,7 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 
 #[derive(Clone)]
 pub struct Store {
-    pool: Pool<Sqlite>,
+    pub(crate) pool: Pool<Sqlite>,
 }
 
 impl Store {
@@ -50,6 +50,7 @@ impl Store {
 
         let store = Self { pool };
         store.migrate().await?;
+        store.settings_migrate().await?;
         Ok(store)
     }
 
@@ -105,6 +106,14 @@ impl Store {
                 kind TEXT NOT NULL,
                 note TEXT,
                 created_at TEXT NOT NULL
+            )",
+            "CREATE TABLE IF NOT EXISTS task_progress (
+                task_id TEXT PRIMARY KEY,
+                steps INTEGER NOT NULL,
+                tokens_used INTEGER NOT NULL,
+                wall_clock_secs INTEGER NOT NULL,
+                pct_used INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
             )",
             "CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq)",
             "CREATE INDEX IF NOT EXISTS idx_decisions_task ON decisions(task_id)",
@@ -449,6 +458,52 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn put_progress(
+        &self,
+        task_id: TaskId,
+        steps: u64,
+        tokens_used: u64,
+        wall_clock_secs: u64,
+        pct_used: u8,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO task_progress(task_id, steps, tokens_used, wall_clock_secs, pct_used, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(task_id) DO UPDATE SET
+               steps = excluded.steps,
+               tokens_used = excluded.tokens_used,
+               wall_clock_secs = excluded.wall_clock_secs,
+               pct_used = excluded.pct_used,
+               updated_at = excluded.updated_at",
+        )
+        .bind(task_id.0.to_string())
+        .bind(steps as i64)
+        .bind(tokens_used as i64)
+        .bind(wall_clock_secs as i64)
+        .bind(pct_used as i64)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_progress(&self, task_id: TaskId) -> Result<Option<(u64, u64, u64, u8)>> {
+        let row = sqlx::query(
+            "SELECT steps, tokens_used, wall_clock_secs, pct_used
+             FROM task_progress WHERE task_id = ?",
+        )
+        .bind(task_id.0.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(r) = row else { return Ok(None) };
+        Ok(Some((
+            r.get::<i64, _>("steps") as u64,
+            r.get::<i64, _>("tokens_used") as u64,
+            r.get::<i64, _>("wall_clock_secs") as u64,
+            r.get::<i64, _>("pct_used") as u8,
+        )))
     }
 }
 

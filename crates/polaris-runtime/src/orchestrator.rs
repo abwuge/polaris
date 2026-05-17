@@ -16,6 +16,7 @@ use polaris_core::{
     Budget, BudgetUsage, Checkpoint, CheckpointId, DefinitionOfDone, EventKind, Goal, GoalId,
     InterventionLevel, TaskId, TaskState, TaskStatus,
 };
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::executor::Executor;
@@ -47,7 +48,12 @@ pub enum OrchestratorError {
 
 pub type Result<T> = std::result::Result<T, OrchestratorError>;
 
-#[derive(Debug, Clone)]
+/// Per-role LLM bundle. Roles can use different providers/models entirely.
+pub struct RoleClient {
+    pub client: Arc<dyn LlmClient>,
+    pub model: ModelId,
+}
+
 pub struct OrchestratorConfig {
     pub workspace: PathBuf,
     pub budget: Budget,
@@ -55,10 +61,20 @@ pub struct OrchestratorConfig {
     pub supervisor_every_n_steps: u64,
     pub checkpoint_every_n_steps: u64,
     pub supervisor_prompt: PathBuf,
-    pub supervisor_model: ModelId,
-    pub executor_model: ModelId,
-    pub qa_model: ModelId,
+
+    pub executor: RoleClient,
+    pub supervisor: RoleClient,
+    pub qa: RoleClient,
+
     pub sandbox: SandboxConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgressSnapshot {
+    pub steps: u64,
+    pub tokens_used: u64,
+    pub wall_clock_secs: u64,
+    pub pct_used: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -74,14 +90,10 @@ pub struct RunReport {
 
 pub struct Orchestrator {
     store: Arc<Store>,
-    llm: Arc<dyn LlmClient>,
     config: OrchestratorConfig,
     cancel: Arc<AtomicBool>,
 }
 
-/// Lightweight handle returned to the UI / caller so external code can
-/// request cancellation. Cloneable; flips a shared atomic the orchestrator
-/// loop checks every step.
 #[derive(Clone, Default)]
 pub struct CancelHandle {
     flag: Arc<AtomicBool>,
@@ -97,10 +109,9 @@ impl CancelHandle {
 }
 
 impl Orchestrator {
-    pub fn new(store: Arc<Store>, llm: Arc<dyn LlmClient>, config: OrchestratorConfig) -> Self {
+    pub fn new(store: Arc<Store>, config: OrchestratorConfig) -> Self {
         Self {
             store,
-            llm,
             config,
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -131,21 +142,27 @@ impl Orchestrator {
         self.store
             .put_task(&task, &self.config.workspace.display().to_string())
             .await?;
+        self.store
+            .put_progress(task_id, 0, 0, 0, 0)
+            .await?;
 
         let git = GitOps::new(&self.config.workspace);
         git.init_or_open_branch(&branch)?;
 
         let sandbox = Sandbox::new(self.config.sandbox.clone());
         let supervisor = Supervisor::new(
-            self.llm.clone(),
+            self.config.supervisor.client.clone(),
             self.config.supervisor_prompt.clone(),
-            self.config.supervisor_model.clone(),
+            self.config.supervisor.model.clone(),
         );
-        let qa = QualityGate::new(self.llm.clone(), self.config.qa_model.clone());
+        let qa = QualityGate::new(
+            self.config.qa.client.clone(),
+            self.config.qa.model.clone(),
+        );
 
         let mut executor = Executor::new(
-            self.llm.clone(),
-            self.config.executor_model.clone(),
+            self.config.executor.client.clone(),
+            self.config.executor.model.clone(),
             sandbox,
             goal_text.clone(),
             dod.criteria.clone(),
@@ -181,6 +198,8 @@ impl Orchestrator {
                     break;
                 }
             };
+            let exec_usage = executor.take_usage();
+            usage.tokens_used += exec_usage.total() as u64;
 
             let emit = telemetry.ingest_line(&line)?;
             for ev in &emit.events {
@@ -191,6 +210,7 @@ impl Orchestrator {
             usage.wall_clock_secs = started.elapsed().as_secs();
             steps_since_checkpoint += 1;
             steps_since_supervisor += 1;
+            self.publish_progress(task_id, &usage).await;
 
             // Check for executor "done"
             for ev in &emit.events {
@@ -228,7 +248,9 @@ impl Orchestrator {
                     .evaluate(task_id, &goal, &recent, last_decision.as_ref())
                     .await
                 {
-                    Ok(decision) => {
+                    Ok((decision, sup_usage)) => {
+                        usage.tokens_used += sup_usage.total() as u64;
+                        self.publish_progress(task_id, &usage).await;
                         self.store.put_decision(&decision).await?;
                         info!(
                             level = ?decision.level,
@@ -281,10 +303,11 @@ impl Orchestrator {
                 };
                 (s, Some(outcome))
             }
-            (None, Some(_)) => (TaskStatus::Halted, None),
-            (None, None) => (TaskStatus::Halted, None),
+            (None, Some("user_cancelled")) => (TaskStatus::Aborted, None),
+            (None, _) => (TaskStatus::Halted, None),
         };
         self.store.set_task_status(task_id, status).await?;
+        self.publish_progress(task_id, &usage).await;
 
         Ok(RunReport {
             task_id,
@@ -295,6 +318,23 @@ impl Orchestrator {
             qa: qa_outcome,
             final_sha,
         })
+    }
+
+    async fn publish_progress(&self, task_id: TaskId, usage: &BudgetUsage) {
+        let pct = usage.pct_of(&self.config.budget);
+        if let Err(e) = self
+            .store
+            .put_progress(
+                task_id,
+                usage.steps,
+                usage.tokens_used,
+                usage.wall_clock_secs,
+                pct,
+            )
+            .await
+        {
+            warn!("progress publish failed: {e}");
+        }
     }
 }
 

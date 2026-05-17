@@ -13,7 +13,7 @@ use polaris_core::{
 };
 use serde::Deserialize;
 
-use crate::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role};
+use crate::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role, TokenUsage};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SupervisorError {
@@ -55,15 +55,16 @@ impl Supervisor {
         self
     }
 
-    /// Run one supervision cycle. Returns a [`Decision`] anchored to
-    /// `applies_at` (the latest event seq the supervisor saw).
+    /// Run one supervision cycle. Returns the [`Decision`] anchored to
+    /// `applies_at` (the latest event seq the supervisor saw) and the
+    /// token usage of this cycle.
     pub async fn evaluate(
         &self,
         task_id: TaskId,
         goal: &Goal,
         recent: &[Event],
         last_decision: Option<&Decision>,
-    ) -> Result<Decision> {
+    ) -> Result<(Decision, TokenUsage)> {
         let template = load_prompt(&self.template_path)?;
         let applies_at = recent
             .last()
@@ -84,19 +85,23 @@ impl Supervisor {
         };
 
         let response = self.client.complete(request).await?;
+        let usage = response.usage;
         let parsed = parse_decision(&response.text)
             .map_err(|e| SupervisorError::Parse(e, response.text.clone()))?;
 
-        Ok(Decision {
-            id: DecisionId::new(),
-            task_id,
-            applies_at,
-            deviation: parsed.deviation,
-            level: parsed.level,
-            rationale: parsed.rationale,
-            instruction: parsed.instruction,
-            confidence: parsed.confidence,
-        })
+        Ok((
+            Decision {
+                id: DecisionId::new(),
+                task_id,
+                applies_at,
+                deviation: parsed.deviation,
+                level: parsed.level,
+                rationale: parsed.rationale,
+                instruction: parsed.instruction,
+                confidence: parsed.confidence,
+            },
+            usage,
+        ))
     }
 }
 

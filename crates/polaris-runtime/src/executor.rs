@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role};
+use crate::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role, TokenUsage};
 use crate::sandbox::{ExecOutput, Sandbox, SandboxError};
 
 const EXECUTOR_SYSTEM: &str = include_str!("../../../prompts/executor.md");
@@ -69,6 +69,8 @@ pub struct Executor {
     pending_intervention: Option<String>,
     goal_text: String,
     dod: Vec<String>,
+    /// Token usage accumulated since `take_usage` was last called.
+    pending_usage: TokenUsage,
 }
 
 #[derive(Debug, Clone)]
@@ -93,11 +95,18 @@ impl Executor {
             pending_intervention: None,
             goal_text,
             dod,
+            pending_usage: TokenUsage::default(),
         }
     }
 
     pub fn workspace(&self) -> PathBuf {
         self.sandbox.workspace().to_path_buf()
+    }
+
+    /// Drains accumulated token usage. Caller is expected to add this to the
+    /// orchestrator-level budget on every step.
+    pub fn take_usage(&mut self) -> TokenUsage {
+        std::mem::take(&mut self.pending_usage)
     }
 
     /// Inject a Supervisor-issued correction into the next prompt.
@@ -123,6 +132,10 @@ impl Executor {
         };
 
         let response = self.client.complete(request).await?;
+        self.pending_usage.input_tokens =
+            self.pending_usage.input_tokens.saturating_add(response.usage.input_tokens);
+        self.pending_usage.output_tokens =
+            self.pending_usage.output_tokens.saturating_add(response.usage.output_tokens);
         self.pending_intervention = None;
 
         let step = parse_step(&response.text)
