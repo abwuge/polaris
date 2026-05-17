@@ -1,0 +1,463 @@
+//! SQLite-backed persistence for goals, events, decisions, checkpoints.
+//!
+//! Single source of truth for crash recovery: every state change is committed
+//! before the runtime acts on it. On restart we replay from the event log.
+
+use std::path::Path;
+use std::str::FromStr;
+
+use chrono::{DateTime, Utc};
+use polaris_core::{
+    Checkpoint, CheckpointId, Decision, DecisionId, DeviationLevel, Event, EventKind, EventSeq,
+    Goal, GoalId, InterventionLevel, TaskId, TaskState, TaskStatus,
+};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{Pool, Row, Sqlite};
+use uuid::Uuid;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sql(#[from] sqlx::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid state: {0}")]
+    Invalid(String),
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Clone)]
+pub struct Store {
+    pool: Pool<Sqlite>,
+}
+
+impl Store {
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let opts = SqliteConnectOptions::from_str(&format!(
+            "sqlite://{}",
+            path.as_ref().display()
+        ))?
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(opts)
+            .await?;
+
+        let store = Self { pool };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    async fn migrate(&self) -> Result<()> {
+        let stmts = [
+            "CREATE TABLE IF NOT EXISTS goals (
+                id TEXT PRIMARY KEY,
+                text TEXT NOT NULL,
+                dod_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )",
+            "CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                goal_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                branch TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (goal_id) REFERENCES goals(id)
+            )",
+            "CREATE TABLE IF NOT EXISTS events (
+                task_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                timestamp TEXT NOT NULL,
+                kind_json TEXT NOT NULL,
+                executor_intent TEXT,
+                PRIMARY KEY (task_id, seq)
+            )",
+            "CREATE TABLE IF NOT EXISTS decisions (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                applies_at INTEGER NOT NULL,
+                deviation TEXT NOT NULL,
+                level TEXT NOT NULL,
+                rationale TEXT NOT NULL,
+                instruction TEXT,
+                confidence REAL NOT NULL,
+                created_at TEXT NOT NULL
+            )",
+            "CREATE TABLE IF NOT EXISTS checkpoints (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                git_sha TEXT NOT NULL,
+                event_seq INTEGER NOT NULL,
+                completed_goals_json TEXT NOT NULL,
+                note TEXT
+            )",
+            "CREATE TABLE IF NOT EXISTS feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                note TEXT,
+                created_at TEXT NOT NULL
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq)",
+            "CREATE INDEX IF NOT EXISTS idx_decisions_task ON decisions(task_id)",
+            "CREATE INDEX IF NOT EXISTS idx_checkpoints_task ON checkpoints(task_id, event_seq)",
+        ];
+        for s in stmts {
+            sqlx::query(s).execute(&self.pool).await?;
+        }
+        Ok(())
+    }
+
+    // ----- Goal -------------------------------------------------------------
+
+    pub async fn put_goal(&self, goal: &Goal) -> Result<()> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO goals(id, text, dod_json, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(goal.id.0.to_string())
+        .bind(&goal.text)
+        .bind(serde_json::to_string(&goal.dod)?)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_goal(&self, id: GoalId) -> Result<Goal> {
+        let row = sqlx::query("SELECT id, text, dod_json FROM goals WHERE id = ?")
+            .bind(id.0.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("goal {id:?}")))?;
+        Ok(Goal {
+            id,
+            text: row.get("text"),
+            dod: serde_json::from_str(row.get::<&str, _>("dod_json"))?,
+        })
+    }
+
+    // ----- Task -------------------------------------------------------------
+
+    pub async fn put_task(
+        &self,
+        task: &TaskState,
+        workspace: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO tasks(id, goal_id, status, branch, workspace, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               branch = excluded.branch,
+               workspace = excluded.workspace,
+               updated_at = excluded.updated_at",
+        )
+        .bind(task.id.0.to_string())
+        .bind(task.goal_id.0.to_string())
+        .bind(task_status_str(task.status))
+        .bind(&task.branch)
+        .bind(workspace)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_task_status(&self, id: TaskId, status: TaskStatus) -> Result<()> {
+        sqlx::query("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?")
+            .bind(task_status_str(status))
+            .bind(Utc::now().to_rfc3339())
+            .bind(id.0.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_task(&self, id: TaskId) -> Result<(TaskState, String)> {
+        let row = sqlx::query(
+            "SELECT goal_id, status, branch, workspace FROM tasks WHERE id = ?",
+        )
+        .bind(id.0.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("task {id}")))?;
+
+        let task = TaskState {
+            id,
+            goal_id: GoalId(parse_uuid(row.get("goal_id"))?),
+            status: parse_task_status(row.get("status"))?,
+            branch: row.get("branch"),
+        };
+        Ok((task, row.get("workspace")))
+    }
+
+    pub async fn list_tasks(&self) -> Result<Vec<(TaskState, String)>> {
+        let rows = sqlx::query(
+            "SELECT id, goal_id, status, branch, workspace FROM tasks ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let task = TaskState {
+                id: TaskId(parse_uuid(r.get("id"))?),
+                goal_id: GoalId(parse_uuid(r.get("goal_id"))?),
+                status: parse_task_status(r.get("status"))?,
+                branch: r.get("branch"),
+            };
+            out.push((task, r.get("workspace")));
+        }
+        Ok(out)
+    }
+
+    // ----- Events -----------------------------------------------------------
+
+    pub async fn append_event(&self, event: &Event) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO events(task_id, seq, timestamp, kind_json, executor_intent)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(event.task_id.0.to_string())
+        .bind(event.seq.0 as i64)
+        .bind(event.timestamp.to_rfc3339())
+        .bind(serde_json::to_string(&event.kind)?)
+        .bind(event.executor_intent.as_deref())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn last_event_seq(&self, task_id: TaskId) -> Result<EventSeq> {
+        let row = sqlx::query("SELECT MAX(seq) AS s FROM events WHERE task_id = ?")
+            .bind(task_id.0.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+        let s: Option<i64> = row.try_get("s").unwrap_or(None);
+        Ok(EventSeq(s.unwrap_or(0) as u64))
+    }
+
+    pub async fn recent_events(
+        &self,
+        task_id: TaskId,
+        limit: u32,
+    ) -> Result<Vec<Event>> {
+        let rows = sqlx::query(
+            "SELECT seq, timestamp, kind_json, executor_intent
+             FROM events WHERE task_id = ?
+             ORDER BY seq DESC LIMIT ?",
+        )
+        .bind(task_id.0.to_string())
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let kind: EventKind = serde_json::from_str(r.get::<&str, _>("kind_json"))?;
+            let timestamp: DateTime<Utc> = DateTime::parse_from_rfc3339(r.get::<&str, _>("timestamp"))
+                .map_err(|e| StoreError::Invalid(e.to_string()))?
+                .with_timezone(&Utc);
+            out.push(Event {
+                seq: EventSeq(r.get::<i64, _>("seq") as u64),
+                task_id,
+                timestamp,
+                kind,
+                executor_intent: r.get("executor_intent"),
+            });
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub async fn truncate_events_after(
+        &self,
+        task_id: TaskId,
+        seq: EventSeq,
+    ) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM events WHERE task_id = ? AND seq > ?")
+            .bind(task_id.0.to_string())
+            .bind(seq.0 as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    // ----- Decisions --------------------------------------------------------
+
+    pub async fn put_decision(&self, d: &Decision) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO decisions(id, task_id, applies_at, deviation, level, rationale, instruction, confidence, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(d.id.0.to_string())
+        .bind(d.task_id.0.to_string())
+        .bind(d.applies_at.0 as i64)
+        .bind(deviation_str(d.deviation))
+        .bind(intervention_str(d.level))
+        .bind(&d.rationale)
+        .bind(d.instruction.as_deref())
+        .bind(d.confidence)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn last_decision(&self, task_id: TaskId) -> Result<Option<Decision>> {
+        let row = sqlx::query(
+            "SELECT id, applies_at, deviation, level, rationale, instruction, confidence
+             FROM decisions WHERE task_id = ? ORDER BY applies_at DESC LIMIT 1",
+        )
+        .bind(task_id.0.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(r) = row else { return Ok(None) };
+        Ok(Some(Decision {
+            id: DecisionId(parse_uuid(r.get("id"))?),
+            task_id,
+            applies_at: EventSeq(r.get::<i64, _>("applies_at") as u64),
+            deviation: parse_deviation(r.get("deviation"))?,
+            level: parse_intervention(r.get("level"))?,
+            rationale: r.get("rationale"),
+            instruction: r.get("instruction"),
+            confidence: r.get("confidence"),
+        }))
+    }
+
+    // ----- Checkpoints ------------------------------------------------------
+
+    pub async fn put_checkpoint(&self, c: &Checkpoint) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO checkpoints(id, task_id, created_at, git_sha, event_seq, completed_goals_json, note)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(c.id.0.to_string())
+        .bind(c.task_id.0.to_string())
+        .bind(c.created_at.to_rfc3339())
+        .bind(&c.git_sha)
+        .bind(c.event_seq.0 as i64)
+        .bind(serde_json::to_string(&c.completed_goals)?)
+        .bind(c.note.as_deref())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn last_checkpoint(&self, task_id: TaskId) -> Result<Option<Checkpoint>> {
+        let row = sqlx::query(
+            "SELECT id, created_at, git_sha, event_seq, completed_goals_json, note
+             FROM checkpoints WHERE task_id = ? ORDER BY event_seq DESC LIMIT 1",
+        )
+        .bind(task_id.0.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(r) = row else { return Ok(None) };
+        Ok(Some(Checkpoint {
+            id: CheckpointId(parse_uuid(r.get("id"))?),
+            task_id,
+            created_at: DateTime::parse_from_rfc3339(r.get::<&str, _>("created_at"))
+                .map_err(|e| StoreError::Invalid(e.to_string()))?
+                .with_timezone(&Utc),
+            git_sha: r.get("git_sha"),
+            event_seq: EventSeq(r.get::<i64, _>("event_seq") as u64),
+            completed_goals: serde_json::from_str(r.get::<&str, _>("completed_goals_json"))?,
+            note: r.get("note"),
+        }))
+    }
+
+    // ----- Feedback ---------------------------------------------------------
+
+    pub async fn put_feedback(
+        &self,
+        task_id: TaskId,
+        kind: &str,
+        note: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO feedback(task_id, kind, note, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(task_id.0.to_string())
+        .bind(kind)
+        .bind(note)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+// ---------- helpers ---------------------------------------------------------
+
+fn parse_uuid(s: &str) -> Result<Uuid> {
+    Uuid::parse_str(s).map_err(|e| StoreError::Invalid(e.to_string()))
+}
+
+fn task_status_str(s: TaskStatus) -> &'static str {
+    match s {
+        TaskStatus::Pending => "pending",
+        TaskStatus::Running => "running",
+        TaskStatus::Halted => "halted",
+        TaskStatus::Succeeded => "succeeded",
+        TaskStatus::Failed => "failed",
+        TaskStatus::Aborted => "aborted",
+    }
+}
+
+fn parse_task_status(s: &str) -> Result<TaskStatus> {
+    Ok(match s {
+        "pending" => TaskStatus::Pending,
+        "running" => TaskStatus::Running,
+        "halted" => TaskStatus::Halted,
+        "succeeded" => TaskStatus::Succeeded,
+        "failed" => TaskStatus::Failed,
+        "aborted" => TaskStatus::Aborted,
+        other => return Err(StoreError::Invalid(format!("unknown task status: {other}"))),
+    })
+}
+
+fn deviation_str(d: DeviationLevel) -> &'static str {
+    match d {
+        DeviationLevel::None => "none",
+        DeviationLevel::Slight => "slight",
+        DeviationLevel::Moderate => "moderate",
+        DeviationLevel::Severe => "severe",
+    }
+}
+
+fn parse_deviation(s: &str) -> Result<DeviationLevel> {
+    Ok(match s {
+        "none" => DeviationLevel::None,
+        "slight" => DeviationLevel::Slight,
+        "moderate" => DeviationLevel::Moderate,
+        "severe" => DeviationLevel::Severe,
+        other => return Err(StoreError::Invalid(format!("unknown deviation: {other}"))),
+    })
+}
+
+fn intervention_str(i: InterventionLevel) -> &'static str {
+    match i {
+        InterventionLevel::Allow => "allow",
+        InterventionLevel::Remind => "remind",
+        InterventionLevel::Correct => "correct",
+        InterventionLevel::Terminate => "terminate",
+    }
+}
+
+fn parse_intervention(s: &str) -> Result<InterventionLevel> {
+    Ok(match s {
+        "allow" => InterventionLevel::Allow,
+        "remind" => InterventionLevel::Remind,
+        "correct" => InterventionLevel::Correct,
+        "terminate" => InterventionLevel::Terminate,
+        other => return Err(StoreError::Invalid(format!("unknown intervention: {other}"))),
+    })
+}
