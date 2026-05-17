@@ -157,7 +157,6 @@ pub fn spawn_task_tailer(
                         // One last sweep of late events.
                         if let Ok(evs) = store.events_after(task_id, last_event).await {
                             for ev in evs {
-                                last_event = ev.seq;
                                 channel.send(TaskScopedEvent::Event(ev));
                             }
                         }

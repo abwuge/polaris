@@ -806,12 +806,11 @@ fn push_viewport_size(ui: &MainWindow) {
 
     // Width unchanged + height changed = address bar / keyboard / browser
     // chrome. The breakpoint depends only on width, and a height-only
-    // change just rebuilds the same layout slightly shorter — reset the
-    // height tracker but DON'T re-layout to avoid disturbing the focused
-    // input or causing scroll jumps.
+    // change just rebuilds the same layout slightly shorter — silently
+    // update viewport-height for our own bookkeeping but do NOT re-layout
+    // (avoids disturbing focused content / scroll position).
     if width_delta < 24.0 {
         ui.set_viewport_height(h);
-        ui.window().set_size(LogicalSize::new(cur_w, h));
         return;
     }
 
