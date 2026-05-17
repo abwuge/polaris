@@ -21,6 +21,7 @@ chrono.workspace = true
 uuid.workspace = true
 
 slint = "1.8"
+rfd = "0.15"
 
 [build-dependencies]
 slint-build = "1.8"
