@@ -7,6 +7,7 @@ pub mod checkpoint;
 pub mod decision;
 pub mod event;
 pub mod goal;
+pub mod settings;
 pub mod task;
 
 pub use budget::{Budget, BudgetUsage};
@@ -14,4 +15,5 @@ pub use checkpoint::{Checkpoint, CheckpointId};
 pub use decision::{Decision, DecisionId, DeviationLevel, InterventionLevel};
 pub use event::{Event, EventKind, EventSeq, ToolCall};
 pub use goal::{DefinitionOfDone, Goal, GoalId};
+pub use settings::{AppSettings, Protocol, ProviderProfile, RoleSettings, SandboxSettings};
 pub use task::{TaskId, TaskState, TaskStatus};

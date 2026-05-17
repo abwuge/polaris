@@ -1,137 +1,13 @@
-//! Provider profile settings.
+//! Provider profile storage and OS keychain plumbing.
 //!
-//! Each profile = (id, display name, protocol, endpoint, model id, api key).
-//! Multiple profiles can coexist; each role (executor / supervisor / qa) picks
-//! one by id. API keys live in the OS keychain via `keyring`; everything else
-//! lives in SQLite so the UI can render the list without touching secrets.
+//! Pure types live in `polaris_core::settings`. This module wires Store
+//! impls (SQLite) and the keychain access via `keyring`.
 
-use serde::{Deserialize, Serialize};
+pub use polaris_core::{AppSettings, Protocol, ProviderProfile, RoleSettings, SandboxSettings};
+
 use sqlx::Row;
 
 use crate::store::{Result, Store, StoreError};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Protocol {
-    /// Anthropic Messages API.
-    Anthropic,
-    /// OpenAI Chat Completions API. This is the umbrella for the many
-    /// OpenAI-compatible gateways (OpenRouter, Together, Fireworks, Groq,
-    /// vLLM, llama.cpp, LiteLLM, etc).
-    OpenAi,
-    /// Google Gemini API.
-    Gemini,
-    /// Local Ollama server.
-    Ollama,
-    /// xAI Grok.
-    Xai,
-    /// DeepSeek.
-    DeepSeek,
-}
-
-impl Protocol {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Protocol::Anthropic => "anthropic",
-            Protocol::OpenAi => "openai",
-            Protocol::Gemini => "gemini",
-            Protocol::Ollama => "ollama",
-            Protocol::Xai => "xai",
-            Protocol::DeepSeek => "deepseek",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "anthropic" => Protocol::Anthropic,
-            "openai" => Protocol::OpenAi,
-            "gemini" => Protocol::Gemini,
-            "ollama" => Protocol::Ollama,
-            "xai" => Protocol::Xai,
-            "deepseek" => Protocol::DeepSeek,
-            _ => return None,
-        })
-    }
-
-    pub fn all() -> &'static [Protocol] {
-        &[
-            Protocol::Anthropic,
-            Protocol::OpenAi,
-            Protocol::Gemini,
-            Protocol::Ollama,
-            Protocol::Xai,
-            Protocol::DeepSeek,
-        ]
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProviderProfile {
-    pub id: String,
-    pub name: String,
-    pub protocol: Protocol,
-    /// Empty string = use protocol default endpoint.
-    pub endpoint: String,
-    /// Default model identifier for this provider, used when the role
-    /// settings don't override.
-    pub default_model: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RoleSettings {
-    /// Provider profile id chosen for this role. Empty = no provider set.
-    pub profile_id: String,
-    /// Optional model override; empty = use the provider's default.
-    pub model_override: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SandboxSettings {
-    /// "local" or "docker"
-    pub kind: String,
-    pub docker_image: String,
-    pub docker_memory_mb: u64,
-    pub docker_cpus: f32,
-}
-
-impl Default for SandboxSettings {
-    fn default() -> Self {
-        Self {
-            kind: "local".to_string(),
-            docker_image: "alpine:3.20".to_string(),
-            docker_memory_mb: 4096,
-            docker_cpus: 2.0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AppSettings {
-    pub executor: RoleSettings,
-    pub supervisor: RoleSettings,
-    pub qa: RoleSettings,
-    pub default_workspace: String,
-    pub default_max_steps: u64,
-    pub default_supervise_every: u64,
-    pub default_checkpoint_every: u64,
-    #[serde(default)]
-    pub sandbox: SandboxSettings,
-}
-
-impl AppSettings {
-    pub fn defaults() -> Self {
-        Self {
-            executor: RoleSettings::default(),
-            supervisor: RoleSettings::default(),
-            qa: RoleSettings::default(),
-            default_workspace: String::new(),
-            default_max_steps: 30,
-            default_supervise_every: 5,
-            default_checkpoint_every: 5,
-            sandbox: SandboxSettings::default(),
-        }
-    }
-}
 
 const KEYRING_SERVICE: &str = "polaris.api_key";
 
@@ -226,8 +102,6 @@ impl Store {
             .bind(id)
             .execute(&self.pool)
             .await?;
-        // Also remove the key from the keychain. Errors are tolerated — the
-        // entry may not exist (e.g. user wiped it manually).
         let _ = wipe_api_key(id);
         Ok(())
     }
