@@ -37,5 +37,6 @@ uuid = { version = "1.10", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+strip = "debuginfo"
