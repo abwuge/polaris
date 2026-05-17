@@ -7,13 +7,15 @@
   <!--
     polaris-server replaces __POLARIS_TOKEN__, __POLARIS_SERVER_ID__,
     __POLARIS_PROTOCOL_VERSION__ and __V__ inline so a single round-trip
-    delivers HTML + token + cache-bust key. The two preload tags below
-    let the browser kick off wasm and JS fetches in parallel with HTML
-    parsing — without them the script tag is the gate and adds an extra
-    RTT serially.
+    delivers HTML + token + cache-bust key.
+
+    Earlier we tried <link rel="preload" as="fetch" crossorigin> for the
+    wasm and <link rel="modulepreload"> for the JS. On iOS Safari over a
+    slow ZeroTier link this caused the loader to take 60–100s to appear:
+    the preload taps a connection that the explicit fetch() doesn't
+    deduplicate against, so two competing transfers fight for bandwidth.
+    Better to let the script fetch on its own with no head-of-line race.
   -->
-  <link rel="preload" href="/pkg/polaris_web_bg.wasm?v=__V__" as="fetch" type="application/wasm" crossorigin>
-  <link rel="modulepreload" href="/pkg/polaris_web.js?v=__V__">
   <style>
     html, body {
       margin: 0;
@@ -102,27 +104,36 @@
     <div class="bar"><div class="fill indeterminate" id="fill"></div></div>
     <div class="label" id="label">Loading…</div>
   </div>
+  <script>
+    // Force a synchronous paint pass before the module script runs.
+    // On slow iOS Safari connections we observed the loader not appearing
+    // for tens of seconds; the cause was the parser holding paint until
+    // module scripts fetched. Touching layout via offsetHeight forces the
+    // already-parsed loader into the rendered tree.
+    document.getElementById('loader').offsetHeight;
+  </script>
   <script type="module">
     const v = "__V__";
-    const init = (await import(`./pkg/polaris_web.js?v=${v}`)).default;
-
     const fill = document.getElementById('fill');
     const label = document.getElementById('label');
     const loader = document.getElementById('loader');
 
     function setProgress(loaded, total) {
       fill.classList.remove('indeterminate');
-      const pct = total ? (loaded / total) * 100 : 0;
+      // total here is compressed Content-Length; received is the
+      // decompressed stream when content-encoding=br/gzip. Cap pct at 100
+      // so the bar doesn't shoot past full.
+      const pct = total ? Math.min(100, (loaded / total) * 100) : 0;
       fill.style.width = pct.toFixed(1) + '%';
       const mb = (n) => (n / (1024 * 1024)).toFixed(1);
       label.textContent = total
-        ? `${mb(loaded)} / ${mb(total)} MB`
+        ? `${mb(loaded)} MB`
         : `${mb(loaded)} MB`;
     }
 
-    async function fetchWasmWithProgress() {
-      // Same URL as the <link rel=preload> so the browser dedupes —
-      // the connection is reused and the body may already be in flight.
+    // Stream the wasm so we can paint a progress bar. We do not use
+    // <link rel=preload> — see header comment.
+    async function fetchWasmBytes() {
       const resp = await fetch(`./pkg/polaris_web_bg.wasm?v=${v}`, {
         cache: 'force-cache',
       });
@@ -131,30 +142,33 @@
       const reader = resp.body.getReader();
       const chunks = [];
       let received = 0;
+      let lastUpdate = 0;
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         chunks.push(value);
         received += value.byteLength;
-        setProgress(received, total);
+        // Throttle paint to ~30fps so we don't overwhelm the main thread.
+        const now = performance.now();
+        if (now - lastUpdate > 33) {
+          lastUpdate = now;
+          setProgress(received, total);
+        }
       }
-      const blob = new Blob(chunks);
-      return await blob.arrayBuffer();
+      setProgress(received, total);
+      return new Blob(chunks).arrayBuffer();
     }
 
     try {
-      let initArg;
-      if (typeof window.fetch === 'function' && window.ReadableStream) {
-        try {
-          const buf = await fetchWasmWithProgress();
-          initArg = { module_or_path: new Uint8Array(buf) };
-          label.textContent = 'Initializing…';
-          fill.style.width = '100%';
-        } catch (e) {
-          console.warn('streaming wasm fetch failed, falling back', e);
-        }
-      }
-      await init(initArg);
+      // Kick off wasm fetch FIRST so the network is busy while the JS
+      // module is loaded.
+      const wasmBytes = fetchWasmBytes();
+      const init = (await import(`./pkg/polaris_web.js?v=${v}`)).default;
+      const buf = await wasmBytes;
+      label.textContent = 'Initializing…';
+      fill.classList.remove('indeterminate');
+      fill.style.width = '100%';
+      await init({ module_or_path: new Uint8Array(buf) });
     } catch (err) {
       const s = String(err);
       if (s.includes('Using exceptions for control flow')) {
