@@ -1,0 +1,17 @@
+//! Polaris core types.
+//!
+//! Stable, no-LLM data structures shared by every crate.
+
+pub mod budget;
+pub mod checkpoint;
+pub mod decision;
+pub mod event;
+pub mod goal;
+pub mod task;
+
+pub use budget::{Budget, BudgetUsage};
+pub use checkpoint::{Checkpoint, CheckpointId};
+pub use decision::{Decision, DecisionId, DeviationLevel, InterventionLevel};
+pub use event::{Event, EventKind, EventSeq, ToolCall};
+pub use goal::{DefinitionOfDone, Goal, GoalId};
+pub use task::{TaskId, TaskState, TaskStatus};
