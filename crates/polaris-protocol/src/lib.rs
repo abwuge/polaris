@@ -1,0 +1,262 @@
+//! Wire protocol shared by `polaris-server` and `polaris-client`.
+//!
+//! Pure serde — no tokio, no axum. Compiles to wasm.
+
+use std::path::PathBuf;
+
+use polaris_core::{
+    AppSettings, Decision, DefinitionOfDone, Event, EventSeq, ProviderProfile, TaskId, TaskStatus,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const PROTOCOL_VERSION: &str = "0.2";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    DesktopNative,
+    Web,
+    Cli,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Frame<T> {
+    pub seq: u64,
+    pub correlation: Option<u64>,
+    pub payload: T,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Command {
+    // ---- Auth ----
+    Hello {
+        token: String,
+        client_id: Uuid,
+        client_kind: ClientKind,
+        protocol_version: String,
+    },
+
+    // ---- Tasks ----
+    StartTask {
+        goal: String,
+        dod: DefinitionOfDone,
+        workspace: PathBuf,
+    },
+    StopTask {
+        task_id: TaskId,
+    },
+    GiveFeedback {
+        task_id: TaskId,
+        kind: String,
+        note: Option<String>,
+    },
+
+    // ---- Subscription ----
+    SubscribeTask {
+        task_id: TaskId,
+        since_seq: Option<EventSeq>,
+    },
+    UnsubscribeTask {
+        task_id: TaskId,
+    },
+    SubscribeAlerts,
+
+    // ---- Queries ----
+    ListTasks,
+    ListProviders,
+    GetSettings,
+    GetTaskSnapshot {
+        task_id: TaskId,
+    },
+
+    // ---- Writes ----
+    UpsertProvider(ProviderProfile),
+    DeleteProvider {
+        id: String,
+    },
+    SaveSettings(AppSettings),
+    SetApiKey {
+        provider_id: String,
+        key: String,
+    },
+
+    // ---- Alerts ----
+    AnswerAlert {
+        alert_id: Uuid,
+        answer: AlertAnswer,
+    },
+
+    // ---- Liveness ----
+    Ping,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRow {
+    pub id: TaskId,
+    pub goal_text: String,
+    pub status: TaskStatus,
+    pub branch: String,
+    pub workspace: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderListItem {
+    pub profile: ProviderProfile,
+    pub has_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgressView {
+    pub steps: u64,
+    pub tokens_used: u64,
+    pub wall_clock_secs: u64,
+    pub pct_used: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    ApprovalNeeded,
+    TaskCompleted,
+    HelpNeeded,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AlertAnswer {
+    Approve,
+    Reject { reason: Option<String> },
+    Acknowledge,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerEvent {
+    // ---- Auth ----
+    HelloAccepted {
+        server_version: String,
+        server_id: Uuid,
+    },
+    HelloRejected {
+        reason: String,
+    },
+
+    // ---- Command responses ----
+    Ok {
+        correlation: u64,
+    },
+    Err {
+        correlation: u64,
+        message: String,
+    },
+    TaskList {
+        tasks: Vec<TaskRow>,
+    },
+    ProviderList {
+        providers: Vec<ProviderListItem>,
+    },
+    Settings {
+        settings: AppSettings,
+    },
+    TaskSnapshot {
+        task_id: TaskId,
+        recent_events: Vec<Event>,
+        decisions: Vec<Decision>,
+        status: TaskStatus,
+        branch: String,
+        goal_text: String,
+        progress: ProgressView,
+    },
+    TaskStarted {
+        task_id: TaskId,
+        branch: String,
+    },
+
+    // ---- Task subscription pushes ----
+    TaskEvent {
+        task_id: TaskId,
+        event: Event,
+    },
+    TaskDecision {
+        task_id: TaskId,
+        decision: Decision,
+    },
+    TaskStatusChanged {
+        task_id: TaskId,
+        status: TaskStatus,
+    },
+    TaskProgress {
+        task_id: TaskId,
+        progress: ProgressView,
+    },
+
+    // ---- Global alerts ----
+    Alert {
+        alert_id: Uuid,
+        kind: AlertKind,
+        payload: serde_json::Value,
+    },
+    AlertResolved {
+        alert_id: Uuid,
+    },
+
+    // ---- Config broadcasts ----
+    ProvidersChanged,
+    SettingsChanged,
+    TasksChanged,
+
+    // ---- Liveness ----
+    Pong,
+}
+
+/// Per-task push variant (for the broadcast channel inside server).
+#[derive(Debug, Clone)]
+pub enum TaskScopedEvent {
+    Event(Event),
+    Decision(Decision),
+    Status(TaskStatus),
+    Progress(ProgressView),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_round_trips() {
+        let f = Frame {
+            seq: 1,
+            correlation: None,
+            payload: Command::Ping,
+        };
+        let s = serde_json::to_string(&f).unwrap();
+        let parsed: Frame<Command> = serde_json::from_str(&s).unwrap();
+        assert_eq!(parsed.seq, 1);
+        match parsed.payload {
+            Command::Ping => {}
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn hello_round_trips() {
+        let f = Frame {
+            seq: 1,
+            correlation: None,
+            payload: Command::Hello {
+                token: "abc".into(),
+                client_id: Uuid::nil(),
+                client_kind: ClientKind::Web,
+                protocol_version: PROTOCOL_VERSION.into(),
+            },
+        };
+        let s = serde_json::to_string(&f).unwrap();
+        let parsed: Frame<Command> = serde_json::from_str(&s).unwrap();
+        match parsed.payload {
+            Command::Hello { token, .. } => assert_eq!(token, "abc"),
+            _ => panic!("wrong variant"),
+        }
+    }
+}

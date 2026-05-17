@@ -2,13 +2,19 @@
 resolver = "2"
 members = [
     "crates/polaris-core",
+    "crates/polaris-protocol",
     "crates/polaris-runtime",
+    "crates/polaris-server",
+    "crates/polaris-client",
     "crates/polaris-ui",
     "crates/polaris-web",
 ]
 default-members = [
     "crates/polaris-core",
+    "crates/polaris-protocol",
     "crates/polaris-runtime",
+    "crates/polaris-server",
+    "crates/polaris-client",
     "crates/polaris-ui",
 ]
 
