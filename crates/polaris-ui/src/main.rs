@@ -512,7 +512,7 @@ async fn launch_task(
         rule_config: RuleConfig::default(),
         supervisor_every_n_steps: settings.default_supervise_every.max(1),
         checkpoint_every_n_steps: settings.default_checkpoint_every.max(1),
-        supervisor_prompt: locate_prompts().join("supervisor.md"),
+        supervisor_prompt_override: locate_prompt_override(),
         executor: exec_client,
         supervisor: sup_client,
         qa: qa_client,
@@ -830,27 +830,27 @@ fn dirs_home() -> Option<PathBuf> {
     None
 }
 
-fn locate_prompts() -> PathBuf {
-    if let Ok(env) = std::env::var("POLARIS_PROMPTS") {
-        return PathBuf::from(env);
-    }
-    if let Ok(p) = std::env::current_dir() {
-        let candidate = p.join("prompts");
-        if candidate.is_dir() {
-            return candidate;
+fn locate_prompt_override() -> Option<PathBuf> {
+    // Allow power users to override the bundled supervisor prompt by placing
+    // a `supervisor.md` either via $POLARIS_PROMPTS, the cwd's prompts/ dir,
+    // or alongside the binary. Otherwise the bundled prompt is used.
+    let candidates = [
+        std::env::var("POLARIS_PROMPTS")
+            .ok()
+            .map(|p| PathBuf::from(p).join("supervisor.md")),
+        std::env::current_dir()
+            .ok()
+            .map(|p| p.join("prompts").join("supervisor.md")),
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|p| p.join("prompts").join("supervisor.md"))),
+    ];
+    for c in candidates.into_iter().flatten() {
+        if c.is_file() {
+            return Some(c);
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut anc = exe.as_path();
-        while let Some(parent) = anc.parent() {
-            let cand = parent.join("prompts");
-            if cand.is_dir() {
-                return cand;
-            }
-            anc = parent;
-        }
-    }
-    PathBuf::from("prompts")
+    None
 }
 
 // ----- store → UI hydration --------------------------------------------------

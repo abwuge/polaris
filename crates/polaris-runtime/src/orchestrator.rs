@@ -60,7 +60,9 @@ pub struct OrchestratorConfig {
     pub rule_config: RuleConfig,
     pub supervisor_every_n_steps: u64,
     pub checkpoint_every_n_steps: u64,
-    pub supervisor_prompt: PathBuf,
+    /// Optional override path for the supervisor prompt template. When
+    /// `None`, the prompt bundled in the binary is used.
+    pub supervisor_prompt_override: Option<PathBuf>,
 
     pub executor: RoleClient,
     pub supervisor: RoleClient,
@@ -150,11 +152,13 @@ impl Orchestrator {
         git.init_or_open_branch(&branch)?;
 
         let sandbox = Sandbox::new(self.config.sandbox.clone());
-        let supervisor = Supervisor::new(
+        let mut supervisor = Supervisor::new(
             self.config.supervisor.client.clone(),
-            self.config.supervisor_prompt.clone(),
             self.config.supervisor.model.clone(),
         );
+        if let Some(p) = &self.config.supervisor_prompt_override {
+            supervisor = supervisor.with_template_path(p.clone());
+        }
         let qa = QualityGate::new(
             self.config.qa.client.clone(),
             self.config.qa.model.clone(),

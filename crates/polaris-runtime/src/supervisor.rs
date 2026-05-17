@@ -4,7 +4,7 @@
 //! current Goal + recent Events, parses a strict-JSON Decision out of the
 //! response. One LLM call per cycle.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use polaris_core::{
@@ -14,6 +14,9 @@ use polaris_core::{
 use serde::Deserialize;
 
 use crate::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role, TokenUsage};
+
+/// Bundled prompt — used when no override path is configured.
+const DEFAULT_PROMPT: &str = include_str!("../../../prompts/supervisor.md");
 
 #[derive(Debug, thiserror::Error)]
 pub enum SupervisorError {
@@ -31,23 +34,26 @@ pub type Result<T> = std::result::Result<T, SupervisorError>;
 
 pub struct Supervisor {
     client: Arc<dyn LlmClient>,
-    template_path: PathBuf,
+    /// Optional path to an external prompt template. When `None` (or the file
+    /// doesn't exist), the bundled prompt is used.
+    template_path: Option<PathBuf>,
     model: ModelId,
     max_recent_events: usize,
 }
 
 impl Supervisor {
-    pub fn new(
-        client: Arc<dyn LlmClient>,
-        template_path: impl Into<PathBuf>,
-        model: ModelId,
-    ) -> Self {
+    pub fn new(client: Arc<dyn LlmClient>, model: ModelId) -> Self {
         Self {
             client,
-            template_path: template_path.into(),
+            template_path: None,
             model,
             max_recent_events: 30,
         }
+    }
+
+    pub fn with_template_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.template_path = Some(path.into());
+        self
     }
 
     pub fn with_max_recent_events(mut self, n: usize) -> Self {
@@ -65,7 +71,7 @@ impl Supervisor {
         recent: &[Event],
         last_decision: Option<&Decision>,
     ) -> Result<(Decision, TokenUsage)> {
-        let template = load_prompt(&self.template_path)?;
+        let template = self.load_template()?;
         let applies_at = recent
             .last()
             .map(|e| e.seq)
@@ -103,13 +109,15 @@ impl Supervisor {
             usage,
         ))
     }
-}
 
-fn load_prompt(path: &Path) -> Result<String> {
-    let raw = std::fs::read_to_string(path)?;
-    // Strip an optional YAML front-matter block (--- ... ---) at the top.
-    let stripped = strip_front_matter(&raw).ok_or(SupervisorError::InvalidTemplate)?;
-    Ok(stripped.trim().to_string())
+    fn load_template(&self) -> Result<String> {
+        let raw = match &self.template_path {
+            Some(p) if p.exists() => std::fs::read_to_string(p)?,
+            _ => DEFAULT_PROMPT.to_string(),
+        };
+        let stripped = strip_front_matter(&raw).ok_or(SupervisorError::InvalidTemplate)?;
+        Ok(stripped.trim().to_string())
+    }
 }
 
 fn strip_front_matter(s: &str) -> Option<&str> {
