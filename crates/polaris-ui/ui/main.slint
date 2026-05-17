@@ -1,18 +1,48 @@
 // Polaris desktop UI.
 //
-// Three tabs:
-//   - Tasks      task form + status + decisions + telemetry stream + history
-//   - Providers  CRUD over LLM provider profiles (anthropic/openai/gemini/...)
-//   - Settings   per-role provider binding + global defaults
+// Visual language: Linear / Codex Desktop / Vercel.
+//   - Near-black background (#0A0A0B), subtle borders (#26262B)
+//   - One accent (#5E6AD2 Linear-purple), used sparingly
+//   - 13px Inter body throughout, hierarchy via weight + opacity
+//   - 8px radius on cards, 6px on buttons/inputs, no shadows on flat UI
+//   - Sidebar nav (240px) instead of top tabs
 
-import { Button, LineEdit, TextEdit, ScrollView, ComboBox, CheckBox,
-         HorizontalBox, VerticalBox, GroupBox, TabWidget, ProgressIndicator,
-         StandardButton } from "std-widgets.slint";
+import { LineEdit, TextEdit, ScrollView, ComboBox } from "std-widgets.slint";
+
+// =============================================================================
+// Tokens
+// =============================================================================
+
+export global Theme {
+    out property <color> bg: #0A0A0B;
+    out property <color> bg-elevated: #111113;
+    out property <color> surface: #18181B;
+    out property <color> surface-hover: #1F1F23;
+    out property <color> border: #26262B;
+    out property <color> border-strong: #2E2E33;
+
+    out property <color> text: #ECECEC;
+    out property <color> text-secondary: #A1A1A6;
+    out property <color> text-muted: #6B6B70;
+
+    out property <color> accent: #5E6AD2;
+    out property <color> accent-hover: #6E7AE0;
+    out property <color> accent-text: #ffffff;
+
+    out property <color> success: #2EA043;
+    out property <color> warning: #D29922;
+    out property <color> error: #F85149;
+    out property <color> info: #58A6FF;
+}
+
+// =============================================================================
+// Structs
+// =============================================================================
 
 export struct EventRow {
     seq: int,
     timestamp: string,
-    kind: string,    // "tool" | "report" | "anomaly" | "intervention" | "checkpoint" | "exit"
+    kind: string,
     summary: string,
     intent: string,
 }
@@ -33,7 +63,7 @@ export struct StatusCard {
     steps: int,
     tokens-used: int,
     seconds: int,
-    pct-used: int,        // 0..100 of budget
+    pct-used: int,
     qa-line: string,
     final-sha: string,
 }
@@ -61,7 +91,7 @@ export struct ProviderDraft {
     protocol: string,
     endpoint: string,
     default-model: string,
-    api-key: string,    // never echoed back from backend; only set when user edits
+    api-key: string,
 }
 
 export struct RoleBinding {
@@ -77,7 +107,7 @@ export struct AppSettingsView {
     default-max-steps: int,
     default-supervise-every: int,
     default-checkpoint-every: int,
-    sandbox-kind: string,         // "local" | "docker"
+    sandbox-kind: string,
     docker-image: string,
     docker-memory-mb: int,
     docker-cpus: float,
@@ -89,22 +119,168 @@ export struct EventDetail {
     kind: string,
     summary: string,
     intent: string,
-    raw-json: string,    // pretty-printed event JSON
+    raw-json: string,
 }
+
+// =============================================================================
+// Reusable widgets
+// =============================================================================
+
+component Btn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> active: true;
+    callback clicked;
+
+    height: 30px;
+    border-radius: 6px;
+    background: !active ? Theme.surface
+              : danger && ta.has-hover ? #c93c3c
+              : danger ? #b53737
+              : primary && ta.has-hover ? Theme.accent-hover
+              : primary ? Theme.accent
+              : ta.has-hover ? Theme.surface-hover
+              : transparent;
+    border-width: primary || danger ? 0px : 1px;
+    border-color: Theme.border;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: root.label;
+            color: !active ? Theme.text-muted
+                 : primary || danger ? Theme.accent-text
+                 : Theme.text;
+            font-size: 13px;
+            font-weight: 500;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: active;
+        clicked => { root.clicked(); }
+    }
+}
+
+component IconBtn inherits Rectangle {
+    in property <string> glyph;
+    callback clicked;
+
+    width: 28px;
+    height: 28px;
+    border-radius: 4px;
+    background: ta.has-hover ? Theme.surface-hover : transparent;
+    Text {
+        text: root.glyph;
+        color: Theme.text-secondary;
+        font-size: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component Card inherits Rectangle {
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: 8px;
+}
+
+component StatusDot inherits Rectangle {
+    in property <color> dot-color;
+    width: 6px;
+    height: 6px;
+    border-radius: 3px;
+    background: dot-color;
+}
+
+component Pill inherits Rectangle {
+    in property <string> label;
+    in property <color> tint;
+    border-radius: 4px;
+    background: tint.with-alpha(0.15);
+    HorizontalLayout {
+        padding: 2px;
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.label;
+            color: root.tint;
+            font-size: 11px;
+            font-weight: 500;
+        }
+    }
+}
+
+component SidebarItem inherits Rectangle {
+    in property <string> label;
+    in property <string> glyph;
+    in property <bool> selected;
+    callback clicked;
+
+    height: 32px;
+    border-radius: 6px;
+    background: selected ? Theme.surface-hover : (ta.has-hover ? Theme.surface : transparent);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        alignment: start;
+        Text {
+            text: root.glyph;
+            font-size: 13px;
+            color: selected ? Theme.text : Theme.text-secondary;
+            vertical-alignment: center;
+            width: 16px;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.label;
+            color: selected ? Theme.text : Theme.text-secondary;
+            font-size: 13px;
+            font-weight: selected ? 500 : 400;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component KeyValue inherits HorizontalLayout {
+    in property <string> key;
+    in property <string> value;
+    in property <color> value-color: Theme.text;
+    spacing: 8px;
+    Text { text: root.key; color: Theme.text-muted; font-size: 12px; }
+    Text { text: root.value; color: root.value-color; font-size: 12px; font-weight: 500; }
+}
+
+// =============================================================================
+// Main window
+// =============================================================================
 
 export component MainWindow inherits Window {
     title: "Polaris";
     preferred-width: 1320px;
     preferred-height: 840px;
-    background: #14171c;
+    min-width: 960px;
+    min-height: 640px;
+    background: Theme.bg;
+    default-font-family: "Inter";
+    default-font-size: 13px;
 
-    // ---- Form state (Tasks tab) ----
+    // ---- Bindings ----
     in-out property <string> goal-text;
     in-out property <string> criteria-text;
     in-out property <string> checks-text;
     in-out property <string> workspace-path;
 
-    // ---- Live data ----
     in property <[EventRow]> events;
     in property <[DecisionRow]> decisions;
     in property <StatusCard> status: { status: "idle" };
@@ -114,7 +290,6 @@ export component MainWindow inherits Window {
     in property <string> error-banner;
     in property <string> info-banner;
 
-    // ---- Providers tab ----
     in property <[ProviderRow]> providers;
     in-out property <ProviderDraft> provider-draft: {
         id: "", name: "", protocol: "anthropic",
@@ -123,10 +298,8 @@ export component MainWindow inherits Window {
     in property <[string]> protocol-list: [
         "anthropic", "openai", "gemini", "ollama", "xai", "deepseek"
     ];
-    // Index of currently selected provider in providers[]; -1 = new
     in-out property <int> provider-selected-index: -1;
 
-    // ---- Settings tab ----
     in-out property <AppSettingsView> app-settings: {
         executor: { profile-id: "", model-override: "" },
         supervisor: { profile-id: "", model-override: "" },
@@ -143,26 +316,24 @@ export component MainWindow inherits Window {
     in property <[string]> provider-id-list;
     in property <[string]> sandbox-kind-list: ["local", "docker"];
 
-    // ---- Onboarding banner ----
     in property <bool> needs-onboarding;
-    in property <int> active-tab;
-    out property <int> requested-tab: -1;
 
-    // ---- Event detail panel ----
+    // 0=Tasks, 1=Providers, 2=Settings
+    in-out property <int> current-page: 0;
+
     in-out property <EventDetail> event-detail: { seq: -1 };
     in-out property <bool> event-detail-open;
 
-    // ---- Callbacks ----
     callback start-task();
     callback stop-task();
     callback pick-workspace();
-    callback give-feedback(string /* "good" | "bad" */);
-    callback open-task(string /* task id */);
-    callback prefill-from-task(string /* task id */);
-    callback open-event(int /* event seq */);
+    callback give-feedback(string);
+    callback open-task(string);
+    callback prefill-from-task(string);
+    callback open-event(int);
     callback close-event-detail();
 
-    callback select-provider(int /* index */);
+    callback select-provider(int);
     callback new-provider();
     callback save-provider();
     callback delete-provider();
@@ -170,173 +341,444 @@ export component MainWindow inherits Window {
     callback save-app-settings();
     callback pick-default-workspace();
 
-    // ===================================================================
-    // Layout
-    // ===================================================================
-    TabWidget {
-        current-index: requested-tab >= 0 ? requested-tab : 0;
-        // -------- TASKS ------------------------------------------------
-        Tab {
-            title: "Tasks";
-            VerticalBox {
-                padding: 0px;
-                spacing: 0px;
-                if needs-onboarding : Rectangle {
-                    background: #2a2418;
-                    border-radius: 0px;
-                    HorizontalBox {
-                        padding: 12px;
-                        spacing: 10px;
-                        Text {
-                            text: "👋 Welcome — finish setup before running a task.";
-                            color: #ffd687;
-                            font-weight: 700;
-                            vertical-alignment: center;
+    HorizontalLayout {
+        spacing: 0px;
+
+        // ===== SIDEBAR =====
+        Rectangle {
+            width: 240px;
+            background: Theme.bg;
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                background: Theme.border;
+            }
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    height: 32px;
+                    padding-left: 4px;
+                    spacing: 8px;
+                    Rectangle {
+                        width: 16px;
+                        height: 16px;
+                        border-radius: 4px;
+                        background: Theme.accent;
+                        y: (parent.height - self.height) / 2;
+                    }
+                    Text {
+                        text: "Polaris";
+                        color: Theme.text;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle { height: 12px; }
+
+                Text {
+                    text: "Workspace";
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    font-weight: 500;
+                    height: 18px;
+                }
+
+                SidebarItem {
+                    label: "Tasks";
+                    glyph: "▸";
+                    selected: current-page == 0;
+                    clicked => { current-page = 0; }
+                }
+                SidebarItem {
+                    label: "Providers";
+                    glyph: "◇";
+                    selected: current-page == 1;
+                    clicked => { current-page = 1; }
+                }
+                SidebarItem {
+                    label: "Settings";
+                    glyph: "⚙";
+                    selected: current-page == 2;
+                    clicked => { current-page = 2; }
+                }
+
+                Rectangle { height: 16px; }
+
+                Text {
+                    text: "Recent";
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    font-weight: 500;
+                    height: 18px;
+                }
+
+                ScrollView {
+                    VerticalLayout {
+                        spacing: 1px;
+                        for h in history: Rectangle {
+                            height: 38px;
+                            border-radius: 6px;
+                            background: h.id == status.task-id ? Theme.surface-hover
+                                       : ta-h.has-hover ? Theme.surface : transparent;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 6px;
+                                spacing: 8px;
+                                StatusDot {
+                                    dot-color: h.status == "succeeded" ? Theme.success
+                                             : h.status == "failed" || h.status == "aborted" ? Theme.error
+                                             : h.status == "running" ? Theme.info
+                                             : h.status == "halted" ? Theme.warning
+                                             : Theme.text-muted;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                Text {
+                                    text: h.goal;
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                IconBtn {
+                                    glyph: "↻";
+                                    clicked => { prefill-from-task(h.id); }
+                                    y: (parent.height - self.height) / 2;
+                                }
+                            }
+                            ta-h := TouchArea { clicked => { open-task(h.id); } }
                         }
-                        Rectangle {} // spacer
-                        Button {
-                            text: "Open Providers";
-                            clicked => { requested-tab = 1; }
-                        }
-                        Button {
-                            text: "Open Settings";
-                            clicked => { requested-tab = 2; }
+                        if history.length == 0 : Rectangle {
+                            height: 40px;
+                            Text {
+                                text: "No tasks yet";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }
-                HorizontalBox {
-                    padding: 12px;
-                    spacing: 12px;
+            }
+        }
 
-                // ---- Left: form + history ----
-                VerticalBox {
-                    width: 380px;
-                    spacing: 10px;
+        // ===== CONTENT =====
+        Rectangle {
+            background: Theme.bg;
+            horizontal-stretch: 1;
 
+            VerticalLayout {
+                spacing: 0px;
+
+                if needs-onboarding : Rectangle {
+                    height: 44px;
+                    background: Theme.warning.with-alpha(0.10);
                     Rectangle {
-                        background: #1c2027;
-                        border-radius: 6px;
-                        VerticalBox {
-                            padding: 12px;
-                            spacing: 8px;
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.warning.with-alpha(0.3);
+                    }
+                    HorizontalLayout {
+                        padding-left: 24px;
+                        padding-right: 16px;
+                        spacing: 12px;
+                        Text {
+                            text: "Finish setup before running a task — add a provider and bind it to each role.";
+                            color: Theme.warning;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Btn {
+                            label: "Providers";
+                            clicked => { current-page = 1; }
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Btn {
+                            label: "Settings";
+                            primary: true;
+                            clicked => { current-page = 2; }
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+                }
 
-                            Text { text: "New task"; font-size: 16px; color: #e6e6e6; }
+                // ===== TASKS PAGE =====
+                if current-page == 0 : Rectangle {
+                    background: Theme.bg;
+                    HorizontalLayout {
+                        padding: 24px;
+                        spacing: 24px;
 
-                            Text { text: "Goal"; color: #9aa3ad; }
-                            TextEdit {
-                                height: 70px;
-                                text <=> goal-text;
-                                wrap: word-wrap;
-                                placeholder-text: "Fix the off-by-one in src/range.rs::clamp";
-                            }
+                        // Form column
+                        VerticalLayout {
+                            width: 380px;
+                            spacing: 20px;
 
-                            Text { text: "Acceptance criteria (one per line)"; color: #9aa3ad; }
-                            TextEdit {
-                                height: 60px;
-                                text <=> criteria-text;
-                                wrap: word-wrap;
-                            }
-
-                            Text { text: "DoD checks (shell, exit 0 required)"; color: #9aa3ad; }
-                            TextEdit {
-                                height: 60px;
-                                text <=> checks-text;
-                                wrap: word-wrap;
-                                placeholder-text: "cargo test\ncargo clippy -- -D warnings";
-                            }
-
-                            HorizontalBox {
-                                spacing: 6px;
-                                padding: 0px;
-                                LineEdit {
-                                    placeholder-text: "Workspace path";
-                                    text <=> workspace-path;
+                            VerticalLayout {
+                                spacing: 4px;
+                                Text { text: "New task"; color: Theme.text; font-size: 15px; font-weight: 600; }
+                                Text {
+                                    text: "Describe what you want done. Polaris plans, executes, and self-supervises toward the goal.";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
                                 }
-                                Button { text: "📁"; clicked => { pick-workspace(); } }
                             }
 
-                            HorizontalBox {
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text { text: "Goal"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                TextEdit {
+                                    height: 80px;
+                                    text <=> goal-text;
+                                    wrap: word-wrap;
+                                    placeholder-text: "Fix the off-by-one in src/range.rs::clamp";
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text { text: "Acceptance criteria"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                TextEdit {
+                                    height: 64px;
+                                    text <=> criteria-text;
+                                    wrap: word-wrap;
+                                    placeholder-text: "One per line.";
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text { text: "DoD checks · shell, must exit 0"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                TextEdit {
+                                    height: 64px;
+                                    text <=> checks-text;
+                                    wrap: word-wrap;
+                                    placeholder-text: "cargo test\ncargo clippy -- -D warnings";
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text { text: "Workspace"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    LineEdit {
+                                        text <=> workspace-path;
+                                        placeholder-text: "/path/to/repo";
+                                        horizontal-stretch: 1;
+                                    }
+                                    IconBtn { glyph: "▭"; clicked => { pick-workspace(); } }
+                                }
+                            }
+
+                            HorizontalLayout {
                                 spacing: 8px;
-                                padding: 0px;
-                                Button {
-                                    text: "▶ Run";
-                                    enabled: can-run;
+                                Btn {
+                                    label: "Run";
+                                    primary: true;
+                                    active: can-run;
                                     clicked => { start-task(); }
                                 }
-                                Button {
-                                    text: "■ Stop";
-                                    enabled: can-stop;
+                                Btn {
+                                    label: "Stop";
+                                    danger: true;
+                                    active: can-stop;
                                     clicked => { stop-task(); }
                                 }
                             }
 
-                            if error-banner != "" : Text {
-                                text: error-banner;
-                                color: #e25c5c;
-                                wrap: word-wrap;
+                            if error-banner != "" : Rectangle {
+                                border-radius: 6px;
+                                background: Theme.error.with-alpha(0.10);
+                                border-width: 1px;
+                                border-color: Theme.error.with-alpha(0.3);
+                                HorizontalLayout {
+                                    padding: 10px;
+                                    Text {
+                                        text: error-banner;
+                                        color: Theme.error;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
                             }
-                            if info-banner != "" : Text {
-                                text: info-banner;
-                                color: #62d28a;
-                                wrap: word-wrap;
+                            if info-banner != "" : Rectangle {
+                                border-radius: 6px;
+                                background: Theme.success.with-alpha(0.10);
+                                border-width: 1px;
+                                border-color: Theme.success.with-alpha(0.3);
+                                HorizontalLayout {
+                                    padding: 10px;
+                                    Text {
+                                        text: info-banner;
+                                        color: Theme.success;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
                             }
                         }
-                    }
 
-                    Rectangle {
-                        background: #1c2027;
-                        border-radius: 6px;
-                        VerticalBox {
-                            padding: 10px;
-                            spacing: 4px;
-                            Text { text: "History"; font-size: 14px; color: #e6e6e6; }
-                            ScrollView {
-                                VerticalBox {
-                                    spacing: 2px;
-                                    padding: 0px;
-                                    for h in history: Rectangle {
-                                        background: h.id == status.task-id ? #232a33 : transparent;
-                                        border-radius: 3px;
-                                        HorizontalBox {
-                                            padding: 0px;
-                                            spacing: 0px;
-                                            ta := TouchArea {
-                                                clicked => { open-task(h.id); }
-                                                HorizontalBox {
-                                                    padding: 6px;
-                                                    spacing: 8px;
-                                                    Text {
-                                                        text: h.short-id;
-                                                        color: #9aa3ad;
-                                                        font-size: 11px;
-                                                        width: 70px;
-                                                    }
-                                                    Text {
-                                                        text: h.status;
-                                                        color: h.status == "succeeded" ? #62d28a :
-                                                               h.status == "failed" ? #e25c5c :
-                                                               h.status == "running" ? #ddc55a :
-                                                               h.status == "halted" ? #e0a96d :
-                                                               h.status == "aborted" ? #b86d6d : #9aa3ad;
-                                                        font-size: 11px;
-                                                        width: 80px;
-                                                    }
-                                                    Text {
-                                                        text: h.goal;
-                                                        color: #c8c8c8;
-                                                        overflow: elide;
-                                                        font-size: 11px;
+                        // Right column
+                        VerticalLayout {
+                            spacing: 16px;
+                            horizontal-stretch: 1;
+
+                            // Status
+                            Card {
+                                VerticalLayout {
+                                    padding: 16px;
+                                    spacing: 14px;
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        StatusDot {
+                                            dot-color: status.status == "running" ? Theme.info
+                                                     : status.status == "succeeded" ? Theme.success
+                                                     : status.status == "failed" || status.status == "aborted" ? Theme.error
+                                                     : status.status == "halted" ? Theme.warning
+                                                     : Theme.text-muted;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                        Text {
+                                            text: status.status;
+                                            color: Theme.text;
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: status.task-id == "" ? "no active task" : status.task-id;
+                                            color: Theme.text-muted;
+                                            font-size: 12px;
+                                            font-family: "JetBrains Mono";
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                        }
+                                        if status.task-id != "" : Btn {
+                                            label: "👍";
+                                            clicked => { give-feedback("good"); }
+                                        }
+                                        if status.task-id != "" : Btn {
+                                            label: "👎";
+                                            clicked => { give-feedback("bad"); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 24px;
+                                        KeyValue { key: "branch"; value: status.branch; value-color: Theme.text-secondary; }
+                                        KeyValue { key: "steps"; value: status.steps; }
+                                        KeyValue { key: "tokens"; value: status.tokens-used; }
+                                        KeyValue { key: "elapsed"; value: status.seconds + "s"; }
+                                        KeyValue {
+                                            key: "budget";
+                                            value: status.pct-used + "%";
+                                            value-color: status.pct-used >= 80 ? Theme.warning : Theme.text;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 4px;
+                                        background: Theme.bg;
+                                        border-radius: 2px;
+                                        Rectangle {
+                                            x: 0;
+                                            width: parent.width * status.pct-used / 100;
+                                            height: parent.height;
+                                            border-radius: 2px;
+                                            background: status.pct-used >= 80 ? Theme.warning : Theme.accent;
+                                        }
+                                    }
+
+                                    if status.qa-line != "" : Text {
+                                        text: status.qa-line;
+                                        color: Theme.text-secondary;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            // Decisions + Telemetry
+                            HorizontalLayout {
+                                spacing: 16px;
+                                vertical-stretch: 1;
+
+                                Card {
+                                    width: 380px;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 10px;
+                                        HorizontalLayout {
+                                            Text { text: "Decisions"; color: Theme.text; font-size: 15px; font-weight: 600; }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            Text {
+                                                text: decisions.length;
+                                                color: Theme.text-muted;
+                                                font-size: 12px;
+                                                font-family: "JetBrains Mono";
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        ScrollView {
+                                            VerticalLayout {
+                                                spacing: 8px;
+                                                for d[i] in decisions: Rectangle {
+                                                    border-radius: 6px;
+                                                    background: i == decisions.length - 1 ? Theme.surface-hover : transparent;
+                                                    border-width: i == decisions.length - 1 ? 1px : 0px;
+                                                    border-color: Theme.border;
+                                                    VerticalLayout {
+                                                        padding: 10px;
+                                                        spacing: 6px;
+                                                        HorizontalLayout {
+                                                            spacing: 6px;
+                                                            Pill {
+                                                                label: d.level;
+                                                                tint: d.level == "terminate" ? Theme.error
+                                                                    : d.level == "correct" ? Theme.warning
+                                                                    : d.level == "remind" ? Theme.info
+                                                                    : Theme.success;
+                                                            }
+                                                            Text {
+                                                                text: "@" + d.applies-at + " · " + d.deviation + " · " + d.confidence;
+                                                                color: Theme.text-muted;
+                                                                font-size: 11px;
+                                                                font-family: "JetBrains Mono";
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                        Text {
+                                                            text: d.rationale;
+                                                            color: Theme.text;
+                                                            font-size: 13px;
+                                                            wrap: word-wrap;
+                                                        }
+                                                        if d.instruction != "" : Text {
+                                                            text: "→ " + d.instruction;
+                                                            color: Theme.info;
+                                                            font-size: 12px;
+                                                            wrap: word-wrap;
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            Rectangle {
-                                                width: 28px;
-                                                TouchArea {
-                                                    clicked => { prefill-from-task(h.id); }
+                                                if decisions.length == 0 : Rectangle {
+                                                    height: 80px;
                                                     Text {
-                                                        text: "↻";
-                                                        color: #9ec1ff;
-                                                        font-size: 13px;
+                                                        text: "No supervisor activity yet.";
+                                                        color: Theme.text-muted;
+                                                        font-size: 12px;
                                                         horizontal-alignment: center;
                                                         vertical-alignment: center;
                                                     }
@@ -344,580 +786,625 @@ export component MainWindow inherits Window {
                                             }
                                         }
                                     }
-                                    if history.length == 0 : Text {
-                                        text: "(no tasks yet)";
-                                        color: #6b7079;
-                                        horizontal-alignment: center;
-                                    }
                                 }
-                            }
-                        }
-                    }
-                }
 
-                // ---- Right: status + decisions + telemetry ----
-                VerticalBox {
-                    spacing: 10px;
-
-                    // Status header
-                    Rectangle {
-                        background: #1c2027;
-                        border-radius: 6px;
-                        VerticalBox {
-                            padding: 12px;
-                            spacing: 6px;
-                            HorizontalBox {
-                                spacing: 12px;
-                                padding: 0px;
-                                Text {
-                                    text: status.status;
-                                    font-size: 18px;
-                                    font-weight: 700;
-                                    color: status.status == "running" ? #62d28a :
-                                           status.status == "succeeded" ? #62d28a :
-                                           status.status == "failed" ? #e25c5c :
-                                           status.status == "halted" ? #e0a96d :
-                                           status.status == "aborted" ? #b86d6d : #c8c8c8;
-                                }
-                                Text { text: status.task-id; color: #9aa3ad; font-size: 11px; vertical-alignment: center; }
-                                Text { text: status.branch; color: #9aa3ad; font-size: 11px; vertical-alignment: center; }
-                            }
-                            HorizontalBox {
-                                spacing: 16px;
-                                padding: 0px;
-                                Text { text: "steps " + status.steps; color: #c8c8c8; }
-                                Text { text: "tokens " + status.tokens-used; color: #c8c8c8; }
-                                Text { text: status.seconds + "s"; color: #c8c8c8; }
-                                Text { text: "budget " + status.pct-used + "%"; color: status.pct-used >= 80 ? #e0a96d : #c8c8c8; }
-                            }
-                            ProgressIndicator {
-                                progress: status.pct-used / 100;
-                                height: 4px;
-                            }
-                            if status.qa-line != "" : Text {
-                                text: status.qa-line;
-                                color: #e6e6e6;
-                                wrap: word-wrap;
-                            }
-                            HorizontalBox {
-                                spacing: 6px;
-                                padding: 0px;
-                                Button {
-                                    text: "👍 Good";
-                                    enabled: status.task-id != "";
-                                    clicked => { give-feedback("good"); }
-                                }
-                                Button {
-                                    text: "👎 Bad";
-                                    enabled: status.task-id != "";
-                                    clicked => { give-feedback("bad"); }
-                                }
-                            }
-                        }
-                    }
-
-                    // Decisions
-                    Rectangle {
-                        background: #1c2027;
-                        border-radius: 6px;
-                        height: 220px;
-                        VerticalBox {
-                            padding: 10px;
-                            spacing: 6px;
-                            Text { text: "Supervisor decisions"; font-size: 14px; color: #e6e6e6; }
-                            ScrollView {
-                                VerticalBox {
-                                    spacing: 4px;
-                                    padding: 0px;
-                                    for d[i] in decisions: Rectangle {
-                                        background: i == decisions.length - 1 ? #232a33 : transparent;
-                                        border-radius: 4px;
-                                        VerticalBox {
-                                            padding: 6px;
-                                            spacing: 2px;
-                                            HorizontalBox {
-                                                spacing: 6px;
-                                                padding: 0px;
-                                                Text { text: "@" + d.applies-at; color: #9aa3ad; font-size: 11px; }
-                                                Text {
-                                                    text: d.level;
-                                                    font-weight: 700;
-                                                    color: d.level == "terminate" ? #e25c5c :
-                                                           d.level == "correct" ? #e0a96d :
-                                                           d.level == "remind" ? #ddc55a : #62d28a;
-                                                }
-                                                Text { text: "dev=" + d.deviation; color: #9aa3ad; font-size: 11px; }
-                                                Text { text: "conf " + d.confidence; color: #9aa3ad; font-size: 11px; }
-                                            }
-                                            Text { text: d.rationale; color: #c8c8c8; wrap: word-wrap; }
-                                            if d.instruction != "" : Text {
-                                                text: "→ " + d.instruction;
-                                                color: #9ec1ff;
-                                                wrap: word-wrap;
-                                            }
-                                        }
-                                    }
-                                    if decisions.length == 0 : Text {
-                                        text: "(no decisions yet)";
-                                        color: #6b7079;
-                                        horizontal-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Telemetry stream
-                    Rectangle {
-                        background: #1c2027;
-                        border-radius: 6px;
-                        VerticalBox {
-                            padding: 10px;
-                            spacing: 6px;
-                            Text { text: "Telemetry stream"; font-size: 14px; color: #e6e6e6; }
-                            ScrollView {
-                                VerticalBox {
-                                    spacing: 2px;
-                                    padding: 0px;
-                                    for e in events: Rectangle {
-                                        background: e.kind == "anomaly" ? #2a1d1d : transparent;
-                                        border-radius: 3px;
-                                        TouchArea {
-                                            clicked => { open-event(e.seq); }
-                                            HorizontalBox {
-                                                padding: 4px;
-                                                spacing: 8px;
-                                                Text {
-                                                    text: "#" + e.seq;
-                                                    color: #6b7079;
-                                                    width: 50px;
-                                                    font-size: 11px;
-                                                }
-                                                Text {
-                                                    text: e.kind;
-                                                    width: 90px;
-                                                    font-weight: 700;
-                                                    font-size: 11px;
-                                                    color: e.kind == "anomaly" ? #e25c5c :
-                                                           e.kind == "tool" ? #9ec1ff :
-                                                           e.kind == "report" ? #c8c8c8 :
-                                                           e.kind == "intervention" ? #e0a96d :
-                                                           e.kind == "checkpoint" ? #62d28a :
-                                                           e.kind == "exit" ? #ddc55a : #c8c8c8;
-                                                }
-                                                Text {
-                                                    text: e.summary;
-                                                    color: #c8c8c8;
-                                                    wrap: no-wrap;
-                                                    overflow: elide;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if events.length == 0 : Text {
-                                        text: "(no events — start a task to see live telemetry)";
-                                        color: #6b7079;
-                                        horizontal-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }   // close HorizontalBox (Tasks body)
-            }   // close VerticalBox (Tasks tab wrapper)
-        }   // close Tab (Tasks)
-
-        // -------- PROVIDERS --------------------------------------------
-        Tab {
-            title: "Providers";
-            HorizontalBox {
-                padding: 12px;
-                spacing: 12px;
-
-                // List
-                Rectangle {
-                    width: 280px;
-                    background: #1c2027;
-                    border-radius: 6px;
-                    VerticalBox {
-                        padding: 10px;
-                        spacing: 6px;
-                        HorizontalBox {
-                            spacing: 4px;
-                            padding: 0px;
-                            Text { text: "Provider profiles"; font-size: 14px; color: #e6e6e6; vertical-alignment: center; }
-                            Rectangle { } // spacer
-                            Button { text: "+ New"; clicked => { new-provider(); } }
-                        }
-                        ScrollView {
-                            VerticalBox {
-                                spacing: 2px;
-                                padding: 0px;
-                                for p[i] in providers: Rectangle {
-                                    background: i == provider-selected-index ? #232a33 : transparent;
-                                    border-radius: 3px;
-                                    TouchArea {
-                                        clicked => { select-provider(i); }
-                                        VerticalBox {
-                                            padding: 6px;
-                                            spacing: 2px;
-                                            HorizontalBox {
-                                                padding: 0px;
-                                                spacing: 6px;
-                                                Text {
-                                                    text: p.name;
-                                                    color: #e6e6e6;
-                                                    font-weight: 700;
-                                                    overflow: elide;
-                                                }
-                                                Text {
-                                                    text: p.has-key ? "🔑" : "";
-                                                    color: #62d28a;
-                                                    font-size: 11px;
-                                                }
-                                            }
+                                Card {
+                                    horizontal-stretch: 1;
+                                    VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 10px;
+                                        HorizontalLayout {
+                                            Text { text: "Telemetry"; color: Theme.text; font-size: 15px; font-weight: 600; }
+                                            Rectangle { horizontal-stretch: 1; }
                                             Text {
-                                                text: p.protocol + " · " + p.default-model;
-                                                color: #9aa3ad;
-                                                font-size: 11px;
-                                                overflow: elide;
+                                                text: events.length;
+                                                color: Theme.text-muted;
+                                                font-size: 12px;
+                                                font-family: "JetBrains Mono";
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            background: #0D0D0F;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            border-radius: 6px;
+                                            ScrollView {
+                                                VerticalLayout {
+                                                    padding: 6px;
+                                                    spacing: 0px;
+                                                    for e in events: Rectangle {
+                                                        height: 26px;
+                                                        border-radius: 3px;
+                                                        background: ta-ev.has-hover ? Theme.surface
+                                                                  : e.kind == "anomaly" ? Theme.error.with-alpha(0.07)
+                                                                  : transparent;
+                                                        HorizontalLayout {
+                                                            padding-left: 8px;
+                                                            padding-right: 8px;
+                                                            spacing: 12px;
+                                                            Text {
+                                                                text: "#" + e.seq;
+                                                                color: Theme.text-muted;
+                                                                font-size: 11px;
+                                                                font-family: "JetBrains Mono";
+                                                                vertical-alignment: center;
+                                                                width: 44px;
+                                                            }
+                                                            Text {
+                                                                text: e.kind;
+                                                                color: e.kind == "anomaly" ? Theme.error
+                                                                     : e.kind == "tool" ? Theme.info
+                                                                     : e.kind == "report" ? Theme.text-secondary
+                                                                     : e.kind == "intervention" ? Theme.warning
+                                                                     : e.kind == "checkpoint" ? Theme.success
+                                                                     : e.kind == "exit" ? Theme.warning
+                                                                     : Theme.text-muted;
+                                                                font-size: 11px;
+                                                                font-weight: 500;
+                                                                font-family: "JetBrains Mono";
+                                                                vertical-alignment: center;
+                                                                width: 84px;
+                                                            }
+                                                            Text {
+                                                                text: e.summary;
+                                                                color: Theme.text;
+                                                                font-size: 12px;
+                                                                font-family: "JetBrains Mono";
+                                                                vertical-alignment: center;
+                                                                overflow: elide;
+                                                            }
+                                                        }
+                                                        ta-ev := TouchArea { clicked => { open-event(e.seq); } }
+                                                    }
+                                                    if events.length == 0 : Rectangle {
+                                                        height: 60px;
+                                                        Text {
+                                                            text: "No events yet. Start a task to see live telemetry.";
+                                                            color: Theme.text-muted;
+                                                            font-size: 12px;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
-                                if providers.length == 0 : Text {
-                                    text: "(no providers — click + New)";
-                                    color: #6b7079;
-                                    horizontal-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                // ===== PROVIDERS PAGE =====
+                if current-page == 1 : Rectangle {
+                    background: Theme.bg;
+                    HorizontalLayout {
+                        padding: 24px;
+                        spacing: 16px;
+
+                        Card {
+                            width: 280px;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 12px;
+                                HorizontalLayout {
+                                    Text { text: "Providers"; color: Theme.text; font-size: 15px; font-weight: 600; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Btn {
+                                        label: "+ New";
+                                        primary: true;
+                                        clicked => { new-provider(); }
+                                    }
+                                }
+
+                                ScrollView {
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        for p[i] in providers: Rectangle {
+                                            height: 52px;
+                                            border-radius: 6px;
+                                            background: i == provider-selected-index ? Theme.surface-hover
+                                                       : ta-p.has-hover ? Theme.surface : transparent;
+                                            HorizontalLayout {
+                                                padding-left: 12px;
+                                                padding-right: 12px;
+                                                spacing: 10px;
+                                                VerticalLayout {
+                                                    spacing: 2px;
+                                                    horizontal-stretch: 1;
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        Text {
+                                                            text: p.name;
+                                                            color: Theme.text;
+                                                            font-size: 13px;
+                                                            font-weight: 500;
+                                                            overflow: elide;
+                                                        }
+                                                        if p.has-key : StatusDot { dot-color: Theme.success; y: (parent.height - self.height) / 2; }
+                                                    }
+                                                    Text {
+                                                        text: p.protocol + " · " + (p.default-model == "" ? "no model" : p.default-model);
+                                                        color: Theme.text-muted;
+                                                        font-size: 11px;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                            }
+                                            ta-p := TouchArea { clicked => { select-provider(i); } }
+                                        }
+                                        if providers.length == 0 : Rectangle {
+                                            height: 80px;
+                                            Text {
+                                                text: "No providers yet. Click + New.";
+                                                color: Theme.text-muted;
+                                                font-size: 12px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Card {
+                            horizontal-stretch: 1;
+                            VerticalLayout {
+                                padding: 24px;
+                                spacing: 16px;
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: provider-draft.id == "" ? "New provider" : "Edit provider";
+                                        color: Theme.text;
+                                        font-size: 15px;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: "Configure where Polaris sends LLM requests. Endpoint is optional — leave blank to use the protocol's official URL.";
+                                        color: Theme.text-muted;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 12px;
+
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            Text { text: "Name"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                            LineEdit {
+                                                text: provider-draft.name;
+                                                edited(s) => { provider-draft.name = s; }
+                                                placeholder-text: "Anthropic Prod";
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            width: 200px;
+                                            Text { text: "Protocol"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                            ComboBox {
+                                                model: protocol-list;
+                                                current-value: provider-draft.protocol;
+                                                selected(v) => { provider-draft.protocol = v; }
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        Text { text: "Endpoint"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                        LineEdit {
+                                            text: provider-draft.endpoint;
+                                            edited(s) => { provider-draft.endpoint = s; }
+                                            placeholder-text: "https://api.example.com/v1/  (optional)";
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        Text { text: "Default model"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                        LineEdit {
+                                            text: provider-draft.default-model;
+                                            edited(s) => { provider-draft.default-model = s; }
+                                            placeholder-text: "claude-sonnet-4-6 / gpt-5 / qwen3:14b";
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        Text { text: "API key · stored in OS keychain"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                        LineEdit {
+                                            text: provider-draft.api-key;
+                                            edited(s) => { provider-draft.api-key = s; }
+                                            input-type: password;
+                                            placeholder-text: "leave blank to keep existing";
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    background: Theme.bg;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    HorizontalLayout {
+                                        padding: 12px;
+                                        Text {
+                                            text: "Tip · For OpenAI-compatible gateways (OpenRouter, Together, Fireworks, vLLM, llama.cpp, LiteLLM, Ollama-OpenAI), pick protocol = openai and set endpoint to the gateway base URL.";
+                                            color: Theme.text-muted;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Btn {
+                                        label: "Save";
+                                        primary: true;
+                                        clicked => { save-provider(); }
+                                    }
+                                    Btn {
+                                        label: "Delete";
+                                        danger: true;
+                                        active: provider-draft.id != "";
+                                        clicked => { delete-provider(); }
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                // Editor
-                Rectangle {
-                    background: #1c2027;
-                    border-radius: 6px;
-                    VerticalBox {
-                        padding: 14px;
-                        spacing: 10px;
+                // ===== SETTINGS PAGE =====
+                if current-page == 2 : Rectangle {
+                    background: Theme.bg;
+                    ScrollView {
+                        VerticalLayout {
+                            padding: 24px;
+                            spacing: 24px;
 
-                        Text {
-                            text: provider-draft.id == "" ? "New provider" : "Edit provider";
-                            font-size: 16px;
-                            color: #e6e6e6;
-                        }
+                            VerticalLayout {
+                                spacing: 4px;
+                                Text { text: "Settings"; color: Theme.text; font-size: 20px; font-weight: 600; }
+                                Text {
+                                    text: "Bind each role to a provider, set defaults, choose a sandbox.";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                }
+                            }
 
-                        HorizontalBox {
-                            padding: 0px;
-                            Text { text: "Name"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                            LineEdit {
-                                text: provider-draft.name;
-                                edited(s) => { provider-draft.name = s; }
-                                placeholder-text: "Anthropic Prod";
-                            }
-                        }
-                        HorizontalBox {
-                            padding: 0px;
-                            Text { text: "Protocol"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                            ComboBox {
-                                model: protocol-list;
-                                current-value: provider-draft.protocol;
-                                selected(v) => { provider-draft.protocol = v; }
-                            }
-                        }
-                        HorizontalBox {
-                            padding: 0px;
-                            Text { text: "Endpoint"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                            LineEdit {
-                                text: provider-draft.endpoint;
-                                edited(s) => { provider-draft.endpoint = s; }
-                                placeholder-text: "https://api.example.com/v1/  (empty = protocol default)";
-                            }
-                        }
-                        HorizontalBox {
-                            padding: 0px;
-                            Text { text: "Default model"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                            LineEdit {
-                                text: provider-draft.default-model;
-                                edited(s) => { provider-draft.default-model = s; }
-                                placeholder-text: "claude-sonnet-4-6 / gpt-5 / qwen3:14b / ...";
-                            }
-                        }
-                        HorizontalBox {
-                            padding: 0px;
-                            Text { text: "API key"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                            LineEdit {
-                                text: provider-draft.api-key;
-                                edited(s) => { provider-draft.api-key = s; }
-                                input-type: password;
-                                placeholder-text: "stored in OS keychain; leave blank to keep existing";
-                            }
-                        }
+                            // Roles
+                            Card {
+                                VerticalLayout {
+                                    padding: 20px;
+                                    spacing: 16px;
+                                    Text { text: "Roles"; color: Theme.text; font-size: 15px; font-weight: 600; }
 
-                        Text {
-                            text: "Tip: for OpenAI-compatible gateways (OpenRouter, Together, Fireworks, vLLM, llama.cpp, LiteLLM, Ollama-OpenAI), pick protocol = openai and set the endpoint to the gateway base URL.";
-                            color: #6b7079;
-                            font-size: 11px;
-                            wrap: word-wrap;
-                        }
+                                    // Executor
+                                    VerticalLayout {
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            StatusDot { dot-color: Theme.info; y: 8px; }
+                                            Text { text: "Executor"; color: Theme.text; font-size: 13px; font-weight: 500; vertical-alignment: center; }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            padding-left: 16px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                horizontal-stretch: 1;
+                                                Text { text: "Provider"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                ComboBox {
+                                                    model: provider-id-list;
+                                                    current-value: app-settings.executor.profile-id;
+                                                    selected(v) => { app-settings.executor.profile-id = v; }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                horizontal-stretch: 1;
+                                                Text { text: "Model override"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                LineEdit {
+                                                    text: app-settings.executor.model-override;
+                                                    edited(s) => { app-settings.executor.model-override = s; }
+                                                    placeholder-text: "(use provider default)";
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Supervisor
+                                    VerticalLayout {
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            StatusDot { dot-color: Theme.warning; y: 8px; }
+                                            Text { text: "Supervisor"; color: Theme.text; font-size: 13px; font-weight: 500; vertical-alignment: center; }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            padding-left: 16px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                horizontal-stretch: 1;
+                                                Text { text: "Provider"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                ComboBox {
+                                                    model: provider-id-list;
+                                                    current-value: app-settings.supervisor.profile-id;
+                                                    selected(v) => { app-settings.supervisor.profile-id = v; }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                horizontal-stretch: 1;
+                                                Text { text: "Model override"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                LineEdit {
+                                                    text: app-settings.supervisor.model-override;
+                                                    edited(s) => { app-settings.supervisor.model-override = s; }
+                                                    placeholder-text: "(use provider default)";
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // QA
+                                    VerticalLayout {
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            StatusDot { dot-color: Theme.success; y: 8px; }
+                                            Text { text: "QA"; color: Theme.text; font-size: 13px; font-weight: 500; vertical-alignment: center; }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            padding-left: 16px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                horizontal-stretch: 1;
+                                                Text { text: "Provider"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                ComboBox {
+                                                    model: provider-id-list;
+                                                    current-value: app-settings.qa.profile-id;
+                                                    selected(v) => { app-settings.qa.profile-id = v; }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                horizontal-stretch: 1;
+                                                Text { text: "Model override"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                LineEdit {
+                                                    text: app-settings.qa.model-override;
+                                                    edited(s) => { app-settings.qa.model-override = s; }
+                                                    placeholder-text: "(use provider default)";
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
 
-                        HorizontalBox {
-                            padding: 0px;
-                            spacing: 8px;
-                            Button { text: "💾 Save"; clicked => { save-provider(); } }
-                            Button {
-                                text: "🗑 Delete";
-                                enabled: provider-draft.id != "";
-                                clicked => { delete-provider(); }
+                            // Defaults
+                            Card {
+                                VerticalLayout {
+                                    padding: 20px;
+                                    spacing: 14px;
+                                    Text { text: "Defaults"; color: Theme.text; font-size: 15px; font-weight: 600; }
+
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        Text { text: "Default workspace"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            LineEdit {
+                                                text: app-settings.default-workspace;
+                                                edited(s) => { app-settings.default-workspace = s; }
+                                                placeholder-text: "(empty = current dir)";
+                                                horizontal-stretch: 1;
+                                            }
+                                            IconBtn { glyph: "▭"; clicked => { pick-default-workspace(); } }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            Text { text: "Max steps"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                            LineEdit {
+                                                input-type: number;
+                                                text: app-settings.default-max-steps;
+                                                edited(s) => { app-settings.default-max-steps = s.to-float(); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            Text { text: "Supervise / N"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                            LineEdit {
+                                                input-type: number;
+                                                text: app-settings.default-supervise-every;
+                                                edited(s) => { app-settings.default-supervise-every = s.to-float(); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            Text { text: "Checkpoint / N"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                            LineEdit {
+                                                input-type: number;
+                                                text: app-settings.default-checkpoint-every;
+                                                edited(s) => { app-settings.default-checkpoint-every = s.to-float(); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Sandbox
+                            Card {
+                                VerticalLayout {
+                                    padding: 20px;
+                                    spacing: 14px;
+                                    Text { text: "Sandbox"; color: Theme.text; font-size: 15px; font-weight: 600; }
+
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            width: 240px;
+                                            Text { text: "Kind"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                            ComboBox {
+                                                model: sandbox-kind-list;
+                                                current-value: app-settings.sandbox-kind;
+                                                selected(v) => { app-settings.sandbox-kind = v; }
+                                            }
+                                        }
+                                        Text {
+                                            text: app-settings.sandbox-kind == "docker"
+                                                  ? "Each shell command runs in a fresh docker run --rm --network none. Strong isolation, requires docker on PATH."
+                                                  : "Commands run directly on the host, in the workspace dir. Fast, no isolation.";
+                                            color: Theme.text-muted;
+                                            font-size: 12px;
+                                            wrap: word-wrap;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    if app-settings.sandbox-kind == "docker" : VerticalLayout {
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            Text { text: "Image"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                            LineEdit {
+                                                text: app-settings.docker-image;
+                                                edited(s) => { app-settings.docker-image = s; }
+                                                placeholder-text: "alpine:3.20";
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 16px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                horizontal-stretch: 1;
+                                                Text { text: "Memory MB"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                LineEdit {
+                                                    input-type: number;
+                                                    text: app-settings.docker-memory-mb;
+                                                    edited(s) => { app-settings.docker-memory-mb = s.to-float(); }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                horizontal-stretch: 1;
+                                                Text { text: "CPUs"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                                                LineEdit {
+                                                    input-type: number;
+                                                    text: app-settings.docker-cpus;
+                                                    edited(s) => { app-settings.docker-cpus = s.to-float(); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle { horizontal-stretch: 1; }
+                                Btn {
+                                    label: "Save settings";
+                                    primary: true;
+                                    clicked => { save-app-settings(); }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
 
-        // -------- SETTINGS ---------------------------------------------
-        Tab {
-            title: "Settings";
-            HorizontalBox {
-                padding: 16px;
-                Rectangle {
-                    background: #1c2027;
-                    border-radius: 6px;
-                    VerticalBox {
-                        padding: 16px;
-                        spacing: 12px;
-
-                        Text { text: "Role bindings"; font-size: 16px; color: #e6e6e6; }
-
-                        // Executor
-                        VerticalBox {
-                            spacing: 4px;
-                            padding: 0px;
-                            Text { text: "Executor"; color: #9ec1ff; font-weight: 700; }
-                            HorizontalBox {
-                                padding: 0px;
-                                Text { text: "Provider"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                                ComboBox {
-                                    model: provider-id-list;
-                                    current-value: app-settings.executor.profile-id;
-                                    selected(v) => { app-settings.executor.profile-id = v; }
-                                }
-                            }
-                            HorizontalBox {
-                                padding: 0px;
-                                Text { text: "Model override"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                                LineEdit {
-                                    text: app-settings.executor.model-override;
-                                    edited(s) => { app-settings.executor.model-override = s; }
-                                    placeholder-text: "(empty = provider default)";
-                                }
-                            }
-                        }
-
-                        // Supervisor
-                        VerticalBox {
-                            spacing: 4px;
-                            padding: 0px;
-                            Text { text: "Supervisor"; color: #ddc55a; font-weight: 700; }
-                            HorizontalBox {
-                                padding: 0px;
-                                Text { text: "Provider"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                                ComboBox {
-                                    model: provider-id-list;
-                                    current-value: app-settings.supervisor.profile-id;
-                                    selected(v) => { app-settings.supervisor.profile-id = v; }
-                                }
-                            }
-                            HorizontalBox {
-                                padding: 0px;
-                                Text { text: "Model override"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                                LineEdit {
-                                    text: app-settings.supervisor.model-override;
-                                    edited(s) => { app-settings.supervisor.model-override = s; }
-                                    placeholder-text: "(empty = provider default)";
-                                }
-                            }
-                        }
-
-                        // QA
-                        VerticalBox {
-                            spacing: 4px;
-                            padding: 0px;
-                            Text { text: "QA"; color: #62d28a; font-weight: 700; }
-                            HorizontalBox {
-                                padding: 0px;
-                                Text { text: "Provider"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                                ComboBox {
-                                    model: provider-id-list;
-                                    current-value: app-settings.qa.profile-id;
-                                    selected(v) => { app-settings.qa.profile-id = v; }
-                                }
-                            }
-                            HorizontalBox {
-                                padding: 0px;
-                                Text { text: "Model override"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                                LineEdit {
-                                    text: app-settings.qa.model-override;
-                                    edited(s) => { app-settings.qa.model-override = s; }
-                                    placeholder-text: "(empty = provider default)";
-                                }
-                            }
-                        }
-
-                        Rectangle { height: 1px; background: #2a3038; }
-
-                        Text { text: "Defaults"; font-size: 16px; color: #e6e6e6; }
-
-                        HorizontalBox {
-                            padding: 0px;
-                            spacing: 6px;
-                            Text { text: "Workspace"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                            LineEdit {
-                                text: app-settings.default-workspace;
-                                edited(s) => { app-settings.default-workspace = s; }
-                                placeholder-text: "(empty = current dir at run time)";
-                            }
-                            Button { text: "📁"; clicked => { pick-default-workspace(); } }
-                        }
-                        HorizontalBox {
-                            padding: 0px;
-                            Text { text: "Max steps"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                            LineEdit {
-                                input-type: number;
-                                text: app-settings.default-max-steps;
-                                edited(s) => { app-settings.default-max-steps = s.to-float(); }
-                            }
-                        }
-                        HorizontalBox {
-                            padding: 0px;
-                            Text { text: "Supervise / N"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                            LineEdit {
-                                input-type: number;
-                                text: app-settings.default-supervise-every;
-                                edited(s) => { app-settings.default-supervise-every = s.to-float(); }
-                            }
-                        }
-                        HorizontalBox {
-                            padding: 0px;
-                            Text { text: "Checkpoint / N"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                            LineEdit {
-                                input-type: number;
-                                text: app-settings.default-checkpoint-every;
-                                edited(s) => { app-settings.default-checkpoint-every = s.to-float(); }
-                            }
-                        }
-
-                        Rectangle { height: 1px; background: #2a3038; }
-
-                        Text { text: "Sandbox"; font-size: 16px; color: #e6e6e6; }
-
-                        HorizontalBox {
-                            padding: 0px;
-                            Text { text: "Kind"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                            ComboBox {
-                                model: sandbox-kind-list;
-                                current-value: app-settings.sandbox-kind;
-                                selected(v) => { app-settings.sandbox-kind = v; }
-                            }
-                        }
-                        if app-settings.sandbox-kind == "docker" : VerticalBox {
-                            spacing: 6px;
-                            padding: 0px;
-                            HorizontalBox {
-                                padding: 0px;
-                                Text { text: "Image"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                                LineEdit {
-                                    text: app-settings.docker-image;
-                                    edited(s) => { app-settings.docker-image = s; }
-                                    placeholder-text: "alpine:3.20";
-                                }
-                            }
-                            HorizontalBox {
-                                padding: 0px;
-                                Text { text: "Memory MB"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                                LineEdit {
-                                    input-type: number;
-                                    text: app-settings.docker-memory-mb;
-                                    edited(s) => { app-settings.docker-memory-mb = s.to-float(); }
-                                }
-                            }
-                            HorizontalBox {
-                                padding: 0px;
-                                Text { text: "CPUs"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
-                                LineEdit {
-                                    input-type: number;
-                                    text: app-settings.docker-cpus;
-                                    edited(s) => { app-settings.docker-cpus = s.to-float(); }
-                                }
-                            }
-                            Text {
-                                text: "Each shell command runs in a fresh `docker run --rm --network none` container. Requires a working `docker` CLI on PATH.";
-                                color: #6b7079;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-                        }
-
-                        HorizontalBox {
-                            padding: 0px;
-                            Button { text: "💾 Save settings"; clicked => { save-app-settings(); } }
-                        }
-                    }
-                }
-            }
-        }
-    }   // close TabWidget
-
-    // ---- Event detail overlay (modal) -----------------------------------
+    // ===== Event detail modal =====
     if event-detail-open : Rectangle {
         background: #000000bf;
         TouchArea { clicked => { close-event-detail(); } }
         Rectangle {
-            width: 720px;
-            height: 540px;
-            background: #1c2027;
-            border-radius: 8px;
-            VerticalBox {
-                padding: 16px;
-                spacing: 10px;
-                HorizontalBox {
-                    padding: 0px;
+            width: min(720px, parent.width - 64px);
+            height: min(560px, parent.height - 64px);
+            background: Theme.surface;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Pill {
+                        label: event-detail.kind;
+                        tint: event-detail.kind == "anomaly" ? Theme.error
+                            : event-detail.kind == "tool" ? Theme.info
+                            : event-detail.kind == "report" ? Theme.text-secondary
+                            : event-detail.kind == "intervention" ? Theme.warning
+                            : event-detail.kind == "checkpoint" ? Theme.success
+                            : event-detail.kind == "exit" ? Theme.warning
+                            : Theme.text-muted;
+                    }
                     Text {
-                        text: "Event #" + event-detail.seq + "  ·  " + event-detail.kind + "  ·  " + event-detail.timestamp;
-                        font-size: 14px;
-                        color: #e6e6e6;
+                        text: "#" + event-detail.seq + "  ·  " + event-detail.timestamp;
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        font-family: "JetBrains Mono";
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
                     }
-                    Rectangle { } // spacer
-                    Button {
-                        text: "Close";
-                        clicked => { close-event-detail(); }
-                    }
+                    Btn { label: "Close"; clicked => { close-event-detail(); } }
                 }
                 if event-detail.intent != "" : Rectangle {
-                    background: #232a33;
-                    border-radius: 4px;
-                    VerticalBox {
-                        padding: 8px;
-                        spacing: 2px;
-                        Text { text: "intent"; color: #9aa3ad; font-size: 11px; }
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: 6px;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 4px;
+                        Text { text: "intent"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
                         Text {
                             text: event-detail.intent;
-                            color: #e6e6e6;
+                            color: Theme.text;
+                            font-size: 13px;
                             wrap: word-wrap;
                         }
                     }
                 }
-                Text { text: "raw"; color: #9aa3ad; font-size: 11px; }
-                ScrollView {
-                    Text {
-                        text: event-detail.raw-json;
-                        color: #c8c8c8;
-                        font-size: 11px;
-                        wrap: word-wrap;
+                Text { text: "raw"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
+                Rectangle {
+                    background: #0D0D0F;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    border-radius: 6px;
+                    ScrollView {
+                        VerticalLayout {
+                            padding: 12px;
+                            Text {
+                                text: event-detail.raw-json;
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                font-family: "JetBrains Mono";
+                                wrap: word-wrap;
+                            }
+                        }
                     }
                 }
             }
