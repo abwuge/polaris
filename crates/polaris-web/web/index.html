@@ -40,15 +40,22 @@
   <script src="/auth.js"></script>
   <script type="module">
     import init from './pkg/polaris_web.js';
+    // init() runs the Slint event loop and only "returns" by throwing —
+    // Slint exits its loop via an exception. So we remove the loader as soon
+    // as init() resolves the wasm module *or* a short timeout elapses, and
+    // swallow the control-flow exception in the catch.
+    const loader = document.getElementById('loader');
+    setTimeout(() => loader?.remove(), 1500);
     init()
-      .then(() => {
-        document.getElementById('loader')?.remove();
-      })
+      .then(() => loader?.remove())
       .catch(err => {
+        loader?.remove();
         if (!String(err).includes("Using exceptions for control flow")) {
           console.error(err);
-          const loader = document.getElementById('loader');
-          if (loader) loader.textContent = 'Failed to load: ' + err;
+          const fail = document.createElement('div');
+          fail.id = 'loader';
+          fail.textContent = 'Failed to load: ' + err;
+          document.body.appendChild(fail);
         }
       });
   </script>
