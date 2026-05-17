@@ -17,7 +17,7 @@ async-trait.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 
-genai = "0.1"
+genai = "=0.6.0-beta.20"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "macros", "chrono", "uuid"] }
 bollard = "0.17"
 notify = "6.1"

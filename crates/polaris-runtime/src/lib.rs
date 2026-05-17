@@ -1,1 +1,3 @@
-//! Polaris runtime — placeholder.
+//! Polaris runtime.
+
+pub mod llm;
