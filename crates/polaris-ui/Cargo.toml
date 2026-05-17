@@ -11,7 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 polaris-core = { path = "../polaris-core" }
-polaris-runtime = { path = "../polaris-runtime" }
+polaris-protocol = { path = "../polaris-protocol" }
+polaris-client = { path = "../polaris-client" }
 tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
@@ -23,6 +24,7 @@ uuid.workspace = true
 slint = { version = "1.8", features = ["raw-window-handle-06"] }
 raw-window-handle = "0.6"
 rfd = "0.15"
+dirs = "5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

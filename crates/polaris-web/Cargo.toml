@@ -9,13 +9,25 @@ description = "Polaris UI compiled for the browser (Slint -> wasm)"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+polaris-core = { path = "../polaris-core" }
+polaris-protocol = { path = "../polaris-protocol" }
+polaris-client = { path = "../polaris-client" }
 slint = "1.8"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
-web-sys = { version = "0.3", features = ["console"] }
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "console",
+    "Window",
+    "Location",
+    "Storage",
+] }
 console_error_panic_hook = "0.1"
 getrandom = { version = "0.2", features = ["js"] }
+uuid = { version = "1.10", features = ["v4", "serde", "js"] }
+serde_json = "1.0"
 
 [build-dependencies]
 slint-build = "1.8"

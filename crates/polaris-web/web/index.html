@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Polaris · Web Preview</title>
+  <title>Polaris</title>
   <style>
     html, body {
       margin: 0;
@@ -36,6 +36,8 @@
 <body>
   <canvas id="canvas"></canvas>
   <div id="loader">Loading Polaris…</div>
+  <!-- Server injects window.POLARIS_TOKEN here. -->
+  <script src="/auth.js"></script>
   <script type="module">
     import init from './pkg/polaris_web.js';
     init()
@@ -43,7 +45,6 @@
         document.getElementById('loader')?.remove();
       })
       .catch(err => {
-        // Slint exits its event loop by throwing; that's not a real error.
         if (!String(err).includes("Using exceptions for control flow")) {
           console.error(err);
           const loader = document.getElementById('loader');

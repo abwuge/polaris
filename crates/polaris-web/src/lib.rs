@@ -1,177 +1,755 @@
-//! Polaris web UI — Slint compiled to wasm32 for the browser.
-//!
-//! No runtime: this is a UI demo. All in-process state is mocked so the
-//! UI renders identically to the desktop version. Backend integration
-//! (LLM calls, sandbox, store) requires a separate `polaris-server`
-//! that this client would talk to over WebSocket — out of scope here.
+//! Polaris web UI — Slint compiled to wasm32, talks to polaris-server over WebSocket.
 
 #![cfg(target_arch = "wasm32")]
 
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use polaris_client::{Client, ConnectOptions};
+use polaris_core::{Decision, Event, EventKind, EventSeq, TaskId, TaskStatus};
+use polaris_protocol::{ClientKind, Command, ProgressView, ServerEvent, TaskRow};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use wasm_bindgen::prelude::*;
 
 slint::include_modules!();
 
+const POLL_INTERVAL_MS: u64 = 100;
+
 #[wasm_bindgen(start)]
-pub fn main() -> Result<(), slint::PlatformError> {
+pub fn main() -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
+    let ui = MainWindow::new().map_err(|e| JsValue::from_str(&format!("{e}")))?;
 
-    let ui = MainWindow::new()?;
+    // Read server token from /auth.js (loaded by index.html before this module).
+    let token: String = read_global("POLARIS_TOKEN").unwrap_or_default();
+    if token.is_empty() {
+        ui.set_error_banner("Server token unavailable. Reload the page.".into());
+    }
 
-    // Seed the form with a friendly placeholder so the demo isn't blank.
-    ui.set_workspace_path(SharedString::from("/path/to/repo"));
+    let url = ws_url();
+    let opts = ConnectOptions {
+        url,
+        token,
+        client_id: uuid::Uuid::new_v4(),
+        client_kind: ClientKind::Web,
+    };
 
-    // Demo data — purely cosmetic, no backend wired up.
-    seed_demo_data(&ui);
+    let app_state = Rc::new(AppState::default());
+    install_callbacks(&ui, app_state.clone());
 
-    // Stub callbacks so clicks don't panic.
-    let weak = ui.as_weak();
-    ui.on_start_task(move || {
-        if let Some(w) = weak.upgrade() {
-            w.set_error_banner(SharedString::from(
-                "This is the web preview. Backend isn't connected — run the desktop app for live tasks.",
-            ));
+    // Connect asynchronously.
+    let weak: Weak<MainWindow> = ui.as_weak();
+    let app_state2 = app_state.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        match Client::connect(opts).await {
+            Ok(client) => {
+                if let Some(w) = weak.upgrade() {
+                    w.set_info_banner("Connected.".into());
+                    w.set_error_banner("".into());
+                }
+                *app_state2.client.borrow_mut() = Some(client.clone());
+                // Bootstrap: ask for tasks + providers + settings.
+                let _ = client.send(Command::SubscribeAlerts);
+                let _ = client.send(Command::ListTasks);
+                let _ = client.send(Command::ListProviders);
+                let _ = client.send(Command::GetSettings);
+            }
+            Err(e) => {
+                if let Some(w) = weak.upgrade() {
+                    w.set_error_banner(format!("Connect failed: {e}").into());
+                }
+            }
         }
     });
-    ui.on_stop_task(|| {});
-    ui.on_pick_workspace(|| {});
-    ui.on_give_feedback(|_| {});
-    ui.on_open_task(|_| {});
-    ui.on_prefill_from_task(|_| {});
-    ui.on_open_event(|_| {});
-    let weak = ui.as_weak();
-    ui.on_close_event_detail(move || {
-        if let Some(w) = weak.upgrade() {
-            w.set_event_detail_open(false);
-        }
-    });
-    ui.on_select_provider(|_| {});
-    ui.on_new_provider(|| {});
-    ui.on_save_provider(|| {});
-    ui.on_delete_provider(|| {});
-    ui.on_save_app_settings(|| {});
-    ui.on_pick_default_workspace(|| {});
 
-    ui.run()
+    // Pump events from the client into the Slint model on a timer.
+    let timer = slint::Timer::default();
+    let weak2: Weak<MainWindow> = ui.as_weak();
+    let app_state3 = app_state.clone();
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(POLL_INTERVAL_MS),
+        move || {
+            let Some(client) = app_state3.client.borrow().clone() else { return };
+            let events = client.try_drain();
+            if events.is_empty() {
+                return;
+            }
+            let Some(w) = weak2.upgrade() else { return };
+            for ev in events {
+                handle_server_event(&w, &app_state3, ev);
+            }
+        },
+    );
+
+    ui.run().map_err(|e| JsValue::from_str(&format!("{e}")))?;
+
+    // Hold the timer for the lifetime of the app — main returns when run() exits.
+    drop(timer);
+    Ok(())
 }
 
-fn seed_demo_data(ui: &MainWindow) {
-    // History
-    let history = VecModel::from(vec![
-        TaskHistoryRow {
-            id: "demo-1".into(),
-            short_id: "7c3e8d2".into(),
-            status: "running".into(),
-            goal: "Fix login bug in src/auth/login.py".into(),
-            branch: "polaris/7c3e8d2".into(),
-        },
-        TaskHistoryRow {
-            id: "demo-2".into(),
-            short_id: "3a91f44".into(),
-            status: "succeeded".into(),
-            goal: "Add /users pagination endpoint".into(),
-            branch: "polaris/3a91f44".into(),
-        },
-        TaskHistoryRow {
-            id: "demo-3".into(),
-            short_id: "c401b8e".into(),
-            status: "failed".into(),
-            goal: "Refactor auth middleware".into(),
-            branch: "polaris/c401b8e".into(),
-        },
-    ]);
-    ui.set_history(ModelRc::new(history));
+#[derive(Default)]
+struct AppState {
+    client: RefCell<Option<Arc<Client>>>,
+    viewing: RefCell<Option<TaskId>>,
+    /// Cached task → goal text (for history rendering when ListTasks not handy).
+    task_goals: RefCell<std::collections::HashMap<TaskId, String>>,
+    /// Provider id list seeded from server.
+    providers: RefCell<Vec<polaris_protocol::ProviderListItem>>,
+}
 
-    // Status card
-    ui.set_status(StatusCard {
-        task_id: "7c3e8d2-…-c1b9".into(),
-        status: "running".into(),
-        branch: "polaris/7c3e8d2".into(),
-        steps: 12,
-        tokens_used: 4823,
-        seconds: 47,
-        pct_used: 12,
-        qa_line: "".into(),
-        final_sha: "".into(),
+fn install_callbacks(ui: &MainWindow, state: Rc<AppState>) {
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_start_task(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let goal = w.get_goal_text().to_string();
+            if goal.trim().is_empty() {
+                w.set_error_banner("Goal cannot be empty.".into());
+                return;
+            }
+            let criteria = lines_of(&w.get_criteria_text());
+            let checks = lines_of(&w.get_checks_text());
+            let workspace = w.get_workspace_path().to_string();
+            let dod = polaris_core::DefinitionOfDone {
+                criteria,
+                checks,
+            };
+            let cmd = Command::StartTask {
+                goal,
+                dod,
+                workspace: std::path::PathBuf::from(workspace),
+            };
+            send(&state, cmd, &w);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_stop_task(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let viewing = state.viewing.borrow().clone();
+            if let Some(task_id) = viewing {
+                send(&state, Command::StopTask { task_id }, &w);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_pick_workspace(move || {
+            // Browser file pickers can't return a host path; user types it.
+            if let Some(w) = weak.upgrade() {
+                w.set_info_banner(
+                    "Type the workspace path (the server resolves it on the host).".into(),
+                );
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_open_task(move |id_str| {
+            let Some(w) = weak.upgrade() else { return };
+            let Ok(uu) = uuid::Uuid::parse_str(id_str.as_str()) else { return };
+            let task_id = TaskId(uu);
+            *state.viewing.borrow_mut() = Some(task_id);
+            // Empty current event view; snapshot will hydrate.
+            w.set_events(empty_events());
+            w.set_decisions(empty_decisions());
+            send(&state, Command::SubscribeTask { task_id, since_seq: None }, &w);
+            send(&state, Command::GetTaskSnapshot { task_id }, &w);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_prefill_from_task(move |id_str| {
+            let Some(w) = weak.upgrade() else { return };
+            let Ok(uu) = uuid::Uuid::parse_str(id_str.as_str()) else { return };
+            *state.viewing.borrow_mut() = Some(TaskId(uu));
+            send(
+                &state,
+                Command::GetTaskSnapshot { task_id: TaskId(uu) },
+                &w,
+            );
+            w.set_info_banner("Loaded task. Adjust goal/DoD then Run.".into());
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_open_event(move |seq| {
+            if let Some(w) = weak.upgrade() {
+                let target = seq.max(0) as i32;
+                let events = w.get_events();
+                let mut found: Option<EventDetail> = None;
+                for i in 0..events.row_count() {
+                    if let Some(r) = events.row_data(i) {
+                        if r.seq == target {
+                            found = Some(EventDetail {
+                                seq: r.seq,
+                                timestamp: r.timestamp.clone(),
+                                kind: r.kind.clone(),
+                                summary: r.summary.clone(),
+                                intent: r.intent.clone(),
+                                raw_json: SharedString::from(format!(
+                                    "{{\n  \"seq\": {},\n  \"summary\": {:?}\n}}",
+                                    r.seq,
+                                    r.summary.to_string()
+                                )),
+                            });
+                            break;
+                        }
+                    }
+                }
+                if let Some(d) = found {
+                    w.set_event_detail(d);
+                    w.set_event_detail_open(true);
+                }
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_close_event_detail(move || {
+            if let Some(w) = weak.upgrade() {
+                w.set_event_detail_open(false);
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_give_feedback(move |kind| {
+            let Some(w) = weak.upgrade() else { return };
+            let viewing = state.viewing.borrow().clone();
+            if let Some(task_id) = viewing {
+                send(
+                    &state,
+                    Command::GiveFeedback {
+                        task_id,
+                        kind: kind.to_string(),
+                        note: None,
+                    },
+                    &w,
+                );
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_select_provider(move |i| {
+            if let Some(w) = weak.upgrade() {
+                let providers = w.get_providers();
+                if i >= 0 && (i as usize) < providers.row_count() {
+                    if let Some(row) = providers.row_data(i as usize) {
+                        w.set_provider_selected_index(i);
+                        w.set_provider_draft(ProviderDraft {
+                            id: row.id,
+                            name: row.name,
+                            protocol: row.protocol,
+                            endpoint: row.endpoint,
+                            default_model: row.default_model,
+                            api_key: "".into(),
+                        });
+                    }
+                }
+            }
+            let _ = state;
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_new_provider(move || {
+            if let Some(w) = weak.upgrade() {
+                w.set_provider_selected_index(-1);
+                w.set_provider_draft(ProviderDraft {
+                    id: "".into(),
+                    name: "".into(),
+                    protocol: "anthropic".into(),
+                    endpoint: "".into(),
+                    default_model: "".into(),
+                    api_key: "".into(),
+                });
+            }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_save_provider(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let draft = w.get_provider_draft();
+            if draft.name.trim().is_empty() {
+                w.set_error_banner("Provider name is required.".into());
+                return;
+            }
+            let proto = match polaris_core::Protocol::parse(draft.protocol.as_str()) {
+                Some(p) => p,
+                None => {
+                    w.set_error_banner(format!("Unknown protocol: {}", draft.protocol).into());
+                    return;
+                }
+            };
+            let id = if draft.id.is_empty() {
+                slug_id(draft.name.as_str())
+            } else {
+                draft.id.to_string()
+            };
+            let profile = polaris_core::ProviderProfile {
+                id: id.clone(),
+                name: draft.name.to_string(),
+                protocol: proto,
+                endpoint: draft.endpoint.to_string(),
+                default_model: draft.default_model.to_string(),
+            };
+            send(&state, Command::UpsertProvider(profile), &w);
+            if !draft.api_key.is_empty() {
+                send(
+                    &state,
+                    Command::SetApiKey {
+                        provider_id: id,
+                        key: draft.api_key.to_string(),
+                    },
+                    &w,
+                );
+            }
+            // Refresh provider list.
+            send(&state, Command::ListProviders, &w);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_delete_provider(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let draft = w.get_provider_draft();
+            if draft.id.is_empty() {
+                return;
+            }
+            send(
+                &state,
+                Command::DeleteProvider {
+                    id: draft.id.to_string(),
+                },
+                &w,
+            );
+            send(&state, Command::ListProviders, &w);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_save_app_settings(move || {
+            let Some(w) = weak.upgrade() else { return };
+            let v = w.get_app_settings();
+            let s = polaris_core::AppSettings {
+                executor: polaris_core::RoleSettings {
+                    profile_id: v.executor.profile_id.into(),
+                    model_override: v.executor.model_override.into(),
+                },
+                supervisor: polaris_core::RoleSettings {
+                    profile_id: v.supervisor.profile_id.into(),
+                    model_override: v.supervisor.model_override.into(),
+                },
+                qa: polaris_core::RoleSettings {
+                    profile_id: v.qa.profile_id.into(),
+                    model_override: v.qa.model_override.into(),
+                },
+                default_workspace: v.default_workspace.into(),
+                default_max_steps: v.default_max_steps as u64,
+                default_supervise_every: v.default_supervise_every as u64,
+                default_checkpoint_every: v.default_checkpoint_every as u64,
+                sandbox: polaris_core::SandboxSettings {
+                    kind: v.sandbox_kind.into(),
+                    docker_image: v.docker_image.into(),
+                    docker_memory_mb: v.docker_memory_mb as u64,
+                    docker_cpus: v.docker_cpus,
+                },
+            };
+            send(&state, Command::SaveSettings(s), &w);
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_pick_default_workspace(move || {
+            if let Some(w) = weak.upgrade() {
+                w.set_info_banner(
+                    "Type the workspace path (server resolves on host).".into(),
+                );
+            }
+        });
+    }
+}
+
+fn handle_server_event(w: &MainWindow, state: &AppState, ev: ServerEvent) {
+    match ev {
+        ServerEvent::HelloAccepted { .. } => {}
+        ServerEvent::HelloRejected { reason } => {
+            w.set_error_banner(format!("Auth rejected: {reason}").into());
+        }
+        ServerEvent::Ok { .. } | ServerEvent::Pong => {}
+        ServerEvent::Err { message, .. } => {
+            w.set_error_banner(message.into());
+        }
+        ServerEvent::TaskList { tasks } => {
+            update_history(w, state, &tasks);
+        }
+        ServerEvent::ProviderList { providers } => {
+            *state.providers.borrow_mut() = providers.clone();
+            update_providers(w, &providers);
+        }
+        ServerEvent::Settings { settings } => {
+            update_settings(w, &settings);
+            recompute_onboarding(w, state, &settings);
+        }
+        ServerEvent::TaskSnapshot {
+            task_id,
+            recent_events,
+            decisions,
+            status,
+            branch,
+            goal_text,
+            progress,
+        } => {
+            *state.viewing.borrow_mut() = Some(task_id);
+            let rows: Vec<EventRow> = recent_events.into_iter().map(event_to_row).collect();
+            w.set_events(ModelRc::new(VecModel::from(rows)));
+            let drows: Vec<DecisionRow> =
+                decisions.into_iter().map(decision_to_row).collect();
+            w.set_decisions(ModelRc::new(VecModel::from(drows)));
+            let card = StatusCard {
+                task_id: task_id.to_string().into(),
+                status: format!("{:?}", status).to_lowercase().into(),
+                branch: branch.into(),
+                steps: progress.steps as i32,
+                tokens_used: progress.tokens_used as i32,
+                seconds: progress.wall_clock_secs as i32,
+                pct_used: progress.pct_used as i32,
+                qa_line: "".into(),
+                final_sha: "".into(),
+            };
+            w.set_status(card);
+            // Cache the goal text for history hover.
+            state
+                .task_goals
+                .borrow_mut()
+                .insert(task_id, goal_text.clone());
+            // Prefill form so user sees what task this is.
+            w.set_goal_text(goal_text.into());
+        }
+        ServerEvent::TaskStarted { task_id, branch } => {
+            *state.viewing.borrow_mut() = Some(task_id);
+            w.set_info_banner(format!("Started {} ({})", short(&task_id.to_string()), branch).into());
+            // Subscribe so we receive its events.
+            if let Some(client) = state.client.borrow().as_ref().cloned() {
+                let _ = client.send(Command::SubscribeTask {
+                    task_id,
+                    since_seq: None,
+                });
+                let _ = client.send(Command::ListTasks);
+            }
+        }
+        ServerEvent::TaskEvent { task_id, event } => {
+            if state.viewing.borrow().as_ref() == Some(&task_id) {
+                push_event(w, event);
+            }
+        }
+        ServerEvent::TaskDecision { task_id, decision } => {
+            if state.viewing.borrow().as_ref() == Some(&task_id) {
+                push_decision(w, decision);
+            }
+        }
+        ServerEvent::TaskStatusChanged { task_id, status } => {
+            if state.viewing.borrow().as_ref() == Some(&task_id) {
+                let mut card = w.get_status();
+                card.status = format!("{:?}", status).to_lowercase().into();
+                w.set_status(card);
+            }
+        }
+        ServerEvent::TaskProgress { task_id, progress } => {
+            if state.viewing.borrow().as_ref() == Some(&task_id) {
+                let mut card = w.get_status();
+                card.steps = progress.steps as i32;
+                card.tokens_used = progress.tokens_used as i32;
+                card.seconds = progress.wall_clock_secs as i32;
+                card.pct_used = progress.pct_used as i32;
+                w.set_status(card);
+            }
+        }
+        ServerEvent::Alert { .. } | ServerEvent::AlertResolved { .. } => {}
+        ServerEvent::ProvidersChanged => {
+            if let Some(client) = state.client.borrow().as_ref().cloned() {
+                let _ = client.send(Command::ListProviders);
+            }
+        }
+        ServerEvent::SettingsChanged => {
+            if let Some(client) = state.client.borrow().as_ref().cloned() {
+                let _ = client.send(Command::GetSettings);
+            }
+        }
+        ServerEvent::TasksChanged => {
+            if let Some(client) = state.client.borrow().as_ref().cloned() {
+                let _ = client.send(Command::ListTasks);
+            }
+        }
+    }
+}
+
+fn push_event(w: &MainWindow, e: Event) {
+    let mut current = collect_events(w);
+    current.push(event_to_row(e));
+    if current.len() > 500 {
+        let drop = current.len() - 500;
+        current.drain(..drop);
+    }
+    w.set_events(ModelRc::new(VecModel::from(current)));
+}
+
+fn push_decision(w: &MainWindow, d: Decision) {
+    let model = w.get_decisions();
+    let mut current: Vec<DecisionRow> = Vec::new();
+    for i in 0..model.row_count() {
+        if let Some(r) = model.row_data(i) {
+            current.push(r);
+        }
+    }
+    current.push(decision_to_row(d));
+    w.set_decisions(ModelRc::new(VecModel::from(current)));
+}
+
+fn collect_events(w: &MainWindow) -> Vec<EventRow> {
+    let model = w.get_events();
+    let mut out = Vec::new();
+    for i in 0..model.row_count() {
+        if let Some(r) = model.row_data(i) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn update_history(w: &MainWindow, state: &AppState, tasks: &[TaskRow]) {
+    let mut rows = Vec::with_capacity(tasks.len());
+    for t in tasks {
+        state
+            .task_goals
+            .borrow_mut()
+            .insert(t.id, t.goal_text.clone());
+        rows.push(TaskHistoryRow {
+            id: t.id.to_string().into(),
+            short_id: short(&t.id.to_string()).into(),
+            status: format!("{:?}", t.status).to_lowercase().into(),
+            goal: t.goal_text.clone().into(),
+            branch: t.branch.clone().into(),
+        });
+    }
+    w.set_history(ModelRc::new(VecModel::from(rows)));
+}
+
+fn update_providers(w: &MainWindow, providers: &[polaris_protocol::ProviderListItem]) {
+    let rows: Vec<ProviderRow> = providers
+        .iter()
+        .map(|p| ProviderRow {
+            id: p.profile.id.clone().into(),
+            name: p.profile.name.clone().into(),
+            protocol: p.profile.protocol.as_str().to_string().into(),
+            endpoint: p.profile.endpoint.clone().into(),
+            default_model: p.profile.default_model.clone().into(),
+            has_key: p.has_key,
+        })
+        .collect();
+    let id_list: Vec<SharedString> = providers
+        .iter()
+        .map(|p| SharedString::from(p.profile.id.clone()))
+        .collect();
+    w.set_providers(ModelRc::new(VecModel::from(rows)));
+    w.set_provider_id_list(ModelRc::new(VecModel::from(id_list)));
+}
+
+fn update_settings(w: &MainWindow, s: &polaris_core::AppSettings) {
+    w.set_app_settings(AppSettingsView {
+        executor: RoleBinding {
+            profile_id: s.executor.profile_id.clone().into(),
+            model_override: s.executor.model_override.clone().into(),
+        },
+        supervisor: RoleBinding {
+            profile_id: s.supervisor.profile_id.clone().into(),
+            model_override: s.supervisor.model_override.clone().into(),
+        },
+        qa: RoleBinding {
+            profile_id: s.qa.profile_id.clone().into(),
+            model_override: s.qa.model_override.clone().into(),
+        },
+        default_workspace: s.default_workspace.clone().into(),
+        default_max_steps: s.default_max_steps as i32,
+        default_supervise_every: s.default_supervise_every as i32,
+        default_checkpoint_every: s.default_checkpoint_every as i32,
+        sandbox_kind: s.sandbox.kind.clone().into(),
+        docker_image: s.sandbox.docker_image.clone().into(),
+        docker_memory_mb: s.sandbox.docker_memory_mb as i32,
+        docker_cpus: s.sandbox.docker_cpus,
     });
+}
 
-    // Decisions
-    let decisions = VecModel::from(vec![
-        DecisionRow {
-            applies_at: 6,
-            deviation: "none".into(),
-            level: "allow".into(),
-            rationale: "On track — locating the bug before patching.".into(),
-            instruction: "".into(),
-            confidence: 0.9,
-        },
-        DecisionRow {
-            applies_at: 8,
-            deviation: "slight".into(),
-            level: "remind".into(),
-            rationale: "Trying a refactor when the goal is to fix.".into(),
-            instruction: "Stop refactoring auth, locate the bug.".into(),
-            confidence: 0.6,
-        },
-    ]);
-    ui.set_decisions(ModelRc::new(decisions));
+fn recompute_onboarding(w: &MainWindow, state: &AppState, s: &polaris_core::AppSettings) {
+    let no_providers = state.providers.borrow().is_empty();
+    let needs = no_providers
+        || s.executor.profile_id.is_empty()
+        || s.supervisor.profile_id.is_empty()
+        || s.qa.profile_id.is_empty();
+    w.set_needs_onboarding(needs);
+}
 
-    // Telemetry
-    let events = VecModel::from(vec![
-        EventRow {
-            seq: 1,
-            timestamp: "10:14:02".into(),
-            kind: "tool".into(),
-            summary: "read src/auth/login.py".into(),
-            intent: "Inspect current implementation.".into(),
-        },
-        EventRow {
-            seq: 2,
-            timestamp: "10:14:08".into(),
-            kind: "tool".into(),
-            summary: "edit src/auth/login.py".into(),
-            intent: "Patch the off-by-one in token validation.".into(),
-        },
-        EventRow {
-            seq: 3,
-            timestamp: "10:14:21".into(),
-            kind: "tool".into(),
-            summary: "run `cargo test` ⚠ E0432".into(),
-            intent: "Run the test suite.".into(),
-        },
-        EventRow {
-            seq: 4,
-            timestamp: "10:14:25".into(),
-            kind: "anomaly".into(),
-            summary: "loop: same error repeated 3+ times: E0432".into(),
-            intent: "".into(),
-        },
-        EventRow {
-            seq: 5,
-            timestamp: "10:14:31".into(),
-            kind: "report".into(),
-            summary: "Inspecting imports | unsure why E0432 fires".into(),
-            intent: "".into(),
-        },
-        EventRow {
-            seq: 6,
-            timestamp: "10:14:42".into(),
-            kind: "checkpoint".into(),
-            summary: "checkpoint at step 6".into(),
-            intent: "".into(),
-        },
-    ]);
-    ui.set_events(ModelRc::new(events));
+fn event_to_row(e: Event) -> EventRow {
+    let (kind, summary) = match &e.kind {
+        EventKind::ToolCall(tc) => {
+            let mut s = tc.tool.clone();
+            if let Some(f) = &tc.file {
+                s.push_str(&format!(" {}", f));
+            }
+            if let Some(c) = &tc.command {
+                s.push_str(&format!(" `{}`", truncate(c, 80)));
+            }
+            if let Some(err) = &tc.error {
+                s.push_str(&format!(" ⚠ {}", truncate(err, 80)));
+            }
+            ("tool", s)
+        }
+        EventKind::SelfReport {
+            current_action,
+            self_assessment,
+            ..
+        } => (
+            "report",
+            format!(
+                "{} | {}",
+                current_action,
+                self_assessment.clone().unwrap_or_default()
+            ),
+        ),
+        EventKind::AnomalySignal { rule, details } => (
+            "anomaly",
+            format!("{}: {}", rule, truncate(details, 120)),
+        ),
+        EventKind::InterventionApplied { decision_id } => (
+            "intervention",
+            format!("decision {}", decision_id),
+        ),
+        EventKind::CheckpointCreated { checkpoint_id } => (
+            "checkpoint",
+            format!("checkpoint {}", checkpoint_id.0),
+        ),
+        EventKind::ExecutorExited { exit_code, reason } => {
+            ("exit", format!("exit={} {}", exit_code, reason))
+        }
+    };
+    EventRow {
+        seq: e.seq.0 as i32,
+        timestamp: e.timestamp.format("%H:%M:%S").to_string().into(),
+        kind: kind.into(),
+        summary: summary.into(),
+        intent: e.executor_intent.unwrap_or_default().into(),
+    }
+}
 
-    // Providers (so the Providers tab isn't empty in the demo)
-    let providers = VecModel::from(vec![ProviderRow {
-        id: "demo".into(),
-        name: "Demo provider".into(),
-        protocol: "anthropic".into(),
-        endpoint: "".into(),
-        default_model: "claude-sonnet-4-6".into(),
-        has_key: true,
-    }]);
-    ui.set_providers(ModelRc::new(providers));
-    ui.set_provider_id_list(ModelRc::new(VecModel::from(vec![SharedString::from("demo")])));
+fn decision_to_row(d: Decision) -> DecisionRow {
+    DecisionRow {
+        applies_at: d.applies_at.0 as i32,
+        deviation: format!("{:?}", d.deviation).to_lowercase().into(),
+        level: format!("{:?}", d.level).to_lowercase().into(),
+        rationale: d.rationale.into(),
+        instruction: d.instruction.unwrap_or_default().into(),
+        confidence: d.confidence,
+    }
+}
+
+fn empty_events() -> ModelRc<EventRow> {
+    ModelRc::new(VecModel::<EventRow>::default())
+}
+fn empty_decisions() -> ModelRc<DecisionRow> {
+    ModelRc::new(VecModel::<DecisionRow>::default())
+}
+
+fn lines_of(s: &SharedString) -> Vec<String> {
+    s.as_str()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        s.to_string()
+    } else {
+        let mut end = n;
+        while !s.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        format!("{}…", &s[..end])
+    }
+}
+
+fn short(s: &str) -> String {
+    s.chars().take(8).collect()
+}
+
+fn slug_id(name: &str) -> String {
+    let mut s = String::with_capacity(name.len() + 6);
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            s.push(c.to_ascii_lowercase());
+        } else if !s.is_empty() && !s.ends_with('-') {
+            s.push('-');
+        }
+    }
+    let s = s.trim_matches('-').to_string();
+    if s.is_empty() {
+        return uuid::Uuid::new_v4().to_string();
+    }
+    let suffix: String = uuid::Uuid::new_v4().to_string().chars().take(6).collect();
+    format!("{s}-{suffix}")
+}
+
+fn send(state: &AppState, command: Command, w: &MainWindow) {
+    let Some(client) = state.client.borrow().as_ref().cloned() else {
+        w.set_error_banner("Not connected.".into());
+        return;
+    };
+    if let Err(e) = client.send(command) {
+        w.set_error_banner(format!("Send failed: {e}").into());
+    }
+}
+
+fn ws_url() -> String {
+    let win = web_sys::window().expect("no window");
+    let loc = win.location();
+    let proto = loc.protocol().unwrap_or_else(|_| "http:".into());
+    let host = loc.host().unwrap_or_else(|_| "localhost".into());
+    let scheme = if proto == "https:" { "wss" } else { "ws" };
+    format!("{scheme}://{host}/ws")
+}
+
+fn read_global(name: &str) -> Option<String> {
+    let win = web_sys::window()?;
+    let val = js_sys::Reflect::get(&win, &JsValue::from_str(name)).ok()?;
+    val.as_string()
+}
+
+#[allow(dead_code)]
+fn _suppress_unused() {
+    let _ = EventSeq::ZERO;
+    let _ = TaskStatus::Pending;
+    let _ = ProgressView {
+        steps: 0,
+        tokens_used: 0,
+        wall_clock_secs: 0,
+        pct_used: 0,
+    };
 }
