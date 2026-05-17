@@ -4,6 +4,12 @@ members = [
     "crates/polaris-core",
     "crates/polaris-runtime",
     "crates/polaris-ui",
+    "crates/polaris-web",
+]
+default-members = [
+    "crates/polaris-core",
+    "crates/polaris-runtime",
+    "crates/polaris-ui",
 ]
 
 [workspace.package]

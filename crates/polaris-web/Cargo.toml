@@ -1,0 +1,26 @@
+[package]
+name = "polaris-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Polaris UI compiled for the browser (Slint -> wasm)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+slint = "1.8"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["console"] }
+console_error_panic_hook = "0.1"
+getrandom = { version = "0.2", features = ["js"] }
+
+[build-dependencies]
+slint-build = "1.8"
+
+[package.metadata.wasm-pack.profile.release]
+# wasm-opt is a separate binary; skip the post-processing step so a fresh
+# clone can build the bundle with just `wasm-pack build`.
+wasm-opt = false

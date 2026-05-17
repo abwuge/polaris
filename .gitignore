@@ -16,3 +16,6 @@ Cargo.lock.bak
 
 .env
 .env.local
+
+# wasm-pack output (rebuilt by `make web` / `wasm-pack build`)
+crates/polaris-web/web/pkg/

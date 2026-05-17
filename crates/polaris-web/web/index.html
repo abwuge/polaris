@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Polaris · Web Preview</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      background: #0A0A0B;
+      overflow: hidden;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      outline: none;
+    }
+    #loader {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #A1A1A6;
+      font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
+      font-size: 13px;
+      pointer-events: none;
+      z-index: 1;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+  <div id="loader">Loading Polaris…</div>
+  <script type="module">
+    import init from './pkg/polaris_web.js';
+    init()
+      .then(() => {
+        document.getElementById('loader')?.remove();
+      })
+      .catch(err => {
+        // Slint exits its event loop by throwing; that's not a real error.
+        if (!String(err).includes("Using exceptions for control flow")) {
+          console.error(err);
+          const loader = document.getElementById('loader');
+          if (loader) loader.textContent = 'Failed to load: ' + err;
+        }
+      });
+  </script>
+</body>
+</html>
