@@ -775,9 +775,12 @@ fn push_viewport_size(ui: &MainWindow) {
         .unwrap_or(840.0);
     ui.window()
         .set_size(LogicalSize::new(w as f32, h as f32));
-    // Drive the responsive breakpoint from JS viewport directly. Slint's
-    // wasm backend doesn't always propagate set_size to the layout's
-    // observed `width`, so we set the props explicitly.
+    // Drive the viewport size + responsive breakpoint from JS-side. Slint's
+    // wasm backend doesn't propagate set_size to layout's observed `width`
+    // reliably, so we set explicit viewport-width/height props that all
+    // top-level content sizes to.
+    ui.set_viewport_width(w as f32);
+    ui.set_viewport_height(h as f32);
     ui.set_is_mobile(w < 720.0);
     ui.set_is_narrow(w < 1080.0);
 }

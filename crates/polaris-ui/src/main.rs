@@ -113,6 +113,7 @@ fn main() -> Result<()> {
                 if let Some(w) = weak.upgrade() {
                     let size = w.window().size().to_logical(w.window().scale_factor());
                     let width = size.width;
+                    let height = size.height;
                     let new_mobile = width < 720.0;
                     let new_narrow = width < 1080.0;
                     if w.get_is_mobile() != new_mobile {
@@ -120,6 +121,12 @@ fn main() -> Result<()> {
                     }
                     if w.get_is_narrow() != new_narrow {
                         w.set_is_narrow(new_narrow);
+                    }
+                    if (w.get_viewport_width() - width).abs() > 0.5 {
+                        w.set_viewport_width(width);
+                    }
+                    if (w.get_viewport_height() - height).abs() > 0.5 {
+                        w.set_viewport_height(height);
                     }
                 }
             },

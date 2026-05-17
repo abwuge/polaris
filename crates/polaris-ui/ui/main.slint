@@ -283,6 +283,12 @@ export component MainWindow inherits Window {
     in-out property <bool> is-mobile: false;
     in-out property <bool> is-narrow: false;
     in-out property <bool> mobile-drawer-open: false;
+    // Actual viewport size, also driven from Rust. The Window's own
+    // `width`/`height` are unreliable on the wasm backend (they reflect
+    // preferred-size, not the canvas), so all top-level content explicitly
+    // sizes to these properties instead of inheriting from root.
+    in-out property <length> viewport-width: 1320px;
+    in-out property <length> viewport-height: 840px;
 
     // ---- Bindings ----
     in-out property <string> goal-text;
@@ -351,6 +357,10 @@ export component MainWindow inherits Window {
     callback pick-default-workspace();
 
     HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: viewport-width;
+        height: viewport-height;
         spacing: 0px;
 
         // ===== SIDEBAR (desktop only) =====
@@ -1997,13 +2007,17 @@ export component MainWindow inherits Window {
 
     // ===== Mobile drawer (recent tasks + nav) =====
     if is-mobile && mobile-drawer-open : Rectangle {
+        x: 0;
+        y: 0;
+        width: viewport-width;
+        height: viewport-height;
         background: #000000aa;
         TouchArea { clicked => { mobile-drawer-open = false; } }
         Rectangle {
             x: 0;
             y: 0;
-            width: min(280px, root.width - 60px);
-            height: root.height;
+            width: min(280px, viewport-width - 60px);
+            height: viewport-height;
             background: Theme.bg-elevated;
             Rectangle {
                 x: parent.width - 1px;
@@ -2094,8 +2108,8 @@ export component MainWindow inherits Window {
     // ===== Mobile bottom tab bar =====
     if is-mobile : Rectangle {
         x: 0;
-        y: parent.height - 60px;
-        width: parent.width;
+        y: viewport-height - 60px;
+        width: viewport-width;
         height: 60px;
         background: Theme.bg-elevated;
         Rectangle {
@@ -2180,11 +2194,15 @@ export component MainWindow inherits Window {
 
     // ===== Event detail modal =====
     if event-detail-open : Rectangle {
+        x: 0;
+        y: 0;
+        width: viewport-width;
+        height: viewport-height;
         background: #000000bf;
         TouchArea { clicked => { close-event-detail(); } }
         Rectangle {
-            width: min(720px, parent.width - 64px);
-            height: min(560px, parent.height - 64px);
+            width: min(720px, viewport-width - 64px);
+            height: min(560px, viewport-height - 64px);
             background: Theme.surface;
             border-radius: 12px;
             border-width: 1px;
