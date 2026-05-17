@@ -11,7 +11,7 @@ use polaris_runtime::llm::ModelId;
 use polaris_runtime::orchestrator::RoleClient;
 use polaris_runtime::sandbox::{SandboxConfig, SandboxKind};
 use polaris_runtime::settings::{
-    AppSettings, Protocol, ProviderProfile, RoleSettings, load_api_key, save_api_key,
+    AppSettings, Protocol, ProviderProfile, RoleSettings, SandboxSettings, load_api_key, save_api_key,
 };
 use polaris_runtime::telemetry::RuleConfig;
 use polaris_runtime::{CancelHandle, Orchestrator, OrchestratorConfig, Store};
@@ -56,6 +56,7 @@ fn main() -> Result<()> {
     runtime.block_on(refresh_providers(&window, &store));
     runtime.block_on(refresh_app_settings(&window, &store));
     runtime.block_on(refresh_history(&window, &store));
+    runtime.block_on(refresh_onboarding(&window, &store));
 
     // Default workspace = settings.default_workspace if set else cwd
     {
@@ -179,6 +180,102 @@ fn main() -> Result<()> {
         });
     }
 
+    // ============== Prefill form from a past task ==============
+    {
+        let runtime_handle = runtime.handle().clone();
+        let window_weak: Weak<MainWindow> = window.as_weak();
+        let store = store.clone();
+        window.on_prefill_from_task(move |id_str| {
+            let id_str = id_str.to_string();
+            let store = store.clone();
+            let window_weak = window_weak.clone();
+            runtime_handle.spawn(async move {
+                let task_id = match uuid::Uuid::parse_str(&id_str) {
+                    Ok(u) => TaskId(u),
+                    Err(_) => return,
+                };
+                let (task, ws) = match store.get_task(task_id).await {
+                    Ok(t) => t,
+                    Err(_) => return,
+                };
+                let goal = match store.get_goal(task.goal_id).await {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                let goal_text = goal.text.clone();
+                let criteria = goal.dod.criteria.join("\n");
+                let checks = goal.dod.checks.join("\n");
+                let window_weak2 = window_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = window_weak2.upgrade() {
+                        w.set_goal_text(goal_text.into());
+                        w.set_criteria_text(criteria.into());
+                        w.set_checks_text(checks.into());
+                        w.set_workspace_path(ws.into());
+                        w.set_info_banner("Loaded goal & DoD into form. Edit and Run again.".into());
+                    }
+                });
+            });
+        });
+    }
+
+    // ============== Event detail panel ==============
+    {
+        let active = active.clone();
+        let runtime_handle = runtime.handle().clone();
+        let window_weak: Weak<MainWindow> = window.as_weak();
+        let store = store.clone();
+        window.on_open_event(move |seq| {
+            let seq_val = seq;
+            let active = active.clone();
+            let store = store.clone();
+            let window_weak = window_weak.clone();
+            runtime_handle.spawn(async move {
+                let task_id = {
+                    let a = active.lock().await;
+                    a.viewing.or(a.task_id)
+                };
+                let Some(task_id) = task_id else { return };
+                let target = polaris_core::EventSeq(seq_val.max(0) as u64);
+                let after = if target.0 == 0 {
+                    polaris_core::EventSeq::ZERO
+                } else {
+                    polaris_core::EventSeq(target.0 - 1)
+                };
+                let evs = store.events_after(task_id, after).await.unwrap_or_default();
+                let ev = match evs.into_iter().find(|e| e.seq == target) {
+                    Some(e) => e,
+                    None => return,
+                };
+                let raw = serde_json::to_string_pretty(&ev).unwrap_or_default();
+                let row = event_to_row(ev.clone());
+                let detail = EventDetail {
+                    seq: row.seq,
+                    timestamp: row.timestamp,
+                    kind: row.kind,
+                    summary: row.summary,
+                    intent: row.intent,
+                    raw_json: raw.into(),
+                };
+                let window_weak2 = window_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = window_weak2.upgrade() {
+                        w.set_event_detail(detail);
+                        w.set_event_detail_open(true);
+                    }
+                });
+            });
+        });
+    }
+    {
+        let window_weak: Weak<MainWindow> = window.as_weak();
+        window.on_close_event_detail(move || {
+            if let Some(w) = window_weak.upgrade() {
+                w.set_event_detail_open(false);
+            }
+        });
+    }
+
     // ============== Feedback ==============
     {
         let store = store.clone();
@@ -291,6 +388,7 @@ fn main() -> Result<()> {
                 }
                 push_info(&window_weak, format!("saved provider {}", profile.name));
                 refresh_providers_async(&window_weak, &store).await;
+                refresh_onboarding_async(&window_weak, &store).await;
             });
         });
     }
@@ -314,6 +412,7 @@ fn main() -> Result<()> {
                 }
                 push_info(&window_weak, "deleted provider".to_string());
                 refresh_providers_async(&window_weak, &store).await;
+                refresh_onboarding_async(&window_weak, &store).await;
                 if let Some(w) = window_weak.upgrade() {
                     w.set_provider_selected_index(-1);
                     w.set_provider_draft(ProviderDraft {
@@ -356,12 +455,19 @@ fn main() -> Result<()> {
                 default_max_steps: v.default_max_steps as u64,
                 default_supervise_every: v.default_supervise_every as u64,
                 default_checkpoint_every: v.default_checkpoint_every as u64,
+                sandbox: SandboxSettings {
+                    kind: v.sandbox_kind.into(),
+                    docker_image: v.docker_image.into(),
+                    docker_memory_mb: v.docker_memory_mb as u64,
+                    docker_cpus: v.docker_cpus,
+                },
             };
             runtime_handle.spawn(async move {
                 if let Err(e) = store.save_app_settings(&s).await {
                     push_error(&window_weak, format!("save settings failed: {e}"));
                 } else {
                     push_info(&window_weak, "settings saved".into());
+                    refresh_onboarding_async(&window_weak, &store).await;
                 }
             });
         });
@@ -500,6 +606,16 @@ async fn launch_task(
         .await
         .context("QA role not configured.")?;
 
+    let sandbox_kind = match settings.sandbox.kind.as_str() {
+        "docker" => SandboxKind::Docker {
+            image: settings.sandbox.docker_image.clone(),
+            network_allowlist: vec![],
+            memory_mb: settings.sandbox.docker_memory_mb,
+            cpus: settings.sandbox.docker_cpus,
+        },
+        _ => SandboxKind::Local,
+    };
+
     let dod = DefinitionOfDone { criteria, checks };
     let cfg = OrchestratorConfig {
         workspace: workspace.clone(),
@@ -518,7 +634,7 @@ async fn launch_task(
         qa: qa_client,
         sandbox: SandboxConfig {
             workspace: workspace.clone(),
-            kind: SandboxKind::Local,
+            kind: sandbox_kind,
         },
     };
 
@@ -908,6 +1024,31 @@ async fn refresh_providers_async(window: &Weak<MainWindow>, store: &Store) {
     });
 }
 
+async fn refresh_onboarding(window: &MainWindow, store: &Store) {
+    let providers = store.list_providers().await.unwrap_or_default();
+    let s = store.load_app_settings().await.unwrap_or_default();
+    let needs = providers.is_empty()
+        || s.executor.profile_id.is_empty()
+        || s.supervisor.profile_id.is_empty()
+        || s.qa.profile_id.is_empty();
+    window.set_needs_onboarding(needs);
+}
+
+async fn refresh_onboarding_async(window: &Weak<MainWindow>, store: &Store) {
+    let providers = store.list_providers().await.unwrap_or_default();
+    let s = store.load_app_settings().await.unwrap_or_default();
+    let needs = providers.is_empty()
+        || s.executor.profile_id.is_empty()
+        || s.supervisor.profile_id.is_empty()
+        || s.qa.profile_id.is_empty();
+    let window = window.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(w) = window.upgrade() {
+            w.set_needs_onboarding(needs);
+        }
+    });
+}
+
 async fn refresh_app_settings(window: &MainWindow, store: &Store) {
     let s = store.load_app_settings().await.unwrap_or_default();
     window.set_app_settings(AppSettingsView {
@@ -927,6 +1068,10 @@ async fn refresh_app_settings(window: &MainWindow, store: &Store) {
         default_max_steps: s.default_max_steps as i32,
         default_supervise_every: s.default_supervise_every as i32,
         default_checkpoint_every: s.default_checkpoint_every as i32,
+        sandbox_kind: s.sandbox.kind.into(),
+        docker_image: s.sandbox.docker_image.into(),
+        docker_memory_mb: s.sandbox.docker_memory_mb as i32,
+        docker_cpus: s.sandbox.docker_cpus,
     });
 }
 

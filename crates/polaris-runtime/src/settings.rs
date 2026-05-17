@@ -85,6 +85,26 @@ pub struct RoleSettings {
     pub model_override: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SandboxSettings {
+    /// "local" or "docker"
+    pub kind: String,
+    pub docker_image: String,
+    pub docker_memory_mb: u64,
+    pub docker_cpus: f32,
+}
+
+impl Default for SandboxSettings {
+    fn default() -> Self {
+        Self {
+            kind: "local".to_string(),
+            docker_image: "alpine:3.20".to_string(),
+            docker_memory_mb: 4096,
+            docker_cpus: 2.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppSettings {
     pub executor: RoleSettings,
@@ -94,6 +114,8 @@ pub struct AppSettings {
     pub default_max_steps: u64,
     pub default_supervise_every: u64,
     pub default_checkpoint_every: u64,
+    #[serde(default)]
+    pub sandbox: SandboxSettings,
 }
 
 impl AppSettings {
@@ -106,6 +128,7 @@ impl AppSettings {
             default_max_steps: 30,
             default_supervise_every: 5,
             default_checkpoint_every: 5,
+            sandbox: SandboxSettings::default(),
         }
     }
 }

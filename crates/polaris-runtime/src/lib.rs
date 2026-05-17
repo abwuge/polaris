@@ -16,7 +16,7 @@ pub use git::GitOps;
 pub use orchestrator::{CancelHandle, Orchestrator, OrchestratorConfig, ProgressSnapshot, RunReport};
 pub use qa::{QaOutcome, QualityGate};
 pub use sandbox::{Sandbox, SandboxConfig, SandboxKind};
-pub use settings::{AppSettings, Protocol, ProviderProfile, RoleSettings};
+pub use settings::{AppSettings, Protocol, ProviderProfile, RoleSettings, SandboxSettings};
 pub use store::Store;
 pub use supervisor::Supervisor;
 pub use telemetry::{RuleConfig, Telemetry};

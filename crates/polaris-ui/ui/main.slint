@@ -77,6 +77,19 @@ export struct AppSettingsView {
     default-max-steps: int,
     default-supervise-every: int,
     default-checkpoint-every: int,
+    sandbox-kind: string,         // "local" | "docker"
+    docker-image: string,
+    docker-memory-mb: int,
+    docker-cpus: float,
+}
+
+export struct EventDetail {
+    seq: int,
+    timestamp: string,
+    kind: string,
+    summary: string,
+    intent: string,
+    raw-json: string,    // pretty-printed event JSON
 }
 
 export component MainWindow inherits Window {
@@ -122,8 +135,22 @@ export component MainWindow inherits Window {
         default-max-steps: 30,
         default-supervise-every: 5,
         default-checkpoint-every: 5,
+        sandbox-kind: "local",
+        docker-image: "alpine:3.20",
+        docker-memory-mb: 4096,
+        docker-cpus: 2.0,
     };
-    in property <[string]> provider-id-list;     // for combo-box population
+    in property <[string]> provider-id-list;
+    in property <[string]> sandbox-kind-list: ["local", "docker"];
+
+    // ---- Onboarding banner ----
+    in property <bool> needs-onboarding;
+    in property <int> active-tab;
+    out property <int> requested-tab: -1;
+
+    // ---- Event detail panel ----
+    in-out property <EventDetail> event-detail: { seq: -1 };
+    in-out property <bool> event-detail-open;
 
     // ---- Callbacks ----
     callback start-task();
@@ -131,6 +158,9 @@ export component MainWindow inherits Window {
     callback pick-workspace();
     callback give-feedback(string /* "good" | "bad" */);
     callback open-task(string /* task id */);
+    callback prefill-from-task(string /* task id */);
+    callback open-event(int /* event seq */);
+    callback close-event-detail();
 
     callback select-provider(int /* index */);
     callback new-provider();
@@ -144,12 +174,39 @@ export component MainWindow inherits Window {
     // Layout
     // ===================================================================
     TabWidget {
+        current-index: requested-tab >= 0 ? requested-tab : 0;
         // -------- TASKS ------------------------------------------------
         Tab {
             title: "Tasks";
-            HorizontalBox {
-                padding: 12px;
-                spacing: 12px;
+            VerticalBox {
+                padding: 0px;
+                spacing: 0px;
+                if needs-onboarding : Rectangle {
+                    background: #2a2418;
+                    border-radius: 0px;
+                    HorizontalBox {
+                        padding: 12px;
+                        spacing: 10px;
+                        Text {
+                            text: "👋 Welcome — finish setup before running a task.";
+                            color: #ffd687;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {} // spacer
+                        Button {
+                            text: "Open Providers";
+                            clicked => { requested-tab = 1; }
+                        }
+                        Button {
+                            text: "Open Settings";
+                            clicked => { requested-tab = 2; }
+                        }
+                    }
+                }
+                HorizontalBox {
+                    padding: 12px;
+                    spacing: 12px;
 
                 // ---- Left: form + history ----
                 VerticalBox {
@@ -240,32 +297,49 @@ export component MainWindow inherits Window {
                                     for h in history: Rectangle {
                                         background: h.id == status.task-id ? #232a33 : transparent;
                                         border-radius: 3px;
-                                        ta := TouchArea {
-                                            clicked => { open-task(h.id); }
-                                            HorizontalBox {
-                                                padding: 6px;
-                                                spacing: 8px;
-                                                Text {
-                                                    text: h.short-id;
-                                                    color: #9aa3ad;
-                                                    font-size: 11px;
-                                                    width: 70px;
+                                        HorizontalBox {
+                                            padding: 0px;
+                                            spacing: 0px;
+                                            ta := TouchArea {
+                                                clicked => { open-task(h.id); }
+                                                HorizontalBox {
+                                                    padding: 6px;
+                                                    spacing: 8px;
+                                                    Text {
+                                                        text: h.short-id;
+                                                        color: #9aa3ad;
+                                                        font-size: 11px;
+                                                        width: 70px;
+                                                    }
+                                                    Text {
+                                                        text: h.status;
+                                                        color: h.status == "succeeded" ? #62d28a :
+                                                               h.status == "failed" ? #e25c5c :
+                                                               h.status == "running" ? #ddc55a :
+                                                               h.status == "halted" ? #e0a96d :
+                                                               h.status == "aborted" ? #b86d6d : #9aa3ad;
+                                                        font-size: 11px;
+                                                        width: 80px;
+                                                    }
+                                                    Text {
+                                                        text: h.goal;
+                                                        color: #c8c8c8;
+                                                        overflow: elide;
+                                                        font-size: 11px;
+                                                    }
                                                 }
-                                                Text {
-                                                    text: h.status;
-                                                    color: h.status == "succeeded" ? #62d28a :
-                                                           h.status == "failed" ? #e25c5c :
-                                                           h.status == "running" ? #ddc55a :
-                                                           h.status == "halted" ? #e0a96d :
-                                                           h.status == "aborted" ? #b86d6d : #9aa3ad;
-                                                    font-size: 11px;
-                                                    width: 80px;
-                                                }
-                                                Text {
-                                                    text: h.goal;
-                                                    color: #c8c8c8;
-                                                    overflow: elide;
-                                                    font-size: 11px;
+                                            }
+                                            Rectangle {
+                                                width: 28px;
+                                                TouchArea {
+                                                    clicked => { prefill-from-task(h.id); }
+                                                    Text {
+                                                        text: "↻";
+                                                        color: #9ec1ff;
+                                                        font-size: 13px;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
                                                 }
                                             }
                                         }
@@ -408,32 +482,35 @@ export component MainWindow inherits Window {
                                     for e in events: Rectangle {
                                         background: e.kind == "anomaly" ? #2a1d1d : transparent;
                                         border-radius: 3px;
-                                        HorizontalBox {
-                                            padding: 4px;
-                                            spacing: 8px;
-                                            Text {
-                                                text: "#" + e.seq;
-                                                color: #6b7079;
-                                                width: 50px;
-                                                font-size: 11px;
-                                            }
-                                            Text {
-                                                text: e.kind;
-                                                width: 90px;
-                                                font-weight: 700;
-                                                font-size: 11px;
-                                                color: e.kind == "anomaly" ? #e25c5c :
-                                                       e.kind == "tool" ? #9ec1ff :
-                                                       e.kind == "report" ? #c8c8c8 :
-                                                       e.kind == "intervention" ? #e0a96d :
-                                                       e.kind == "checkpoint" ? #62d28a :
-                                                       e.kind == "exit" ? #ddc55a : #c8c8c8;
-                                            }
-                                            Text {
-                                                text: e.summary;
-                                                color: #c8c8c8;
-                                                wrap: no-wrap;
-                                                overflow: elide;
+                                        TouchArea {
+                                            clicked => { open-event(e.seq); }
+                                            HorizontalBox {
+                                                padding: 4px;
+                                                spacing: 8px;
+                                                Text {
+                                                    text: "#" + e.seq;
+                                                    color: #6b7079;
+                                                    width: 50px;
+                                                    font-size: 11px;
+                                                }
+                                                Text {
+                                                    text: e.kind;
+                                                    width: 90px;
+                                                    font-weight: 700;
+                                                    font-size: 11px;
+                                                    color: e.kind == "anomaly" ? #e25c5c :
+                                                           e.kind == "tool" ? #9ec1ff :
+                                                           e.kind == "report" ? #c8c8c8 :
+                                                           e.kind == "intervention" ? #e0a96d :
+                                                           e.kind == "checkpoint" ? #62d28a :
+                                                           e.kind == "exit" ? #ddc55a : #c8c8c8;
+                                                }
+                                                Text {
+                                                    text: e.summary;
+                                                    color: #c8c8c8;
+                                                    wrap: no-wrap;
+                                                    overflow: elide;
+                                                }
                                             }
                                         }
                                     }
@@ -447,8 +524,9 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-            }
-        }
+            }   // close HorizontalBox (Tasks body)
+            }   // close VerticalBox (Tasks tab wrapper)
+        }   // close Tab (Tasks)
 
         // -------- PROVIDERS --------------------------------------------
         Tab {
@@ -733,10 +811,113 @@ export component MainWindow inherits Window {
                             }
                         }
 
+                        Rectangle { height: 1px; background: #2a3038; }
+
+                        Text { text: "Sandbox"; font-size: 16px; color: #e6e6e6; }
+
+                        HorizontalBox {
+                            padding: 0px;
+                            Text { text: "Kind"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
+                            ComboBox {
+                                model: sandbox-kind-list;
+                                current-value: app-settings.sandbox-kind;
+                                selected(v) => { app-settings.sandbox-kind = v; }
+                            }
+                        }
+                        if app-settings.sandbox-kind == "docker" : VerticalBox {
+                            spacing: 6px;
+                            padding: 0px;
+                            HorizontalBox {
+                                padding: 0px;
+                                Text { text: "Image"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
+                                LineEdit {
+                                    text: app-settings.docker-image;
+                                    edited(s) => { app-settings.docker-image = s; }
+                                    placeholder-text: "alpine:3.20";
+                                }
+                            }
+                            HorizontalBox {
+                                padding: 0px;
+                                Text { text: "Memory MB"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
+                                LineEdit {
+                                    input-type: number;
+                                    text: app-settings.docker-memory-mb;
+                                    edited(s) => { app-settings.docker-memory-mb = s.to-float(); }
+                                }
+                            }
+                            HorizontalBox {
+                                padding: 0px;
+                                Text { text: "CPUs"; color: #9aa3ad; width: 110px; vertical-alignment: center; }
+                                LineEdit {
+                                    input-type: number;
+                                    text: app-settings.docker-cpus;
+                                    edited(s) => { app-settings.docker-cpus = s.to-float(); }
+                                }
+                            }
+                            Text {
+                                text: "Each shell command runs in a fresh `docker run --rm --network none` container. Requires a working `docker` CLI on PATH.";
+                                color: #6b7079;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+
                         HorizontalBox {
                             padding: 0px;
                             Button { text: "💾 Save settings"; clicked => { save-app-settings(); } }
                         }
+                    }
+                }
+            }
+        }
+    }   // close TabWidget
+
+    // ---- Event detail overlay (modal) -----------------------------------
+    if event-detail-open : Rectangle {
+        background: #000000bf;
+        TouchArea { clicked => { close-event-detail(); } }
+        Rectangle {
+            width: 720px;
+            height: 540px;
+            background: #1c2027;
+            border-radius: 8px;
+            VerticalBox {
+                padding: 16px;
+                spacing: 10px;
+                HorizontalBox {
+                    padding: 0px;
+                    Text {
+                        text: "Event #" + event-detail.seq + "  ·  " + event-detail.kind + "  ·  " + event-detail.timestamp;
+                        font-size: 14px;
+                        color: #e6e6e6;
+                    }
+                    Rectangle { } // spacer
+                    Button {
+                        text: "Close";
+                        clicked => { close-event-detail(); }
+                    }
+                }
+                if event-detail.intent != "" : Rectangle {
+                    background: #232a33;
+                    border-radius: 4px;
+                    VerticalBox {
+                        padding: 8px;
+                        spacing: 2px;
+                        Text { text: "intent"; color: #9aa3ad; font-size: 11px; }
+                        Text {
+                            text: event-detail.intent;
+                            color: #e6e6e6;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                Text { text: "raw"; color: #9aa3ad; font-size: 11px; }
+                ScrollView {
+                    Text {
+                        text: event-detail.raw-json;
+                        color: #c8c8c8;
+                        font-size: 11px;
+                        wrap: word-wrap;
                     }
                 }
             }
