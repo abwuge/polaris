@@ -1,0 +1,23 @@
+[package]
+name = "polaris-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Polaris runtime: LLM clients, sandbox, telemetry, supervisor loop"
+
+[dependencies]
+polaris-core = { path = "../polaris-core" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+
+genai = "0.1"
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "macros", "chrono", "uuid"] }
+bollard = "0.17"
+notify = "6.1"
