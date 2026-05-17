@@ -13,11 +13,13 @@
       background: #0A0A0B;
       overflow: hidden;
     }
+    /* Slint sizes the canvas itself; we just position it. */
     canvas {
       display: block;
-      width: 100%;
-      height: 100%;
+      position: fixed;
+      inset: 0;
       outline: none;
+      touch-action: none;
     }
     #loader {
       position: fixed;
@@ -40,24 +42,15 @@
   <script src="/auth.js"></script>
   <script type="module">
     import init from './pkg/polaris_web.js';
-    // init() runs the Slint event loop and only "returns" by throwing —
-    // Slint exits its loop via an exception. So we remove the loader as soon
-    // as init() resolves the wasm module *or* a short timeout elapses, and
-    // swallow the control-flow exception in the catch.
-    const loader = document.getElementById('loader');
-    setTimeout(() => loader?.remove(), 1500);
-    init()
-      .then(() => loader?.remove())
-      .catch(err => {
-        loader?.remove();
-        if (!String(err).includes("Using exceptions for control flow")) {
-          console.error(err);
-          const fail = document.createElement('div');
-          fail.id = 'loader';
-          fail.textContent = 'Failed to load: ' + err;
-          document.body.appendChild(fail);
-        }
-      });
+    // The Rust side removes #loader once the UI is constructed.
+    // Slint exits its event loop by throwing — swallow that string.
+    init().catch(err => {
+      const s = String(err);
+      if (s.includes("Using exceptions for control flow")) return;
+      console.error(err);
+      const fail = document.getElementById('loader');
+      if (fail) fail.textContent = 'Failed to load: ' + s;
+    });
   </script>
 </body>
 </html>

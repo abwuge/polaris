@@ -277,21 +277,12 @@ export component MainWindow inherits Window {
     default-font-family: "Inter";
     default-font-size: 13px;
 
-    // Responsive breakpoint. Updated via changed-callback rather than a live
-    // binding to avoid a layoutinfo↔width cycle that pins the value to the
-    // window's preferred-width during initial layout.
+    // Responsive breakpoint. Driven externally from Rust (both desktop and
+    // web push the value) — we don't read self.width here because Slint's
+    // wasm backend reports the preferred-size, not the viewport size.
     in-out property <bool> is-mobile: false;
     in-out property <bool> is-narrow: false;
     in-out property <bool> mobile-drawer-open: false;
-
-    init => {
-        self.is-mobile = self.width < 720px;
-        self.is-narrow = self.width < 1080px;
-    }
-    changed width => {
-        self.is-mobile = self.width < 720px;
-        self.is-narrow = self.width < 1080px;
-    }
 
     // ---- Bindings ----
     in-out property <string> goal-text;

@@ -100,6 +100,32 @@ fn main() -> Result<()> {
         );
     }
 
+    // Responsive breakpoint: poll the window's logical size on a slow
+    // timer and push is-mobile / is-narrow. Slint's `changed width` is
+    // unreliable on some backends, so we drive the property externally.
+    let breakpoint_timer = Timer::default();
+    {
+        let weak: Weak<MainWindow> = window.as_weak();
+        breakpoint_timer.start(
+            TimerMode::Repeated,
+            Duration::from_millis(200),
+            move || {
+                if let Some(w) = weak.upgrade() {
+                    let size = w.window().size().to_logical(w.window().scale_factor());
+                    let width = size.width;
+                    let new_mobile = width < 720.0;
+                    let new_narrow = width < 1080.0;
+                    if w.get_is_mobile() != new_mobile {
+                        w.set_is_mobile(new_mobile);
+                    }
+                    if w.get_is_narrow() != new_narrow {
+                        w.set_is_narrow(new_narrow);
+                    }
+                }
+            },
+        );
+    }
+
     // macOS centering.
     window.show()?;
     if !center_on_active_display(&window) {
@@ -125,6 +151,7 @@ fn main() -> Result<()> {
 
     slint::run_event_loop()?;
     drop(pump);
+    drop(breakpoint_timer);
     Ok(())
 }
 

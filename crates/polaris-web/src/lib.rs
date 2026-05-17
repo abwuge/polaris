@@ -10,8 +10,9 @@ use std::time::Duration;
 use polaris_client::{Client, ConnectOptions};
 use polaris_core::{Decision, Event, EventKind, EventSeq, TaskId, TaskStatus};
 use polaris_protocol::{ClientKind, Command, ProgressView, ServerEvent, TaskRow};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, LogicalSize, Model, ModelRc, SharedString, VecModel, Weak};
 use wasm_bindgen::prelude::*;
+use wasm_bindgen::closure::Closure;
 
 slint::include_modules!();
 
@@ -21,6 +22,22 @@ const POLL_INTERVAL_MS: u64 = 100;
 pub fn main() -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
     let ui = MainWindow::new().map_err(|e| JsValue::from_str(&format!("{e}")))?;
+
+    // Slint's wasm backend renders into a canvas at the window's
+    // preferred-size unless we tell it otherwise. Push the actual CSS
+    // viewport size on init and on resize so the responsive breakpoint
+    // (and layout) sees the real device size.
+    push_viewport_size(&ui);
+    install_resize_listener(&ui);
+
+    // Drop the "Loading…" overlay now that the UI is constructed —
+    // run() never returns on the wasm backend (Slint exits via exception),
+    // so removing it from the JS .then is unreliable.
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        if let Some(el) = doc.get_element_by_id("loader") {
+            el.remove();
+        }
+    }
 
     // Read server token from /auth.js (loaded by index.html before this module).
     let token: String = read_global("POLARIS_TOKEN").unwrap_or_default();
@@ -740,6 +757,43 @@ fn read_global(name: &str) -> Option<String> {
     let win = web_sys::window()?;
     let val = js_sys::Reflect::get(&win, &JsValue::from_str(name)).ok()?;
     val.as_string()
+}
+
+/// Push the current CSS viewport size into the Slint window so its
+/// `width`/`height` properties match what the user actually sees.
+fn push_viewport_size(ui: &MainWindow) {
+    let Some(win) = web_sys::window() else { return };
+    let w = win
+        .inner_width()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1320.0);
+    let h = win
+        .inner_height()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(840.0);
+    ui.window()
+        .set_size(LogicalSize::new(w as f32, h as f32));
+    // Drive the responsive breakpoint from JS viewport directly. Slint's
+    // wasm backend doesn't always propagate set_size to the layout's
+    // observed `width`, so we set the props explicitly.
+    ui.set_is_mobile(w < 720.0);
+    ui.set_is_narrow(w < 1080.0);
+}
+
+/// Listen for browser resize events and forward them. The closure is
+/// leaked intentionally — it lives for the page lifetime.
+fn install_resize_listener(ui: &MainWindow) {
+    let Some(win) = web_sys::window() else { return };
+    let weak: Weak<MainWindow> = ui.as_weak();
+    let cb = Closure::<dyn FnMut()>::new(move || {
+        if let Some(ui) = weak.upgrade() {
+            push_viewport_size(&ui);
+        }
+    });
+    let _ = win.add_event_listener_with_callback("resize", cb.as_ref().unchecked_ref());
+    cb.forget();
 }
 
 #[allow(dead_code)]
