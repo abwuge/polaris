@@ -14,6 +14,7 @@ use serde_json::json;
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
+use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -133,12 +134,35 @@ async fn main() -> Result<()> {
         );
     }
 
+    // Static asset serving:
+    //   /pkg/*  immutable wasm bundle, served pre-compressed (.br/.gz next to
+    //           the file) and with Cache-Control: immutable so a reload doesn't
+    //           re-fetch 12 MB.
+    //   else    the index.html + small assets, no aggressive caching.
+    let pkg_dir = static_dir.join("pkg");
+    let pkg_service = ServeDir::new(&pkg_dir)
+        .precompressed_br()
+        .precompressed_gzip();
+    let immutable_cache = SetResponseHeaderLayer::if_not_present(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    let pkg_router = axum::Router::new()
+        .nest_service("/", pkg_service)
+        .layer(immutable_cache);
+
     let app = Router::new()
         .route("/health", get(health))
         .route("/info", get(info_handler))
         .route("/auth.js", get(auth_js))
         .route("/ws", any(ws_handler))
-        .fallback_service(ServeDir::new(&static_dir).append_index_html_on_directories(true))
+        .nest_service("/pkg", pkg_router)
+        .fallback_service(
+            ServeDir::new(&static_dir)
+                .append_index_html_on_directories(true)
+                .precompressed_br()
+                .precompressed_gzip(),
+        )
         .with_state(state.clone())
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http());

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, viewport-fit=cover">
   <title>Polaris</title>
   <style>
     html, body {
@@ -12,8 +12,8 @@
       width: 100%;
       background: #0A0A0B;
       overflow: hidden;
+      color-scheme: dark;
     }
-    /* Slint sizes the canvas itself; we just position it. */
     canvas {
       display: block;
       position: fixed;
@@ -25,32 +25,139 @@
       position: fixed;
       inset: 0;
       display: flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
-      color: #A1A1A6;
+      gap: 18px;
+      color: #ECECEC;
       font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
-      font-size: 13px;
       pointer-events: none;
       z-index: 1;
     }
+    #loader .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    #loader .dot {
+      width: 16px;
+      height: 16px;
+      border-radius: 4px;
+      background: #5E6AD2;
+    }
+    #loader .bar {
+      width: min(240px, 70vw);
+      height: 4px;
+      border-radius: 2px;
+      background: #18181B;
+      overflow: hidden;
+    }
+    #loader .fill {
+      height: 100%;
+      width: 0%;
+      background: #5E6AD2;
+      transition: width 120ms linear;
+    }
+    #loader .fill.indeterminate {
+      width: 35%;
+      animation: slide 1.2s ease-in-out infinite;
+    }
+    @keyframes slide {
+      0%   { transform: translateX(-100%); }
+      100% { transform: translateX(285%); }
+    }
+    #loader .label {
+      color: #A1A1A6;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    #loader.fail .fill { background: #F85149; }
+    #loader.fail .label { color: #F85149; }
   </style>
 </head>
 <body>
   <canvas id="canvas"></canvas>
-  <div id="loader">Loading Polaris…</div>
+  <div id="loader">
+    <div class="brand"><div class="dot"></div>Polaris</div>
+    <div class="bar"><div class="fill indeterminate" id="fill"></div></div>
+    <div class="label" id="label">Loading…</div>
+  </div>
   <!-- Server injects window.POLARIS_TOKEN here. -->
   <script src="/auth.js"></script>
   <script type="module">
     import init from './pkg/polaris_web.js';
-    // The Rust side removes #loader once the UI is constructed.
-    // Slint exits its event loop by throwing — swallow that string.
-    init().catch(err => {
-      const s = String(err);
-      if (s.includes("Using exceptions for control flow")) return;
-      console.error(err);
-      const fail = document.getElementById('loader');
-      if (fail) fail.textContent = 'Failed to load: ' + s;
-    });
+
+    const fill = document.getElementById('fill');
+    const label = document.getElementById('label');
+    const loader = document.getElementById('loader');
+
+    function setProgress(loaded, total) {
+      fill.classList.remove('indeterminate');
+      const pct = total ? (loaded / total) * 100 : 0;
+      fill.style.width = pct.toFixed(1) + '%';
+      const mb = (n) => (n / (1024 * 1024)).toFixed(1);
+      label.textContent = total
+        ? `${mb(loaded)} / ${mb(total)} MB`
+        : `${mb(loaded)} MB`;
+    }
+
+    // Stream the wasm ourselves so we can show a real progress bar.
+    // Falls back to the default init() path if streaming hits an issue.
+    async function fetchWasmWithProgress() {
+      const resp = await fetch('./pkg/polaris_web_bg.wasm', {
+        cache: 'force-cache',
+      });
+      if (!resp.ok) throw new Error('wasm fetch failed: ' + resp.status);
+      // Content-Length for compressed responses is the *compressed* size,
+      // but the uncompressed bytes flow through the reader — so we read the
+      // header from the response body. As a usable estimate we trust either
+      // the reported size, or just go indeterminate if missing.
+      const total = Number(resp.headers.get('Content-Length')) || 0;
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let received = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.byteLength;
+        setProgress(received, total);
+      }
+      // Concatenate.
+      const blob = new Blob(chunks);
+      return await blob.arrayBuffer();
+    }
+
+    (async () => {
+      try {
+        let initArg;
+        if (typeof window.fetch === 'function' && window.ReadableStream) {
+          try {
+            const buf = await fetchWasmWithProgress();
+            initArg = { module_or_path: new Uint8Array(buf) };
+            label.textContent = 'Initializing…';
+            fill.style.width = '100%';
+          } catch (e) {
+            console.warn('streaming wasm fetch failed, falling back', e);
+          }
+        }
+        await init(initArg);
+        // Slint exits its event loop by throwing; if init() returned the wasm
+        // module finished loading. UI will be constructed and Rust side
+        // removes the loader.
+      } catch (err) {
+        const s = String(err);
+        if (s.includes('Using exceptions for control flow')) return;
+        console.error(err);
+        loader.classList.add('fail');
+        fill.classList.remove('indeterminate');
+        fill.style.width = '100%';
+        label.textContent = 'Failed: ' + s.slice(0, 200);
+      }
+    })();
   </script>
 </body>
 </html>
