@@ -761,26 +761,41 @@ fn read_global(name: &str) -> Option<String> {
 
 /// Push the current CSS viewport size into the Slint window so its
 /// `width`/`height` properties match what the user actually sees.
+///
+/// On mobile we ignore height-only changes, because the on-screen keyboard
+/// causes resize events that shrink innerHeight by half; reacting to those
+/// would shrink the canvas, blur the focused input, and the keyboard
+/// would dismiss itself in a flicker loop.
 fn push_viewport_size(ui: &MainWindow) {
     let Some(win) = web_sys::window() else { return };
     let w = win
         .inner_width()
         .ok()
         .and_then(|v| v.as_f64())
-        .unwrap_or(1320.0);
+        .unwrap_or(1320.0) as f32;
     let h = win
         .inner_height()
         .ok()
         .and_then(|v| v.as_f64())
-        .unwrap_or(840.0);
+        .unwrap_or(840.0) as f32;
+
+    let cur_w = ui.get_viewport_width();
+    let cur_h = ui.get_viewport_height();
+
+    let width_changed = (cur_w - w).abs() > 0.5;
+    let height_changed = (cur_h - h).abs() > 0.5;
+
+    // Heuristic: width unchanged but height shrank significantly = soft
+    // keyboard / browser chrome. Skip — let the page stay sized to the
+    // pre-keyboard viewport so the input retains focus.
+    if !width_changed && height_changed && h < cur_h - 80.0 {
+        return;
+    }
+
     ui.window()
-        .set_size(LogicalSize::new(w as f32, h as f32));
-    // Drive the viewport size + responsive breakpoint from JS-side. Slint's
-    // wasm backend doesn't propagate set_size to layout's observed `width`
-    // reliably, so we set explicit viewport-width/height props that all
-    // top-level content sizes to.
-    ui.set_viewport_width(w as f32);
-    ui.set_viewport_height(h as f32);
+        .set_size(LogicalSize::new(w, h));
+    ui.set_viewport_width(w);
+    ui.set_viewport_height(h);
     ui.set_is_mobile(w < 720.0);
     ui.set_is_narrow(w < 1080.0);
 }

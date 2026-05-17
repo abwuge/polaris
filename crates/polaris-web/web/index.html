@@ -88,7 +88,11 @@
   <!-- Server injects window.POLARIS_TOKEN here. -->
   <script src="/auth.js"></script>
   <script type="module">
-    import init from './pkg/polaris_web.js';
+    // Cache-bust the wasm bundle on each server boot. /pkg/* is immutable
+    // long-cache, but the URL changes whenever the server restarts so the
+    // browser fetches the new bundle automatically.
+    const v = encodeURIComponent(window.POLARIS_SERVER_ID || 'dev');
+    const init = (await import(`./pkg/polaris_web.js?v=${v}`)).default;
 
     const fill = document.getElementById('fill');
     const label = document.getElementById('label');
@@ -104,17 +108,11 @@
         : `${mb(loaded)} MB`;
     }
 
-    // Stream the wasm ourselves so we can show a real progress bar.
-    // Falls back to the default init() path if streaming hits an issue.
     async function fetchWasmWithProgress() {
-      const resp = await fetch('./pkg/polaris_web_bg.wasm', {
+      const resp = await fetch(`./pkg/polaris_web_bg.wasm?v=${v}`, {
         cache: 'force-cache',
       });
       if (!resp.ok) throw new Error('wasm fetch failed: ' + resp.status);
-      // Content-Length for compressed responses is the *compressed* size,
-      // but the uncompressed bytes flow through the reader — so we read the
-      // header from the response body. As a usable estimate we trust either
-      // the reported size, or just go indeterminate if missing.
       const total = Number(resp.headers.get('Content-Length')) || 0;
       const reader = resp.body.getReader();
       const chunks = [];
@@ -126,38 +124,35 @@
         received += value.byteLength;
         setProgress(received, total);
       }
-      // Concatenate.
       const blob = new Blob(chunks);
       return await blob.arrayBuffer();
     }
 
-    (async () => {
-      try {
-        let initArg;
-        if (typeof window.fetch === 'function' && window.ReadableStream) {
-          try {
-            const buf = await fetchWasmWithProgress();
-            initArg = { module_or_path: new Uint8Array(buf) };
-            label.textContent = 'Initializing…';
-            fill.style.width = '100%';
-          } catch (e) {
-            console.warn('streaming wasm fetch failed, falling back', e);
-          }
+    try {
+      let initArg;
+      if (typeof window.fetch === 'function' && window.ReadableStream) {
+        try {
+          const buf = await fetchWasmWithProgress();
+          initArg = { module_or_path: new Uint8Array(buf) };
+          label.textContent = 'Initializing…';
+          fill.style.width = '100%';
+        } catch (e) {
+          console.warn('streaming wasm fetch failed, falling back', e);
         }
-        await init(initArg);
-        // Slint exits its event loop by throwing; if init() returned the wasm
-        // module finished loading. UI will be constructed and Rust side
-        // removes the loader.
-      } catch (err) {
-        const s = String(err);
-        if (s.includes('Using exceptions for control flow')) return;
+      }
+      await init(initArg);
+    } catch (err) {
+      const s = String(err);
+      if (s.includes('Using exceptions for control flow')) {
+        // Slint exits via exception — UI is up.
+      } else {
         console.error(err);
         loader.classList.add('fail');
         fill.classList.remove('indeterminate');
         fill.style.width = '100%';
         label.textContent = 'Failed: ' + s.slice(0, 200);
       }
-    })();
+    }
   </script>
 </body>
 </html>
