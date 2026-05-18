@@ -1,15 +1,18 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::process::Command as ProcessCommand;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::extract::{State, WebSocketUpgrade};
 use axum::response::{IntoResponse, Json};
 use axum::routing::{any, get};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use fs2::FileExt;
 use polaris_runtime::Store;
+use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
@@ -25,6 +28,9 @@ use polaris_server::ws::handle_ws;
 #[derive(Parser, Debug)]
 #[command(name = "polaris-server", about = "Polaris runtime server")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<ServerCommand>,
+
     /// Address to bind. Use 0.0.0.0:0 to listen on all interfaces with an
     /// OS-allocated port. Default: 127.0.0.1:0.
     #[arg(long, default_value = "127.0.0.1:0")]
@@ -40,16 +46,41 @@ struct Args {
     print_endpoint: bool,
 }
 
+#[derive(Subcommand, Debug)]
+enum ServerCommand {
+    /// Print server.json status and verify whether the recorded pid is alive.
+    Status,
+    /// Stop the running server recorded in server.json.
+    Stop,
+    /// Stop the running server, then start a new detached server process.
+    Restart,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServerJson {
+    host: String,
+    bound_ip: String,
+    port: u16,
+    pid: u32,
+    server_id: String,
+    version: String,
+    started_at: String,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
 
-    let home = args
-        .data_dir
-        .clone()
-        .unwrap_or_else(paths::polaris_home);
+    let home = args.data_dir.clone().unwrap_or_else(paths::polaris_home);
     std::fs::create_dir_all(&home)?;
     std::fs::create_dir_all(home.join("logs")).ok();
+
+    match &args.command {
+        Some(ServerCommand::Status) => return status_command(&home),
+        Some(ServerCommand::Stop) => return stop_command(&home),
+        Some(ServerCommand::Restart) => return restart_command(&home, &args),
+        None => {}
+    }
 
     init_tracing(&home);
 
@@ -165,6 +196,151 @@ async fn main() -> Result<()> {
 
     result.context("axum server")?;
     Ok(())
+}
+
+fn status_command(home: &PathBuf) -> Result<()> {
+    let Some(info) = read_server_json(home)? else {
+        println!("polaris-server: stopped");
+        return Ok(());
+    };
+
+    let alive = pid_alive(info.pid);
+    let state = if alive { "running" } else { "stale" };
+    let url = format!("http://{}:{}/info", info.host, info.port);
+    println!("polaris-server: {state}");
+    println!("  pid: {}", info.pid);
+    println!("  bind: {}:{}", info.bound_ip, info.port);
+    println!("  url: {url}");
+    println!("  server_id: {}", info.server_id);
+    println!("  version: {}", info.version);
+    println!("  started_at: {}", info.started_at);
+    if !alive {
+        println!(
+            "  note: {} exists but pid is not alive",
+            paths::server_json_path(home).display()
+        );
+    }
+    Ok(())
+}
+
+fn stop_command(home: &PathBuf) -> Result<()> {
+    let Some(info) = read_server_json(home)? else {
+        println!("polaris-server: already stopped");
+        return Ok(());
+    };
+
+    if !pid_alive(info.pid) {
+        let _ = std::fs::remove_file(paths::server_json_path(home));
+        println!(
+            "polaris-server: removed stale server.json for pid {}",
+            info.pid
+        );
+        return Ok(());
+    }
+
+    terminate_pid(info.pid).with_context(|| format!("stopping pid {}", info.pid))?;
+    wait_for_stop(info.pid, Duration::from_secs(5));
+    println!("polaris-server: stop requested for pid {}", info.pid);
+    Ok(())
+}
+
+fn restart_command(home: &PathBuf, args: &Args) -> Result<()> {
+    let previous = read_server_json(home)?;
+    if previous.as_ref().is_some_and(|info| pid_alive(info.pid)) {
+        stop_command(home)?;
+    }
+
+    let bind = previous
+        .map(|info| format!("{}:{}", info.bound_ip, info.port))
+        .unwrap_or_else(|| args.bind.clone());
+
+    let exe = std::env::current_exe().context("resolving current executable")?;
+    let mut cmd = ProcessCommand::new(exe);
+    cmd.arg("--bind").arg(&bind);
+    cmd.arg("--data-dir").arg(home);
+    if args.print_endpoint {
+        cmd.arg("--print-endpoint");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("starting server on {bind}"))?;
+    println!(
+        "polaris-server: restart spawned pid {} on {}",
+        child.id(),
+        bind
+    );
+    Ok(())
+}
+
+fn read_server_json(home: &PathBuf) -> Result<Option<ServerJson>> {
+    let path = paths::server_json_path(home);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let parsed =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(Some(parsed))
+}
+
+fn wait_for_stop(pid: u32, timeout: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if !pid_alive(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}")])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn terminate_pid(pid: u32) -> Result<()> {
+    let status = std::process::Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        anyhow::bail!("kill -TERM exited with {status}");
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_pid(pid: u32) -> Result<()> {
+    let status = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T"])
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        anyhow::bail!("taskkill exited with {status}");
+    }
 }
 
 async fn health() -> impl IntoResponse {
