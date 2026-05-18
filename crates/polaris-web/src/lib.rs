@@ -917,35 +917,11 @@ fn install_resize_listener(ui: &MainWindow) {
         cb.forget();
     }
 
-    // Tap-on-blank-area: when the user taps anywhere outside an input,
-    // explicitly blur it so the keyboard goes down and Slint sees the
-    // focus loss. Without this, tapping the canvas leaves the hidden
-    // <input> focused and the on-screen keyboard stays up but the Slint
-    // TextInput already considers itself defocused — confusing UX.
-    {
-        let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
-            let Some(target) = ev.target() else { return };
-            let Ok(el): Result<web_sys::Element, _> = target.dyn_into() else { return };
-            let tag = el.tag_name().to_uppercase();
-            if matches!(tag.as_str(), "INPUT" | "TEXTAREA") {
-                return;
-            }
-            if let Some(active) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.active_element())
-            {
-                let active_tag = active.tag_name().to_uppercase();
-                if matches!(active_tag.as_str(), "INPUT" | "TEXTAREA") {
-                    if let Ok(html_el) = active.dyn_into::<web_sys::HtmlElement>() {
-                        html_el.blur().ok();
-                        arm_focus_lockout();
-                    }
-                }
-            }
-        });
-        let _ = win.add_event_listener_with_callback("pointerdown", cb.as_ref().unchecked_ref());
-        cb.forget();
-    }
+    // Note: do NOT add a pointerdown listener that blurs the hidden Slint
+    // <input> when target!=INPUT. Slint draws LineEdit/TextEdit on the
+    // canvas, so pointer events have target=CANVAS even when the user is
+    // tapping a Slint text widget. A blanket blur breaks all input.
+    // Slint's wasm_input_helper has its own blur logic; trust it.
 
     // visualViewport (iOS Safari) — only height-related events.
     if let Some(vv) = win.visual_viewport() {
