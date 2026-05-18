@@ -14,25 +14,25 @@ import { LineEdit, TextEdit, ScrollView, ComboBox } from "std-widgets.slint";
 // =============================================================================
 
 export global Theme {
-    out property <color> bg: #0A0A0B;
-    out property <color> bg-elevated: #111113;
-    out property <color> surface: #18181B;
-    out property <color> surface-hover: #1F1F23;
-    out property <color> border: #26262B;
-    out property <color> border-strong: #2E2E33;
+    out property <color> bg: #0B0D0E;
+    out property <color> bg-elevated: #101315;
+    out property <color> surface: #15191C;
+    out property <color> surface-hover: #1C2226;
+    out property <color> border: #242B30;
+    out property <color> border-strong: #344047;
 
-    out property <color> text: #ECECEC;
-    out property <color> text-secondary: #A1A1A6;
-    out property <color> text-muted: #6B6B70;
+    out property <color> text: #F2F4F5;
+    out property <color> text-secondary: #AEB8BE;
+    out property <color> text-muted: #6F7A82;
 
-    out property <color> accent: #5E6AD2;
-    out property <color> accent-hover: #6E7AE0;
+    out property <color> accent: #4F9CF9;
+    out property <color> accent-hover: #71B2FF;
     out property <color> accent-text: #ffffff;
 
-    out property <color> success: #2EA043;
-    out property <color> warning: #D29922;
-    out property <color> error: #F85149;
-    out property <color> info: #58A6FF;
+    out property <color> success: #3FB950;
+    out property <color> warning: #D8A657;
+    out property <color> error: #FF6B6B;
+    out property <color> info: #5CC8FF;
 }
 
 // =============================================================================
@@ -137,14 +137,14 @@ component Btn inherits Rectangle {
     height: compact ? 30px : 36px;
     border-radius: 6px;
     background: !active ? Theme.surface
-              : danger && ta.has-hover ? #c93c3c
-              : danger ? #b53737
+              : danger && ta.has-hover ? #D64E4E
+              : danger ? #B93D3D
               : primary && ta.has-hover ? Theme.accent-hover
               : primary ? Theme.accent
               : ta.has-hover ? Theme.surface-hover
-              : transparent;
+              : Theme.bg-elevated;
     border-width: primary || danger ? 0px : 1px;
-    border-color: Theme.border;
+    border-color: ta.has-hover ? Theme.border-strong : Theme.border;
 
     HorizontalLayout {
         padding-left: 14px;
@@ -174,7 +174,7 @@ component IconBtn inherits Rectangle {
 
     width: size;
     height: size;
-    border-radius: 4px;
+    border-radius: 6px;
     background: ta.has-hover ? Theme.surface-hover : transparent;
     Text {
         text: root.glyph;
@@ -187,7 +187,7 @@ component IconBtn inherits Rectangle {
 }
 
 component Card inherits Rectangle {
-    background: Theme.surface;
+    background: Theme.bg-elevated;
     border-width: 1px;
     border-color: Theme.border;
     border-radius: 8px;
@@ -195,9 +195,9 @@ component Card inherits Rectangle {
 
 component StatusDot inherits Rectangle {
     in property <color> dot-color;
-    width: 6px;
-    height: 6px;
-    border-radius: 3px;
+    width: 7px;
+    height: 7px;
+    border-radius: 4px;
     background: dot-color;
 }
 
@@ -227,7 +227,16 @@ component SidebarItem inherits Rectangle {
 
     height: 32px;
     border-radius: 6px;
-    background: selected ? Theme.surface-hover : (ta.has-hover ? Theme.surface : transparent);
+    background: selected ? Theme.surface-hover : (ta.has-hover ? Theme.bg-elevated : transparent);
+
+    if selected : Rectangle {
+        x: 0;
+        y: 6px;
+        width: 3px;
+        height: parent.height - 12px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
 
     HorizontalLayout {
         padding-left: 10px;
