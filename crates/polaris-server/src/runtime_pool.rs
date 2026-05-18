@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use polaris_core::{EventSeq, TaskId, TaskStatus};
-use polaris_protocol::{ProgressView, TaskScopedEvent};
+use polaris_protocol::{AlertKind, ProgressView, ServerEvent, TaskScopedEvent};
 use polaris_runtime::{CancelHandle, Store};
+use serde_json::json;
 use tokio::sync::{Mutex, broadcast};
 use tracing::warn;
 
@@ -81,6 +82,7 @@ pub fn spawn_task_tailer(
     store: Arc<Store>,
     pool: Arc<RuntimePool>,
     task_id: TaskId,
+    global_tx: broadcast::Sender<ServerEvent>,
 ) {
     tokio::spawn(async move {
         let mut last_event = EventSeq::ZERO;
@@ -160,6 +162,15 @@ pub fn spawn_task_tailer(
                                 channel.send(TaskScopedEvent::Event(ev));
                             }
                         }
+                        let _ = global_tx.send(ServerEvent::Alert {
+                            alert_id: uuid::Uuid::new_v4(),
+                            kind: AlertKind::TaskCompleted,
+                            payload: json!({
+                                "task_id": task_id,
+                                "status": task.status,
+                                "branch": task.branch,
+                            }),
+                        });
                         break;
                     }
                 }

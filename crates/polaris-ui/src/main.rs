@@ -564,7 +564,19 @@ fn handle_server_event(w: &MainWindow, state: &AppState, ev: ServerEvent) {
                 w.set_status(card);
             }
         }
-        ServerEvent::Alert { .. } | ServerEvent::AlertResolved { .. } => {}
+        ServerEvent::Alert { kind, payload, .. } => {
+            if matches!(kind, polaris_protocol::AlertKind::TaskCompleted) {
+                let status = payload
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("finished");
+                w.set_info_banner(format!("Task completed: {status}").into());
+                if let Some(c) = state.try_client() {
+                    let _ = c.send(Command::ListTasks);
+                }
+            }
+        }
+        ServerEvent::AlertResolved { .. } => {}
         ServerEvent::ProvidersChanged => {
             if let Some(c) = state.try_client() {
                 let _ = c.send(Command::ListProviders);

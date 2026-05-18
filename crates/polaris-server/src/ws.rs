@@ -11,8 +11,8 @@ use polaris_core::{
     Budget, BudgetUsage, DefinitionOfDone, EventSeq, TaskId, TaskState, TaskStatus,
 };
 use polaris_protocol::{
-    Command, Frame, PROTOCOL_VERSION, ProgressView, ProviderListItem,
-    ServerEvent, TaskRow, TaskScopedEvent,
+    Command, Frame, PROTOCOL_VERSION, ProgressView, ProviderListItem, ServerEvent, TaskRow,
+    TaskScopedEvent,
 };
 use polaris_runtime::llm::ModelId;
 use polaris_runtime::llm::genai_client::GenaiClient;
@@ -157,26 +157,22 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
             Command::Ping => {
                 let _ = out_tx.send((Some(correlation), ServerEvent::Pong));
             }
-            Command::ListTasks => {
-                match build_task_list(&state.store).await {
-                    Ok(tasks) => {
-                        let _ = out_tx
-                            .send((Some(correlation), ServerEvent::TaskList { tasks }));
-                    }
-                    Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+            Command::ListTasks => match build_task_list(&state.store).await {
+                Ok(tasks) => {
+                    let _ = out_tx.send((Some(correlation), ServerEvent::TaskList { tasks }));
                 }
-            }
+                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+            },
             Command::ListProviders => match build_provider_list(&state.store).await {
                 Ok(providers) => {
-                    let _ = out_tx
-                        .send((Some(correlation), ServerEvent::ProviderList { providers }));
+                    let _ =
+                        out_tx.send((Some(correlation), ServerEvent::ProviderList { providers }));
                 }
                 Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
             },
             Command::GetSettings => match state.store.load_app_settings().await {
                 Ok(settings) => {
-                    let _ = out_tx
-                        .send((Some(correlation), ServerEvent::Settings { settings }));
+                    let _ = out_tx.send((Some(correlation), ServerEvent::Settings { settings }));
                 }
                 Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
             },
@@ -200,31 +196,23 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
                 let after = since_seq.unwrap_or(EventSeq::ZERO);
                 if let Ok(events) = state.store.events_after(task_id, after).await {
                     for ev in events {
-                        let _ = out2.send((
-                            None,
-                            ServerEvent::TaskEvent {
-                                task_id,
-                                event: ev,
-                            },
-                        ));
+                        let _ = out2.send((None, ServerEvent::TaskEvent { task_id, event: ev }));
                     }
                 }
 
                 let handle = tokio::spawn(async move {
                     while let Ok(ev) = rx.recv().await {
                         let payload = match ev {
-                            TaskScopedEvent::Event(e) => ServerEvent::TaskEvent {
-                                task_id,
-                                event: e,
-                            },
+                            TaskScopedEvent::Event(e) => {
+                                ServerEvent::TaskEvent { task_id, event: e }
+                            }
                             TaskScopedEvent::Decision(d) => ServerEvent::TaskDecision {
                                 task_id,
                                 decision: d,
                             },
-                            TaskScopedEvent::Status(s) => ServerEvent::TaskStatusChanged {
-                                task_id,
-                                status: s,
-                            },
+                            TaskScopedEvent::Status(s) => {
+                                ServerEvent::TaskStatusChanged { task_id, status: s }
+                            }
                             TaskScopedEvent::Progress(p) => ServerEvent::TaskProgress {
                                 task_id,
                                 progress: p,
@@ -309,15 +297,13 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
                     Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
                 }
             }
-            Command::UpsertProvider(profile) => {
-                match state.store.put_provider(&profile).await {
-                    Ok(()) => {
-                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-                        state.broadcast_global(ServerEvent::ProvidersChanged);
-                    }
-                    Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+            Command::UpsertProvider(profile) => match state.store.put_provider(&profile).await {
+                Ok(()) => {
+                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                    state.broadcast_global(ServerEvent::ProvidersChanged);
                 }
-            }
+                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+            },
             Command::DeleteProvider { id } => match state.store.delete_provider(&id).await {
                 Ok(()) => {
                     let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
@@ -334,15 +320,13 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
                     Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
                 }
             }
-            Command::SetApiKey { provider_id, key } => {
-                match save_api_key(&provider_id, &key) {
-                    Ok(()) => {
-                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-                        state.broadcast_global(ServerEvent::ProvidersChanged);
-                    }
-                    Err(e) => send_err(&out_tx, correlation, &e),
+            Command::SetApiKey { provider_id, key } => match save_api_key(&provider_id, &key) {
+                Ok(()) => {
+                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                    state.broadcast_global(ServerEvent::ProvidersChanged);
                 }
-            }
+                Err(e) => send_err(&out_tx, correlation, &e),
+            },
             Command::AnswerAlert { alert_id, answer } => {
                 let _ = (alert_id, answer);
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
@@ -519,7 +503,7 @@ async fn start_task(
     let task_id = wait_for_new_task(&state.store, start_marker).await?;
 
     state.pool.set_cancel(task_id, cancel).await;
-    spawn_task_tailer(store, pool, task_id);
+    spawn_task_tailer(store, pool, task_id, state.global_tx.clone());
 
     let _ = join; // detached
     let _ = BudgetUsage::default();
@@ -554,10 +538,7 @@ async fn wait_for_new_task(
     anyhow::bail!("task did not appear in store within 2.5s")
 }
 
-async fn build_role_client(
-    store: &Store,
-    role: &RoleSettings,
-) -> anyhow::Result<RoleClient> {
+async fn build_role_client(store: &Store, role: &RoleSettings) -> anyhow::Result<RoleClient> {
     use anyhow::Context;
     if role.profile_id.is_empty() {
         anyhow::bail!("no provider selected");
@@ -589,9 +570,10 @@ fn locate_prompt_override() -> Option<std::path::PathBuf> {
         std::env::current_dir()
             .ok()
             .map(|p| p.join("prompts").join("supervisor.md")),
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|p| p.join("prompts").join("supervisor.md"))),
+        std::env::current_exe().ok().and_then(|exe| {
+            exe.parent()
+                .map(|p| p.join("prompts").join("supervisor.md"))
+        }),
     ];
     for c in candidates.into_iter().flatten() {
         if c.is_file() {
