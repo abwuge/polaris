@@ -284,6 +284,7 @@
       <input type="password" id="f-token" placeholder="64 hex chars from server.json" autocomplete="off" spellcheck="false">
       <div class="actions">
         <button class="btn" id="btn-cancel">Cancel</button>
+        <button class="btn" id="btn-connect-anyway" style="display: none;">Connect anyway</button>
         <button class="btn primary" id="btn-save">Save &amp; connect</button>
       </div>
       <div class="status" id="add-status"></div>
@@ -370,11 +371,13 @@
     const elAddBtn  = document.getElementById("btn-add");
     const elCancel  = document.getElementById("btn-cancel");
     const elSave    = document.getElementById("btn-save");
+    const elAnyway  = document.getElementById("btn-connect-anyway");
     const fLabel    = document.getElementById("f-label");
     const fUrl      = document.getElementById("f-url");
     const fToken    = document.getElementById("f-token");
     const elAddSt   = document.getElementById("add-status");
     const addTitle  = document.getElementById("add-title");
+    let pendingProfile = null;
 
     function renderList() {
       const profiles = readProfiles();
@@ -423,6 +426,8 @@
       elAdd.style.display = "";
       addTitle.textContent = "Add server";
       fLabel.value = ""; fUrl.value = ""; fToken.value = "";
+      pendingProfile = null;
+      elAnyway.style.display = "none";
       elAddSt.textContent = ""; elAddSt.classList.remove("error");
       setTimeout(() => fLabel.focus(), 0);
     }
@@ -433,8 +438,15 @@
 
     elAddBtn.addEventListener("click", showAdd);
     elCancel.addEventListener("click", showList);
+    elAnyway.addEventListener("click", () => {
+      if (!pendingProfile) return;
+      upsertProfile(pendingProfile);
+      connectTo(pendingProfile);
+    });
     elSave.addEventListener("click", async () => {
       elAddSt.classList.remove("error");
+      pendingProfile = null;
+      elAnyway.style.display = "none";
       const label = fLabel.value.trim();
       const url   = fUrl.value.trim();
       const token = fToken.value.trim();
@@ -467,8 +479,10 @@
         clearTimeout(timer);
       } catch (e) {
         elSave.disabled = false;
+        pendingProfile = profile;
+        elAnyway.style.display = "";
         elAddSt.classList.add("error");
-        elAddSt.textContent = "Probe failed: " + (e.message || String(e));
+        elAddSt.textContent = "Probe failed. Check the URL/network, or connect anyway if the server is reachable from WebSocket.";
         return;
       }
       upsertProfile(profile);
