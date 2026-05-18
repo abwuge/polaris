@@ -59,6 +59,10 @@ impl RuntimePool {
         self.tasks.lock().await.get(&task_id).cloned()
     }
 
+    pub async fn remove(&self, task_id: TaskId) {
+        self.tasks.lock().await.remove(&task_id);
+    }
+
     pub async fn set_cancel(&self, task_id: TaskId, cancel: CancelHandle) {
         let mut g = self.tasks.lock().await;
         let channel = g
@@ -171,6 +175,7 @@ pub fn spawn_task_tailer(
                                 "branch": task.branch,
                             }),
                         });
+                        pool.remove(task_id).await;
                         break;
                     }
                 }
