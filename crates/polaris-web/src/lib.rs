@@ -762,24 +762,26 @@ fn read_global(name: &str) -> Option<String> {
 /// Push the current CSS viewport size into the Slint window so its
 /// `width`/`height` properties match what the user actually sees.
 ///
-/// Mobile keyboards cause two flavors of viewport churn:
-///   - Android Chrome shrinks `window.innerHeight` when the soft keyboard
-///     appears (the layout viewport itself shrinks).
-///   - iOS Safari leaves layout-viewport alone but shrinks `visualViewport`,
-///     and the URL/tab bar can hide/show as a side effect of focus changes.
-///   - Both can also briefly fire resize with bogus values during the
-///     transition.
-///
-/// Strategy: hard freeze the viewport for a window after any focus change,
-/// then only respond to width changes that exceed sub-pixel jitter.
+/// `force` bypasses the jitter / lockout guards. Used after a focus
+/// transition completes, to make sure the canvas matches the post-
+/// keyboard viewport even if width didn't shift.
 fn push_viewport_size(ui: &MainWindow) {
+    push_viewport_size_inner(ui, false);
+}
+fn push_viewport_size_force(ui: &MainWindow) {
+    push_viewport_size_inner(ui, true);
+}
+
+fn push_viewport_size_inner(ui: &MainWindow, force: bool) {
     let Some(win) = web_sys::window() else { return };
 
-    if focus_lockout_active() {
-        return;
-    }
-    if is_text_input_focused() {
-        return;
+    if !force {
+        if focus_lockout_active() {
+            return;
+        }
+        if is_text_input_focused() {
+            return;
+        }
     }
 
     let w = win
@@ -793,27 +795,29 @@ fn push_viewport_size(ui: &MainWindow) {
         .and_then(|v| v.as_f64())
         .unwrap_or(840.0) as f32;
 
-    let cur_w = ui.get_viewport_width();
-    let cur_h = ui.get_viewport_height();
+    if !force {
+        let cur_w = ui.get_viewport_width();
+        let cur_h = ui.get_viewport_height();
 
-    let width_delta = (cur_w - w).abs();
-    let height_delta = (cur_h - h).abs();
+        let width_delta = (cur_w - w).abs();
+        let height_delta = (cur_h - h).abs();
 
-    // Sub-pixel / browser-chrome jitter — ignore.
-    if width_delta < 24.0 && height_delta < 120.0 {
-        return;
+        // Sub-pixel / browser-chrome jitter — ignore.
+        if width_delta < 24.0 && height_delta < 120.0 {
+            return;
+        }
+
+        // Width unchanged + height changed = address bar / keyboard / browser
+        // chrome. Update bookkeeping but skip layout re-pass.
+        if width_delta < 24.0 {
+            ui.set_viewport_height(h);
+            return;
+        }
     }
 
-    // Width unchanged + height changed = address bar / keyboard / browser
-    // chrome. The breakpoint depends only on width, and a height-only
-    // change just rebuilds the same layout slightly shorter — silently
-    // update viewport-height for our own bookkeeping but do NOT re-layout
-    // (avoids disturbing focused content / scroll position).
-    if width_delta < 24.0 {
-        ui.set_viewport_height(h);
-        return;
-    }
-
+    // Either width changed meaningfully, or this is a forced re-sync after
+    // a focus transition. Push the full state so canvas and layout match
+    // the actual viewport.
     ui.window().set_size(LogicalSize::new(w, h));
     ui.set_viewport_width(w);
     ui.set_viewport_height(h);

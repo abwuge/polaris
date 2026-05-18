@@ -356,6 +356,27 @@ export component MainWindow inherits Window {
     callback save-app-settings();
     callback pick-default-workspace();
 
+    // A FocusScope sized to the entire window. Its sole purpose is to give
+    // tap-on-blank-area a place to land: bg-touch (below) calls
+    // root-focus.clear-focus() which dismisses the OS keyboard and
+    // updates Slint's internal TextInput focus state. A TextInput in front
+    // of bg-touch consumes the click first, so this only fires for taps
+    // that hit truly empty area.
+    root-focus := FocusScope {
+        x: 0;
+        y: 0;
+        width: viewport-width;
+        height: viewport-height;
+    }
+
+    bg-touch := TouchArea {
+        x: 0;
+        y: 0;
+        width: viewport-width;
+        height: viewport-height;
+        clicked => { root-focus.clear-focus(); }
+    }
+
     HorizontalLayout {
         x: 0;
         y: 0;
