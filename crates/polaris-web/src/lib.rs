@@ -762,26 +762,18 @@ fn read_global(name: &str) -> Option<String> {
 /// Push the current CSS viewport size into the Slint window so its
 /// `width`/`height` properties match what the user actually sees.
 ///
-/// `force` bypasses the jitter / lockout guards. Used after a focus
-/// transition completes, to make sure the canvas matches the post-
-/// keyboard viewport even if width didn't shift.
+/// Skipped while a text input is focused or for 600ms after any focus
+/// transition — those windows produce transient innerWidth/Height
+/// values from the soft-keyboard / address-bar animation that, if
+/// pushed, manifest as a flash of wrong canvas width.
 fn push_viewport_size(ui: &MainWindow) {
-    push_viewport_size_inner(ui, false);
-}
-fn push_viewport_size_force(ui: &MainWindow) {
-    push_viewport_size_inner(ui, true);
-}
-
-fn push_viewport_size_inner(ui: &MainWindow, force: bool) {
     let Some(win) = web_sys::window() else { return };
 
-    if !force {
-        if focus_lockout_active() {
-            return;
-        }
-        if is_text_input_focused() {
-            return;
-        }
+    if focus_lockout_active() {
+        return;
+    }
+    if is_text_input_focused() {
+        return;
     }
 
     let w = win
@@ -795,29 +787,24 @@ fn push_viewport_size_inner(ui: &MainWindow, force: bool) {
         .and_then(|v| v.as_f64())
         .unwrap_or(840.0) as f32;
 
-    if !force {
-        let cur_w = ui.get_viewport_width();
-        let cur_h = ui.get_viewport_height();
+    let cur_w = ui.get_viewport_width();
+    let cur_h = ui.get_viewport_height();
 
-        let width_delta = (cur_w - w).abs();
-        let height_delta = (cur_h - h).abs();
+    let width_delta = (cur_w - w).abs();
+    let height_delta = (cur_h - h).abs();
 
-        // Sub-pixel / browser-chrome jitter — ignore.
-        if width_delta < 24.0 && height_delta < 120.0 {
-            return;
-        }
-
-        // Width unchanged + height changed = address bar / keyboard / browser
-        // chrome. Update bookkeeping but skip layout re-pass.
-        if width_delta < 24.0 {
-            ui.set_viewport_height(h);
-            return;
-        }
+    // Sub-pixel / browser-chrome jitter — ignore.
+    if width_delta < 24.0 && height_delta < 120.0 {
+        return;
     }
 
-    // Either width changed meaningfully, or this is a forced re-sync after
-    // a focus transition. Push the full state so canvas and layout match
-    // the actual viewport.
+    // Width unchanged + height changed = address bar / keyboard / browser
+    // chrome. Update bookkeeping but skip layout re-pass.
+    if width_delta < 24.0 {
+        ui.set_viewport_height(h);
+        return;
+    }
+
     ui.window().set_size(LogicalSize::new(w, h));
     ui.set_viewport_width(w);
     ui.set_viewport_height(h);
@@ -889,34 +876,15 @@ fn install_resize_listener(ui: &MainWindow) {
     }
 
     // Any focus change (in or out) arms a 600ms lockout. After it expires,
-    // the next resize / focusout / pointerup re-syncs.
+    // the next resize / pointerup re-syncs naturally. We do NOT
+    // schedule a forced re-push from the focus listener — that fires
+    // mid-animation and reads transient innerWidth/Height values that
+    // produce the very "异常宽度" symptom we're trying to avoid.
     {
         let cb = Closure::<dyn FnMut(web_sys::FocusEvent)>::new(move |_ev| {
             arm_focus_lockout();
         });
         let _ = win.add_event_listener_with_callback("focusin", cb.as_ref().unchecked_ref());
-        let _ = win.add_event_listener_with_callback("focusout", cb.as_ref().unchecked_ref());
-        cb.forget();
-    }
-
-    // After lockout expires, push once. Wired to a delayed resync so we
-    // catch any state change that happened during the freeze.
-    {
-        let weak = weak.clone();
-        let cb = Closure::<dyn FnMut(web_sys::FocusEvent)>::new(move |_ev| {
-            let weak = weak.clone();
-            let timeout_cb = Closure::once_into_js(move || {
-                if let Some(ui) = weak.upgrade() {
-                    push_viewport_size(&ui);
-                }
-            });
-            if let Some(win) = web_sys::window() {
-                let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                    timeout_cb.as_ref().unchecked_ref(),
-                    (FOCUS_LOCKOUT_MS as i32) + 50,
-                );
-            }
-        });
         let _ = win.add_event_listener_with_callback("focusout", cb.as_ref().unchecked_ref());
         cb.forget();
     }
@@ -927,7 +895,9 @@ fn install_resize_listener(ui: &MainWindow) {
     // tapping a Slint text widget. A blanket blur breaks all input.
     // Slint's wasm_input_helper has its own blur logic; trust it.
 
-    // visualViewport (iOS Safari) — only height-related events.
+    // visualViewport (iOS Safari) — height-only events from the keyboard
+    // raise/lower animation. Same lockout/jitter guards apply via
+    // push_viewport_size.
     if let Some(vv) = win.visual_viewport() {
         let weak = weak.clone();
         let cb = Closure::<dyn FnMut()>::new(move || {
