@@ -13,10 +13,8 @@ use polaris_runtime::Store;
 use serde_json::json;
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
-use tower_http::services::ServeDir;
-use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
-use tracing::{info, warn};
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use polaris_server::app::AppState;
@@ -35,10 +33,6 @@ struct Args {
     /// Override data directory (default: $POLARIS_HOME or ~/.polaris).
     #[arg(long)]
     data_dir: Option<PathBuf>,
-
-    /// Static directory served at /. Empty = ~/.polaris/web.
-    #[arg(long)]
-    web_dir: Option<PathBuf>,
 
     /// Print bind addr + token on a single line for parent processes to parse,
     /// in addition to writing server.json.
@@ -98,7 +92,6 @@ async fn main() -> Result<()> {
         token: token.clone(),
         server_id,
         server_version: server_version.clone(),
-        index_html: None, // populated below once we know the static dir
     };
 
     write_server_json(
@@ -124,55 +117,23 @@ async fn main() -> Result<()> {
         paths::server_json_path(&home).display()
     );
 
-    let static_dir = args
-        .web_dir
-        .clone()
-        .unwrap_or_else(|| paths::web_dir(&home));
-    if !static_dir.exists() {
-        warn!(
-            "web dir {} does not exist — serving JSON 404 at /",
-            static_dir.display()
-        );
-    }
-
-    // Pre-render index.html with token + server_id baked in. This eliminates
-    // the /auth.js round-trip and lets the browser kick off the wasm preload
-    // as soon as it parses the HTML head.
-    let index_html = render_index_html(&static_dir, &token, &server_id, &server_version);
-    let mut state = state;
-    state.index_html = index_html.clone();
-
-    // Static asset serving:
-    //   /pkg/*  immutable wasm bundle, served pre-compressed (.br/.gz next to
-    //           the file) and with Cache-Control: immutable so a reload doesn't
-    //           re-fetch 12 MB.
-    //   else    the index.html + small assets, no aggressive caching.
-    let pkg_dir = static_dir.join("pkg");
-    let pkg_service = ServeDir::new(&pkg_dir)
-        .precompressed_br()
-        .precompressed_gzip();
-    let immutable_cache = SetResponseHeaderLayer::if_not_present(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
-    );
-    let pkg_router = axum::Router::new()
-        .nest_service("/", pkg_service)
-        .layer(immutable_cache);
-
+    // The web frontend is shipped separately as a static bundle (see
+    // polaris-web/web/). polaris-server only exposes the runtime API:
+    //
+    //   GET  /health           — liveness probe
+    //   GET  /info             — server_id / version / protocol_version
+    //                            (used by the web client to validate its
+    //                            saved profile + protocol compat)
+    //   GET  /ws               — WebSocket upgrade (auth via Hello frame)
+    //
+    // CORS is permissive on the HTTP routes so the web client, hosted on
+    // any origin, can probe /info before opening the WebSocket. The WS
+    // handshake itself is not gated by CORS — token check happens in
+    // the Hello frame.
     let app = Router::new()
         .route("/health", get(health))
         .route("/info", get(info_handler))
-        .route("/auth.js", get(auth_js))
         .route("/ws", any(ws_handler))
-        .route("/", get(index_handler))
-        .route("/index.html", get(index_handler))
-        .nest_service("/pkg", pkg_router)
-        .fallback_service(
-            ServeDir::new(&static_dir)
-                .append_index_html_on_directories(true)
-                .precompressed_br()
-                .precompressed_gzip(),
-        )
         .with_state(state.clone())
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http());
@@ -220,73 +181,6 @@ async fn info_handler(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws(socket, state))
-}
-
-async fn auth_js(State(state): State<AppState>) -> impl IntoResponse {
-    let body = format!(
-        "window.POLARIS_TOKEN={};window.POLARIS_SERVER_ID={};window.POLARIS_PROTOCOL_VERSION={};\n",
-        serde_json::to_string(&state.token).unwrap_or_else(|_| "\"\"".into()),
-        serde_json::to_string(&state.server_id.to_string()).unwrap_or_else(|_| "\"\"".into()),
-        serde_json::to_string(polaris_protocol::PROTOCOL_VERSION).unwrap_or_else(|_| "\"\"".into()),
-    );
-    (
-        [(axum::http::header::CONTENT_TYPE, "application/javascript")],
-        body,
-    )
-}
-
-async fn index_handler(State(state): State<AppState>) -> axum::response::Response {
-    use axum::http::header;
-    use axum::response::IntoResponse;
-
-    if let Some(html) = &state.index_html {
-        let body = (**html).clone();
-        let mut resp = (
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            body,
-        )
-            .into_response();
-        // Don't cache the rendered HTML — it changes per server boot
-        // (server_id) and per token rotation.
-        resp.headers_mut().insert(
-            header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static("no-store"),
-        );
-        return resp;
-    }
-    (
-        axum::http::StatusCode::SERVICE_UNAVAILABLE,
-        "no index.html template",
-    )
-        .into_response()
-}
-
-fn render_index_html(
-    static_dir: &std::path::Path,
-    token: &str,
-    server_id: &uuid::Uuid,
-    _server_version: &str,
-) -> Option<std::sync::Arc<String>> {
-    let path = static_dir.join("index.html");
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| {
-            warn!(
-                "could not read index.html at {}: {e}",
-                path.display()
-            );
-            e
-        })
-        .ok()?;
-    let server_id_s = server_id.to_string();
-    let html = raw
-        .replace("__POLARIS_TOKEN__", token)
-        .replace("__POLARIS_SERVER_ID__", &server_id_s)
-        .replace(
-            "__POLARIS_PROTOCOL_VERSION__",
-            polaris_protocol::PROTOCOL_VERSION,
-        )
-        .replace("__V__", &server_id_s);
-    Some(std::sync::Arc::new(html))
 }
 
 fn init_tracing(home: &PathBuf) {

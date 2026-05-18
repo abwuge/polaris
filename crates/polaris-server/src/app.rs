@@ -18,9 +18,6 @@ pub struct AppState {
     pub token: String,
     pub server_id: uuid::Uuid,
     pub server_version: String,
-    /// Pre-rendered index.html with token / server_id / cache-bust key
-    /// substituted in. None when no web dir was provided.
-    pub index_html: Option<Arc<String>>,
 }
 
 impl AppState {

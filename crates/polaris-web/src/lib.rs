@@ -30,22 +30,22 @@ pub fn main() -> Result<(), JsValue> {
     push_viewport_size(&ui);
     install_resize_listener(&ui);
 
-    // Drop the "Loading…" overlay now that the UI is constructed —
-    // run() never returns on the wasm backend (Slint exits via exception),
-    // so removing it from the JS .then is unreliable.
-    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-        if let Some(el) = doc.get_element_by_id("loader") {
-            el.remove();
-        }
+    // The HTML loader stays in the DOM until index.html flips the body
+    // to .app-running on init success. Slint's wasm backend exits run()
+    // via a thrown JS exception, so we can't reliably remove anything
+    // from a Rust-side `.then`-equivalent.
+
+    // index.html injects the user-selected profile onto window.POLARIS_PROFILE
+    // before importing this wasm module. The profile object holds the WS URL
+    // and the auth token chosen on the login screen — there is no fixed
+    // origin or single token any more.
+    let profile = read_profile();
+    let token = profile.token.clone();
+    let url = profile.ws.clone();
+    if token.is_empty() || url.is_empty() {
+        ui.set_error_banner("Server profile missing. Reload the page.".into());
     }
 
-    // Read server token from /auth.js (loaded by index.html before this module).
-    let token: String = read_global("POLARIS_TOKEN").unwrap_or_default();
-    if token.is_empty() {
-        ui.set_error_banner("Server token unavailable. Reload the page.".into());
-    }
-
-    let url = ws_url();
     let opts = ConnectOptions {
         url,
         token,
@@ -745,6 +745,9 @@ fn send(state: &AppState, command: Command, w: &MainWindow) {
 }
 
 fn ws_url() -> String {
+    // Fallback used only when window.POLARIS_PROFILE is missing (e.g.
+    // the user navigated here directly without going through the login
+    // screen). Same-origin guess is the safest default.
     let win = web_sys::window().expect("no window");
     let loc = win.location();
     let proto = loc.protocol().unwrap_or_else(|_| "http:".into());
@@ -753,10 +756,34 @@ fn ws_url() -> String {
     format!("{scheme}://{host}/ws")
 }
 
-fn read_global(name: &str) -> Option<String> {
-    let win = web_sys::window()?;
-    let val = js_sys::Reflect::get(&win, &JsValue::from_str(name)).ok()?;
-    val.as_string()
+#[derive(Default, Clone)]
+struct ProfileBoot {
+    ws: String,
+    token: String,
+}
+
+fn read_profile() -> ProfileBoot {
+    let Some(win) = web_sys::window() else { return ProfileBoot::default() };
+    let Ok(obj) = js_sys::Reflect::get(&win, &JsValue::from_str("POLARIS_PROFILE")) else {
+        return ProfileBoot::default();
+    };
+    if obj.is_undefined() || obj.is_null() {
+        // Same-origin fallback (rare; login flow normally sets POLARIS_PROFILE).
+        return ProfileBoot {
+            ws: ws_url(),
+            token: String::new(),
+        };
+    }
+    let ws = js_sys::Reflect::get(&obj, &JsValue::from_str("ws"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(ws_url);
+    let token = js_sys::Reflect::get(&obj, &JsValue::from_str("token"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    ProfileBoot { ws, token }
 }
 
 /// Push the current CSS viewport size into the Slint window so its

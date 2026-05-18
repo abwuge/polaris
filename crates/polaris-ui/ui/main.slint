@@ -289,6 +289,7 @@ export component MainWindow inherits Window {
     // sizes to these properties instead of inheriting from root.
     in-out property <length> viewport-width: 1320px;
     in-out property <length> viewport-height: 840px;
+    in property <length> form-pane-width: is-mobile ? viewport-width - 24px : min(760px, viewport-width - 288px);
 
     // ---- Bindings ----
     in-out property <string> goal-text;
@@ -611,9 +612,11 @@ export component MainWindow inherits Window {
                 // ===== TASKS PAGE =====
                 if current-page == 0 && !is-mobile : Rectangle {
                     background: Theme.bg;
-                    HorizontalLayout {
-                        padding: 24px;
-                        spacing: 24px;
+                    vertical-stretch: 1;
+                    ScrollView {
+                        HorizontalLayout {
+                            padding: 24px;
+                            spacing: 24px;
 
                         // Form column
                         VerticalLayout {
@@ -973,6 +976,7 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -1373,6 +1377,7 @@ export component MainWindow inherits Window {
                     vertical-stretch: 1;
                     ScrollView {
                         VerticalLayout {
+                            width: form-pane-width;
                             padding: is-mobile ? 12px : 24px;
                             spacing: is-mobile ? 12px : 16px;
 
@@ -1626,8 +1631,10 @@ export component MainWindow inherits Window {
                 // ===== SETTINGS PAGE =====
                 if current-page == 2 : Rectangle {
                     background: Theme.bg;
+                    vertical-stretch: 1;
                     ScrollView {
                         VerticalLayout {
+                            width: form-pane-width;
                             padding: is-mobile ? 12px : 24px;
                             spacing: is-mobile ? 16px : 24px;
 
@@ -1661,7 +1668,7 @@ export component MainWindow inherits Window {
                                             padding-left: 16px;
                                             VerticalLayout {
                                                 spacing: 6px;
-                                                horizontal-stretch: 1;
+                                                width: 260px;
                                                 Text { text: "Provider"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
                                                 ComboBox {
                                                     model: provider-id-list;
@@ -1671,7 +1678,7 @@ export component MainWindow inherits Window {
                                             }
                                             VerticalLayout {
                                                 spacing: 6px;
-                                                horizontal-stretch: 1;
+                                                width: 320px;
                                                 Text { text: "Model override"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
                                                 LineEdit {
                                                     text: app-settings.executor.model-override;
@@ -1715,7 +1722,7 @@ export component MainWindow inherits Window {
                                             padding-left: 16px;
                                             VerticalLayout {
                                                 spacing: 6px;
-                                                horizontal-stretch: 1;
+                                                width: 260px;
                                                 Text { text: "Provider"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
                                                 ComboBox {
                                                     model: provider-id-list;
@@ -1725,7 +1732,7 @@ export component MainWindow inherits Window {
                                             }
                                             VerticalLayout {
                                                 spacing: 6px;
-                                                horizontal-stretch: 1;
+                                                width: 320px;
                                                 Text { text: "Model override"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
                                                 LineEdit {
                                                     text: app-settings.supervisor.model-override;
@@ -1769,7 +1776,7 @@ export component MainWindow inherits Window {
                                             padding-left: 16px;
                                             VerticalLayout {
                                                 spacing: 6px;
-                                                horizontal-stretch: 1;
+                                                width: 260px;
                                                 Text { text: "Provider"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
                                                 ComboBox {
                                                     model: provider-id-list;
@@ -1779,7 +1786,7 @@ export component MainWindow inherits Window {
                                             }
                                             VerticalLayout {
                                                 spacing: 6px;
-                                                horizontal-stretch: 1;
+                                                width: 320px;
                                                 Text { text: "Model override"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
                                                 LineEdit {
                                                     text: app-settings.qa.model-override;
@@ -1838,7 +1845,7 @@ export component MainWindow inherits Window {
                                         spacing: 16px;
                                         VerticalLayout {
                                             spacing: 6px;
-                                            horizontal-stretch: 1;
+                                            width: 120px;
                                             Text { text: "Max steps"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
                                             LineEdit {
                                                 input-type: number;
@@ -1848,7 +1855,7 @@ export component MainWindow inherits Window {
                                         }
                                         VerticalLayout {
                                             spacing: 6px;
-                                            horizontal-stretch: 1;
+                                            width: 140px;
                                             Text { text: "Supervise / N"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
                                             LineEdit {
                                                 input-type: number;
@@ -1858,7 +1865,7 @@ export component MainWindow inherits Window {
                                         }
                                         VerticalLayout {
                                             spacing: 6px;
-                                            horizontal-stretch: 1;
+                                            width: 140px;
                                             Text { text: "Checkpoint / N"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
                                             LineEdit {
                                                 input-type: number;
@@ -1965,7 +1972,7 @@ export component MainWindow inherits Window {
                                             spacing: 16px;
                                             VerticalLayout {
                                                 spacing: 6px;
-                                                horizontal-stretch: 1;
+                                                width: 140px;
                                                 Text { text: "Memory MB"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
                                                 LineEdit {
                                                     input-type: number;
@@ -1975,7 +1982,7 @@ export component MainWindow inherits Window {
                                             }
                                             VerticalLayout {
                                                 spacing: 6px;
-                                                horizontal-stretch: 1;
+                                                width: 120px;
                                                 Text { text: "CPUs"; color: Theme.text-secondary; font-size: 11px; font-weight: 500; }
                                                 LineEdit {
                                                     input-type: number;

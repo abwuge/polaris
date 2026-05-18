@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
-# Build polaris-web and pre-compress the bundle for fast cold-start.
+# Build the Polaris web client as a self-contained static bundle.
 #
-# polaris-server ServeDir does precompressed_br().precompressed_gzip(), so as
-# long as the .br/.gz files sit next to the originals it serves them based on
-# the client's Accept-Encoding without any per-request CPU cost.
+# Output: crates/polaris-web/web/  — a directory you can drop on any
+# static host (GitHub Pages, S3, nginx, `python -m http.server`, …).
+# All paths inside index.html are relative, so subdirectory hosting
+# (e.g. user.github.io/polaris/) works without configuration.
+#
+# Pre-compressed .br/.gz files are emitted next to the originals; hosts
+# that honor Accept-Encoding will serve them at zero CPU cost. Hosts
+# that don't will simply serve the originals.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-PKG_DIR=crates/polaris-web/web/pkg
+WEB_DIR=crates/polaris-web/web
+PKG_DIR=$WEB_DIR/pkg
 
 echo "=> wasm-pack build"
 (cd crates/polaris-web && wasm-pack build --target web --release --out-dir web/pkg)
 
 echo "=> precompress"
-for f in "$PKG_DIR"/polaris_web_bg.wasm "$PKG_DIR"/polaris_web.js; do
+for f in "$PKG_DIR"/polaris_web_bg.wasm "$PKG_DIR"/polaris_web.js "$WEB_DIR"/index.html; do
   [ -f "$f" ] || continue
   gzip -9 -k -f "$f"
   if command -v brotli >/dev/null 2>&1; then
@@ -25,7 +31,17 @@ for f in "$PKG_DIR"/polaris_web_bg.wasm "$PKG_DIR"/polaris_web.js; do
 done
 
 echo "=> sizes"
-ls -lh "$PKG_DIR"/polaris_web_bg.wasm* "$PKG_DIR"/polaris_web.js* 2>/dev/null \
+ls -lh "$PKG_DIR"/polaris_web_bg.wasm* "$PKG_DIR"/polaris_web.js* "$WEB_DIR"/index.html* 2>/dev/null \
   | awk '{print "   "$5"\t"$NF}'
 
-echo "done"
+cat <<EOF
+
+done. Static bundle in $WEB_DIR/.
+
+To host locally for testing:
+  python3 -m http.server --directory $WEB_DIR 5173
+  open http://localhost:5173
+
+To deploy: copy $WEB_DIR/ to any static host. The server URL + token
+is supplied by the user on the login page.
+EOF

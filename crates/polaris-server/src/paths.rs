@@ -25,7 +25,3 @@ pub fn server_log_path(home: &PathBuf) -> PathBuf {
 pub fn db_path(home: &PathBuf) -> PathBuf {
     home.join("polaris.db")
 }
-
-pub fn web_dir(home: &PathBuf) -> PathBuf {
-    home.join("web")
-}
