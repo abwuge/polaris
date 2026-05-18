@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::rc::Rc;
@@ -9,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use polaris_client::{Client, ConnectOptions};
 use polaris_core::{
-    AppSettings, Decision, DefinitionOfDone, Event, EventKind, Protocol, ProviderProfile,
+    AppSettings, Decision, DefinitionOfDone, Event, EventKind, EventSeq, Protocol, ProviderProfile,
     RoleSettings, SandboxSettings, TaskId,
 };
 use polaris_protocol::{ClientKind, Command, ProviderListItem, ServerEvent, TaskRow};
@@ -25,12 +26,15 @@ slint::include_modules!();
 struct AppState {
     client: AsyncMutex<Option<Arc<Client>>>,
     viewing: StdMutex<Option<TaskId>>,
+    last_seen: StdMutex<HashMap<TaskId, EventSeq>>,
     providers: StdMutex<Vec<ProviderListItem>>,
 }
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .with_target(false)
         .init();
 
@@ -73,31 +77,27 @@ fn main() -> Result<()> {
         let weak: Weak<MainWindow> = window.as_weak();
         let state = state.clone();
         let runtime_handle = runtime.handle().clone();
-        pump.start(
-            TimerMode::Repeated,
-            Duration::from_millis(100),
-            move || {
-                let weak = weak.clone();
-                let state = state.clone();
-                runtime_handle.spawn(async move {
-                    let client = state.client.lock().await.as_ref().cloned();
-                    let Some(client) = client else { return };
-                    let events = client.try_drain();
-                    if events.is_empty() {
-                        return;
-                    }
-                    let weak2 = weak.clone();
-                    let state2 = state.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = weak2.upgrade() {
-                            for ev in events {
-                                handle_server_event(&w, &state2, ev);
-                            }
+        pump.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+            let weak = weak.clone();
+            let state = state.clone();
+            runtime_handle.spawn(async move {
+                let client = state.client.lock().await.as_ref().cloned();
+                let Some(client) = client else { return };
+                let events = client.try_drain();
+                if events.is_empty() {
+                    return;
+                }
+                let weak2 = weak.clone();
+                let state2 = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = weak2.upgrade() {
+                        for ev in events {
+                            handle_server_event(&w, &state2, ev);
                         }
-                    });
+                    }
                 });
-            },
-        );
+            });
+        });
     }
 
     // Responsive breakpoint: poll the window's logical size on a slow
@@ -106,31 +106,27 @@ fn main() -> Result<()> {
     let breakpoint_timer = Timer::default();
     {
         let weak: Weak<MainWindow> = window.as_weak();
-        breakpoint_timer.start(
-            TimerMode::Repeated,
-            Duration::from_millis(200),
-            move || {
-                if let Some(w) = weak.upgrade() {
-                    let size = w.window().size().to_logical(w.window().scale_factor());
-                    let width = size.width;
-                    let height = size.height;
-                    let new_mobile = width < 720.0;
-                    let new_narrow = width < 1080.0;
-                    if w.get_is_mobile() != new_mobile {
-                        w.set_is_mobile(new_mobile);
-                    }
-                    if w.get_is_narrow() != new_narrow {
-                        w.set_is_narrow(new_narrow);
-                    }
-                    if (w.get_viewport_width() - width).abs() > 0.5 {
-                        w.set_viewport_width(width);
-                    }
-                    if (w.get_viewport_height() - height).abs() > 0.5 {
-                        w.set_viewport_height(height);
-                    }
+        breakpoint_timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
+            if let Some(w) = weak.upgrade() {
+                let size = w.window().size().to_logical(w.window().scale_factor());
+                let width = size.width;
+                let height = size.height;
+                let new_mobile = width < 720.0;
+                let new_narrow = width < 1080.0;
+                if w.get_is_mobile() != new_mobile {
+                    w.set_is_mobile(new_mobile);
                 }
-            },
-        );
+                if w.get_is_narrow() != new_narrow {
+                    w.set_is_narrow(new_narrow);
+                }
+                if (w.get_viewport_width() - width).abs() > 0.5 {
+                    w.set_viewport_width(width);
+                }
+                if (w.get_viewport_height() - height).abs() > 0.5 {
+                    w.set_viewport_height(height);
+                }
+            }
+        });
     }
 
     // macOS centering.
@@ -140,20 +136,16 @@ fn main() -> Result<()> {
         let timer_cb = timer.clone();
         let weak = window.as_weak();
         let attempts = Cell::new(0u32);
-        timer.start(
-            TimerMode::Repeated,
-            Duration::from_millis(20),
-            move || {
-                attempts.set(attempts.get() + 1);
-                let done = match weak.upgrade() {
-                    Some(w) => center_on_active_display(&w),
-                    None => true,
-                };
-                if done || attempts.get() >= 10 {
-                    timer_cb.stop();
-                }
-            },
-        );
+        timer.start(TimerMode::Repeated, Duration::from_millis(20), move || {
+            attempts.set(attempts.get() + 1);
+            let done = match weak.upgrade() {
+                Some(w) => center_on_active_display(&w),
+                None => true,
+            };
+            if done || attempts.get() >= 10 {
+                timer_cb.stop();
+            }
+        });
     }
 
     slint::run_event_loop()?;
@@ -215,7 +207,9 @@ fn install_callbacks(window: &MainWindow, state: Arc<AppState>, handle: tokio::r
         let h = handle.clone();
         window.on_open_task(move |id_str| {
             let Some(w) = weak.upgrade() else { return };
-            let Ok(uu) = uuid::Uuid::parse_str(id_str.as_str()) else { return };
+            let Ok(uu) = uuid::Uuid::parse_str(id_str.as_str()) else {
+                return;
+            };
             let task_id = TaskId(uu);
             *state.viewing.lock().unwrap() = Some(task_id);
             w.set_events(empty_events());
@@ -225,7 +219,7 @@ fn install_callbacks(window: &MainWindow, state: Arc<AppState>, handle: tokio::r
                 &h,
                 Command::SubscribeTask {
                     task_id,
-                    since_seq: None,
+                    since_seq: state.last_seen.lock().unwrap().get(&task_id).copied(),
                 },
             );
             send_command(&state, &h, Command::GetTaskSnapshot { task_id });
@@ -237,7 +231,9 @@ fn install_callbacks(window: &MainWindow, state: Arc<AppState>, handle: tokio::r
         let h = handle.clone();
         window.on_prefill_from_task(move |id_str| {
             let Some(_w) = weak.upgrade() else { return };
-            let Ok(uu) = uuid::Uuid::parse_str(id_str.as_str()) else { return };
+            let Ok(uu) = uuid::Uuid::parse_str(id_str.as_str()) else {
+                return;
+            };
             send_command(
                 &state,
                 &h,
@@ -494,10 +490,12 @@ fn handle_server_event(w: &MainWindow, state: &AppState, ev: ServerEvent) {
             progress,
         } => {
             *state.viewing.lock().unwrap() = Some(task_id);
+            if let Some(seq) = recent_events.iter().map(|e| e.seq).max() {
+                state.last_seen.lock().unwrap().insert(task_id, seq);
+            }
             let rows: Vec<EventRow> = recent_events.into_iter().map(event_to_row).collect();
             w.set_events(ModelRc::new(VecModel::from(rows)));
-            let drows: Vec<DecisionRow> =
-                decisions.into_iter().map(decision_to_row).collect();
+            let drows: Vec<DecisionRow> = decisions.into_iter().map(decision_to_row).collect();
             w.set_decisions(ModelRc::new(VecModel::from(drows)));
             let card = StatusCard {
                 task_id: task_id.to_string().into(),
@@ -516,23 +514,19 @@ fn handle_server_event(w: &MainWindow, state: &AppState, ev: ServerEvent) {
         ServerEvent::TaskStarted { task_id, branch } => {
             *state.viewing.lock().unwrap() = Some(task_id);
             w.set_info_banner(
-                format!(
-                    "Task started: {} ({})",
-                    short(&task_id.to_string()),
-                    branch
-                )
-                .into(),
+                format!("Task started: {} ({})", short(&task_id.to_string()), branch).into(),
             );
             // Subscribe so live events flow.
             if let Some(client_arc) = state.try_client() {
                 let _ = client_arc.send(Command::SubscribeTask {
                     task_id,
-                    since_seq: None,
+                    since_seq: state.last_seen.lock().unwrap().get(&task_id).copied(),
                 });
                 let _ = client_arc.send(Command::ListTasks);
             }
         }
         ServerEvent::TaskEvent { task_id, event } => {
+            state.last_seen.lock().unwrap().insert(task_id, event.seq);
             if state.viewing.lock().unwrap().as_ref() == Some(&task_id) {
                 push_event(w, event);
             }
@@ -550,7 +544,10 @@ fn handle_server_event(w: &MainWindow, state: &AppState, ev: ServerEvent) {
                 use polaris_core::TaskStatus;
                 if matches!(
                     status,
-                    TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Halted | TaskStatus::Aborted
+                    TaskStatus::Succeeded
+                        | TaskStatus::Failed
+                        | TaskStatus::Halted
+                        | TaskStatus::Aborted
                 ) {
                     w.set_can_run(true);
                     w.set_can_stop(false);
@@ -720,18 +717,15 @@ fn event_to_row(e: Event) -> EventRow {
                 self_assessment.clone().unwrap_or_default()
             ),
         ),
-        EventKind::AnomalySignal { rule, details } => (
-            "anomaly",
-            format!("{}: {}", rule, truncate(details, 120)),
-        ),
-        EventKind::InterventionApplied { decision_id } => (
-            "intervention",
-            format!("decision {}", decision_id),
-        ),
-        EventKind::CheckpointCreated { checkpoint_id } => (
-            "checkpoint",
-            format!("checkpoint {}", checkpoint_id.0),
-        ),
+        EventKind::AnomalySignal { rule, details } => {
+            ("anomaly", format!("{}: {}", rule, truncate(details, 120)))
+        }
+        EventKind::InterventionApplied { decision_id } => {
+            ("intervention", format!("decision {}", decision_id))
+        }
+        EventKind::CheckpointCreated { checkpoint_id } => {
+            ("checkpoint", format!("checkpoint {}", checkpoint_id.0))
+        }
         EventKind::ExecutorExited { exit_code, reason } => {
             ("exit", format!("exit={} {}", exit_code, reason))
         }
@@ -921,8 +915,7 @@ fn read_server_json(path: &PathBuf) -> anyhow::Result<ServerJson> {
         port: v
             .get("port")
             .and_then(|x| x.as_u64())
-            .ok_or_else(|| anyhow::anyhow!("server.json: port missing"))?
-            as u16,
+            .ok_or_else(|| anyhow::anyhow!("server.json: port missing"))? as u16,
         token: v
             .get("token")
             .and_then(|x| x.as_str())
@@ -931,8 +924,7 @@ fn read_server_json(path: &PathBuf) -> anyhow::Result<ServerJson> {
         pid: v
             .get("pid")
             .and_then(|x| x.as_u64())
-            .ok_or_else(|| anyhow::anyhow!("server.json: pid missing"))?
-            as u32,
+            .ok_or_else(|| anyhow::anyhow!("server.json: pid missing"))? as u32,
     })
 }
 

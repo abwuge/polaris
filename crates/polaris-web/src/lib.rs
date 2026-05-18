@@ -3,6 +3,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,8 +12,8 @@ use polaris_client::{Client, ConnectOptions};
 use polaris_core::{Decision, Event, EventKind, EventSeq, TaskId, TaskStatus};
 use polaris_protocol::{ClientKind, Command, ProgressView, ServerEvent, TaskRow};
 use slint::{ComponentHandle, LogicalSize, Model, ModelRc, SharedString, VecModel, Weak};
-use wasm_bindgen::prelude::*;
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen::prelude::*;
 
 slint::include_modules!();
 
@@ -89,7 +90,9 @@ pub fn main() -> Result<(), JsValue> {
         slint::TimerMode::Repeated,
         Duration::from_millis(POLL_INTERVAL_MS),
         move || {
-            let Some(client) = app_state3.client.borrow().clone() else { return };
+            let Some(client) = app_state3.client.borrow().clone() else {
+                return;
+            };
             let events = client.try_drain();
             if events.is_empty() {
                 return;
@@ -112,8 +115,9 @@ pub fn main() -> Result<(), JsValue> {
 struct AppState {
     client: RefCell<Option<Arc<Client>>>,
     viewing: RefCell<Option<TaskId>>,
+    last_seen: RefCell<HashMap<TaskId, EventSeq>>,
     /// Cached task → goal text (for history rendering when ListTasks not handy).
-    task_goals: RefCell<std::collections::HashMap<TaskId, String>>,
+    task_goals: RefCell<HashMap<TaskId, String>>,
     /// Provider id list seeded from server.
     providers: RefCell<Vec<polaris_protocol::ProviderListItem>>,
 }
@@ -132,10 +136,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<AppState>) {
             let criteria = lines_of(&w.get_criteria_text());
             let checks = lines_of(&w.get_checks_text());
             let workspace = w.get_workspace_path().to_string();
-            let dod = polaris_core::DefinitionOfDone {
-                criteria,
-                checks,
-            };
+            let dod = polaris_core::DefinitionOfDone { criteria, checks };
             let cmd = Command::StartTask {
                 goal,
                 dod,
@@ -171,13 +172,22 @@ fn install_callbacks(ui: &MainWindow, state: Rc<AppState>) {
         let state = state.clone();
         ui.on_open_task(move |id_str| {
             let Some(w) = weak.upgrade() else { return };
-            let Ok(uu) = uuid::Uuid::parse_str(id_str.as_str()) else { return };
+            let Ok(uu) = uuid::Uuid::parse_str(id_str.as_str()) else {
+                return;
+            };
             let task_id = TaskId(uu);
             *state.viewing.borrow_mut() = Some(task_id);
             // Empty current event view; snapshot will hydrate.
             w.set_events(empty_events());
             w.set_decisions(empty_decisions());
-            send(&state, Command::SubscribeTask { task_id, since_seq: None }, &w);
+            send(
+                &state,
+                Command::SubscribeTask {
+                    task_id,
+                    since_seq: state.last_seen.borrow().get(&task_id).copied(),
+                },
+                &w,
+            );
             send(&state, Command::GetTaskSnapshot { task_id }, &w);
         });
     }
@@ -186,11 +196,15 @@ fn install_callbacks(ui: &MainWindow, state: Rc<AppState>) {
         let state = state.clone();
         ui.on_prefill_from_task(move |id_str| {
             let Some(w) = weak.upgrade() else { return };
-            let Ok(uu) = uuid::Uuid::parse_str(id_str.as_str()) else { return };
+            let Ok(uu) = uuid::Uuid::parse_str(id_str.as_str()) else {
+                return;
+            };
             *state.viewing.borrow_mut() = Some(TaskId(uu));
             send(
                 &state,
-                Command::GetTaskSnapshot { task_id: TaskId(uu) },
+                Command::GetTaskSnapshot {
+                    task_id: TaskId(uu),
+                },
                 &w,
             );
             w.set_info_banner("Loaded task. Adjust goal/DoD then Run.".into());
@@ -395,9 +409,7 @@ fn install_callbacks(ui: &MainWindow, state: Rc<AppState>) {
         let weak = ui.as_weak();
         ui.on_pick_default_workspace(move || {
             if let Some(w) = weak.upgrade() {
-                w.set_info_banner(
-                    "Type the workspace path (server resolves on host).".into(),
-                );
+                w.set_info_banner("Type the workspace path (server resolves on host).".into());
             }
         });
     }
@@ -434,10 +446,12 @@ fn handle_server_event(w: &MainWindow, state: &AppState, ev: ServerEvent) {
             progress,
         } => {
             *state.viewing.borrow_mut() = Some(task_id);
+            if let Some(seq) = recent_events.iter().map(|e| e.seq).max() {
+                state.last_seen.borrow_mut().insert(task_id, seq);
+            }
             let rows: Vec<EventRow> = recent_events.into_iter().map(event_to_row).collect();
             w.set_events(ModelRc::new(VecModel::from(rows)));
-            let drows: Vec<DecisionRow> =
-                decisions.into_iter().map(decision_to_row).collect();
+            let drows: Vec<DecisionRow> = decisions.into_iter().map(decision_to_row).collect();
             w.set_decisions(ModelRc::new(VecModel::from(drows)));
             let card = StatusCard {
                 task_id: task_id.to_string().into(),
@@ -461,17 +475,20 @@ fn handle_server_event(w: &MainWindow, state: &AppState, ev: ServerEvent) {
         }
         ServerEvent::TaskStarted { task_id, branch } => {
             *state.viewing.borrow_mut() = Some(task_id);
-            w.set_info_banner(format!("Started {} ({})", short(&task_id.to_string()), branch).into());
+            w.set_info_banner(
+                format!("Started {} ({})", short(&task_id.to_string()), branch).into(),
+            );
             // Subscribe so we receive its events.
             if let Some(client) = state.client.borrow().as_ref().cloned() {
                 let _ = client.send(Command::SubscribeTask {
                     task_id,
-                    since_seq: None,
+                    since_seq: state.last_seen.borrow().get(&task_id).copied(),
                 });
                 let _ = client.send(Command::ListTasks);
             }
         }
         ServerEvent::TaskEvent { task_id, event } => {
+            state.last_seen.borrow_mut().insert(task_id, event.seq);
             if state.viewing.borrow().as_ref() == Some(&task_id) {
                 push_event(w, event);
             }
@@ -649,18 +666,15 @@ fn event_to_row(e: Event) -> EventRow {
                 self_assessment.clone().unwrap_or_default()
             ),
         ),
-        EventKind::AnomalySignal { rule, details } => (
-            "anomaly",
-            format!("{}: {}", rule, truncate(details, 120)),
-        ),
-        EventKind::InterventionApplied { decision_id } => (
-            "intervention",
-            format!("decision {}", decision_id),
-        ),
-        EventKind::CheckpointCreated { checkpoint_id } => (
-            "checkpoint",
-            format!("checkpoint {}", checkpoint_id.0),
-        ),
+        EventKind::AnomalySignal { rule, details } => {
+            ("anomaly", format!("{}: {}", rule, truncate(details, 120)))
+        }
+        EventKind::InterventionApplied { decision_id } => {
+            ("intervention", format!("decision {}", decision_id))
+        }
+        EventKind::CheckpointCreated { checkpoint_id } => {
+            ("checkpoint", format!("checkpoint {}", checkpoint_id.0))
+        }
         EventKind::ExecutorExited { exit_code, reason } => {
             ("exit", format!("exit={} {}", exit_code, reason))
         }
@@ -763,7 +777,9 @@ struct ProfileBoot {
 }
 
 fn read_profile() -> ProfileBoot {
-    let Some(win) = web_sys::window() else { return ProfileBoot::default() };
+    let Some(win) = web_sys::window() else {
+        return ProfileBoot::default();
+    };
     let Ok(obj) = js_sys::Reflect::get(&win, &JsValue::from_str("POLARIS_PROFILE")) else {
         return ProfileBoot::default();
     };
@@ -840,9 +856,15 @@ fn push_viewport_size(ui: &MainWindow) {
 }
 
 fn is_text_input_focused() -> bool {
-    let Some(win) = web_sys::window() else { return false };
-    let Some(doc) = win.document() else { return false };
-    let Some(active) = doc.active_element() else { return false };
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    let Some(doc) = win.document() else {
+        return false;
+    };
+    let Some(active) = doc.active_element() else {
+        return false;
+    };
     let tag = active.tag_name().to_uppercase();
     matches!(tag.as_str(), "INPUT" | "TEXTAREA")
 }
