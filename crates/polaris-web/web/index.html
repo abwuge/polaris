@@ -269,17 +269,17 @@
       </div>
       <div class="status" id="list-status"></div>
       <div class="help">
-        Run <code>polaris-server</code> on the host you want to manage. Find its URL + token in <code>~/.polaris/server.json</code> on that machine, or copy them from the desktop app.
+        Run <code>polaris-server</code> on the host you want to manage. Enter the token from <code>~/.polaris/server.json</code>; the default root will find the server automatically.
       </div>
     </div>
 
     <div class="panel" id="panel-add" style="display: none;">
       <h2 id="add-title">Add server</h2>
-      <p class="hint">Your token only leaves this browser to authenticate to the server you select.</p>
+      <p class="hint">URL is optional when the server is registered with the public Polaris root.</p>
       <label for="f-label">Label</label>
       <input type="text" id="f-label" placeholder="my laptop" autocomplete="off" spellcheck="false">
-      <label for="f-url">Server URL</label>
-      <input type="url" id="f-url" placeholder="ws://172.24.0.5:8787 or http://localhost:8787" autocomplete="off" spellcheck="false">
+      <label for="f-url">Server URL (optional)</label>
+      <input type="url" id="f-url" placeholder="leave empty for polaris.hxwu.top, or use http://localhost:8787" autocomplete="off" spellcheck="false">
       <label for="f-token">Token</label>
       <input type="password" id="f-token" placeholder="64 hex chars from server.json" autocomplete="off" spellcheck="false">
       <div class="actions">
@@ -302,6 +302,7 @@
     // under the 4 KB per-cookie limit.
     const COOKIE = "polaris.profiles";
     const COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
+    const DEFAULT_P2P_WS = "wss://polaris.hxwu.top/p2p";
 
     function readProfiles() {
       const raw = document.cookie
@@ -335,11 +336,18 @@
     function genId() {
       return "p_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
     }
-    // Accept ws:// / wss:// / http:// / https:// — return the probe
-    // URL (http(s)://host/info) and the WS URL (ws(s)://host/ws).
+    // Accept ws:// / wss:// / http:// / https://. An empty URL uses
+    // the public P2P root directly; direct WS paths skip /info probing.
     function normalize(input) {
       let s = (input || "").trim();
-      if (!s) throw new Error("URL required");
+      if (!s) {
+        return {
+          host: "polaris.hxwu.top",
+          info: "",
+          ws: DEFAULT_P2P_WS,
+          direct: true,
+        };
+      }
       if (!/^[a-z]+:\/\//i.test(s)) s = "http://" + s;
       const u = new URL(s);
       let httpProto, wsProto;
@@ -351,10 +359,20 @@
         default: throw new Error("URL must use http(s):// or ws(s)://");
       }
       const host = u.host;
+      const directPath = u.pathname && u.pathname !== "/";
+      if (directPath) {
+        return {
+          host,
+          info: "",
+          ws: `${wsProto}//${host}${u.pathname}${u.search}`,
+          direct: true,
+        };
+      }
       return {
         host,
         info: `${httpProto}//${host}/info`,
         ws:   `${wsProto}//${host}/ws`,
+        direct: false,
       };
     }
 
@@ -450,7 +468,6 @@
       const label = fLabel.value.trim();
       const url   = fUrl.value.trim();
       const token = fToken.value.trim();
-      if (!url)   { elAddSt.classList.add("error"); elAddSt.textContent = "URL is required."; return; }
       if (!token) { elAddSt.classList.add("error"); elAddSt.textContent = "Token is required."; return; }
       let endpoints;
       try {
@@ -463,7 +480,7 @@
       const profile = {
         id: genId(),
         label: label || endpoints.host,
-        url,
+        url: url || endpoints.host,
         token,
         ws: endpoints.ws,
         info: endpoints.info,
@@ -471,19 +488,23 @@
       // Probe before saving — typo-checks the URL and surfaces protocol
       // mismatch up-front instead of inside a half-loaded wasm.
       elSave.disabled = true;
-      elAddSt.textContent = "Connecting…";
-      try {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 8000);
-        await probe(profile.info, ctrl.signal);
-        clearTimeout(timer);
-      } catch (e) {
-        elSave.disabled = false;
-        pendingProfile = profile;
-        elAnyway.style.display = "";
-        elAddSt.classList.add("error");
-        elAddSt.textContent = "Probe failed. Check the URL/network, or connect anyway if the server is reachable from WebSocket.";
-        return;
+      if (profile.info) {
+        elAddSt.textContent = "Connecting…";
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 8000);
+          await probe(profile.info, ctrl.signal);
+          clearTimeout(timer);
+        } catch (e) {
+          elSave.disabled = false;
+          pendingProfile = profile;
+          elAnyway.style.display = "";
+          elAddSt.classList.add("error");
+          elAddSt.textContent = "Probe failed. Check the URL/network, or connect anyway if the server is reachable from WebSocket.";
+          return;
+        }
+      } else {
+        elAddSt.textContent = "Connecting through Polaris root…";
       }
       upsertProfile(profile);
       elSave.disabled = false;
