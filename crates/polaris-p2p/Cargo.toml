@@ -10,6 +10,7 @@ name = "polaris-p2p"
 path = "src/main.rs"
 
 [dependencies]
+polaris-protocol = { path = "../polaris-protocol" }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

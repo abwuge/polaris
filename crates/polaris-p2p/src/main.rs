@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use futures_util::{SinkExt, StreamExt};
+use polaris_protocol::{Command as PolarisCommand, Frame, ServerEvent};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -87,6 +88,7 @@ enum Control {
     IncomingTunnel {
         session: String,
         tunnel_id: u64,
+        mode: TunnelMode,
     },
     AcceptTunnel {
         session: String,
@@ -98,16 +100,32 @@ enum Control {
     },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TunnelMode {
+    Tcp,
+    PolarisWs,
+}
+
 #[derive(Clone)]
 struct ServerHandle {
     secret: String,
     tx: mpsc::UnboundedSender<Control>,
 }
 
+enum PendingTunnel {
+    Tcp(RootWs),
+    PolarisWs {
+        ws: RootWs,
+        first_message: Message,
+        first_seq: u64,
+    },
+}
+
 #[derive(Default)]
 struct RendezvousState {
     servers: Mutex<HashMap<String, ServerHandle>>,
-    pending: Mutex<HashMap<u64, RootWs>>,
+    pending: Mutex<HashMap<u64, PendingTunnel>>,
     next_tunnel_id: AtomicU64,
 }
 
@@ -165,9 +183,13 @@ async fn handle_rendezvous_conn(
     let mut ws = accept_async(stream)
         .await
         .with_context(|| format!("accepting websocket from {peer}"))?;
-    let first = read_control_ws(&mut ws)
+    let first_text = read_text_ws(&mut ws)
         .await
-        .context("reading first control frame")?;
+        .context("reading first websocket frame")?;
+
+    let Ok(first) = serde_json::from_str::<Control>(&first_text) else {
+        return handle_direct_polaris_ws(state, ws, peer, first_text).await;
+    };
 
     match first {
         Control::RegisterServer { session, secret } => {
@@ -247,25 +269,25 @@ async fn handle_rendezvous_conn(
             }
 
             let tunnel_id = state.next_tunnel_id.fetch_add(1, Ordering::Relaxed) + 1;
-            state.pending.lock().await.insert(tunnel_id, ws);
+            state
+                .pending
+                .lock()
+                .await
+                .insert(tunnel_id, PendingTunnel::Tcp(ws));
             if handle
                 .tx
                 .send(Control::IncomingTunnel {
                     session: session.clone(),
                     tunnel_id,
+                    mode: TunnelMode::Tcp,
                 })
                 .is_err()
             {
                 let mut pending = state.pending.lock().await;
-                if let Some(mut ws) = pending.remove(&tunnel_id) {
-                    write_control_ws(
-                        &mut ws,
-                        &Control::Error {
-                            message: "server sidecar disconnected".into(),
-                        },
-                    )
-                    .await
-                    .ok();
+                if let Some(pending) = pending.remove(&tunnel_id) {
+                    reject_pending_tunnel(pending, "server sidecar disconnected")
+                        .await
+                        .ok();
                 }
                 return Ok(());
             }
@@ -274,8 +296,11 @@ async fn handle_rendezvous_conn(
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 let stale = state2.pending.lock().await.remove(&tunnel_id);
-                if stale.is_some() {
+                if let Some(pending) = stale {
                     warn!("tunnel {tunnel_id} timed out waiting for server accept");
+                    reject_pending_tunnel(pending, "server sidecar accept timed out")
+                        .await
+                        .ok();
                 }
             });
             Ok(())
@@ -303,7 +328,7 @@ async fn handle_rendezvous_conn(
                 return Ok(());
             }
 
-            let Some(client_ws) = state.pending.lock().await.remove(&tunnel_id) else {
+            let Some(pending) = state.pending.lock().await.remove(&tunnel_id) else {
                 write_control_ws(
                     &mut ws,
                     &Control::Error {
@@ -316,10 +341,17 @@ async fn handle_rendezvous_conn(
             };
             info!("paired p2p tunnel {tunnel_id} for session={session}");
             tokio::spawn(async move {
-                if let Err(e) = relay_websockets(client_ws, ws).await {
-                    warn!("tunnel {tunnel_id} relay failed: {e:#}");
-                } else {
-                    info!("tunnel {tunnel_id} closed");
+                let result = match pending {
+                    PendingTunnel::Tcp(client_ws) => relay_websockets(client_ws, ws).await,
+                    PendingTunnel::PolarisWs {
+                        ws: client_ws,
+                        first_message,
+                        ..
+                    } => relay_polaris_ws_tunnel(client_ws, ws, first_message).await,
+                };
+                match result {
+                    Ok(()) => info!("tunnel {tunnel_id} closed"),
+                    Err(e) => warn!("tunnel {tunnel_id} relay failed: {e:#}"),
                 }
             });
             Ok(())
@@ -336,6 +368,111 @@ async fn handle_rendezvous_conn(
             Ok(())
         }
     }
+}
+
+async fn handle_direct_polaris_ws(
+    state: Arc<RendezvousState>,
+    mut ws: RootWs,
+    peer: SocketAddr,
+    first_text: String,
+) -> Result<()> {
+    let frame: Frame<PolarisCommand> = match serde_json::from_str(&first_text) {
+        Ok(frame) => frame,
+        Err(e) => {
+            warn!("direct Polaris websocket from {peer} sent invalid first frame: {e}");
+            return Ok(());
+        }
+    };
+    let first_seq = frame.seq;
+    let session = match frame.payload {
+        PolarisCommand::Hello { token, .. } => token,
+        _ => {
+            write_polaris_rejection(&mut ws, Some(first_seq), "first frame must be Hello")
+                .await
+                .ok();
+            return Ok(());
+        }
+    };
+
+    let handle = {
+        let servers = state.servers.lock().await;
+        servers.get(&session).cloned()
+    };
+    let Some(handle) = handle else {
+        write_polaris_rejection(&mut ws, Some(first_seq), "server is not registered")
+            .await
+            .ok();
+        return Ok(());
+    };
+
+    let tunnel_id = state.next_tunnel_id.fetch_add(1, Ordering::Relaxed) + 1;
+    state.pending.lock().await.insert(
+        tunnel_id,
+        PendingTunnel::PolarisWs {
+            ws,
+            first_message: Message::Text(first_text.into()),
+            first_seq,
+        },
+    );
+    if handle
+        .tx
+        .send(Control::IncomingTunnel {
+            session: session.clone(),
+            tunnel_id,
+            mode: TunnelMode::PolarisWs,
+        })
+        .is_err()
+    {
+        let mut pending = state.pending.lock().await;
+        if let Some(pending) = pending.remove(&tunnel_id) {
+            reject_pending_tunnel(pending, "server sidecar disconnected")
+                .await
+                .ok();
+        }
+        return Ok(());
+    }
+
+    let state2 = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let stale = state2.pending.lock().await.remove(&tunnel_id);
+        if let Some(pending) = stale {
+            warn!("direct Polaris tunnel {tunnel_id} timed out waiting for server accept");
+            reject_pending_tunnel(pending, "server sidecar accept timed out")
+                .await
+                .ok();
+        }
+    });
+    Ok(())
+}
+
+async fn relay_polaris_ws_tunnel(
+    client_ws: RootWs,
+    mut server_ws: RootWs,
+    first_message: Message,
+) -> Result<()> {
+    forward_ws_message(first_message, &mut server_ws).await?;
+    relay_websockets(client_ws, server_ws).await
+}
+
+async fn reject_pending_tunnel(pending: PendingTunnel, message: &str) -> Result<()> {
+    match pending {
+        PendingTunnel::Tcp(mut ws) => {
+            write_control_ws(
+                &mut ws,
+                &Control::Error {
+                    message: message.to_string(),
+                },
+            )
+            .await?;
+        }
+        PendingTunnel::PolarisWs {
+            mut ws, first_seq, ..
+        } => {
+            write_polaris_rejection(&mut ws, Some(first_seq), message).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn run_server_sidecar(
@@ -382,15 +519,28 @@ async fn server_control_loop(
     while let Some(msg) = ws.next().await {
         match msg? {
             Message::Text(text) => match serde_json::from_str::<Control>(&text)? {
-                Control::IncomingTunnel { tunnel_id, .. } => {
+                Control::IncomingTunnel {
+                    tunnel_id, mode, ..
+                } => {
                     let rendezvous = rendezvous.to_string();
                     let session = session.to_string();
                     let secret = secret.to_string();
                     tokio::spawn(async move {
-                        if let Err(e) =
-                            accept_server_tunnel(rendezvous, session, secret, tunnel_id, target)
+                        let result = match mode {
+                            TunnelMode::Tcp => {
+                                accept_server_tunnel(
+                                    rendezvous, session, secret, tunnel_id, target,
+                                )
                                 .await
-                        {
+                            }
+                            TunnelMode::PolarisWs => {
+                                accept_polaris_ws_tunnel(
+                                    rendezvous, session, secret, tunnel_id, target,
+                                )
+                                .await
+                            }
+                        };
+                        if let Err(e) = result {
                             warn!("accepting tunnel {tunnel_id} failed: {e:#}");
                         }
                     });
@@ -406,6 +556,33 @@ async fn server_control_loop(
         }
     }
 
+    Ok(())
+}
+
+async fn accept_polaris_ws_tunnel(
+    rendezvous: String,
+    session: String,
+    secret: String,
+    tunnel_id: u64,
+    target: SocketAddr,
+) -> Result<()> {
+    let target_url = format!("ws://{target}/ws");
+    let (local, _) = connect_async(&target_url)
+        .await
+        .with_context(|| format!("connecting local polaris-server websocket {target_url}"))?;
+    let mut remote = connect_rendezvous(&rendezvous).await?;
+    write_control_ws(
+        &mut remote,
+        &Control::AcceptTunnel {
+            session,
+            secret,
+            tunnel_id,
+        },
+    )
+    .await?;
+    info!("server accepted direct Polaris websocket tunnel {tunnel_id}");
+    relay_websockets(remote, local).await?;
+    info!("server direct Polaris websocket tunnel {tunnel_id} closed");
     Ok(())
 }
 
@@ -508,11 +685,46 @@ where
     anyhow::bail!("websocket closed")
 }
 
+async fn read_text_ws<S>(ws: &mut WebSocketStream<S>) -> Result<String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    while let Some(msg) = ws.next().await {
+        match msg? {
+            Message::Text(text) => return Ok(text.to_string()),
+            Message::Close(_) => anyhow::bail!("websocket closed"),
+            Message::Ping(_) | Message::Pong(_) => {}
+            other => anyhow::bail!("expected text frame, got {other:?}"),
+        }
+    }
+    anyhow::bail!("websocket closed")
+}
+
 async fn write_control_ws<S>(ws: &mut WebSocketStream<S>, frame: &Control) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    ws.send(Message::Text(serde_json::to_string(frame)?))
+    ws.send(Message::Text(serde_json::to_string(frame)?.into()))
+        .await?;
+    Ok(())
+}
+
+async fn write_polaris_rejection<S>(
+    ws: &mut WebSocketStream<S>,
+    correlation: Option<u64>,
+    reason: &str,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let frame = Frame {
+        seq: 0,
+        correlation,
+        payload: ServerEvent::HelloRejected {
+            reason: reason.to_string(),
+        },
+    };
+    ws.send(Message::Text(serde_json::to_string(&frame)?.into()))
         .await?;
     Ok(())
 }
@@ -557,7 +769,14 @@ where
     }
 }
 
-async fn relay_websockets(mut left: RootWs, mut right: RootWs) -> Result<()> {
+async fn relay_websockets<L, R>(
+    mut left: WebSocketStream<L>,
+    mut right: WebSocketStream<R>,
+) -> Result<()>
+where
+    L: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + AsyncWrite + Unpin,
+{
     loop {
         tokio::select! {
             msg = left.next() => {
@@ -579,7 +798,10 @@ async fn relay_websockets(mut left: RootWs, mut right: RootWs) -> Result<()> {
     Ok(())
 }
 
-async fn forward_ws_message(msg: Message, dst: &mut RootWs) -> Result<bool> {
+async fn forward_ws_message<S>(msg: Message, dst: &mut WebSocketStream<S>) -> Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     match msg {
         Message::Binary(bytes) => dst.send(Message::Binary(bytes)).await?,
         Message::Text(text) => dst.send(Message::Text(text)).await?,
@@ -685,6 +907,75 @@ mod tests {
         echo.await??;
         server.abort();
         client.abort();
+        rendezvous.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn routes_direct_polaris_websocket_clients_by_hello_token() -> Result<()> {
+        let local_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let local_addr = local_listener.local_addr()?;
+        let local_server = tokio::spawn(async move {
+            let (stream, _) = local_listener.accept().await?;
+            let mut ws = accept_async(stream).await?;
+            let Some(msg) = ws.next().await else {
+                anyhow::bail!("missing hello");
+            };
+            let Message::Text(text) = msg? else {
+                anyhow::bail!("expected hello text");
+            };
+            let frame: Frame<PolarisCommand> = serde_json::from_str(&text)?;
+            match frame.payload {
+                PolarisCommand::Hello { token, .. } => assert_eq!(token, "direct-token"),
+                other => anyhow::bail!("expected hello, got {other:?}"),
+            }
+            ws.send(Message::Text("direct-ok".into())).await?;
+            anyhow::Ok(())
+        });
+
+        let rendezvous_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let rendezvous_addr = rendezvous_listener.local_addr()?;
+        let rendezvous = tokio::spawn(serve_rendezvous(rendezvous_listener));
+
+        let rendezvous_url = normalize_rendezvous_url(&rendezvous_addr.to_string());
+        let server_rendezvous = rendezvous_url.clone();
+        let server = tokio::spawn(async move {
+            server_control_loop(
+                &server_rendezvous,
+                "direct-token",
+                "direct-token",
+                local_addr,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let (mut client_ws, _) = connect_async(&rendezvous_url).await?;
+        let hello = serde_json::json!({
+            "seq": 7,
+            "correlation": null,
+            "payload": {
+                "type": "hello",
+                "token": "direct-token",
+                "client_id": "00000000-0000-0000-0000-000000000001",
+                "client_kind": "web",
+                "protocol_version": polaris_protocol::PROTOCOL_VERSION,
+            }
+        });
+        client_ws
+            .send(Message::Text(serde_json::to_string(&hello)?.into()))
+            .await?;
+        let Some(msg) = client_ws.next().await else {
+            anyhow::bail!("missing direct response");
+        };
+        let Message::Text(text) = msg? else {
+            anyhow::bail!("expected direct response text");
+        };
+        assert_eq!(text, "direct-ok");
+
+        local_server.await??;
+        server.abort();
         rendezvous.abort();
         Ok(())
     }

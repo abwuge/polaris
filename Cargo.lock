@@ -4726,6 +4726,7 @@ dependencies = [
  "anyhow",
  "clap",
  "futures-util",
+ "polaris-protocol",
  "rustls",
  "serde",
  "serde_json",
