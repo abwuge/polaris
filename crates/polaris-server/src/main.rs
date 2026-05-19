@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::process::Command as ProcessCommand;
+use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -286,6 +286,13 @@ fn restart_command(home: &PathBuf, args: &Args) -> Result<()> {
         .unwrap_or_else(|| args.bind.clone());
 
     let exe = std::env::current_exe().context("resolving current executable")?;
+    std::fs::create_dir_all(home.join("logs")).ok();
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join("logs/server.log"))
+        .context("opening server log")?;
+    let log_file2 = log_file.try_clone().context("cloning server log")?;
     let mut cmd = ProcessCommand::new(exe);
     cmd.arg("--bind").arg(&bind);
     cmd.arg("--data-dir").arg(home);
@@ -301,6 +308,9 @@ fn restart_command(home: &PathBuf, args: &Args) -> Result<()> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_file2));
     let child = cmd
         .spawn()
         .with_context(|| format!("starting server on {bind}"))?;
