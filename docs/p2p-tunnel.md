@@ -14,9 +14,9 @@ The existing WebSocket protocol is unchanged. Point the client at the local
 sidecar URL printed by `polaris-p2p client`, then keep using the normal
 `server.json` token.
 
-The public rendezvous transport is WebSocket. In production it should be served
-as WSS behind Caddy, for example `wss://polaris.hxwu.top/p2p`. Passing only
-`polaris.hxwu.top` is normalized to that URL by the sidecars.
+The public rendezvous transport is WebSocket. The built-in root rendezvous is
+`polaris.hxwu.top`, which sidecars normalize to `wss://polaris.hxwu.top/p2p`.
+Override `--rendezvous` only for tests or private roots.
 
 ## Example
 
@@ -39,7 +39,6 @@ On the machine running `polaris-server`, using the port from
 
 ```sh
 polaris-p2p server \
-  --rendezvous polaris.hxwu.top \
   --session my-device \
   --secret 'replace-with-a-long-random-secret' \
   --target 127.0.0.1:49152
@@ -49,7 +48,6 @@ On the client machine:
 
 ```sh
 polaris-p2p client \
-  --rendezvous polaris.hxwu.top \
   --session my-device \
   --secret 'replace-with-a-long-random-secret' \
   --listen 127.0.0.1:0

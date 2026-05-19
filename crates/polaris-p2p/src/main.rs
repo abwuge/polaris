@@ -19,6 +19,8 @@ use tracing_subscriber::EnvFilter;
 type RootWs = WebSocketStream<TcpStream>;
 type SidecarWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+const DEFAULT_ROOT_RENDEZVOUS: &str = "polaris.hxwu.top";
+
 #[derive(Parser, Debug)]
 #[command(name = "polaris-p2p", about = "Polaris P2P rendezvous/tunnel sidecar")]
 struct Args {
@@ -38,7 +40,7 @@ enum Command {
     /// Run beside polaris-server and expose it through the rendezvous.
     Server {
         /// Rendezvous URL or host, e.g. wss://polaris.hxwu.top/p2p.
-        #[arg(long, default_value = "polaris.hxwu.top")]
+        #[arg(long, default_value = DEFAULT_ROOT_RENDEZVOUS)]
         rendezvous: String,
         /// Shared rendezvous session name.
         #[arg(long)]
@@ -54,7 +56,7 @@ enum Command {
     /// Run beside a Polaris client and expose a local tunnel endpoint.
     Client {
         /// Rendezvous URL or host, e.g. wss://polaris.hxwu.top/p2p.
-        #[arg(long, default_value = "polaris.hxwu.top")]
+        #[arg(long, default_value = DEFAULT_ROOT_RENDEZVOUS)]
         rendezvous: String,
         /// Shared rendezvous session name.
         #[arg(long)]
