@@ -468,6 +468,7 @@ export component MainWindow inherits Window {
                 }
 
                 ScrollView {
+                    mouse-drag-pan-enabled: is-mobile;
                     VerticalLayout {
                         spacing: 1px;
                         for h in history: Rectangle {
@@ -623,6 +624,7 @@ export component MainWindow inherits Window {
                     background: Theme.bg;
                     vertical-stretch: 1;
                     ScrollView {
+                        mouse-drag-pan-enabled: is-mobile;
                         HorizontalLayout {
                             padding: 24px;
                             spacing: 24px;
@@ -843,6 +845,7 @@ export component MainWindow inherits Window {
                                         }
 
                                         ScrollView {
+                                            mouse-drag-pan-enabled: is-mobile;
                                             VerticalLayout {
                                                 spacing: 8px;
                                                 for d[i] in decisions: Rectangle {
@@ -922,6 +925,7 @@ export component MainWindow inherits Window {
                                             border-color: Theme.border;
                                             border-radius: 6px;
                                             ScrollView {
+                                                mouse-drag-pan-enabled: is-mobile;
                                                 VerticalLayout {
                                                     padding: 6px;
                                                     spacing: 0px;
@@ -995,6 +999,7 @@ export component MainWindow inherits Window {
                     background: Theme.bg;
                     vertical-stretch: 1;
                     ScrollView {
+                        mouse-drag-pan-enabled: is-mobile;
                         VerticalLayout {
                             padding: 12px;
                             spacing: 12px;
@@ -1095,6 +1100,7 @@ export component MainWindow inherits Window {
                                         border-radius: 6px;
                                         height: 280px;
                                         ScrollView {
+                                            mouse-drag-pan-enabled: is-mobile;
                                             VerticalLayout {
                                                 padding: 6px;
                                                 for e in events: Rectangle {
@@ -1385,6 +1391,7 @@ export component MainWindow inherits Window {
                     background: Theme.bg;
                     vertical-stretch: 1;
                     ScrollView {
+                        mouse-drag-pan-enabled: is-mobile;
                         VerticalLayout {
                             width: form-pane-width;
                             padding: is-mobile ? 12px : 24px;
@@ -1642,6 +1649,7 @@ export component MainWindow inherits Window {
                     background: Theme.bg;
                     vertical-stretch: 1;
                     ScrollView {
+                        mouse-drag-pan-enabled: is-mobile;
                         VerticalLayout {
                             width: form-pane-width;
                             padding: is-mobile ? 12px : 24px;
@@ -2094,6 +2102,7 @@ export component MainWindow inherits Window {
 
                 Text { text: "Recent"; color: Theme.text-muted; font-size: 11px; font-weight: 500; height: 18px; }
                 ScrollView {
+                    mouse-drag-pan-enabled: is-mobile;
                     VerticalLayout {
                         spacing: 1px;
                         for h in history: Rectangle {
@@ -2293,6 +2302,7 @@ export component MainWindow inherits Window {
                     border-color: Theme.border;
                     border-radius: 6px;
                     ScrollView {
+                        mouse-drag-pan-enabled: is-mobile;
                         VerticalLayout {
                             padding: 12px;
                             Text {

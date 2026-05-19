@@ -60,6 +60,9 @@
       display: none;
       position: fixed;
       inset: 0;
+      width: 100vw !important;
+      height: 100vh !important;
+      height: 100dvh !important;
       outline: none;
       touch-action: none;
     }
@@ -316,57 +319,6 @@
     const COOKIE = "polaris.profiles";
     const COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
     const DEFAULT_P2P_WS = "wss://polaris.hxwu.top/p2p";
-    let mobileScrollShimInstalled = false;
-
-    function installMobileScrollShim() {
-      if (mobileScrollShimInstalled) return;
-      if (!("ontouchstart" in window) && navigator.maxTouchPoints <= 0) return;
-      const canvas = document.getElementById("canvas");
-      if (!canvas) return;
-      mobileScrollShimInstalled = true;
-
-      let lastX = 0;
-      let lastY = 0;
-      let tracking = false;
-
-      canvas.addEventListener("touchstart", (ev) => {
-        if (!document.body.classList.contains("app-running") || ev.touches.length !== 1) {
-          tracking = false;
-          return;
-        }
-        const t = ev.touches[0];
-        lastX = t.clientX;
-        lastY = t.clientY;
-        tracking = true;
-      }, { passive: true });
-
-      canvas.addEventListener("touchmove", (ev) => {
-        if (!tracking || !document.body.classList.contains("app-running") || ev.touches.length !== 1) {
-          tracking = false;
-          return;
-        }
-        const t = ev.touches[0];
-        const deltaX = lastX - t.clientX;
-        const deltaY = lastY - t.clientY;
-        lastX = t.clientX;
-        lastY = t.clientY;
-        if (Math.abs(deltaX) < 1 && Math.abs(deltaY) < 1) return;
-        ev.preventDefault();
-        canvas.dispatchEvent(new WheelEvent("wheel", {
-          bubbles: true,
-          cancelable: true,
-          clientX: t.clientX,
-          clientY: t.clientY,
-          deltaX,
-          deltaY,
-          deltaMode: WheelEvent.DOM_DELTA_PIXEL,
-        }));
-      }, { passive: false });
-
-      canvas.addEventListener("touchend", () => { tracking = false; }, { passive: true });
-      canvas.addEventListener("touchcancel", () => { tracking = false; }, { passive: true });
-    }
-
     function readProfiles() {
       const raw = document.cookie
         .split("; ")
@@ -609,6 +561,9 @@
     }
 
     async function connectTo(profile) {
+      if (document.activeElement && typeof document.activeElement.blur === "function") {
+        document.activeElement.blur();
+      }
       window.POLARIS_PROFILE = {
         id: profile.id,
         label: profile.label,
@@ -629,14 +584,12 @@
         fill.classList.remove("indeterminate");
         fill.style.width = "100%";
         await init({ module_or_path: new Uint8Array(buf) });
-        installMobileScrollShim();
         document.body.classList.add("app-running");
       } catch (err) {
         const s = String(err);
         if (s.includes("Using exceptions for control flow")) {
           // Slint's wasm backend exits run() via a thrown JS exception;
           // by the time it throws, the canvas is mounted and the app is up.
-          installMobileScrollShim();
           document.body.classList.add("app-running");
         } else {
           console.error(err);
