@@ -1,0 +1,19 @@
+[Unit]
+Description=Polaris P2P root rendezvous
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/polaris-p2p rendezvous --bind 127.0.0.1:7777
+Restart=always
+RestartSec=3
+User=root
+Group=root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
