@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use axum::Router;
 use axum::extract::{State, WebSocketUpgrade};
 use axum::response::{IntoResponse, Json};
 use axum::routing::{any, get};
+use axum::Router;
 use clap::{Parser, Subcommand};
 use fs2::FileExt;
 use polaris_runtime::Store;
@@ -24,6 +24,8 @@ use polaris_server::app::AppState;
 use polaris_server::paths;
 use polaris_server::runtime_pool::RuntimePool;
 use polaris_server::ws::handle_ws;
+
+mod p2p;
 
 #[derive(Parser, Debug)]
 #[command(name = "polaris-server", about = "Polaris runtime server")]
@@ -44,6 +46,14 @@ struct Args {
     /// in addition to writing server.json.
     #[arg(long, default_value_t = false)]
     print_endpoint: bool,
+
+    /// P2P root rendezvous URL or host. Defaults to the public Polaris root.
+    #[arg(long, default_value = p2p::DEFAULT_P2P_ROOT)]
+    p2p_root: String,
+
+    /// Disable automatic registration with the P2P root.
+    #[arg(long, default_value_t = false)]
+    no_p2p: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -65,6 +75,7 @@ struct ServerJson {
     server_id: String,
     version: String,
     started_at: String,
+    p2p_url: Option<String>,
 }
 
 #[tokio::main]
@@ -104,6 +115,12 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding {bind}"))?;
     let local = listener.local_addr()?;
+    let p2p_target = p2p::local_ws_target(local);
+    let p2p_url = if args.no_p2p {
+        None
+    } else {
+        Some(p2p::normalize_rendezvous_url(&args.p2p_root))
+    };
 
     let token = generate_token();
     let store = Arc::new(
@@ -131,14 +148,25 @@ async fn main() -> Result<()> {
         &token,
         &server_id.to_string(),
         &server_version,
+        p2p_url.as_deref(),
     )?;
+
+    if let Some(p2p_url) = p2p_url.clone() {
+        tokio::spawn(p2p::run_server_registration(
+            p2p_url,
+            token.clone(),
+            token.clone(),
+            p2p_target,
+        ));
+    }
 
     if args.print_endpoint {
         println!(
-            "POLARIS_ENDPOINT host={} port={} token={}",
+            "POLARIS_ENDPOINT host={} port={} token={} p2p_url={}",
             local.ip(),
             local.port(),
-            token
+            token,
+            p2p_url.as_deref().unwrap_or("")
         );
     }
 
@@ -214,6 +242,9 @@ fn status_command(home: &PathBuf) -> Result<()> {
     println!("  server_id: {}", info.server_id);
     println!("  version: {}", info.version);
     println!("  started_at: {}", info.started_at);
+    if let Some(p2p_url) = info.p2p_url.as_deref() {
+        println!("  p2p_url: {p2p_url}");
+    }
     if !alive {
         println!(
             "  note: {} exists but pid is not alive",
@@ -258,6 +289,10 @@ fn restart_command(home: &PathBuf, args: &Args) -> Result<()> {
     let mut cmd = ProcessCommand::new(exe);
     cmd.arg("--bind").arg(&bind);
     cmd.arg("--data-dir").arg(home);
+    cmd.arg("--p2p-root").arg(&args.p2p_root);
+    if args.no_p2p {
+        cmd.arg("--no-p2p");
+    }
     if args.print_endpoint {
         cmd.arg("--print-endpoint");
     }
@@ -382,6 +417,7 @@ fn write_server_json(
     token: &str,
     server_id: &str,
     version: &str,
+    p2p_url: Option<&str>,
 ) -> Result<()> {
     use std::io::Write;
 
@@ -401,6 +437,7 @@ fn write_server_json(
         "server_id": server_id,
         "version": version,
         "started_at": chrono::Utc::now().to_rfc3339(),
+        "p2p_url": p2p_url,
     });
     let mut f = std::fs::File::create(&path)?;
     f.write_all(serde_json::to_string_pretty(&json)?.as_bytes())?;
