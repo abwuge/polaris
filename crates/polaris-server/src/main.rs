@@ -157,6 +157,7 @@ async fn main() -> Result<()> {
             token.clone(),
             token.clone(),
             p2p_target,
+            state.clone(),
         ));
     }
 

@@ -1,24 +1,37 @@
-//! wasm32 (web-sys::WebSocket) implementation.
+//! wasm32 implementation for WebSocket and WebRTC DataChannel transports.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use polaris_protocol::{Command, ServerEvent};
-use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
-use web_sys::{ErrorEvent, MessageEvent, WebSocket};
+use wasm_bindgen::JsCast;
+use wasm_bindgen::JsValue;
+use web_sys::{
+    ErrorEvent, MessageEvent, RtcConfiguration, RtcDataChannel, RtcDataChannelState,
+    RtcDataChannelType, RtcIceCandidateInit, RtcIceServer, RtcPeerConnection,
+    RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit, WebSocket,
+};
 
-use crate::{ClientError, ConnectOptions, SeqGen, encode_command, frame_command, make_hello, parse_event};
+use crate::{
+    encode_command, frame_command, make_hello, parse_event, ClientError, ConnectOptions, SeqGen,
+    Transport,
+};
 
 pub struct Client {
     seq: SeqGen,
-    ws: WebSocket,
+    transport: ClientTransport,
     inbox: Rc<RefCell<Vec<ServerEvent>>>,
-    /// Holds onto the JS closures so they don't get dropped.
-    _on_message: Closure<dyn FnMut(MessageEvent)>,
-    _on_error: Closure<dyn FnMut(ErrorEvent)>,
-    _on_close: Closure<dyn FnMut(web_sys::CloseEvent)>,
+    _closures: Vec<Closure<dyn FnMut(JsValue)>>,
+    _ws_closures: Vec<Closure<dyn FnMut(MessageEvent)>>,
+    _pc: Option<RtcPeerConnection>,
+    _signaling: Option<WebSocket>,
+}
+
+enum ClientTransport {
+    WebSocket(WebSocket),
+    DataChannel(RtcDataChannel),
 }
 
 // Slint runs single-threaded on wasm; web-sys types aren't Send/Sync but that
@@ -31,10 +44,17 @@ impl Client {
     /// and Hello has been sent. The HelloAccepted is delivered through the
     /// regular event stream.
     pub async fn connect(opts: ConnectOptions) -> Result<Arc<Self>, ClientError> {
+        match opts.transport {
+            Transport::WebSocket => Self::connect_ws(opts).await,
+            Transport::WebRtcDirect => Self::connect_webrtc_direct(opts).await,
+        }
+    }
+
+    async fn connect_ws(opts: ConnectOptions) -> Result<Arc<Self>, ClientError> {
         use wasm_bindgen_futures::JsFuture;
 
-        let ws = WebSocket::new(&opts.url)
-            .map_err(|e| ClientError::Connection(format!("{:?}", e)))?;
+        let ws =
+            WebSocket::new(&opts.url).map_err(|e| ClientError::Connection(format!("{:?}", e)))?;
 
         let inbox: Rc<RefCell<Vec<ServerEvent>>> = Rc::new(RefCell::new(Vec::new()));
 
@@ -86,11 +106,194 @@ impl Client {
 
         Ok(Arc::new(Self {
             seq,
-            ws,
+            transport: ClientTransport::WebSocket(ws),
             inbox,
-            _on_message: on_message,
-            _on_error: on_error,
-            _on_close: on_close,
+            _closures: Vec::new(),
+            _ws_closures: vec![on_message],
+            _pc: None,
+            _signaling: None,
+        }))
+    }
+
+    async fn connect_webrtc_direct(opts: ConnectOptions) -> Result<Arc<Self>, ClientError> {
+        let inbox: Rc<RefCell<Vec<ServerEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let signaling = WebSocket::new(&opts.url)
+            .map_err(|e| ClientError::Connection(format!("signaling: {:?}", e)))?;
+
+        wait_ws_open(&signaling, "signaling").await?;
+
+        let pc = RtcPeerConnection::new_with_configuration(&rtc_config())
+            .map_err(|e| ClientError::Connection(format!("peer connection: {:?}", e)))?;
+        let dc = pc.create_data_channel("polaris");
+        dc.set_binary_type(RtcDataChannelType::Arraybuffer);
+
+        let mut closures: Vec<Closure<dyn FnMut(JsValue)>> = Vec::new();
+        let mut ws_closures: Vec<Closure<dyn FnMut(MessageEvent)>> = Vec::new();
+
+        let signal_for_ice = signaling.clone();
+        let on_ice = Closure::wrap(Box::new(move |ev: JsValue| {
+            let Ok(ev) = ev.dyn_into::<RtcPeerConnectionIceEvent>() else {
+                return;
+            };
+            let Some(candidate) = ev.candidate() else {
+                return;
+            };
+            let msg = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(
+                &msg,
+                &JsValue::from_str("type"),
+                &JsValue::from_str("webrtc_candidate"),
+            );
+            let _ =
+                js_sys::Reflect::set(&msg, &JsValue::from_str("candidate"), &candidate.to_json());
+            if let Ok(Some(text)) = js_sys::JSON::stringify(&msg).map(|s| s.as_string()) {
+                let _ = signal_for_ice.send_with_str(&text);
+            }
+        }) as Box<dyn FnMut(JsValue)>);
+        pc.set_onicecandidate(Some(on_ice.as_ref().unchecked_ref()));
+        closures.push(on_ice);
+
+        let inbox_msg = inbox.clone();
+        let on_dc_message = Closure::wrap(Box::new(move |ev: JsValue| {
+            let Ok(ev) = ev.dyn_into::<MessageEvent>() else {
+                return;
+            };
+            if let Ok(t) = ev.data().dyn_into::<js_sys::JsString>() {
+                let text: String = t.into();
+                match parse_event(&text) {
+                    Ok(frame) => inbox_msg.borrow_mut().push(frame.payload),
+                    Err(e) => web_sys::console::warn_1(&format!("datachannel decode: {e}").into()),
+                }
+            }
+        }) as Box<dyn FnMut(JsValue)>);
+        dc.set_onmessage(Some(on_dc_message.as_ref().unchecked_ref()));
+        closures.push(on_dc_message);
+
+        let on_dc_error = Closure::wrap(Box::new(move |ev: JsValue| {
+            web_sys::console::error_1(&format!("datachannel error: {:?}", ev).into());
+        }) as Box<dyn FnMut(JsValue)>);
+        dc.set_onerror(Some(on_dc_error.as_ref().unchecked_ref()));
+        closures.push(on_dc_error);
+
+        let answer_cell: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let signal_done: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let pc_for_signal = pc.clone();
+        let answer_cell2 = answer_cell.clone();
+        let signal_done2 = signal_done.clone();
+        let on_signal_message = Closure::wrap(Box::new(move |ev: MessageEvent| {
+            let Ok(t) = ev.data().dyn_into::<js_sys::JsString>() else {
+                return;
+            };
+            let text: String = t.into();
+            let Ok(value) = js_sys::JSON::parse(&text) else {
+                return;
+            };
+            let typ = js_sys::Reflect::get(&value, &JsValue::from_str("type"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_default();
+            match typ.as_str() {
+                "webrtc_answer" => {
+                    if let Some(sdp) = js_sys::Reflect::get(&value, &JsValue::from_str("sdp"))
+                        .ok()
+                        .and_then(|v| v.as_string())
+                    {
+                        *answer_cell2.borrow_mut() = Some(sdp);
+                    }
+                }
+                "webrtc_candidate" => {
+                    if let Ok(candidate) =
+                        js_sys::Reflect::get(&value, &JsValue::from_str("candidate"))
+                    {
+                        if !candidate.is_undefined() && !candidate.is_null() {
+                            let init: RtcIceCandidateInit = candidate.unchecked_into();
+                            let _ = pc_for_signal
+                                .add_ice_candidate_with_opt_rtc_ice_candidate_init(Some(&init));
+                        }
+                    }
+                }
+                "webrtc_complete" => {
+                    let status = js_sys::Reflect::get(&value, &JsValue::from_str("status"))
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_default();
+                    *signal_done2.borrow_mut() = Some(status);
+                }
+                "error" => {
+                    let message = js_sys::Reflect::get(&value, &JsValue::from_str("message"))
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_else(|| "signaling error".into());
+                    *signal_done2.borrow_mut() = Some(format!("error:{message}"));
+                }
+                _ => {}
+            }
+        }) as Box<dyn FnMut(MessageEvent)>);
+        signaling.set_onmessage(Some(on_signal_message.as_ref().unchecked_ref()));
+        ws_closures.push(on_signal_message);
+
+        let offer = wasm_bindgen_futures::JsFuture::from(pc.create_offer())
+            .await
+            .map_err(|e| ClientError::Connection(format!("create offer: {:?}", e)))?;
+        let offer_desc: web_sys::RtcSessionDescription = offer.unchecked_into();
+        let offer_init = RtcSessionDescriptionInit::new(RtcSdpType::Offer);
+        offer_init.set_sdp(&offer_desc.sdp());
+        wasm_bindgen_futures::JsFuture::from(pc.set_local_description(&offer_init))
+            .await
+            .map_err(|e| ClientError::Connection(format!("set local offer: {:?}", e)))?;
+
+        let msg = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(
+            &msg,
+            &JsValue::from_str("type"),
+            &JsValue::from_str("webrtc_offer"),
+        );
+        let _ = js_sys::Reflect::set(
+            &msg,
+            &JsValue::from_str("session"),
+            &JsValue::from_str(&opts.token),
+        );
+        let _ = js_sys::Reflect::set(
+            &msg,
+            &JsValue::from_str("secret"),
+            &JsValue::from_str(&opts.token),
+        );
+        let _ = js_sys::Reflect::set(
+            &msg,
+            &JsValue::from_str("sdp"),
+            &JsValue::from_str(&offer_desc.sdp()),
+        );
+        let offer_text = js_sys::JSON::stringify(&msg)
+            .ok()
+            .and_then(|s| s.as_string())
+            .ok_or_else(|| ClientError::Encode("signaling offer".into()))?;
+        signaling
+            .send_with_str(&offer_text)
+            .map_err(|e| ClientError::Connection(format!("send offer: {:?}", e)))?;
+
+        let answer_sdp = wait_for_answer(answer_cell, signal_done.clone()).await?;
+        let answer_init = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
+        answer_init.set_sdp(&answer_sdp);
+        wasm_bindgen_futures::JsFuture::from(pc.set_remote_description(&answer_init))
+            .await
+            .map_err(|e| ClientError::Connection(format!("set remote answer: {:?}", e)))?;
+
+        wait_data_channel_open(&dc).await?;
+
+        let seq = SeqGen::default();
+        let hello = frame_command(seq.next(), make_hello(&opts));
+        let text = encode_command(&hello)?;
+        dc.send_with_str(&text)
+            .map_err(|e| ClientError::Connection(format!("send hello: {:?}", e)))?;
+
+        Ok(Arc::new(Self {
+            seq,
+            transport: ClientTransport::DataChannel(dc),
+            inbox,
+            _closures: closures,
+            _ws_closures: ws_closures,
+            _pc: Some(pc),
+            _signaling: Some(signaling),
         }))
     }
 
@@ -98,9 +301,14 @@ impl Client {
         let seq = self.seq.next();
         let frame = frame_command(seq, command);
         let text = encode_command(&frame)?;
-        self.ws
-            .send_with_str(&text)
-            .map_err(|e| ClientError::Connection(format!("send: {:?}", e)))?;
+        match &self.transport {
+            ClientTransport::WebSocket(ws) => ws
+                .send_with_str(&text)
+                .map_err(|e| ClientError::Connection(format!("send: {:?}", e)))?,
+            ClientTransport::DataChannel(dc) => dc
+                .send_with_str(&text)
+                .map_err(|e| ClientError::Connection(format!("send: {:?}", e)))?,
+        }
         Ok(seq)
     }
 
@@ -111,16 +319,76 @@ impl Client {
     }
 
     pub fn ready_state(&self) -> u16 {
-        self.ws.ready_state()
+        match &self.transport {
+            ClientTransport::WebSocket(ws) => ws.ready_state(),
+            ClientTransport::DataChannel(dc) => dc.ready_state() as u16,
+        }
     }
+}
+
+fn rtc_config() -> RtcConfiguration {
+    let config = RtcConfiguration::new();
+    let ice_server = RtcIceServer::new();
+    ice_server.set_urls_str("stun:stun.l.google.com:19302");
+    let servers = js_sys::Array::new();
+    servers.push(&ice_server);
+    config.set_ice_servers(&servers);
+    config
+}
+
+async fn wait_ws_open(ws: &WebSocket, label: &str) -> Result<(), ClientError> {
+    for _ in 0..400 {
+        match ws.ready_state() {
+            WebSocket::OPEN => return Ok(()),
+            WebSocket::CLOSING | WebSocket::CLOSED => {
+                return Err(ClientError::Connection(format!(
+                    "{label} socket closed before open"
+                )));
+            }
+            _ => sleep_ms(25).await,
+        }
+    }
+    Err(ClientError::Connection(format!("{label} open timeout")))
+}
+
+async fn wait_for_answer(
+    answer: Rc<RefCell<Option<String>>>,
+    done: Rc<RefCell<Option<String>>>,
+) -> Result<String, ClientError> {
+    for _ in 0..800 {
+        if let Some(answer) = answer.borrow_mut().take() {
+            return Ok(answer);
+        }
+        if let Some(status) = done.borrow().clone() {
+            if let Some(message) = status.strip_prefix("error:") {
+                return Err(ClientError::Connection(message.to_string()));
+            }
+        }
+        sleep_ms(25).await;
+    }
+    Err(ClientError::Connection("webrtc answer timeout".into()))
+}
+
+async fn wait_data_channel_open(dc: &RtcDataChannel) -> Result<(), ClientError> {
+    for _ in 0..800 {
+        match dc.ready_state() {
+            RtcDataChannelState::Open => return Ok(()),
+            RtcDataChannelState::Closing | RtcDataChannelState::Closed => {
+                return Err(ClientError::Connection(
+                    "datachannel closed before open".into(),
+                ));
+            }
+            _ => sleep_ms(25).await,
+        }
+    }
+    Err(ClientError::Connection("datachannel open timeout".into()))
 }
 
 async fn sleep_ms(ms: i32) {
     use wasm_bindgen_futures::JsFuture;
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(win) = web_sys::window() {
-            let _ = win
-                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
         }
     });
     let _ = JsFuture::from(promise).await;

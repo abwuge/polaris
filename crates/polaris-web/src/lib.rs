@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use polaris_client::{Client, ConnectOptions};
+use polaris_client::{Client, ConnectOptions, Transport};
 use polaris_core::{Decision, Event, EventKind, EventSeq, TaskId, TaskStatus};
 use polaris_protocol::{ClientKind, Command, ProgressView, ServerEvent, TaskRow};
 use slint::{ComponentHandle, LogicalSize, Model, ModelRc, SharedString, VecModel, Weak};
@@ -52,6 +52,7 @@ pub fn main() -> Result<(), JsValue> {
         token,
         client_id: uuid::Uuid::new_v4(),
         client_kind: ClientKind::Web,
+        transport: profile.transport,
     };
 
     let app_state = Rc::new(AppState::default());
@@ -786,6 +787,7 @@ fn ws_url() -> String {
 struct ProfileBoot {
     ws: String,
     token: String,
+    transport: Transport,
 }
 
 fn read_profile() -> ProfileBoot {
@@ -800,6 +802,7 @@ fn read_profile() -> ProfileBoot {
         return ProfileBoot {
             ws: ws_url(),
             token: String::new(),
+            transport: Transport::WebSocket,
         };
     }
     let ws = js_sys::Reflect::get(&obj, &JsValue::from_str("ws"))
@@ -811,7 +814,33 @@ fn read_profile() -> ProfileBoot {
         .ok()
         .and_then(|v| v.as_string())
         .unwrap_or_default();
-    ProfileBoot { ws, token }
+    let transport_label = js_sys::Reflect::get(&obj, &JsValue::from_str("transport"))
+        .ok()
+        .and_then(|v| v.as_string());
+    let transport = if transport_label.as_deref() == Some("webrtc-direct")
+        || (transport_label.is_none() && ws_path_is_p2p(&ws))
+    {
+        Transport::WebRtcDirect
+    } else {
+        Transport::WebSocket
+    };
+    ProfileBoot {
+        ws,
+        token,
+        transport,
+    }
+}
+
+fn ws_path_is_p2p(url: &str) -> bool {
+    let Some(path_start) = url
+        .find("://")
+        .and_then(|idx| url[idx + 3..].find('/').map(|p| idx + 3 + p))
+    else {
+        return false;
+    };
+    let path = &url[path_start..];
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    path.ends_with("/p2p")
 }
 
 /// Push the current CSS viewport size into the Slint window so its

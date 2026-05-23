@@ -1,8 +1,8 @@
 //! WebSocket connection handler.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::ws::{Message, WebSocket};
@@ -11,14 +11,14 @@ use polaris_core::{
     Budget, BudgetUsage, DefinitionOfDone, EventSeq, TaskId, TaskState, TaskStatus,
 };
 use polaris_protocol::{
-    Command, Frame, PROTOCOL_VERSION, ProgressView, ProviderListItem, ServerEvent, TaskRow,
-    TaskScopedEvent,
+    Command, Frame, ProgressView, ProviderListItem, ServerEvent, TaskRow, TaskScopedEvent,
+    PROTOCOL_VERSION,
 };
-use polaris_runtime::llm::ModelId;
 use polaris_runtime::llm::genai_client::GenaiClient;
+use polaris_runtime::llm::ModelId;
 use polaris_runtime::orchestrator::RoleClient;
 use polaris_runtime::sandbox::{SandboxConfig, SandboxKind};
-use polaris_runtime::settings::{RoleSettings, load_api_key, save_api_key};
+use polaris_runtime::settings::{load_api_key, save_api_key, RoleSettings};
 use polaris_runtime::telemetry::RuleConfig;
 use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
 use tokio::sync::mpsc;
@@ -29,8 +29,59 @@ use crate::app::AppState;
 use crate::runtime_pool::spawn_task_tailer;
 
 pub async fn handle_ws(ws: WebSocket, state: AppState) {
-    let conn_started = Instant::now();
     let (mut sender, mut receiver) = ws.split();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<InboundText>();
+    let (raw_out_tx, mut raw_out_rx) = mpsc::unbounded_channel::<String>();
+
+    let writer = tokio::spawn(async move {
+        while let Some(text) = raw_out_rx.recv().await {
+            if sender.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+        let _ = sender.close().await;
+    });
+
+    let reader = tokio::spawn(async move {
+        while let Some(msg) = receiver.next().await {
+            let msg = match msg {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!("ws recv error: {e}");
+                    break;
+                }
+            };
+            match msg {
+                Message::Text(t) => {
+                    if in_tx.send(InboundText::Text(t.to_string())).is_err() {
+                        break;
+                    }
+                }
+                Message::Binary(_) => {}
+                Message::Ping(_) | Message::Pong(_) => {}
+                Message::Close(_) => break,
+            }
+        }
+        let _ = in_tx.send(InboundText::Close);
+    });
+
+    handle_text_connection(in_rx, raw_out_tx, state, "ws").await;
+    reader.abort();
+    let _ = writer.await;
+}
+
+pub enum InboundText {
+    Text(String),
+    Close,
+}
+
+pub async fn handle_text_connection(
+    mut receiver: mpsc::UnboundedReceiver<InboundText>,
+    raw_out_tx: mpsc::UnboundedSender<String>,
+    state: AppState,
+    label: &'static str,
+) {
+    let conn_started = Instant::now();
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(Option<u64>, ServerEvent)>();
     let server_seq = Arc::new(AtomicU64::new(0));
@@ -52,11 +103,10 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
                     continue;
                 }
             };
-            if sender.send(Message::Text(text.into())).await.is_err() {
+            if raw_out_tx.send(text).is_err() {
                 break;
             }
         }
-        let _ = sender.close().await;
     });
 
     // Per-task forwarder JoinHandles; dropping cancels.
@@ -67,22 +117,10 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
     // Global broadcast pump (started after Hello accepted).
     let mut global_pump: Option<JoinHandle<()>> = None;
 
-    while let Some(msg) = receiver.next().await {
-        let msg = match msg {
-            Ok(m) => m,
-            Err(e) => {
-                warn!("ws recv error: {e}");
-                break;
-            }
-        };
+    while let Some(msg) = receiver.recv().await {
         let text = match msg {
-            Message::Text(t) => t,
-            Message::Binary(_) => {
-                send_err(&out_tx, 0, "binary frames not supported");
-                continue;
-            }
-            Message::Ping(_) | Message::Pong(_) => continue,
-            Message::Close(_) => break,
+            InboundText::Text(t) => t,
+            InboundText::Close => break,
         };
 
         let frame: Frame<Command> = match serde_json::from_str(&text) {
@@ -344,7 +382,10 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
     drop(out_tx);
     let _ = writer.await;
     let _ = alerts_subscribed;
-    info!("ws connection closed after {:?}", conn_started.elapsed());
+    info!(
+        "{label} connection closed after {:?}",
+        conn_started.elapsed()
+    );
 }
 
 fn send_err(

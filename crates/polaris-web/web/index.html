@@ -352,7 +352,8 @@
       return "p_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
     }
     // Accept ws:// / wss:// / http:// / https://. An empty URL uses
-    // the public P2P root directly; direct WS paths skip /info probing.
+    // WebRTC direct mode through the public signaling root; direct WS paths
+    // skip /info probing.
     function normalize(input) {
       let s = (input || "").trim();
       if (!s) {
@@ -361,6 +362,7 @@
           info: "",
           ws: DEFAULT_P2P_WS,
           direct: true,
+          transport: "webrtc-direct",
         };
       }
       if (!/^[a-z]+:\/\//i.test(s)) s = "http://" + s;
@@ -376,11 +378,13 @@
       const host = u.host;
       const directPath = u.pathname && u.pathname !== "/";
       if (directPath) {
+        const isSignalingRoot = u.pathname.endsWith("/p2p");
         return {
           host,
           info: "",
           ws: `${wsProto}//${host}${u.pathname}${u.search}`,
           direct: true,
+          transport: isSignalingRoot ? "webrtc-direct" : "websocket",
         };
       }
       return {
@@ -388,6 +392,7 @@
         info: `${httpProto}//${host}/info`,
         ws:   `${wsProto}//${host}/ws`,
         direct: false,
+        transport: "websocket",
       };
     }
 
@@ -499,6 +504,7 @@
         token,
         ws: endpoints.ws,
         info: endpoints.info,
+        transport: endpoints.transport,
       };
       // Probe before saving — typo-checks the URL and surfaces protocol
       // mismatch up-front instead of inside a half-loaded wasm.
@@ -564,12 +570,20 @@
       if (document.activeElement && typeof document.activeElement.blur === "function") {
         document.activeElement.blur();
       }
+      let transport = profile.transport || "websocket";
+      try {
+        const wsUrl = new URL(profile.ws);
+        if (!profile.transport && wsUrl.pathname.endsWith("/p2p")) {
+          transport = "webrtc-direct";
+        }
+      } catch (_) {}
       window.POLARIS_PROFILE = {
         id: profile.id,
         label: profile.label,
         ws: profile.ws,
         info: profile.info,
         token: profile.token,
+        transport,
       };
       document.getElementById("login").style.display = "none";
       loader.classList.add("visible");

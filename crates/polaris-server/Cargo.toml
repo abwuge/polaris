@@ -35,3 +35,4 @@ dirs = "5"
 fs2 = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio-tungstenite = { version = "0.24", features = ["connect", "rustls-tls-webpki-roots"] }
+webrtc = "0.8"

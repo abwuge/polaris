@@ -1,8 +1,52 @@
-# Polaris P2P Tunnel
+# Polaris P2P Connectivity
 
-`polaris-p2p` is an independent fourth endpoint for reaching a
-`polaris-server` from a client when the server is behind NAT or does not expose
-a public inbound port.
+Polaris has two remote connectivity modes:
+
+1. **WebRTC direct mode** — default for the hosted web client. The public root
+   only exchanges signaling messages (offer/answer/ICE candidates). Polaris
+   protocol frames flow over a browser WebRTC DataChannel directly between the
+   web client and `polaris-server`.
+2. **Legacy relay sidecar mode** — available through the `polaris-p2p` CLI for
+   local native clients. This mode relays bytes through the public root and is
+   not the default hosted web path.
+
+WebRTC direct mode has no TURN server configured. That is intentional: if ICE
+cannot establish a direct candidate pair, the connection fails instead of
+falling back to relaying task data through the root.
+
+## WebRTC direct mode
+
+`polaris-server` registers itself with the public root automatically unless
+started with `--no-p2p`. The registration key is the server token from
+`~/.polaris/server.json`.
+
+The hosted web client uses:
+
+```text
+wss://polaris.hxwu.top/p2p
+```
+
+as a signaling endpoint when the URL field is left empty. The token entered in
+the login form identifies the registered server and also authenticates the
+Polaris protocol after the DataChannel opens.
+
+Data path:
+
+```text
+browser <==== WebRTC DataChannel direct path ====> polaris-server
+```
+
+Signaling path:
+
+```text
+browser <-- offer/answer/candidates only --> polaris.hxwu.top <-- offer/answer/candidates only --> polaris-server
+```
+
+## Legacy relay sidecar mode
+
+`polaris-p2p` is an independent endpoint for reaching a `polaris-server` from a
+native client when the server is behind NAT or does not expose a public inbound
+port. This mode is relay-assisted.
 
 It has three modes:
 
@@ -61,7 +105,7 @@ POLARIS_P2P_WS_URL ws://127.0.0.1:<port>/ws
 
 Use that URL with the original `polaris-server` token.
 
-## Notes
+## Legacy Notes
 
 This sidecar is relay-assisted traversal: both private-side processes initiate
 outbound WSS connections to the public rendezvous, and the rendezvous pairs the

@@ -34,6 +34,19 @@ web-sys = { version = "0.3", features = [
     "Storage",
     "Performance",
     "VisualViewport",
+    "RtcConfiguration",
+    "RtcDataChannel",
+    "RtcDataChannelEvent",
+    "RtcDataChannelState",
+    "RtcDataChannelType",
+    "RtcIceCandidate",
+    "RtcIceCandidateInit",
+    "RtcIceServer",
+    "RtcPeerConnection",
+    "RtcPeerConnectionIceEvent",
+    "RtcSdpType",
+    "RtcSessionDescription",
+    "RtcSessionDescriptionInit",
 ] }
 console_error_panic_hook = "0.1"
 getrandom = { version = "0.2", features = ["js"] }

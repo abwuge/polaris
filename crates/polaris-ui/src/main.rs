@@ -911,6 +911,7 @@ async fn try_connect(s: &ServerJson) -> anyhow::Result<Arc<Client>> {
         token: s.token.clone(),
         client_id: uuid::Uuid::new_v4(),
         client_kind: ClientKind::DesktopNative,
+        transport: polaris_client::Transport::WebSocket,
     };
     Ok(Client::connect(opts).await?)
 }

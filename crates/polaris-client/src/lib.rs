@@ -9,10 +9,10 @@
 //! ends when the websocket closes. wasm builds expose the same surface
 //! (callbacks pump into a tokio mpsc-equivalent).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use polaris_protocol::{ClientKind, Command, Frame, PROTOCOL_VERSION, ServerEvent};
+use polaris_protocol::{ClientKind, Command, Frame, ServerEvent, PROTOCOL_VERSION};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
@@ -50,11 +50,25 @@ impl SeqGen {
 
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    /// `ws://host:port/ws` or `wss://`.
+    /// WebSocket URL for the runtime API, or the signaling URL when
+    /// `transport` is [`Transport::WebRtcDirect`].
     pub url: String,
     pub token: String,
     pub client_id: uuid::Uuid,
     pub client_kind: ClientKind,
+    pub transport: Transport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    WebSocket,
+    WebRtcDirect,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self::WebSocket
+    }
 }
 
 pub fn make_hello(opts: &ConnectOptions) -> Command {
