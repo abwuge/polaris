@@ -543,8 +543,14 @@
       label.textContent = `${mb(loaded)} MB`;
     }
 
+    function assetUrl(path) {
+      const url = new URL(path, document.baseURI);
+      url.searchParams.set("v", document.lastModified || "dev");
+      return url.href;
+    }
+
     async function fetchWasmBytes() {
-      const resp = await fetch("./pkg/polaris_web_bg.wasm", { cache: "force-cache" });
+      const resp = await fetch(assetUrl("./pkg/polaris_web_bg.wasm"), { cache: "no-cache" });
       if (!resp.ok) throw new Error("wasm fetch failed: " + resp.status);
       const total = Number(resp.headers.get("Content-Length")) || 0;
       const reader = resp.body.getReader();
@@ -592,7 +598,7 @@
       fill.style.width = "0%";
       try {
         const wasmBytes = fetchWasmBytes();
-        const init = (await import("./pkg/polaris_web.js")).default;
+        const init = (await import(assetUrl("./pkg/polaris_web.js"))).default;
         const buf = await wasmBytes;
         label.textContent = "Initializing…";
         fill.classList.remove("indeterminate");

@@ -16,8 +16,21 @@ cd "$(dirname "$0")/.."
 WEB_DIR=crates/polaris-web/web
 PKG_DIR=$WEB_DIR/pkg
 
-echo "=> wasm-pack build"
-(cd crates/polaris-web && wasm-pack build --target web --release --out-dir web/pkg)
+WASM_PACK_ARGS=(build --target web --release --out-dir web/pkg)
+if command -v wasm-opt >/dev/null 2>&1; then
+  WASM_OPT_VERSION="$(wasm-opt --version | awk '{print $NF}')"
+  # Binaryen 108 can mis-export wasm-bindgen's externref table while still exiting successfully.
+  if [[ "$WASM_OPT_VERSION" =~ ^[0-9]+$ ]] && (( WASM_OPT_VERSION < 129 )); then
+    echo "   wasm-opt $WASM_OPT_VERSION is too old for this wasm-bindgen output; skipping wasm-opt"
+    WASM_PACK_ARGS+=(--no-opt)
+  fi
+fi
+
+echo "=> wasm-pack ${WASM_PACK_ARGS[*]}"
+(cd crates/polaris-web && wasm-pack "${WASM_PACK_ARGS[@]}")
+
+echo "=> verify wasm"
+node scripts/verify-web-wasm.mjs "$PKG_DIR/polaris_web_bg.wasm"
 
 echo "=> precompress"
 for f in "$PKG_DIR"/polaris_web_bg.wasm "$PKG_DIR"/polaris_web.js "$WEB_DIR"/index.html; do
