@@ -299,6 +299,8 @@ export component MainWindow inherits Window {
     in-out property <length> viewport-width: 1320px;
     in-out property <length> viewport-height: 840px;
     in property <length> form-pane-width: is-mobile ? viewport-width - 24px : min(760px, viewport-width - 288px);
+    in property <length> mobile-bottom-bar-height: 60px;
+    in property <length> mobile-scroll-bottom-spacer: mobile-bottom-bar-height + 24px;
 
     // ---- Bindings ----
     in-out property <string> goal-text;
@@ -1381,7 +1383,7 @@ export component MainWindow inherits Window {
                             }
 
                             // Spacer for bottom tab bar.
-                            Rectangle { height: 70px; }
+                            Rectangle { height: mobile-scroll-bottom-spacer; }
                         }
                     }
                 }
@@ -1639,7 +1641,7 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
-                            if is-mobile : Rectangle { height: 70px; }
+                            if is-mobile : Rectangle { height: mobile-scroll-bottom-spacer; }
                         }
                     }
                 }
@@ -2042,7 +2044,7 @@ export component MainWindow inherits Window {
                                     clicked => { save-app-settings(); }
                                 }
                             }
-                            if is-mobile : Rectangle { height: 70px; }
+                            if is-mobile : Rectangle { height: mobile-scroll-bottom-spacer; }
                         }
                     }
                 }
@@ -2154,9 +2156,9 @@ export component MainWindow inherits Window {
     // ===== Mobile bottom tab bar =====
     if is-mobile : Rectangle {
         x: 0;
-        y: viewport-height - 60px;
+        y: viewport-height - mobile-bottom-bar-height;
         width: viewport-width;
-        height: 60px;
+        height: mobile-bottom-bar-height;
         background: Theme.bg-elevated;
         Rectangle {
             y: 0;

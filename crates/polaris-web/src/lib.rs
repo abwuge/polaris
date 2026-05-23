@@ -831,16 +831,7 @@ fn push_viewport_size(ui: &MainWindow) {
         return;
     }
 
-    let w = win
-        .inner_width()
-        .ok()
-        .and_then(|v| v.as_f64())
-        .unwrap_or(1320.0) as f32;
-    let h = win
-        .inner_height()
-        .ok()
-        .and_then(|v| v.as_f64())
-        .unwrap_or(840.0) as f32;
+    let (w, h) = css_viewport_size(&win);
 
     let cur_w = ui.get_viewport_width();
     let cur_h = ui.get_viewport_height();
@@ -865,6 +856,28 @@ fn push_viewport_size(ui: &MainWindow) {
     ui.set_viewport_height(h);
     ui.set_is_mobile(w < 720.0);
     ui.set_is_narrow(w < 1080.0);
+}
+
+fn css_viewport_size(win: &web_sys::Window) -> (f32, f32) {
+    if let Some(vv) = win.visual_viewport() {
+        let w = vv.width() as f32;
+        let h = vv.height() as f32;
+        if w > 0.0 && h > 0.0 {
+            return (w, h);
+        }
+    }
+
+    let w = win
+        .inner_width()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1320.0) as f32;
+    let h = win
+        .inner_height()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(840.0) as f32;
+    (w, h)
 }
 
 fn is_text_input_focused() -> bool {
