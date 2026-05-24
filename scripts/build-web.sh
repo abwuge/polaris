@@ -24,6 +24,9 @@ if command -v wasm-opt >/dev/null 2>&1; then
     echo "   wasm-opt $WASM_OPT_VERSION is too old for this wasm-bindgen output; skipping wasm-opt"
     WASM_PACK_ARGS+=(--no-opt)
   fi
+else
+  echo "   wasm-opt not installed; skipping wasm-opt"
+  WASM_PACK_ARGS+=(--no-opt)
 fi
 
 echo "=> wasm-pack ${WASM_PACK_ARGS[*]}"

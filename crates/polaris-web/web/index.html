@@ -647,7 +647,10 @@
     }
 
     function rawWasmFirst() {
-      return location.hostname === "polaris.hxwu.top";
+      const host = location.hostname;
+      if (window.POLARIS_RAW_WASM_FIRST === true) return true;
+      if (host.endsWith(".github.io")) return false;
+      return true;
     }
 
     async function wasmSources() {

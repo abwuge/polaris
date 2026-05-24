@@ -1,0 +1,16 @@
+/pkg/polaris_web_bg.wasm
+  Content-Type: application/wasm
+  Cache-Control: public, max-age=31536000, immutable
+
+/pkg/polaris_web.js
+  Content-Type: application/javascript; charset=utf-8
+  Cache-Control: public, max-age=31536000, immutable
+
+/pkg/*.gz
+  Cache-Control: public, max-age=31536000, immutable
+
+/pkg/*.br
+  Cache-Control: public, max-age=31536000, immutable
+
+/*
+  Cache-Control: public, max-age=600
