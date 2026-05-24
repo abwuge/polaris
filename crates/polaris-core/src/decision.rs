@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 use uuid::Uuid;
 
 use super::EventSeq;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(transparent)]
 pub struct DecisionId(pub Uuid);
 
@@ -22,7 +23,7 @@ impl Default for DecisionId {
 /// Deviation severity reported by the Analyzer.
 ///
 /// Pure description, not action — "how far off course" without "what to do".
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviationLevel {
     None,
@@ -36,7 +37,7 @@ pub enum DeviationLevel {
 /// In unattended mode the bias is towards the lower-impact choices: missed
 /// interventions cost one task, wrongful interventions can derail the whole
 /// run with no human present to re-steer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum InterventionLevel {
     /// No intervention. Default for unattended low-confidence calls.
@@ -55,7 +56,7 @@ pub enum InterventionLevel {
 /// `applies_at` is the `EventSeq` the decision was based on. If the stream
 /// has advanced past this seq by the time the decision is dispatched, it is
 /// stale and must be re-evaluated.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct Decision {
     pub id: DecisionId,
     pub task_id: super::TaskId,

@@ -7,7 +7,13 @@ description = "Polaris wire protocol shared by client and server"
 
 [dependencies]
 polaris-core = { path = "../polaris-core" }
+anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+ts-rs.workspace = true
+
+[[bin]]
+name = "generate-ts"
+path = "src/bin/generate_ts.rs"

@@ -8,11 +8,12 @@ use polaris_core::{
     AppSettings, Decision, DefinitionOfDone, Event, EventSeq, ProviderProfile, TaskId, TaskStatus,
 };
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: &str = "0.2";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientKind {
     DesktopNative,
@@ -20,14 +21,14 @@ pub enum ClientKind {
     Cli,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct Frame<T> {
     pub seq: u64,
     pub correlation: Option<u64>,
     pub payload: T,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
     // ---- Auth ----
@@ -92,7 +93,7 @@ pub enum Command {
     Ping,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct TaskRow {
     pub id: TaskId,
     pub goal_text: String,
@@ -101,13 +102,13 @@ pub struct TaskRow {
     pub workspace: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ProviderListItem {
     pub profile: ProviderProfile,
     pub has_key: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ProgressView {
     pub steps: u64,
     pub tokens_used: u64,
@@ -115,7 +116,7 @@ pub struct ProgressView {
     pub pct_used: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertKind {
     ApprovalNeeded,
@@ -123,7 +124,7 @@ pub enum AlertKind {
     HelpNeeded,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AlertAnswer {
     Approve,
@@ -131,7 +132,7 @@ pub enum AlertAnswer {
     Acknowledge,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {
     // ---- Auth ----

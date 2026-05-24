@@ -5,8 +5,9 @@
 //! `polaris-runtime`.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     Anthropic,
@@ -57,7 +58,7 @@ impl Protocol {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ProviderProfile {
     pub id: String,
     pub name: String,
@@ -66,13 +67,13 @@ pub struct ProviderProfile {
     pub default_model: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 pub struct RoleSettings {
     pub profile_id: String,
     pub model_override: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct SandboxSettings {
     pub kind: String,
     pub docker_image: String,
@@ -91,7 +92,7 @@ impl Default for SandboxSettings {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 pub struct AppSettings {
     pub executor: RoleSettings,
     pub supervisor: RoleSettings,

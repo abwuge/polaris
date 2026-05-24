@@ -1,10 +1,11 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 use uuid::Uuid;
 
 use super::EventSeq;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(transparent)]
 pub struct CheckpointId(pub Uuid);
 
@@ -25,7 +26,7 @@ impl Default for CheckpointId {
 /// `git_sha` and `event_seq` together pin both the file state and the
 /// telemetry stream — rollback truncates events past `event_seq` and resets
 /// the working tree to `git_sha`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct Checkpoint {
     pub id: CheckpointId,
     pub task_id: super::TaskId,

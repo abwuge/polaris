@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// Hard limits enforced by the runtime regardless of agent decisions.
 ///
 /// In unattended mode these are the safety net: when usage approaches the
 /// budget we degrade (pipeline → blocking) to save tokens; on exhaustion
 /// we halt and write a record for the user to review later.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS)]
 pub struct Budget {
     pub max_tokens: u64,
     pub max_wall_clock_secs: u64,
@@ -24,7 +25,7 @@ impl Default for Budget {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS)]
 pub struct BudgetUsage {
     pub tokens_used: u64,
     pub wall_clock_secs: u64,

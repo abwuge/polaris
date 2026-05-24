@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(transparent)]
 pub struct GoalId(pub Uuid);
 
@@ -22,7 +23,7 @@ impl Default for GoalId {
 /// Once written to the Goal Store this is treated as immutable: no agent
 /// has permission to mutate the contract. Users can amend goals out of
 /// band, which causes a new `Goal` to be created.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct Goal {
     pub id: GoalId,
     pub text: String,
@@ -31,7 +32,7 @@ pub struct Goal {
 
 /// Acceptance criteria. v0.1 only supports user-provided DoD; auto-derivation
 /// from the goal text comes later.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct DefinitionOfDone {
     /// Human-readable acceptance criteria. QA evaluates these.
     pub criteria: Vec<String>,

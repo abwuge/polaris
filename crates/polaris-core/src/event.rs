@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 use uuid::Uuid;
 
 /// Monotonically increasing sequence number assigned by Telemetry.
@@ -7,7 +8,9 @@ use uuid::Uuid;
 /// Single source of truth for ordering. Decisions reference a specific
 /// `EventSeq`; if the live stream has advanced beyond it the decision is
 /// stale and must be re-evaluated rather than applied blindly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS,
+)]
 #[serde(transparent)]
 pub struct EventSeq(pub u64);
 
@@ -30,7 +33,7 @@ impl std::fmt::Display for EventSeq {
 /// Telemetry never summarises or reasons. It only extracts facts from
 /// the executor's tool-call stream. Anything that requires semantic
 /// judgement belongs to a downstream LLM role.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct Event {
     pub seq: EventSeq,
     pub task_id: super::TaskId,
@@ -40,7 +43,7 @@ pub struct Event {
     pub executor_intent: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
     ToolCall(ToolCall),
@@ -73,7 +76,7 @@ pub enum EventKind {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ToolCall {
     pub tool: String,
     pub file: Option<String>,
