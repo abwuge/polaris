@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Serve the static Polaris web bundle with pre-compressed assets.
 
-Python's built-in http.server ignores sibling .br/.gz files, which makes
-the browser download the raw 9MB wasm during local testing. This handler
+Python's built-in http.server ignores sibling .br/.gz files. This handler
 serves .br or .gz when the client advertises support, matching typical
 static hosts/CDNs.
 """

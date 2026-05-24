@@ -177,8 +177,8 @@ async fn main() -> Result<()> {
         paths::server_json_path(&home).display()
     );
 
-    // The web frontend is shipped separately as a static bundle (see
-    // polaris-web/web/). polaris-server only exposes the runtime API:
+    // The web frontend is shipped separately as a static bundle. polaris-server
+    // only exposes the runtime API:
     //
     //   GET  /health           — liveness probe
     //   GET  /info             — server_id / version / protocol_version
