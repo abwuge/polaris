@@ -8,7 +8,6 @@ members = [
     "crates/polaris-client",
     "crates/polaris-p2p",
     "crates/polaris-ui",
-    "crates/polaris-web",
 ]
 default-members = [
     "crates/polaris-core",
