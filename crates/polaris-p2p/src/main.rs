@@ -90,6 +90,7 @@ enum Control {
         tunnel_id: u64,
         mode: TunnelMode,
     },
+    #[serde(rename = "incoming_webrtc")]
     IncomingWebRtc {
         session: String,
         signal_id: u64,
@@ -100,22 +101,27 @@ enum Control {
         secret: String,
         tunnel_id: u64,
     },
+    #[serde(rename = "accept_webrtc")]
     AcceptWebRtc {
         session: String,
         secret: String,
         signal_id: u64,
     },
+    #[serde(rename = "webrtc_offer")]
     WebRtcOffer {
         session: String,
         secret: String,
         sdp: String,
     },
+    #[serde(rename = "webrtc_answer")]
     WebRtcAnswer {
         sdp: String,
     },
+    #[serde(rename = "webrtc_candidate")]
     WebRtcCandidate {
         candidate: serde_json::Value,
     },
+    #[serde(rename = "webrtc_complete")]
     WebRtcComplete {
         status: String,
     },
@@ -970,6 +976,45 @@ mod tests {
             .contains("signaling only"));
 
         rendezvous.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn uses_browser_compatible_webrtc_control_names() -> Result<()> {
+        let offer = Control::WebRtcOffer {
+            session: "session".into(),
+            secret: "secret".into(),
+            sdp: "v=0\r\n".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&offer)?["type"],
+            serde_json::Value::String("webrtc_offer".into())
+        );
+
+        let incoming: Control = serde_json::from_value(serde_json::json!({
+            "type": "incoming_webrtc",
+            "session": "session",
+            "signal_id": 1,
+            "sdp": "v=0\r\n"
+        }))?;
+        assert!(matches!(incoming, Control::IncomingWebRtc { .. }));
+
+        let accept = Control::AcceptWebRtc {
+            session: "session".into(),
+            secret: "secret".into(),
+            signal_id: 1,
+        };
+        assert_eq!(
+            serde_json::to_value(&accept)?["type"],
+            serde_json::Value::String("accept_webrtc".into())
+        );
+
+        let answer = Control::WebRtcAnswer { sdp: "v=0\r\n".into() };
+        assert_eq!(
+            serde_json::to_value(&answer)?["type"],
+            serde_json::Value::String("webrtc_answer".into())
+        );
+
         Ok(())
     }
 

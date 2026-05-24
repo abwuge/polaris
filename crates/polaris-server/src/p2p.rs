@@ -39,22 +39,27 @@ enum Control {
     IncomingTunnel {
         tunnel_id: u64,
     },
+    #[serde(rename = "incoming_webrtc")]
     IncomingWebRtc {
         session: String,
         signal_id: u64,
         sdp: String,
     },
+    #[serde(rename = "accept_webrtc")]
     AcceptWebRtc {
         session: String,
         secret: String,
         signal_id: u64,
     },
+    #[serde(rename = "webrtc_answer")]
     WebRtcAnswer {
         sdp: String,
     },
+    #[serde(rename = "webrtc_candidate")]
     WebRtcCandidate {
         candidate: serde_json::Value,
     },
+    #[serde(rename = "webrtc_complete")]
     WebRtcComplete {
         status: String,
     },
