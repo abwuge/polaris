@@ -10,6 +10,7 @@ use uuid::Uuid;
 /// stale and must be re-evaluated rather than applied blindly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[serde(transparent)]
+#[ts(as = "u64")]
 pub struct EventSeq(pub u64);
 
 impl EventSeq {

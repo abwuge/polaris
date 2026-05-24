@@ -7,6 +7,7 @@ use super::EventSeq;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(transparent)]
+#[ts(as = "Uuid")]
 pub struct CheckpointId(pub Uuid);
 
 impl CheckpointId {

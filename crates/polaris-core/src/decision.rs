@@ -6,6 +6,7 @@ use super::EventSeq;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(transparent)]
+#[ts(as = "Uuid")]
 pub struct DecisionId(pub Uuid);
 
 impl DecisionId {
