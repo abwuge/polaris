@@ -79,9 +79,7 @@ pub fn main() -> Result<(), JsValue> {
                     w.set_info_banner("Connected.".into());
                     w.set_error_banner("".into());
                     w.set_connection_state("Connected".into());
-                    w.set_connection_detail(
-                        "Direct data channel open; Polaris hello sent.".into(),
-                    );
+                    w.set_connection_detail("Direct data channel open; Polaris hello sent.".into());
                 }
                 *app_state2.client.borrow_mut() = Some(client.clone());
                 // Bootstrap: ask for tasks + providers + settings.
@@ -918,10 +916,8 @@ fn install_connection_status_listener(ui: &MainWindow) {
             ui.set_connection_detail(connection_stage_detail(&stage, &message).into());
         }
     });
-    let _ = win.add_event_listener_with_callback(
-        "polaris-connection-status",
-        cb.as_ref().unchecked_ref(),
-    );
+    let _ = win
+        .add_event_listener_with_callback("polaris-connection-status", cb.as_ref().unchecked_ref());
     cb.forget();
 }
 

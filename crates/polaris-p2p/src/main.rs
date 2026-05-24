@@ -1009,7 +1009,9 @@ mod tests {
             serde_json::Value::String("accept_webrtc".into())
         );
 
-        let answer = Control::WebRtcAnswer { sdp: "v=0\r\n".into() };
+        let answer = Control::WebRtcAnswer {
+            sdp: "v=0\r\n".into(),
+        };
         assert_eq!(
             serde_json::to_value(&answer)?["type"],
             serde_json::Value::String("webrtc_answer".into())

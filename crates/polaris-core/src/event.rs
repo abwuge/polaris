@@ -54,15 +54,23 @@ pub enum EventKind {
         self_assessment: Option<String>,
     },
     /// Telemetry rule-engine fired (loop, stall, etc).
-    AnomalySignal { rule: String, details: String },
+    AnomalySignal {
+        rule: String,
+        details: String,
+    },
     /// Supervisor decision was applied to the executor.
-    InterventionApplied { decision_id: Uuid },
+    InterventionApplied {
+        decision_id: Uuid,
+    },
     /// Checkpoint was created at this seq.
     CheckpointCreated {
         checkpoint_id: super::CheckpointId,
     },
     /// Executor finished (graceful or otherwise).
-    ExecutorExited { exit_code: i32, reason: String },
+    ExecutorExited {
+        exit_code: i32,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

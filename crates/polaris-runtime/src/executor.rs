@@ -132,20 +132,21 @@ impl Executor {
         };
 
         let response = self.client.complete(request).await?;
-        self.pending_usage.input_tokens =
-            self.pending_usage.input_tokens.saturating_add(response.usage.input_tokens);
-        self.pending_usage.output_tokens =
-            self.pending_usage.output_tokens.saturating_add(response.usage.output_tokens);
+        self.pending_usage.input_tokens = self
+            .pending_usage
+            .input_tokens
+            .saturating_add(response.usage.input_tokens);
+        self.pending_usage.output_tokens = self
+            .pending_usage
+            .output_tokens
+            .saturating_add(response.usage.output_tokens);
         self.pending_intervention = None;
 
         let step = parse_step(&response.text)
             .map_err(|e| ExecutorError::Parse(e, response.text.clone()))?;
 
         let (observation, telemetry_line) = self.apply_step(&step).await?;
-        self.history.push(HistoryEntry {
-            step,
-            observation,
-        });
+        self.history.push(HistoryEntry { step, observation });
         Ok(telemetry_line)
     }
 
@@ -180,7 +181,9 @@ impl Executor {
                 ));
             }
         }
-        s.push_str("\n## Output\nReturn the strict JSON for the next single step (see system prompt).");
+        s.push_str(
+            "\n## Output\nReturn the strict JSON for the next single step (see system prompt).",
+        );
         s
     }
 

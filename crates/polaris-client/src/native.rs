@@ -4,11 +4,13 @@ use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
 use polaris_protocol::{Command, Frame, ServerEvent};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite;
 use tracing::{debug, warn};
 
-use crate::{ClientError, ConnectOptions, SeqGen, encode_command, frame_command, make_hello, parse_event};
+use crate::{
+    encode_command, frame_command, make_hello, parse_event, ClientError, ConnectOptions, SeqGen,
+};
 
 /// A connected client. Each connection has a writer task and a reader task;
 /// caller pulls from `events` and pushes via `send`.

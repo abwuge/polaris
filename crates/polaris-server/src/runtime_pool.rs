@@ -13,7 +13,7 @@ use polaris_core::{EventSeq, TaskId, TaskStatus};
 use polaris_protocol::{AlertKind, ProgressView, ServerEvent, TaskScopedEvent};
 use polaris_runtime::{CancelHandle, Store};
 use serde_json::json;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{broadcast, Mutex};
 use tracing::warn;
 
 /// One channel per task. Subscribers see events appended after they connect;

@@ -108,8 +108,8 @@ impl QualityGate {
             })
             .await?;
 
-        let parsed = parse_outcome(&response.text)
-            .map_err(|e| QaError::Parse(e, response.text.clone()))?;
+        let parsed =
+            parse_outcome(&response.text).map_err(|e| QaError::Parse(e, response.text.clone()))?;
 
         Ok(QaOutcome {
             passed: parsed.passed,

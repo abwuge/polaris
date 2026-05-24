@@ -72,10 +72,7 @@ impl Supervisor {
         last_decision: Option<&Decision>,
     ) -> Result<(Decision, TokenUsage)> {
         let template = self.load_template()?;
-        let applies_at = recent
-            .last()
-            .map(|e| e.seq)
-            .unwrap_or(EventSeq::ZERO);
+        let applies_at = recent.last().map(|e| e.seq).unwrap_or(EventSeq::ZERO);
 
         let user_msg = build_user_payload(goal, recent, last_decision, self.max_recent_events);
 
@@ -140,8 +137,9 @@ fn build_user_payload(
     let trimmed: Vec<&Event> = events.iter().rev().take(cap).collect();
     let trimmed: Vec<&Event> = trimmed.into_iter().rev().collect();
 
-    let events_json = serde_json::to_string_pretty(&trimmed.iter().map(event_summary).collect::<Vec<_>>())
-        .unwrap_or_else(|_| "[]".to_string());
+    let events_json =
+        serde_json::to_string_pretty(&trimmed.iter().map(event_summary).collect::<Vec<_>>())
+            .unwrap_or_else(|_| "[]".to_string());
     let dod_text = goal
         .dod
         .criteria
@@ -193,7 +191,10 @@ fn parse_decision(text: &str) -> std::result::Result<ParsedDecision, String> {
         return Ok(p);
     }
     let bytes = text.as_bytes();
-    let start = bytes.iter().position(|&b| b == b'{').ok_or("no JSON object")?;
+    let start = bytes
+        .iter()
+        .position(|&b| b == b'{')
+        .ok_or("no JSON object")?;
     let end = bytes
         .iter()
         .rposition(|&b| b == b'}')

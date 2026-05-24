@@ -7,13 +7,13 @@
 //! llama.cpp, OpenRouter, etc. just work.
 
 use async_trait::async_trait;
-use genai::Client;
 use genai::adapter::AdapterKind;
 use genai::chat::{ChatMessage, ChatOptions, ChatRequest};
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
+use genai::Client;
 use genai::{ModelIden, ServiceTarget};
 
-use crate::settings::{Protocol, ProviderProfile, load_api_key};
+use crate::settings::{load_api_key, Protocol, ProviderProfile};
 
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUsage};
 
@@ -84,7 +84,9 @@ impl GenaiClient {
             },
         );
 
-        let client = Client::builder().with_service_target_resolver(resolver).build();
+        let client = Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
 
         Ok(Self {
             inner: client,
@@ -119,11 +121,8 @@ pub(crate) fn adapter_for(p: Protocol) -> AdapterKind {
 #[async_trait]
 impl LlmClient for GenaiClient {
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        let messages: Vec<ChatMessage> = request
-            .messages
-            .into_iter()
-            .map(message_to_genai)
-            .collect();
+        let messages: Vec<ChatMessage> =
+            request.messages.into_iter().map(message_to_genai).collect();
 
         let mut chat_req = ChatRequest::new(messages);
         if let Some(system) = request.system {
@@ -138,7 +137,10 @@ impl LlmClient for GenaiClient {
             options = options.with_max_tokens(max);
         }
 
-        let model = self.forced_model.as_deref().unwrap_or(request.model.0.as_str());
+        let model = self
+            .forced_model
+            .as_deref()
+            .unwrap_or(request.model.0.as_str());
         let response = self
             .inner
             .exec_chat(model, chat_req, Some(&options))

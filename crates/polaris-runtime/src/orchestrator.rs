@@ -8,8 +8,8 @@
 //! resumed from the event log.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use polaris_core::{
@@ -144,9 +144,7 @@ impl Orchestrator {
         self.store
             .put_task(&task, &self.config.workspace.display().to_string())
             .await?;
-        self.store
-            .put_progress(task_id, 0, 0, 0, 0)
-            .await?;
+        self.store.put_progress(task_id, 0, 0, 0, 0).await?;
 
         let git = GitOps::new(&self.config.workspace);
         git.init_or_open_branch(&branch)?;
@@ -159,10 +157,7 @@ impl Orchestrator {
         if let Some(p) = &self.config.supervisor_prompt_override {
             supervisor = supervisor.with_template_path(p.clone());
         }
-        let qa = QualityGate::new(
-            self.config.qa.client.clone(),
-            self.config.qa.model.clone(),
-        );
+        let qa = QualityGate::new(self.config.qa.client.clone(), self.config.qa.model.clone());
 
         let mut executor = Executor::new(
             self.config.executor.client.clone(),

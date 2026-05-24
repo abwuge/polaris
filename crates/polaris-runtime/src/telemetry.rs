@@ -112,8 +112,8 @@ impl Telemetry {
         if trimmed.is_empty() {
             return Ok(EmitOutput::default());
         }
-        let raw: RawLine = serde_json::from_str(trimmed)
-            .map_err(|e| TelemetryError::Malformed(e.to_string()))?;
+        let raw: RawLine =
+            serde_json::from_str(trimmed).map_err(|e| TelemetryError::Malformed(e.to_string()))?;
 
         let mut out = EmitOutput::default();
         match raw {
@@ -226,11 +226,7 @@ impl Telemetry {
         if self.recent_errors.len() < n {
             return false;
         }
-        self.recent_errors
-            .iter()
-            .rev()
-            .take(n)
-            .all(|e| e == latest)
+        self.recent_errors.iter().rev().take(n).all(|e| e == latest)
     }
 }
 
@@ -258,9 +254,10 @@ mod tests {
         let _ = t.ingest_line(line).unwrap();
         let _ = t.ingest_line(line).unwrap();
         let third = t.ingest_line(line).unwrap();
-        let has_loop = third.events.iter().any(|e| {
-            matches!(&e.kind, EventKind::AnomalySignal { rule, .. } if rule == "loop")
-        });
+        let has_loop = third
+            .events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::AnomalySignal { rule, .. } if rule == "loop"));
         assert!(has_loop, "expected loop anomaly: {:?}", third.events);
     }
 
@@ -279,9 +276,10 @@ mod tests {
             let _ = t.ingest_line(line).unwrap();
         }
         let final_out = t.ingest_line(line).unwrap();
-        let stalled = final_out.events.iter().any(|e| {
-            matches!(&e.kind, EventKind::AnomalySignal { rule, .. } if rule == "stall")
-        });
+        let stalled = final_out
+            .events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::AnomalySignal { rule, .. } if rule == "stall"));
         assert!(stalled, "expected stall anomaly: {:?}", final_out.events);
     }
 

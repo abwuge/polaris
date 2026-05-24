@@ -36,12 +36,10 @@ pub struct Store {
 
 impl Store {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let opts = SqliteConnectOptions::from_str(&format!(
-            "sqlite://{}",
-            path.as_ref().display()
-        ))?
-        .create_if_missing(true)
-        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        let opts =
+            SqliteConnectOptions::from_str(&format!("sqlite://{}", path.as_ref().display()))?
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
 
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
@@ -155,11 +153,7 @@ impl Store {
 
     // ----- Task -------------------------------------------------------------
 
-    pub async fn put_task(
-        &self,
-        task: &TaskState,
-        workspace: &str,
-    ) -> Result<()> {
+    pub async fn put_task(&self, task: &TaskState, workspace: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             "INSERT INTO tasks(id, goal_id, status, branch, workspace, created_at, updated_at)
@@ -193,13 +187,11 @@ impl Store {
     }
 
     pub async fn get_task(&self, id: TaskId) -> Result<(TaskState, String)> {
-        let row = sqlx::query(
-            "SELECT goal_id, status, branch, workspace FROM tasks WHERE id = ?",
-        )
-        .bind(id.0.to_string())
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| StoreError::NotFound(format!("task {id}")))?;
+        let row = sqlx::query("SELECT goal_id, status, branch, workspace FROM tasks WHERE id = ?")
+            .bind(id.0.to_string())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("task {id}")))?;
 
         let task = TaskState {
             id,
@@ -255,11 +247,7 @@ impl Store {
         Ok(EventSeq(s.unwrap_or(0) as u64))
     }
 
-    pub async fn recent_events(
-        &self,
-        task_id: TaskId,
-        limit: u32,
-    ) -> Result<Vec<Event>> {
+    pub async fn recent_events(&self, task_id: TaskId, limit: u32) -> Result<Vec<Event>> {
         let rows = sqlx::query(
             "SELECT seq, timestamp, kind_json, executor_intent
              FROM events WHERE task_id = ?
@@ -272,9 +260,10 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let kind: EventKind = serde_json::from_str(r.get::<&str, _>("kind_json"))?;
-            let timestamp: DateTime<Utc> = DateTime::parse_from_rfc3339(r.get::<&str, _>("timestamp"))
-                .map_err(|e| StoreError::Invalid(e.to_string()))?
-                .with_timezone(&Utc);
+            let timestamp: DateTime<Utc> =
+                DateTime::parse_from_rfc3339(r.get::<&str, _>("timestamp"))
+                    .map_err(|e| StoreError::Invalid(e.to_string()))?
+                    .with_timezone(&Utc);
             out.push(Event {
                 seq: EventSeq(r.get::<i64, _>("seq") as u64),
                 task_id,
@@ -289,11 +278,7 @@ impl Store {
 
     /// All events with seq strictly greater than `after`. Used by the UI to
     /// poll for incremental updates without rescanning the whole stream.
-    pub async fn events_after(
-        &self,
-        task_id: TaskId,
-        after: EventSeq,
-    ) -> Result<Vec<Event>> {
+    pub async fn events_after(&self, task_id: TaskId, after: EventSeq) -> Result<Vec<Event>> {
         let rows = sqlx::query(
             "SELECT seq, timestamp, kind_json, executor_intent
              FROM events WHERE task_id = ? AND seq > ?
@@ -306,9 +291,10 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let kind: EventKind = serde_json::from_str(r.get::<&str, _>("kind_json"))?;
-            let timestamp: DateTime<Utc> = DateTime::parse_from_rfc3339(r.get::<&str, _>("timestamp"))
-                .map_err(|e| StoreError::Invalid(e.to_string()))?
-                .with_timezone(&Utc);
+            let timestamp: DateTime<Utc> =
+                DateTime::parse_from_rfc3339(r.get::<&str, _>("timestamp"))
+                    .map_err(|e| StoreError::Invalid(e.to_string()))?
+                    .with_timezone(&Utc);
             out.push(Event {
                 seq: EventSeq(r.get::<i64, _>("seq") as u64),
                 task_id,
@@ -320,11 +306,7 @@ impl Store {
         Ok(out)
     }
 
-    pub async fn truncate_events_after(
-        &self,
-        task_id: TaskId,
-        seq: EventSeq,
-    ) -> Result<u64> {
+    pub async fn truncate_events_after(&self, task_id: TaskId, seq: EventSeq) -> Result<u64> {
         let res = sqlx::query("DELETE FROM events WHERE task_id = ? AND seq > ?")
             .bind(task_id.0.to_string())
             .bind(seq.0 as i64)
@@ -448,15 +430,13 @@ impl Store {
         kind: &str,
         note: Option<&str>,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO feedback(task_id, kind, note, created_at) VALUES (?, ?, ?, ?)",
-        )
-        .bind(task_id.0.to_string())
-        .bind(kind)
-        .bind(note)
-        .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("INSERT INTO feedback(task_id, kind, note, created_at) VALUES (?, ?, ?, ?)")
+            .bind(task_id.0.to_string())
+            .bind(kind)
+            .bind(note)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -570,6 +550,10 @@ fn parse_intervention(s: &str) -> Result<InterventionLevel> {
         "remind" => InterventionLevel::Remind,
         "correct" => InterventionLevel::Correct,
         "terminate" => InterventionLevel::Terminate,
-        other => return Err(StoreError::Invalid(format!("unknown intervention: {other}"))),
+        other => {
+            return Err(StoreError::Invalid(format!(
+                "unknown intervention: {other}"
+            )))
+        }
     })
 }

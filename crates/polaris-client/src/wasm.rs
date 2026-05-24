@@ -10,9 +10,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use web_sys::{
     CustomEvent, CustomEventInit, ErrorEvent, MessageEvent, RtcConfiguration, RtcDataChannel,
-    RtcDataChannelState, RtcDataChannelType, RtcIceCandidateInit, RtcIceServer,
-    RtcPeerConnection, RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit,
-    WebSocket,
+    RtcDataChannelState, RtcDataChannelType, RtcIceCandidateInit, RtcIceServer, RtcPeerConnection,
+    RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit, WebSocket,
 };
 
 use crate::{
@@ -211,7 +210,10 @@ impl Client {
                         js_sys::Reflect::get(&value, &JsValue::from_str("candidate"))
                     {
                         if !candidate.is_undefined() && !candidate.is_null() {
-                            emit_connection_status("ice-candidate", "received server ICE candidate");
+                            emit_connection_status(
+                                "ice-candidate",
+                                "received server ICE candidate",
+                            );
                             let init: RtcIceCandidateInit = candidate.unchecked_into();
                             let _ = pc_for_signal
                                 .add_ice_candidate_with_opt_rtc_ice_candidate_init(Some(&init));
@@ -440,7 +442,11 @@ fn emit_connection_status(stage: &str, detail: &str) {
     };
 
     let record = js_sys::Object::new();
-    let _ = js_sys::Reflect::set(&record, &JsValue::from_str("stage"), &JsValue::from_str(stage));
+    let _ = js_sys::Reflect::set(
+        &record,
+        &JsValue::from_str("stage"),
+        &JsValue::from_str(stage),
+    );
     let _ = js_sys::Reflect::set(
         &record,
         &JsValue::from_str("detail"),

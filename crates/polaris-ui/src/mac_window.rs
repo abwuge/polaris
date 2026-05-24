@@ -8,8 +8,8 @@
 
 #![cfg(target_os = "macos")]
 
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
+use objc2::MainThreadMarker;
 use objc2_app_kit::{NSEvent, NSScreen, NSView, NSWindow};
 use objc2_foundation::{NSPoint, NSRect};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};

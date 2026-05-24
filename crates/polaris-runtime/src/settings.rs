@@ -46,9 +46,8 @@ impl Store {
             out.push(ProviderProfile {
                 id: r.get("id"),
                 name: r.get("name"),
-                protocol: Protocol::parse(&proto_str).ok_or_else(|| {
-                    StoreError::Invalid(format!("unknown protocol {proto_str}"))
-                })?,
+                protocol: Protocol::parse(&proto_str)
+                    .ok_or_else(|| StoreError::Invalid(format!("unknown protocol {proto_str}")))?,
                 endpoint: r.get("endpoint"),
                 default_model: r.get("default_model"),
             });
