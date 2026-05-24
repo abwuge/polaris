@@ -457,7 +457,7 @@ fn emit_connection_status(stage: &str, detail: &str) {
         .ok()
         .filter(|v| js_sys::Array::is_array(v))
     {
-        Some(existing) => js_sys::Array::from(&existing),
+        Some(existing) => existing.unchecked_into::<js_sys::Array>(),
         None => {
             let arr = js_sys::Array::new();
             let _ = js_sys::Reflect::set(&win, &trace_key, &arr);
