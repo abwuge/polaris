@@ -226,7 +226,8 @@ async fn accept_webrtc_offer(
         let _ = signal_sink.close().await;
     });
 
-    let signal_for_ice = signal_tx.clone();
+    let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<Control>();
+    let signal_for_ice = ice_tx.clone();
     pc.on_ice_candidate(Box::new(move |candidate| {
         let signal_tx = signal_for_ice.clone();
         Box::pin(async move {
@@ -274,9 +275,7 @@ async fn accept_webrtc_offer(
     pc.set_remote_description(RTCSessionDescription::offer(offer_sdp)?)
         .await?;
     let answer = pc.create_answer(None).await?;
-    let mut gathering_complete = pc.gathering_complete_promise().await;
     pc.set_local_description(answer).await?;
-    let _ = gathering_complete.recv().await;
     let answer = pc
         .local_description()
         .await
@@ -290,6 +289,15 @@ async fn accept_webrtc_offer(
             status: "answer_sent".into(),
         })
         .ok();
+
+    let signal_for_ice = signal_tx.clone();
+    tokio::spawn(async move {
+        while let Some(candidate) = ice_rx.recv().await {
+            if signal_for_ice.send(candidate).is_err() {
+                break;
+            }
+        }
+    });
 
     let pc_for_signal = pc.clone();
     tokio::spawn(async move {
