@@ -1,0 +1,129 @@
+name: build binaries
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: binaries-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-latest
+            archive: polaris-linux-x86_64.tar.gz
+          - platform: macos
+            os: macos-latest
+            archive: polaris-macos-aarch64.tar.gz
+          - platform: windows
+            os: windows-latest
+            archive: polaris-windows-x86_64.zip
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: install rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: install linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcursor-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            xinput \
+            pkg-config
+
+      - name: build release binaries
+        run: cargo build --release --locked --bin polaris-ui --bin polaris-server --bin polaris-p2p
+
+      - name: package unix binaries
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          bundle_dir="dist/polaris-${{ matrix.platform }}"
+          mkdir -p "$bundle_dir"
+          cp target/release/polaris-ui "$bundle_dir/"
+          cp target/release/polaris-server "$bundle_dir/"
+          cp target/release/polaris-p2p "$bundle_dir/"
+          cat > "$bundle_dir/README.txt" <<'EOF'
+          Polaris release binaries
+
+          polaris-ui starts the desktop app and launches polaris-server automatically when both binaries are in the same directory.
+          polaris-server runs the local runtime API.
+          polaris-p2p runs the rendezvous/sidecar utility.
+          EOF
+          tar -czf "dist/${{ matrix.archive }}" -C dist "polaris-${{ matrix.platform }}"
+
+      - name: package windows binaries
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bundleDir = "dist/polaris-${{ matrix.platform }}"
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+          Copy-Item target/release/polaris-ui.exe $bundleDir/
+          Copy-Item target/release/polaris-server.exe $bundleDir/
+          Copy-Item target/release/polaris-p2p.exe $bundleDir/
+          @"
+          Polaris release binaries
+
+          polaris-ui.exe starts the desktop app and launches polaris-server.exe automatically when both binaries are in the same directory.
+          polaris-server.exe runs the local runtime API.
+          polaris-p2p.exe runs the rendezvous/sidecar utility.
+          "@ | Set-Content -Path "$bundleDir/README.txt"
+          Compress-Archive -Path $bundleDir -DestinationPath "dist/${{ matrix.archive }}" -Force
+
+      - name: upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-${{ matrix.platform }}
+          path: dist/${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: attach tag release assets
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*
