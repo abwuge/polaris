@@ -14,6 +14,7 @@ use polaris_protocol::{ClientKind, Command, ProgressView, ServerEvent, TaskRow};
 use slint::{ComponentHandle, LogicalSize, Model, ModelRc, SharedString, VecModel, Weak};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
 
 slint::include_modules!();
 
@@ -43,8 +44,13 @@ pub fn main() -> Result<(), JsValue> {
     let profile = read_profile();
     let token = profile.token.clone();
     let url = profile.ws.clone();
+    let profile_summary = connection_profile_summary(&profile);
+    ui.set_connection_state("Starting".into());
+    ui.set_connection_detail(profile_summary.clone().into());
     if token.is_empty() || url.is_empty() {
         ui.set_error_banner("Server profile missing. Reload the page.".into());
+        ui.set_connection_state("Failed".into());
+        ui.set_connection_detail("Server profile missing.".into());
     }
 
     let opts = ConnectOptions {
@@ -57,16 +63,25 @@ pub fn main() -> Result<(), JsValue> {
 
     let app_state = Rc::new(AppState::default());
     install_callbacks(&ui, app_state.clone());
+    install_connection_status_listener(&ui);
 
     // Connect asynchronously.
     let weak: Weak<MainWindow> = ui.as_weak();
     let app_state2 = app_state.clone();
     wasm_bindgen_futures::spawn_local(async move {
+        if let Some(w) = weak.upgrade() {
+            w.set_connection_state("Connecting".into());
+            w.set_connection_detail(profile_summary.into());
+        }
         match Client::connect(opts).await {
             Ok(client) => {
                 if let Some(w) = weak.upgrade() {
                     w.set_info_banner("Connected.".into());
                     w.set_error_banner("".into());
+                    w.set_connection_state("Connected".into());
+                    w.set_connection_detail(
+                        "Direct data channel open; Polaris hello sent.".into(),
+                    );
                 }
                 *app_state2.client.borrow_mut() = Some(client.clone());
                 // Bootstrap: ask for tasks + providers + settings.
@@ -78,6 +93,8 @@ pub fn main() -> Result<(), JsValue> {
             Err(e) => {
                 if let Some(w) = weak.upgrade() {
                     w.set_error_banner(format!("Connect failed: {e}").into());
+                    w.set_connection_state("Failed".into());
+                    w.set_connection_detail(format!("{e}").into());
                 }
             }
         }
@@ -418,9 +435,14 @@ fn install_callbacks(ui: &MainWindow, state: Rc<AppState>) {
 
 fn handle_server_event(w: &MainWindow, state: &AppState, ev: ServerEvent) {
     match ev {
-        ServerEvent::HelloAccepted { .. } => {}
+        ServerEvent::HelloAccepted { .. } => {
+            w.set_connection_state("Connected".into());
+            w.set_connection_detail("Server accepted Polaris client hello.".into());
+        }
         ServerEvent::HelloRejected { reason } => {
             w.set_error_banner(format!("Auth rejected: {reason}").into());
+            w.set_connection_state("Failed".into());
+            w.set_connection_detail(format!("Auth rejected: {reason}").into());
         }
         ServerEvent::Ok { .. } | ServerEvent::Pong => {}
         ServerEvent::Err { message, .. } => {
@@ -785,6 +807,7 @@ fn ws_url() -> String {
 
 #[derive(Default, Clone)]
 struct ProfileBoot {
+    label: String,
     ws: String,
     token: String,
     transport: Transport,
@@ -800,11 +823,16 @@ fn read_profile() -> ProfileBoot {
     if obj.is_undefined() || obj.is_null() {
         // Same-origin fallback (rare; login flow normally sets POLARIS_PROFILE).
         return ProfileBoot {
+            label: String::new(),
             ws: ws_url(),
             token: String::new(),
             transport: Transport::WebSocket,
         };
     }
+    let label = js_sys::Reflect::get(&obj, &JsValue::from_str("label"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
     let ws = js_sys::Reflect::get(&obj, &JsValue::from_str("ws"))
         .ok()
         .and_then(|v| v.as_string())
@@ -825,9 +853,32 @@ fn read_profile() -> ProfileBoot {
         Transport::WebSocket
     };
     ProfileBoot {
+        label,
         ws,
         token,
         transport,
+    }
+}
+
+fn connection_profile_summary(profile: &ProfileBoot) -> String {
+    let transport = match profile.transport {
+        Transport::WebRtcDirect => "WebRTC direct",
+        Transport::WebSocket => "WebSocket",
+    };
+    let target = if profile.label.is_empty() {
+        profile.ws.as_str()
+    } else {
+        profile.label.as_str()
+    };
+    let suffix = if profile.token.len() > 8 {
+        &profile.token[profile.token.len() - 8..]
+    } else {
+        profile.token.as_str()
+    };
+    if suffix.is_empty() {
+        format!("{transport} -> {target}")
+    } else {
+        format!("{transport} -> {target} · token ...{suffix}")
     }
 }
 
@@ -841,6 +892,61 @@ fn ws_path_is_p2p(url: &str) -> bool {
     let path = &url[path_start..];
     let path = path.split(['?', '#']).next().unwrap_or(path);
     path.ends_with("/p2p")
+}
+
+fn install_connection_status_listener(ui: &MainWindow) {
+    let Some(win) = web_sys::window() else { return };
+    let weak = ui.as_weak();
+    let cb = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |event: web_sys::CustomEvent| {
+        let detail = event.detail();
+        let stage = js_sys::Reflect::get(&detail, &JsValue::from_str("stage"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_else(|| "connection".into());
+        let message = js_sys::Reflect::get(&detail, &JsValue::from_str("detail"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+        let state = match stage.as_str() {
+            "failed" => "Failed",
+            "datachannel-open" | "hello-sent" => "Connected",
+            "unexpected-signaling" => "Signaling",
+            _ => "Connecting",
+        };
+        if let Some(ui) = weak.upgrade() {
+            ui.set_connection_state(state.into());
+            ui.set_connection_detail(connection_stage_detail(&stage, &message).into());
+        }
+    });
+    let _ = win.add_event_listener_with_callback(
+        "polaris-connection-status",
+        cb.as_ref().unchecked_ref(),
+    );
+    cb.forget();
+}
+
+fn connection_stage_detail(stage: &str, detail: &str) -> String {
+    let label = match stage {
+        "connecting" => "Opening signaling",
+        "signaling-open" => "Signaling open",
+        "offer" => "Creating offer",
+        "offer-sent" => "Offer sent",
+        "waiting-answer" => "Waiting answer",
+        "answer-received" => "Answer received",
+        "ice-candidate" => "ICE candidate",
+        "signaling-complete" => "Signaling complete",
+        "waiting-datachannel" => "Waiting data channel",
+        "datachannel-open" => "Data channel open",
+        "hello-sent" => "Polaris hello sent",
+        "unexpected-signaling" => "Unexpected signaling frame",
+        "failed" => "Failed",
+        _ => stage,
+    };
+    if detail.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label}: {detail}")
+    }
 }
 
 /// Push the current CSS viewport size into the Slint window so its

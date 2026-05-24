@@ -272,6 +272,51 @@ component KeyValue inherits HorizontalLayout {
     Text { text: root.value; color: root.value-color; font-size: 12px; font-weight: 500; }
 }
 
+component ConnectionStatus inherits Rectangle {
+    in property <string> state;
+    in property <string> detail;
+
+    border-radius: 6px;
+    background: state == "Connected" ? Theme.success.with-alpha(0.08)
+              : state == "Failed" ? Theme.error.with-alpha(0.09)
+              : Theme.info.with-alpha(0.08);
+    border-width: 1px;
+    border-color: state == "Connected" ? Theme.success.with-alpha(0.26)
+                : state == "Failed" ? Theme.error.with-alpha(0.32)
+                : Theme.info.with-alpha(0.24);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 9px;
+        StatusDot {
+            dot-color: state == "Connected" ? Theme.success
+                     : state == "Failed" ? Theme.error
+                     : Theme.info;
+            y: 6px;
+        }
+        VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: root.state == "" ? "Connecting" : root.state;
+                color: root.state == "Connected" ? Theme.success
+                     : root.state == "Failed" ? Theme.error
+                     : Theme.info;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            Text {
+                text: root.detail;
+                color: Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
 // =============================================================================
 // Main window
 // =============================================================================
@@ -316,6 +361,8 @@ export component MainWindow inherits Window {
     in property <bool> can-stop: false;
     in property <string> error-banner;
     in property <string> info-banner;
+    in property <string> connection-state: "Starting";
+    in property <string> connection-detail;
 
     in property <[ProviderRow]> providers;
     in-out property <ProviderDraft> provider-draft: {
@@ -710,6 +757,11 @@ export component MainWindow inherits Window {
                                 }
                             }
 
+                            ConnectionStatus {
+                                state: connection-state;
+                                detail: connection-detail;
+                            }
+
                             if error-banner != "" : Rectangle {
                                 border-radius: 6px;
                                 background: Theme.error.with-alpha(0.10);
@@ -1005,6 +1057,11 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             padding: 12px;
                             spacing: 12px;
+
+                            ConnectionStatus {
+                                state: connection-state;
+                                detail: connection-detail;
+                            }
 
                             // Status card
                             Card {

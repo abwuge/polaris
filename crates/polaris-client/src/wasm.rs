@@ -9,9 +9,10 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use web_sys::{
-    ErrorEvent, MessageEvent, RtcConfiguration, RtcDataChannel, RtcDataChannelState,
-    RtcDataChannelType, RtcIceCandidateInit, RtcIceServer, RtcPeerConnection,
-    RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit, WebSocket,
+    CustomEvent, CustomEventInit, ErrorEvent, MessageEvent, RtcConfiguration, RtcDataChannel,
+    RtcDataChannelState, RtcDataChannelType, RtcIceCandidateInit, RtcIceServer,
+    RtcPeerConnection, RtcPeerConnectionIceEvent, RtcSdpType, RtcSessionDescriptionInit,
+    WebSocket,
 };
 
 use crate::{
@@ -117,10 +118,12 @@ impl Client {
 
     async fn connect_webrtc_direct(opts: ConnectOptions) -> Result<Arc<Self>, ClientError> {
         let inbox: Rc<RefCell<Vec<ServerEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        emit_connection_status("connecting", "opening signaling socket");
         let signaling = WebSocket::new(&opts.url)
             .map_err(|e| ClientError::Connection(format!("signaling: {:?}", e)))?;
 
         wait_ws_open(&signaling, "signaling").await?;
+        emit_connection_status("signaling-open", "signaling socket open");
 
         let pc = RtcPeerConnection::new_with_configuration(&rtc_config())
             .map_err(|e| ClientError::Connection(format!("peer connection: {:?}", e)))?;
@@ -147,6 +150,7 @@ impl Client {
             let _ =
                 js_sys::Reflect::set(&msg, &JsValue::from_str("candidate"), &candidate.to_json());
             if let Ok(Some(text)) = js_sys::JSON::stringify(&msg).map(|s| s.as_string()) {
+                emit_connection_status("ice-candidate", "sending browser ICE candidate");
                 let _ = signal_for_ice.send_with_str(&text);
             }
         }) as Box<dyn FnMut(JsValue)>);
@@ -198,6 +202,7 @@ impl Client {
                         .ok()
                         .and_then(|v| v.as_string())
                     {
+                        emit_connection_status("answer-received", "received WebRTC answer");
                         *answer_cell2.borrow_mut() = Some(sdp);
                     }
                 }
@@ -206,6 +211,7 @@ impl Client {
                         js_sys::Reflect::get(&value, &JsValue::from_str("candidate"))
                     {
                         if !candidate.is_undefined() && !candidate.is_null() {
+                            emit_connection_status("ice-candidate", "received server ICE candidate");
                             let init: RtcIceCandidateInit = candidate.unchecked_into();
                             let _ = pc_for_signal
                                 .add_ice_candidate_with_opt_rtc_ice_candidate_init(Some(&init));
@@ -217,6 +223,7 @@ impl Client {
                         .ok()
                         .and_then(|v| v.as_string())
                         .unwrap_or_default();
+                    emit_connection_status("signaling-complete", &status);
                     *signal_done2.borrow_mut() = Some(status);
                 }
                 "error" => {
@@ -224,14 +231,25 @@ impl Client {
                         .ok()
                         .and_then(|v| v.as_string())
                         .unwrap_or_else(|| "signaling error".into());
+                    emit_connection_status("failed", &message);
                     *signal_done2.borrow_mut() = Some(format!("error:{message}"));
                 }
-                _ => {}
+                _ => {
+                    if let Some(message) = polaris_rejection_reason(&value) {
+                        let detail = format!("p2p root rejected signaling: {message}");
+                        emit_connection_status("failed", &detail);
+                        *signal_done2.borrow_mut() = Some(format!("error:{detail}"));
+                    } else {
+                        let summary = text.chars().take(180).collect::<String>();
+                        emit_connection_status("unexpected-signaling", &summary);
+                    }
+                }
             }
         }) as Box<dyn FnMut(MessageEvent)>);
         signaling.set_onmessage(Some(on_signal_message.as_ref().unchecked_ref()));
         ws_closures.push(on_signal_message);
 
+        emit_connection_status("offer", "creating WebRTC offer");
         let offer = wasm_bindgen_futures::JsFuture::from(pc.create_offer())
             .await
             .map_err(|e| ClientError::Connection(format!("create offer: {:?}", e)))?;
@@ -267,10 +285,12 @@ impl Client {
             .ok()
             .and_then(|s| s.as_string())
             .ok_or_else(|| ClientError::Encode("signaling offer".into()))?;
+        emit_connection_status("offer-sent", "sent WebRTC offer");
         signaling
             .send_with_str(&offer_text)
             .map_err(|e| ClientError::Connection(format!("send offer: {:?}", e)))?;
 
+        emit_connection_status("waiting-answer", "waiting for WebRTC answer");
         let answer_sdp = wait_for_answer(answer_cell, signal_done.clone()).await?;
         let answer_init = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
         answer_init.set_sdp(&answer_sdp);
@@ -278,13 +298,16 @@ impl Client {
             .await
             .map_err(|e| ClientError::Connection(format!("set remote answer: {:?}", e)))?;
 
+        emit_connection_status("waiting-datachannel", "waiting for direct data channel");
         wait_data_channel_open(&dc).await?;
+        emit_connection_status("datachannel-open", "direct data channel open");
 
         let seq = SeqGen::default();
         let hello = frame_command(seq.next(), make_hello(&opts));
         let text = encode_command(&hello)?;
         dc.send_with_str(&text)
             .map_err(|e| ClientError::Connection(format!("send hello: {:?}", e)))?;
+        emit_connection_status("hello-sent", "sent Polaris hello over data channel");
 
         Ok(Arc::new(Self {
             seq,
@@ -392,4 +415,60 @@ async fn sleep_ms(ms: i32) {
         }
     });
     let _ = JsFuture::from(promise).await;
+}
+
+fn polaris_rejection_reason(value: &JsValue) -> Option<String> {
+    let payload = js_sys::Reflect::get(value, &JsValue::from_str("payload")).ok()?;
+    let payload_type = js_sys::Reflect::get(&payload, &JsValue::from_str("type"))
+        .ok()
+        .and_then(|v| v.as_string())?;
+    if payload_type != "hello_rejected" {
+        return None;
+    }
+    js_sys::Reflect::get(&payload, &JsValue::from_str("reason"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .or_else(|| Some("signaling websocket was handled as a Polaris protocol socket".into()))
+}
+
+fn emit_connection_status(stage: &str, detail: &str) {
+    let msg = format!("{stage}: {detail}");
+    web_sys::console::log_1(&format!("polaris connection {msg}").into());
+
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+
+    let record = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&record, &JsValue::from_str("stage"), &JsValue::from_str(stage));
+    let _ = js_sys::Reflect::set(
+        &record,
+        &JsValue::from_str("detail"),
+        &JsValue::from_str(detail),
+    );
+    let _ = js_sys::Reflect::set(
+        &record,
+        &JsValue::from_str("at"),
+        &JsValue::from_f64(js_sys::Date::now()),
+    );
+
+    let trace_key = JsValue::from_str("POLARIS_CONNECTION_TRACE");
+    let trace = match js_sys::Reflect::get(&win, &trace_key)
+        .ok()
+        .filter(|v| js_sys::Array::is_array(v))
+    {
+        Some(existing) => js_sys::Array::from(&existing),
+        None => {
+            let arr = js_sys::Array::new();
+            let _ = js_sys::Reflect::set(&win, &trace_key, &arr);
+            arr
+        }
+    };
+    trace.push(&record);
+
+    let init = CustomEventInit::new();
+    init.set_detail(&record);
+    if let Ok(event) = CustomEvent::new_with_event_init_dict("polaris-connection-status", &init) {
+        let _ = win.dispatch_event(&event);
+    }
 }
