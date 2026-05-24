@@ -46,7 +46,7 @@ EOF
 
 echo "=> precompress"
 while IFS= read -r -d '' f; do
-  gzip -9 -k -f "$f"
+  gzip -9 -n -k -f "$f"
   if command -v brotli >/dev/null 2>&1; then
     brotli -q 11 -k -f "$f"
   else
