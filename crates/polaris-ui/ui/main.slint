@@ -122,6 +122,139 @@ export struct EventDetail {
     raw-json: string,
 }
 
+component VectorIcon inherits Rectangle {
+    in property <string> icon;
+    in property <brush> tint: Theme.text-secondary;
+
+    width: 16px;
+    height: 16px;
+    background: transparent;
+
+    if icon == "tasks" : Path {
+        width: parent.width;
+        height: parent.height;
+        commands: "M 5 3 L 11 8 L 5 13 Z";
+        fill: root.tint;
+    }
+
+    if icon == "providers" : Path {
+        width: parent.width;
+        height: parent.height;
+        commands: "M 8 2 L 14 8 L 8 14 L 2 8 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.5px;
+    }
+
+    if icon == "settings" : Rectangle {
+        x: 3px;
+        y: 3px;
+        width: parent.width - 6px;
+        height: parent.height - 6px;
+        border-radius: (parent.width - 6px) / 2;
+        border-width: 1.5px;
+        border-color: root.tint;
+        background: transparent;
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: -2px;
+            width: 2px;
+            height: 4px;
+            border-radius: 1px;
+            background: root.tint;
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - 2px;
+            width: 2px;
+            height: 4px;
+            border-radius: 1px;
+            background: root.tint;
+        }
+        Rectangle {
+            x: -2px;
+            y: (parent.height - self.height) / 2;
+            width: 4px;
+            height: 2px;
+            border-radius: 1px;
+            background: root.tint;
+        }
+        Rectangle {
+            x: parent.width - 2px;
+            y: (parent.height - self.height) / 2;
+            width: 4px;
+            height: 2px;
+            border-radius: 1px;
+            background: root.tint;
+        }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 4px;
+            height: 4px;
+            border-radius: 2px;
+            background: root.tint;
+        }
+    }
+
+    if icon == "refresh" : Path {
+        width: parent.width;
+        height: parent.height;
+        commands: "M 12.5 7 A 4.5 4.5 0 1 0 10.8 11.2 M 12.5 7 L 12.5 3.8 L 15 6.3";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.4px;
+    }
+
+    if icon == "menu" : VerticalLayout {
+        x: 3px;
+        y: 4px;
+        width: parent.width - 6px;
+        height: parent.height - 8px;
+        spacing: 3px;
+        Rectangle { height: 1.5px; border-radius: 1px; background: root.tint; }
+        Rectangle { height: 1.5px; border-radius: 1px; background: root.tint; }
+        Rectangle { height: 1.5px; border-radius: 1px; background: root.tint; }
+    }
+
+    if icon == "folder" : Rectangle {
+        x: 2px;
+        y: 5px;
+        width: parent.width - 4px;
+        height: parent.height - 8px;
+        border-radius: 2px;
+        border-width: 1.3px;
+        border-color: root.tint;
+        background: transparent;
+        Rectangle {
+            x: 1px;
+            y: -3px;
+            width: 6px;
+            height: 4px;
+            border-radius: 1px;
+            border-width: 1.3px;
+            border-color: root.tint;
+            background: transparent;
+        }
+        Rectangle {
+            x: 1px;
+            y: -1px;
+            width: 8px;
+            height: 3px;
+            background: Theme.bg-elevated;
+        }
+    }
+
+    if icon == "close" : Path {
+        width: parent.width;
+        height: parent.height;
+        commands: "M 4 4 L 12 12 M 12 4 L 4 12";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.6px;
+    }
+}
+
 // =============================================================================
 // Reusable widgets
 // =============================================================================
@@ -168,7 +301,7 @@ component Btn inherits Rectangle {
 }
 
 component IconBtn inherits Rectangle {
-    in property <string> glyph;
+    in property <string> icon;
     in property <length> size: 32px;
     callback clicked;
 
@@ -176,12 +309,11 @@ component IconBtn inherits Rectangle {
     height: size;
     border-radius: 6px;
     background: ta.has-hover ? Theme.surface-hover : transparent;
-    Text {
-        text: root.glyph;
-        color: Theme.text-secondary;
-        font-size: 14px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    VectorIcon {
+        icon: root.icon;
+        tint: Theme.text-secondary;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
     }
     ta := TouchArea { clicked => { root.clicked(); } }
 }
@@ -221,7 +353,7 @@ component Pill inherits Rectangle {
 
 component SidebarItem inherits Rectangle {
     in property <string> label;
-    in property <string> glyph;
+    in property <string> icon;
     in property <bool> selected;
     callback clicked;
 
@@ -243,13 +375,12 @@ component SidebarItem inherits Rectangle {
         padding-right: 10px;
         spacing: 10px;
         alignment: start;
-        Text {
-            text: root.glyph;
-            font-size: 13px;
-            color: selected ? Theme.text : Theme.text-secondary;
-            vertical-alignment: center;
+        VectorIcon {
+            icon: root.icon;
+            tint: selected ? Theme.text : Theme.text-secondary;
             width: 16px;
-            horizontal-alignment: center;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
         }
         Text {
             text: root.label;
@@ -489,19 +620,19 @@ export component MainWindow inherits Window {
 
                 SidebarItem {
                     label: "Tasks";
-                    glyph: "▸";
+                    icon: "tasks";
                     selected: current-page == 0;
                     clicked => { current-page = 0; }
                 }
                 SidebarItem {
                     label: "Providers";
-                    glyph: "◇";
+                    icon: "providers";
                     selected: current-page == 1;
                     clicked => { current-page = 1; }
                 }
                 SidebarItem {
                     label: "Settings";
-                    glyph: "⚙";
+                    icon: "settings";
                     selected: current-page == 2;
                     clicked => { current-page = 2; }
                 }
@@ -546,7 +677,7 @@ export component MainWindow inherits Window {
                                     horizontal-stretch: 1;
                                 }
                                 IconBtn {
-                                    glyph: "↻";
+                                    icon: "refresh";
                                     clicked => { prefill-from-task(h.id); }
                                     y: (parent.height - self.height) / 2;
                                 }
@@ -605,7 +736,7 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                         }
                         IconBtn {
-                            glyph: "≡";
+                            icon: "menu";
                             size: 40px;
                             clicked => { mobile-drawer-open = !mobile-drawer-open; }
                             y: (parent.height - self.height) / 2;
@@ -737,7 +868,7 @@ export component MainWindow inherits Window {
                                         placeholder-text: "/path/to/repo";
                                         horizontal-stretch: 1;
                                     }
-                                    IconBtn { glyph: "▭"; clicked => { pick-workspace(); } }
+                                    IconBtn { icon: "folder"; clicked => { pick-workspace(); } }
                                 }
                             }
 
@@ -1324,7 +1455,7 @@ export component MainWindow inherits Window {
                                                 horizontal-stretch: 1;
                                             }
                                             IconBtn {
-                                                glyph: "↻";
+                                                icon: "refresh";
                                                 size: 36px;
                                                 clicked => { prefill-from-task(h.id); }
                                                 y: (parent.height - self.height) / 2;
@@ -1388,7 +1519,7 @@ export component MainWindow inherits Window {
                                                 placeholder-text: "/path/to/repo";
                                                 horizontal-stretch: 1;
                                             }
-                                            IconBtn { glyph: "▭"; size: 36px; clicked => { pick-workspace(); } }
+                                            IconBtn { icon: "folder"; size: 36px; clicked => { pick-workspace(); } }
                                         }
                                     }
                                     HorizontalLayout {
@@ -1914,7 +2045,7 @@ export component MainWindow inherits Window {
                                                 placeholder-text: "(empty = current dir)";
                                                 horizontal-stretch: 1;
                                             }
-                                            IconBtn { glyph: "▭"; clicked => { pick-default-workspace(); } }
+                                            IconBtn { icon: "folder"; clicked => { pick-default-workspace(); } }
                                         }
                                     }
                                     if !is-mobile : HorizontalLayout {
@@ -2152,7 +2283,7 @@ export component MainWindow inherits Window {
                         horizontal-stretch: 1;
                     }
                     IconBtn {
-                        glyph: "✕";
+                        icon: "close";
                         size: 36px;
                         clicked => { mobile-drawer-open = false; }
                     }
@@ -2190,7 +2321,7 @@ export component MainWindow inherits Window {
                                     horizontal-stretch: 1;
                                 }
                                 IconBtn {
-                                    glyph: "↻";
+                                    icon: "refresh";
                                     size: 36px;
                                     clicked => { prefill-from-task(h.id); mobile-drawer-open = false; }
                                     y: (parent.height - self.height) / 2;
@@ -2232,11 +2363,12 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding-top: 8px;
                     spacing: 2px;
-                    Text {
-                        text: "▸";
-                        color: current-page == 0 ? Theme.accent : Theme.text-muted;
-                        font-size: 18px;
-                        horizontal-alignment: center;
+                    VectorIcon {
+                        icon: "tasks";
+                        tint: current-page == 0 ? Theme.accent : Theme.text-muted;
+                        width: 18px;
+                        height: 18px;
+                        x: (parent.width - self.width) / 2;
                     }
                     Text {
                         text: "Tasks";
@@ -2255,11 +2387,12 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding-top: 8px;
                     spacing: 2px;
-                    Text {
-                        text: "◇";
-                        color: current-page == 1 ? Theme.accent : Theme.text-muted;
-                        font-size: 18px;
-                        horizontal-alignment: center;
+                    VectorIcon {
+                        icon: "providers";
+                        tint: current-page == 1 ? Theme.accent : Theme.text-muted;
+                        width: 18px;
+                        height: 18px;
+                        x: (parent.width - self.width) / 2;
                     }
                     Text {
                         text: "Providers";
@@ -2278,11 +2411,12 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding-top: 8px;
                     spacing: 2px;
-                    Text {
-                        text: "⚙";
-                        color: current-page == 2 ? Theme.accent : Theme.text-muted;
-                        font-size: 18px;
-                        horizontal-alignment: center;
+                    VectorIcon {
+                        icon: "settings";
+                        tint: current-page == 2 ? Theme.accent : Theme.text-muted;
+                        width: 18px;
+                        height: 18px;
+                        x: (parent.width - self.width) / 2;
                     }
                     Text {
                         text: "Settings";
