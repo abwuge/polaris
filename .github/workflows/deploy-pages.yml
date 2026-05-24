@@ -21,17 +21,19 @@ jobs:
 
       - name: install rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
 
       - name: cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: setup node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/polaris-app/package-lock.json
+
       - name: install web build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y binaryen brotli
-          curl -sSfL https://rustwasm.github.io/wasm-pack/installer/init.sh | sh
+        run: sudo apt-get update && sudo apt-get install -y brotli
 
       - name: build web bundle
         run: ./scripts/build-web.sh

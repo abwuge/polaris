@@ -1,53 +1,63 @@
 #!/usr/bin/env bash
-# Build the Polaris web client as a self-contained static bundle.
-#
-# Output: crates/polaris-web/web/  — a directory you can drop on any
-# static host (GitHub Pages, S3, nginx, `python -m http.server`, …).
-# All paths inside index.html are relative, so subdirectory hosting
-# (e.g. user.github.io/polaris/) works without configuration.
-#
-# Pre-compressed .br/.gz files are emitted next to the originals; hosts
-# that honor Accept-Encoding will serve them at zero CPU cost. Hosts
-# that don't will simply serve the originals.
+# Build the Polaris TypeScript DOM client as a self-contained static bundle.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+APP_DIR=web/polaris-app
 WEB_DIR=crates/polaris-web/web
-PKG_DIR=$WEB_DIR/pkg
 
-WASM_PACK_ARGS=(build --target web --release --out-dir web/pkg)
-if command -v wasm-opt >/dev/null 2>&1; then
-  WASM_OPT_VERSION="$(wasm-opt --version | awk '{print $NF}')"
-  # Binaryen 108 can mis-export wasm-bindgen's externref table while still exiting successfully.
-  if [[ "$WASM_OPT_VERSION" =~ ^[0-9]+$ ]] && (( WASM_OPT_VERSION < 129 )); then
-    echo "   wasm-opt $WASM_OPT_VERSION is too old for this wasm-bindgen output; skipping wasm-opt"
-    WASM_PACK_ARGS+=(--no-opt)
-  fi
-else
-  echo "   wasm-opt not installed; skipping wasm-opt"
-  WASM_PACK_ARGS+=(--no-opt)
-fi
+echo "=> install frontend dependencies"
+npm ci --prefix "$APP_DIR"
 
-echo "=> wasm-pack ${WASM_PACK_ARGS[*]}"
-(cd crates/polaris-web && wasm-pack "${WASM_PACK_ARGS[@]}")
+echo "=> generate protocol bindings"
+cargo run -p polaris-protocol --bin generate-ts
 
-echo "=> verify wasm"
-node scripts/verify-web-wasm.mjs "$PKG_DIR/polaris_web_bg.wasm"
+echo "=> typecheck frontend"
+npm run --prefix "$APP_DIR" check
+
+echo "=> build frontend"
+npm run --prefix "$APP_DIR" build
+
+echo "=> publish static bundle"
+rm -rf "$WEB_DIR"
+mkdir -p "$WEB_DIR"
+cp -R "$APP_DIR/dist/." "$WEB_DIR/"
+cat > "$WEB_DIR/_headers" <<'EOF'
+/
+  Content-Type: text/html; charset=utf-8
+
+/index.html
+  Content-Type: text/html; charset=utf-8
+  Cache-Control: public, max-age=600
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/*.gz
+  Cache-Control: public, max-age=31536000, immutable
+
+/*.br
+  Cache-Control: public, max-age=31536000, immutable
+
+/*
+  Cache-Control: public, max-age=600
+EOF
 
 echo "=> precompress"
-for f in "$PKG_DIR"/polaris_web_bg.wasm "$PKG_DIR"/polaris_web.js "$WEB_DIR"/index.html; do
-  [ -f "$f" ] || continue
+while IFS= read -r -d '' f; do
   gzip -9 -k -f "$f"
   if command -v brotli >/dev/null 2>&1; then
     brotli -q 11 -k -f "$f"
   else
     echo "   (brotli not installed, skipping .br for $f)"
   fi
-done
+done < <(find "$WEB_DIR" -type f \( -name '*.html' -o -name '*.js' -o -name '*.css' \) -print0)
 
 echo "=> sizes"
-ls -lh "$PKG_DIR"/polaris_web_bg.wasm* "$PKG_DIR"/polaris_web.js* "$WEB_DIR"/index.html* 2>/dev/null \
+find "$WEB_DIR" -maxdepth 2 -type f \( -name '*.html' -o -name '*.js' -o -name '*.css' -o -name '*.gz' -o -name '*.br' \) -print \
+  | sort \
+  | xargs ls -lh \
   | awk '{print "   "$5"\t"$NF}'
 
 cat <<EOF
@@ -57,7 +67,4 @@ done. Static bundle in $WEB_DIR/.
 To host locally for testing:
   python3 -m http.server --directory $WEB_DIR 5173
   open http://localhost:5173
-
-To deploy: copy $WEB_DIR/ to any static host. The server URL + token
-is supplied by the user on the login page.
 EOF
