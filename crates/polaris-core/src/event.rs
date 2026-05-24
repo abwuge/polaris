@@ -8,9 +8,7 @@ use uuid::Uuid;
 /// Single source of truth for ordering. Decisions reference a specific
 /// `EventSeq`; if the live stream has advanced beyond it the decision is
 /// stale and must be re-evaluated rather than applied blindly.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[serde(transparent)]
 pub struct EventSeq(pub u64);
 

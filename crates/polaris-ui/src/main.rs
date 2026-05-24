@@ -12,7 +12,8 @@ use tracing_subscriber::EnvFilter;
 use wry::http::{header, Request, Response, StatusCode};
 use wry::WebViewBuilder;
 
-static WEB_ASSETS: include_dir::Dir<'_> = include_dir::include_dir!("$CARGO_MANIFEST_DIR/../polaris-web/web");
+static WEB_ASSETS: include_dir::Dir<'_> =
+    include_dir::include_dir!("$CARGO_MANIFEST_DIR/../polaris-web/web");
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
