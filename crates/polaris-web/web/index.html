@@ -540,19 +540,86 @@
       const pct = total ? Math.min(100, (loaded / total) * 100) : 0;
       fill.style.width = pct.toFixed(1) + "%";
       const mb = (n) => (n / (1024 * 1024)).toFixed(1);
-      label.textContent = `${mb(loaded)} MB`;
+      label.textContent = `${mb(total ? Math.min(loaded, total) : loaded)} MB`;
+    }
+
+    function assetVersion() {
+      return document.lastModified || "dev";
     }
 
     function assetUrl(path) {
       const url = new URL(path, document.baseURI);
-      url.searchParams.set("v", document.lastModified || "dev");
+      url.searchParams.set("v", assetVersion());
       return url.href;
     }
 
-    async function fetchWasmBytes() {
-      const resp = await fetch(assetUrl("./pkg/polaris_web_bg.wasm"), { cache: "no-cache" });
+    function supportsDecompression(format) {
+      if (typeof DecompressionStream !== "function") return false;
+      try {
+        new DecompressionStream(format);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function openAssetDb() {
+      return new Promise((resolve, reject) => {
+        if (!("indexedDB" in window)) {
+          resolve(null);
+          return;
+        }
+        const req = indexedDB.open("polaris.web.assets", 1);
+        req.onupgradeneeded = () => {
+          req.result.createObjectStore("assets");
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function readCachedWasm() {
+      try {
+        const db = await openAssetDb();
+        if (!db) return null;
+        const key = "polaris_web_bg.wasm:" + assetVersion();
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction("assets", "readonly");
+          const req = tx.objectStore("assets").get(key);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => reject(req.error);
+        });
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function writeCachedWasm(bytes) {
+      try {
+        const db = await openAssetDb();
+        if (!db) return;
+        const key = "polaris_web_bg.wasm:" + assetVersion();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction("assets", "readwrite");
+          const store = tx.objectStore("assets");
+          store.clear();
+          store.put(bytes, key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      } catch (_) {
+        // HTTP cache is still available; IndexedDB is only a fast path.
+      }
+    }
+
+    async function readResponseBytes(resp) {
       if (!resp.ok) throw new Error("wasm fetch failed: " + resp.status);
       const total = Number(resp.headers.get("Content-Length")) || 0;
+      if (!resp.body) {
+        const buf = await resp.arrayBuffer();
+        setProgress(buf.byteLength, total);
+        return buf;
+      }
       const reader = resp.body.getReader();
       const chunks = [];
       let received = 0;
@@ -570,6 +637,55 @@
       }
       setProgress(received, total);
       return new Blob(chunks).arrayBuffer();
+    }
+
+    async function decompressBytes(bytes, format) {
+      label.textContent = "Decompressing…";
+      fill.classList.add("indeterminate");
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream(format));
+      return new Response(stream).arrayBuffer();
+    }
+
+    function rawWasmFirst() {
+      return location.hostname === "polaris.hxwu.top";
+    }
+
+    async function wasmSources() {
+      const raw = { url: assetUrl("./pkg/polaris_web_bg.wasm") };
+      const compressed = [];
+      if (supportsDecompression("br")) {
+        compressed.push({ url: assetUrl("./pkg/polaris_web_bg.wasm.br"), compression: "br" });
+      }
+      if (supportsDecompression("gzip")) {
+        compressed.push({ url: assetUrl("./pkg/polaris_web_bg.wasm.gz"), compression: "gzip" });
+      }
+      return rawWasmFirst() ? [raw, ...compressed] : [...compressed, raw];
+    }
+
+    async function fetchWasmBytes() {
+      const cached = await readCachedWasm();
+      if (cached) {
+        label.textContent = "Loading from cache…";
+        fill.classList.remove("indeterminate");
+        fill.style.width = "100%";
+        return cached;
+      }
+      let lastErr = null;
+      for (const source of await wasmSources()) {
+        try {
+          const resp = await fetch(source.url, { cache: "force-cache" });
+          const downloaded = await readResponseBytes(resp);
+          const bytes = source.compression
+            ? await decompressBytes(downloaded, source.compression)
+            : downloaded;
+          await writeCachedWasm(bytes);
+          return bytes;
+        } catch (err) {
+          lastErr = err;
+          console.warn("wasm source failed", source.url, err);
+        }
+      }
+      throw lastErr || new Error("wasm fetch failed");
     }
 
     async function connectTo(profile) {
