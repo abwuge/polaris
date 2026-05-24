@@ -17,8 +17,7 @@ automatically when these GitHub repository secrets are present:
 - `CLOUDFLARE_API_TOKEN`
 
 The Cloudflare token needs the permission described as "Grants write access to
-Cloudflare Pages". Without those secrets, the workflow still deploys GitHub
-Pages and skips Cloudflare.
+Cloudflare Pages". Without those secrets, the workflow fails before upload.
 
 The workflow first runs `wrangler pages project create polaris
 --production-branch main` and ignores the error if the project already exists,
@@ -70,10 +69,10 @@ so the output directory is discoverable by Cloudflare tooling.
 
 ## WASM Loading Behavior
 
-On Cloudflare Pages (`*.pages.dev`) and `polaris.hxwu.top`, the loader requests
+On Cloudflare Pages (`*.pages.dev`), the loader requests
 `pkg/polaris_web_bg.wasm` first and lets the host return Brotli/Gzip using
 `Content-Encoding`.
 
-On GitHub Pages, the loader still prefers `pkg/polaris_web_bg.wasm.gz` because
-GitHub Pages serves precompressed files as ordinary static files instead of
-transparent `Content-Encoding` variants.
+On static hosts that do not serve precompressed variants via
+`Content-Encoding`, the loader can still fall back to `pkg/polaris_web_bg.wasm.gz`
+and decompress it in the browser.
