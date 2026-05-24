@@ -1,0 +1,21 @@
+{
+  "name": "@polaris/app",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json"
+  },
+  "dependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.1.2",
+    "@lucide/svelte": "^1.16.0",
+    "svelte": "^5.55.9",
+    "vite": "^8.0.14"
+  },
+  "devDependencies": {
+    "svelte-check": "^4.4.8",
+    "typescript": "^6.0.3"
+  }
+}
