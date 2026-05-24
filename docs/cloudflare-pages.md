@@ -4,25 +4,54 @@ Polaris web is a static Slint/WASM bundle. Cloudflare Pages is a better fit
 than GitHub Pages for the hosted web client because Cloudflare can compress
 `application/wasm` responses at the edge.
 
-## Dashboard Import
+## Recommended Deploy
+
+Use GitHub Actions to build once with Cargo cache, then upload the finished
+static directory to Cloudflare Pages. This avoids Cloudflare's Git builder
+compiling the Rust/Slint dependency graph from a cold checkout.
+
+The existing `.github/workflows/deploy-pages.yml` workflow does this
+automatically when these GitHub repository secrets are present:
+
+- `CLOUDFLARE_ACCOUNT_ID`
+- `CLOUDFLARE_API_TOKEN`
+
+The Cloudflare token needs the permission described as "Grants write access to
+Cloudflare Pages". Without those secrets, the workflow still deploys GitHub
+Pages and skips Cloudflare.
+
+The workflow first runs `wrangler pages project create polaris
+--production-branch main` and ignores the error if the project already exists,
+then runs `wrangler pages deploy`.
+
+## Dashboard Git Build
+
+This path is supported, but it is slower because Cloudflare's build environment
+has to install Rust/wasm-pack and compile the Slint stack inside Cloudflare.
 
 Create a Pages project from this repository with:
 
 - Build command: `./scripts/build-web-cloudflare.sh`
 - Build output directory: `crates/polaris-web/web`
 - Root directory: repository root
+- Deploy command: leave empty, or `./scripts/deploy-web-cloudflare.sh` if the
+  dashboard requires an explicit deploy command
+
+Do not set the deploy command to `npx wrangler deploy`. That command deploys a
+Worker, not a Pages static site, and fails with "Missing entry-point to Worker
+script or to assets directory".
 
 The committed `crates/polaris-web/web/_headers` file sets long cache headers
 for the WASM/JS assets. The app itself stays static; users still enter the
 Polaris token on the login screen.
 
-## CLI Deploy
+## CLI Direct Upload
 
 After logging in with Wrangler:
 
 ```sh
 ./scripts/build-web.sh
-npx wrangler pages deploy crates/polaris-web/web --project-name polaris
+./scripts/deploy-web-cloudflare.sh
 ```
 
 For Cloudflare's own build environment, use `./scripts/build-web-cloudflare.sh`.
