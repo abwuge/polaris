@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub enum Protocol {
     Anthropic,
     OpenAi,
+    OpenAiCc,
     Gemini,
     Ollama,
     Xai,
@@ -22,6 +23,7 @@ impl Protocol {
         match self {
             Protocol::Anthropic => "anthropic",
             Protocol::OpenAi => "openai",
+            Protocol::OpenAiCc => "openai_cc",
             Protocol::Gemini => "gemini",
             Protocol::Ollama => "ollama",
             Protocol::Xai => "xai",
@@ -33,6 +35,7 @@ impl Protocol {
         Some(match s {
             "anthropic" => Protocol::Anthropic,
             "openai" => Protocol::OpenAi,
+            "openai_cc" => Protocol::OpenAiCc,
             "gemini" => Protocol::Gemini,
             "ollama" => Protocol::Ollama,
             "xai" => Protocol::Xai,
@@ -45,6 +48,7 @@ impl Protocol {
         &[
             Protocol::Anthropic,
             Protocol::OpenAi,
+            Protocol::OpenAiCc,
             Protocol::Gemini,
             Protocol::Ollama,
             Protocol::Xai,
@@ -112,5 +116,34 @@ impl AppSettings {
             default_checkpoint_every: 5,
             sandbox: SandboxSettings::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Protocol;
+
+    #[test]
+    fn parses_openai_protocol_variants() {
+        assert_eq!(Protocol::parse("openai"), Some(Protocol::OpenAi));
+        assert_eq!(Protocol::parse("openai_cc"), Some(Protocol::OpenAiCc));
+    }
+
+    #[test]
+    fn lists_openai_responses_before_chat_completions() {
+        let protocols = Protocol::all();
+
+        let openai = protocols
+            .iter()
+            .position(|p| *p == Protocol::OpenAi)
+            .expect("openai protocol should be listed");
+        let openai_cc = protocols
+            .iter()
+            .position(|p| *p == Protocol::OpenAiCc)
+            .expect("openai_cc protocol should be listed");
+
+        assert!(openai < openai_cc);
+        assert_eq!(Protocol::OpenAi.as_str(), "openai");
+        assert_eq!(Protocol::OpenAiCc.as_str(), "openai_cc");
     }
 }

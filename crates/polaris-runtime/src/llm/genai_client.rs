@@ -2,9 +2,9 @@
 //!
 //! Multiple [`ProviderProfile`]s can co-exist; each role picks one by id,
 //! and the matching `GenaiClient` is built lazily. Custom endpoints and
-//! API keys flow through `ServiceTargetResolver` so any OpenAI-compatible
-//! gateway, self-hosted Ollama, vLLM, llama.cpp, OpenRouter, etc. just
-//! works.
+//! API keys flow through `ServiceTargetResolver` so OpenAI Responses,
+//! OpenAI-compatible Chat Completions gateways, self-hosted Ollama, vLLM,
+//! llama.cpp, OpenRouter, etc. just work.
 
 use async_trait::async_trait;
 use genai::Client;
@@ -104,10 +104,11 @@ impl Default for GenaiClient {
     }
 }
 
-fn adapter_for(p: Protocol) -> AdapterKind {
+pub(crate) fn adapter_for(p: Protocol) -> AdapterKind {
     match p {
         Protocol::Anthropic => AdapterKind::Anthropic,
-        Protocol::OpenAi => AdapterKind::OpenAI,
+        Protocol::OpenAi => AdapterKind::OpenAIResp,
+        Protocol::OpenAiCc => AdapterKind::OpenAI,
         Protocol::Gemini => AdapterKind::Gemini,
         Protocol::Ollama => AdapterKind::Ollama,
         Protocol::Xai => AdapterKind::Xai,
@@ -162,5 +163,22 @@ fn message_to_genai(m: Message) -> ChatMessage {
     match m.role {
         Role::User => ChatMessage::user(m.content),
         Role::Assistant => ChatMessage::assistant(m.content),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adapter_for;
+    use crate::settings::Protocol;
+    use genai::adapter::AdapterKind;
+
+    #[test]
+    fn openai_protocol_uses_responses_api() {
+        assert_eq!(adapter_for(Protocol::OpenAi), AdapterKind::OpenAIResp);
+    }
+
+    #[test]
+    fn openai_cc_protocol_uses_chat_completions() {
+        assert_eq!(adapter_for(Protocol::OpenAiCc), AdapterKind::OpenAI);
     }
 }

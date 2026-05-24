@@ -370,7 +370,7 @@ export component MainWindow inherits Window {
         endpoint: "", default-model: "", api-key: ""
     };
     in property <[string]> protocol-list: [
-        "anthropic", "openai", "gemini", "ollama", "xai", "deepseek"
+        "anthropic", "openai", "openai_cc", "gemini", "ollama", "xai", "deepseek"
     ];
     in-out property <int> provider-selected-index: -1;
 
@@ -1674,7 +1674,7 @@ export component MainWindow inherits Window {
                                         HorizontalLayout {
                                             padding: 12px;
                                             Text {
-                                                text: "Tip · For OpenAI-compatible gateways pick protocol = openai and set endpoint to the gateway base URL.";
+                                                text: "Tip · openai uses OpenAI Responses. For OpenAI-compatible Chat Completions gateways, pick openai_cc and set endpoint to the gateway base URL.";
                                                 color: Theme.text-muted;
                                                 font-size: 11px;
                                                 wrap: word-wrap;
