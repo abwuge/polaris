@@ -50,6 +50,7 @@
     eventKindLabel,
     interventionLabel,
     protocolLabel,
+    serverErrorLabel,
     taskStatusLabel,
     zhCN as t
   } from "./lib/i18n";
@@ -321,7 +322,8 @@
         errorBanner = t.connection.authRejected(event.reason);
         return;
       case "err":
-        errorBanner = event.message;
+        banner = "";
+        errorBanner = serverErrorLabel(event.message);
         return;
       case "task_list":
         tasks = event.tasks;
@@ -357,6 +359,7 @@
         selectedTaskId = event.task_id;
         selectedBranch = event.branch;
         selectedStatus = "running";
+        errorBanner = "";
         banner = t.tasks.taskStarted(short(event.task_id));
         openTask(event.task_id);
         send({ type: "list_tasks" });
@@ -407,19 +410,31 @@
   }
 
   function startTask(): void {
-    if (!goal.trim()) {
+    submitTask(goal, "tasks");
+  }
+
+  function submitTask(goalText: string, source: "tasks" | "assistant"): void {
+    const nextGoal = goalText.trim();
+    if (!nextGoal) {
       errorBanner = t.tasks.goalRequired;
       return;
     }
+    errorBanner = "";
+    banner = "";
+    goal = nextGoal;
     send({
       type: "start_task",
-      goal: goal.trim(),
+      goal: nextGoal,
       dod: {
         criteria: lines(criteria),
         checks: lines(checks)
       },
-      workspace: workspace.trim()
+      workspace: workspace.trim() || settings.default_workspace.trim()
     });
+    if (source === "assistant") {
+      banner = t.company.guidanceAccepted;
+      view = "company";
+    }
   }
 
   function stopTask(): void {
@@ -434,21 +449,42 @@
     if (!note) {
       return;
     }
-    if (!connected || !selectedTaskId) {
+    errorBanner = "";
+    if (!connected) {
       goal = note;
       guidanceDraft = "";
       banner = t.company.guidanceDrafted;
       view = "tasks";
       return;
     }
+    if (!shouldSendGuidanceToRole()) {
+      guidanceDraft = "";
+      submitTask(note, "assistant");
+      return;
+    }
+    const taskId = selectedTaskId;
+    if (!taskId) {
+      return;
+    }
     send({
       type: "give_feedback",
-      task_id: selectedTaskId,
+      task_id: taskId,
       kind: `role:${selectedRole.id}`,
       note
     });
     guidanceDraft = "";
     banner = t.company.guidanceSent(selectedRole.title);
+  }
+
+  function shouldSendGuidanceToRole(): boolean {
+    return Boolean(connected && selectedTaskId && selectedStatus === "running");
+  }
+
+  function guidanceButtonText(): string {
+    if (!connected) {
+      return t.company.draftTask;
+    }
+    return shouldSendGuidanceToRole() ? t.company.send : t.company.submitToAssistant;
   }
 
   function openTask(taskId: TaskId): void {
@@ -655,22 +691,24 @@
     if (!providerId) {
       return current;
     }
+    const hasProvider = (id: string) => providerIds.includes(id);
+    const roleOrAssistant = (role: AppSettings["executor"]) =>
+      role.profile_id && hasProvider(role.profile_id) ? role : { ...role, profile_id: providerId };
     return {
       ...current,
-      executor: current.executor.profile_id ? current.executor : { ...current.executor, profile_id: providerId },
-      supervisor: current.supervisor.profile_id ? current.supervisor : { ...current.supervisor, profile_id: providerId },
-      qa: current.qa.profile_id ? current.qa : { ...current.qa, profile_id: providerId }
+      executor: roleOrAssistant(current.executor),
+      supervisor: roleOrAssistant(current.supervisor),
+      qa: roleOrAssistant(current.qa)
     };
   }
 
   function normalizeSettingsForSave(current: AppSettings): AppSettings {
-    const fallback = current.executor.profile_id || current.supervisor.profile_id || current.qa.profile_id || providers[0]?.profile.id || "";
-    return {
-      ...current,
-      executor: current.executor.profile_id ? current.executor : { ...current.executor, profile_id: fallback },
-      supervisor: current.supervisor.profile_id ? current.supervisor : { ...current.supervisor, profile_id: fallback },
-      qa: current.qa.profile_id ? current.qa : { ...current.qa, profile_id: fallback }
-    };
+    const ids = new Set(providerIds);
+    const fallback =
+      [current.executor.profile_id, current.supervisor.profile_id, current.qa.profile_id].find((id) => ids.has(id)) ??
+      providers[0]?.profile.id ??
+      "";
+    return ensureAssistantSettings(current, fallback);
   }
 
   function buildAgentRoles(): AgentRole[] {
@@ -1101,7 +1139,7 @@
                   <GitBranch size={14} /> {t.company.taskDetail}
                 </button>
                 <button class="primary" disabled={!guidanceDraft.trim()} type="button" onclick={sendGuidance}>
-                  <Send size={14} /> {connected && selectedTaskId ? t.company.send : t.company.draftTask}
+                  <Send size={14} /> {guidanceButtonText()}
                 </button>
               </div>
             </section>

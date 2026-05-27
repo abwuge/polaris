@@ -113,8 +113,10 @@ export const zhCN = {
     noOperations: "执行与遥测会在任务运行时出现。",
     selectTaskFirst: "请先选择或启动一个任务，再发送引导。",
     guidanceSent: (role: string) => `已发送给${role}。`,
+    submitToAssistant: "交给助理",
     draftTask: "整理为任务",
-    guidanceDrafted: "已交给助理整理为任务草稿。",
+    guidanceAccepted: "助理已接收需求，正在转交公司执行。",
+    guidanceDrafted: "已保存为任务草稿，请连接后运行。",
     waitingForSignals: "等待公司回传执行信号",
     waitingForReview: "保持灰态，等待质检报告",
     currentTaskStatus: (task: string, status: string) => `当前任务 ${task} / ${status}`,
@@ -340,6 +342,22 @@ export const zhCN = {
     }
   }
 } as const;
+
+export function serverErrorLabel(message: string): string {
+  const known: Record<string, string> = {
+    "Executor role not configured": "执行角色未配置，请先添加助理模型。",
+    "Supervisor role not configured": "监管角色未配置，请先添加助理模型。",
+    "QA role not configured": "质检角色未配置，请先添加助理模型。",
+    "no provider configured": "未找到模型配置，请先添加助理模型。",
+    "no model configured": "模型名为空，请在模型页填写模型名。"
+  };
+  for (const [needle, label] of Object.entries(known)) {
+    if (message.includes(needle)) {
+      return label;
+    }
+  }
+  return message;
+}
 
 export function connectionStateLabel(state: keyof typeof zhCN.statuses.connection): string {
   return zhCN.statuses.connection[state] ?? state;

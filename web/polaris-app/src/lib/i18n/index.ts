@@ -6,6 +6,7 @@ export {
   eventKindLabel,
   interventionLabel,
   protocolLabel,
+  serverErrorLabel,
   taskStatusLabel,
   zhCN
 } from "./zh-CN";

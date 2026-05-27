@@ -608,15 +608,7 @@ async fn build_role_client(
     role: &RoleSettings,
     fallback: Option<&ProviderProfile>,
 ) -> anyhow::Result<RoleClient> {
-    use anyhow::Context;
-    let profile = if role.profile_id.is_empty() {
-        fallback.cloned().context("no provider configured")?
-    } else {
-        store
-            .get_provider(&role.profile_id)
-            .await?
-            .with_context(|| format!("provider {} not found", role.profile_id))?
-    };
+    let profile = resolve_role_provider(store, role, fallback).await?;
     let model = if role.model_override.is_empty() {
         profile.default_model.clone()
     } else {
@@ -630,6 +622,25 @@ async fn build_role_client(
         client: std::sync::Arc::new(client),
         model: ModelId::new(model),
     })
+}
+
+async fn resolve_role_provider(
+    store: &Store,
+    role: &RoleSettings,
+    fallback: Option<&ProviderProfile>,
+) -> anyhow::Result<ProviderProfile> {
+    use anyhow::Context;
+    let profile = if role.profile_id.is_empty() {
+        fallback.cloned().context("no provider configured")?
+    } else {
+        match store.get_provider(&role.profile_id).await? {
+            Some(profile) => profile,
+            None => fallback
+                .cloned()
+                .with_context(|| format!("provider {} not found", role.profile_id))?,
+        }
+    };
+    Ok(profile)
 }
 
 fn locate_prompt_override() -> Option<std::path::PathBuf> {
@@ -651,4 +662,40 @@ fn locate_prompt_override() -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use polaris_runtime::settings::{Protocol, ProviderProfile, RoleSettings};
+
+    use super::resolve_role_provider;
+
+    #[tokio::test]
+    async fn role_provider_falls_back_when_bound_provider_is_missing() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let store = polaris_runtime::Store::open(dir.path().join("polaris.db"))
+            .await
+            .expect("open store");
+        let fallback = ProviderProfile {
+            id: "assistant".into(),
+            name: "Assistant".into(),
+            protocol: Protocol::OpenAiCc,
+            endpoint: "http://127.0.0.1:1/v1".into(),
+            default_model: "gpt-5".into(),
+        };
+        store.put_provider(&fallback).await.expect("save provider");
+
+        let profile = resolve_role_provider(
+            &store,
+            &RoleSettings {
+                profile_id: "deleted-provider".into(),
+                model_override: String::new(),
+            },
+            Some(&fallback),
+        )
+        .await
+        .expect("missing role provider should use fallback");
+
+        assert_eq!(profile.id, "assistant");
+    }
 }
