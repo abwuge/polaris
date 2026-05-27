@@ -1,19 +1,32 @@
 <script lang="ts">
   import {
     Activity,
+    Bot,
+    BrainCircuit,
+    BriefcaseBusiness,
+    Building2,
     Check,
     CircleAlert,
     Database,
     Folder,
+    GitBranch,
     KeyRound,
     LoaderCircle,
+    MessageSquare,
+    MessagesSquare,
+    Network,
     Plus,
     RefreshCw,
     Save,
+    Send,
     Settings,
+    ShieldCheck,
+    SlidersHorizontal,
     Sparkles,
     Square,
     Trash2,
+    UserCheck,
+    Workflow,
     X
   } from "@lucide/svelte";
   import { onMount } from "svelte";
@@ -27,6 +40,17 @@
     removeProfile,
     upsertProfile
   } from "./lib/profile";
+  import {
+    alertKindLabel,
+    connectionDetailLabel,
+    connectionStateLabel,
+    deviationLabel,
+    eventKindLabel,
+    interventionLabel,
+    protocolLabel,
+    taskStatusLabel,
+    zhCN as t
+  } from "./lib/i18n";
   import type {
     AppSettings,
     Command,
@@ -41,24 +65,45 @@
     TaskRow
   } from "./lib/protocol/generated";
 
-  type View = "tasks" | "providers" | "settings";
+  type View = "company" | "tasks" | "providers" | "settings";
   type ConnectionState = "idle" | "connecting" | "connected" | "failed";
+  type AgentRoleId =
+    | "assistant"
+    | "company"
+    | "goal_keeper"
+    | "quality_gate"
+    | "tech_director"
+    | "executor"
+    | "telemetry";
+  type AgentRole = {
+    id: AgentRoleId;
+    title: string;
+    handle: string;
+    layer: string;
+    status: string;
+    context: string;
+    work: string;
+    visible: boolean;
+    active: boolean;
+    skeleton?: boolean;
+    accent: "blue" | "green" | "amber" | "red" | "violet" | "gray";
+  };
 
   const protocolOptions = [
-    ["anthropic", "Anthropic"],
-    ["open_ai", "OpenAI Responses"],
-    ["open_ai_cc", "OpenAI Chat Completions"],
-    ["gemini", "Gemini"],
-    ["ollama", "Ollama"],
-    ["xai", "xAI"],
-    ["deep_seek", "DeepSeek"]
+    "anthropic",
+    "open_ai",
+    "open_ai_cc",
+    "gemini",
+    "ollama",
+    "xai",
+    "deep_seek"
   ] as const;
 
-  let view = $state<View>("tasks");
+  let view = $state<View>("company");
   let profiles = $state<ConnectionProfile[]>([]);
   let client = $state<PolarisClient | null>(null);
   let connectionState = $state<ConnectionState>("idle");
-  let connectionDetail = $state("Not connected");
+  let connectionDetail = $state<string>(t.connection.notConnected);
   let banner = $state("");
   let errorBanner = $state("");
 
@@ -87,17 +132,26 @@
   let criteria = $state("");
   let checks = $state("");
   let workspace = $state("");
+  let selectedRoleId = $state<AgentRoleId>("assistant");
+  let guidanceDraft = $state("");
 
   let providers = $state<ProviderListItem[]>([]);
   let selectedProviderId = $state("");
   let providerDraft = $state<ProviderDraft>(emptyProviderDraft());
 
   let settings = $state<AppSettings>(defaultSettings());
+  let advancedSettingsOpen = $state(false);
 
   const selectedTask = $derived(tasks.find((task) => task.id === selectedTaskId) ?? null);
   const connected = $derived(connectionState === "connected" && client !== null);
   const canStop = $derived(Boolean(selectedTaskId && selectedStatus === "running"));
   const providerIds = $derived(providers.map((item) => item.profile.id));
+  const agentRoles = $derived(buildAgentRoles());
+  const visibleAgentRoles = $derived(agentRoles.filter((role) => role.visible));
+  const selectedRole = $derived(agentRoles.find((role) => role.id === selectedRoleId) ?? agentRoles[0]);
+  const visibleOperationsRoles = $derived(
+    visibleAgentRoles.filter((role) => role.id === "executor" || role.id === "telemetry")
+  );
 
   onMount(() => {
     profiles = readProfiles();
@@ -111,18 +165,18 @@
     errorBanner = "";
     pendingProfile = null;
     if (!profileToken.trim()) {
-      errorBanner = "Token is required.";
+      errorBanner = t.connection.tokenRequired;
       return;
     }
 
     const profile = createProfile(profileLabel.trim(), profileUrl.trim(), profileToken.trim());
     if (!connectAnyway) {
       try {
-        connectionDetail = profile.info ? "Probing server..." : "Using Polaris root...";
+        connectionDetail = profile.info ? t.connection.probing : t.connection.usingRoot;
         await probeProfile(profile);
       } catch (error) {
         pendingProfile = profile;
-        errorBanner = `Probe failed: ${messageOf(error)}`;
+        errorBanner = t.connection.probeFailed(messageOf(error, true));
         return;
       }
     }
@@ -139,7 +193,7 @@
     client?.close();
     client = null;
     connectionState = "connecting";
-    connectionDetail = `Connecting to ${profile.label}...`;
+    connectionDetail = t.connection.connectingTo(profile.label);
 
     try {
       const next = await PolarisClient.connect({
@@ -151,21 +205,21 @@
         onClose: (reason) => {
           if (connectionState !== "failed") {
             connectionState = "failed";
-            connectionDetail = reason;
+            connectionDetail = connectionDetailLabel(reason);
           }
         },
         onStatus: (_stage, detail) => {
-          connectionDetail = detail;
+          connectionDetail = connectionDetailLabel(detail);
         }
       });
       client = next;
       connectionState = "connected";
-      connectionDetail = profile.transport === "webrtc-direct" ? "Direct data channel open" : "WebSocket open";
+      connectionDetail = profile.transport === "webrtc-direct" ? t.connection.directOpen : t.connection.websocketOpen;
       bootstrap();
     } catch (error) {
       connectionState = "failed";
-      connectionDetail = messageOf(error);
-      errorBanner = `Connect failed: ${messageOf(error)}`;
+      connectionDetail = messageOf(error, true);
+      errorBanner = t.connection.connectFailed(messageOf(error, true));
     }
   }
 
@@ -178,13 +232,13 @@
 
   function send(command: Command): void {
     if (!client) {
-      errorBanner = "Not connected.";
+      errorBanner = t.connection.notConnected;
       return;
     }
     try {
       client.send(command);
     } catch (error) {
-      errorBanner = messageOf(error);
+      errorBanner = messageOf(error, true);
     }
   }
 
@@ -196,7 +250,7 @@
         return;
       case "hello_rejected":
         connectionState = "failed";
-        errorBanner = `Auth rejected: ${event.reason}`;
+        errorBanner = t.connection.authRejected(event.reason);
         return;
       case "err":
         errorBanner = event.message;
@@ -212,6 +266,7 @@
         if (!selectedProviderId && event.providers[0]) {
           selectProvider(event.providers[0].profile.id);
         }
+        applyAssistantDefaults(event.providers);
         return;
       case "settings":
         settings = event.settings;
@@ -234,7 +289,7 @@
         selectedTaskId = event.task_id;
         selectedBranch = event.branch;
         selectedStatus = "running";
-        banner = `Task started: ${short(event.task_id)}`;
+        banner = t.tasks.taskStarted(short(event.task_id));
         openTask(event.task_id);
         send({ type: "list_tasks" });
         return;
@@ -265,8 +320,8 @@
       case "alert":
         banner =
           event.kind === "task_completed"
-            ? `Task completed: ${String(readPayload(event.payload, "status") ?? "finished")}`
-            : `Alert: ${event.kind}`;
+            ? t.tasks.taskCompleted(taskStatusLabel(String(readPayload(event.payload, "status") ?? "finished")))
+            : t.tasks.alert(alertKindLabel(event.kind));
         send({ type: "list_tasks" });
         return;
       case "alert_resolved":
@@ -285,7 +340,7 @@
 
   function startTask(): void {
     if (!goal.trim()) {
-      errorBanner = "Goal cannot be empty.";
+      errorBanner = t.tasks.goalRequired;
       return;
     }
     send({
@@ -304,6 +359,25 @@
       return;
     }
     send({ type: "stop_task", task_id: selectedTaskId });
+  }
+
+  function sendGuidance(): void {
+    if (!selectedTaskId) {
+      errorBanner = t.company.selectTaskFirst;
+      return;
+    }
+    const note = guidanceDraft.trim();
+    if (!note) {
+      return;
+    }
+    send({
+      type: "give_feedback",
+      task_id: selectedTaskId,
+      kind: `role:${selectedRole.id}`,
+      note
+    });
+    guidanceDraft = "";
+    banner = t.company.guidanceSent(selectedRole.title);
   }
 
   function openTask(taskId: TaskId): void {
@@ -336,7 +410,15 @@
 
   function saveProvider(): void {
     if (!providerDraft.name.trim()) {
-      errorBanner = "Provider name is required.";
+      errorBanner = t.providers.providerNameRequired;
+      return;
+    }
+    if (!providerDraft.endpoint.trim()) {
+      errorBanner = t.providers.endpointRequired;
+      return;
+    }
+    if (!providerDraft.default_model.trim()) {
+      errorBanner = t.providers.modelRequired;
       return;
     }
     const id = providerDraft.id || slug(providerDraft.name);
@@ -351,6 +433,9 @@
     if (providerDraft.api_key.trim()) {
       send({ type: "set_api_key", provider_id: id, key: providerDraft.api_key.trim() });
     }
+    settings = ensureAssistantSettings(settings, id);
+    send({ type: "save_settings", ...settings });
+    banner = t.providers.saved;
   }
 
   function deleteProvider(): void {
@@ -365,8 +450,14 @@
   function saveSettings(): void {
     send({
       type: "save_settings",
-      ...settings
+      ...normalizeSettingsForSave(settings)
     });
+  }
+
+  function saveAssistantSettings(): void {
+    settings = normalizeSettingsForSave(settings);
+    saveSettings();
+    banner = t.settings.saved;
   }
 
   function removeSavedProfile(id: string): void {
@@ -384,20 +475,7 @@
   }
 
   function eventKind(event: EventKind): string {
-    switch (event.type) {
-      case "tool_call":
-        return "tool";
-      case "self_report":
-        return "report";
-      case "anomaly_signal":
-        return "anomaly";
-      case "intervention_applied":
-        return "intervention";
-      case "checkpoint_created":
-        return "checkpoint";
-      case "executor_exited":
-        return "exit";
-    }
+    return eventKindLabel(event.type);
   }
 
   function eventSummary(event: Event): string {
@@ -412,11 +490,169 @@
       case "anomaly_signal":
         return `${kind.rule}: ${truncate(kind.details, 120)}`;
       case "intervention_applied":
-        return `decision ${kind.decision_id}`;
+        return t.tasks.decision(kind.decision_id);
       case "checkpoint_created":
-        return `checkpoint ${kind.checkpoint_id}`;
+        return t.tasks.checkpoint(kind.checkpoint_id);
       case "executor_exited":
-        return `exit=${kind.exit_code} ${kind.reason}`;
+        return t.tasks.exitCode(kind.exit_code, kind.reason);
+    }
+  }
+
+  function applyAssistantDefaults(items: ProviderListItem[]): void {
+    if (!settings.executor.profile_id && !settings.supervisor.profile_id && !settings.qa.profile_id && items[0]) {
+      settings = ensureAssistantSettings(settings, items[0].profile.id);
+    }
+  }
+
+  function ensureAssistantSettings(current: AppSettings, providerId: string): AppSettings {
+    if (!providerId) {
+      return current;
+    }
+    return {
+      ...current,
+      executor: current.executor.profile_id ? current.executor : { ...current.executor, profile_id: providerId },
+      supervisor: current.supervisor.profile_id ? current.supervisor : { ...current.supervisor, profile_id: providerId },
+      qa: current.qa.profile_id ? current.qa : { ...current.qa, profile_id: providerId }
+    };
+  }
+
+  function normalizeSettingsForSave(current: AppSettings): AppSettings {
+    const fallback = current.executor.profile_id || current.supervisor.profile_id || current.qa.profile_id || providers[0]?.profile.id || "";
+    return {
+      ...current,
+      executor: current.executor.profile_id ? current.executor : { ...current.executor, profile_id: fallback },
+      supervisor: current.supervisor.profile_id ? current.supervisor : { ...current.supervisor, profile_id: fallback },
+      qa: current.qa.profile_id ? current.qa : { ...current.qa, profile_id: fallback }
+    };
+  }
+
+  function buildAgentRoles(): AgentRole[] {
+    const hasTask = Boolean(selectedTaskId);
+    const running = selectedStatus === "running";
+    const hasEvents = events.length > 0;
+    const hasDecisions = decisions.length > 0;
+    const hasInstruction = decisions.some((decision) => Boolean(decision.instruction));
+    const latestEvent = events.at(-1);
+    const latestDecision = decisions.at(-1);
+    const eventWork = latestEvent ? eventSummary(latestEvent) : t.company.waitingForSignals;
+    const decisionWork = latestDecision
+      ? `${deviationLabel(latestDecision.deviation)} / ${interventionLabel(latestDecision.level)}: ${truncate(latestDecision.rationale, 120)}`
+      : t.company.waitingForReview;
+
+    return [
+      {
+        id: "assistant",
+        title: t.roles.assistant.title,
+        handle: t.roles.assistant.handle,
+        layer: t.roles.assistant.layer,
+        status: connected ? t.roles.assistant.statuses.active : t.roles.assistant.statuses.offlineReady,
+        context: selectedGoal || goal || t.roles.assistant.context,
+        work: running ? t.roles.assistant.workRunning : t.roles.assistant.workIdle,
+        visible: true,
+        active: true,
+        accent: "blue"
+      },
+      {
+        id: "company",
+        title: t.roles.company.title,
+        handle: t.roles.company.handle,
+        layer: t.roles.company.layer,
+        status: running ? t.roles.company.statuses.engaged : t.roles.company.statuses.standingBy,
+        context: t.roles.company.context,
+        work: hasTask ? t.company.currentTaskStatus(short(selectedTaskId ?? ""), taskStatusLabel(selectedStatus)) : t.roles.company.workIdle,
+        visible: true,
+        active: running,
+        skeleton: !running,
+        accent: "gray"
+      },
+      {
+        id: "goal_keeper",
+        title: t.roles.goalKeeper.title,
+        handle: t.roles.goalKeeper.handle,
+        layer: t.roles.goalKeeper.layer,
+        status: hasDecisions ? t.roles.goalKeeper.statuses.reviewed : t.roles.goalKeeper.statuses.idle,
+        context: selectedGoal || t.roles.goalKeeper.context,
+        work: hasDecisions ? decisionWork : t.roles.goalKeeper.workIdle,
+        visible: true,
+        active: hasDecisions,
+        skeleton: !hasDecisions,
+        accent: "amber"
+      },
+      {
+        id: "quality_gate",
+        title: t.roles.qualityGate.title,
+        handle: t.roles.qualityGate.handle,
+        layer: t.roles.qualityGate.layer,
+        status: hasDecisions
+          ? t.roles.qualityGate.statuses.reported
+          : running
+            ? t.roles.qualityGate.statuses.watching
+            : t.roles.qualityGate.statuses.idle,
+        context: t.roles.qualityGate.context,
+        work: hasDecisions ? decisionWork : running ? t.roles.qualityGate.workWatching : t.roles.qualityGate.workIdle,
+        visible: true,
+        active: hasDecisions || running,
+        skeleton: !hasDecisions && !running,
+        accent: "green"
+      },
+      {
+        id: "tech_director",
+        title: t.roles.techDirector.title,
+        handle: t.roles.techDirector.handle,
+        layer: t.roles.techDirector.layer,
+        status: hasInstruction ? t.roles.techDirector.statuses.directing : t.roles.techDirector.statuses.idle,
+        context: t.roles.techDirector.context,
+        work: hasInstruction ? latestDecision?.instruction ?? t.roles.techDirector.workDirecting : t.roles.techDirector.workIdle,
+        visible: true,
+        active: hasInstruction,
+        skeleton: !hasInstruction,
+        accent: "violet"
+      },
+      {
+        id: "executor",
+        title: t.roles.executor.title,
+        handle: t.roles.executor.handle,
+        layer: t.roles.executor.layer,
+        status: running ? t.roles.executor.statuses.running : hasTask ? taskStatusLabel(selectedStatus) : t.roles.executor.statuses.hidden,
+        context: selectedGoal || t.roles.executor.context,
+        work: hasEvents ? eventWork : running ? t.roles.executor.workRunning : t.roles.executor.workIdle,
+        visible: running || hasEvents,
+        active: running,
+        accent: "blue"
+      },
+      {
+        id: "telemetry",
+        title: t.roles.telemetry.title,
+        handle: t.roles.telemetry.handle,
+        layer: t.roles.telemetry.layer,
+        status: hasEvents
+          ? t.roles.telemetry.statuses.streaming
+          : running
+            ? t.roles.telemetry.statuses.armed
+            : t.roles.telemetry.statuses.hidden,
+        context: t.roles.telemetry.context,
+        work: hasEvents
+          ? t.company.telemetrySummary(events.length, latestEvent ? eventKind(latestEvent.kind) : t.common.none)
+          : running
+            ? t.roles.telemetry.workArmed
+            : t.roles.telemetry.workIdle,
+        visible: running || hasEvents,
+        active: running || hasEvents,
+        accent: "red"
+      }
+    ];
+  }
+
+  function titleForView(next: View): string {
+    switch (next) {
+      case "company":
+        return t.nav.company;
+      case "tasks":
+        return t.nav.tasks;
+      case "providers":
+        return t.nav.providers;
+      case "settings":
+        return t.nav.settings;
     }
   }
 
@@ -464,8 +700,9 @@
     return value.length > max ? `${value.slice(0, max)}...` : value;
   }
 
-  function messageOf(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
+  function messageOf(error: unknown, localize = false): string {
+    const message = error instanceof Error ? error.message : String(error);
+    return localize ? connectionDetailLabel(message) : message;
   }
 
   function readPayload(payload: unknown, key: string): unknown {
@@ -485,35 +722,38 @@
 </script>
 
 <svelte:head>
-  <title>Polaris</title>
+  <title>{t.app.title}</title>
 </svelte:head>
 
 <main class="shell">
-  <aside class="sidebar" aria-label="Primary">
+  <aside class="sidebar" aria-label={t.nav.main}>
     <div class="brand">
       <div class="mark"><Sparkles size={17} strokeWidth={1.8} /></div>
       <div>
-        <div class="name">Polaris</div>
-        <div class="sub">目标守护控制台</div>
+        <div class="name">{t.app.title}</div>
+        <div class="sub">{t.app.subtitle}</div>
       </div>
     </div>
 
     <nav>
+      <button class:active={view === "company"} type="button" onclick={() => (view = "company")}>
+        <Building2 size={16} /> {t.nav.company}
+      </button>
       <button class:active={view === "tasks"} type="button" onclick={() => (view = "tasks")}>
-        <Activity size={16} /> Tasks
+        <Activity size={16} /> {t.nav.tasks}
       </button>
       <button class:active={view === "providers"} type="button" onclick={() => (view = "providers")}>
-        <Database size={16} /> Providers
+        <Database size={16} /> {t.nav.providers}
       </button>
       <button class:active={view === "settings"} type="button" onclick={() => (view = "settings")}>
-        <Settings size={16} /> Settings
+        <Settings size={16} /> {t.nav.settings}
       </button>
     </nav>
 
     <section class="connection">
       <div class="section-title">
-        <span>Connection</span>
-        <button class="icon" title="Refresh" type="button" onclick={() => (profiles = readProfiles())}>
+        <span>{t.connection.title}</span>
+        <button class="icon" title={t.common.refresh} type="button" onclick={() => (profiles = readProfiles())}>
           <RefreshCw size={14} />
         </button>
       </div>
@@ -528,7 +768,7 @@
         {:else}
           <Square size={12} />
         {/if}
-        <span>{connectionState}</span>
+        <span>{connectionStateLabel(connectionState)}</span>
       </div>
       <p>{connectionDetail}</p>
 
@@ -539,17 +779,17 @@
               <strong>{profile.label}</strong>
               <span>{profile.url}</span>
             </button>
-            <button class="icon" title="Remove profile" type="button" onclick={() => removeSavedProfile(profile.id)}>
+            <button class="icon" title={t.connection.removeProfile} type="button" onclick={() => removeSavedProfile(profile.id)}>
               <X size={14} />
             </button>
           </div>
         {:else}
-          <div class="empty">No saved servers.</div>
+          <div class="empty">{t.connection.noSavedServers}</div>
         {/each}
       </div>
 
       <button class="secondary full" type="button" onclick={() => (addOpen = true)}>
-        <Plus size={14} /> Add server
+        <Plus size={14} /> {t.common.addServer}
       </button>
     </section>
   </aside>
@@ -557,14 +797,15 @@
   <section class="workspace">
     <header class="topbar">
       <div>
-        <p class="eyebrow">Polaris</p>
-        <h1>{view === "tasks" ? "Tasks" : view === "providers" ? "Providers" : "Settings"}</h1>
+        <p class="eyebrow">{t.app.eyebrow}</p>
+        <h1>{titleForView(view)}</h1>
       </div>
       <div class="top-actions">
+        <span class="pill assistant-pill"><Bot size={14} /> {t.common.assistantFirst}</span>
         {#if connected}
-          <span class="pill ok"><Check size={14} /> Connected</span>
+          <span class="pill ok"><Check size={14} /> {connectionStateLabel("connected")}</span>
         {:else}
-          <span class="pill"><CircleAlert size={14} /> Offline</span>
+          <span class="pill"><CircleAlert size={14} /> {t.common.offline}</span>
         {/if}
       </div>
     </header>
@@ -576,42 +817,196 @@
       <div class="banner error">{errorBanner}</div>
     {/if}
 
-    {#if view === "tasks"}
+    {#if view === "company"}
+      <section class="company-layout">
+        <section class="panel company-map-panel">
+          <div class="panel-head">
+            <div>
+              <h2>{t.company.title}</h2>
+              <p>{t.company.subtitle}</p>
+            </div>
+            <span class="signal-chip"><Sparkles size={14} /> {t.company.lightFlow}</span>
+          </div>
+
+          <div class="agent-map" aria-label={t.company.topologyLabel}>
+            <div class:active={agentRoles[0]?.active} class="org-line line-assistant-company"></div>
+            <div class:active={agentRoles[1]?.active} class="org-line line-company-spine"></div>
+            <div class:active={agentRoles.some((role) => role.id === "executor" && role.visible)} class="org-line line-ops"></div>
+            <div class="map-glow"></div>
+            <div class="map-grid"></div>
+
+            {#each visibleAgentRoles as role}
+              <button
+                class={`agent-node node-${role.id} accent-${role.accent}`}
+                class:active={role.active}
+                class:selected={role.id === selectedRoleId}
+                class:skeleton={role.skeleton}
+                type="button"
+                onclick={() => (selectedRoleId = role.id)}
+              >
+                <span class="node-icon">
+                  {#if role.id === "assistant"}
+                    <Bot size={19} />
+                  {:else if role.id === "company"}
+                    <Building2 size={19} />
+                  {:else if role.id === "goal_keeper"}
+                    <UserCheck size={19} />
+                  {:else if role.id === "quality_gate"}
+                    <ShieldCheck size={19} />
+                  {:else if role.id === "tech_director"}
+                    <BrainCircuit size={19} />
+                  {:else if role.id === "executor"}
+                    <BriefcaseBusiness size={19} />
+                  {:else}
+                    <Network size={19} />
+                  {/if}
+                </span>
+                <span class="node-copy">
+                  <strong>{role.title}</strong>
+                  <small>{role.handle}</small>
+                </span>
+                <span class="node-state">{role.status}</span>
+              </button>
+            {/each}
+          </div>
+        </section>
+
+        <section class="panel role-inspector">
+          <div class="panel-head">
+            <div>
+              <h2>{selectedRole.title}</h2>
+              <p>{selectedRole.handle} · {selectedRole.layer}</p>
+            </div>
+            <span class={`role-status accent-${selectedRole.accent}`}>{selectedRole.status}</span>
+          </div>
+
+          <div class="inspector-body">
+            <div class="inspector-metrics">
+              <div>
+                <span>{t.company.task}</span>
+                <strong>{selectedTaskId ? short(selectedTaskId) : t.common.none}</strong>
+              </div>
+              <div>
+                <span>{t.company.status}</span>
+                <strong>{selectedStatus ? taskStatusLabel(selectedStatus) : t.roles.goalKeeper.statuses.idle}</strong>
+              </div>
+              <div>
+                <span>{t.company.events}</span>
+                <strong>{events.length}</strong>
+              </div>
+            </div>
+
+            <section class="role-section">
+              <h3><MessagesSquare size={13} /> {t.company.context}</h3>
+              <p>{selectedRole.context}</p>
+            </section>
+
+            <section class="role-section">
+              <h3><Workflow size={13} /> {t.company.currentWork}</h3>
+              <p>{selectedRole.work}</p>
+            </section>
+
+            <section class="role-section guidance-box">
+              <h3><MessageSquare size={13} /> {t.company.guidance}</h3>
+              <textarea
+                bind:value={guidanceDraft}
+                rows="4"
+                placeholder={t.company.guidancePlaceholder}
+              ></textarea>
+              <div class="guidance-actions">
+                <button class="secondary" type="button" onclick={() => (view = "tasks")}>
+                  <GitBranch size={14} /> {t.company.taskDetail}
+                </button>
+                <button class="primary" disabled={!connected || !selectedTaskId || !guidanceDraft.trim()} type="button" onclick={sendGuidance}>
+                  <Send size={14} /> {t.company.send}
+                </button>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <section class="panel company-feed">
+          <div class="panel-head">
+            <div>
+              <h2>{t.company.activation}</h2>
+              <p>{t.company.activationSubtitle}</p>
+            </div>
+            <span class="pill compact"><SlidersHorizontal size={14} /> {t.company.adaptive}</span>
+          </div>
+          <div class="activation-list">
+            {#each agentRoles as role}
+              <button
+                class={`activation-row accent-${role.accent}`}
+                class:active={role.active}
+                class:hidden-role={!role.visible}
+                type="button"
+                onclick={() => (selectedRoleId = role.id)}
+              >
+                <span>{role.title}</span>
+                <strong>{role.visible ? role.status : t.roles.executor.statuses.hidden}</strong>
+              </button>
+            {/each}
+          </div>
+        </section>
+
+        <section class="panel live-panel">
+          <div class="panel-head">
+            <div>
+              <h2>{t.company.liveStream}</h2>
+              <p>{selectedTask ? truncate(selectedTask.goal_text, 92) : t.company.noLiveTask}</p>
+            </div>
+            <button class="icon" disabled={!connected} title={t.common.refresh} type="button" onclick={() => send({ type: "list_tasks" })}>
+              <RefreshCw size={15} />
+            </button>
+          </div>
+          <div class="live-grid">
+            {#each visibleOperationsRoles as role}
+              <article class={`live-card accent-${role.accent}`}>
+                <span>{role.title}</span>
+                <p>{role.work}</p>
+              </article>
+            {:else}
+              <div class="empty">{t.company.noOperations}</div>
+            {/each}
+          </div>
+        </section>
+      </section>
+    {:else if view === "tasks"}
       <section class="tasks-layout">
         <section class="panel task-form">
           <div class="panel-head">
-            <h2>New task</h2>
+            <h2>{t.tasks.newTask}</h2>
             <button class="primary" disabled={!connected} type="button" onclick={startTask}>
-              <Activity size={15} /> Run
+              <Activity size={15} /> {t.tasks.run}
             </button>
           </div>
           <label>
-            Goal
-            <textarea bind:value={goal} rows="5" placeholder="实现目标，包含用户真正关心的结果"></textarea>
+            {t.tasks.goal}
+            <textarea bind:value={goal} rows="5" placeholder={t.tasks.placeholders.goal}></textarea>
           </label>
           <label>
-            Workspace
+            {t.tasks.workspace}
             <div class="input-icon">
               <Folder size={15} />
-              <input bind:value={workspace} placeholder="/Users/name/project/repo" />
+              <input bind:value={workspace} placeholder={t.tasks.placeholders.workspace} />
             </div>
           </label>
           <div class="split">
             <label>
-              Criteria
-              <textarea bind:value={criteria} rows="5" placeholder="每行一个验收标准"></textarea>
+              {t.tasks.criteria}
+              <textarea bind:value={criteria} rows="5" placeholder={t.tasks.placeholders.criteria}></textarea>
             </label>
             <label>
-              Checks
-              <textarea bind:value={checks} rows="5" placeholder="每行一个命令"></textarea>
+              {t.tasks.checks}
+              <textarea bind:value={checks} rows="5" placeholder={t.tasks.placeholders.checks}></textarea>
             </label>
           </div>
         </section>
 
         <section class="panel history">
           <div class="panel-head">
-            <h2>History</h2>
-            <button class="icon" disabled={!connected} title="Refresh tasks" type="button" onclick={() => send({ type: "list_tasks" })}>
+            <h2>{t.tasks.history}</h2>
+            <button class="icon" disabled={!connected} title={t.common.refresh} type="button" onclick={() => send({ type: "list_tasks" })}>
               <RefreshCw size={15} />
             </button>
           </div>
@@ -620,10 +1015,10 @@
               <button class:selected={task.id === selectedTaskId} type="button" onclick={() => openTask(task.id)}>
                 <span class:running={task.status === "running"} class="status-dot"></span>
                 <strong>{truncate(task.goal_text, 84)}</strong>
-                <small>{task.status} · {short(task.id)} · {task.branch}</small>
+                <small>{taskStatusLabel(task.status)} · {short(task.id)} · {task.branch}</small>
               </button>
             {:else}
-              <div class="empty">No tasks yet.</div>
+              <div class="empty">{t.tasks.noTasks}</div>
             {/each}
           </div>
         </section>
@@ -631,23 +1026,23 @@
         <section class="panel detail">
           <div class="panel-head">
             <div>
-              <h2>{selectedTask ? truncate(selectedTask.goal_text, 96) : "Task detail"}</h2>
-              <p>{selectedStatus || "No task selected"} {selectedBranch ? `· ${selectedBranch}` : ""}</p>
+              <h2>{selectedTask ? truncate(selectedTask.goal_text, 96) : t.tasks.detail}</h2>
+              <p>{taskStatusLabel(selectedStatus)} {selectedBranch ? `· ${selectedBranch}` : ""}</p>
             </div>
             <button class="danger" disabled={!canStop} type="button" onclick={stopTask}>
-              <Square size={14} /> Stop
+              <Square size={14} /> {t.common.stop}
             </button>
           </div>
           <div class="metrics">
-            <div><span>Steps</span><strong>{progress.steps}</strong></div>
-            <div><span>Tokens</span><strong>{progress.tokens_used}</strong></div>
-            <div><span>Seconds</span><strong>{progress.wall_clock_secs}</strong></div>
-            <div><span>Budget</span><strong>{progress.pct_used}%</strong></div>
+            <div><span>{t.tasks.steps}</span><strong>{progress.steps}</strong></div>
+            <div><span>{t.tasks.tokens}</span><strong>{progress.tokens_used}</strong></div>
+            <div><span>{t.tasks.seconds}</span><strong>{progress.wall_clock_secs}</strong></div>
+            <div><span>{t.tasks.budget}</span><strong>{progress.pct_used}%</strong></div>
           </div>
 
           <div class="detail-grid">
             <section>
-              <h3>Events</h3>
+              <h3>{t.tasks.events}</h3>
               <div class="stream">
                 {#each events as event}
                   <article>
@@ -662,20 +1057,20 @@
                     {/if}
                   </article>
                 {:else}
-                  <div class="empty">No events loaded.</div>
+                  <div class="empty">{t.tasks.noEvents}</div>
                 {/each}
               </div>
             </section>
 
             <section>
-              <h3>Decisions</h3>
+              <h3>{t.tasks.decisions}</h3>
               <div class="stream">
                 {#each decisions as decision}
                   <article>
                     <div>
                       <span class="mono">#{decision.applies_at}</span>
-                      <span>{decision.deviation}</span>
-                      <span>{decision.level}</span>
+                      <span>{deviationLabel(decision.deviation)}</span>
+                      <span>{interventionLabel(decision.level)}</span>
                     </div>
                     <p>{decision.rationale}</p>
                     {#if decision.instruction}
@@ -683,7 +1078,7 @@
                     {/if}
                   </article>
                 {:else}
-                  <div class="empty">No decisions loaded.</div>
+                  <div class="empty">{t.tasks.noDecisions}</div>
                 {/each}
               </div>
             </section>
@@ -694,52 +1089,55 @@
       <section class="providers-layout">
         <section class="panel">
           <div class="panel-head">
-            <h2>Provider profiles</h2>
-            <button class="secondary" type="button" onclick={newProvider}><Plus size={14} /> New</button>
+            <h2>{t.providers.profiles}</h2>
+            <button class="secondary" type="button" onclick={newProvider}><Plus size={14} /> {t.common.new}</button>
           </div>
           <div class="provider-list">
             {#each providers as item}
               <button class:selected={item.profile.id === selectedProviderId} type="button" onclick={() => selectProvider(item.profile.id)}>
                 <strong>{item.profile.name}</strong>
-                <span>{item.profile.protocol} · {item.profile.default_model || "no model"}</span>
-                <small>{item.has_key ? "key saved" : "key missing"}</small>
+                <span>{protocolLabel(item.profile.protocol)} · {item.profile.default_model || t.providers.noModel}</span>
+                <small>{item.has_key ? t.providers.keySaved : t.providers.keyMissing}</small>
               </button>
             {:else}
-              <div class="empty">No providers configured.</div>
+              <div class="empty">{t.providers.noProviders}</div>
             {/each}
           </div>
         </section>
 
         <section class="panel">
           <div class="panel-head">
-            <h2>Profile</h2>
+            <div>
+              <h2>{t.providers.assistantProvider}</h2>
+              <p>{t.providers.assistantProviderSubtitle}</p>
+            </div>
             <div class="row-actions">
               <button class="danger" disabled={!providerDraft.id} type="button" onclick={deleteProvider}>
-                <Trash2 size={14} /> Delete
+                <Trash2 size={14} /> {t.common.delete}
               </button>
               <button class="primary" disabled={!connected} type="button" onclick={saveProvider}>
-                <Save size={14} /> Save
+                <Save size={14} /> {t.common.save}
               </button>
             </div>
           </div>
           <div class="form-grid">
-            <label>Name<input bind:value={providerDraft.name} /></label>
-            <label>
-              Protocol
-              <select bind:value={providerDraft.protocol}>
-                {#each protocolOptions as [value, label]}
-                  <option value={value}>{label}</option>
-                {/each}
-              </select>
-            </label>
-            <label>Endpoint<input bind:value={providerDraft.endpoint} placeholder="https://api.openai.com/v1" /></label>
-            <label>Default model<input bind:value={providerDraft.default_model} placeholder="gpt-5.2" /></label>
+            <label>{t.providers.fields.name}<input bind:value={providerDraft.name} placeholder={t.providers.placeholders.name} /></label>
+            <label>{t.providers.fields.endpoint}<input bind:value={providerDraft.endpoint} placeholder={t.providers.placeholders.endpoint} /></label>
             <label class="wide">
-              API key
+              {t.providers.fields.apiKey}
               <div class="input-icon">
                 <KeyRound size={15} />
-                <input bind:value={providerDraft.api_key} type="password" placeholder="Leave blank to keep existing key" />
+                <input bind:value={providerDraft.api_key} type="password" placeholder={t.providers.placeholders.apiKey} />
               </div>
+            </label>
+            <label>{t.providers.fields.model}<input bind:value={providerDraft.default_model} placeholder={t.providers.placeholders.model} /></label>
+            <label>
+              {t.providers.fields.protocol}
+              <select bind:value={providerDraft.protocol}>
+                {#each protocolOptions as value}
+                  <option value={value}>{protocolLabel(value)}</option>
+                {/each}
+              </select>
             </label>
           </div>
         </section>
@@ -747,44 +1145,68 @@
     {:else}
       <section class="panel settings-panel">
         <div class="panel-head">
-          <h2>Application settings</h2>
-          <button class="primary" disabled={!connected} type="button" onclick={saveSettings}>
-            <Save size={14} /> Save
-          </button>
+          <div>
+            <h2>{t.settings.assistantSettings}</h2>
+            <p>{t.settings.assistantSettingsSubtitle}</p>
+          </div>
+          <div class="row-actions">
+            <button class="secondary" type="button" onclick={() => (advancedSettingsOpen = !advancedSettingsOpen)}>
+              <SlidersHorizontal size={14} /> {advancedSettingsOpen ? t.common.basic : t.common.advanced}
+            </button>
+            <button class="primary" disabled={!connected} type="button" onclick={saveAssistantSettings}>
+              <Save size={14} /> {t.common.save}
+            </button>
+          </div>
         </div>
         <div class="settings-grid">
-          <label>
-            Executor provider
+          <label class="wide">
+            {t.settings.assistantProvider}
             <select bind:value={settings.executor.profile_id}>
-              <option value="">None</option>
+              <option value="">{t.settings.autoFirstProvider}</option>
               {#each providerIds as id}<option value={id}>{id}</option>{/each}
             </select>
           </label>
-          <label>Executor model<input bind:value={settings.executor.model_override} /></label>
+          <label class="wide">{t.settings.defaultWorkspace}<input bind:value={settings.default_workspace} /></label>
+          <label>{t.settings.maxSteps}<input bind:value={settings.default_max_steps} type="number" min="1" /></label>
+          <label>{t.settings.superviseEvery}<input bind:value={settings.default_supervise_every} type="number" min="1" /></label>
+          <label>{t.settings.checkpointEvery}<input bind:value={settings.default_checkpoint_every} type="number" min="1" /></label>
           <label>
-            Supervisor provider
-            <select bind:value={settings.supervisor.profile_id}>
-              <option value="">None</option>
-              {#each providerIds as id}<option value={id}>{id}</option>{/each}
+            {t.settings.sandbox}
+            <select bind:value={settings.sandbox.kind}>
+              <option value="local">{t.settings.local}</option>
+              <option value="docker">{t.settings.docker}</option>
             </select>
           </label>
-          <label>Supervisor model<input bind:value={settings.supervisor.model_override} /></label>
-          <label>
-            QA provider
-            <select bind:value={settings.qa.profile_id}>
-              <option value="">None</option>
-              {#each providerIds as id}<option value={id}>{id}</option>{/each}
-            </select>
-          </label>
-          <label>QA model<input bind:value={settings.qa.model_override} /></label>
-          <label class="wide">Default workspace<input bind:value={settings.default_workspace} /></label>
-          <label>Max steps<input bind:value={settings.default_max_steps} type="number" min="1" /></label>
-          <label>Supervise every<input bind:value={settings.default_supervise_every} type="number" min="1" /></label>
-          <label>Checkpoint every<input bind:value={settings.default_checkpoint_every} type="number" min="1" /></label>
-          <label>Sandbox kind<input bind:value={settings.sandbox.kind} /></label>
-          <label>Docker image<input bind:value={settings.sandbox.docker_image} /></label>
-          <label>Docker memory MB<input bind:value={settings.sandbox.docker_memory_mb} type="number" min="128" /></label>
-          <label>Docker CPUs<input bind:value={settings.sandbox.docker_cpus} type="number" min="0.5" step="0.5" /></label>
+
+          {#if advancedSettingsOpen}
+            <label>
+              {t.settings.executorProvider}
+              <select bind:value={settings.executor.profile_id}>
+                <option value="">{t.common.auto}</option>
+                {#each providerIds as id}<option value={id}>{id}</option>{/each}
+              </select>
+            </label>
+            <label>{t.settings.executorModel}<input bind:value={settings.executor.model_override} placeholder={t.settings.providerDefault} /></label>
+            <label>
+              {t.settings.supervisorProvider}
+              <select bind:value={settings.supervisor.profile_id}>
+                <option value="">{t.common.auto}</option>
+                {#each providerIds as id}<option value={id}>{id}</option>{/each}
+              </select>
+            </label>
+            <label>{t.settings.supervisorModel}<input bind:value={settings.supervisor.model_override} placeholder={t.settings.providerDefault} /></label>
+            <label>
+              {t.settings.qaProvider}
+              <select bind:value={settings.qa.profile_id}>
+                <option value="">{t.common.auto}</option>
+                {#each providerIds as id}<option value={id}>{id}</option>{/each}
+              </select>
+            </label>
+            <label>{t.settings.qaModel}<input bind:value={settings.qa.model_override} placeholder={t.settings.providerDefault} /></label>
+            <label>{t.settings.dockerImage}<input bind:value={settings.sandbox.docker_image} /></label>
+            <label>{t.settings.dockerMemory}<input bind:value={settings.sandbox.docker_memory_mb} type="number" min="128" /></label>
+            <label>{t.settings.dockerCpus}<input bind:value={settings.sandbox.docker_cpus} type="number" min="0.5" step="0.5" /></label>
+          {/if}
         </div>
       </section>
     {/if}
@@ -793,22 +1215,22 @@
 
 {#if addOpen}
   <div class="modal-backdrop">
-    <button class="modal-scrim" aria-label="Close dialog" type="button" onclick={() => (addOpen = false)}></button>
-    <div class="modal" role="dialog" aria-modal="true" aria-label="Add server">
+    <button class="modal-scrim" aria-label={t.common.close} type="button" onclick={() => (addOpen = false)}></button>
+    <div class="modal" role="dialog" aria-modal="true" aria-label={t.connection.modalTitle}>
       <div class="panel-head">
-        <h2>Add server</h2>
-        <button class="icon" title="Close" type="button" onclick={() => (addOpen = false)}><X size={16} /></button>
+        <h2>{t.connection.modalTitle}</h2>
+        <button class="icon" title={t.common.close} type="button" onclick={() => (addOpen = false)}><X size={16} /></button>
       </div>
       <div class="form-grid single">
-        <label>Label<input bind:value={profileLabel} placeholder="my laptop" /></label>
-        <label>Server URL<input bind:value={profileUrl} placeholder="leave empty for Polaris root" /></label>
-        <label>Token<input bind:value={profileToken} type="password" /></label>
+        <label>{t.connection.fields.label}<input bind:value={profileLabel} placeholder={t.connection.placeholders.label} /></label>
+        <label>{t.connection.fields.serverUrl}<input bind:value={profileUrl} placeholder={t.connection.placeholders.serverUrl} /></label>
+        <label>{t.connection.fields.token}<input bind:value={profileToken} type="password" /></label>
       </div>
       <div class="modal-actions">
         {#if pendingProfile}
-          <button class="secondary" type="button" onclick={() => saveAndConnectProfile(true)}>Connect anyway</button>
+          <button class="secondary" type="button" onclick={() => saveAndConnectProfile(true)}>{t.connection.connectAnyway}</button>
         {/if}
-        <button class="primary" type="button" onclick={() => saveAndConnectProfile(false)}>Save & connect</button>
+        <button class="primary" type="button" onclick={() => saveAndConnectProfile(false)}>{t.connection.saveAndConnect}</button>
       </div>
     </div>
   </div>

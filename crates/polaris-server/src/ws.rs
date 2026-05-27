@@ -18,7 +18,9 @@ use polaris_runtime::llm::genai_client::GenaiClient;
 use polaris_runtime::llm::ModelId;
 use polaris_runtime::orchestrator::RoleClient;
 use polaris_runtime::sandbox::{SandboxConfig, SandboxKind};
-use polaris_runtime::settings::{load_api_key, save_api_key, RoleSettings};
+use polaris_runtime::settings::{
+    load_api_key, save_api_key, AppSettings, ProviderProfile, RoleSettings,
+};
 use polaris_runtime::telemetry::RuleConfig;
 use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
 use tokio::sync::mpsc;
@@ -475,14 +477,15 @@ async fn start_task(
     use anyhow::Context;
 
     let settings = state.store.load_app_settings().await?;
+    let provider_fallback = resolve_provider_fallback(&state.store, &settings).await?;
 
-    let exec_client = build_role_client(&state.store, &settings.executor)
+    let exec_client = build_role_client(&state.store, &settings.executor, provider_fallback.as_ref())
         .await
         .context("Executor role not configured")?;
-    let sup_client = build_role_client(&state.store, &settings.supervisor)
+    let sup_client = build_role_client(&state.store, &settings.supervisor, provider_fallback.as_ref())
         .await
         .context("Supervisor role not configured")?;
-    let qa_client = build_role_client(&state.store, &settings.qa)
+    let qa_client = build_role_client(&state.store, &settings.qa, provider_fallback.as_ref())
         .await
         .context("QA role not configured")?;
 
@@ -579,15 +582,41 @@ async fn wait_for_new_task(
     anyhow::bail!("task did not appear in store within 2.5s")
 }
 
-async fn build_role_client(store: &Store, role: &RoleSettings) -> anyhow::Result<RoleClient> {
-    use anyhow::Context;
-    if role.profile_id.is_empty() {
-        anyhow::bail!("no provider selected");
+async fn resolve_provider_fallback(
+    store: &Store,
+    settings: &AppSettings,
+) -> anyhow::Result<Option<ProviderProfile>> {
+    let preferred = [
+        settings.executor.profile_id.as_str(),
+        settings.supervisor.profile_id.as_str(),
+        settings.qa.profile_id.as_str(),
+    ]
+    .into_iter()
+    .find(|id| !id.is_empty());
+
+    if let Some(id) = preferred {
+        if let Some(profile) = store.get_provider(id).await? {
+            return Ok(Some(profile));
+        }
     }
-    let profile = store
-        .get_provider(&role.profile_id)
-        .await?
-        .with_context(|| format!("provider {} not found", role.profile_id))?;
+
+    Ok(store.list_providers().await?.into_iter().next())
+}
+
+async fn build_role_client(
+    store: &Store,
+    role: &RoleSettings,
+    fallback: Option<&ProviderProfile>,
+) -> anyhow::Result<RoleClient> {
+    use anyhow::Context;
+    let profile = if role.profile_id.is_empty() {
+        fallback.cloned().context("no provider configured")?
+    } else {
+        store
+            .get_provider(&role.profile_id)
+            .await?
+            .with_context(|| format!("provider {} not found", role.profile_id))?
+    };
     let model = if role.model_override.is_empty() {
         profile.default_model.clone()
     } else {
