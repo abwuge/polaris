@@ -362,12 +362,15 @@
   }
 
   function sendGuidance(): void {
-    if (!selectedTaskId) {
-      errorBanner = t.company.selectTaskFirst;
-      return;
-    }
     const note = guidanceDraft.trim();
     if (!note) {
+      return;
+    }
+    if (!connected || !selectedTaskId) {
+      goal = note;
+      guidanceDraft = "";
+      banner = t.company.guidanceDrafted;
+      view = "tasks";
       return;
     }
     send({
@@ -476,6 +479,14 @@
 
   function eventKind(event: EventKind): string {
     return eventKindLabel(event.type);
+  }
+
+  function roleIsActive(roleId: AgentRoleId): boolean {
+    return agentRoles.find((role) => role.id === roleId)?.active ?? false;
+  }
+
+  function roleIsVisible(roleId: AgentRoleId): boolean {
+    return agentRoles.find((role) => role.id === roleId)?.visible ?? false;
   }
 
   function eventSummary(event: Event): string {
@@ -829,9 +840,31 @@
           </div>
 
           <div class="agent-map" aria-label={t.company.topologyLabel}>
-            <div class:active={agentRoles[0]?.active} class="org-line line-assistant-company"></div>
-            <div class:active={agentRoles[1]?.active} class="org-line line-company-spine"></div>
-            <div class:active={agentRoles.some((role) => role.id === "executor" && role.visible)} class="org-line line-ops"></div>
+            <svg class="flow-layer" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+              <defs>
+                <linearGradient id="flow-beam" x1="0%" x2="100%" y1="0%" y2="0%">
+                  <stop offset="0%" stop-color="rgba(106, 167, 255, 0)" />
+                  <stop offset="46%" stop-color="rgba(130, 196, 255, 0.96)" />
+                  <stop offset="100%" stop-color="rgba(86, 220, 184, 0)" />
+                </linearGradient>
+              </defs>
+              <path class="flow-path base" d="M 31.5 50 L 36.5 50" />
+              <path class:active={roleIsActive("assistant")} class="flow-path beam" d="M 31.5 50 L 36.5 50" />
+              <path class="flow-path base" d="M 59.5 50 L 66.5 50" />
+              <path class:active={roleIsActive("quality_gate")} class="flow-path beam" d="M 59.5 50 L 66.5 50" />
+              <path class="flow-path base" d="M 59.5 50 C 68 48 68 24 66.5 24" />
+              <path class:active={roleIsActive("goal_keeper")} class="flow-path beam" d="M 59.5 50 C 68 48 68 24 66.5 24" />
+              <path class="flow-path base" d="M 59.5 50 C 68 52 68 76 66.5 76" />
+              <path class:active={roleIsActive("tech_director")} class="flow-path beam" d="M 59.5 50 C 68 52 68 76 66.5 76" />
+              {#if roleIsVisible("executor")}
+                <path class="flow-path base" d="M 50 58 L 50 78" />
+                <path class:active={roleIsActive("executor")} class="flow-path beam" d="M 50 58 L 50 78" />
+              {/if}
+              {#if roleIsVisible("telemetry")}
+                <path class="flow-path base" d="M 58 56 C 66 68 74 70 75 78" />
+                <path class:active={roleIsActive("telemetry")} class="flow-path beam" d="M 58 56 C 66 68 74 70 75 78" />
+              {/if}
+            </svg>
             <div class="map-glow"></div>
             <div class="map-grid"></div>
 
@@ -917,8 +950,8 @@
                 <button class="secondary" type="button" onclick={() => (view = "tasks")}>
                   <GitBranch size={14} /> {t.company.taskDetail}
                 </button>
-                <button class="primary" disabled={!connected || !selectedTaskId || !guidanceDraft.trim()} type="button" onclick={sendGuidance}>
-                  <Send size={14} /> {t.company.send}
+                <button class="primary" disabled={!guidanceDraft.trim()} type="button" onclick={sendGuidance}>
+                  <Send size={14} /> {connected && selectedTaskId ? t.company.send : t.company.draftTask}
                 </button>
               </div>
             </section>

@@ -485,49 +485,37 @@ nav button:hover,
   animation: pulseGlow 4.5s ease-in-out infinite;
 }
 
-.org-line {
-  position: absolute;
-  z-index: 1;
-  overflow: hidden;
-  border-radius: 999px;
-  background: rgba(127, 136, 145, 0.22);
-}
-
-.org-line::after {
+.flow-layer {
   position: absolute;
   inset: 0;
-  content: "";
-  background: linear-gradient(90deg, transparent, rgba(126, 180, 255, 0.95), transparent);
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.flow-path {
+  fill: none;
+  stroke-linecap: round;
+  stroke-width: 1.35;
+  vector-effect: non-scaling-stroke;
+}
+
+.flow-path.base {
+  stroke: rgba(127, 136, 145, 0.3);
+}
+
+.flow-path.beam {
+  stroke: url("#flow-beam");
+  stroke-dasharray: 12 18;
+  stroke-dashoffset: 30;
+  filter: drop-shadow(0 0 5px rgba(106, 167, 255, 0.5));
   opacity: 0;
-  transform: translateX(-100%);
 }
 
-.org-line.active::after {
+.flow-path.beam.active {
   opacity: 1;
-  animation: flowX 2.2s linear infinite;
-}
-
-.line-assistant-company {
-  top: 238px;
-  left: 19%;
-  width: 22%;
-  height: 2px;
-}
-
-.line-company-spine {
-  top: 238px;
-  left: 41%;
-  width: 36%;
-  height: 2px;
-}
-
-.line-ops {
-  top: 326px;
-  left: 54%;
-  width: 31%;
-  height: 2px;
-  transform: rotate(24deg);
-  transform-origin: left center;
+  animation: flowDash 2.4s linear infinite;
 }
 
 .agent-node {
@@ -546,6 +534,7 @@ nav button:hover,
     rgba(17, 20, 21, 0.9);
   padding: 10px;
   text-align: left;
+  transform: translate(-50%, -50%);
   box-shadow: 0 18px 36px rgba(0, 0, 0, 0.26);
 }
 
@@ -619,38 +608,38 @@ nav button:hover,
 }
 
 .node-assistant {
-  top: 201px;
-  left: 8%;
+  top: 50%;
+  left: 20%;
 }
 
 .node-company {
-  top: 201px;
-  left: 39%;
-}
-
-.node-goal_keeper {
-  top: 78px;
-  right: 8%;
-}
-
-.node-quality_gate {
-  top: 201px;
-  right: 8%;
-}
-
-.node-tech_director {
-  top: 324px;
-  right: 8%;
-}
-
-.node-executor {
-  bottom: 64px;
+  top: 50%;
   left: 48%;
 }
 
+.node-goal_keeper {
+  top: 24%;
+  left: 78%;
+}
+
+.node-quality_gate {
+  top: 50%;
+  left: 78%;
+}
+
+.node-tech_director {
+  top: 76%;
+  left: 78%;
+}
+
+.node-executor {
+  top: 84%;
+  left: 50%;
+}
+
 .node-telemetry {
-  bottom: 64px;
-  right: 8%;
+  top: 84%;
+  left: 78%;
 }
 
 .accent-blue {
@@ -770,7 +759,12 @@ nav button:hover,
 }
 
 .guidance-actions {
+  flex-wrap: wrap;
   justify-content: space-between;
+}
+
+.guidance-actions button {
+  min-width: 0;
 }
 
 .activation-list {
@@ -1060,9 +1054,9 @@ nav button:hover,
   }
 }
 
-@keyframes flowX {
+@keyframes flowDash {
   to {
-    transform: translateX(100%);
+    stroke-dashoffset: -30;
   }
 }
 
@@ -1172,9 +1166,10 @@ nav button:hover,
     bottom: auto;
     left: auto;
     width: 100%;
+    transform: none;
   }
 
-  .org-line,
+  .flow-layer,
   .map-grid,
   .map-glow {
     display: none;

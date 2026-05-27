@@ -110,6 +110,8 @@ export const zhCN = {
     noOperations: "执行与遥测会在任务运行时出现。",
     selectTaskFirst: "请先选择或启动一个任务，再发送引导。",
     guidanceSent: (role: string) => `已发送给${role}。`,
+    draftTask: "整理为任务",
+    guidanceDrafted: "已交给助理整理为任务草稿。",
     waitingForSignals: "等待公司回传执行信号",
     waitingForReview: "保持灰态，等待质检报告",
     currentTaskStatus: (task: string, status: string) => `当前任务 ${task} / ${status}`,
