@@ -3,10 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
     <title>Polaris</title>
-    <script type="module" crossorigin src="./assets/index-DAq62yBP.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-2op0zImf.css">
+    <script>
+      try {
+        const storedTheme = localStorage.getItem("polaris.theme");
+        const systemTheme = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+        document.documentElement.dataset.theme =
+          storedTheme === "light" || storedTheme === "dark" ? storedTheme : systemTheme;
+      } catch {
+        document.documentElement.dataset.theme = "dark";
+      }
+    </script>
+    <script type="module" crossorigin src="./assets/index-Dvukrv5g.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-bP0bR3qh.css">
   </head>
   <body>
     <div id="app"></div>

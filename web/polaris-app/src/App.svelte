@@ -24,12 +24,14 @@
     SlidersHorizontal,
     Sparkles,
     Square,
+    Moon,
+    Sun,
     Trash2,
     UserCheck,
     Workflow,
     X
   } from "@lucide/svelte";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
 
   import { PolarisClient } from "./lib/protocol/client";
   import type { ConnectionProfile } from "./lib/profile";
@@ -67,6 +69,7 @@
 
   type View = "company" | "tasks" | "providers" | "settings";
   type ConnectionState = "idle" | "connecting" | "connected" | "failed";
+  type ThemeMode = "dark" | "light";
   type AgentRoleId =
     | "assistant"
     | "company"
@@ -88,6 +91,13 @@
     skeleton?: boolean;
     accent: "blue" | "green" | "amber" | "red" | "violet" | "gray";
   };
+  type FlowKey =
+    | "assistantCompany"
+    | "companyQuality"
+    | "companyGoal"
+    | "companyTech"
+    | "companyExecutor"
+    | "companyTelemetry";
 
   const protocolOptions = [
     "anthropic",
@@ -100,6 +110,7 @@
   ] as const;
 
   let view = $state<View>("company");
+  let theme = $state<ThemeMode>("dark");
   let profiles = $state<ConnectionProfile[]>([]);
   let client = $state<PolarisClient | null>(null);
   let connectionState = $state<ConnectionState>("idle");
@@ -134,6 +145,16 @@
   let workspace = $state("");
   let selectedRoleId = $state<AgentRoleId>("assistant");
   let guidanceDraft = $state("");
+  let agentMapEl = $state<HTMLDivElement | null>(null);
+  let flowBox = $state({ width: 100, height: 100 });
+  let flowPaths = $state<Record<FlowKey, string>>({
+    assistantCompany: "M 0 0 L 0 0",
+    companyQuality: "M 0 0 L 0 0",
+    companyGoal: "M 0 0 L 0 0",
+    companyTech: "M 0 0 L 0 0",
+    companyExecutor: "M 0 0 L 0 0",
+    companyTelemetry: "M 0 0 L 0 0"
+  });
 
   let providers = $state<ProviderListItem[]>([]);
   let selectedProviderId = $state("");
@@ -154,11 +175,28 @@
   );
 
   onMount(() => {
+    const savedTheme = readThemePreference();
+    theme = savedTheme;
+    applyTheme(savedTheme);
     profiles = readProfiles();
     const params = new URLSearchParams(location.search);
     if (params.get("auto") === "1" && profiles[0]) {
       void connectProfile(profiles[0]);
     }
+    const handleResize = () => void measureFlowPaths();
+    window.addEventListener("resize", handleResize);
+    void measureFlowPaths();
+    return () => window.removeEventListener("resize", handleResize);
+  });
+
+  $effect(() => {
+    view;
+    visibleAgentRoles.length;
+    selectedTaskId;
+    selectedStatus;
+    events.length;
+    decisions.length;
+    void measureFlowPaths();
   });
 
   async function saveAndConnectProfile(connectAnyway = false): Promise<void> {
@@ -240,6 +278,36 @@
     } catch (error) {
       errorBanner = messageOf(error, true);
     }
+  }
+
+  function setTheme(next: ThemeMode): void {
+    theme = next;
+    applyTheme(next);
+    try {
+      localStorage.setItem("polaris.theme", next);
+    } catch {
+      // Ignore storage failures; the visual switch should still work.
+    }
+  }
+
+  function readThemePreference(): ThemeMode {
+    try {
+      const stored = localStorage.getItem("polaris.theme");
+      if (stored === "dark" || stored === "light") {
+        return stored;
+      }
+    } catch {
+      return currentDocumentTheme();
+    }
+    return currentDocumentTheme();
+  }
+
+  function applyTheme(next: ThemeMode): void {
+    document.documentElement.dataset.theme = next;
+  }
+
+  function currentDocumentTheme(): ThemeMode {
+    return document.documentElement.dataset.theme === "light" ? "light" : "dark";
   }
 
   function handleEvent(event: ServerEvent): void {
@@ -487,6 +555,74 @@
 
   function roleIsVisible(roleId: AgentRoleId): boolean {
     return agentRoles.find((role) => role.id === roleId)?.visible ?? false;
+  }
+
+  async function measureFlowPaths(): Promise<void> {
+    if (view !== "company") {
+      return;
+    }
+    await tick();
+    const map = agentMapEl;
+    if (!map) {
+      return;
+    }
+    const mapRect = map.getBoundingClientRect();
+    if (!mapRect.width || !mapRect.height) {
+      return;
+    }
+
+    const edge = (roleId: AgentRoleId) => {
+      const node = map.querySelector<HTMLElement>(`.node-${roleId}`);
+      if (!node) {
+        return null;
+      }
+      const rect = node.getBoundingClientRect();
+      return {
+        left: rect.left - mapRect.left,
+        right: rect.right - mapRect.left,
+        top: rect.top - mapRect.top,
+        bottom: rect.bottom - mapRect.top,
+        centerX: rect.left - mapRect.left + rect.width / 2,
+        centerY: rect.top - mapRect.top + rect.height / 2
+      };
+    };
+
+    const assistant = edge("assistant");
+    const company = edge("company");
+    const goalKeeper = edge("goal_keeper");
+    const qualityGate = edge("quality_gate");
+    const techDirector = edge("tech_director");
+    const executor = edge("executor");
+    const telemetry = edge("telemetry");
+    if (!assistant || !company || !goalKeeper || !qualityGate || !techDirector) {
+      return;
+    }
+
+    const curve = (from: ReturnType<typeof edge>, to: ReturnType<typeof edge>) => {
+      if (!from || !to) {
+        return "M 0 0 L 0 0";
+      }
+      const startX = from.right;
+      const startY = from.centerY;
+      const endX = to.left;
+      const endY = to.centerY;
+      const midX = startX + (endX - startX) * 0.58;
+      return `M ${startX} ${startY} C ${midX} ${startY} ${midX} ${endY} ${endX} ${endY}`;
+    };
+
+    flowBox = { width: mapRect.width, height: mapRect.height };
+    flowPaths = {
+      assistantCompany: `M ${assistant.right} ${assistant.centerY} L ${company.left} ${company.centerY}`,
+      companyQuality: `M ${company.right} ${company.centerY} L ${qualityGate.left} ${qualityGate.centerY}`,
+      companyGoal: curve(company, goalKeeper),
+      companyTech: curve(company, techDirector),
+      companyExecutor: executor
+        ? `M ${company.centerX} ${company.bottom} C ${company.centerX} ${company.bottom + 46} ${executor.centerX} ${executor.top - 46} ${executor.centerX} ${executor.top}`
+        : flowPaths.companyExecutor,
+      companyTelemetry: telemetry
+        ? curve(company, telemetry)
+        : flowPaths.companyTelemetry
+    };
   }
 
   function eventSummary(event: Event): string {
@@ -812,6 +948,14 @@
         <h1>{titleForView(view)}</h1>
       </div>
       <div class="top-actions">
+        <div class="theme-toggle" aria-label={t.common.theme} role="group">
+          <button aria-pressed={theme === "light"} class:active={theme === "light"} title={t.common.dayMode} type="button" onclick={() => setTheme("light")}>
+            <Sun size={14} />
+          </button>
+          <button aria-pressed={theme === "dark"} class:active={theme === "dark"} title={t.common.nightMode} type="button" onclick={() => setTheme("dark")}>
+            <Moon size={14} />
+          </button>
+        </div>
         <span class="pill assistant-pill"><Bot size={14} /> {t.common.assistantFirst}</span>
         {#if connected}
           <span class="pill ok"><Check size={14} /> {connectionStateLabel("connected")}</span>
@@ -839,8 +983,8 @@
             <span class="signal-chip"><Sparkles size={14} /> {t.company.lightFlow}</span>
           </div>
 
-          <div class="agent-map" aria-label={t.company.topologyLabel}>
-            <svg class="flow-layer" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <div bind:this={agentMapEl} class="agent-map" aria-label={t.company.topologyLabel}>
+            <svg class="flow-layer" viewBox={`0 0 ${flowBox.width} ${flowBox.height}`} aria-hidden="true">
               <defs>
                 <linearGradient id="flow-beam" x1="0%" x2="100%" y1="0%" y2="0%">
                   <stop offset="0%" stop-color="rgba(106, 167, 255, 0)" />
@@ -848,21 +992,27 @@
                   <stop offset="100%" stop-color="rgba(86, 220, 184, 0)" />
                 </linearGradient>
               </defs>
-              <path class="flow-path base" d="M 31.5 50 L 36.5 50" />
-              <path class:active={roleIsActive("assistant")} class="flow-path beam" d="M 31.5 50 L 36.5 50" />
-              <path class="flow-path base" d="M 59.5 50 L 66.5 50" />
-              <path class:active={roleIsActive("quality_gate")} class="flow-path beam" d="M 59.5 50 L 66.5 50" />
-              <path class="flow-path base" d="M 59.5 50 C 68 48 68 24 66.5 24" />
-              <path class:active={roleIsActive("goal_keeper")} class="flow-path beam" d="M 59.5 50 C 68 48 68 24 66.5 24" />
-              <path class="flow-path base" d="M 59.5 50 C 68 52 68 76 66.5 76" />
-              <path class:active={roleIsActive("tech_director")} class="flow-path beam" d="M 59.5 50 C 68 52 68 76 66.5 76" />
+              <path class="flow-path base" d={flowPaths.assistantCompany} />
+              <path class:active={roleIsActive("assistant")} class="flow-path active-rail" d={flowPaths.assistantCompany} />
+              <path class:active={roleIsActive("assistant")} class="flow-path beam" d={flowPaths.assistantCompany} />
+              <path class="flow-path base" d={flowPaths.companyQuality} />
+              <path class:active={roleIsActive("quality_gate")} class="flow-path active-rail" d={flowPaths.companyQuality} />
+              <path class:active={roleIsActive("quality_gate")} class="flow-path beam" d={flowPaths.companyQuality} />
+              <path class="flow-path base" d={flowPaths.companyGoal} />
+              <path class:active={roleIsActive("goal_keeper")} class="flow-path active-rail" d={flowPaths.companyGoal} />
+              <path class:active={roleIsActive("goal_keeper")} class="flow-path beam" d={flowPaths.companyGoal} />
+              <path class="flow-path base" d={flowPaths.companyTech} />
+              <path class:active={roleIsActive("tech_director")} class="flow-path active-rail" d={flowPaths.companyTech} />
+              <path class:active={roleIsActive("tech_director")} class="flow-path beam" d={flowPaths.companyTech} />
               {#if roleIsVisible("executor")}
-                <path class="flow-path base" d="M 50 58 L 50 78" />
-                <path class:active={roleIsActive("executor")} class="flow-path beam" d="M 50 58 L 50 78" />
+                <path class="flow-path base" d={flowPaths.companyExecutor} />
+                <path class:active={roleIsActive("executor")} class="flow-path active-rail" d={flowPaths.companyExecutor} />
+                <path class:active={roleIsActive("executor")} class="flow-path beam" d={flowPaths.companyExecutor} />
               {/if}
               {#if roleIsVisible("telemetry")}
-                <path class="flow-path base" d="M 58 56 C 66 68 74 70 75 78" />
-                <path class:active={roleIsActive("telemetry")} class="flow-path beam" d="M 58 56 C 66 68 74 70 75 78" />
+                <path class="flow-path base" d={flowPaths.companyTelemetry} />
+                <path class:active={roleIsActive("telemetry")} class="flow-path active-rail" d={flowPaths.companyTelemetry} />
+                <path class:active={roleIsActive("telemetry")} class="flow-path beam" d={flowPaths.companyTelemetry} />
               {/if}
             </svg>
             <div class="map-glow"></div>

@@ -26,6 +26,9 @@ export const zhCN = {
     refresh: "刷新",
     save: "保存",
     stop: "停止",
+    theme: "主题",
+    dayMode: "日间模式",
+    nightMode: "夜间模式",
     unknown: "未知"
   },
   connection: {
