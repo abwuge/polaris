@@ -14,11 +14,17 @@ export interface ConnectOptions {
 }
 
 type Wire = WebSocket | RTCDataChannel;
+type PendingRequest = {
+  resolve: (event: ServerEvent) => void;
+  reject: (error: Error) => void;
+  timer: number;
+};
 
 export class PolarisClient {
   #seq = 0;
   #wire: Wire;
   #onEvent?: (event: ServerEvent) => void;
+  #pending = new Map<number, PendingRequest>();
 
   constructor(wire: Wire, onEvent?: (event: ServerEvent) => void) {
     this.#wire = wire;
@@ -58,7 +64,23 @@ export class PolarisClient {
     return seq;
   }
 
+  request(command: Command, timeoutMs = 15_000): Promise<ServerEvent> {
+    const seq = this.send(command);
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.#pending.delete(seq);
+        reject(new Error("request timeout"));
+      }, timeoutMs);
+      this.#pending.set(seq, { resolve, reject, timer });
+    });
+  }
+
   close(): void {
+    for (const pending of this.#pending.values()) {
+      window.clearTimeout(pending.timer);
+      pending.reject(new Error("connection closed"));
+    }
+    this.#pending.clear();
     this.#wire.close();
   }
 
@@ -68,6 +90,18 @@ export class PolarisClient {
         return;
       }
       const frame = JSON.parse(event.data) as Frame<ServerEvent>;
+      if (frame.correlation !== null) {
+        const pending = this.#pending.get(frame.correlation);
+        if (pending) {
+          window.clearTimeout(pending.timer);
+          this.#pending.delete(frame.correlation);
+          if (frame.payload.type === "err") {
+            pending.reject(new Error(frame.payload.message));
+          } else {
+            pending.resolve(frame.payload);
+          }
+        }
+      }
       this.#onEvent?.(frame.payload);
     };
     this.#wire.addEventListener("message", handleMessage as EventListener);

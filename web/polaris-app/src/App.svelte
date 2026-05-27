@@ -281,6 +281,13 @@
     }
   }
 
+  async function request(command: Command): Promise<ServerEvent> {
+    if (!client) {
+      throw new Error(t.connection.notConnected);
+    }
+    return client.request(command);
+  }
+
   function setTheme(next: ThemeMode): void {
     theme = next;
     applyTheme(next);
@@ -410,10 +417,10 @@
   }
 
   function startTask(): void {
-    submitTask(goal, "tasks");
+    void submitTask(goal, "tasks");
   }
 
-  function submitTask(goalText: string, source: "tasks" | "assistant"): void {
+  async function submitTask(goalText: string, source: "tasks" | "assistant"): Promise<void> {
     const nextGoal = goalText.trim();
     if (!nextGoal) {
       errorBanner = t.tasks.goalRequired;
@@ -422,18 +429,24 @@
     errorBanner = "";
     banner = "";
     goal = nextGoal;
-    send({
-      type: "start_task",
-      goal: nextGoal,
-      dod: {
-        criteria: lines(criteria),
-        checks: lines(checks)
-      },
-      workspace: workspace.trim() || settings.default_workspace.trim()
-    });
     if (source === "assistant") {
       banner = t.company.guidanceAccepted;
       view = "company";
+    }
+    try {
+      await ensureRunnableSettings();
+      await request({
+        type: "start_task",
+        goal: nextGoal,
+        dod: {
+          criteria: lines(criteria),
+          checks: lines(checks)
+        },
+        workspace: workspace.trim() || settings.default_workspace.trim()
+      });
+    } catch (error) {
+      banner = "";
+      errorBanner = serverErrorLabel(messageOf(error));
     }
   }
 
@@ -459,7 +472,7 @@
     }
     if (!shouldSendGuidanceToRole()) {
       guidanceDraft = "";
-      submitTask(note, "assistant");
+      void submitTask(note, "assistant");
       return;
     }
     const taskId = selectedTaskId;
@@ -691,15 +704,7 @@
     if (!providerId) {
       return current;
     }
-    const hasProvider = (id: string) => providerIds.includes(id);
-    const roleOrAssistant = (role: AppSettings["executor"]) =>
-      role.profile_id && hasProvider(role.profile_id) ? role : { ...role, profile_id: providerId };
-    return {
-      ...current,
-      executor: roleOrAssistant(current.executor),
-      supervisor: roleOrAssistant(current.supervisor),
-      qa: roleOrAssistant(current.qa)
-    };
+    return settingsWithProvider(current, providerId, new Set(providerIds));
   }
 
   function normalizeSettingsForSave(current: AppSettings): AppSettings {
@@ -709,6 +714,49 @@
       providers[0]?.profile.id ??
       "";
     return ensureAssistantSettings(current, fallback);
+  }
+
+  async function ensureRunnableSettings(): Promise<void> {
+    let currentProviders = providers;
+    let currentSettings = settings;
+    try {
+      const providerEvent = await request({ type: "list_providers" });
+      if (providerEvent.type === "provider_list") {
+        currentProviders = providerEvent.providers;
+        providers = currentProviders;
+      }
+      const settingsEvent = await request({ type: "get_settings" });
+      if (settingsEvent.type === "settings") {
+        currentSettings = settingsEvent.settings;
+        settings = currentSettings;
+      }
+    } catch {
+      // If an older connection cannot answer a refresh fast enough, continue with the latest local cache.
+    }
+
+    const next = runnableSettings(currentSettings, currentProviders);
+    settings = next;
+    await request({ type: "save_settings", ...next });
+  }
+
+  function runnableSettings(current: AppSettings, items: ProviderListItem[]): AppSettings {
+    const ids = new Set(items.map((item) => item.profile.id));
+    const fallback =
+      [current.executor.profile_id, current.supervisor.profile_id, current.qa.profile_id].find((id) => ids.has(id)) ??
+      items[0]?.profile.id ??
+      "";
+    return fallback ? settingsWithProvider(current, fallback, ids) : current;
+  }
+
+  function settingsWithProvider(current: AppSettings, providerId: string, ids: Set<string>): AppSettings {
+    const roleOrProvider = (role: AppSettings["executor"]) =>
+      role.profile_id && ids.has(role.profile_id) ? role : { ...role, profile_id: providerId };
+    return {
+      ...current,
+      executor: roleOrProvider(current.executor),
+      supervisor: roleOrProvider(current.supervisor),
+      qa: roleOrProvider(current.qa)
+    };
   }
 
   function buildAgentRoles(): AgentRole[] {
