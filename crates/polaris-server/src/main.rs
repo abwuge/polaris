@@ -122,7 +122,7 @@ async fn main() -> Result<()> {
         Some(p2p::normalize_rendezvous_url(&args.p2p_root))
     };
 
-    let token = generate_token();
+    let token = load_or_create_device_token(&home)?;
     let store = Arc::new(
         Store::open(paths::db_path(&home))
             .await
@@ -415,11 +415,98 @@ fn init_tracing(home: &PathBuf) {
         .init();
 }
 
+fn load_or_create_device_token(home: &PathBuf) -> Result<String> {
+    let path = paths::device_token_path(home);
+    if path.exists() {
+        let token = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let token = token.trim().to_string();
+        validate_token(&token).with_context(|| format!("invalid token in {}", path.display()))?;
+        #[cfg(unix)]
+        set_private_permissions(&path)?;
+        return Ok(token);
+    }
+
+    if let Some(token) = read_legacy_server_token(home)? {
+        write_private_text_file(&path, &format!("{token}\n"))?;
+        return Ok(token);
+    }
+
+    let token = generate_token();
+    write_private_text_file(&path, &format!("{token}\n"))?;
+    Ok(token)
+}
+
+fn read_legacy_server_token(home: &PathBuf) -> Result<Option<String>> {
+    let path = paths::server_json_path(home);
+    if !path.exists() {
+        return Ok(None);
+    }
+
+    let raw =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    let Some(token) = value.get("token").and_then(|x| x.as_str()) else {
+        return Ok(None);
+    };
+    let token = token.to_string();
+    validate_token(&token).with_context(|| format!("invalid token in {}", path.display()))?;
+    Ok(Some(token))
+}
+
+fn validate_token(token: &str) -> Result<()> {
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("expected 64 hex characters");
+    }
+    Ok(())
+}
+
 fn generate_token() -> String {
     use rand::RngCore;
     let mut buf = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut buf);
     hex::encode(buf)
+}
+
+fn write_private_text_file(path: &PathBuf, text: &str) -> Result<()> {
+    use std::io::Write;
+
+    let mut f = private_file(path)?;
+    f.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn private_file(path: &PathBuf) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn private_file(path: &PathBuf) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))
+}
+
+#[cfg(unix)]
+fn set_private_permissions(path: &PathBuf) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let perms = std::fs::Permissions::from_mode(0o600);
+    std::fs::set_permissions(path, perms)
+        .with_context(|| format!("setting permissions on {}", path.display()))
 }
 
 fn write_server_json(
@@ -459,4 +546,80 @@ fn write_server_json(
         let _ = std::fs::set_permissions(&path, perms);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_and_reuses_device_token() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().to_path_buf();
+
+        let first = load_or_create_device_token(&home)?;
+        let second = load_or_create_device_token(&home)?;
+
+        assert_eq!(first, second);
+        validate_token(&first)?;
+        assert_eq!(
+            std::fs::read_to_string(paths::device_token_path(&home))?.trim(),
+            first
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = std::fs::metadata(paths::device_token_path(&home))?
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn device_tokens_are_independent_across_data_dirs() -> Result<()> {
+        let first_home = tempfile::tempdir()?;
+        let second_home = tempfile::tempdir()?;
+
+        let first = load_or_create_device_token(&first_home.path().to_path_buf())?;
+        let second = load_or_create_device_token(&second_home.path().to_path_buf())?;
+
+        assert_ne!(first, second);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_persisted_device_token() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().to_path_buf();
+        std::fs::write(paths::device_token_path(&home), "not-a-token")?;
+
+        assert!(load_or_create_device_token(&home).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_legacy_server_json_token() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().to_path_buf();
+        let token = generate_token();
+        std::fs::write(
+            paths::server_json_path(&home),
+            serde_json::json!({ "token": token }).to_string(),
+        )?;
+
+        let migrated = load_or_create_device_token(&home)?;
+
+        assert_eq!(migrated, token);
+        assert_eq!(
+            std::fs::read_to_string(paths::device_token_path(&home))?.trim(),
+            token
+        );
+        Ok(())
+    }
 }

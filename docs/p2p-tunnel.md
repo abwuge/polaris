@@ -17,8 +17,8 @@ falling back to relaying task data through the root.
 ## WebRTC direct mode
 
 `polaris-server` registers itself with the public root automatically unless
-started with `--no-p2p`. The registration key is the server token from
-`~/.polaris/server.json`.
+started with `--no-p2p`. The registration key is the device token stored in
+`~/.polaris/device-token` and surfaced in `~/.polaris/server.json`.
 
 The hosted web client uses:
 
@@ -103,7 +103,7 @@ The client sidecar prints:
 POLARIS_P2P_WS_URL ws://127.0.0.1:<port>/ws
 ```
 
-Use that URL with the original `polaris-server` token.
+Use that URL with the original Polaris device token.
 
 ## Legacy Notes
 
