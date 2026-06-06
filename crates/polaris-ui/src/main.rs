@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tao::dpi::LogicalSize;
-use tao::event::{Event, WindowEvent};
+use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::window::WindowBuilder;
+use tracing::info;
 use tracing_subscriber::EnvFilter;
 use wry::http::{header, Request, Response, StatusCode};
 use wry::WebViewBuilder;
@@ -46,7 +47,7 @@ fn main() -> Result<()> {
         target_os = "ios",
         target_os = "android"
     ))]
-    let _webview = builder.build(&window).context("creating webview")?;
+    let webview = builder.build(&window).context("creating webview")?;
 
     #[cfg(not(any(
         target_os = "windows",
@@ -54,7 +55,7 @@ fn main() -> Result<()> {
         target_os = "ios",
         target_os = "android"
     )))]
-    let _webview = {
+    let webview = {
         use tao::platform::unix::WindowExtUnix;
         use wry::WebViewBuilderExtUnix;
         let vbox = window.default_vbox().context("missing gtk vbox")?;
@@ -62,13 +63,23 @@ fn main() -> Result<()> {
     };
 
     event_loop.run(move |event, _, control_flow| {
+        let _keep_alive = (&window, &webview);
         *control_flow = ControlFlow::Wait;
-        if let Event::WindowEvent {
-            event: WindowEvent::CloseRequested,
-            ..
-        } = event
-        {
-            *control_flow = ControlFlow::Exit;
+        match event {
+            Event::NewEvents(StartCause::Init) => info!("desktop event loop started"),
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                info!("desktop window close requested");
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Destroyed,
+                ..
+            } => info!("desktop window destroyed"),
+            Event::LoopDestroyed => info!("desktop event loop destroyed"),
+            _ => {}
         }
     });
 }
