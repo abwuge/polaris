@@ -9,8 +9,9 @@
   import ConnectionSettings from "./ConnectionSettings.svelte";
   import ContextSettings from "./ContextSettings.svelte";
   import OptionalNumber from "./OptionalNumber.svelte";
-  let { session }: { session: Session } = $props();
-  let tab = $state<"models" | "execution" | "context" | "memory" | "connection">("models");
+  import type { Theme, ThemeMode } from "../lib/theme.svelte";
+  let { session, theme }: { session: Session; theme: Theme } = $props();
+  let tab = $state<"models" | "execution" | "context" | "memory" | "appearance" | "connection">("models");
   let draft = $state<AppSettings | null>(null);
   let selected = $state("");
   let editing = $state(false);
@@ -119,13 +120,26 @@
       ><button class:active={tab === "context"} onclick={() => (tab = "context")}>上下文</button
       ><button class:active={tab === "memory"} onclick={() => (tab = "memory")}
         >记忆</button
+      ><button class:active={tab === "appearance"} onclick={() => (tab = "appearance")}
+        >外观</button
       ><button
         class:active={tab === "connection"}
         onclick={() => (tab = "connection")}>连接</button
       >
     </nav>
     <div class="settings-content">
-      {#if tab === "connection" || !session.connected}<ConnectionSettings
+      {#if tab === "appearance"}
+        <section class="settings-section">
+          <h2>外观</h2>
+          <label>界面颜色
+            <select value={theme.mode} onchange={(event) => theme.setMode(event.currentTarget.value as ThemeMode)}>
+              <option value="system">跟随系统</option>
+              <option value="light">浅色</option>
+              <option value="dark">深色</option>
+            </select>
+          </label>
+        </section>
+      {:else if tab === "connection" || !session.connected}<ConnectionSettings
           {session}
         />
       {:else if session.settingsError}<section class="settings-section">

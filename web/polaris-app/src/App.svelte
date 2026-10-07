@@ -4,27 +4,23 @@
     ListTodo,
     BrainCircuit,
     Settings,
-    Sun,
-    Moon,
     X,
   } from "@lucide/svelte";
   import { Session } from "./lib/session.svelte";
+  import { Theme } from "./lib/theme.svelte";
   import TaskView from "./components/TaskView.svelte";
   import SettingsView from "./components/SettingsView.svelte";
   import MemoryPanel from "./MemoryPanel.svelte";
   const session = new Session();
-  let theme = $state(
-    document.documentElement.dataset.theme === "light" ? "light" : "dark",
-  );
+  const theme = new Theme();
   onMount(() => {
+    const stopTheme = theme.listen();
     void session.init();
-    return () => session.close();
+    return () => {
+      stopTheme();
+      session.close();
+    };
   });
-  function toggleTheme(): void {
-    theme = theme === "light" ? "dark" : "light";
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem("polaris.theme", theme);
-  }
   function openMemory(): void {
     session.view = "memory";
     void session.perform(() => session.refreshMemory());
@@ -60,12 +56,7 @@
           ? session.connectionName
           : session.connection === "connecting"
             ? "连接中"
-            : "未连接"}</span
-      ><button class="icon-button" aria-label="切换主题" onclick={toggleTheme}
-        >{#if theme === "dark"}<Sun size={17} />{:else}<Moon
-            size={17}
-          />{/if}</button
-      >
+            : "未连接"}</span>
     </div>
   </aside>
   <main>
@@ -83,7 +74,7 @@
           onclick={() => (session.notice = "")}><X size={16} /></button
         >
       </div>{/if}
-    {#if session.view === "settings"}<SettingsView {session} />
+    {#if session.view === "settings"}<SettingsView {session} {theme} />
     {:else if session.view === "memory" && session.settings}<MemoryPanel
         snapshot={session.memory}
         settings={session.settings}

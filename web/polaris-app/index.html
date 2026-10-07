@@ -7,14 +7,15 @@
     <title>Polaris</title>
     <link rel="icon" type="image/png" href="/polaris-icon.png" />
     <script>
+      let themeMode = "system";
       try {
         const storedTheme = localStorage.getItem("polaris.theme");
-        const systemTheme = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
-        document.documentElement.dataset.theme =
-          storedTheme === "light" || storedTheme === "dark" ? storedTheme : systemTheme;
-      } catch {
-        document.documentElement.dataset.theme = "dark";
-      }
+        if (storedTheme === "light" || storedTheme === "dark") themeMode = storedTheme;
+      } catch {}
+      document.documentElement.dataset.themeMode = themeMode;
+      document.documentElement.dataset.theme = themeMode === "system"
+        ? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+        : themeMode;
     </script>
   </head>
   <body>
