@@ -22,3 +22,6 @@ pub use settings::{
     RoleSettings, SandboxSettings,
 };
 pub use task::{TaskId, TaskState, TaskStatus};
+
+pub mod chat;
+pub use chat::*;

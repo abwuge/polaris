@@ -43,11 +43,21 @@ impl TaskChannel {
 #[derive(Default)]
 pub struct RuntimePool {
     tasks: Mutex<HashMap<TaskId, Arc<TaskChannel>>>,
+    chats: Mutex<HashMap<TaskId, Arc<Mutex<()>>>>,
 }
 
 impl RuntimePool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub async fn chat_lock(&self, id: TaskId) -> Arc<Mutex<()>> {
+        self.chats
+            .lock()
+            .await
+            .entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub async fn ensure(&self, task_id: TaskId) -> Arc<TaskChannel> {
@@ -91,6 +101,7 @@ pub fn spawn_task_tailer(
     global_tx: broadcast::Sender<ServerEvent>,
 ) {
     tokio::spawn(async move {
+        let mut last_chat = None;
         let mut last_event = EventSeq::ZERO;
         let mut last_decisions = HashMap::new();
         let mut last_progress: Option<(u64, u64, u64, u8)> = None;
@@ -106,6 +117,13 @@ pub fn spawn_task_tailer(
             tokio::time::sleep(Duration::from_millis(250)).await;
             let channel = pool.get(task_id).await;
             let Some(channel) = channel else { break };
+
+            if let Ok(signature) = store.chat_signature(task_id).await {
+                if Some(signature) != last_chat {
+                    last_chat = Some(signature);
+                    let _ = global_tx.send(ServerEvent::ChatChanged { task_id });
+                }
+            }
 
             // events
             match store.events_after(task_id, last_event).await {

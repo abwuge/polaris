@@ -35,6 +35,7 @@ pub struct QualityGate {
     client: Arc<dyn LlmClient>,
     model: ModelId,
     memory: Option<Arc<crate::memory::MemoryService>>,
+    chat: Option<Arc<crate::Store>>,
 }
 
 impl QualityGate {
@@ -43,7 +44,13 @@ impl QualityGate {
             client,
             model,
             memory: None,
+            chat: None,
         }
+    }
+
+    pub fn with_chat(mut self, store: Arc<crate::Store>) -> Self {
+        self.chat = Some(store);
+        self
     }
 
     pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryService>) -> Self {
@@ -70,6 +77,27 @@ impl QualityGate {
                 if memory.enabled_for(task_id).await {
                     let _=memory.store.memory_evidence_bounded(task_id,"acceptance_result",&serde_json::json!({"command":cmd,"exit_code":out.exit_code,"stdout":tail(&out.stdout,4000),"stderr":tail(&out.stderr,4000)}).to_string(),out.stdout.len()>4000||out.stderr.len()>4000).await;
                 }
+            }
+            if let Some(store) = &self.chat {
+                store
+                    .role_message(
+                        task_id,
+                        polaris_core::AgentRole::QualityGate,
+                        vec![
+                            polaris_core::AgentRole::GoalKeeper,
+                            polaris_core::AgentRole::TechDirector,
+                        ],
+                        polaris_core::ChatKind::Tool,
+                        format!(
+                            "$ {cmd}\n退出码：{}\n\n{}\n{}",
+                            out.exit_code,
+                            tail(&out.stdout, 4000),
+                            tail(&out.stderr, 4000)
+                        ),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| RoleError::new(e.to_string()))?;
             }
             check_results.push(CheckResult {
                 command: cmd.clone(),

@@ -453,32 +453,42 @@ pub async fn handle_text_connection(
                 }
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
-            Command::GiveFeedback {
+            Command::SendMessage {
                 task_id,
-                kind,
-                note,
+                message_id,
+                content,
+                recipients,
+                broadcast,
+                confirmation,
             } => {
                 match state
                     .store
-                    .put_feedback(task_id, &kind, note.as_deref())
+                    .send_user_message(
+                        task_id,
+                        message_id,
+                        content,
+                        recipients,
+                        broadcast,
+                        confirmation.as_deref(),
+                    )
                     .await
                 {
-                    Ok(()) => {
-                        if state.memory.enabled_for(task_id).await {
-                            let _ = state
-                                .store
-                                .memory_evidence(
-                                    task_id,
-                                    "user_statement",
-                                    &format!("feedback={kind}, note={}", note.unwrap_or_default()),
-                                )
-                                .await;
-                            let _ = state.store.memory_enqueue(task_id).await;
-                            state.broadcast_global(ServerEvent::MemoryChanged);
-                        }
+                    Ok(_) => {
+                        state.broadcast_global(ServerEvent::ChatChanged { task_id });
                         let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                        if state
+                            .store
+                            .get_task(task_id)
+                            .await
+                            .is_ok_and(|(task, _)| task.status != polaris_core::TaskStatus::Running)
+                        {
+                            let state = state.clone();
+                            tokio::spawn(async move {
+                                respond_closed_chat(&state, task_id).await;
+                            });
+                        }
                     }
-                    Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
                 }
             }
             Command::GetMemories {
@@ -715,6 +725,7 @@ async fn build_snapshot(store: &Store, task_id: TaskId) -> anyhow::Result<Server
     Ok(ServerEvent::TaskSnapshot {
         task_id,
         recent_events,
+        messages: store.chat_messages(task_id).await?,
         use_memory: store.memory_task_enabled(task_id).await?,
         decisions,
         status: task.status,
@@ -796,6 +807,84 @@ async fn start_task(
 
     drop(join);
     Ok(task_id)
+}
+
+async fn respond_closed_chat(state: &AppState, task: TaskId) {
+    let lock = state.pool.chat_lock(task).await;
+    let _guard = lock.lock().await;
+    let result: anyhow::Result<()> = async {
+        let settings = state.store.load_app_settings().await?;
+        let models = &state.memory.models;
+        let primary = models.primary(&settings).await?;
+        for role in polaris_core::TASK_ROLES {
+            let binding = match role {
+                polaris_core::AgentRole::Executor => &settings.executor,
+                polaris_core::AgentRole::GoalKeeper => &settings.goal_keeper,
+                polaris_core::AgentRole::TechDirector => &settings.tech_director,
+                polaris_core::AgentRole::QualityGate => &settings.quality_gate,
+            };
+            let selected = models.role(binding, &primary).await?;
+            while let Some(message) = state.store.pending_chat(task, role).await? {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(90),
+                    polaris_runtime::chat::respond_pending(
+                        &state.store,
+                        task,
+                        role,
+                        &selected.client,
+                        &selected.model,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok((_, tokens))) => {
+                        if let Some((steps, used, seconds, pct)) =
+                            state.store.get_progress(task).await?
+                        {
+                            state
+                                .store
+                                .put_progress(
+                                    task,
+                                    steps,
+                                    used + tokens.total() as u64,
+                                    seconds,
+                                    pct,
+                                )
+                                .await?;
+                        }
+                    }
+                    result => {
+                        let error = match result {
+                            Ok(Err(e)) => e.to_string(),
+                            _ => "角色回复超时，请重新发送".into(),
+                        };
+                        state
+                            .store
+                            .finish_delivery(message.id, role, Some(&error))
+                            .await?;
+                    }
+                }
+                state.broadcast_global(ServerEvent::ChatChanged { task_id: task });
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        for role in polaris_core::TASK_ROLES {
+            while let Ok(Some(message)) = state.store.pending_chat(task, role).await {
+                if state
+                    .store
+                    .finish_delivery(message.id, role, Some(&error.to_string()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        state.broadcast_global(ServerEvent::ChatChanged { task_id: task });
+    }
 }
 
 #[cfg(test)]

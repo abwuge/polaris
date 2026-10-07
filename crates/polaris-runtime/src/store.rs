@@ -48,6 +48,7 @@ impl Store {
 
         let store = Self { pool };
         store.initialize_schema().await?;
+        store.initialize_chat_schema().await?;
         store.initialize_settings_schema().await?;
         store.initialize_memory_schema().await?;
         Ok(store)
@@ -98,13 +99,6 @@ impl Store {
                 event_seq INTEGER NOT NULL,
                 completed_goals_json TEXT NOT NULL,
                 note TEXT
-            )",
-            "CREATE TABLE IF NOT EXISTS feedback (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                note TEXT,
-                created_at TEXT NOT NULL
             )",
             "CREATE TABLE IF NOT EXISTS task_progress (
                 task_id TEXT PRIMARY KEY,
@@ -422,24 +416,6 @@ impl Store {
             completed_goals: serde_json::from_str(r.get::<&str, _>("completed_goals_json"))?,
             note: r.get("note"),
         }))
-    }
-
-    // ----- Feedback ---------------------------------------------------------
-
-    pub async fn put_feedback(
-        &self,
-        task_id: TaskId,
-        kind: &str,
-        note: Option<&str>,
-    ) -> Result<()> {
-        sqlx::query("INSERT INTO feedback(task_id, kind, note, created_at) VALUES (?, ?, ?, ?)")
-            .bind(task_id.0.to_string())
-            .bind(kind)
-            .bind(note)
-            .bind(Utc::now().to_rfc3339())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
     }
 
     pub async fn put_progress(

@@ -4,6 +4,7 @@ import { connectionDetailLabel, taskStatusLabel } from "./i18n";
 import type {
   AppSettings,
   Command,
+  ChatMessage,
   Decision,
   Event,
   MemorySnapshot,
@@ -31,6 +32,7 @@ export class Session {
   branch = $state("");
   goal = $state("");
   events = $state<Event[]>([]);
+  messages = $state<ChatMessage[]>([]);
   decisions = $state<Decision[]>([]);
   progress = $state<ProgressView>({
     steps: 0,
@@ -190,6 +192,7 @@ export class Session {
     this.branch = "";
     this.goal = "";
     this.events = [];
+    this.messages = [];
     this.decisions = [];
     this.progress = {
       steps: 0,
@@ -275,6 +278,7 @@ export class Session {
       case "task_snapshot":
         if (this.selected === event.task_id) {
           this.events = event.recent_events;
+          this.messages = event.messages;
           this.decisions = event.decisions;
           this.status = event.status;
           this.branch = event.branch;
@@ -307,6 +311,9 @@ export class Session {
         break;
       case "task_progress":
         if (this.selected === event.task_id) this.progress = event.progress;
+        break;
+      case "chat_changed":
+        if (this.selected === event.task_id) this.send({ type: "get_task_snapshot", task_id: event.task_id });
         break;
       case "memory_snapshot":
         this.memory = event.snapshot;

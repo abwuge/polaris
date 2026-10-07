@@ -774,3 +774,58 @@ main {
   color: var(--muted);
   margin-top: 18px;
 }
+
+/* Organization navigation and addressed conversations. */
+.organization { padding: 24px; }
+.organization h3 { margin: 0; }
+.org-root { width: min(100%, 260px); margin: 24px auto 0; }
+.org-branches { display: grid; grid-template-columns: 1fr 1fr; gap: 30px; position: relative; padding-top: 30px; max-width: 580px; margin: auto; }
+.org-branches::before { content: ''; position: absolute; top: 0; left: 50%; height: 15px; border-left: 1px solid var(--border); }
+.org-branches::after { content: ''; position: absolute; top: 15px; left: 25%; width: 50%; border-top: 1px solid var(--border); }
+.org-branch { min-width: 0; position: relative; }
+.org-branch::before { content: ''; position: absolute; top: -15px; left: 50%; height: 15px; border-left: 1px solid var(--border); }
+.org-leaf { padding-top: 30px; position: relative; }
+.org-leaf::before { content: ''; position: absolute; top: 0; left: 50%; height: 30px; border-left: 1px solid var(--border); }
+.organization .role-card { width: 100%; min-height: 115px; text-align: left; }
+.organization .role-card p { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.chat-thread { padding: 0; overflow: hidden; }
+.chat-header { padding: 18px 22px; border-bottom: 1px solid var(--border); display: flex; gap: 16px; justify-content: space-between; align-items: center; }
+.chat-heading { display: flex; gap: 12px; align-items: center; min-width: 0; }
+.chat-heading h3 { margin: 0 0 4px; }
+.chat-heading small { display: block; overflow-wrap: anywhere; }
+.chat-messages { height: min(58vh, 600px); min-height: 260px; overflow-y: auto; padding: 24px; display: flex; flex-direction: column; gap: 22px; }
+.chat-message { max-width: 88%; width: fit-content; align-self: flex-start; min-width: 0; }
+.chat-message.from-user { align-self: flex-end; }
+.message-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.from-user .message-meta { justify-content: flex-end; }
+.message-meta strong { color: var(--text-primary); font-weight: 550; }
+.message-bubble { background: var(--surface-2); border: 1px solid var(--border); padding: 12px 16px; border-radius: 2px 12px 12px; overflow-wrap: anywhere; }
+.from-user .message-bubble { background: color-mix(in srgb, var(--accent) 13%, var(--surface)); border-radius: 12px 2px 12px 12px; }
+.message-bubble p { white-space: pre-wrap; margin: 0; font-size: 14px; }
+.message-targets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; color: var(--accent); font-size: 12px; }
+.message-bubble pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 350px; overflow-y: auto; font-size: 12px; margin-bottom: 0; }
+.message-bubble summary { font-family: ui-monospace, monospace; font-size: 12px; }
+.chat-message > small { display: block; font-size: 11px; margin-top: 5px; overflow-wrap: anywhere; }
+.delivery-error { color: var(--danger); }
+.failed-message { border-color: var(--danger); }
+.chat-empty { margin: auto; text-align: center; color: var(--muted); font-size: 13px; }
+.chat-composer { border-top: 1px solid var(--border); padding: 16px 22px; }
+.chat-composer textarea { margin-top: 0; margin-bottom: 12px; }
+.recipient-picker, .conversation-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.recipient-picker button, .conversation-tabs button { font-size: 12px; padding: 6px 9px; }
+.recipient-picker button.selected, .conversation-tabs button.selected { border-color: var(--accent); color: var(--accent); }
+.task-conversations > summary { padding: 16px 4px; cursor: pointer; }
+.task-conversations > summary span { margin-left: 10px; }
+.broadcast-dialog { width: min(440px, calc(100vw - 32px)); border: 1px solid var(--border); border-radius: 14px; background: var(--surface); color: var(--text-primary); padding: 24px; box-shadow: var(--shadow); }
+.broadcast-dialog::backdrop { background: #0008; }
+.broadcast-dialog h3 { margin: 0; }
+.broadcast-dialog p { font-size: 14px; margin: 18px 0; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+@media(max-width: 600px) {
+  .organization { padding: 16px; }
+  .org-branches { gap: 12px; }
+  .organization .role-card { padding: 12px; }
+  .chat-header, .chat-composer { padding: 14px; }
+  .chat-messages { padding: 16px 12px; }
+  .chat-message { max-width: 95%; }
+}

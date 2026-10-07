@@ -123,10 +123,12 @@ impl Orchestrator {
         role: AgentRole,
         client: &Arc<dyn LlmClient>,
     ) -> Arc<dyn LlmClient> {
-        self.memory
+        let client = self
+            .memory
             .as_ref()
             .map(|m| m.client(client.clone(), task, role))
-            .unwrap_or_else(|| client.clone())
+            .unwrap_or_else(|| client.clone());
+        crate::chat::scoped_client(client, self.store.clone(), task, role)
     }
 
     async fn memory_enabled(&self, task: TaskId) -> bool {
@@ -180,6 +182,17 @@ impl Orchestrator {
             };
             self.store.set_task_status(id, status).await?;
         }
+        for role in polaris_core::TASK_ROLES {
+            while let Some(message) = self.store.pending_chat(id, role).await? {
+                self.store
+                    .finish_delivery(
+                        message.id,
+                        role,
+                        Some("任务已结束，这条消息尚未处理；请重新发送以继续交流"),
+                    )
+                    .await?;
+            }
+        }
         if self.memory_enabled(id).await {
             let _ = self
                 .store
@@ -220,7 +233,8 @@ impl Orchestrator {
                 &self.config.quality_gate.client,
             ),
             self.config.quality_gate.model.clone(),
-        );
+        )
+        .with_chat(self.store.clone());
         let qa = if let Some(memory) = &self.memory {
             qa.with_memory(memory.clone())
         } else {
@@ -274,6 +288,7 @@ impl Orchestrator {
         let sandbox_for_qa = Sandbox::new(self.config.sandbox.clone());
 
         loop {
+            let chat_version = self.store.latest_user_message(task_id).await?;
             if self.cancel.load(Ordering::SeqCst) {
                 status = TaskStatus::Aborted;
                 break;
@@ -325,6 +340,18 @@ impl Orchestrator {
                     },
                 )
                 .await?;
+            if let Some(evidence) = executor.latest_chat() {
+                self.store
+                    .role_message(
+                        task_id,
+                        AgentRole::Executor,
+                        vec![AgentRole::QualityGate],
+                        evidence.0,
+                        evidence.1,
+                        None,
+                    )
+                    .await?;
+            }
             usage.steps += 1;
             let emit = telemetry.ingest_line(&line)?;
             let mut completion = None;
@@ -454,8 +481,29 @@ impl Orchestrator {
                 .await?;
 
             self.store.put_decision(&decision).await?;
+            self.store
+                .role_message(
+                    task_id,
+                    AgentRole::GoalKeeper,
+                    if matches!(
+                        decision.level,
+                        InterventionLevel::Remind | InterventionLevel::Correct
+                    ) {
+                        vec![AgentRole::TechDirector]
+                    } else {
+                        vec![]
+                    },
+                    polaris_core::ChatKind::Reply,
+                    decision.rationale.clone(),
+                    None,
+                )
+                .await?;
 
             if completion.is_some() && decision.level == InterventionLevel::Allow {
+                // New guidance arriving during acceptance must be considered before delivery.
+                if self.store.latest_user_message(task_id).await? != chat_version {
+                    continue;
+                }
                 status = TaskStatus::Succeeded;
                 break;
             }
@@ -501,6 +549,16 @@ impl Orchestrator {
                     .await?;
                 decision.instruction = Some(instruction.clone());
                 self.store.put_decision(&decision).await?;
+                self.store
+                    .role_message(
+                        task_id,
+                        AgentRole::TechDirector,
+                        vec![AgentRole::Executor],
+                        polaris_core::ChatKind::Handoff,
+                        instruction.clone(),
+                        None,
+                    )
+                    .await?;
                 executor.inject_intervention(instruction);
                 let ev = telemetry.emit(
                     EventKind::InterventionApplied {
@@ -578,6 +636,59 @@ impl Orchestrator {
         F: Future<Output = RoleResult<T>>,
         S: FnOnce(&T) -> String,
     {
+        for role in polaris_core::TASK_ROLES {
+            let binding = match role {
+                AgentRole::Executor => &self.config.executor,
+                AgentRole::GoalKeeper => &self.config.goal_keeper,
+                AgentRole::QualityGate => &self.config.quality_gate,
+                AgentRole::TechDirector => &self.config.tech_director,
+            };
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(OrchestratorError::Cancelled);
+            }
+            if self.store.pending_chat(task_id, role).await?.is_none() {
+                continue;
+            }
+            if usage.exhausted(&self.config.budget) {
+                return Err(OrchestratorError::BudgetExhausted);
+            }
+            let chat = crate::chat::respond_pending(
+                &self.store,
+                task_id,
+                role,
+                &binding.client,
+                &binding.model,
+            );
+            let wait_cancel = async {
+                while !self.cancel.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let timeout = self
+                .config
+                .budget
+                .max_wall_clock_secs
+                .map(|max| Duration::from_secs(max).saturating_sub(started.elapsed()))
+                .unwrap_or(Duration::from_secs(90))
+                .min(Duration::from_secs(90));
+            let result = tokio::select! {
+                value = tokio::time::timeout(timeout,chat) => value,
+                _ = wait_cancel => return Err(OrchestratorError::Cancelled),
+            };
+            match result {
+                Ok(Ok((_, tokens))) => usage.tokens_used += tokens.total() as u64,
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => {
+                    if let Some(message) = self.store.pending_chat(task_id, role).await? {
+                        self.store
+                            .finish_delivery(message.id, role, Some("角色回复超时，请重新发送"))
+                            .await?;
+                    }
+                }
+            }
+            usage.wall_clock_secs = started.elapsed().as_secs();
+            self.publish_progress(task_id, usage).await?;
+        }
         if self.cancel.load(Ordering::SeqCst) {
             return Err(OrchestratorError::Cancelled);
         }
@@ -645,15 +756,21 @@ impl Orchestrator {
                         .memory_evidence(task_id, kind, &value_json.to_string())
                         .await;
                 }
-                self.role_event(
-                    telemetry,
-                    role,
-                    RoleStatus::Completed,
-                    model,
-                    summary(&value),
-                    tokens,
-                )
-                .await?;
+                let text = summary(&value);
+                if role == AgentRole::QualityGate {
+                    self.store
+                        .role_message(
+                            task_id,
+                            role,
+                            vec![AgentRole::GoalKeeper, AgentRole::TechDirector],
+                            polaris_core::ChatKind::Reply,
+                            text.clone(),
+                            None,
+                        )
+                        .await?;
+                }
+                self.role_event(telemetry, role, RoleStatus::Completed, model, text, tokens)
+                    .await?;
                 Ok(value)
             }
             Err(e) => {

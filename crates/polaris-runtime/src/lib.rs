@@ -24,3 +24,5 @@ pub use settings::{AppSettings, Protocol, ProviderProfile, RoleSettings, Sandbox
 pub use store::Store;
 pub use telemetry::{RuleConfig, Telemetry};
 mod context;
+
+pub mod chat;

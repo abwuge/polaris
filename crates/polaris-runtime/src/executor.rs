@@ -290,6 +290,39 @@ impl Executor {
         Ok(telemetry_line)
     }
 
+    pub fn latest_chat(&self) -> Option<(polaris_core::ChatKind, String)> {
+        let h = self.history.last()?;
+        let content = match &h.step {
+            ExecutorStep::Read { file, intent } => {
+                format!("读取 {file}\n{intent}\n\n{}", h.observation)
+            }
+            ExecutorStep::Edit { file, intent, .. } => {
+                format!("修改 {file}\n{intent}\n\n{}", h.observation)
+            }
+            ExecutorStep::Run { command, intent } => {
+                format!("$ {command}\n{intent}\n\n{}", h.observation)
+            }
+            ExecutorStep::Report {
+                current_action,
+                completed,
+                self_assessment,
+            } => format!(
+                "{current_action}\n{}\n{self_assessment}",
+                completed.join("\n")
+            ),
+            ExecutorStep::Done { summary } => summary.clone(),
+        };
+        let kind = if matches!(
+            h.step,
+            ExecutorStep::Read { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Run { .. }
+        ) {
+            polaris_core::ChatKind::Tool
+        } else {
+            polaris_core::ChatKind::Reply
+        };
+        Some((kind, content))
+    }
+
     pub fn latest_evidence(&self) -> Option<(String, bool)> {
         let h = self.history.last()?;
         if !matches!(
