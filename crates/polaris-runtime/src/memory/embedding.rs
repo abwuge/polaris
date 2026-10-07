@@ -607,7 +607,7 @@ fn encode(
         }
         out.extend(
             model
-                .embed(batch.to_vec(), Some(4))
+                .embed(batch, Some(4))
                 .map_err(|e| e.to_string())?
                 .into_iter()
                 .map(normalize)

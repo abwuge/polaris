@@ -621,21 +621,16 @@ impl Orchestrator {
                 Ok(value)
             }
             Err(e) => {
-                // Provider responses can contain sensitive request details; expose a stable failure label.
                 let label = match &e {
-                    OrchestratorError::Cancelled => "任务已停止",
-                    OrchestratorError::BudgetExhausted => "任务预算已用完",
-                    _ => "角色调用失败",
+                    OrchestratorError::Cancelled => "任务已停止".into(),
+                    OrchestratorError::BudgetExhausted => "任务预算已用完".into(),
+                    _ => crate::memory::scrub(&e.to_string())
+                        .chars()
+                        .take(600)
+                        .collect::<String>(),
                 };
-                self.role_event(
-                    telemetry,
-                    role,
-                    RoleStatus::Failed,
-                    model,
-                    label.into(),
-                    tokens,
-                )
-                .await?;
+                self.role_event(telemetry, role, RoleStatus::Failed, model, label, tokens)
+                    .await?;
                 warn!(?role, "role call failed");
                 Err(e)
             }

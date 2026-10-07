@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -93,12 +94,11 @@ fn main() -> Result<()> {
     });
 }
 
-#[derive(Debug)]
+#[derive(serde::Deserialize)]
 struct ServerJson {
     host: String,
     port: u16,
     token: String,
-    pid: u32,
 }
 
 fn ensure_server() -> Result<ServerJson> {
@@ -107,7 +107,7 @@ fn ensure_server() -> Result<ServerJson> {
     let server_json = home.join("server.json");
 
     if let Ok(server) = read_server_json(&server_json) {
-        if pid_alive(server.pid) {
+        if server_reachable(&server) {
             return Ok(server);
         }
     }
@@ -117,7 +117,7 @@ fn ensure_server() -> Result<ServerJson> {
     while started.elapsed() < Duration::from_secs(8) {
         std::thread::sleep(Duration::from_millis(150));
         if let Ok(server) = read_server_json(&server_json) {
-            if pid_alive(server.pid) {
+            if server_reachable(&server) {
                 return Ok(server);
             }
         }
@@ -133,7 +133,6 @@ fn desktop_profile_script(server: &ServerJson) -> String {
         "url": format!("{}:{}", server.host, server.port),
         "token": server.token,
         "ws": format!("ws://{}:{}/ws", server.host, server.port),
-        "info": format!("http://{}:{}/info", server.host, server.port),
         "transport": "websocket",
     });
     format!("window.__POLARIS_BOOTSTRAP__ = {profile}; window.__POLARIS_OPEN_EXTERNAL__ = url => window.ipc.postMessage(JSON.stringify(url));")
@@ -205,29 +204,8 @@ fn mime_for(path: &str) -> &'static str {
     }
 }
 
-fn read_server_json(path: &PathBuf) -> Result<ServerJson> {
-    let text = std::fs::read_to_string(path)?;
-    let value: serde_json::Value = serde_json::from_str(&text)?;
-    Ok(ServerJson {
-        host: value
-            .get("host")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| anyhow::anyhow!("server.json: host missing"))?
-            .to_string(),
-        port: value
-            .get("port")
-            .and_then(|x| x.as_u64())
-            .ok_or_else(|| anyhow::anyhow!("server.json: port missing"))? as u16,
-        token: value
-            .get("token")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| anyhow::anyhow!("server.json: token missing"))?
-            .to_string(),
-        pid: value
-            .get("pid")
-            .and_then(|x| x.as_u64())
-            .ok_or_else(|| anyhow::anyhow!("server.json: pid missing"))? as u32,
-    })
+fn read_server_json(path: &Path) -> Result<ServerJson> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
 fn polaris_home() -> PathBuf {
@@ -240,7 +218,7 @@ fn polaris_home() -> PathBuf {
     PathBuf::from(".polaris")
 }
 
-fn spawn_server(home: &PathBuf) -> Result<()> {
+fn spawn_server(home: &Path) -> Result<()> {
     let exe = locate_server_binary()?;
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("--bind")
@@ -298,20 +276,8 @@ fn which_binary(name: &str) -> Result<PathBuf> {
     anyhow::bail!("{name} not in PATH");
 }
 
-fn pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    unsafe {
-        kill(pid as i32, 0) == 0
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
-#[cfg(unix)]
-extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
+fn server_reachable(server: &ServerJson) -> bool {
+    format!("{}:{}", server.host, server.port)
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok())
 }

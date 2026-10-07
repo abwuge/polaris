@@ -1,5 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -94,12 +94,13 @@ async fn main() -> Result<()> {
     }
 
     std::env::set_var("POLARIS_HOME", &home);
-    init_tracing(&home);
+    init_tracing();
 
     // Single-instance lock.
     let lock_path = paths::server_lock_path(&home);
     let lock_file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
@@ -246,7 +247,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn status_command(home: &PathBuf) -> Result<()> {
+fn status_command(home: &Path) -> Result<()> {
     let Some(info) = read_server_json(home)? else {
         println!("polaris-server: stopped");
         return Ok(());
@@ -274,7 +275,7 @@ fn status_command(home: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn stop_command(home: &PathBuf) -> Result<()> {
+fn stop_command(home: &Path) -> Result<()> {
     let Some(info) = read_server_json(home)? else {
         println!("polaris-server: already stopped");
         return Ok(());
@@ -295,7 +296,7 @@ fn stop_command(home: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn restart_command(home: &PathBuf, args: &Args) -> Result<()> {
+fn restart_command(home: &Path, args: &Args) -> Result<()> {
     let previous = read_server_json(home)?;
     if previous.as_ref().is_some_and(|info| pid_alive(info.pid)) {
         stop_command(home)?;
@@ -342,7 +343,7 @@ fn restart_command(home: &PathBuf, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn read_server_json(home: &PathBuf) -> Result<Option<ServerJson>> {
+fn read_server_json(home: &Path) -> Result<Option<ServerJson>> {
     let path = paths::server_json_path(home);
     if !path.exists() {
         return Ok(None);
@@ -424,8 +425,7 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
     ws.on_upgrade(move |socket| handle_ws(socket, state))
 }
 
-fn init_tracing(home: &PathBuf) {
-    let _ = home;
+fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -434,7 +434,7 @@ fn init_tracing(home: &PathBuf) {
         .init();
 }
 
-fn load_or_create_device_token(home: &PathBuf) -> Result<String> {
+fn load_or_create_device_token(home: &Path) -> Result<String> {
     let path = paths::device_token_path(home);
     if path.exists() {
         let token = std::fs::read_to_string(&path)
@@ -506,7 +506,7 @@ fn set_private_permissions(path: &PathBuf) -> Result<()> {
 }
 
 fn write_server_json(
-    home: &PathBuf,
+    home: &Path,
     addr: &SocketAddr,
     token: &str,
     server_id: &str,
@@ -582,8 +582,8 @@ mod tests {
         let first_home = tempfile::tempdir()?;
         let second_home = tempfile::tempdir()?;
 
-        let first = load_or_create_device_token(&first_home.path().to_path_buf())?;
-        let second = load_or_create_device_token(&second_home.path().to_path_buf())?;
+        let first = load_or_create_device_token(first_home.path())?;
+        let second = load_or_create_device_token(second_home.path())?;
 
         assert_ne!(first, second);
         Ok(())

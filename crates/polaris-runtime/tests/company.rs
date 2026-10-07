@@ -415,7 +415,7 @@ async fn memory_captures_actual_observations_acceptance_and_queues_after_complet
     let keeper = Scripted::new(vec![decision("allow")]);
     let director = Scripted::new(vec![]);
     let (runner, store) = setup(&work, &db, exec, quality, keeper, director, 1, 2).await;
-    let mut settings = polaris_core::AppSettings::defaults();
+    let mut settings = polaris_core::AppSettings::default();
     settings.memory.embedding.backend = "disabled".into();
     store.save_app_settings(&settings).await.unwrap();
     let memory = polaris_runtime::memory::MemoryService::new(store.clone(), db.path().into());

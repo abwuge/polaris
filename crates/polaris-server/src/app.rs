@@ -8,12 +8,17 @@ use tokio::sync::broadcast;
 
 use crate::runtime_pool::RuntimePool;
 
+pub struct PendingLogin {
+    pub url: String,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
     pub memory: Arc<polaris_runtime::memory::MemoryService>,
     pub pool: Arc<RuntimePool>,
-    pub login: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    pub login: Arc<tokio::sync::Mutex<Option<PendingLogin>>>,
     /// Global broadcast channel for alerts + config-change notifications.
     pub global_tx: broadcast::Sender<ServerEvent>,
     /// Auth token (32-byte hex). Clients must present this in Hello.

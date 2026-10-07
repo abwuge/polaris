@@ -203,7 +203,7 @@ async fn accept_webrtc_offer(
                     continue;
                 }
             };
-            if signal_sink.send(Message::Text(text.into())).await.is_err() {
+            if signal_sink.send(Message::Text(text)).await.is_err() {
                 break;
             }
         }
@@ -392,7 +392,7 @@ async fn write_control_ws<S>(ws: &mut WebSocketStream<S>, frame: &Control) -> Re
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    ws.send(Message::Text(serde_json::to_string(frame)?.into()))
+    ws.send(Message::Text(serde_json::to_string(frame)?))
         .await?;
     Ok(())
 }

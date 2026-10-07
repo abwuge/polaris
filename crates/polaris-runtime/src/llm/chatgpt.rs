@@ -235,18 +235,23 @@ impl ChatGptAuth {
                 continue;
             }
             let result = self.exchange(&attempt, &params).await;
-            let message = if result.is_ok() {
-                "登录完成，可以返回 Polaris。"
+            let message = if result
+                .as_ref()
+                .is_ok_and(|(_, account)| account.plan_enabled)
+            {
+                "ChatGPT 订阅已授权，可以返回 Polaris。"
+            } else if result.is_ok() {
+                "已登录，尚未授权使用订阅。请返回 Polaris 授权或配置 API。"
             } else {
                 "登录未完成，请返回 Polaris 查看原因。"
             };
-            reply(
+            let _ = reply(
                 &mut socket,
                 if result.is_ok() { 200 } else { 400 },
                 message,
                 result.is_ok(),
             )
-            .await?;
+            .await;
             return result;
         }
     }
@@ -351,23 +356,7 @@ impl ChatGptAuth {
             .error_for_status()?
             .json()
             .await?;
-        let header = decode_header(token)?;
-        if header.alg != Algorithm::RS256 {
-            bail!("ID token 签名算法不支持");
-        }
-        let key = jwks
-            .find(header.kid.as_deref().context("ID token key ID 缺失")?)
-            .context("ID token 签名密钥缺失")?;
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_issuer(&[ISSUER]);
-        validation.set_audience(&[client_id]);
-        validation.leeway = 5;
-        validation.set_required_spec_claims(&["sub", "exp", "iat", "iss", "aud"]);
-        let identity = decode::<Identity>(token, &DecodingKey::from_jwk(key)?, &validation)?.claims;
-        if identity.sub.is_empty() || identity.nonce.as_deref() != Some(nonce) {
-            bail!("ID token 身份或 nonce 不匹配");
-        }
-        Ok(identity)
+        validate_identity(token, &jwks, client_id, nonce)
     }
     pub async fn access_token(&self, id: &str) -> Result<String> {
         let mut records = self.registrations.lock().await;
@@ -393,13 +382,16 @@ impl ChatGptAuth {
                 ])
                 .send()
                 .await?;
-            if response.status() == reqwest::StatusCode::BAD_REQUEST
-                || response.status() == reqwest::StatusCode::UNAUTHORIZED
-            {
-                registration.access_token = None;
-                registration.refresh_token = None;
-                self.save(records)?;
-                bail!("ChatGPT 登录已过期，请重新登录");
+            if !response.status().is_success() {
+                let status = response.status();
+                let error: serde_json::Value = response.json().await?;
+                if error["error"].as_str() == Some("invalid_grant") {
+                    registration.access_token = None;
+                    registration.refresh_token = None;
+                    self.save(records)?;
+                    bail!("ChatGPT 登录已过期，请重新登录");
+                }
+                bail!("ChatGPT 令牌刷新失败（HTTP {status}），请稍后重试");
             }
             let tokens: TokenSet = response.error_for_status()?.json().await?;
             if !tokens.token_type.eq_ignore_ascii_case("bearer") {
@@ -419,10 +411,7 @@ impl ChatGptAuth {
         if !registration.account().plan_enabled {
             bail!("ChatGPT 订阅权限已变更，请重新授权");
         }
-        Ok(registration
-            .access_token
-            .clone()
-            .context("请登录 ChatGPT")?)
+        registration.access_token.clone().context("请登录 ChatGPT")
     }
     pub async fn models(&self, id: &str) -> Result<Vec<ModelOption>> {
         #[derive(Deserialize)]
@@ -455,19 +444,38 @@ impl ChatGptAuth {
             })
             .collect())
     }
+    pub async fn forget(&self, id: &str) -> Result<bool> {
+        let confirmed = self.sign_out(id).await?;
+        let mut records = self.registrations.lock().await;
+        self.load(&mut records)?;
+        let records = records.as_mut().unwrap();
+        records.remove(id);
+        self.save(records)?;
+        Ok(confirmed)
+    }
     pub async fn sign_out(&self, id: &str) -> Result<bool> {
         let mut records = self.registrations.lock().await;
         self.load(&mut records)?;
         let records = records.as_mut().unwrap();
         let registration = records.get_mut(id).context("ChatGPT 账号不存在")?;
-        let confirmed = if let Some(token) = &registration.refresh_token {
+        let token = registration
+            .refresh_token
+            .as_deref()
+            .map(|token| (token, "refresh_token"))
+            .or_else(|| {
+                registration
+                    .access_token
+                    .as_deref()
+                    .map(|token| (token, "access_token"))
+            });
+        let confirmed = if let Some((token, hint)) = token {
             match self.discovery().await {
                 Ok(d) => self
                     .http
                     .post(d.revocation_endpoint)
                     .form(&[
-                        ("token", token.as_str()),
-                        ("token_type_hint", "refresh_token"),
+                        ("token", token),
+                        ("token_type_hint", hint),
                         ("client_id", registration.client_id.as_str()),
                     ])
                     .send()
@@ -486,6 +494,25 @@ impl ChatGptAuth {
         Ok(confirmed)
     }
 }
+fn validate_identity(token: &str, jwks: &JwkSet, client_id: &str, nonce: &str) -> Result<Identity> {
+    let header = decode_header(token)?;
+    if header.alg != Algorithm::RS256 {
+        bail!("ID token 签名算法不支持");
+    }
+    let key = jwks
+        .find(header.kid.as_deref().context("ID token key ID 缺失")?)
+        .context("ID token 签名密钥缺失")?;
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_issuer(&[ISSUER]);
+    validation.set_audience(&[client_id]);
+    validation.leeway = 5;
+    validation.set_required_spec_claims(&["sub", "exp", "iat", "iss", "aud"]);
+    let identity = decode::<Identity>(token, &DecodingKey::from_jwk(key)?, &validation)?.claims;
+    if identity.sub.is_empty() || identity.nonce.as_deref() != Some(nonce) {
+        bail!("ID token 身份或 nonce 不匹配");
+    }
+    Ok(identity)
+}
 fn random() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
@@ -501,9 +528,9 @@ async fn reply(
     socket: &mut tokio::net::TcpStream,
     status: u16,
     message: &str,
-    success: bool,
+    _success: bool,
 ) -> Result<()> {
-    let body = format!("<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Polaris · ChatGPT</title><body style=\"font:16px system-ui;max-width:480px;margin:15vh auto;padding:24px\"><h1>Polaris</h1><p>{message}</p>{}</body></html>", if success {"<p>可以关闭此页面。</p>"} else {""});
+    let body = format!("<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Polaris · ChatGPT</title><body style=\"font:16px system-ui;max-width:480px;margin:15vh auto;padding:24px\"><h1>Polaris</h1><p>{message}</p></body></html>");
     let head = format!("HTTP/1.1 {status} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nConnection: close\r\n\r\n", if status == 200 {"OK"} else {"Bad Request"}, body.len());
     socket.write_all(head.as_bytes()).await?;
     socket.write_all(body.as_bytes()).await?;
@@ -543,5 +570,88 @@ mod tests {
             .query_pairs()
             .any(|(k, v)| k == "ext_agent_host_id" && v == host));
         assert_ne!(second.state, q["state"]);
+    }
+    #[test]
+    fn identity_requires_signature_issuer_audience_expiry_and_nonce() {
+        use jsonwebtoken::{encode, EncodingKey, Header};
+        let jwks: JwkSet =
+            serde_json::from_str(include_str!("../../tests/fixtures/oauth-test-jwks.json"))
+                .unwrap();
+        let key = EncodingKey::from_rsa_pem(include_bytes!(
+            "../../tests/fixtures/oauth-test-private.pem"
+        ))
+        .unwrap();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("test".into());
+        let claims = serde_json::json!({"iss":ISSUER,"aud":"issued","sub":"subject","nonce":"nonce","iat":Utc::now().timestamp(),"exp":Utc::now().timestamp()+3600});
+        let token = encode(&header, &claims, &key).unwrap();
+        assert_eq!(
+            validate_identity(&token, &jwks, "issued", "nonce")
+                .unwrap()
+                .sub,
+            "subject"
+        );
+        assert!(validate_identity(&token, &jwks, "other", "nonce").is_err());
+        assert!(validate_identity(&token, &jwks, "issued", "other").is_err());
+        for (field, value) in [
+            ("iss", serde_json::json!("https://other.test")),
+            ("exp", serde_json::json!(0)),
+        ] {
+            let mut invalid = claims.clone();
+            invalid[field] = value;
+            assert!(validate_identity(
+                &encode(&header, &invalid, &key).unwrap(),
+                &jwks,
+                "issued",
+                "nonce"
+            )
+            .is_err());
+        }
+        let mut parts: Vec<String> = token.split('.').map(str::to_owned).collect();
+        let replacement = if parts[2].starts_with('A') { "B" } else { "A" };
+        parts[2].replace_range(0..1, replacement);
+        assert!(validate_identity(&parts.join("."), &jwks, "issued", "nonce").is_err());
+        let forged = encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(b"fixture"),
+        )
+        .unwrap();
+        assert!(validate_identity(&forged, &jwks, "issued", "nonce").is_err());
+    }
+    #[tokio::test]
+    async fn callback_rejects_wrong_state_then_consumes_declined_consent() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = ChatGptAuth::new(dir.path().into());
+        let attempt = auth.begin(None).await.unwrap();
+        let callback = attempt.redirect_uri.clone();
+        let state = attempt.state.clone();
+        let owner = auth.clone();
+        let finish = tokio::spawn(async move { owner.finish(attempt).await });
+        let response = Client::new()
+            .get(&callback)
+            .query(&[("state", "wrong"), ("error", "access_denied")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 400);
+        assert!(!finish.is_finished());
+        let response = Client::new()
+            .get(callback)
+            .query(&[("state", state.as_str()), ("error", "access_denied")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 400);
+        assert!(finish
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("access_denied"));
+        assert!(auth.begin(None).await.is_ok());
+        assert!(read_credential(&auth.root, "chatgpt-accounts")
+            .unwrap()
+            .is_none());
     }
 }

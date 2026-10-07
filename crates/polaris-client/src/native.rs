@@ -34,7 +34,7 @@ impl Client {
         let seq = SeqGen::default();
         let hello = frame_command(seq.next(), make_hello(&opts));
         let hello_text = encode_command(&hello)?;
-        sink.send(tungstenite::Message::Text(hello_text.into()))
+        sink.send(tungstenite::Message::Text(hello_text))
             .await
             .map_err(|e| ClientError::Connection(e.to_string()))?;
 
@@ -71,11 +71,7 @@ impl Client {
                         continue;
                     }
                 };
-                if sink
-                    .send(tungstenite::Message::Text(text.into()))
-                    .await
-                    .is_err()
-                {
+                if sink.send(tungstenite::Message::Text(text)).await.is_err() {
                     break;
                 }
             }

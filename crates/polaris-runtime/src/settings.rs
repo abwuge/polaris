@@ -131,11 +131,38 @@ impl Store {
     }
 
     pub async fn delete_provider(&self, id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM providers WHERE id = ?")
+        let mut tx = self.pool.begin().await?;
+        let saved: Option<String> =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key='app'")
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(saved) = saved {
+            let mut settings: AppSettings = serde_json::from_str(&saved)?;
+            for role in [
+                &mut settings.executor,
+                &mut settings.goal_keeper,
+                &mut settings.quality_gate,
+                &mut settings.tech_director,
+                &mut settings.memory.reflection,
+            ] {
+                if role.profile_id == id {
+                    *role = RoleSettings::default();
+                }
+            }
+            if settings.memory.embedding.provider_id == id {
+                settings.memory.embedding.provider_id.clear();
+            }
+            sqlx::query("UPDATE app_settings SET value=? WHERE key='app'")
+                .bind(serde_json::to_string(&settings)?)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("DELETE FROM providers WHERE id=?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        let _ = wipe_api_key(id);
+        wipe_api_key(id).map_err(StoreError::Invalid)?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -147,10 +174,25 @@ impl Store {
             let raw: String = r.get("value");
             return Ok(serde_json::from_str(&raw)?);
         }
-        Ok(AppSettings::defaults())
+        Ok(AppSettings::default())
     }
 
     pub async fn save_app_settings(&self, s: &AppSettings) -> Result<()> {
+        if s.default_max_steps == 0
+            || s.default_supervise_every == 0
+            || s.default_checkpoint_every == 0
+        {
+            return Err(StoreError::Invalid("步数和检查间隔必须大于 0".into()));
+        }
+        if !matches!(s.sandbox.kind.as_str(), "local" | "docker") {
+            return Err(StoreError::Invalid("执行环境必须为本机或 Docker".into()));
+        }
+        if !matches!(
+            s.memory.embedding.backend.as_str(),
+            "local" | "remote" | "disabled"
+        ) {
+            return Err(StoreError::Invalid("未知的记忆索引方式".into()));
+        }
         let json = serde_json::to_string(s)?;
         sqlx::query(
             "INSERT INTO app_settings(key, value) VALUES ('app', ?)
@@ -274,16 +316,73 @@ mod settings_tests {
     use super::*;
 
     #[tokio::test]
+    async fn deleting_a_provider_clears_bindings_and_preserves_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("polaris.db")).await.unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        store
+            .put_provider(&ProviderProfile {
+                id: id.clone(),
+                name: "test".into(),
+                protocol: Protocol::OpenAi,
+                endpoint: "https://example.test/v1".into(),
+                default_model: "test".into(),
+            })
+            .await
+            .unwrap();
+        let binding = RoleSettings {
+            profile_id: id.clone(),
+            model_override: "specific".into(),
+        };
+        let mut settings = AppSettings {
+            executor: binding.clone(),
+            default_workspace: "/work".into(),
+            ..AppSettings::default()
+        };
+        settings.memory.reflection = binding;
+        settings.memory.embedding.provider_id = id.clone();
+        settings.quality_gate.profile_id = "another-provider".into();
+        store.save_app_settings(&settings).await.unwrap();
+        store.delete_provider(&id).await.unwrap();
+        let saved = store.load_app_settings().await.unwrap();
+        assert!(store.get_provider(&id).await.unwrap().is_none());
+        assert!(saved.executor.profile_id.is_empty());
+        assert!(saved.executor.model_override.is_empty());
+        assert!(saved.memory.reflection.profile_id.is_empty());
+        assert!(saved.memory.embedding.provider_id.is_empty());
+        assert_eq!(saved.quality_gate.profile_id, "another-provider");
+        assert_eq!(saved.default_workspace, "/work");
+    }
+
+    #[tokio::test]
+    async fn invalid_execution_settings_do_not_replace_saved_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("polaris.db")).await.unwrap();
+        let defaults = AppSettings::default();
+        store.save_app_settings(&defaults).await.unwrap();
+        let mut invalid = defaults.clone();
+        invalid.default_max_steps = 0;
+        assert!(store.save_app_settings(&invalid).await.is_err());
+        invalid = defaults.clone();
+        invalid.sandbox.kind = "unknown".into();
+        assert!(store.save_app_settings(&invalid).await.is_err());
+        assert_eq!(
+            serde_json::to_value(store.load_app_settings().await.unwrap()).unwrap(),
+            serde_json::to_value(defaults).unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn saved_settings_errors_are_not_replaced_with_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("polaris.db")).await.unwrap();
-        let defaults = serde_json::to_value(AppSettings::defaults()).unwrap();
+        let defaults = serde_json::to_value(AppSettings::default()).unwrap();
         assert_eq!(
             serde_json::to_value(store.load_app_settings().await.unwrap()).unwrap(),
             defaults
         );
         store
-            .save_app_settings(&AppSettings::defaults())
+            .save_app_settings(&AppSettings::default())
             .await
             .unwrap();
         assert_eq!(

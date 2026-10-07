@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::app::AppState;
+use crate::app::{AppState, PendingLogin};
 use crate::runtime_pool::spawn_task_tailer;
 
 pub async fn handle_ws(ws: WebSocket, state: AppState) {
@@ -30,7 +30,7 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
 
     let writer = tokio::spawn(async move {
         while let Some(text) = raw_out_rx.recv().await {
-            if sender.send(Message::Text(text.into())).await.is_err() {
+            if sender.send(Message::Text(text)).await.is_err() {
                 break;
             }
         }
@@ -107,7 +107,6 @@ pub async fn handle_text_connection(
     // Per-task forwarder JoinHandles; dropping cancels.
     let mut task_subs: HashMap<TaskId, JoinHandle<()>> = HashMap::new();
     let mut authed = false;
-    let mut alerts_subscribed = false;
 
     // Global broadcast pump (started after Hello accepted).
     let mut global_pump: Option<JoinHandle<()>> = None;
@@ -174,7 +173,6 @@ pub async fn handle_text_connection(
                             }
                         }
                     }));
-                    let _ = client_kind;
                     continue;
                 }
                 _ => {
@@ -204,8 +202,19 @@ pub async fn handle_text_connection(
             },
             Command::ListProviders => match build_provider_list(&state).await {
                 Ok(providers) => {
-                    let _ =
-                        out_tx.send((Some(correlation), ServerEvent::ProviderList { providers }));
+                    let pending_login_url = state
+                        .login
+                        .lock()
+                        .await
+                        .as_ref()
+                        .map(|login| login.url.clone());
+                    let _ = out_tx.send((
+                        Some(correlation),
+                        ServerEvent::ProviderList {
+                            providers,
+                            pending_login_url,
+                        },
+                    ));
                 }
                 Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
             },
@@ -220,60 +229,43 @@ pub async fn handle_text_connection(
                             },
                         ));
                         let app = state.clone();
-                        *login = Some(tokio::spawn(async move {
+                        let url = attempt.url.clone();
+                        let task = tokio::spawn(async move {
                             let result = async {
                                 let (id, account) = app.memory.models.auth.finish(attempt).await?;
-                                app.store
-                                    .put_provider(&ProviderProfile {
-                                        id: id.clone(),
-                                        name: format!(
-                                            "ChatGPT · {} · {}",
-                                            account.email,
-                                            account
-                                                .client_id
-                                                .chars()
-                                                .rev()
-                                                .take(6)
-                                                .collect::<String>()
-                                                .chars()
-                                                .rev()
-                                                .collect::<String>()
-                                        ),
-                                        protocol: Protocol::ChatGpt,
-                                        endpoint: "https://api.openai.com/v1".into(),
-                                        default_model: app
-                                            .store
-                                            .get_provider(&id)
-                                            .await?
-                                            .map(|p| p.default_model)
-                                            .unwrap_or_default(),
-                                    })
-                                    .await?;
-                                let models = if account.plan_enabled {
-                                    app.memory.models.auth.models(&id).await?
-                                } else {
-                                    Vec::new()
+                                let mut profile = ProviderProfile {
+                                    id: id.clone(),
+                                    name: format!(
+                                        "ChatGPT · {} · {}",
+                                        account.email,
+                                        account
+                                            .client_id
+                                            .chars()
+                                            .skip(
+                                                account.client_id.chars().count().saturating_sub(6)
+                                            )
+                                            .collect::<String>()
+                                    ),
+                                    protocol: Protocol::ChatGpt,
+                                    endpoint: "https://api.openai.com/v1".into(),
+                                    default_model: app
+                                        .store
+                                        .get_provider(&id)
+                                        .await?
+                                        .map(|p| p.default_model)
+                                        .unwrap_or_default(),
                                 };
-                                let default_model =
-                                    models.first().map(|m| m.id.clone()).unwrap_or_default();
-                                let previous = app.store.get_provider(&id).await?;
-                                app.store
-                                    .put_provider(&ProviderProfile {
-                                        id: id.clone(),
-                                        name: format!(
-                                            "ChatGPT · {} · {}",
-                                            account.email,
-                                            &account.client_id
-                                                [account.client_id.len().saturating_sub(6)..]
-                                        ),
-                                        protocol: Protocol::ChatGpt,
-                                        endpoint: "https://api.openai.com/v1".into(),
-                                        default_model: previous
-                                            .map(|p| p.default_model)
-                                            .filter(|m| models.iter().any(|v| &v.id == m))
-                                            .unwrap_or(default_model),
-                                    })
-                                    .await?;
+                                app.store.put_provider(&profile).await?;
+                                if account.plan_enabled {
+                                    let models = app.memory.models.auth.models(&id).await?;
+                                    if !models.iter().any(|m| m.id == profile.default_model) {
+                                        profile.default_model = models
+                                            .first()
+                                            .map(|m| m.id.clone())
+                                            .unwrap_or_default();
+                                        app.store.put_provider(&profile).await?;
+                                    }
+                                }
                                 Ok::<_, anyhow::Error>(id)
                             }
                             .await;
@@ -281,20 +273,22 @@ pub async fn handle_text_connection(
                                 Ok(id) => (Some(id), None),
                                 Err(e) => (None, Some(e.to_string())),
                             };
+                            app.login.lock().await.take();
                             app.broadcast_global(ServerEvent::ProvidersChanged);
                             app.broadcast_global(ServerEvent::ChatGptLoginFinished {
                                 provider_id,
                                 error,
                             });
-                        }));
+                        });
+                        *login = Some(PendingLogin { url, task });
                     }
                     Err(e) => send_err(&out_tx, correlation, &e.to_string()),
                 }
             }
             Command::CancelChatGptLogin => {
                 if let Some(login) = state.login.lock().await.take() {
-                    login.abort();
-                    let _ = login.await;
+                    login.task.abort();
+                    let _ = login.task.await;
                 }
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
@@ -328,7 +322,12 @@ pub async fn handle_text_connection(
             }
             Command::GetSettings => match state.store.load_app_settings().await {
                 Ok(settings) => {
-                    let _ = out_tx.send((Some(correlation), ServerEvent::Settings { settings }));
+                    let _ = out_tx.send((
+                        Some(correlation),
+                        ServerEvent::Settings {
+                            settings: Box::new(settings),
+                        },
+                    ));
                 }
                 Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
             },
@@ -386,10 +385,6 @@ pub async fn handle_text_connection(
                 if let Some(h) = task_subs.remove(&task_id) {
                     h.abort();
                 }
-                let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-            }
-            Command::SubscribeAlerts => {
-                alerts_subscribed = true;
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
             Command::StartTask {
@@ -559,13 +554,33 @@ pub async fn handle_text_connection(
                 }
                 Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
             },
-            Command::DeleteProvider { id } => match state.store.delete_provider(&id).await {
-                Ok(()) => {
-                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-                    state.broadcast_global(ServerEvent::ProvidersChanged);
+            Command::DeleteProvider { id } => {
+                let result = async {
+                    let profile = state.store.get_provider(&id).await?;
+                    let confirmed = if profile.is_some_and(|p| p.protocol == Protocol::ChatGpt) {
+                        Some(state.memory.models.auth.forget(&id).await?)
+                    } else {
+                        None
+                    };
+                    state.store.delete_provider(&id).await?;
+                    Ok::<_, anyhow::Error>(confirmed)
                 }
-                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
-            },
+                .await;
+                match result {
+                    Ok(confirmed) => {
+                        let event = match confirmed {
+                            Some(revocation_confirmed) => ServerEvent::ChatGptSignedOut {
+                                revocation_confirmed,
+                            },
+                            None => ServerEvent::Ok { correlation },
+                        };
+                        let _ = out_tx.send((Some(correlation), event));
+                        state.broadcast_global(ServerEvent::ProvidersChanged);
+                        state.broadcast_global(ServerEvent::SettingsChanged);
+                    }
+                    Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                }
+            }
             Command::SaveSettings(settings) => {
                 match state.store.save_app_settings(&settings).await {
                     Ok(()) => {
@@ -582,10 +597,6 @@ pub async fn handle_text_connection(
                 }
                 Err(e) => send_err(&out_tx, correlation, &e),
             },
-            Command::AnswerAlert { alert_id, answer } => {
-                let _ = (alert_id, answer);
-                let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-            }
         }
     }
 
@@ -598,7 +609,6 @@ pub async fn handle_text_connection(
     }
     drop(out_tx);
     let _ = writer.await;
-    let _ = alerts_subscribed;
     info!(
         "{label} connection closed after {:?}",
         conn_started.elapsed()

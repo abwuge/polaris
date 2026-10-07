@@ -8,6 +8,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 async fn fixture(
     terminal: Option<&str>,
 ) -> (GenaiClient, tokio::task::JoinHandle<serde_json::Value>) {
+    fixture_response(terminal, "200 OK").await
+}
+
+async fn fixture_response(
+    terminal: Option<&str>,
+    status: &str,
+) -> (GenaiClient, tokio::task::JoinHandle<serde_json::Value>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let mut body = String::new();
@@ -31,6 +38,10 @@ async fn fixture(
             }})
         ));
     }
+    if status != "200 OK" {
+        body = r#"{"error":{"message":"test-secret-in-response"}}"#.into();
+    }
+    let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
     let worker = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -62,7 +73,6 @@ async fn fixture(
             request.extend_from_slice(&bytes[..count]);
         }
         let parsed = serde_json::from_slice(&request[boundary..boundary + size]).unwrap();
-        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         socket.write_all(response.as_bytes()).await.unwrap();
         socket.shutdown().await.unwrap();
         parsed
@@ -115,4 +125,18 @@ async fn disconnected_stream_without_completion_is_rejected() {
     let (client, worker) = fixture(None).await;
     assert!(client.complete(request()).await.is_err());
     worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn http_failures_explain_recovery_without_exposing_response_bodies() {
+    for (status, expected) in [
+        ("401 Unauthorized", "请检查密钥"),
+        ("429 Too Many Requests", "用量或速率限制"),
+    ] {
+        let (client, worker) = fixture_response(None, status).await;
+        let error = client.complete(request()).await.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("test-secret-in-response"));
+        worker.await.unwrap();
+    }
 }

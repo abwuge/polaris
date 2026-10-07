@@ -7,7 +7,7 @@
     Folder,
     Send,
   } from "@lucide/svelte";
-  import type { Session } from "../lib/session.svelte";
+  import { openExternal, type Session } from "../lib/session.svelte";
   import type { EventKind, AgentRole } from "../lib/protocol/generated";
   import { taskStatusLabel, roleLabel, interventionLabel } from "../lib/i18n";
   import RoleCard from "./RoleCard.svelte";
@@ -169,9 +169,25 @@
               />使用长期记忆</label
             >
           </details>
+          {#if session.primaryProvider?.account?.plan_enabled}<div
+              class="plan-usage"
+            >
+              <span
+                >使用 ChatGPT 订阅 · {session.primaryProvider.account
+                  .email}</span
+              ><button
+                class="text-button"
+                type="button"
+                onclick={() =>
+                  openExternal("https://chatgpt.com/settings/usage")}
+                >查看用量</button
+              >
+            </div>{/if}
           <div class="form-footer">
             <span class="muted"
-              >{session.providers[0]?.profile.default_model || ""}</span
+              >{session.settings?.executor.model_override ||
+                session.primaryProvider?.profile.default_model ||
+                ""}</span
             ><button
               type="submit"
               class="primary"

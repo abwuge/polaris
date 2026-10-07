@@ -34,7 +34,7 @@
     ></span>
   </div>
   <small>{signal?.model || "待开始"}</small>
-  <p>{signal?.summary || "等待任务进展"}</p>
+  {#if signal}<p>{signal.summary}</p>{/if}
   {#if signal}<span class="muted"
       >{(
         {

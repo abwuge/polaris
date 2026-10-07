@@ -63,7 +63,6 @@ pub enum Command {
     UnsubscribeTask {
         task_id: TaskId,
     },
-    SubscribeAlerts,
 
     // ---- Queries ----
     ListTasks,
@@ -127,12 +126,6 @@ pub enum Command {
         key: String,
     },
 
-    // ---- Alerts ----
-    AnswerAlert {
-        alert_id: Uuid,
-        answer: AlertAnswer,
-    },
-
     // ---- Liveness ----
     Ping,
 }
@@ -164,17 +157,7 @@ pub struct ProgressView {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertKind {
-    ApprovalNeeded,
     TaskCompleted,
-    HelpNeeded,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AlertAnswer {
-    Approve,
-    Reject { reason: Option<String> },
-    Acknowledge,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -202,9 +185,10 @@ pub enum ServerEvent {
     },
     ProviderList {
         providers: Vec<ProviderListItem>,
+        pending_login_url: Option<String>,
     },
     Settings {
-        settings: AppSettings,
+        settings: Box<AppSettings>,
     },
     ChatGptLoginStarted {
         url: String,
@@ -258,9 +242,6 @@ pub enum ServerEvent {
         alert_id: Uuid,
         kind: AlertKind,
         payload: serde_json::Value,
-    },
-    AlertResolved {
-        alert_id: Uuid,
     },
 
     MemorySnapshot {

@@ -55,10 +55,7 @@ export class Session {
       this.settings.quality_gate,
       this.settings.tech_director,
     ];
-    const primaryId = roles.find((r) => r.profile_id)?.profile_id;
-    const primary = primaryId
-      ? this.providers.find((p) => p.profile.id === primaryId)
-      : this.providers[0];
+    const primary = this.primaryProvider;
     return roles.every((r) => {
       const p = r.profile_id
         ? this.providers.find((p) => p.profile.id === r.profile_id)
@@ -69,6 +66,22 @@ export class Session {
         (p.profile.protocol !== "chat_gpt" || p.account?.plan_enabled),
       );
     });
+  }
+  get primaryProvider(): ProviderListItem | undefined {
+    if (!this.settings) return undefined;
+    const id = [
+      this.settings.executor,
+      this.settings.goal_keeper,
+      this.settings.quality_gate,
+      this.settings.tech_director,
+    ].find((r) => r.profile_id)?.profile_id;
+    return id
+      ? this.providers.find((p) => p.profile.id === id)
+      : this.providers.find(
+          (p) =>
+            p.profile.default_model &&
+            (p.profile.protocol !== "chat_gpt" || p.account?.plan_enabled),
+        );
   }
   async init(): Promise<void> {
     this.profiles = readProfiles();
@@ -114,7 +127,6 @@ export class Session {
       this.connection = "connected";
       this.detail = "";
       for (const command of [
-        { type: "subscribe_alerts" },
         { type: "list_tasks" },
         { type: "list_providers" },
         { type: "get_settings" },
@@ -136,7 +148,13 @@ export class Session {
   }
   async request(command: Command): Promise<ServerEvent> {
     if (!this.client) throw new Error("请先连接 Polaris");
-    return this.client.request(command);
+    const timeout =
+      command.type === "list_provider_models" ||
+      command.type === "sign_out_chat_gpt" ||
+      command.type === "delete_provider"
+        ? 125_000
+        : 15_000;
+    return this.client.request(command, timeout);
   }
   fail(error: unknown): void {
     this.error = connectionDetailLabel(
@@ -226,6 +244,8 @@ export class Session {
         break;
       case "provider_list":
         this.providers = event.providers;
+        this.loginPending = Boolean(event.pending_login_url);
+        this.loginUrl = event.pending_login_url ?? "";
         break;
       case "settings":
         this.settings = event.settings;

@@ -23,12 +23,14 @@ pub struct TaskChannel {
     pub cancel: Option<CancelHandle>,
 }
 
-impl TaskChannel {
-    pub fn new() -> Self {
+impl Default for TaskChannel {
+    fn default() -> Self {
         let (tx, _) = broadcast::channel(256);
         Self { tx, cancel: None }
     }
+}
 
+impl TaskChannel {
     pub fn subscribe(&self) -> broadcast::Receiver<TaskScopedEvent> {
         self.tx.subscribe()
     }
@@ -51,7 +53,7 @@ impl RuntimePool {
     pub async fn ensure(&self, task_id: TaskId) -> Arc<TaskChannel> {
         let mut g = self.tasks.lock().await;
         g.entry(task_id)
-            .or_insert_with(|| Arc::new(TaskChannel::new()))
+            .or_insert_with(|| Arc::new(TaskChannel::default()))
             .clone()
     }
 
@@ -67,7 +69,7 @@ impl RuntimePool {
         let mut g = self.tasks.lock().await;
         let channel = g
             .entry(task_id)
-            .or_insert_with(|| Arc::new(TaskChannel::new()));
+            .or_insert_with(|| Arc::new(TaskChannel::default()));
         // The Arc points to a TaskChannel with a Sender we can clone, but we
         // need to write to its `cancel` field — which is behind Arc, so we
         // replace with a fresh TaskChannel that reuses the broadcast sender.

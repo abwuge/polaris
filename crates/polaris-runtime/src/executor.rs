@@ -17,7 +17,7 @@ const EXECUTOR_SYSTEM: &str = include_str!("../../../prompts/executor.md");
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutorError {
-    #[error("llm error: {0}")]
+    #[error(transparent)]
     Llm(#[from] LlmError),
     #[error("sandbox error: {0}")]
     Sandbox(#[from] SandboxError),

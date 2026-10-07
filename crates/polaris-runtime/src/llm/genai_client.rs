@@ -120,13 +120,13 @@ impl LlmClient for GenaiClient {
             .inner
             .exec_chat_stream(model, chat_req, Some(&options))
             .await
-            .map_err(|e| LlmError::Provider(e.to_string()))?;
+            .map_err(provider_error)?;
         let mut stream = response.stream;
         let mut text = String::new();
         let mut usage = TokenUsage::default();
         let mut ended = false;
         while let Some(event) = stream.next().await {
-            match event.map_err(|e| LlmError::Provider(e.to_string()))? {
+            match event.map_err(provider_error)? {
                 ChatStreamEvent::Chunk(chunk) => text.push_str(&chunk.content),
                 ChatStreamEvent::End(end) => {
                     if !matches!(
@@ -136,7 +136,7 @@ impl LlmClient for GenaiClient {
                                 | genai::chat::StopReason::StopSequence(_)
                         )
                     ) {
-                        return Err(LlmError::Parse("response generation was incomplete".into()));
+                        return Err(LlmError::Parse("模型生成未完成，请重试".into()));
                     }
                     ended = true;
                     if let Some(captured) = end.captured_usage {
@@ -150,12 +150,10 @@ impl LlmClient for GenaiClient {
             }
         }
         if !ended {
-            return Err(LlmError::Parse(
-                "response stream ended before completion".into(),
-            ));
+            return Err(LlmError::Parse("模型响应流中断，请重试".into()));
         }
         if text.trim().is_empty() {
-            return Err(LlmError::Parse("response had no text content".into()));
+            return Err(LlmError::Parse("模型未返回文本，请重试".into()));
         }
 
         Ok(LlmResponse { text, usage })
@@ -166,6 +164,57 @@ fn message_to_genai(m: Message) -> ChatMessage {
     match m.role {
         Role::User => ChatMessage::user(m.content),
         Role::Assistant => ChatMessage::assistant(m.content),
+    }
+}
+
+fn provider_error(error: genai::Error) -> LlmError {
+    use genai::{webc, Error};
+    let message = match error {
+        Error::RequiresApiKey { .. } | Error::NoAuthData { .. } | Error::NoAuthResolver { .. } => {
+            "请在设置中填写 API Key".into()
+        }
+        Error::HttpError { status, .. } => http_error(status.as_u16()),
+        Error::WebAdapterCall { webc_error, .. } | Error::WebModelCall { webc_error, .. } => {
+            match webc_error {
+                webc::Error::ResponseFailedStatus { status, .. } => http_error(status.as_u16()),
+                webc::Error::Reqwest(error) if error.is_timeout() => "模型请求超时，请重试".into(),
+                webc::Error::Reqwest(error) if error.is_connect() => {
+                    "无法连接模型接口，请检查服务地址".into()
+                }
+                _ => "模型接口返回的内容无法解析，请检查协议和服务地址".into(),
+            }
+        }
+        Error::WebStream { error, .. } => {
+            if let Some(Error::HttpError { status, .. }) = error.downcast_ref::<Error>() {
+                http_error(status.as_u16())
+            } else if let Some(error) = error.downcast_ref::<reqwest::Error>() {
+                if error.is_connect() {
+                    "无法连接模型接口，请检查服务地址".into()
+                } else if error.is_timeout() {
+                    "模型请求超时，请重试".into()
+                } else {
+                    "模型响应流中断，请重试".into()
+                }
+            } else {
+                "模型响应流中断，请重试".into()
+            }
+        }
+        Error::StreamParse { .. } | Error::ChatResponseGeneration { .. } => {
+            "模型响应格式错误，请检查协议和模型".into()
+        }
+        Error::NoChatResponse { .. } => "模型未返回内容，请重试".into(),
+        _ => "模型请求失败，请检查接口、协议和模型".into(),
+    };
+    LlmError::Provider(message)
+}
+fn http_error(status: u16) -> String {
+    match status {
+        401 => "API 认证失败，请检查密钥".into(),
+        403 => "当前账号无权调用该模型".into(),
+        404 => "模型或 API 路径不存在，请检查设置".into(),
+        429 => "模型接口达到用量或速率限制，请稍后重试或查看服务商用量".into(),
+        500..=599 => format!("模型服务暂时不可用（HTTP {status}），请稍后重试"),
+        _ => format!("模型接口拒绝请求（HTTP {status}），请检查协议和模型"),
     }
 }
 

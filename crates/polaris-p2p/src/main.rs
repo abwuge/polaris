@@ -374,7 +374,7 @@ async fn write_control_ws<S>(ws: &mut WebSocketStream<S>, frame: &Control) -> Re
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    ws.send(Message::Text(serde_json::to_string(frame)?.into()))
+    ws.send(Message::Text(serde_json::to_string(frame)?))
         .await?;
     Ok(())
 }
@@ -394,7 +394,7 @@ where
             reason: reason.to_string(),
         },
     };
-    ws.send(Message::Text(serde_json::to_string(&frame)?.into()))
+    ws.send(Message::Text(serde_json::to_string(&frame)?))
         .await?;
     Ok(())
 }
@@ -516,7 +516,7 @@ mod tests {
             }
         });
         client_ws
-            .send(Message::Text(serde_json::to_string(&hello)?.into()))
+            .send(Message::Text(serde_json::to_string(&hello)?))
             .await?;
         let Some(msg) = client_ws.next().await else {
             anyhow::bail!("missing rejection");

@@ -35,13 +35,24 @@ impl Models {
                 .get_provider(id)
                 .await?
                 .context("已选择的模型配置不存在"),
-            None => self
-                .store
-                .list_providers()
-                .await?
-                .into_iter()
-                .next()
-                .context("请在设置中连接模型"),
+            None => {
+                for provider in self.store.list_providers().await? {
+                    if provider.default_model.is_empty() {
+                        continue;
+                    }
+                    if provider.protocol == Protocol::ChatGpt
+                        && !self
+                            .auth
+                            .account(&provider.id)
+                            .await?
+                            .is_some_and(|a| a.plan_enabled)
+                    {
+                        continue;
+                    }
+                    return Ok(provider);
+                }
+                anyhow::bail!("请在设置中连接模型")
+            }
         }
     }
     pub async fn role(&self, role: &RoleSettings, primary: &ProviderProfile) -> Result<RoleClient> {
@@ -97,6 +108,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path().join("db")).await.unwrap());
         let models = Models::new(store.clone(), dir.path().into());
+        store
+            .put_provider(&ProviderProfile {
+                id: "signed-out".into(),
+                name: "ChatGPT".into(),
+                protocol: Protocol::ChatGpt,
+                endpoint: "https://api.openai.com/v1".into(),
+                default_model: "test".into(),
+            })
+            .await
+            .unwrap();
         let profile = ProviderProfile {
             id: "model".into(),
             name: "Model".into(),
@@ -105,7 +126,7 @@ mod tests {
             default_model: "local".into(),
         };
         store.put_provider(&profile).await.unwrap();
-        let mut settings = AppSettings::defaults();
+        let mut settings = AppSettings::default();
         assert_eq!(models.primary(&settings).await.unwrap().id, "model");
         settings.executor.profile_id = "deleted".into();
         assert!(models.primary(&settings).await.is_err());

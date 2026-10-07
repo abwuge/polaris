@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn polaris_home() -> PathBuf {
     if let Ok(env) = std::env::var("POLARIS_HOME") {
@@ -10,22 +10,22 @@ pub fn polaris_home() -> PathBuf {
     PathBuf::from(".polaris")
 }
 
-pub fn server_json_path(home: &PathBuf) -> PathBuf {
+pub fn server_json_path(home: &Path) -> PathBuf {
     home.join("server.json")
 }
 
-pub fn server_lock_path(home: &PathBuf) -> PathBuf {
+pub fn server_lock_path(home: &Path) -> PathBuf {
     home.join("server.lock")
 }
 
-pub fn device_token_path(home: &PathBuf) -> PathBuf {
+pub fn device_token_path(home: &Path) -> PathBuf {
     home.join("device-token")
 }
 
-pub fn server_log_path(home: &PathBuf) -> PathBuf {
+pub fn server_log_path(home: &Path) -> PathBuf {
     home.join("logs").join("server.log")
 }
 
-pub fn db_path(home: &PathBuf) -> PathBuf {
+pub fn db_path(home: &Path) -> PathBuf {
     home.join("polaris.db")
 }

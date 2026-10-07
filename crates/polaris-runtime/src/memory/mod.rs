@@ -120,7 +120,7 @@ impl MemoryService {
             loop {
                 if let Ok(settings) = this.store.load_app_settings().await {
                     if settings.memory.enabled {
-                        if tick % 60 == 0 {
+                        if tick.is_multiple_of(60) {
                             this.embeddings.retry(&settings.memory.embedding);
                         } else {
                             this.embeddings.ensure(&settings.memory.embedding);
@@ -131,7 +131,7 @@ impl MemoryService {
                                     "memory maintenance job failed; task results are unaffected"
                                 );
                             }
-                            if tick % 60 == 0 {
+                            if tick.is_multiple_of(60) {
                                 let _ = this.expire().await;
                             }
                         }

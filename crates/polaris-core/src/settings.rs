@@ -50,6 +50,7 @@ impl Protocol {
 
     pub fn all() -> &'static [Protocol] {
         &[
+            Protocol::ChatGpt,
             Protocol::Anthropic,
             Protocol::OpenAi,
             Protocol::OpenAiCc,
@@ -109,7 +110,7 @@ impl Default for SandboxSettings {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct AppSettings {
     pub memory: crate::MemorySettings,
@@ -125,8 +126,8 @@ pub struct AppSettings {
     pub sandbox: SandboxSettings,
 }
 
-impl AppSettings {
-    pub fn defaults() -> Self {
+impl Default for AppSettings {
+    fn default() -> Self {
         Self {
             memory: crate::MemorySettings::default(),
             executor: RoleSettings::default(),
@@ -178,7 +179,7 @@ mod settings_tests {
 
     #[test]
     fn settings_require_current_fields_and_role_names() {
-        let value = serde_json::to_value(AppSettings::defaults()).unwrap();
+        let value = serde_json::to_value(AppSettings::default()).unwrap();
         let settings: AppSettings = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(settings).unwrap(), value);
 

@@ -52,12 +52,18 @@
   }
   async function remove(id: string): Promise<void> {
     busy = true;
+    let revocationConfirmed = true;
     const ok = await session.perform(async () => {
-      await session.request({ type: "delete_provider", id });
+      const result = await session.request({ type: "delete_provider", id });
+      if (result.type === "chat_gpt_signed_out")
+        revocationConfirmed = result.revocation_confirmed;
       await session.request({ type: "list_providers" });
       await session.request({ type: "get_settings" });
     }, "模型配置已移除");
     if (ok) {
+      if (!revocationConfirmed)
+        session.notice =
+          "账号已移除；远程撤销未确认，可在 ChatGPT 设置中断开 Polaris。";
       selected = "";
       editing = false;
       draft = structuredClone($state.snapshot(session.settings));
@@ -127,6 +133,9 @@
           </div>
           {#if session.loginPending}<div class="login-status">
               <p>在浏览器中完成 ChatGPT 授权</p>
+              {#if !window.__POLARIS_BOOTSTRAP__}<small
+                  >请在运行 Polaris 服务的电脑上打开登录页。</small
+                >{/if}
               <div class="button-row">
                 <button onclick={() => openExternal(session.loginUrl)}
                   >打开登录页<ExternalLink size={14} /></button

@@ -15,14 +15,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {
-    #[error("provider error: {0}")]
+    #[error("{0}")]
     Provider(String),
-    #[error("model `{0}` is not configured")]
-    UnknownModel(String),
-    #[error("response could not be parsed: {0}")]
+    #[error("{0}")]
     Parse(String),
-    #[error("request was cancelled")]
-    Cancelled,
 }
 
 /// Identifier for a specific model. Free-form so roles can target

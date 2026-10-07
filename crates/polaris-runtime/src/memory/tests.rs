@@ -5,7 +5,7 @@ use std::sync::Mutex;
 async fn setup() -> (tempfile::TempDir, Arc<MemoryService>, TaskId) {
     let tmp = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(tmp.path().join("test.db")).await.unwrap());
-    let mut settings = AppSettings::defaults();
+    let mut settings = AppSettings::default();
     settings.memory.embedding.backend = "disabled".into();
     store.save_app_settings(&settings).await.unwrap();
     let service = MemoryService::new(store, tmp.path().into());
@@ -335,10 +335,11 @@ async fn autonomous_learning_cross_task_correction_changes_next_prompt() {
         .unwrap()
         .after;
     client.complete(request()).await.unwrap();
-    let requests = capture.0.lock().unwrap();
-    assert!(requests[1].messages[0].content.contains("cargo test"));
-    assert!(!requests[1].messages[0].content.contains("cargo check"));
-    drop(requests);
+    {
+        let requests = capture.0.lock().unwrap();
+        assert!(requests[1].messages[0].content.contains("cargo test"));
+        assert!(!requests[1].messages[0].content.contains("cargo check"));
+    }
     let mut stale = r.clone();
     stale.version = 1;
     stale.content = "旧建议".into();

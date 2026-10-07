@@ -59,16 +59,11 @@ pub struct ConnectOptions {
     pub transport: Transport,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Transport {
+    #[default]
     WebSocket,
     WebRtcDirect,
-}
-
-impl Default for Transport {
-    fn default() -> Self {
-        Self::WebSocket
-    }
 }
 
 pub fn make_hello(opts: &ConnectOptions) -> Command {

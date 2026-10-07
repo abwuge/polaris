@@ -74,7 +74,7 @@ async fn main() -> anyhow::Result<()> {
         cosine(&query[0], &passage[0]).unwrap()
     );
     // Real local indexing + the complete composer, not just isolated vector math.
-    let mut app = AppSettings::defaults();
+    let mut app = AppSettings::default();
     app.memory.embedding = settings.clone();
     store.save_app_settings(&app).await?;
     let goal = Goal {
@@ -256,6 +256,6 @@ async fn main() -> anyhow::Result<()> {
     );
     Ok(())
 }
-async fn store_pool(db: &PathBuf) -> anyhow::Result<sqlx::SqlitePool> {
+async fn store_pool(db: &std::path::Path) -> anyhow::Result<sqlx::SqlitePool> {
     Ok(sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display())).await?)
 }
