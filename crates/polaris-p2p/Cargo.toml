@@ -2,6 +2,7 @@
 name = "polaris-p2p"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "P2P rendezvous and tunnel sidecar for Polaris client/server connections"
 

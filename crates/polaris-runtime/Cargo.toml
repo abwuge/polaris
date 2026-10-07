@@ -2,6 +2,7 @@
 name = "polaris-runtime"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Polaris runtime: LLM clients, sandbox, telemetry, supervisor loop"
 
@@ -27,3 +28,6 @@ regex = "1.10"
 tempfile = "3.10"
 which = "6.0"
 dirs = "6.0"
+fastembed = { version = "=7.1.0", default-features = false, features = ["ort-download-binaries", "hf-hub-rustls-tls"] }
+sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
