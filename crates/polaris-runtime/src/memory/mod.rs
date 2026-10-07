@@ -50,10 +50,12 @@ pub fn scrub(text: &str) -> String {
 pub struct MemoryService {
     pub store: Arc<Store>,
     pub embeddings: Embeddings,
+    pub models: Arc<crate::llm::models::Models>,
 }
 impl MemoryService {
     pub fn new(store: Arc<Store>, home: PathBuf) -> Arc<Self> {
         Arc::new(Self {
+            models: Arc::new(crate::llm::models::Models::new(store.clone(), home.clone())),
             store,
             embeddings: Embeddings::new(home),
         })

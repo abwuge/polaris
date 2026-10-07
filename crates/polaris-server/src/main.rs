@@ -93,6 +93,7 @@ async fn main() -> Result<()> {
         None => {}
     }
 
+    std::env::set_var("POLARIS_HOME", &home);
     init_tracing(&home);
 
     // Single-instance lock.
@@ -135,6 +136,7 @@ async fn main() -> Result<()> {
     let memory = polaris_runtime::memory::MemoryService::new(store.clone(), home.clone());
     memory.start();
     let state = AppState {
+        login: Arc::new(tokio::sync::Mutex::new(None)),
         memory: memory.clone(),
         store: store.clone(),
         pool: Arc::new(RuntimePool::new()),

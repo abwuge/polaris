@@ -5,7 +5,10 @@
 //! supplied by [`genai`] but isolated behind this trait so individual roles
 //! can be swapped to mocks, local models, or rule-based stubs.
 
+pub mod chatgpt;
+pub mod chatgpt_client;
 pub mod genai_client;
+pub mod models;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

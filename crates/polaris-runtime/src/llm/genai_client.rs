@@ -20,28 +20,9 @@ use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUs
 
 pub struct GenaiClient {
     inner: Client,
-    /// Optional override for the model name passed to genai. When set, the
-    /// caller's `LlmRequest::model` is replaced before dispatch (used so
-    /// the role's free-form model id can be remapped to whatever the
-    /// provider actually accepts).
-    forced_model: Option<String>,
 }
 
 impl GenaiClient {
-    pub fn new() -> Self {
-        Self {
-            inner: Client::default(),
-            forced_model: None,
-        }
-    }
-
-    pub fn with_client(client: Client) -> Self {
-        Self {
-            inner: client,
-            forced_model: None,
-        }
-    }
-
     /// Build a client wired to a [`ProviderProfile`]. Looks up the API key
     /// in the private credential file by the profile id.
     pub fn from_profile(profile: &ProviderProfile) -> Result<Self, LlmError> {
@@ -66,7 +47,7 @@ impl GenaiClient {
             Some(e)
         };
 
-        let adapter = adapter_for(profile.protocol);
+        let adapter = adapter_for(profile.protocol)?;
 
         let resolver_owned_endpoint = endpoint_owned.clone();
         let resolver_key = key.clone();
@@ -94,26 +75,17 @@ impl GenaiClient {
             .with_service_target_resolver(resolver)
             .build();
 
-        Ok(Self {
-            inner: client,
-            forced_model: None,
-        })
-    }
-
-    pub fn with_forced_model(mut self, model: String) -> Self {
-        self.forced_model = Some(model);
-        self
+        Ok(Self { inner: client })
     }
 }
 
-impl Default for GenaiClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-pub(crate) fn adapter_for(p: Protocol) -> AdapterKind {
-    match p {
+pub(crate) fn adapter_for(p: Protocol) -> Result<AdapterKind, LlmError> {
+    Ok(match p {
+        Protocol::ChatGpt => {
+            return Err(LlmError::Provider(
+                "ChatGPT requires the OAuth client".into(),
+            ))
+        }
         Protocol::Anthropic => AdapterKind::Anthropic,
         Protocol::OpenAi => AdapterKind::OpenAIResp,
         Protocol::OpenAiCc => AdapterKind::OpenAI,
@@ -121,7 +93,7 @@ pub(crate) fn adapter_for(p: Protocol) -> AdapterKind {
         Protocol::Ollama => AdapterKind::Ollama,
         Protocol::Xai => AdapterKind::Xai,
         Protocol::DeepSeek => AdapterKind::DeepSeek,
-    }
+    })
 }
 
 #[async_trait]
@@ -143,10 +115,7 @@ impl LlmClient for GenaiClient {
             options = options.with_max_tokens(max);
         }
 
-        let model = self
-            .forced_model
-            .as_deref()
-            .unwrap_or(request.model.0.as_str());
+        let model = request.model.0.as_str();
         let response = self
             .inner
             .exec_chat_stream(model, chat_req, Some(&options))
@@ -208,11 +177,17 @@ mod tests {
 
     #[test]
     fn openai_protocol_uses_responses_api() {
-        assert_eq!(adapter_for(Protocol::OpenAi), AdapterKind::OpenAIResp);
+        assert_eq!(
+            adapter_for(Protocol::OpenAi).unwrap(),
+            AdapterKind::OpenAIResp
+        );
     }
 
     #[test]
     fn openai_cc_protocol_uses_chat_completions() {
-        assert_eq!(adapter_for(Protocol::OpenAiCc), AdapterKind::OpenAI);
+        assert_eq!(
+            adapter_for(Protocol::OpenAiCc).unwrap(),
+            AdapterKind::OpenAI
+        );
     }
 }

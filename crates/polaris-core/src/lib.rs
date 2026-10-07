@@ -17,5 +17,8 @@ pub use checkpoint::{Checkpoint, CheckpointId};
 pub use decision::{Decision, DecisionId, DeviationLevel, InterventionLevel};
 pub use event::{AgentRole, Event, EventKind, EventSeq, RoleStatus, ToolCall};
 pub use goal::{DefinitionOfDone, Goal, GoalId};
-pub use settings::{AppSettings, Protocol, ProviderProfile, RoleSettings, SandboxSettings};
+pub use settings::{
+    AppSettings, ChatGptAccount, ModelOption, Protocol, ProviderProfile, RoleSettings,
+    SandboxSettings,
+};
 pub use task::{TaskId, TaskState, TaskStatus};

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.4";
+pub const PROTOCOL_VERSION: &str = "0.5";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +69,16 @@ pub enum Command {
     ListTasks,
     ListProviders,
     GetSettings,
+    BeginChatGptLogin {
+        provider_id: Option<String>,
+    },
+    CancelChatGptLogin,
+    SignOutChatGpt {
+        provider_id: String,
+    },
+    ListProviderModels {
+        provider_id: String,
+    },
     GetTaskSnapshot {
         task_id: TaskId,
     },
@@ -140,6 +150,7 @@ pub struct TaskRow {
 pub struct ProviderListItem {
     pub profile: ProviderProfile,
     pub has_key: bool,
+    pub account: Option<polaris_core::ChatGptAccount>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -194,6 +205,20 @@ pub enum ServerEvent {
     },
     Settings {
         settings: AppSettings,
+    },
+    ChatGptLoginStarted {
+        url: String,
+    },
+    ChatGptLoginFinished {
+        provider_id: Option<String>,
+        error: Option<String>,
+    },
+    ChatGptSignedOut {
+        revocation_confirmed: bool,
+    },
+    ProviderModels {
+        provider_id: String,
+        models: Vec<polaris_core::ModelOption>,
     },
     TaskSnapshot {
         task_id: TaskId,

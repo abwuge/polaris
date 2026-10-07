@@ -1,9 +1,7 @@
 use super::{scope, MemoryService};
 use crate::{
-    llm::genai_client::GenaiClient,
     llm::{LlmClient, LlmRequest, Message, ModelId, Role},
     store::{Result, StoreError},
-    Store,
 };
 use chrono::Utc;
 use polaris_core::*;
@@ -182,7 +180,14 @@ impl MemoryService {
         }
         let (client, model) = match client {
             Some(c) => c,
-            None => reflection_client(&self.store, settings).await?,
+            None => {
+                let role = self
+                    .models
+                    .reflection(settings)
+                    .await
+                    .map_err(|e| StoreError::Invalid(e.to_string()))?;
+                (role.client, role.model)
+            }
         };
         let max = settings.reflection_max_tokens.clamp(256, 16000);
         let day = Utc::now().format("%Y-%m-%d").to_string();
@@ -463,37 +468,4 @@ impl MemoryService {
                 .await?,
         ))
     }
-}
-async fn reflection_client(
-    store: &Store,
-    settings: &MemorySettings,
-) -> Result<(Arc<dyn LlmClient>, ModelId)> {
-    let app = store.load_app_settings().await?;
-    let mut role = app.quality_gate.clone();
-    if !settings.reflection.profile_id.is_empty() {
-        role.profile_id = settings.reflection.profile_id.clone();
-        role.model_override = String::new();
-    }
-    if !settings.reflection.model_override.is_empty() {
-        role.model_override = settings.reflection.model_override.clone();
-    }
-    let providers = store.list_providers().await?;
-    let preferred = if role.profile_id.is_empty() {
-        &app.executor.profile_id
-    } else {
-        &role.profile_id
-    };
-    let provider = providers
-        .iter()
-        .find(|p| &p.id == preferred)
-        .or_else(|| providers.first())
-        .ok_or_else(|| StoreError::Invalid("reflection model unconfigured".into()))?;
-    let model = if role.model_override.is_empty() {
-        provider.default_model.clone()
-    } else {
-        role.model_override.clone()
-    };
-    let client = GenaiClient::from_profile(provider)
-        .map_err(|_| StoreError::Invalid("reflection credentials unavailable".into()))?;
-    Ok((Arc::new(client), ModelId::new(model)))
 }

@@ -10,6 +10,7 @@ use ts_rs::TS;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
+    ChatGpt,
     Anthropic,
     OpenAi,
     OpenAiCc,
@@ -22,6 +23,7 @@ pub enum Protocol {
 impl Protocol {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Protocol::ChatGpt => "chatgpt",
             Protocol::Anthropic => "anthropic",
             Protocol::OpenAi => "openai",
             Protocol::OpenAiCc => "openai_cc",
@@ -34,6 +36,7 @@ impl Protocol {
 
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
+            "chatgpt" => Protocol::ChatGpt,
             "anthropic" => Protocol::Anthropic,
             "openai" => Protocol::OpenAi,
             "openai_cc" => Protocol::OpenAiCc,
@@ -56,6 +59,20 @@ impl Protocol {
             Protocol::DeepSeek,
         ]
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ChatGptAccount {
+    pub email: String,
+    pub client_id: String,
+    pub signed_in: bool,
+    pub plan_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ModelOption {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

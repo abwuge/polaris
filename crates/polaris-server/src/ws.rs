@@ -7,20 +7,13 @@ use std::time::Instant;
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use polaris_core::{
-    Budget, BudgetUsage, DefinitionOfDone, EventSeq, TaskId, TaskState, TaskStatus,
-};
+use polaris_core::{Budget, DefinitionOfDone, EventSeq, Protocol, TaskId};
 use polaris_protocol::{
     Command, Frame, ProgressView, ProviderListItem, ServerEvent, TaskRow, TaskScopedEvent,
     PROTOCOL_VERSION,
 };
-use polaris_runtime::llm::genai_client::GenaiClient;
-use polaris_runtime::llm::ModelId;
-use polaris_runtime::orchestrator::RoleClient;
 use polaris_runtime::sandbox::{SandboxConfig, SandboxKind};
-use polaris_runtime::settings::{
-    load_api_key, save_api_key, AppSettings, ProviderProfile, RoleSettings,
-};
+use polaris_runtime::settings::{load_api_key, save_api_key, ProviderProfile};
 use polaris_runtime::telemetry::RuleConfig;
 use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
 use tokio::sync::mpsc;
@@ -209,13 +202,130 @@ pub async fn handle_text_connection(
                 }
                 Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
             },
-            Command::ListProviders => match build_provider_list(&state.store).await {
+            Command::ListProviders => match build_provider_list(&state).await {
                 Ok(providers) => {
                     let _ =
                         out_tx.send((Some(correlation), ServerEvent::ProviderList { providers }));
                 }
                 Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
             },
+            Command::BeginChatGptLogin { provider_id } => {
+                let mut login = state.login.lock().await;
+                match state.memory.models.auth.begin(provider_id).await {
+                    Ok(attempt) => {
+                        let _ = out_tx.send((
+                            Some(correlation),
+                            ServerEvent::ChatGptLoginStarted {
+                                url: attempt.url.clone(),
+                            },
+                        ));
+                        let app = state.clone();
+                        *login = Some(tokio::spawn(async move {
+                            let result = async {
+                                let (id, account) = app.memory.models.auth.finish(attempt).await?;
+                                app.store
+                                    .put_provider(&ProviderProfile {
+                                        id: id.clone(),
+                                        name: format!(
+                                            "ChatGPT · {} · {}",
+                                            account.email,
+                                            account
+                                                .client_id
+                                                .chars()
+                                                .rev()
+                                                .take(6)
+                                                .collect::<String>()
+                                                .chars()
+                                                .rev()
+                                                .collect::<String>()
+                                        ),
+                                        protocol: Protocol::ChatGpt,
+                                        endpoint: "https://api.openai.com/v1".into(),
+                                        default_model: app
+                                            .store
+                                            .get_provider(&id)
+                                            .await?
+                                            .map(|p| p.default_model)
+                                            .unwrap_or_default(),
+                                    })
+                                    .await?;
+                                let models = if account.plan_enabled {
+                                    app.memory.models.auth.models(&id).await?
+                                } else {
+                                    Vec::new()
+                                };
+                                let default_model =
+                                    models.first().map(|m| m.id.clone()).unwrap_or_default();
+                                let previous = app.store.get_provider(&id).await?;
+                                app.store
+                                    .put_provider(&ProviderProfile {
+                                        id: id.clone(),
+                                        name: format!(
+                                            "ChatGPT · {} · {}",
+                                            account.email,
+                                            &account.client_id
+                                                [account.client_id.len().saturating_sub(6)..]
+                                        ),
+                                        protocol: Protocol::ChatGpt,
+                                        endpoint: "https://api.openai.com/v1".into(),
+                                        default_model: previous
+                                            .map(|p| p.default_model)
+                                            .filter(|m| models.iter().any(|v| &v.id == m))
+                                            .unwrap_or(default_model),
+                                    })
+                                    .await?;
+                                Ok::<_, anyhow::Error>(id)
+                            }
+                            .await;
+                            let (provider_id, error) = match result {
+                                Ok(id) => (Some(id), None),
+                                Err(e) => (None, Some(e.to_string())),
+                            };
+                            app.broadcast_global(ServerEvent::ProvidersChanged);
+                            app.broadcast_global(ServerEvent::ChatGptLoginFinished {
+                                provider_id,
+                                error,
+                            });
+                        }));
+                    }
+                    Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                }
+            }
+            Command::CancelChatGptLogin => {
+                if let Some(login) = state.login.lock().await.take() {
+                    login.abort();
+                    let _ = login.await;
+                }
+                let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+            }
+            Command::SignOutChatGpt { provider_id } => {
+                match state.memory.models.auth.sign_out(&provider_id).await {
+                    Ok(revocation_confirmed) => {
+                        let _ = out_tx.send((
+                            Some(correlation),
+                            ServerEvent::ChatGptSignedOut {
+                                revocation_confirmed,
+                            },
+                        ));
+                        state.broadcast_global(ServerEvent::ProvidersChanged);
+                    }
+                    Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                }
+            }
+            Command::ListProviderModels { provider_id } => {
+                match state.memory.models.auth.models(&provider_id).await {
+                    Ok(models) => {
+                        let _ = out_tx.send((
+                            Some(correlation),
+                            ServerEvent::ProviderModels {
+                                provider_id,
+                                models,
+                            },
+                        ));
+                    }
+                    Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                }
+            }
             Command::GetSettings => match state.store.load_app_settings().await {
                 Ok(settings) => {
                     let _ = out_tx.send((Some(correlation), ServerEvent::Settings { settings }));
@@ -528,18 +638,28 @@ async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
     Ok(rows)
 }
 
-async fn build_provider_list(store: &Store) -> anyhow::Result<Vec<ProviderListItem>> {
-    let list = store.list_providers().await?;
-    Ok(list
-        .into_iter()
-        .map(|p| {
-            let has_key = load_api_key(&p.id).ok().flatten().is_some();
-            ProviderListItem {
-                profile: p,
-                has_key,
-            }
-        })
-        .collect())
+async fn build_provider_list(state: &AppState) -> anyhow::Result<Vec<ProviderListItem>> {
+    let mut result = Vec::new();
+    for profile in state.store.list_providers().await? {
+        let account = if profile.protocol == Protocol::ChatGpt {
+            state.memory.models.auth.account(&profile.id).await?
+        } else {
+            None
+        };
+        let has_key = if profile.protocol == Protocol::ChatGpt {
+            false
+        } else {
+            load_api_key(&profile.id)
+                .map_err(anyhow::Error::msg)?
+                .is_some()
+        };
+        result.push(ProviderListItem {
+            profile,
+            has_key,
+            account,
+        });
+    }
+    Ok(result)
 }
 
 async fn build_snapshot(store: &Store, task_id: TaskId) -> anyhow::Result<ServerEvent> {
@@ -581,37 +701,13 @@ async fn start_task(
     workspace: std::path::PathBuf,
     use_memory: bool,
 ) -> anyhow::Result<TaskId> {
-    use anyhow::Context;
-
     let settings = state.store.load_app_settings().await?;
-    let provider_fallback = resolve_provider_fallback(&state.store, &settings).await?;
-
-    let exec_client =
-        build_role_client(&state.store, &settings.executor, provider_fallback.as_ref())
-            .await
-            .context("Executor role not configured")?;
-    let keeper_client = build_role_client(
-        &state.store,
-        &settings.goal_keeper,
-        provider_fallback.as_ref(),
-    )
-    .await
-    .context("Goal keeper role not configured")?;
-    let quality_client = build_role_client(
-        &state.store,
-        &settings.quality_gate,
-        provider_fallback.as_ref(),
-    )
-    .await
-    .context("QA role not configured")?;
-
-    let director_client = build_role_client(
-        &state.store,
-        &settings.tech_director,
-        provider_fallback.as_ref(),
-    )
-    .await
-    .context("Tech director role not configured")?;
+    let models = &state.memory.models;
+    let primary = models.primary(&settings).await?;
+    let exec_client = models.role(&settings.executor, &primary).await?;
+    let keeper_client = models.role(&settings.goal_keeper, &primary).await?;
+    let quality_client = models.role(&settings.quality_gate, &primary).await?;
+    let director_client = models.role(&settings.tech_director, &primary).await?;
 
     let sandbox_kind = match settings.sandbox.kind.as_str() {
         "docker" => SandboxKind::Docker {
@@ -628,12 +724,12 @@ async fn start_task(
         budget: Budget {
             max_tokens: 1_000_000,
             max_wall_clock_secs: 60 * 60,
-            max_steps: settings.default_max_steps.max(1),
+            max_steps: settings.default_max_steps,
             degrade_at_pct: 80,
         },
         rule_config: RuleConfig::default(),
-        supervisor_every_n_steps: settings.default_supervise_every.max(1),
-        checkpoint_every_n_steps: settings.default_checkpoint_every.max(1),
+        supervisor_every_n_steps: settings.default_supervise_every,
+        checkpoint_every_n_steps: settings.default_checkpoint_every,
         max_revisions: settings.default_max_revisions,
         executor: exec_client,
         goal_keeper: keeper_client,
@@ -672,114 +768,8 @@ async fn start_task(
 
     spawn_task_tailer(store, pool, task_id, state.global_tx.clone());
 
-    let _ = join; // detached
-    let _ = BudgetUsage::default();
-    let _ = TaskState {
-        id: task_id,
-        status: TaskStatus::Running,
-        goal_id: polaris_core::GoalId::new(),
-        branch: String::new(),
-    };
-
+    drop(join);
     Ok(task_id)
-}
-
-async fn resolve_provider_fallback(
-    store: &Store,
-    settings: &AppSettings,
-) -> anyhow::Result<Option<ProviderProfile>> {
-    let preferred = [
-        settings.executor.profile_id.as_str(),
-        settings.goal_keeper.profile_id.as_str(),
-        settings.quality_gate.profile_id.as_str(),
-        settings.tech_director.profile_id.as_str(),
-    ]
-    .into_iter()
-    .find(|id| !id.is_empty());
-
-    if let Some(id) = preferred {
-        if let Some(profile) = store.get_provider(id).await? {
-            return Ok(Some(profile));
-        }
-    }
-
-    Ok(store.list_providers().await?.into_iter().next())
-}
-
-async fn build_role_client(
-    store: &Store,
-    role: &RoleSettings,
-    fallback: Option<&ProviderProfile>,
-) -> anyhow::Result<RoleClient> {
-    let profile = resolve_role_provider(store, role, fallback).await?;
-    let model = if role.model_override.is_empty() {
-        profile.default_model.clone()
-    } else {
-        role.model_override.clone()
-    };
-    if model.is_empty() {
-        anyhow::bail!("no model configured for provider {}", profile.name);
-    }
-    let client = GenaiClient::from_profile(&profile)?;
-    Ok(RoleClient {
-        client: std::sync::Arc::new(client),
-        model: ModelId::new(model),
-    })
-}
-
-async fn resolve_role_provider(
-    store: &Store,
-    role: &RoleSettings,
-    fallback: Option<&ProviderProfile>,
-) -> anyhow::Result<ProviderProfile> {
-    use anyhow::Context;
-    let profile = if role.profile_id.is_empty() {
-        fallback.cloned().context("no provider configured")?
-    } else {
-        match store.get_provider(&role.profile_id).await? {
-            Some(profile) => profile,
-            None => fallback
-                .cloned()
-                .with_context(|| format!("provider {} not found", role.profile_id))?,
-        }
-    };
-    Ok(profile)
-}
-
-#[cfg(test)]
-mod tests {
-    use polaris_runtime::settings::{Protocol, ProviderProfile, RoleSettings};
-
-    use super::resolve_role_provider;
-
-    #[tokio::test]
-    async fn role_provider_falls_back_when_bound_provider_is_missing() {
-        let dir = tempfile::tempdir().expect("create temp dir");
-        let store = polaris_runtime::Store::open(dir.path().join("polaris.db"))
-            .await
-            .expect("open store");
-        let fallback = ProviderProfile {
-            id: "assistant".into(),
-            name: "Assistant".into(),
-            protocol: Protocol::OpenAiCc,
-            endpoint: "http://127.0.0.1:1/v1".into(),
-            default_model: "gpt-5".into(),
-        };
-        store.put_provider(&fallback).await.expect("save provider");
-
-        let profile = resolve_role_provider(
-            &store,
-            &RoleSettings {
-                profile_id: "deleted-provider".into(),
-                model_override: String::new(),
-            },
-            Some(&fallback),
-        )
-        .await
-        .expect("missing role provider should use fallback");
-
-        assert_eq!(profile.id, "assistant");
-    }
 }
 
 #[cfg(test)]
@@ -825,6 +815,7 @@ mod memory_protocol_tests {
         let (global_tx, _) = broadcast::channel(16);
         let state = AppState {
             store,
+            login: Arc::new(tokio::sync::Mutex::new(None)),
             memory,
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
             global_tx,
@@ -857,6 +848,7 @@ mod memory_protocol_tests {
         let (global_tx, _) = broadcast::channel(16);
         let state = AppState {
             store: store.clone(),
+            login: Arc::new(tokio::sync::Mutex::new(None)),
             memory,
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
             global_tx,
