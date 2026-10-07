@@ -129,7 +129,7 @@ fn ensure_server() -> Result<ServerJson> {
 fn desktop_profile_script(server: &ServerJson) -> String {
     let profile = serde_json::json!({
         "id": "desktop-local",
-        "label": "Local desktop",
+        "label": "本机",
         "url": format!("{}:{}", server.host, server.port),
         "token": server.token,
         "ws": format!("ws://{}:{}/ws", server.host, server.port),

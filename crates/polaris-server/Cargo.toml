@@ -39,4 +39,5 @@ tokio-tungstenite = { version = "0.24", features = ["connect", "rustls-tls-webpk
 webrtc = "0.8"
 
 [dev-dependencies]
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tempfile = "3.10"

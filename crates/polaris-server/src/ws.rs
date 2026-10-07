@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use polaris_core::{Budget, DefinitionOfDone, EventSeq, Protocol, TaskId};
+use polaris_core::{AppSettings, Budget, DefinitionOfDone, EventSeq, Protocol, TaskId};
 use polaris_protocol::{
     Command, Frame, ProgressView, ProviderListItem, ServerEvent, TaskRow, TaskScopedEvent,
     PROTOCOL_VERSION,
@@ -329,8 +329,28 @@ pub async fn handle_text_connection(
                         },
                     ));
                 }
+                Err(polaris_runtime::store::StoreError::Json(_)) => send_err(
+                    &out_tx,
+                    correlation,
+                    "设置格式错误，请在设置中恢复默认设置。",
+                ),
                 Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
             },
+            Command::RestoreDefaultSettings => {
+                let settings = AppSettings::default();
+                match state.store.save_app_settings(&settings).await {
+                    Ok(()) => {
+                        let _ = out_tx.send((
+                            Some(correlation),
+                            ServerEvent::Settings {
+                                settings: Box::new(settings),
+                            },
+                        ));
+                        state.broadcast_global(ServerEvent::SettingsChanged);
+                    }
+                    Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                }
+            }
             Command::GetTaskSnapshot { task_id } => {
                 match build_snapshot(&state.store, task_id).await {
                     Ok(ev) => {
@@ -964,6 +984,79 @@ mod memory_protocol_tests {
             }
             other => panic!("{other:?}"),
         }
+        tx.send(InboundText::Close).unwrap();
+        drop(tx);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_settings_can_be_reset_without_deleting_model_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        store
+            .put_provider(&ProviderProfile {
+                id: "api".into(),
+                name: "API".into(),
+                protocol: Protocol::Ollama,
+                endpoint: "http://localhost:11434".into(),
+                default_model: "local".into(),
+            })
+            .await
+            .unwrap();
+        let fixture_pool =
+            sqlx::SqlitePool::connect(&format!("sqlite:{}", dir.path().join("test.db").display()))
+                .await
+                .unwrap();
+        sqlx::query("INSERT INTO app_settings(key,value) VALUES('app','{}')")
+            .execute(&fixture_pool)
+            .await
+            .unwrap();
+        let memory = polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into());
+        let (global_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store: store.clone(),
+            login: Arc::new(tokio::sync::Mutex::new(None)),
+            memory,
+            pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            global_tx,
+            token: "test-token".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+        let (tx, receiver) = mpsc::unbounded_channel();
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(handle_text_connection(
+            receiver,
+            out,
+            state,
+            "settings-test",
+        ));
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                1,
+                Command::Hello {
+                    token: "test-token".into(),
+                    client_id: Uuid::new_v4(),
+                    client_kind: polaris_protocol::ClientKind::Web,
+                    protocol_version: PROTOCOL_VERSION.into()
+                }
+            )
+            .await,
+            ServerEvent::HelloAccepted { .. }
+        ));
+        assert!(
+            matches!(roundtrip(&tx,&mut rx,2,Command::GetSettings).await,ServerEvent::Err {message,..} if message.contains("恢复默认设置"))
+        );
+        assert!(
+            matches!(roundtrip(&tx,&mut rx,3,Command::RestoreDefaultSettings).await,ServerEvent::Settings {settings} if settings.memory.enabled)
+        );
+        assert_eq!(store.list_providers().await.unwrap().len(), 1);
+        assert_eq!(
+            store.load_app_settings().await.unwrap().default_max_steps,
+            30
+        );
         tx.send(InboundText::Close).unwrap();
         drop(tx);
         handle.await.unwrap();

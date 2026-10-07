@@ -50,6 +50,15 @@
     );
     busy = false;
   }
+  async function restoreDefaults(): Promise<void> {
+    busy = true;
+    const ok = await session.perform(
+      () => session.request({ type: "restore_default_settings" }),
+      "设置已恢复默认",
+    );
+    if (ok) draft = null;
+    busy = false;
+  }
   async function remove(id: string): Promise<void> {
     busy = true;
     let revocationConfirmed = true;
@@ -116,6 +125,13 @@
       {#if tab === "connection" || !session.connected}<ConnectionSettings
           {session}
         />
+      {:else if session.settingsError}<section class="settings-section">
+          <h2>设置无法载入</h2>
+          <p>恢复默认设置会重置角色绑定、预算和记忆策略。</p>
+          <button class="primary" disabled={busy} onclick={restoreDefaults}
+            >恢复默认设置</button
+          >
+        </section>
       {:else if tab === "models"}
         <section class="settings-section">
           <h2>模型与账号</h2>

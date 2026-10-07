@@ -24,6 +24,7 @@ export class Session {
   profiles = $state<ConnectionProfile[]>([]);
   providers = $state<ProviderListItem[]>([]);
   settings = $state<AppSettings | null>(null);
+  settingsError = $state("");
   tasks = $state<TaskRow[]>([]);
   selected = $state<string | null>(null);
   status = $state("");
@@ -92,6 +93,7 @@ export class Session {
     this.client?.close();
     this.client = null;
     this.settings = null;
+    this.settingsError = "";
     this.providers = [];
     this.tasks = [];
     this.clearTask();
@@ -144,7 +146,12 @@ export class Session {
     this.client?.close();
   }
   send(command: Command): void {
-    void this.request(command).catch((error) => this.fail(error));
+    void this.request(command).catch((error) => {
+      if (command.type === "get_settings")
+        this.settingsError =
+          error instanceof Error ? error.message : String(error);
+      this.fail(error);
+    });
   }
   async request(command: Command): Promise<ServerEvent> {
     if (!this.client) throw new Error("请先连接 Polaris");
@@ -249,6 +256,7 @@ export class Session {
         break;
       case "settings":
         this.settings = event.settings;
+        this.settingsError = "";
         break;
       case "providers_changed":
         this.send({ type: "list_providers" });

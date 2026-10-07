@@ -27,6 +27,8 @@ open -n target/release/Polaris.app
 
 `web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.5，客户端与服务端一起更新。
 
+设置无法读取时，在设置中选择“恢复默认设置”，重新设置角色绑定、预算和记忆策略；已有 API 配置、凭据、任务和记忆数据保留。
+
 数据默认位于 `~/.polaris`。API 密钥和 OAuth 凭据保存在该目录的私有 `credentials` 文件中，不使用系统钥匙串。
 
 ```sh

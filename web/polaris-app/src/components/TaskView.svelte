@@ -117,6 +117,12 @@
         >连接设置<ArrowUpRight size={16} /></button
       >
     </section>
+  {:else if session.settingsError}<section class="welcome card">
+      <h2>设置无法载入</h2>
+      <button class="primary" onclick={() => (session.view = "settings")}
+        >打开设置<ArrowUpRight size={16} /></button
+      >
+    </section>
   {:else if !session.settings}<p class="empty">正在载入设置…</p>
   {:else if !session.ready}<section class="welcome card">
       <span class="large-mark">✦</span>

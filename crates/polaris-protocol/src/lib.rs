@@ -68,6 +68,7 @@ pub enum Command {
     ListTasks,
     ListProviders,
     GetSettings,
+    RestoreDefaultSettings,
     BeginChatGptLogin {
         provider_id: Option<String>,
     },
