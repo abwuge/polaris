@@ -153,6 +153,7 @@ function normalizeEndpoint(input: string): {
 }
 
 function isProfile(value: unknown): value is ConnectionProfile {
+  if (value === null || typeof value !== "object") return false;
   const item = value as Partial<ConnectionProfile>;
   return (
     typeof item.id === "string" &&

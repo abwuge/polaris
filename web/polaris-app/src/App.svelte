@@ -31,6 +31,7 @@
     Workflow,
     X
   } from "@lucide/svelte";
+  import MemoryPanel from "./MemoryPanel.svelte";
   import { onMount, tick } from "svelte";
 
   import { PolarisClient } from "./lib/protocol/client";
@@ -65,10 +66,11 @@
     ProviderProfile,
     ServerEvent,
     TaskId,
-    TaskRow
+    TaskRow,
+    MemorySnapshot
   } from "./lib/protocol/generated";
 
-  type View = "company" | "tasks" | "providers" | "settings";
+  type View = "company" | "tasks" | "providers" | "settings" | "memory";
   type ConnectionState = "idle" | "connecting" | "connected" | "failed";
   type ThemeMode = "dark" | "light";
   type AgentRoleId =
@@ -163,6 +165,18 @@
 
   let settings = $state<AppSettings>(defaultSettings());
   let advancedSettingsOpen = $state(false);
+  let memorySnapshot = $state<MemorySnapshot | null>(null);
+  let memoryDetailId = $state<string | undefined>(undefined);
+  let useMemory = $state(true);
+  let taskMemoryEnabled = $state(true);
+  async function refreshMemory(id?: string): Promise<void> {
+    memoryDetailId = id;
+    await request({type:"get_memories",workspace:null,memory_id:id ?? null});
+  }
+  async function saveMemorySettings(next: AppSettings): Promise<void> {
+    await request({type:"save_settings",...next});
+    settings=next;
+  }
 
   const selectedTask = $derived(tasks.find((task) => task.id === selectedTaskId) ?? null);
   const connected = $derived(connectionState === "connected" && client !== null);
@@ -267,6 +281,7 @@
     send({ type: "list_tasks" });
     send({ type: "list_providers" });
     send({ type: "get_settings" });
+    send({ type:"get_memories",workspace:null,memory_id:null });
   }
 
   function send(command: Command): void {
@@ -351,7 +366,14 @@
           workspace = event.settings.default_workspace;
         }
         return;
+      case "memory_snapshot":
+        memorySnapshot=event.snapshot;
+        return;
+      case "memory_changed":
+        send({type:"get_memories",workspace:null,memory_id:memoryDetailId ?? null});
+        return;
       case "task_snapshot":
+        taskMemoryEnabled = event.use_memory;
         selectedTaskId = event.task_id;
         events = event.recent_events;
         decisions = event.decisions;
@@ -444,6 +466,7 @@
           criteria: lines(criteria),
           checks: lines(checks)
         },
+        use_memory: useMemory,
         workspace: workspace.trim() || settings.default_workspace.trim()
       });
     } catch (error) {
@@ -900,6 +923,8 @@
 
   function titleForView(next: View): string {
     switch (next) {
+      case "memory":
+        return "记忆";
       case "company":
         return t.nav.company;
       case "tasks":
@@ -917,6 +942,7 @@
       goal_keeper: { profile_id: "", model_override: "" },
       quality_gate: { profile_id: "", model_override: "" },
       tech_director: { profile_id: "", model_override: "" },
+      memory: { enabled:true,maintenance_paused:false,reflection:{profile_id:"",model_override:""},max_items:8,context_tokens:1500,reflection_max_tokens:6000,reflection_budget_tokens:20000,reflection_daily_tokens:100000,reflection_timeout_secs:90,embedding:{backend:"local",local_model_dir:"",provider_id:"",endpoint:"",model:""} },
       default_workspace: "",
       default_max_steps: 30,
       default_supervise_every: 5,
@@ -999,6 +1025,7 @@
       <button class:active={view === "tasks"} type="button" onclick={() => (view = "tasks")}>
         <Activity size={16} /> {t.nav.tasks}
       </button>
+      <button class:active={view === "memory"} type="button" onclick={() => {view="memory";void refreshMemory();}}><BrainCircuit size={16}/> 记忆</button>
       <button class:active={view === "providers"} type="button" onclick={() => (view = "providers")}>
         <Database size={16} /> {t.nav.providers}
       </button>
@@ -1264,6 +1291,8 @@
           </div>
         </section>
       </section>
+    {:else if view === "memory"}
+      <MemoryPanel snapshot={memorySnapshot} {settings} {providers} {connected} {request} refresh={refreshMemory} saveSettings={saveMemorySettings}/>
     {:else if view === "tasks"}
       <section class="tasks-layout">
         <section class="panel task-form">
@@ -1284,6 +1313,7 @@
               <input bind:value={workspace} placeholder={t.tasks.placeholders.workspace} />
             </div>
           </label>
+          <label><input type="checkbox" bind:checked={useMemory}/> 本任务使用长期记忆（默认开启；关闭后不参与自动学习）</label>
           <div class="split">
             <label>
               {t.tasks.criteria}
@@ -1326,6 +1356,7 @@
               <Square size={14} /> {t.common.stop}
             </button>
           </div>
+          {#if selectedTaskId}<label><input type="checkbox" bind:checked={taskMemoryEnabled} onchange={()=>send({type:"set_task_memory",task_id:selectedTaskId!,enabled:taskMemoryEnabled})}/> 本任务使用长期记忆（可在运行中切换）</label>{/if}
           <div class="metrics">
             <div><span>{t.tasks.steps}</span><strong>{progress.steps}</strong></div>
             <div><span>{t.tasks.tokens}</span><strong>{progress.tokens_used}</strong></div>
