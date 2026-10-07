@@ -90,7 +90,7 @@ pub fn spawn_task_tailer(
 ) {
     tokio::spawn(async move {
         let mut last_event = EventSeq::ZERO;
-        let mut last_decision_count = 0usize;
+        let mut last_decisions = HashMap::new();
         let mut last_progress: Option<(u64, u64, u64, u8)> = None;
         let mut last_status: Option<TaskStatus> = None;
 
@@ -119,11 +119,12 @@ pub fn spawn_task_tailer(
             // decisions (full list; cheap; emit deltas)
             match store.list_decisions(task_id).await {
                 Ok(dec) => {
-                    if dec.len() > last_decision_count {
-                        for d in &dec[last_decision_count..] {
-                            channel.send(TaskScopedEvent::Decision(d.clone()));
+                    for decision in dec {
+                        let value = serde_json::to_string(&decision).unwrap_or_default();
+                        if last_decisions.get(&decision.id) != Some(&value) {
+                            last_decisions.insert(decision.id, value);
+                            channel.send(TaskScopedEvent::Decision(decision));
                         }
-                        last_decision_count = dec.len();
                     }
                 }
                 Err(e) => warn!("tailer list_decisions failed: {e}"),

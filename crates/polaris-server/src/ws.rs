@@ -479,15 +479,32 @@ async fn start_task(
     let settings = state.store.load_app_settings().await?;
     let provider_fallback = resolve_provider_fallback(&state.store, &settings).await?;
 
-    let exec_client = build_role_client(&state.store, &settings.executor, provider_fallback.as_ref())
-        .await
-        .context("Executor role not configured")?;
-    let sup_client = build_role_client(&state.store, &settings.supervisor, provider_fallback.as_ref())
-        .await
-        .context("Supervisor role not configured")?;
-    let qa_client = build_role_client(&state.store, &settings.qa, provider_fallback.as_ref())
-        .await
-        .context("QA role not configured")?;
+    let exec_client =
+        build_role_client(&state.store, &settings.executor, provider_fallback.as_ref())
+            .await
+            .context("Executor role not configured")?;
+    let keeper_client = build_role_client(
+        &state.store,
+        &settings.goal_keeper,
+        provider_fallback.as_ref(),
+    )
+    .await
+    .context("Goal keeper role not configured")?;
+    let quality_client = build_role_client(
+        &state.store,
+        &settings.quality_gate,
+        provider_fallback.as_ref(),
+    )
+    .await
+    .context("QA role not configured")?;
+
+    let director_client = build_role_client(
+        &state.store,
+        &settings.tech_director,
+        provider_fallback.as_ref(),
+    )
+    .await
+    .context("Tech director role not configured")?;
 
     let sandbox_kind = match settings.sandbox.kind.as_str() {
         "docker" => SandboxKind::Docker {
@@ -510,10 +527,11 @@ async fn start_task(
         rule_config: RuleConfig::default(),
         supervisor_every_n_steps: settings.default_supervise_every.max(1),
         checkpoint_every_n_steps: settings.default_checkpoint_every.max(1),
-        supervisor_prompt_override: locate_prompt_override(),
+        max_revisions: settings.default_max_revisions,
         executor: exec_client,
-        supervisor: sup_client,
-        qa: qa_client,
+        goal_keeper: keeper_client,
+        quality_gate: quality_client,
+        tech_director: director_client,
         sandbox: SandboxConfig {
             workspace: workspace.clone(),
             kind: sandbox_kind,
@@ -523,17 +541,15 @@ async fn start_task(
     let orchestrator = Orchestrator::new(state.store.clone(), cfg);
     let cancel = orchestrator.cancel_handle();
 
-    // Grab an id by inspecting the store after the run begins. The
-    // Orchestrator generates the TaskId internally; we run it in a tokio task
-    // and rely on `list_tasks` to surface the id once committed.
-    let start_marker = chrono::Utc::now();
+    let task_id = orchestrator.prepare(goal_text, dod).await?;
+    state.pool.set_cancel(task_id, cancel).await;
 
     let store = state.store.clone();
     let pool = state.pool.clone();
     let global_tx = state.global_tx.clone();
 
     let join = tokio::spawn(async move {
-        match orchestrator.run(goal_text, dod).await {
+        match orchestrator.run_prepared(task_id).await {
             Ok(report) => {
                 info!(?report.status, "task finished {}", report.task_id);
                 let _ = global_tx.send(ServerEvent::TasksChanged);
@@ -542,11 +558,6 @@ async fn start_task(
         }
     });
 
-    // Poll the store briefly to pick up the just-created task id so the
-    // caller has it for the response.
-    let task_id = wait_for_new_task(&state.store, start_marker).await?;
-
-    state.pool.set_cancel(task_id, cancel).await;
     spawn_task_tailer(store, pool, task_id, state.global_tx.clone());
 
     let _ = join; // detached
@@ -561,35 +572,15 @@ async fn start_task(
     Ok(task_id)
 }
 
-async fn wait_for_new_task(
-    store: &Store,
-    after: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<TaskId> {
-    use std::time::Duration;
-    let _ = after;
-    for _ in 0..50 {
-        if let Ok(tasks) = store.list_tasks().await {
-            // The task that's currently Running and most recent is what we just kicked off.
-            if let Some((t, _)) = tasks
-                .iter()
-                .find(|(t, _)| matches!(t.status, TaskStatus::Running))
-            {
-                return Ok(t.id);
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    anyhow::bail!("task did not appear in store within 2.5s")
-}
-
 async fn resolve_provider_fallback(
     store: &Store,
     settings: &AppSettings,
 ) -> anyhow::Result<Option<ProviderProfile>> {
     let preferred = [
         settings.executor.profile_id.as_str(),
-        settings.supervisor.profile_id.as_str(),
-        settings.qa.profile_id.as_str(),
+        settings.goal_keeper.profile_id.as_str(),
+        settings.quality_gate.profile_id.as_str(),
+        settings.tech_director.profile_id.as_str(),
     ]
     .into_iter()
     .find(|id| !id.is_empty());
@@ -641,27 +632,6 @@ async fn resolve_role_provider(
         }
     };
     Ok(profile)
-}
-
-fn locate_prompt_override() -> Option<std::path::PathBuf> {
-    let candidates = [
-        std::env::var("POLARIS_PROMPTS")
-            .ok()
-            .map(|p| std::path::PathBuf::from(p).join("supervisor.md")),
-        std::env::current_dir()
-            .ok()
-            .map(|p| p.join("prompts").join("supervisor.md")),
-        std::env::current_exe().ok().and_then(|exe| {
-            exe.parent()
-                .map(|p| p.join("prompts").join("supervisor.md"))
-        }),
-    ];
-    for c in candidates.into_iter().flatten() {
-        if c.is_file() {
-            return Some(c);
-        }
-    }
-    None
 }
 
 #[cfg(test)]

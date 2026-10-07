@@ -2,10 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use polaris_core::{
-    AppSettings, Budget, BudgetUsage, Checkpoint, CheckpointId, Decision, DecisionId,
+    AgentRole, AppSettings, Budget, BudgetUsage, Checkpoint, CheckpointId, Decision, DecisionId,
     DefinitionOfDone, DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId, InterventionLevel,
-    Protocol, ProviderProfile, RoleSettings, SandboxSettings, TaskId, TaskState, TaskStatus,
-    ToolCall,
+    Protocol, ProviderProfile, RoleSettings, RoleStatus, SandboxSettings, TaskId, TaskState,
+    TaskStatus, ToolCall,
 };
 use polaris_protocol::{
     AlertAnswer, AlertKind, ClientKind, Command, Frame, ProgressView, ProviderListItem,
@@ -25,6 +25,8 @@ fn main() -> anyhow::Result<()> {
         .with_large_int("number");
 
     export::<AppSettings>(&cfg)?;
+    export::<AgentRole>(&cfg)?;
+    export::<RoleStatus>(&cfg)?;
     export::<Budget>(&cfg)?;
     export::<BudgetUsage>(&cfg)?;
     export::<Checkpoint>(&cfg)?;

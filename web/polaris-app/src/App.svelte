@@ -379,7 +379,9 @@
         return;
       case "task_decision":
         if (selectedTaskId === event.task_id) {
-          decisions = [...decisions, event.decision];
+          decisions = decisions.some((decision) => decision.id === event.decision.id)
+            ? decisions.map((decision) => decision.id === event.decision.id ? event.decision : decision)
+            : [...decisions, event.decision];
         }
         return;
       case "task_status_changed":
@@ -687,6 +689,8 @@
         return `${kind.rule}: ${truncate(kind.details, 120)}`;
       case "intervention_applied":
         return t.tasks.decision(kind.decision_id);
+      case "role_activity":
+        return `${roleTitle(kind.role)} · ${t.company.roleStatus[kind.status]} · ${kind.model}: ${kind.summary}`;
       case "checkpoint_created":
         return t.tasks.checkpoint(kind.checkpoint_id);
       case "executor_exited":
@@ -695,7 +699,7 @@
   }
 
   function applyAssistantDefaults(items: ProviderListItem[]): void {
-    if (!settings.executor.profile_id && !settings.supervisor.profile_id && !settings.qa.profile_id && items[0]) {
+    if (!settings.executor.profile_id && !settings.goal_keeper.profile_id && !settings.quality_gate.profile_id && !settings.tech_director.profile_id && items[0]) {
       settings = ensureAssistantSettings(settings, items[0].profile.id);
     }
   }
@@ -710,7 +714,7 @@
   function normalizeSettingsForSave(current: AppSettings): AppSettings {
     const ids = new Set(providerIds);
     const fallback =
-      [current.executor.profile_id, current.supervisor.profile_id, current.qa.profile_id].find((id) => ids.has(id)) ??
+      [current.executor.profile_id, current.goal_keeper.profile_id, current.quality_gate.profile_id, current.tech_director.profile_id].find((id) => ids.has(id)) ??
       providers[0]?.profile.id ??
       "";
     return ensureAssistantSettings(current, fallback);
@@ -742,7 +746,7 @@
   function runnableSettings(current: AppSettings, items: ProviderListItem[]): AppSettings {
     const ids = new Set(items.map((item) => item.profile.id));
     const fallback =
-      [current.executor.profile_id, current.supervisor.profile_id, current.qa.profile_id].find((id) => ids.has(id)) ??
+      [current.executor.profile_id, current.goal_keeper.profile_id, current.quality_gate.profile_id, current.tech_director.profile_id].find((id) => ids.has(id)) ??
       items[0]?.profile.id ??
       "";
     return fallback ? settingsWithProvider(current, fallback, ids) : current;
@@ -754,8 +758,9 @@
     return {
       ...current,
       executor: roleOrProvider(current.executor),
-      supervisor: roleOrProvider(current.supervisor),
-      qa: roleOrProvider(current.qa)
+      goal_keeper: roleOrProvider(current.goal_keeper),
+      quality_gate: roleOrProvider(current.quality_gate),
+      tech_director: roleOrProvider(current.tech_director)
     };
   }
 
@@ -772,7 +777,7 @@
       ? `${deviationLabel(latestDecision.deviation)} / ${interventionLabel(latestDecision.level)}: ${truncate(latestDecision.rationale, 120)}`
       : t.company.waitingForReview;
 
-    return [
+    const roles: AgentRole[] = [
       {
         id: "assistant",
         title: t.roles.assistant.title,
@@ -874,6 +879,23 @@
         accent: "red"
       }
     ];
+    return roles.map((role) => {
+      if (!["executor", "quality_gate", "goal_keeper", "tech_director"].includes(role.id)) return role;
+      const latest = [...events].reverse().find((event) => event.kind.type === "role_activity" && event.kind.role === role.id);
+      const activity = latest?.kind;
+      if (!activity || activity.type !== "role_activity") {
+        return { ...role, active: false, skeleton: role.id !== "executor", status: t.company.roleWaiting,
+          work: t.company.waitingForSignals };
+      }
+      return { ...role, active: running && activity.status === "running", skeleton: false,
+        status: activity.status === "running" && !running ? t.company.roleInterrupted : t.company.roleStatus[activity.status],
+        work: `${activity.model}: ${activity.summary}` };
+    });
+  }
+
+  function roleTitle(role: string): string {
+    return ({ executor: t.roles.executor.title, quality_gate: t.roles.qualityGate.title,
+      goal_keeper: t.roles.goalKeeper.title, tech_director: t.roles.techDirector.title } as Record<string, string>)[role] ?? role;
   }
 
   function titleForView(next: View): string {
@@ -892,12 +914,14 @@
   function defaultSettings(): AppSettings {
     return {
       executor: { profile_id: "", model_override: "" },
-      supervisor: { profile_id: "", model_override: "" },
-      qa: { profile_id: "", model_override: "" },
+      goal_keeper: { profile_id: "", model_override: "" },
+      quality_gate: { profile_id: "", model_override: "" },
+      tech_director: { profile_id: "", model_override: "" },
       default_workspace: "",
       default_max_steps: 30,
       default_supervise_every: 5,
       default_checkpoint_every: 5,
+      default_max_revisions: 2,
       sandbox: {
         kind: "local",
         docker_image: "alpine:3.20",
@@ -1457,21 +1481,30 @@
             </label>
             <label>{t.settings.executorModel}<input bind:value={settings.executor.model_override} placeholder={t.settings.providerDefault} /></label>
             <label>
-              {t.settings.supervisorProvider}
-              <select bind:value={settings.supervisor.profile_id}>
+              {t.settings.goalKeeperProvider}
+              <select bind:value={settings.goal_keeper.profile_id}>
                 <option value="">{t.common.auto}</option>
                 {#each providerIds as id}<option value={id}>{id}</option>{/each}
               </select>
             </label>
-            <label>{t.settings.supervisorModel}<input bind:value={settings.supervisor.model_override} placeholder={t.settings.providerDefault} /></label>
+            <label>{t.settings.goalKeeperModel}<input bind:value={settings.goal_keeper.model_override} placeholder={t.settings.providerDefault} /></label>
             <label>
-              {t.settings.qaProvider}
-              <select bind:value={settings.qa.profile_id}>
+              {t.settings.qualityGateProvider}
+              <select bind:value={settings.quality_gate.profile_id}>
                 <option value="">{t.common.auto}</option>
                 {#each providerIds as id}<option value={id}>{id}</option>{/each}
               </select>
             </label>
-            <label>{t.settings.qaModel}<input bind:value={settings.qa.model_override} placeholder={t.settings.providerDefault} /></label>
+            <label>{t.settings.qualityGateModel}<input bind:value={settings.quality_gate.model_override} placeholder={t.settings.providerDefault} /></label>
+            <label>
+              {t.settings.techDirectorProvider}
+              <select bind:value={settings.tech_director.profile_id}>
+                <option value="">{t.common.auto}</option>
+                {#each providerIds as id}<option value={id}>{id}</option>{/each}
+              </select>
+            </label>
+            <label>{t.settings.techDirectorModel}<input bind:value={settings.tech_director.model_override} placeholder={t.settings.providerDefault} /></label>
+            <label>{t.settings.maxRevisions}<input bind:value={settings.default_max_revisions} type="number" min="0" /></label>
             <label>{t.settings.dockerImage}<input bind:value={settings.sandbox.docker_image} /></label>
             <label>{t.settings.dockerMemory}<input bind:value={settings.sandbox.docker_memory_mb} type="number" min="128" /></label>
             <label>{t.settings.dockerCpus}<input bind:value={settings.sandbox.docker_cpus} type="number" min="0.5" step="0.5" /></label>

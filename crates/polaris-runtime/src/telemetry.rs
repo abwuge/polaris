@@ -209,7 +209,7 @@ impl Telemetry {
         Ok(out)
     }
 
-    fn emit(&mut self, kind: EventKind, intent: Option<String>) -> Event {
+    pub fn emit(&mut self, kind: EventKind, intent: Option<String>) -> Event {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.next();
         Event {

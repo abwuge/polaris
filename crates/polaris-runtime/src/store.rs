@@ -320,7 +320,8 @@ impl Store {
     pub async fn put_decision(&self, d: &Decision) -> Result<()> {
         sqlx::query(
             "INSERT INTO decisions(id, task_id, applies_at, deviation, level, rationale, instruction, confidence, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET instruction = excluded.instruction",
         )
         .bind(d.id.0.to_string())
         .bind(d.task_id.0.to_string())

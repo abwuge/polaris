@@ -81,6 +81,7 @@ impl Sandbox {
 
     async fn exec_local(&self, cmd: &str) -> Result<ExecOutput> {
         let out = Command::new("sh")
+            .kill_on_drop(true)
             .arg("-c")
             .arg(cmd)
             .current_dir(&self.config.workspace)
@@ -104,6 +105,7 @@ impl Sandbox {
         // container in v0.2.
         let mount = format!("{}:/work", self.config.workspace.display());
         let out = Command::new("docker")
+            .kill_on_drop(true)
             .args([
                 "run",
                 "--rm",

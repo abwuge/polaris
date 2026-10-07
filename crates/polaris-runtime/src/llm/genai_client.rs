@@ -7,8 +7,9 @@
 //! llama.cpp, OpenRouter, etc. just work.
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use genai::adapter::AdapterKind;
-use genai::chat::{ChatMessage, ChatOptions, ChatRequest};
+use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent};
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::Client;
 use genai::{ModelIden, ServiceTarget};
@@ -42,12 +43,17 @@ impl GenaiClient {
     }
 
     /// Build a client wired to a [`ProviderProfile`]. Looks up the API key
-    /// in the OS keychain by the profile id.
+    /// in the private credential file by the profile id.
     pub fn from_profile(profile: &ProviderProfile) -> Result<Self, LlmError> {
         let key = load_api_key(&profile.id)
-            .map_err(|e| LlmError::Provider(format!("keychain: {e}")))?
+            .map_err(|e| LlmError::Provider(format!("credential store: {e}")))?
             .unwrap_or_default();
 
+        Self::from_profile_with_key(profile, key)
+    }
+
+    /// Supply a credential in memory, e.g. for a bounded smoke test.
+    pub fn from_profile_with_key(profile: &ProviderProfile, key: String) -> Result<Self, LlmError> {
         let endpoint_owned: Option<String> = if profile.endpoint.trim().is_empty() {
             None
         } else {
@@ -143,19 +149,45 @@ impl LlmClient for GenaiClient {
             .unwrap_or(request.model.0.as_str());
         let response = self
             .inner
-            .exec_chat(model, chat_req, Some(&options))
+            .exec_chat_stream(model, chat_req, Some(&options))
             .await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
-
-        let text = response
-            .first_text()
-            .ok_or_else(|| LlmError::Parse("response had no text content".into()))?
-            .to_string();
-
-        let usage = TokenUsage {
-            input_tokens: response.usage.prompt_tokens.unwrap_or(0).max(0) as u32,
-            output_tokens: response.usage.completion_tokens.unwrap_or(0).max(0) as u32,
-        };
+        let mut stream = response.stream;
+        let mut text = String::new();
+        let mut usage = TokenUsage::default();
+        let mut ended = false;
+        while let Some(event) = stream.next().await {
+            match event.map_err(|e| LlmError::Provider(e.to_string()))? {
+                ChatStreamEvent::Chunk(chunk) => text.push_str(&chunk.content),
+                ChatStreamEvent::End(end) => {
+                    if !matches!(
+                        end.captured_stop_reason,
+                        Some(
+                            genai::chat::StopReason::Completed(_)
+                                | genai::chat::StopReason::StopSequence(_)
+                        )
+                    ) {
+                        return Err(LlmError::Parse("response generation was incomplete".into()));
+                    }
+                    ended = true;
+                    if let Some(captured) = end.captured_usage {
+                        usage = TokenUsage {
+                            input_tokens: captured.prompt_tokens.unwrap_or(0).max(0) as u32,
+                            output_tokens: captured.completion_tokens.unwrap_or(0).max(0) as u32,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !ended {
+            return Err(LlmError::Parse(
+                "response stream ended before completion".into(),
+            ));
+        }
+        if text.trim().is_empty() {
+            return Err(LlmError::Parse("response had no text content".into()));
+        }
 
         Ok(LlmResponse { text, usage })
     }

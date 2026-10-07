@@ -1,31 +1,27 @@
-//! Orchestrator — drives the v0.1 task loop.
-//!
-//! Owns the state machine that turns a Goal into a sequence of
-//! Executor steps, runs Supervisor evaluations every N events, applies
-//! interventions, takes checkpoints, watches the budget, and at the end
-//! hands off to QA for completion judgement. Every state change is
-//! committed to the [`Store`] before being acted on so a crash can be
-//! resumed from the event log.
+//! Task execution with isolated quality, project, and technical leads.
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use polaris_core::{
-    Budget, BudgetUsage, Checkpoint, CheckpointId, DefinitionOfDone, EventKind, Goal, GoalId,
-    InterventionLevel, TaskId, TaskState, TaskStatus,
+    AgentRole, Budget, BudgetUsage, Checkpoint, CheckpointId, DefinitionOfDone, DeviationLevel,
+    EventKind, Goal, GoalId, InterventionLevel, RoleStatus, TaskId, TaskState, TaskStatus,
 };
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::executor::Executor;
 use crate::git::GitOps;
-use crate::llm::{LlmClient, ModelId};
+use crate::llm::{LlmClient, ModelId, TokenUsage};
 use crate::qa::{QaOutcome, QualityGate};
+use crate::roles::{
+    DeviationAnalyzer, DeviationReport, GoalKeeper, RoleError, RoleResult, TechDirector,
+};
 use crate::sandbox::{Sandbox, SandboxConfig};
 use crate::store::Store;
-use crate::supervisor::Supervisor;
 use crate::telemetry::{RuleConfig, Telemetry};
 
 #[derive(Debug, thiserror::Error)]
@@ -35,20 +31,17 @@ pub enum OrchestratorError {
     #[error(transparent)]
     Git(#[from] crate::git::GitError),
     #[error(transparent)]
-    Sandbox(#[from] crate::sandbox::SandboxError),
-    #[error(transparent)]
     Telemetry(#[from] crate::telemetry::TelemetryError),
     #[error(transparent)]
-    Supervisor(#[from] crate::supervisor::SupervisorError),
-    #[error(transparent)]
-    Executor(#[from] crate::executor::ExecutorError),
-    #[error(transparent)]
-    Qa(#[from] crate::qa::QaError),
+    Role(#[from] RoleError),
+    #[error("task cancelled")]
+    Cancelled,
+    #[error("task budget exhausted")]
+    BudgetExhausted,
 }
 
 pub type Result<T> = std::result::Result<T, OrchestratorError>;
 
-/// Per-role LLM bundle. Roles can use different providers/models entirely.
 pub struct RoleClient {
     pub client: Arc<dyn LlmClient>,
     pub model: ModelId,
@@ -60,14 +53,11 @@ pub struct OrchestratorConfig {
     pub rule_config: RuleConfig,
     pub supervisor_every_n_steps: u64,
     pub checkpoint_every_n_steps: u64,
-    /// Optional override path for the supervisor prompt template. When
-    /// `None`, the prompt bundled in the binary is used.
-    pub supervisor_prompt_override: Option<PathBuf>,
-
+    pub max_revisions: u64,
     pub executor: RoleClient,
-    pub supervisor: RoleClient,
-    pub qa: RoleClient,
-
+    pub goal_keeper: RoleClient,
+    pub quality_gate: RoleClient,
+    pub tech_director: RoleClient,
     pub sandbox: SandboxConfig,
 }
 
@@ -125,193 +115,311 @@ impl Orchestrator {
         }
     }
 
-    pub async fn run(&self, goal_text: String, dod: DefinitionOfDone) -> Result<RunReport> {
+    /// Commit task identity before handing it to a background worker.
+    pub async fn prepare(&self, text: String, dod: DefinitionOfDone) -> Result<TaskId> {
         let goal = Goal {
             id: GoalId::new(),
-            text: goal_text.clone(),
-            dod: dod.clone(),
+            text,
+            dod,
         };
         self.store.put_goal(&goal).await?;
-
-        let task_id = TaskId::new();
-        let branch = format!("polaris/{}", short(&task_id.0.to_string()));
+        let id = TaskId::new();
         let task = TaskState {
-            id: task_id,
+            id,
             status: TaskStatus::Running,
             goal_id: goal.id,
-            branch: branch.clone(),
+            branch: format!("polaris/{}", &id.0.to_string()[..8]),
         };
         self.store
             .put_task(&task, &self.config.workspace.display().to_string())
             .await?;
-        self.store.put_progress(task_id, 0, 0, 0, 0).await?;
+        self.store.put_progress(id, 0, 0, 0, 0).await?;
+        Ok(id)
+    }
 
-        let git = GitOps::new(&self.config.workspace);
-        git.init_or_open_branch(&branch)?;
+    pub async fn run(&self, text: String, dod: DefinitionOfDone) -> Result<RunReport> {
+        let id = self.prepare(text, dod).await?;
+        self.run_prepared(id).await
+    }
 
-        let sandbox = Sandbox::new(self.config.sandbox.clone());
-        let mut supervisor = Supervisor::new(
-            self.config.supervisor.client.clone(),
-            self.config.supervisor.model.clone(),
-        );
-        if let Some(p) = &self.config.supervisor_prompt_override {
-            supervisor = supervisor.with_template_path(p.clone());
+    pub async fn run_prepared(&self, id: TaskId) -> Result<RunReport> {
+        let result = self.run_inner(id).await;
+        if let Err(error) = &result {
+            let status = match error {
+                OrchestratorError::Cancelled => TaskStatus::Aborted,
+                OrchestratorError::BudgetExhausted => TaskStatus::Halted,
+                _ => TaskStatus::Failed,
+            };
+            self.store.set_task_status(id, status).await?;
         }
-        let qa = QualityGate::new(self.config.qa.client.clone(), self.config.qa.model.clone());
+        result
+    }
 
+    async fn run_inner(&self, task_id: TaskId) -> Result<RunReport> {
+        let (task, _) = self.store.get_task(task_id).await?;
+        let goal = self.store.get_goal(task.goal_id).await?;
+        let git = GitOps::new(&self.config.workspace);
+        git.init_or_open_branch(&task.branch)?;
+        let baseline = git.checkpoint("polaris: task baseline")?;
+        let qa = QualityGate::new(
+            self.config.quality_gate.client.clone(),
+            self.config.quality_gate.model.clone(),
+        );
+        let analyzer = DeviationAnalyzer::new(
+            self.config.quality_gate.client.clone(),
+            self.config.quality_gate.model.clone(),
+        );
+        let keeper = GoalKeeper::new(
+            self.config.goal_keeper.client.clone(),
+            self.config.goal_keeper.model.clone(),
+        );
+        let director = TechDirector::new(
+            self.config.tech_director.client.clone(),
+            self.config.tech_director.model.clone(),
+        );
         let mut executor = Executor::new(
             self.config.executor.client.clone(),
             self.config.executor.model.clone(),
-            sandbox,
-            goal_text.clone(),
-            dod.criteria.clone(),
+            Sandbox::new(self.config.sandbox.clone()),
+            goal.text.clone(),
+            goal.dod.criteria.clone(),
         );
         let mut telemetry = Telemetry::new(
             task_id,
             self.store.last_event_seq(task_id).await?,
             self.config.rule_config,
         );
-
         let started = Instant::now();
         let mut usage = BudgetUsage::default();
-        let mut steps_since_checkpoint = 0u64;
-        let mut steps_since_supervisor = 0u64;
-        let mut last_done_summary: Option<String> = None;
-        let mut halt_reason: Option<&'static str> = None;
+        let mut revisions = 0;
+        let mut qa_outcome = None;
+        let mut status = TaskStatus::Halted;
+        let sandbox_for_qa = Sandbox::new(self.config.sandbox.clone());
 
         loop {
             if self.cancel.load(Ordering::SeqCst) {
-                halt_reason = Some("user_cancelled");
+                status = TaskStatus::Aborted;
                 break;
             }
-            if usage.exhausted(&self.config.budget) {
-                halt_reason = Some("budget_exhausted");
-                break;
-            }
-
-            let line = match executor.step().await {
-                Ok(l) => l,
-                Err(e) => {
-                    warn!("executor step failed: {e}");
-                    halt_reason = Some("executor_error");
-                    break;
-                }
-            };
-            let exec_usage = executor.take_usage();
-            usage.tokens_used += exec_usage.total() as u64;
-
-            let emit = telemetry.ingest_line(&line)?;
-            for ev in &emit.events {
-                self.store.append_event(ev).await?;
-            }
-
-            usage.steps += 1;
             usage.wall_clock_secs = started.elapsed().as_secs();
-            steps_since_checkpoint += 1;
-            steps_since_supervisor += 1;
-            self.publish_progress(task_id, &usage).await;
-
-            // Check for executor "done"
-            for ev in &emit.events {
-                if let EventKind::ExecutorExited { reason, .. } = &ev.kind {
-                    last_done_summary = Some(reason.clone());
-                }
-            }
-            if last_done_summary.is_some() {
-                info!("executor signalled done at step {}", usage.steps);
+            if usage.exhausted(&self.config.budget) {
                 break;
             }
 
-            // Periodic checkpoint
-            if steps_since_checkpoint >= self.config.checkpoint_every_n_steps {
-                let sha = git.checkpoint(&format!("checkpoint @ step {}", usage.steps))?;
-                let cp = Checkpoint {
-                    id: CheckpointId::new(),
+            let line = self
+                .call_role(
                     task_id,
-                    created_at: chrono::Utc::now(),
-                    git_sha: sha,
-                    event_seq: telemetry.next_seq(),
-                    completed_goals: vec![],
-                    note: None,
-                };
-                self.store.put_checkpoint(&cp).await?;
-                steps_since_checkpoint = 0;
+                    &mut telemetry,
+                    &mut usage,
+                    started,
+                    AgentRole::Executor,
+                    &self.config.executor.model,
+                    "执行下一步",
+                    async {
+                        let result = executor.step().await;
+                        let tokens = executor.take_usage();
+                        result.map(|line| (line, tokens)).map_err(|e| RoleError {
+                            message: e.to_string(),
+                            usage: tokens,
+                        })
+                    },
+                    |_| "执行步骤完成".into(),
+                )
+                .await?;
+            usage.steps += 1;
+            let emit = telemetry.ingest_line(&line)?;
+            let mut completion = None;
+            let mut anomaly = false;
+            for ev in emit.events {
+                if let EventKind::ExecutorExited { reason, .. } = &ev.kind {
+                    completion = Some(reason.clone());
+                }
+                if matches!(ev.kind, EventKind::AnomalySignal { .. }) {
+                    anomaly = true;
+                }
+                self.store.append_event(&ev).await?;
+            }
+            self.publish_progress(task_id, &usage).await?;
+            if usage.steps % self.config.checkpoint_every_n_steps.max(1) == 0
+                || completion.is_some()
+            {
+                self.checkpoint(task_id, &mut telemetry, &git, usage.steps)
+                    .await?;
             }
 
-            // Periodic supervisor pass
-            if steps_since_supervisor >= self.config.supervisor_every_n_steps {
-                steps_since_supervisor = 0;
-                let recent = self.store.recent_events(task_id, 30).await?;
-                let last_decision = self.store.last_decision(task_id).await?;
-                match supervisor
-                    .evaluate(task_id, &goal, &recent, last_decision.as_ref())
-                    .await
-                {
-                    Ok((decision, sup_usage)) => {
-                        usage.tokens_used += sup_usage.total() as u64;
-                        self.publish_progress(task_id, &usage).await;
-                        self.store.put_decision(&decision).await?;
-                        info!(
-                            level = ?decision.level,
-                            confidence = decision.confidence,
-                            "supervisor decision: {}",
-                            decision.rationale
-                        );
-                        match decision.level {
-                            InterventionLevel::Allow => {}
-                            InterventionLevel::Remind | InterventionLevel::Correct => {
-                                if let Some(instr) = decision.instruction.clone() {
-                                    executor.inject_intervention(instr);
-                                }
-                            }
-                            InterventionLevel::Terminate => {
-                                halt_reason = Some("supervisor_terminate");
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) => warn!("supervisor cycle failed (skipping): {e}"),
+            let evidence = git.workspace_evidence(&baseline)?;
+            let report = if let Some(summary) = &completion {
+                let outcome = self
+                    .call_role(
+                        task_id,
+                        &mut telemetry,
+                        &mut usage,
+                        started,
+                        AgentRole::QualityGate,
+                        &self.config.quality_gate.model,
+                        "运行验收检查并核对代码",
+                        qa.evaluate(
+                            task_id,
+                            &goal.text,
+                            &goal.dod,
+                            &sandbox_for_qa,
+                            summary,
+                            &evidence,
+                        ),
+                        |qa| {
+                            format!(
+                                "{}：{}",
+                                if qa.passed {
+                                    "验收通过"
+                                } else {
+                                    "需要补做"
+                                },
+                                qa.reason
+                            )
+                        },
+                    )
+                    .await?;
+                let report = DeviationReport {
+                    deviation: if outcome.passed {
+                        DeviationLevel::None
+                    } else {
+                        DeviationLevel::Moderate
+                    },
+                    confidence: 1.0,
+                    rationale: outcome.reason.clone(),
+                    evidence: outcome
+                        .check_results
+                        .iter()
+                        .map(|c| format!("{}: exit {}", c.command, c.exit_code))
+                        .collect(),
+                };
+                qa_outcome = Some(outcome);
+                report
+            } else if anomaly || usage.steps % self.config.supervisor_every_n_steps.max(1) == 0 {
+                let recent = self.store.recent_events(task_id, 40).await?;
+                let recent = recent
+                    .into_iter()
+                    .filter(|e| !matches!(e.kind, EventKind::RoleActivity { .. }))
+                    .collect::<Vec<_>>();
+                let report = self
+                    .call_role(
+                        task_id,
+                        &mut telemetry,
+                        &mut usage,
+                        started,
+                        AgentRole::QualityGate,
+                        &self.config.quality_gate.model,
+                        "检查执行是否偏离目标",
+                        analyzer.analyze(&goal, &recent, &evidence),
+                        |report| report.rationale.clone(),
+                    )
+                    .await?;
+                if report.deviation == DeviationLevel::None && !anomaly {
+                    continue;
                 }
+                report
+            } else {
+                continue;
+            };
+
+            let last_decision = self.store.last_decision(task_id).await?;
+            let applies_at = self.store.last_event_seq(task_id).await?;
+            let acceptance = if completion.is_some() {
+                qa_outcome.as_ref()
+            } else {
+                None
+            };
+            let mut decision = self
+                .call_role(
+                    task_id,
+                    &mut telemetry,
+                    &mut usage,
+                    started,
+                    AgentRole::GoalKeeper,
+                    &self.config.goal_keeper.model,
+                    if acceptance.is_some() {
+                        "决定是否交付或补做"
+                    } else {
+                        "决定是否干预"
+                    },
+                    keeper.decide(
+                        task_id,
+                        &goal,
+                        applies_at,
+                        &report,
+                        last_decision.as_ref(),
+                        acceptance,
+                    ),
+                    |decision| decision.rationale.clone(),
+                )
+                .await?;
+
+            self.store.put_decision(&decision).await?;
+
+            if completion.is_some() && decision.level == InterventionLevel::Allow {
+                status = TaskStatus::Succeeded;
+                break;
+            }
+            if decision.level == InterventionLevel::Terminate {
+                status = if completion.is_some() {
+                    TaskStatus::Failed
+                } else {
+                    TaskStatus::Halted
+                };
+                break;
+            }
+            if completion.is_some()
+                && (revisions >= self.config.max_revisions
+                    || usage.steps >= self.config.budget.max_steps)
+            {
+                status = TaskStatus::Failed;
+                break;
+            }
+            if matches!(
+                decision.level,
+                InterventionLevel::Remind | InterventionLevel::Correct
+            ) {
+                let evidence = git.workspace_evidence(&baseline)?;
+                let instruction = self
+                    .call_role(
+                        task_id,
+                        &mut telemetry,
+                        &mut usage,
+                        started,
+                        AgentRole::TechDirector,
+                        &self.config.tech_director.model,
+                        "生成修复步骤和验证方法",
+                        director.direct(&goal, &decision, &report, &evidence, acceptance),
+                        |s| s.clone(),
+                    )
+                    .await?;
+                decision.instruction = Some(instruction.clone());
+                self.store.put_decision(&decision).await?;
+                executor.inject_intervention(instruction);
+                let ev = telemetry.emit(
+                    EventKind::InterventionApplied {
+                        decision_id: decision.id.0,
+                    },
+                    None,
+                );
+                self.store.append_event(&ev).await?;
+            }
+            if completion.is_some() {
+                revisions += 1;
             }
         }
 
-        // Final checkpoint regardless of outcome
-        let final_sha = match git.checkpoint(&format!(
-            "final @ step {} ({})",
-            usage.steps,
-            halt_reason.unwrap_or("done")
-        )) {
-            Ok(sha) => Some(sha),
-            Err(e) => {
-                warn!("final checkpoint failed: {e}");
-                None
-            }
-        };
-
-        // QA pass — only if executor signalled done. Otherwise mark halted.
-        let (status, qa_outcome) = match (last_done_summary, halt_reason) {
-            (Some(summary), _) => {
-                let sandbox_for_qa = Sandbox::new(self.config.sandbox.clone());
-                let outcome = qa
-                    .evaluate(task_id, &goal_text, &dod, &sandbox_for_qa, &summary)
-                    .await?;
-                let s = if outcome.passed {
-                    TaskStatus::Succeeded
-                } else {
-                    TaskStatus::Failed
-                };
-                (s, Some(outcome))
-            }
-            (None, Some("user_cancelled")) => (TaskStatus::Aborted, None),
-            (None, _) => (TaskStatus::Halted, None),
-        };
+        let final_sha = Some(git.checkpoint(&format!(
+            "polaris: final @ step {} ({status:?})",
+            usage.steps
+        ))?);
+        usage.wall_clock_secs = started.elapsed().as_secs();
         self.store.set_task_status(task_id, status).await?;
-        self.publish_progress(task_id, &usage).await;
-
+        self.publish_progress(task_id, &usage).await?;
         Ok(RunReport {
             task_id,
             status,
-            branch,
+            branch: task.branch,
             steps: usage.steps,
             usage,
             qa: qa_outcome,
@@ -319,24 +427,157 @@ impl Orchestrator {
         })
     }
 
-    async fn publish_progress(&self, task_id: TaskId, usage: &BudgetUsage) {
-        let pct = usage.pct_of(&self.config.budget);
-        if let Err(e) = self
-            .store
+    async fn checkpoint(
+        &self,
+        task_id: TaskId,
+        telemetry: &mut Telemetry,
+        git: &GitOps,
+        steps: u64,
+    ) -> Result<()> {
+        let cp = Checkpoint {
+            id: CheckpointId::new(),
+            task_id,
+            created_at: chrono::Utc::now(),
+            git_sha: git.checkpoint(&format!("checkpoint @ step {steps}"))?,
+            event_seq: telemetry.next_seq(),
+            completed_goals: vec![],
+            note: None,
+        };
+        self.store.put_checkpoint(&cp).await?;
+        let event = telemetry.emit(
+            EventKind::CheckpointCreated {
+                checkpoint_id: cp.id,
+            },
+            None,
+        );
+        self.store.append_event(&event).await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_role<T, F, S>(
+        &self,
+        task_id: TaskId,
+        telemetry: &mut Telemetry,
+        usage: &mut BudgetUsage,
+        started: Instant,
+        role: AgentRole,
+        model: &ModelId,
+        work: &str,
+        future: F,
+        summary: S,
+    ) -> Result<T>
+    where
+        F: Future<Output = RoleResult<T>>,
+        S: FnOnce(&T) -> String,
+    {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(OrchestratorError::Cancelled);
+        }
+        let remaining = Duration::from_secs(self.config.budget.max_wall_clock_secs)
+            .saturating_sub(started.elapsed());
+        if usage.tokens_used >= self.config.budget.max_tokens || remaining.is_zero() {
+            return Err(OrchestratorError::BudgetExhausted);
+        }
+        self.role_event(
+            telemetry,
+            role,
+            RoleStatus::Running,
+            model,
+            work.into(),
+            TokenUsage::default(),
+        )
+        .await?;
+        let cancellation = async {
+            loop {
+                if self.cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let result = tokio::select! {
+            result = future => result.map_err(OrchestratorError::Role),
+            _ = cancellation => Err(OrchestratorError::Cancelled),
+            _ = tokio::time::sleep(remaining) => Err(OrchestratorError::BudgetExhausted),
+        };
+        let tokens = match &result {
+            Ok((_, tokens)) => *tokens,
+            Err(OrchestratorError::Role(e)) => e.usage,
+            _ => TokenUsage::default(),
+        };
+        usage.tokens_used += tokens.total() as u64;
+        usage.wall_clock_secs = started.elapsed().as_secs();
+        self.publish_progress(task_id, usage).await?;
+        match result {
+            Ok((value, _)) => {
+                self.role_event(
+                    telemetry,
+                    role,
+                    RoleStatus::Completed,
+                    model,
+                    summary(&value),
+                    tokens,
+                )
+                .await?;
+                Ok(value)
+            }
+            Err(e) => {
+                // Provider responses can contain sensitive request details; expose a stable failure label.
+                let label = match &e {
+                    OrchestratorError::Cancelled => "任务已停止",
+                    OrchestratorError::BudgetExhausted => "任务预算已用完",
+                    _ => "角色调用失败",
+                };
+                self.role_event(
+                    telemetry,
+                    role,
+                    RoleStatus::Failed,
+                    model,
+                    label.into(),
+                    tokens,
+                )
+                .await?;
+                warn!(?role, "role call failed");
+                Err(e)
+            }
+        }
+    }
+
+    async fn role_event(
+        &self,
+        telemetry: &mut Telemetry,
+        role: AgentRole,
+        status: RoleStatus,
+        model: &ModelId,
+        summary: String,
+        tokens: TokenUsage,
+    ) -> Result<()> {
+        let ev = telemetry.emit(
+            EventKind::RoleActivity {
+                role,
+                status,
+                model: model.0.clone(),
+                summary,
+                input_tokens: tokens.input_tokens,
+                output_tokens: tokens.output_tokens,
+            },
+            None,
+        );
+        self.store.append_event(&ev).await?;
+        Ok(())
+    }
+
+    async fn publish_progress(&self, task_id: TaskId, usage: &BudgetUsage) -> Result<()> {
+        self.store
             .put_progress(
                 task_id,
                 usage.steps,
                 usage.tokens_used,
                 usage.wall_clock_secs,
-                pct,
+                usage.pct_of(&self.config.budget),
             )
-            .await
-        {
-            warn!("progress publish failed: {e}");
-        }
+            .await?;
+        Ok(())
     }
-}
-
-fn short(s: &str) -> String {
-    s.chars().take(8).collect()
 }

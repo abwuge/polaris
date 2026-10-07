@@ -127,8 +127,8 @@ impl Executor {
                 role: Role::User,
                 content: self.build_user_prompt(),
             }],
-            temperature: Some(0.2),
-            max_tokens: Some(1500),
+            temperature: None,
+            max_tokens: Some(8192),
         };
 
         let response = self.client.complete(request).await?;

@@ -1,7 +1,7 @@
-//! Provider profile storage and OS keychain plumbing.
+//! Provider profiles and private local credential files.
 //!
 //! Pure types live in `polaris_core::settings`. This module wires Store
-//! impls (SQLite) and the keychain access via `keyring`.
+//! impls (SQLite) and per-provider credentials under the Polaris home.
 
 pub use polaris_core::{AppSettings, Protocol, ProviderProfile, RoleSettings, SandboxSettings};
 
@@ -9,7 +9,41 @@ use sqlx::Row;
 
 use crate::store::{Result, Store, StoreError};
 
-const KEYRING_SERVICE: &str = "polaris.api_key";
+fn credential_dir() -> std::result::Result<std::path::PathBuf, String> {
+    if let Some(home) = std::env::var_os("POLARIS_HOME") {
+        return Ok(std::path::PathBuf::from(home).join("credentials"));
+    }
+    dirs::home_dir()
+        .map(|home| home.join(".polaris").join("credentials"))
+        .ok_or_else(|| "could not locate user home for credentials".into())
+}
+
+fn credential_path(
+    root: &std::path::Path,
+    provider_id: &str,
+) -> std::result::Result<std::path::PathBuf, String> {
+    if provider_id.is_empty()
+        || !provider_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("invalid provider id".into());
+    }
+    if root
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err("credential directory must not be a symlink".into());
+    }
+    let path = root.join(provider_id);
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err("credential file must not be a symlink".into());
+    }
+    Ok(path)
+}
 
 impl Store {
     pub async fn settings_migrate(&self) -> Result<()> {
@@ -130,24 +164,108 @@ impl Store {
 }
 
 pub fn save_api_key(provider_id: &str, key: &str) -> std::result::Result<(), String> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, provider_id).map_err(|e| e.to_string())?;
+    write_credential(&credential_dir()?, provider_id, key)
+}
+
+fn write_credential(
+    root: &std::path::Path,
+    provider_id: &str,
+    key: &str,
+) -> std::result::Result<(), String> {
+    use std::io::Write;
+    let path = credential_path(root, provider_id)?;
     if key.is_empty() {
-        let _ = entry.delete_credential();
-        return Ok(());
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
     }
-    entry.set_password(key).map_err(|e| e.to_string())
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    let mut file = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
+    file.write_all(key.as_bytes()).map_err(|e| e.to_string())?;
+    file.flush().map_err(|e| e.to_string())?;
+    file.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
 }
 
 pub fn load_api_key(provider_id: &str) -> std::result::Result<Option<String>, String> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, provider_id).map_err(|e| e.to_string())?;
-    match entry.get_password() {
-        Ok(s) => Ok(Some(s)),
-        Err(keyring::Error::NoEntry) => Ok(None),
+    read_credential(&credential_dir()?, provider_id)
+}
+
+fn read_credential(
+    root: &std::path::Path,
+    provider_id: &str,
+) -> std::result::Result<Option<String>, String> {
+    let path = credential_path(root, provider_id)?;
+    // COMPAT: legacy keychain entries are deliberately not queried. Re-enter once to migrate.
+    match std::fs::read_to_string(path) {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
 }
 
 pub fn wipe_api_key(provider_id: &str) -> std::result::Result<(), String> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, provider_id).map_err(|e| e.to_string())?;
-    entry.delete_credential().map_err(|e| e.to_string())
+    save_api_key(provider_id, "")
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    #[test]
+    fn private_credentials_round_trip_replace_and_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("credentials");
+        assert!(read_credential(&root, "test").unwrap().is_none());
+        write_credential(&root, "test", "test-secret").unwrap();
+        assert_eq!(
+            read_credential(&root, "test").unwrap().unwrap(),
+            "test-secret"
+        );
+        write_credential(&root, "test", "replacement").unwrap();
+        assert_eq!(
+            read_credential(&root, "test").unwrap().unwrap(),
+            "replacement"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(root.join("test"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        write_credential(&root, "test", "").unwrap();
+        assert!(read_credential(&root, "test").unwrap().is_none());
+        assert!(write_credential(&root, "../escape", "x").is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn credential_symlinks_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("target"), "original").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("target"), dir.path().join("test")).unwrap();
+        assert!(write_credential(dir.path(), "test", "replacement").is_err());
+        assert!(read_credential(dir.path(), "test").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("target")).unwrap(),
+            "original"
+        );
+    }
 }

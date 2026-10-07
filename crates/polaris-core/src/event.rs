@@ -3,6 +3,23 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    Executor,
+    QualityGate,
+    GoalKeeper,
+    TechDirector,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
 /// Monotonically increasing sequence number assigned by Telemetry.
 ///
 /// Single source of truth for ordering. Decisions reference a specific
@@ -45,6 +62,14 @@ pub struct Event {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
+    RoleActivity {
+        role: AgentRole,
+        status: RoleStatus,
+        model: String,
+        summary: String,
+        input_tokens: u32,
+        output_tokens: u32,
+    },
     ToolCall(ToolCall),
     /// Executor reported its own progress / self-assessment. Advisory only;
     /// completion authority lives in QA.

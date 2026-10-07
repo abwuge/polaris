@@ -60,7 +60,7 @@ impl GitOps {
         let refname = format!("refs/heads/{branch}");
         repo.set_head(&refname)?;
         let mut co = git2::build::CheckoutBuilder::new();
-        co.force();
+        co.safe();
         repo.checkout_head(Some(&mut co))?;
         Ok(())
     }
@@ -131,6 +131,53 @@ impl GitOps {
             None,
         )?;
         Ok(out)
+    }
+
+    /// Bounded code evidence, including edits not yet checkpointed.
+    pub fn workspace_evidence(&self, baseline: &str) -> Result<String> {
+        let repo = Repository::open(&self.workspace)?;
+        let tree = repo
+            .find_object(git2::Oid::from_str(baseline)?, Some(ObjectType::Commit))?
+            .peel_to_commit()?
+            .tree()?;
+        let mut opts = git2::DiffOptions::new();
+        opts.include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .show_untracked_content(true);
+        let diff = repo.diff_tree_to_workdir_with_index(Some(&tree), Some(&mut opts))?;
+        let paths = diff
+            .deltas()
+            .filter_map(|delta| {
+                delta
+                    .new_file()
+                    .path()
+                    .or(delta.old_file().path())
+                    .map(|p| p.display().to_string())
+            })
+            .collect::<Vec<_>>();
+        let mut patch = Vec::new();
+        let mut truncated = false;
+        diff.print(git2::DiffFormat::Patch, |_, _, line| {
+            if patch.len() + line.content().len() > 32_000 {
+                truncated = true;
+                return true;
+            }
+            if matches!(line.origin(), '+' | '-' | ' ') {
+                patch.push(line.origin() as u8);
+            }
+            patch.extend_from_slice(line.content());
+            true
+        })?;
+        Ok(format!(
+            "Changed files: {}\n{}\n{}",
+            paths.join(", "),
+            String::from_utf8_lossy(&patch),
+            if truncated {
+                "[Diff truncated at 32000 bytes; request more evidence if needed.]"
+            } else {
+                ""
+            }
+        ))
     }
 }
 
