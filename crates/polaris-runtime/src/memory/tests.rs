@@ -1,0 +1,735 @@
+use super::*;
+use crate::llm::{ModelId, TokenUsage};
+use std::sync::Mutex;
+
+async fn setup() -> (tempfile::TempDir, Arc<MemoryService>, TaskId) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path().join("test.db")).await.unwrap());
+    let mut settings = AppSettings::defaults();
+    settings.memory.embedding.backend = "disabled".into();
+    store.save_app_settings(&settings).await.unwrap();
+    let service = MemoryService::new(store, tmp.path().into());
+    let task = task(&service, tmp.path().to_str().unwrap()).await;
+    (tmp, service, task)
+}
+async fn task(m: &MemoryService, workspace: &str) -> TaskId {
+    let goal = Goal {
+        id: GoalId::new(),
+        text: "验证 rust memory recall 经验".into(),
+        dod: DefinitionOfDone {
+            criteria: vec!["实际检查通过".into()],
+            checks: vec![],
+        },
+    };
+    m.store.put_goal(&goal).await.unwrap();
+    let id = TaskId::new();
+    m.store
+        .put_task(
+            &TaskState {
+                id,
+                goal_id: goal.id,
+                status: TaskStatus::Running,
+                branch: "test".into(),
+            },
+            workspace,
+        )
+        .await
+        .unwrap();
+    id
+}
+fn record(scope: &str, source: String) -> MemoryRecord {
+    MemoryRecord {
+        id: Uuid::new_v4().to_string(),
+        version: 0,
+        scope: scope.into(),
+        kind: "procedure".into(),
+        title: "rust memory recall 经验".into(),
+        content: "情境：验证 Rust；做法：先 cargo check；结果：发现编译问题；限制：不替代验收。"
+            .into(),
+        status: "active".into(),
+        confidence: 0.9,
+        source_ids: vec![source],
+        inference: false,
+        scope_reason: "本工作区".into(),
+        valid_from: None,
+        valid_until: None,
+        supersedes: vec![],
+        roles: vec![],
+        locked: false,
+        created_at: String::new(),
+        updated_at: String::new(),
+        paths: vec![MemoryPath {
+            uri: format!("memory://{}", Uuid::new_v4()),
+            disclosure: "rust memory recall".into(),
+            priority: 90,
+        }],
+        related_ids: vec![],
+        parent_id: None,
+    }
+}
+#[tokio::test]
+async fn versions_aliases_tombstones_and_restore_are_atomic() {
+    let (tmp, m, t) = setup().await;
+    let e = m
+        .store
+        .memory_evidence(
+            t,
+            "tool_observation",
+            "cargo check failed, bearer secret-value",
+        )
+        .await
+        .unwrap();
+    assert!(!e.content.contains("secret-value"));
+    let mut r = record(tmp.path().to_str().unwrap(), e.id.clone());
+    r.paths.push(MemoryPath {
+        uri: "alias://rust".into(),
+        disclosure: "rust".into(),
+        priority: 80,
+    });
+    let created = m
+        .store
+        .memory_commit(r, 0, "agent", "检查经验")
+        .await
+        .unwrap();
+    let mut r = created.after;
+    let mut old = r.clone();
+    r.content = "先修复依赖再 check".into();
+    let v = r.version;
+    r = m
+        .store
+        .memory_commit(r, v, "user", "纠错")
+        .await
+        .unwrap()
+        .after;
+    assert_eq!(
+        m.store.memory_record("alias://rust").await.unwrap().content,
+        r.content
+    );
+    old.content = "stale agent update".into();
+    assert!(m
+        .store
+        .memory_commit(old, 1, "agent", "旧后台任务")
+        .await
+        .is_err());
+    let mut child = record(tmp.path().to_str().unwrap(), e.id.clone());
+    child.parent_id = Some(r.id.clone());
+    child.title = "佐证事件".into();
+    child.content = "保留原始案例".into();
+    child.kind = "episode".into();
+    child.paths.clear();
+    let child = m
+        .store
+        .memory_commit(child, 0, "agent", "alias children bind ID")
+        .await
+        .unwrap()
+        .after;
+    let linked = m
+        .compose(t, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap();
+    assert!(linked
+        .packet
+        .items
+        .iter()
+        .any(|i| i.memory_id == child.id && i.reason.contains("一跳关联")));
+    let v = r.version;
+    r.status = "deleted".into();
+    r = m
+        .store
+        .memory_commit(r, v, "user", "删除")
+        .await
+        .unwrap()
+        .after;
+    let recreate = record(tmp.path().to_str().unwrap(), e.id);
+    assert!(m
+        .store
+        .memory_commit(recreate, 0, "agent", "不能重建")
+        .await
+        .is_err());
+    let u = m
+        .compose(t, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap();
+    assert!(!u.packet.items.iter().any(|i| i.memory_id == r.id));
+    let restored = m.store.memory_restore(&r.id, 1, r.version).await.unwrap();
+    assert_eq!(restored.after.status, "active");
+    assert_eq!(restored.after.version, 4);
+    let after_restore = m
+        .compose(t, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap();
+    assert!(after_restore
+        .packet
+        .items
+        .iter()
+        .any(|i| i.memory_id == child.id && i.reason.contains("一跳关联")));
+    assert_eq!(
+        m.store
+            .memory_records(None)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|n| n.parent_id.as_deref() == Some(&r.id))
+            .count(),
+        1
+    );
+}
+#[tokio::test]
+async fn recall_isolated_valid_uncertain_and_responds_to_feedback() {
+    let (tmp, m, t) = setup().await;
+    let e = m
+        .store
+        .memory_evidence(t, "tool_observation", "actual check")
+        .await
+        .unwrap();
+    let mut base = record(tmp.path().to_str().unwrap(), e.id.clone());
+    base.status = "tentative".into();
+    base.confidence = 0.4;
+    let base = m
+        .store
+        .memory_commit(base, 0, "agent", "低置信度")
+        .await
+        .unwrap()
+        .after;
+    let mut expired = record(tmp.path().to_str().unwrap(), e.id.clone());
+    expired.valid_until = Some("2020-01-01T00:00:00Z".into());
+    let expired = m
+        .store
+        .memory_commit(expired, 0, "agent", "旧经验")
+        .await
+        .unwrap()
+        .after;
+    let mut other = record("/other-project", e.id.clone());
+    other.content = "never leak other project".into();
+    m.store
+        .memory_commit(other, 0, "agent", "项目隔离")
+        .await
+        .unwrap();
+    let mut quality_only = record(tmp.path().to_str().unwrap(), e.id);
+    quality_only.roles = vec![AgentRole::QualityGate];
+    m.store
+        .memory_commit(quality_only, 0, "agent", "角色隔离")
+        .await
+        .unwrap();
+    let u = m
+        .compose(t, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap();
+    assert_eq!(u.packet.items.len(), 1);
+    assert_eq!(u.packet.items[0].status, "tentative");
+    assert!(u.excluded.iter().any(|x| x.memory_id == expired.id));
+    m.store
+        .memory_usage_feedback(&u.id, &base.id, "inapplicable", "本次不适用")
+        .await
+        .unwrap();
+    assert!(m
+        .compose(t, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap()
+        .packet
+        .items
+        .is_empty());
+    assert!(m
+        .compose(t, AgentRole::QualityGate, "rust memory recall")
+        .await
+        .unwrap()
+        .packet
+        .items
+        .iter()
+        .any(|i| i.memory_id == base.id));
+    m.store.set_memory_task_enabled(t, false).await.unwrap();
+    assert!(m
+        .compose(t, AgentRole::QualityGate, "rust")
+        .await
+        .unwrap()
+        .packet
+        .items
+        .is_empty());
+}
+struct Reflect;
+#[async_trait::async_trait]
+impl LlmClient for Reflect {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        let data: serde_json::Value = serde_json::from_str(&req.messages[0].content).unwrap();
+        let source = data["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "tool_observation")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap();
+        let change = MemoryProposal {
+            action: "create".into(),
+            kind: "procedure".into(),
+            title: "rust memory recall 经验".into(),
+            content:
+                "情境：Rust 验证；做法：cargo check；结果：已实际通过；限制：当前任务仍需实际验收。"
+                    .into(),
+            status: "active".into(),
+            confidence: 0.9,
+            source_ids: vec![source.into()],
+            reason: "从实际执行证据提炼".into(),
+            ..Default::default()
+        };
+        Ok(LlmResponse {
+            text: serde_json::json!({"changes":[change]}).to_string(),
+            usage: TokenUsage {
+                input_tokens: 50,
+                output_tokens: 50,
+            },
+        })
+    }
+}
+struct Capture(Mutex<Vec<LlmRequest>>);
+#[async_trait::async_trait]
+impl LlmClient for Capture {
+    async fn complete(&self, r: LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.0.lock().unwrap().push(r);
+        Ok(LlmResponse {
+            text: "ok".into(),
+            usage: TokenUsage::default(),
+        })
+    }
+}
+fn request() -> LlmRequest {
+    LlmRequest {
+        model: ModelId::new("mock"),
+        system: Some("current user goal has priority".into()),
+        messages: vec![Message {
+            role: Role::User,
+            content: "rust memory recall".into(),
+        }],
+        temperature: None,
+        max_tokens: None,
+    }
+}
+#[tokio::test]
+async fn autonomous_learning_cross_task_correction_changes_next_prompt() {
+    let (tmp, m, t) = setup().await;
+    m.store
+        .memory_evidence(t, "tool_observation", "cargo check succeeded")
+        .await
+        .unwrap();
+    m.store.memory_enqueue(t).await.unwrap();
+    m.store.memory_enqueue(t).await.unwrap();
+    assert_eq!(m.snapshot(None, None).await.unwrap().jobs.len(), 1);
+    assert!(m
+        .process_next_job(Some((Arc::new(Reflect), ModelId::new("mock"))))
+        .await
+        .unwrap());
+    let t2 = task(&m, tmp.path().to_str().unwrap()).await;
+    let capture = Arc::new(Capture(Mutex::new(vec![])));
+    let client = m.client(capture.clone(), t2, AgentRole::Executor);
+    client.complete(request()).await.unwrap();
+    let mut r = m.store.memory_records(None).await.unwrap().pop().unwrap();
+    assert!(capture.0.lock().unwrap()[0].messages[0]
+        .content
+        .contains("cargo check"));
+    let version = r.version;
+    r.content = "纠正：使用 cargo test，不能用 check 代替测试。".into();
+    r = m
+        .store
+        .memory_commit(r, version, "user", "用户纠错")
+        .await
+        .unwrap()
+        .after;
+    client.complete(request()).await.unwrap();
+    let requests = capture.0.lock().unwrap();
+    assert!(requests[1].messages[0].content.contains("cargo test"));
+    assert!(!requests[1].messages[0].content.contains("cargo check"));
+    drop(requests);
+    let mut stale = r.clone();
+    stale.version = 1;
+    stale.content = "旧建议".into();
+    assert!(m
+        .store
+        .memory_commit(stale, 1, "agent", "旧后台写入")
+        .await
+        .is_err());
+    assert!(!m
+        .process_next_job(Some((Arc::new(Reflect), ModelId::new("mock"))))
+        .await
+        .unwrap());
+    let snapshot = m.snapshot(None, Some(&r.id)).await.unwrap();
+    assert_eq!(snapshot.revisions.len(), 2);
+    assert_eq!(snapshot.usages.len(), 2);
+}
+#[tokio::test]
+async fn restart_recovers_queue_and_auto_archives_are_reversible() {
+    let (tmp, m, t) = setup().await;
+    let e = m
+        .store
+        .memory_evidence(t, "tool_observation", "cargo check succeeded")
+        .await
+        .unwrap();
+    m.store.memory_enqueue(t).await.unwrap();
+    let reopened = Arc::new(Store::open(tmp.path().join("test.db")).await.unwrap());
+    let service = MemoryService::new(reopened, tmp.path().into());
+    service
+        .process_next_job(Some((Arc::new(Reflect), ModelId::new("mock"))))
+        .await
+        .unwrap();
+    let mut r = record(tmp.path().to_str().unwrap(), e.id);
+    r.valid_until = Some("2020-01-01T00:00:00Z".into());
+    let r = service
+        .store
+        .memory_commit(r, 0, "agent", "旧记录")
+        .await
+        .unwrap()
+        .after;
+    service.expire().await.unwrap();
+    let snapshot = service.snapshot(None, None).await.unwrap();
+    let c = snapshot
+        .changes
+        .iter()
+        .find(|c| c.memory_id == r.id && c.actor == "lifecycle")
+        .unwrap();
+    service
+        .store
+        .memory_undo(&c.id, c.after.version)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.store.memory_record(&r.id).await.unwrap().status,
+        "active"
+    );
+}
+#[test]
+fn vector_spaces_and_normalization_are_checked() {
+    assert_eq!(cosine(&[1.0, 0.0], &[1.0, 0.0]), Some(1.0));
+    assert_eq!(cosine(&[1.0], &[1.0, 0.0]), None);
+    assert!(embedding::normalize(vec![0.0, 0.0]).is_err());
+    assert!(embedding::normalize(vec![f32::NAN]).is_err());
+    let s = EmbeddingSettings::default();
+    let mut remote = s.clone();
+    remote.backend = "remote".into();
+    assert_ne!(Embeddings::key(&s), Embeddings::key(&remote));
+}
+
+#[tokio::test]
+async fn remote_embedding_checks_wire_contract_indices_and_dimensions() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for body in [
+            serde_json::json!({"data":[{"index":1,"embedding":[0.0,2.0]},{"index":0,"embedding":[3.0,0.0]}]}),
+            serde_json::json!({"data":[{"index":0,"embedding":[1.0,0.0]},{"index":1,"embedding":[1.0]}]}),
+        ] {
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("mock embedding request did not arrive")
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "embedding client closed before complete request");
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(split) = text.find("\r\n\r\n") {
+                    let length = text[..split]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length: ")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap();
+                    if raw.len() >= split + 4 + length {
+                        assert!(text.starts_with("POST /v1/embeddings"));
+                        assert!(text.contains("\"encoding_format\":\"float\""));
+                        break;
+                    }
+                }
+            }
+            let body = body.to_string();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let embeddings = Embeddings::with_http_client(
+        tmp.path().into(),
+        reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap(),
+    );
+    let s = EmbeddingSettings {
+        backend: "remote".into(),
+        endpoint: format!("http://{address}/v1"),
+        model: "test".into(),
+        ..Default::default()
+    };
+    let vectors = embeddings
+        .embed(&s, vec!["a".into(), "b".into()], false)
+        .await
+        .unwrap();
+    assert_eq!(vectors, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+    let invalid = embeddings
+        .embed(&s, vec!["a".into(), "b".into()], false)
+        .await;
+    assert!(
+        matches!(invalid,Err(ref e) if e=="inconsistent embeddings"),
+        "{invalid:?}"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn locks_conflicts_and_superseding_do_not_leak_old_facts() {
+    let (tmp, m, t) = setup().await;
+    let e = m
+        .store
+        .memory_evidence(t, "user_statement", "当前规则已改用 cargo test")
+        .await
+        .unwrap();
+    let old = m
+        .store
+        .memory_commit(
+            record(tmp.path().to_str().unwrap(), e.id.clone()),
+            0,
+            "agent",
+            "旧规则",
+        )
+        .await
+        .unwrap()
+        .after;
+    let mut replacement = record(tmp.path().to_str().unwrap(), e.id.clone());
+    replacement.title = "rust memory recall 新规则".into();
+    replacement.supersedes = vec![old.id.clone()];
+    replacement.status = "conflict".into();
+    let replacement = m
+        .store
+        .memory_commit(replacement, 0, "agent", "保留不确定性")
+        .await
+        .unwrap()
+        .after;
+    let usage = m
+        .compose(t, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap();
+    assert!(!usage.packet.items.iter().any(|i| i.memory_id == old.id));
+    assert_eq!(usage.packet.items[0].status, "conflict");
+    let mut locked = replacement.clone();
+    locked.locked = true;
+    let locked = m
+        .store
+        .memory_commit(locked, replacement.version, "user", "锁定")
+        .await
+        .unwrap()
+        .after;
+    let p = MemoryProposal {
+        action: "update".into(),
+        memory_id: locked.id.clone(),
+        expected_version: locked.version,
+        source_ids: vec![e.id],
+        reason: "自动修改".into(),
+        ..Default::default()
+    };
+    assert!(m
+        .apply_proposal(tmp.path().to_str().unwrap(), p)
+        .await
+        .is_err());
+    let mut a = locked.clone();
+    a.parent_id = Some(locked.id);
+    assert!(m
+        .store
+        .memory_commit(a, locked.version, "user", "cycle")
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn provenance_is_retained_beyond_context_summary_and_deletion_is_project_scoped() {
+    let (tmp, m, t) = setup().await;
+    let mut ids = Vec::new();
+    for i in 0..70 {
+        ids.push(
+            m.store
+                .memory_evidence(t, "tool_observation", &format!("observation {i}"))
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let mut r = record(tmp.path().to_str().unwrap(), ids[0].clone());
+    r.source_ids = ids.clone();
+    let r = m
+        .store
+        .memory_commit(r, 0, "agent", "保留完整来源链")
+        .await
+        .unwrap()
+        .after;
+    assert_eq!(r.source_ids.len(), 64);
+    assert_eq!(m.store.memory_source_ids(&r.id).await.unwrap().len(), 70);
+    let usage = m
+        .compose(t, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap();
+    assert!(usage.packet.items[0].source_ids.len() <= 4);
+    let mut deleted = r.clone();
+    deleted.status = "deleted".into();
+    m.store
+        .memory_commit(deleted, r.version, "user", "删除全部来源")
+        .await
+        .unwrap();
+    let recreate = record(tmp.path().to_str().unwrap(), ids[0].clone());
+    assert!(m
+        .store
+        .memory_commit(recreate, 0, "agent", "旧来源")
+        .await
+        .is_err());
+    let other = task(&m, "/different-project").await;
+    let e = m
+        .store
+        .memory_evidence(other, "tool_observation", "observation 0")
+        .await
+        .unwrap();
+    assert!(m
+        .store
+        .memory_commit(
+            record("/different-project", e.id),
+            0,
+            "agent",
+            "不同项目的独立来源"
+        )
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn pause_and_daily_budget_leave_jobs_durable_without_calling_model() {
+    let (_tmp, m, t) = setup().await;
+    m.store
+        .memory_evidence(t, "tool_observation", "cargo check succeeded")
+        .await
+        .unwrap();
+    m.store.memory_enqueue(t).await.unwrap();
+    let mut settings = m.store.load_app_settings().await.unwrap();
+    settings.memory.maintenance_paused = true;
+    m.store.save_app_settings(&settings).await.unwrap();
+    assert!(!m
+        .process_next_job(Some((Arc::new(Reflect), ModelId::new("mock"))))
+        .await
+        .unwrap());
+    assert_eq!(m.snapshot(None, None).await.unwrap().jobs[0].attempts, 0);
+    settings.memory.maintenance_paused = false;
+    settings.memory.reflection_daily_tokens = 0;
+    m.store.save_app_settings(&settings).await.unwrap();
+    assert!(!m
+        .process_next_job(Some((Arc::new(Reflect), ModelId::new("mock"))))
+        .await
+        .unwrap());
+    settings.memory.reflection_daily_tokens = 100000;
+    m.store.save_app_settings(&settings).await.unwrap();
+    assert!(m
+        .process_next_job(Some((Arc::new(Reflect), ModelId::new("mock"))))
+        .await
+        .unwrap());
+    assert_eq!(
+        m.snapshot(None, None).await.unwrap().jobs[0].tokens_used,
+        100
+    );
+}
+
+struct FailedReflection;
+#[async_trait::async_trait]
+impl LlmClient for FailedReflection {
+    async fn complete(&self, _: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+        Err(LlmError::Provider(
+            "connection lost after submission".into(),
+        ))
+    }
+}
+#[tokio::test]
+async fn failed_reflection_preserves_budget_reservation_across_restart() {
+    let (tmp, m, t) = setup().await;
+    m.store
+        .memory_evidence(t, "user_statement", "本项目使用实际测试验收")
+        .await
+        .unwrap();
+    m.store.memory_enqueue(t).await.unwrap();
+    assert!(m
+        .process_next_job(Some((Arc::new(FailedReflection), ModelId::from("mock"))))
+        .await
+        .unwrap());
+    let snap = m.snapshot(None, None).await.unwrap();
+    assert_eq!(snap.jobs[0].status, "pending");
+    assert!(snap.jobs[0].tokens_used > 6000);
+    let spent: i64 = sqlx::query_scalar("SELECT tokens FROM memory_budget")
+        .fetch_one(&m.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(spent, snap.jobs[0].tokens_used as i64);
+    let mut settings = m.store.load_app_settings().await.unwrap();
+    settings.memory.reflection_daily_tokens = spent as u32;
+    m.store.save_app_settings(&settings).await.unwrap();
+    let reopened = MemoryService::new(
+        Arc::new(Store::open(tmp.path().join("test.db")).await.unwrap()),
+        tmp.path().into(),
+    );
+    assert!(!reopened
+        .process_next_job(Some((Arc::new(FailedReflection), ModelId::from("mock"))))
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn index_failures_back_off_without_blocking_other_records_and_edits_reset_them() {
+    let (tmp, m, t) = setup().await;
+    let source = m
+        .store
+        .memory_evidence(t, "tool_observation", "实际观察")
+        .await
+        .unwrap();
+    let first = m
+        .store
+        .memory_commit(
+            record(tmp.path().to_str().unwrap(), source.id.clone()),
+            0,
+            "user",
+            "夹具",
+        )
+        .await
+        .unwrap()
+        .after;
+    let mut second = record(tmp.path().to_str().unwrap(), source.id);
+    second.title = "第二条记忆".into();
+    m.store
+        .memory_commit(second, 0, "user", "夹具")
+        .await
+        .unwrap();
+    let settings = EmbeddingSettings {
+        backend: "remote".into(),
+        ..Default::default()
+    };
+    assert!(!m.index_one(&settings).await.unwrap());
+    assert!(!m.index_one(&settings).await.unwrap());
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_index_failures")
+        .fetch_one(&m.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    let reopened = Store::open(tmp.path().join("test.db")).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_index_failures")
+        .fetch_one(&reopened.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    let mut edit = first.clone();
+    edit.content = "用户纠正后的内容".into();
+    m.store
+        .memory_commit(edit, first.version, "user", "纠正")
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_index_failures")
+        .fetch_one(&m.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}

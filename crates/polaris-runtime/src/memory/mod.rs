@@ -1,5 +1,6 @@
 //! Autonomous, reversible memory. No human approval states exist here.
 pub mod embedding;
+mod reflection;
 mod store;
 use crate::{
     llm::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role},
@@ -8,6 +9,7 @@ use crate::{
 use chrono::Utc;
 use embedding::{cosine, Embeddings};
 use polaris_core::*;
+pub use reflection::MemoryProposal;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -104,6 +106,81 @@ impl MemoryService {
                 ),
             )
             .await
+    }
+    /// One maintenance loop per server. Reflection failure cannot affect task completion.
+    pub fn start(self: &Arc<Self>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _ = sqlx::query("UPDATE memory_jobs SET status='pending' WHERE status='running'")
+                .execute(&this.store.pool)
+                .await;
+            let mut tick = 0u32;
+            loop {
+                if let Ok(settings) = this.store.load_app_settings().await {
+                    if settings.memory.enabled {
+                        if tick % 60 == 0 {
+                            this.embeddings.retry(&settings.memory.embedding);
+                        } else {
+                            this.embeddings.ensure(&settings.memory.embedding);
+                        }
+                        if !settings.memory.maintenance_paused {
+                            if let Err(_e) = this.process_next_job(None).await {
+                                tracing::warn!(
+                                    "memory maintenance job failed; task results are unaffected"
+                                );
+                            }
+                            if tick % 60 == 0 {
+                                let _ = this.expire().await;
+                            }
+                        }
+                        // One record per iteration: queries can jump ahead of background inference.
+                        let _ = this.index_one(&settings.memory.embedding).await;
+                    } else {
+                        this.embeddings.ensure(&EmbeddingSettings {
+                            backend: "disabled".into(),
+                            ..settings.memory.embedding.clone()
+                        });
+                    }
+                }
+                tick = tick.wrapping_add(1);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
+    async fn expire(&self) -> crate::store::Result<()> {
+        let now = Utc::now();
+        for mut r in self.store.memory_records(None).await? {
+            if r.locked || !["active", "tentative", "conflict"].contains(&r.status.as_str()) {
+                continue;
+            }
+            let expired = r
+                .valid_until
+                .as_deref()
+                .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+                .is_some_and(|d| d < now);
+            let low_value = r.confidence < 0.3
+                && chrono::DateTime::parse_from_rfc3339(&r.updated_at)
+                    .ok()
+                    .is_some_and(|d| now.signed_duration_since(d).num_days() > 90);
+            if expired || low_value {
+                let v = r.version;
+                r.status = "archived".into();
+                let _ = self
+                    .store
+                    .memory_commit(
+                        r,
+                        v,
+                        "lifecycle",
+                        if expired {
+                            "有效期已结束"
+                        } else {
+                            "低置信度记忆长期未更新"
+                        },
+                    )
+                    .await;
+            }
+        }
+        Ok(())
     }
     pub async fn index_one(&self, settings: &EmbeddingSettings) -> crate::store::Result<bool> {
         if settings.backend == "disabled" {
@@ -452,3 +529,5 @@ impl LlmClient for MemoryClient {
         Ok(response)
     }
 }
+#[cfg(test)]
+mod tests;
