@@ -2,3 +2,10 @@
 
 Maintain the memory system located at `/Users/wuhanxun/.claude/projects/-Users-wuhanxun-project-polaris/memory/`.
 
+## Product participation principle
+
+Allow users to participate throughout, or leave the whole process to Polaris. Memory extraction, revision, conflict handling and maintenance run autonomously without approval queues. Keep inspection, editing, undo, locking and task opt-out available; defaults must not require user setup.
+
+## Commit workflow
+
+Create a focused commit proactively whenever an independently reviewable unit is complete and its relevant checks pass. Commit during the work; do not accumulate the whole task into one final commit or wait for the user to request it. Keep dependent changes together so each commit remains coherent.
