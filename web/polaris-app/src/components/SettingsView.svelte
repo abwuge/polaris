@@ -7,8 +7,10 @@
   import RoleBinding from "./RoleBinding.svelte";
   import MemorySettings from "./MemorySettings.svelte";
   import ConnectionSettings from "./ConnectionSettings.svelte";
+  import ContextSettings from "./ContextSettings.svelte";
+  import OptionalNumber from "./OptionalNumber.svelte";
   let { session }: { session: Session } = $props();
-  let tab = $state<"models" | "execution" | "memory" | "connection">("models");
+  let tab = $state<"models" | "execution" | "context" | "memory" | "connection">("models");
   let draft = $state<AppSettings | null>(null);
   let selected = $state("");
   let editing = $state(false);
@@ -114,6 +116,7 @@
       ><button
         class:active={tab === "execution"}
         onclick={() => (tab = "execution")}>执行</button
+      ><button class:active={tab === "context"} onclick={() => (tab = "context")}>上下文</button
       ><button class:active={tab === "memory"} onclick={() => (tab = "memory")}
         >记忆</button
       ><button
@@ -271,21 +274,15 @@
             />
           </section>
           <section class="settings-section">
-            <h2>任务预算</h2>
+            <details>
+            <summary>任务限额与运行细节</summary>
+            <p class="muted">默认持续运行到完成或停止。填写限额后，达到限额会停止继续调用；token 用量以接口返回值为准。</p>
             <div class="field-grid">
+              <OptionalNumber label="任务 token 限额" bind:value={draft.task_budget.max_tokens} />
+              <OptionalNumber label="任务时长限额（秒）" bind:value={draft.task_budget.max_wall_clock_secs} />
+              <OptionalNumber label="任务步数限额" bind:value={draft.task_budget.max_steps} />
+              <OptionalNumber label="最多补做次数" min={0} bind:value={draft.default_max_revisions} />
               <label
-                >最大步数<input
-                  type="number"
-                  min="1"
-                  bind:value={draft.default_max_steps}
-                /></label
-              ><label
-                >最大修订次数<input
-                  type="number"
-                  min="0"
-                  bind:value={draft.default_max_revisions}
-                /></label
-              ><label
                 >监管间隔（步）<input
                   type="number"
                   min="1"
@@ -299,6 +296,7 @@
                 /></label
               >
             </div>
+            </details>
           </section>
           <section class="settings-section">
             <h2>执行环境</h2>
@@ -328,6 +326,7 @@
                 >
               </div>{/if}
           </section>
+        {:else if tab === "context"}<ContextSettings bind:config={draft.context} />
         {:else}<MemorySettings
             bind:config={draft.memory}
             providers={session.providers}

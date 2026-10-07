@@ -48,6 +48,9 @@ impl LlmClient for ChatGptClient {
         if !response.status().is_success() {
             let status = response.status();
             let error: Value = response.json().await.map_err(provider_error)?;
+            if super::context_length_error(&error["error"].to_string()) {
+                return Err(LlmError::ContextLength);
+            }
             return Err(LlmError::Provider(format!(
                 "HTTP {status}: {}",
                 response_error(&error["error"])
@@ -115,11 +118,19 @@ impl ResponseStream {
                     };
                 }
                 Some("response.failed") => {
+                    if super::context_length_error(&event["response"]["error"].to_string()) {
+                        return Err(LlmError::ContextLength);
+                    }
                     return Err(LlmError::Provider(response_error(
                         &event["response"]["error"],
-                    )))
+                    )));
                 }
-                Some("error") => return Err(LlmError::Provider(response_error(&event))),
+                Some("error") => {
+                    if super::context_length_error(&event.to_string()) {
+                        return Err(LlmError::ContextLength);
+                    }
+                    return Err(LlmError::Provider(response_error(&event)));
+                }
                 Some("response.incomplete") => {
                     return Err(LlmError::Parse("ChatGPT 响应未完成".into()))
                 }
@@ -164,6 +175,17 @@ mod tests {
         assert!(stream.finish().is_err());
         let mut stream = ResponseStream::default();
         assert!(event(&mut stream,json!({"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}})).unwrap_err().to_string().contains("额度"));
+    }
+    #[test]
+    fn streamed_context_rejection_can_trigger_compression() {
+        let mut stream = ResponseStream::default();
+        assert!(matches!(
+            event(
+                &mut stream,
+                json!({"type":"response.failed","response":{"error":{"code":"context_length_exceeded"}}})
+            ),
+            Err(LlmError::ContextLength)
+        ));
     }
     #[test]
     fn completion_preserves_text_and_usage() {

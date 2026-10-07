@@ -1,28 +1,16 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// Hard limits enforced by the runtime regardless of agent decisions.
-///
-/// In unattended mode these are the safety net: when usage approaches the
-/// budget we degrade (pipeline → blocking) to save tokens; on exhaustion
-/// we halt and write a record for the user to review later.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS)]
+/// Optional user-selected task limits. None means no Polaris-imposed limit.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 pub struct Budget {
-    pub max_tokens: u64,
-    pub max_wall_clock_secs: u64,
-    pub max_steps: u64,
-    pub degrade_at_pct: u8,
-}
-
-impl Default for Budget {
-    fn default() -> Self {
-        Self {
-            max_tokens: 1_000_000,
-            max_wall_clock_secs: 60 * 60,
-            max_steps: 500,
-            degrade_at_pct: 80,
-        }
-    }
+    #[serde(deserialize_with = "crate::settings::required_option")]
+    pub max_tokens: Option<u64>,
+    #[serde(deserialize_with = "crate::settings::required_option")]
+    pub max_wall_clock_secs: Option<u64>,
+    #[serde(deserialize_with = "crate::settings::required_option")]
+    pub max_steps: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS)]
@@ -42,21 +30,54 @@ impl BudgetUsage {
         ratios.into_iter().fold(0u8, u8::max)
     }
 
-    pub fn should_degrade(&self, budget: &Budget) -> bool {
-        self.pct_of(budget) >= budget.degrade_at_pct
-    }
-
     pub fn exhausted(&self, budget: &Budget) -> bool {
-        self.tokens_used >= budget.max_tokens
-            || self.wall_clock_secs >= budget.max_wall_clock_secs
-            || self.steps >= budget.max_steps
+        budget.max_tokens.is_some_and(|max| self.tokens_used >= max)
+            || budget
+                .max_wall_clock_secs
+                .is_some_and(|max| self.wall_clock_secs >= max)
+            || budget.max_steps.is_some_and(|max| self.steps >= max)
     }
 }
 
-fn ratio(used: u64, max: u64) -> u8 {
-    if max == 0 {
+fn ratio(used: u64, max: Option<u64>) -> u8 {
+    let Some(max) = max else {
         return 0;
+    };
+    if max == 0 {
+        return 100;
     }
     let pct = (used as u128 * 100) / max as u128;
     pct.min(100) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_explicit_limits_stop_a_task() {
+        let usage = BudgetUsage {
+            tokens_used: 2_000_000,
+            wall_clock_secs: 7200,
+            steps: 600,
+        };
+        assert!(!usage.exhausted(&Budget::default()));
+        assert_eq!(usage.pct_of(&Budget::default()), 0);
+        for budget in [
+            Budget {
+                max_tokens: Some(2_000_000),
+                ..Budget::default()
+            },
+            Budget {
+                max_wall_clock_secs: Some(7200),
+                ..Budget::default()
+            },
+            Budget {
+                max_steps: Some(600),
+                ..Budget::default()
+            },
+        ] {
+            assert!(usage.exhausted(&budget));
+            assert_eq!(usage.pct_of(&budget), 100);
+        }
+    }
 }

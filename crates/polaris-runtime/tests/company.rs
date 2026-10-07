@@ -89,15 +89,15 @@ async fn setup(
     let cfg = OrchestratorConfig {
         workspace: work.path().to_owned(),
         budget: Budget {
-            max_steps: 10,
-            max_tokens: 10000,
-            max_wall_clock_secs: 30,
-            degrade_at_pct: 80,
+            max_steps: Some(10),
+            max_tokens: Some(10000),
+            max_wall_clock_secs: Some(30),
         },
+        context: polaris_core::ContextSettings::default(),
         rule_config: RuleConfig::default(),
         supervisor_every_n_steps: every,
         checkpoint_every_n_steps: 5,
-        max_revisions: revisions,
+        max_revisions: Some(revisions),
         executor: role(exec, "gpt-6.1-sol"),
         quality_gate: role(quality, "gpt-6-luna"),
         goal_keeper: role(keeper, "gpt-6.1-sol"),
@@ -317,10 +317,11 @@ async fn cancellation_interrupts_an_active_model_call() {
         OrchestratorConfig {
             workspace: work.path().to_owned(),
             budget: Budget::default(),
+            context: polaris_core::ContextSettings::default(),
             rule_config: RuleConfig::default(),
             supervisor_every_n_steps: 1,
             checkpoint_every_n_steps: 5,
-            max_revisions: 2,
+            max_revisions: Some(2),
             executor: RoleClient {
                 client: Arc::new(WaitingClient {
                     entered: entered.clone(),
@@ -379,13 +380,14 @@ async fn role_budget_exhaustion_stops_before_another_model_call() {
         OrchestratorConfig {
             workspace: work.path().to_owned(),
             budget: Budget {
-                max_tokens: 10,
+                max_tokens: Some(10),
                 ..Budget::default()
             },
+            context: polaris_core::ContextSettings::default(),
             rule_config: RuleConfig::default(),
             supervisor_every_n_steps: 1,
             checkpoint_every_n_steps: 5,
-            max_revisions: 2,
+            max_revisions: Some(2),
             executor: role(exec, "gpt-6.1-sol"),
             quality_gate: role(quality.clone(), "gpt-6-luna"),
             goal_keeper: role(Scripted::new(vec![]), "gpt-6.1-sol"),

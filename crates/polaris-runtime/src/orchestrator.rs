@@ -50,10 +50,11 @@ pub struct RoleClient {
 pub struct OrchestratorConfig {
     pub workspace: PathBuf,
     pub budget: Budget,
+    pub context: polaris_core::ContextSettings,
     pub rule_config: RuleConfig,
     pub supervisor_every_n_steps: u64,
     pub checkpoint_every_n_steps: u64,
-    pub max_revisions: u64,
+    pub max_revisions: Option<u64>,
     pub executor: RoleClient,
     pub goal_keeper: RoleClient,
     pub quality_gate: RoleClient,
@@ -255,6 +256,10 @@ impl Orchestrator {
             Sandbox::new(self.config.sandbox.clone()),
             goal.text.clone(),
             goal.dod.criteria.clone(),
+        )
+        .with_context(
+            self.config.context.clone(),
+            self.config.executor.client.clone(),
         );
         let mut telemetry = Telemetry::new(
             task_id,
@@ -278,7 +283,7 @@ impl Orchestrator {
                 break;
             }
 
-            let line = self
+            let (line, _) = self
                 .call_role(
                     task_id,
                     &mut telemetry,
@@ -289,6 +294,7 @@ impl Orchestrator {
                     "执行下一步",
                     async {
                         let result = executor.step().await;
+                        let compacted = executor.take_context_changed();
                         if self.memory_enabled(task_id).await {
                             if let Some((observation, truncated)) = executor.latest_evidence() {
                                 let _ = self
@@ -303,12 +309,20 @@ impl Orchestrator {
                             }
                         }
                         let tokens = executor.take_usage();
-                        result.map(|line| (line, tokens)).map_err(|e| RoleError {
-                            message: e.to_string(),
-                            usage: tokens,
-                        })
+                        result
+                            .map(|line| ((line, compacted), tokens))
+                            .map_err(|e| RoleError {
+                                message: e.to_string(),
+                                usage: tokens,
+                            })
                     },
-                    |_| "执行步骤完成".into(),
+                    |(_, compacted)| {
+                        if *compacted {
+                            "执行步骤完成 · 已压缩较早的执行历史".into()
+                        } else {
+                            "执行步骤完成".into()
+                        }
+                    },
                 )
                 .await?;
             usage.steps += 1;
@@ -454,8 +468,15 @@ impl Orchestrator {
                 break;
             }
             if completion.is_some()
-                && (revisions >= self.config.max_revisions
-                    || usage.steps >= self.config.budget.max_steps)
+                && (self
+                    .config
+                    .max_revisions
+                    .is_some_and(|max| revisions >= max)
+                    || self
+                        .config
+                        .budget
+                        .max_steps
+                        .is_some_and(|max| usage.steps >= max))
             {
                 status = TaskStatus::Failed;
                 break;
@@ -560,9 +581,18 @@ impl Orchestrator {
         if self.cancel.load(Ordering::SeqCst) {
             return Err(OrchestratorError::Cancelled);
         }
-        let remaining = Duration::from_secs(self.config.budget.max_wall_clock_secs)
-            .saturating_sub(started.elapsed());
-        if usage.tokens_used >= self.config.budget.max_tokens || remaining.is_zero() {
+        let remaining = self
+            .config
+            .budget
+            .max_wall_clock_secs
+            .map(|max| Duration::from_secs(max).saturating_sub(started.elapsed()));
+        if self
+            .config
+            .budget
+            .max_tokens
+            .is_some_and(|max| usage.tokens_used >= max)
+            || remaining.is_some_and(|time| time.is_zero())
+        {
             return Err(OrchestratorError::BudgetExhausted);
         }
         self.role_event(
@@ -582,10 +612,16 @@ impl Orchestrator {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
+        let deadline = async {
+            match remaining {
+                Some(time) => tokio::time::sleep(time).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         let result = tokio::select! {
             result = future => result.map_err(OrchestratorError::Role),
             _ = cancellation => Err(OrchestratorError::Cancelled),
-            _ = tokio::time::sleep(remaining) => Err(OrchestratorError::BudgetExhausted),
+            _ = deadline => Err(OrchestratorError::BudgetExhausted),
         };
         let tokens = match &result {
             Ok((_, tokens)) => *tokens,

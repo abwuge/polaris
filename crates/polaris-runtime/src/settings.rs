@@ -178,11 +178,24 @@ impl Store {
     }
 
     pub async fn save_app_settings(&self, s: &AppSettings) -> Result<()> {
-        if s.default_max_steps == 0
-            || s.default_supervise_every == 0
-            || s.default_checkpoint_every == 0
+        if s.default_supervise_every == 0 || s.default_checkpoint_every == 0 {
+            return Err(StoreError::Invalid("检查间隔必须大于 0".into()));
+        }
+        if s.context.keep_recent_steps == 0 || s.context.trigger_bytes == Some(0) {
+            return Err(StoreError::Invalid(
+                "压缩触发长度和保留步数必须大于 0".into(),
+            ));
+        }
+        if [
+            s.task_budget.max_tokens,
+            s.task_budget.max_wall_clock_secs,
+            s.task_budget.max_steps,
+        ]
+        .contains(&Some(0))
         {
-            return Err(StoreError::Invalid("步数和检查间隔必须大于 0".into()));
+            return Err(StoreError::Invalid(
+                "任务限额必须大于 0；留空表示不设限".into(),
+            ));
         }
         if !matches!(s.sandbox.kind.as_str(), "local" | "docker") {
             return Err(StoreError::Invalid("执行环境必须为本机或 Docker".into()));
@@ -361,7 +374,7 @@ mod settings_tests {
         let defaults = AppSettings::default();
         store.save_app_settings(&defaults).await.unwrap();
         let mut invalid = defaults.clone();
-        invalid.default_max_steps = 0;
+        invalid.task_budget.max_steps = Some(0);
         assert!(store.save_app_settings(&invalid).await.is_err());
         invalid = defaults.clone();
         invalid.sandbox.kind = "unknown".into();

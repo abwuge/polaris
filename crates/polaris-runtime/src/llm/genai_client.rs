@@ -169,6 +169,35 @@ fn message_to_genai(m: Message) -> ChatMessage {
 
 fn provider_error(error: genai::Error) -> LlmError {
     use genai::{webc, Error};
+    let context_full = match &error {
+        Error::HttpError { status, body, .. } => {
+            status.is_client_error() && super::context_length_error(body)
+        }
+        Error::WebAdapterCall {
+            webc_error: webc::Error::ResponseFailedStatus { status, body, .. },
+            ..
+        }
+        | Error::WebModelCall {
+            webc_error: webc::Error::ResponseFailedStatus { status, body, .. },
+            ..
+        } => status.is_client_error() && super::context_length_error(body),
+        Error::ChatResponse { body, .. } => super::context_length_error(&body.to_string()),
+        Error::WebStream { error, .. } => {
+            error
+                .downcast_ref::<Error>()
+                .is_some_and(|inner| match inner {
+                    Error::HttpError { body, .. } => super::context_length_error(body),
+                    Error::ChatResponse { body, .. } => {
+                        super::context_length_error(&body.to_string())
+                    }
+                    _ => false,
+                })
+        }
+        _ => false,
+    };
+    if context_full {
+        return LlmError::ContextLength;
+    }
     let message = match error {
         Error::RequiresApiKey { .. } | Error::NoAuthData { .. } | Error::NoAuthResolver { .. } => {
             "请在设置中填写 API Key".into()
@@ -223,6 +252,35 @@ mod tests {
     use super::adapter_for;
     use crate::settings::Protocol;
     use genai::adapter::AdapterKind;
+
+    #[test]
+    fn context_rejection_is_distinct_from_rate_and_auth_errors_and_does_not_expose_body() {
+        for body in [
+            r#"{"error":{"code":"context_length_exceeded","message":"private prompt"}}"#,
+            "prompt is too long: 201000 tokens",
+        ] {
+            let error = super::provider_error(genai::Error::HttpError {
+                status: reqwest::StatusCode::BAD_REQUEST,
+                canonical_reason: "Bad Request".into(),
+                body: body.into(),
+            });
+            assert!(matches!(error, crate::llm::LlmError::ContextLength));
+            assert!(!error.to_string().contains("private prompt"));
+        }
+        for status in [
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert!(matches!(
+                super::provider_error(genai::Error::HttpError {
+                    status,
+                    canonical_reason: "failure".into(),
+                    body: "credential value".into()
+                }),
+                crate::llm::LlmError::Provider(_)
+            ));
+        }
+    }
 
     #[test]
     fn openai_protocol_uses_responses_api() {

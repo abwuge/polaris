@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use polaris_core::{AppSettings, Budget, DefinitionOfDone, EventSeq, Protocol, TaskId};
+use polaris_core::{AppSettings, DefinitionOfDone, EventSeq, Protocol, TaskId};
 use polaris_protocol::{
     Command, Frame, ProgressView, ProviderListItem, ServerEvent, TaskRow, TaskScopedEvent,
     PROTOCOL_VERSION,
@@ -751,12 +751,8 @@ async fn start_task(
 
     let cfg = OrchestratorConfig {
         workspace: workspace.clone(),
-        budget: Budget {
-            max_tokens: 1_000_000,
-            max_wall_clock_secs: 60 * 60,
-            max_steps: settings.default_max_steps,
-            degrade_at_pct: 80,
-        },
+        budget: settings.task_budget,
+        context: settings.context,
         rule_config: RuleConfig::default(),
         supervisor_every_n_steps: settings.default_supervise_every,
         checkpoint_every_n_steps: settings.default_checkpoint_every,
@@ -1054,8 +1050,13 @@ mod memory_protocol_tests {
         );
         assert_eq!(store.list_providers().await.unwrap().len(), 1);
         assert_eq!(
-            store.load_app_settings().await.unwrap().default_max_steps,
-            30
+            store
+                .load_app_settings()
+                .await
+                .unwrap()
+                .task_budget
+                .max_steps,
+            None
         );
         tx.send(InboundText::Close).unwrap();
         drop(tx);

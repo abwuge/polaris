@@ -10,7 +10,7 @@ Polaris 围绕任务目标执行代码修改，由执行、目标守护、质检
 2. 在任务页输入目标和工作目录，点击 **开始任务**。文字验收标准和检查命令可按任务补充。
 3. 在任务活动中查看执行结果、检查和角色决策；需要调整方向时发送反馈。
 
-配置一个模型即可运行四个角色。角色模型、预算、执行环境、记忆策略和连接都集中在设置中。记忆自主维护，用户可查看、编辑、撤销、锁定或关闭本任务记忆。
+配置一个模型即可运行四个角色。角色模型、可选任务限额、上下文压缩、执行环境、记忆策略和连接都集中在设置中。记忆自主维护，用户可查看、编辑、撤销、锁定或关闭本任务记忆。
 
 ChatGPT 接入采用官方 Sign in with ChatGPT 的开源及本机应用流程。登录必须在运行 Polaris 服务的电脑上完成。账号身份与订阅推理授权分别处理，模型和额度以账号实际授权为准。流程、文档来源及验证范围见 [ChatGPT 登录](docs/chatgpt-sign-in.md)。
 
@@ -25,7 +25,7 @@ cargo build --release --locked --bin polaris-ui --bin polaris-server --bin polar
 open -n target/release/Polaris.app
 ```
 
-`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.5，客户端与服务端一起更新。
+`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.6，客户端与服务端一起更新。
 
 设置无法读取时，在设置中选择“恢复默认设置”，重新设置角色绑定、预算和记忆策略；已有 API 配置、凭据、任务和记忆数据保留。
 
@@ -40,3 +40,5 @@ npm run --prefix web/polaris-app check
 - [自主记忆系统](docs/memory-system.md)
 - [远程连接](docs/p2p-tunnel.md)
 - [静态网页发布](docs/cloudflare-pages.md)
+
+上下文压缩默认开启，入口为设置 → 上下文。触发依据、保留内容与运行限制见 [上下文管理](docs/context-management.md)。

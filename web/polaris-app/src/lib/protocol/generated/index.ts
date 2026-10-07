@@ -11,6 +11,7 @@ export * from "./ClientKind";
 export * from "./Command";
 export * from "./ContextItem";
 export * from "./ContextPacket";
+export * from "./ContextSettings";
 export * from "./Decision";
 export * from "./DecisionId";
 export * from "./DefinitionOfDone";

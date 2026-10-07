@@ -220,16 +220,14 @@
           </div>
           <h2>{session.goal}</h2>
           <div class="task-meta">
-            <code>{session.branch}</code><span>{session.progress.steps} 步</span
-            ><span>{session.progress.tokens_used.toLocaleString()} tokens</span
-            ><span>{session.progress.wall_clock_secs} 秒</span>
+            <code>{session.branch}</code>
           </div>
-          <div
-            class="budget-track"
-            aria-label={`已用预算 ${session.progress.pct_used}%`}
-          >
-            <span style={`width:${session.progress.pct_used}%`}></span>
-          </div>
+          <details><summary>运行详情</summary>
+            <div class="task-meta"><span>{session.progress.steps} 步</span>
+              <span>{session.progress.tokens_used.toLocaleString()} tokens</span>
+              <span>{session.progress.wall_clock_secs} 秒</span>
+            </div>
+          </details>
         </section>
         <div class="role-grid">
           {#each roles as id}<RoleCard

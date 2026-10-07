@@ -15,10 +15,28 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {
+    #[error(
+        "模型上下文已满，无法继续压缩；请缩短目标或最近的工具结果，或在设置中选择更大上下文的模型"
+    )]
+    ContextLength,
     #[error("{0}")]
     Provider(String),
     #[error("{0}")]
     Parse(String),
+}
+
+pub(crate) fn context_length_error(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "maximum context length",
+        "prompt is too long",
+        "prompt too long",
+        "input token count exceeds",
+        "exceeds the context window",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 /// Identifier for a specific model. Free-form so roles can target

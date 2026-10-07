@@ -7,6 +7,14 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+pub(crate) fn required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
@@ -112,6 +120,27 @@ impl Default for SandboxSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
+pub struct ContextSettings {
+    pub enabled: bool,
+    /// Optional proactive trigger measured in serialized history UTF-8 bytes.
+    /// None uses the provider's context-length rejection as the trigger.
+    #[serde(deserialize_with = "required_option")]
+    pub trigger_bytes: Option<u64>,
+    pub keep_recent_steps: u32,
+}
+
+impl Default for ContextSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            trigger_bytes: None,
+            keep_recent_steps: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 pub struct AppSettings {
     pub memory: crate::MemorySettings,
     pub executor: RoleSettings,
@@ -119,10 +148,12 @@ pub struct AppSettings {
     pub quality_gate: RoleSettings,
     pub tech_director: RoleSettings,
     pub default_workspace: String,
-    pub default_max_steps: u64,
+    pub task_budget: crate::Budget,
+    pub context: ContextSettings,
     pub default_supervise_every: u64,
     pub default_checkpoint_every: u64,
-    pub default_max_revisions: u64,
+    #[serde(deserialize_with = "required_option")]
+    pub default_max_revisions: Option<u64>,
     pub sandbox: SandboxSettings,
 }
 
@@ -135,10 +166,11 @@ impl Default for AppSettings {
             quality_gate: RoleSettings::default(),
             tech_director: RoleSettings::default(),
             default_workspace: String::new(),
-            default_max_steps: 30,
+            task_budget: crate::Budget::default(),
+            context: ContextSettings::default(),
             default_supervise_every: 5,
             default_checkpoint_every: 5,
-            default_max_revisions: 2,
+            default_max_revisions: None,
             sandbox: SandboxSettings::default(),
         }
     }
@@ -185,6 +217,8 @@ mod settings_tests {
 
         for field in [
             "memory",
+            "task_budget",
+            "context",
             "goal_keeper",
             "quality_gate",
             "tech_director",
