@@ -280,11 +280,12 @@ pub async fn handle_text_connection(
                 goal,
                 dod,
                 workspace,
+                use_memory,
             } => {
                 let state2 = state.clone();
                 let out2 = out_tx.clone();
                 tokio::spawn(async move {
-                    match start_task(&state2, goal, dod, workspace.clone()).await {
+                    match start_task(&state2, goal, dod, workspace.clone(), use_memory).await {
                         Ok(task_id) => {
                             let task = state2
                                 .store
@@ -332,11 +333,109 @@ pub async fn handle_text_connection(
                     .await
                 {
                     Ok(()) => {
+                        if state.memory.enabled_for(task_id).await {
+                            let _ = state
+                                .store
+                                .memory_evidence(
+                                    task_id,
+                                    "user_statement",
+                                    &format!("feedback={kind}, note={}", note.unwrap_or_default()),
+                                )
+                                .await;
+                            let _ = state.store.memory_enqueue(task_id).await;
+                            state.broadcast_global(ServerEvent::MemoryChanged);
+                        }
                         let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
                     }
                     Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
                 }
             }
+            Command::GetMemories {
+                workspace,
+                memory_id,
+            } => match state
+                .memory
+                .snapshot(workspace.as_deref(), memory_id.as_deref())
+                .await
+            {
+                Ok(snapshot) => {
+                    let _ =
+                        out_tx.send((Some(correlation), ServerEvent::MemorySnapshot { snapshot }));
+                }
+                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+            },
+            Command::SaveMemory {
+                record,
+                expected_version,
+                reason,
+            } => match state
+                .store
+                .memory_commit(*record, expected_version, "user", &reason)
+                .await
+            {
+                Ok(_) => {
+                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                    state.broadcast_global(ServerEvent::MemoryChanged);
+                }
+                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+            },
+            Command::RestoreMemory {
+                memory_id,
+                revision,
+                expected_version,
+            } => match state
+                .store
+                .memory_restore(&memory_id, revision, expected_version)
+                .await
+            {
+                Ok(_) => {
+                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                    state.broadcast_global(ServerEvent::MemoryChanged);
+                }
+                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+            },
+            Command::UndoMemoryChange {
+                change_id,
+                expected_version,
+            } => match state.store.memory_undo(&change_id, expected_version).await {
+                Ok(_) => {
+                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                    state.broadcast_global(ServerEvent::MemoryChanged);
+                }
+                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+            },
+            Command::MemoryFeedback {
+                usage_id,
+                memory_id,
+                kind,
+                note,
+            } => match state
+                .store
+                .memory_usage_feedback(&usage_id, &memory_id, &kind, &note)
+                .await
+            {
+                Ok(_) => {
+                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                    state.broadcast_global(ServerEvent::MemoryChanged);
+                }
+                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+            },
+            Command::SetTaskMemory { task_id, enabled } => {
+                match state.store.set_memory_task_enabled(task_id, enabled).await {
+                    Ok(_) => {
+                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                    }
+                    Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+                }
+            }
+            Command::RetryMemoryJob { job_id } => match state.store.memory_retry_job(&job_id).await
+            {
+                Ok(_) => {
+                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                    state.broadcast_global(ServerEvent::MemoryChanged);
+                }
+                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+            },
             Command::UpsertProvider(profile) => match state.store.put_provider(&profile).await {
                 Ok(()) => {
                     let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
@@ -460,6 +559,7 @@ async fn build_snapshot(store: &Store, task_id: TaskId) -> anyhow::Result<Server
     Ok(ServerEvent::TaskSnapshot {
         task_id,
         recent_events,
+        use_memory: store.memory_task_enabled(task_id).await?,
         decisions,
         status: task.status,
         branch: task.branch.clone(),
@@ -473,6 +573,7 @@ async fn start_task(
     goal_text: String,
     dod: DefinitionOfDone,
     workspace: std::path::PathBuf,
+    use_memory: bool,
 ) -> anyhow::Result<TaskId> {
     use anyhow::Context;
 
@@ -538,10 +639,15 @@ async fn start_task(
         },
     };
 
-    let orchestrator = Orchestrator::new(state.store.clone(), cfg);
+    let orchestrator =
+        Orchestrator::new(state.store.clone(), cfg).with_memory(state.memory.clone());
     let cancel = orchestrator.cancel_handle();
 
     let task_id = orchestrator.prepare(goal_text, dod).await?;
+    state
+        .store
+        .set_memory_task_enabled(task_id, use_memory)
+        .await?;
     state.pool.set_cancel(task_id, cancel).await;
 
     let store = state.store.clone();
@@ -667,5 +773,159 @@ mod tests {
         .expect("missing role provider should use fallback");
 
         assert_eq!(profile.id, "assistant");
+    }
+}
+
+#[cfg(test)]
+mod memory_protocol_tests {
+    use super::*;
+    use polaris_core::*;
+    use std::sync::Arc;
+    use tokio::sync::{broadcast, mpsc};
+    use uuid::Uuid;
+    async fn roundtrip(
+        tx: &mpsc::UnboundedSender<InboundText>,
+        rx: &mut mpsc::UnboundedReceiver<String>,
+        seq: u64,
+        command: Command,
+    ) -> ServerEvent {
+        tx.send(InboundText::Text(
+            serde_json::to_string(&Frame {
+                seq,
+                correlation: None,
+                payload: command,
+            })
+            .unwrap(),
+        ))
+        .unwrap();
+        loop {
+            let frame: Frame<ServerEvent> = serde_json::from_str(
+                &tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            if frame.correlation == Some(seq) {
+                return frame.payload;
+            }
+        }
+    }
+    #[tokio::test]
+    async fn authenticated_memory_edits_restore_and_reject_stale_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        let memory = polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into());
+        let (global_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store: store.clone(),
+            memory,
+            pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            global_tx,
+            token: "test-token".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+        let (tx, receiver) = mpsc::unbounded_channel();
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(handle_text_connection(receiver, out, state, "memory-test"));
+        let hello = Command::Hello {
+            token: "test-token".into(),
+            client_id: Uuid::new_v4(),
+            client_kind: polaris_protocol::ClientKind::Web,
+            protocol_version: polaris_protocol::PROTOCOL_VERSION.into(),
+        };
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 1, hello).await,
+            ServerEvent::HelloAccepted { .. }
+        ));
+        let r = MemoryRecord {
+            id: Uuid::new_v4().to_string(),
+            version: 0,
+            scope: "global".into(),
+            kind: "preference".into(),
+            title: "用户偏好".into(),
+            content: "保留原始结果".into(),
+            status: "active".into(),
+            confidence: 1.0,
+            source_ids: vec![],
+            inference: false,
+            scope_reason: "用户指定".into(),
+            valid_from: None,
+            valid_until: None,
+            supersedes: vec![],
+            roles: vec![],
+            locked: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+            paths: vec![],
+            related_ids: vec![],
+            parent_id: None,
+        };
+        let save = Command::SaveMemory {
+            record: Box::new(r.clone()),
+            expected_version: 0,
+            reason: "用户新增".into(),
+        };
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 2, save.clone()).await,
+            ServerEvent::Ok { .. }
+        ));
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 3, save).await,
+            ServerEvent::Err { .. }
+        ));
+        let mut r = store.memory_record(&r.id).await.unwrap();
+        r.locked = true;
+        r.content = "当前更正".into();
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                4,
+                Command::SaveMemory {
+                    record: Box::new(r.clone()),
+                    expected_version: 1,
+                    reason: "纠错".into()
+                }
+            )
+            .await,
+            ServerEvent::Ok { .. }
+        ));
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                5,
+                Command::RestoreMemory {
+                    memory_id: r.id.clone(),
+                    revision: 1,
+                    expected_version: 2
+                }
+            )
+            .await,
+            ServerEvent::Ok { .. }
+        ));
+        match roundtrip(
+            &tx,
+            &mut rx,
+            6,
+            Command::GetMemories {
+                workspace: None,
+                memory_id: Some(r.id),
+            },
+        )
+        .await
+        {
+            ServerEvent::MemorySnapshot { snapshot } => {
+                assert_eq!(snapshot.records[0].version, 3);
+                assert_eq!(snapshot.records[0].content, "保留原始结果");
+                assert_eq!(snapshot.revisions.len(), 3);
+            }
+            other => panic!("{other:?}"),
+        }
+        tx.send(InboundText::Close).unwrap();
+        drop(tx);
+        handle.await.unwrap();
     }
 }

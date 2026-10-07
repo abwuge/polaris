@@ -11,6 +11,7 @@ use crate::runtime_pool::RuntimePool;
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
+    pub memory: Arc<polaris_runtime::memory::MemoryService>,
     pub pool: Arc<RuntimePool>,
     /// Global broadcast channel for alerts + config-change notifications.
     pub global_tx: broadcast::Sender<ServerEvent>,

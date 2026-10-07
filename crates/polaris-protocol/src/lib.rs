@@ -11,7 +11,11 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.3";
+fn default_memory_enabled() -> bool {
+    true
+}
+
+pub const PROTOCOL_VERSION: &str = "0.4";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +48,8 @@ pub enum Command {
         goal: String,
         dod: DefinitionOfDone,
         workspace: PathBuf,
+        #[serde(default = "default_memory_enabled")]
+        use_memory: bool,
     },
     StopTask {
         task_id: TaskId,
@@ -70,6 +76,39 @@ pub enum Command {
     GetSettings,
     GetTaskSnapshot {
         task_id: TaskId,
+    },
+
+    // ---- Memory (autonomous by default, always editable) ----
+    GetMemories {
+        workspace: Option<String>,
+        memory_id: Option<String>,
+    },
+    SaveMemory {
+        record: Box<polaris_core::MemoryRecord>,
+        expected_version: u32,
+        reason: String,
+    },
+    RestoreMemory {
+        memory_id: String,
+        revision: u32,
+        expected_version: u32,
+    },
+    UndoMemoryChange {
+        change_id: String,
+        expected_version: u32,
+    },
+    MemoryFeedback {
+        usage_id: String,
+        memory_id: String,
+        kind: String,
+        note: String,
+    },
+    SetTaskMemory {
+        task_id: TaskId,
+        enabled: bool,
+    },
+    RetryMemoryJob {
+        job_id: String,
     },
 
     // ---- Writes ----
@@ -164,6 +203,7 @@ pub enum ServerEvent {
     TaskSnapshot {
         task_id: TaskId,
         recent_events: Vec<Event>,
+        use_memory: bool,
         decisions: Vec<Decision>,
         status: TaskStatus,
         branch: String,
@@ -203,6 +243,11 @@ pub enum ServerEvent {
         alert_id: Uuid,
     },
 
+    MemorySnapshot {
+        snapshot: polaris_core::MemorySnapshot,
+    },
+    MemoryChanged,
+
     // ---- Config broadcasts ----
     ProvidersChanged,
     SettingsChanged,
@@ -225,6 +270,17 @@ pub enum TaskScopedEvent {
 mod tests {
     use super::*;
 
+    #[test]
+    fn older_task_commands_keep_memory_enabled_by_default() {
+        let command:Command=serde_json::from_value(serde_json::json!({"type":"start_task","goal":"task","dod":{"criteria":[],"checks":[]},"workspace":"/tmp"})).unwrap();
+        assert!(matches!(
+            command,
+            Command::StartTask {
+                use_memory: true,
+                ..
+            }
+        ));
+    }
     #[test]
     fn frame_round_trips() {
         let f = Frame {

@@ -133,7 +133,10 @@ async fn main() -> Result<()> {
     let server_id = uuid::Uuid::new_v4();
     let server_version = env!("CARGO_PKG_VERSION").to_string();
 
+    let memory = polaris_runtime::memory::MemoryService::new(store.clone(), home.clone());
+    memory.start();
     let state = AppState {
+        memory: memory.clone(),
         store: store.clone(),
         pool: Arc::new(RuntimePool::new()),
         global_tx,
@@ -141,6 +144,22 @@ async fn main() -> Result<()> {
         server_id,
         server_version: server_version.clone(),
     };
+
+    let memory_tx = state.global_tx.clone();
+    let memory_store = store.clone();
+    tokio::spawn(async move {
+        let mut last = String::new();
+        loop {
+            if let Ok(signature) = memory_store.memory_signature().await {
+                let signature = format!("{}:{}", signature, memory.embeddings.status());
+                if signature != last {
+                    last = signature;
+                    let _ = memory_tx.send(polaris_protocol::ServerEvent::MemoryChanged);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    });
 
     write_server_json(
         &home,
