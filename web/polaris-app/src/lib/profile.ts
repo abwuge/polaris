@@ -14,14 +14,25 @@ export interface ConnectionProfile {
   transport: TransportKind;
 }
 
+declare global {
+  interface Window {
+    __POLARIS_BOOTSTRAP__?: unknown;
+  }
+}
+
 export function readProfiles(): ConnectionProfile[] {
+  // Native custom-protocol pages cannot reliably persist cookies.
+  const desktop = window.__POLARIS_BOOTSTRAP__;
+  const saved = readWebProfiles();
+  return isProfile(desktop) ? [desktop, ...saved.filter((profile) => profile.id !== desktop.id)] : saved;
+}
+
+function readWebProfiles(): ConnectionProfile[] {
   const raw = document.cookie
     .split("; ")
     .map((item) => item.trim())
     .find((item) => item.startsWith(`${COOKIE}=`));
-  if (!raw) {
-    return [];
-  }
+  if (!raw) return [];
   try {
     const value = decodeURIComponent(raw.slice(COOKIE.length + 1));
     const parsed = JSON.parse(value) as unknown;

@@ -38,7 +38,7 @@ fn main() -> Result<()> {
     let builder = WebViewBuilder::new()
         .with_initialization_script(profile)
         .with_custom_protocol("polaris".into(), |_id, request| asset_response(request))
-        .with_url("polaris://app/index.html")
+        .with_url("polaris://app/index.html?auto=1")
         .with_devtools(cfg!(debug_assertions));
 
     #[cfg(any(
@@ -127,20 +127,7 @@ fn desktop_profile_script(server: &ServerJson) -> String {
         "info": format!("http://{}:{}/info", server.host, server.port),
         "transport": "websocket",
     });
-    format!(
-        r#"
-        (() => {{
-          const profile = {profile};
-          const value = encodeURIComponent(JSON.stringify([profile]));
-          document.cookie = `polaris.profiles=${{value}}; path=/; max-age=31536000; SameSite=Lax`;
-          const url = new URL(window.location.href);
-          if (url.searchParams.get("auto") !== "1") {{
-            url.searchParams.set("auto", "1");
-            window.location.replace(url.toString());
-          }}
-        }})();
-        "#
-    )
+    format!("window.__POLARIS_BOOTSTRAP__ = {profile};")
 }
 
 fn asset_response(request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
