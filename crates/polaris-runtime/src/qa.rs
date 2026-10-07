@@ -28,21 +28,31 @@ pub struct CheckResult {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    pub truncated: bool,
 }
 
 pub struct QualityGate {
     client: Arc<dyn LlmClient>,
     model: ModelId,
+    memory: Option<Arc<crate::memory::MemoryService>>,
 }
 
 impl QualityGate {
     pub fn new(client: Arc<dyn LlmClient>, model: ModelId) -> Self {
-        Self { client, model }
+        Self {
+            client,
+            model,
+            memory: None,
+        }
     }
 
+    pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryService>) -> Self {
+        self.memory = Some(memory);
+        self
+    }
     pub async fn evaluate(
         &self,
-        _task_id: TaskId,
+        task_id: TaskId,
         goal_text: &str,
         dod: &DefinitionOfDone,
         sandbox: &Sandbox,
@@ -56,11 +66,17 @@ impl QualityGate {
                 .exec_shell(cmd)
                 .await
                 .map_err(|e| RoleError::new(e.to_string()))?;
+            if let Some(memory) = &self.memory {
+                if memory.enabled_for(task_id).await {
+                    let _=memory.store.memory_evidence_bounded(task_id,"acceptance_result",&serde_json::json!({"command":cmd,"exit_code":out.exit_code,"stdout":tail(&out.stdout,4000),"stderr":tail(&out.stderr,4000)}).to_string(),out.stdout.len()>4000||out.stderr.len()>4000).await;
+                }
+            }
             check_results.push(CheckResult {
                 command: cmd.clone(),
                 exit_code: out.exit_code,
                 stdout: tail(&out.stdout, 4000),
                 stderr: tail(&out.stderr, 4000),
+                truncated: out.stdout.len() > 4000 || out.stderr.len() > 4000,
             });
             if out.exit_code != 0 {
                 failed_checks.push(FailedCheck {

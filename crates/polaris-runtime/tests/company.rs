@@ -405,3 +405,36 @@ async fn role_budget_exhaustion_stops_before_another_model_call() {
     assert_eq!(quality.count(), 0);
     assert_eq!(store.get_progress(id).await.unwrap().unwrap().1, 10);
 }
+
+#[tokio::test]
+async fn memory_captures_actual_observations_acceptance_and_queues_after_completion() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let exec = Scripted::new(vec![edit("done"), done()]);
+    let quality = Scripted::new(vec![review("none"), acceptance()]);
+    let keeper = Scripted::new(vec![decision("allow")]);
+    let director = Scripted::new(vec![]);
+    let (runner, store) = setup(&work, &db, exec, quality, keeper, director, 1, 2).await;
+    let mut settings = polaris_core::AppSettings::defaults();
+    settings.memory.embedding.backend = "disabled".into();
+    store.save_app_settings(&settings).await.unwrap();
+    let memory = polaris_runtime::memory::MemoryService::new(store.clone(), db.path().into());
+    let runner = runner.with_memory(memory.clone());
+    let report = runner
+        .run("Write done into result.txt".into(), dod())
+        .await
+        .unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    let evidence = store.memory_task_evidence(report.task_id).await.unwrap();
+    assert!(evidence
+        .iter()
+        .any(|e| e.kind == "tool_observation" && e.content.contains("wrote")));
+    assert!(evidence
+        .iter()
+        .any(|e| e.kind == "acceptance_result" && e.content.contains("exit_code")));
+    assert!(evidence.iter().any(|e| e.kind == "agent_statement"));
+    let snapshot = memory.snapshot(None, None).await.unwrap();
+    assert_eq!(snapshot.jobs.len(), 1);
+    assert_eq!(snapshot.jobs[0].status, "pending");
+    assert!(!snapshot.usages.is_empty());
+}

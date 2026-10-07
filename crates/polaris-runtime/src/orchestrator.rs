@@ -84,6 +84,7 @@ pub struct Orchestrator {
     store: Arc<Store>,
     config: OrchestratorConfig,
     cancel: Arc<AtomicBool>,
+    memory: Option<Arc<crate::memory::MemoryService>>,
 }
 
 #[derive(Clone, Default)]
@@ -105,7 +106,33 @@ impl Orchestrator {
         Self {
             store,
             config,
+            memory: None,
             cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryService>) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    fn role_client(
+        &self,
+        task: TaskId,
+        role: AgentRole,
+        client: &Arc<dyn LlmClient>,
+    ) -> Arc<dyn LlmClient> {
+        self.memory
+            .as_ref()
+            .map(|m| m.client(client.clone(), task, role))
+            .unwrap_or_else(|| client.clone())
+    }
+
+    async fn memory_enabled(&self, task: TaskId) -> bool {
+        if let Some(memory) = &self.memory {
+            memory.enabled_for(task).await
+        } else {
+            false
         }
     }
 
@@ -152,33 +179,78 @@ impl Orchestrator {
             };
             self.store.set_task_status(id, status).await?;
         }
+        if self.memory_enabled(id).await {
+            let _ = self
+                .store
+                .memory_evidence(
+                    id,
+                    "task_outcome",
+                    &format!(
+                        "status={:?}",
+                        self.store.get_task(id).await.map(|(t, _)| t.status).ok()
+                    ),
+                )
+                .await;
+            let _ = self.store.memory_enqueue(id).await;
+        }
         result
     }
 
     async fn run_inner(&self, task_id: TaskId) -> Result<RunReport> {
         let (task, _) = self.store.get_task(task_id).await?;
         let goal = self.store.get_goal(task.goal_id).await?;
+        if self.memory_enabled(task_id).await {
+            let _ = self
+                .store
+                .memory_evidence(
+                    task_id,
+                    "user_statement",
+                    &serde_json::to_string(&goal).unwrap_or_default(),
+                )
+                .await;
+        }
         let git = GitOps::new(&self.config.workspace);
         git.init_or_open_branch(&task.branch)?;
         let baseline = git.checkpoint("polaris: task baseline")?;
         let qa = QualityGate::new(
-            self.config.quality_gate.client.clone(),
+            self.role_client(
+                task_id,
+                AgentRole::QualityGate,
+                &self.config.quality_gate.client,
+            ),
             self.config.quality_gate.model.clone(),
         );
+        let qa = if let Some(memory) = &self.memory {
+            qa.with_memory(memory.clone())
+        } else {
+            qa
+        };
         let analyzer = DeviationAnalyzer::new(
-            self.config.quality_gate.client.clone(),
+            self.role_client(
+                task_id,
+                AgentRole::QualityGate,
+                &self.config.quality_gate.client,
+            ),
             self.config.quality_gate.model.clone(),
         );
         let keeper = GoalKeeper::new(
-            self.config.goal_keeper.client.clone(),
+            self.role_client(
+                task_id,
+                AgentRole::GoalKeeper,
+                &self.config.goal_keeper.client,
+            ),
             self.config.goal_keeper.model.clone(),
         );
         let director = TechDirector::new(
-            self.config.tech_director.client.clone(),
+            self.role_client(
+                task_id,
+                AgentRole::TechDirector,
+                &self.config.tech_director.client,
+            ),
             self.config.tech_director.model.clone(),
         );
         let mut executor = Executor::new(
-            self.config.executor.client.clone(),
+            self.role_client(task_id, AgentRole::Executor, &self.config.executor.client),
             self.config.executor.model.clone(),
             Sandbox::new(self.config.sandbox.clone()),
             goal.text.clone(),
@@ -217,6 +289,19 @@ impl Orchestrator {
                     "执行下一步",
                     async {
                         let result = executor.step().await;
+                        if self.memory_enabled(task_id).await {
+                            if let Some((observation, truncated)) = executor.latest_evidence() {
+                                let _ = self
+                                    .store
+                                    .memory_evidence_bounded(
+                                        task_id,
+                                        "tool_observation",
+                                        &observation,
+                                        truncated,
+                                    )
+                                    .await;
+                            }
+                        }
                         let tokens = executor.take_usage();
                         result.map(|line| (line, tokens)).map_err(|e| RoleError {
                             message: e.to_string(),
@@ -468,6 +553,7 @@ impl Orchestrator {
         summary: S,
     ) -> Result<T>
     where
+        T: Serialize,
         F: Future<Output = RoleResult<T>>,
         S: FnOnce(&T) -> String,
     {
@@ -511,6 +597,18 @@ impl Orchestrator {
         self.publish_progress(task_id, usage).await?;
         match result {
             Ok((value, _)) => {
+                if self.memory_enabled(task_id).await {
+                    let value_json = serde_json::to_value(&value).unwrap_or_default();
+                    let kind = if value_json.get("check_results").is_some() {
+                        "model_inference"
+                    } else {
+                        "agent_statement"
+                    };
+                    let _ = self
+                        .store
+                        .memory_evidence(task_id, kind, &value_json.to_string())
+                        .await;
+                }
                 self.role_event(
                     telemetry,
                     role,

@@ -77,6 +77,7 @@ pub struct Executor {
 struct HistoryEntry {
     step: ExecutorStep,
     observation: String,
+    truncated: bool,
 }
 
 impl Executor {
@@ -145,9 +146,27 @@ impl Executor {
         let step = parse_step(&response.text)
             .map_err(|e| ExecutorError::Parse(e, response.text.clone()))?;
 
-        let (observation, telemetry_line) = self.apply_step(&step).await?;
-        self.history.push(HistoryEntry { step, observation });
+        let (observation, telemetry_line, truncated) = self.apply_step(&step).await?;
+        self.history.push(HistoryEntry {
+            step,
+            observation,
+            truncated,
+        });
         Ok(telemetry_line)
+    }
+
+    pub fn latest_evidence(&self) -> Option<(String, bool)> {
+        let h = self.history.last()?;
+        if !matches!(
+            h.step,
+            ExecutorStep::Read { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Run { .. }
+        ) {
+            return None;
+        }
+        Some((
+            serde_json::json!({"step": h.step, "observation": h.observation}).to_string(),
+            h.truncated,
+        ))
     }
 
     fn build_user_prompt(&self) -> String {
@@ -187,7 +206,7 @@ impl Executor {
         s
     }
 
-    async fn apply_step(&self, step: &ExecutorStep) -> Result<(String, String)> {
+    async fn apply_step(&self, step: &ExecutorStep) -> Result<(String, String, bool)> {
         match step {
             ExecutorStep::Read { file, intent } => {
                 let path = self.sandbox.workspace().join(file);
@@ -202,7 +221,11 @@ impl Executor {
                     "intent": intent,
                 })
                 .to_string();
-                Ok((truncate(&contents, 4000).to_string(), line))
+                Ok((
+                    truncate(&contents, 16000).to_string(),
+                    line,
+                    contents.len() > 16000,
+                ))
             }
             ExecutorStep::Edit {
                 file,
@@ -229,7 +252,11 @@ impl Executor {
                     "intent": intent,
                 })
                 .to_string();
-                Ok((format!("wrote {} bytes to {file}", contents.len()), line))
+                Ok((
+                    format!("wrote {} bytes to {file}", contents.len()),
+                    line,
+                    false,
+                ))
             }
             ExecutorStep::Run { command, intent } => {
                 let output = self.sandbox.exec_shell(command).await?;
@@ -245,10 +272,14 @@ impl Executor {
                 let observation = format!(
                     "exit={} stdout={} stderr={}",
                     output.exit_code,
-                    truncate(&output.stdout, 1500),
-                    truncate(&output.stderr, 1500)
+                    truncate(&output.stdout, 8000),
+                    truncate(&output.stderr, 8000)
                 );
-                Ok((observation, line))
+                Ok((
+                    observation,
+                    line,
+                    output.stdout.len() > 8000 || output.stderr.len() > 8000,
+                ))
             }
             ExecutorStep::Report {
                 current_action,
@@ -263,7 +294,7 @@ impl Executor {
                     "self_assessment": self_assessment,
                 })
                 .to_string();
-                Ok(("(reported)".into(), line))
+                Ok(("(reported)".into(), line, false))
             }
             ExecutorStep::Done { summary } => {
                 let line = serde_json::json!({
@@ -272,7 +303,7 @@ impl Executor {
                     "reason": format!("executor done: {summary}"),
                 })
                 .to_string();
-                Ok((format!("done: {summary}"), line))
+                Ok((format!("done: {summary}"), line, false))
             }
         }
     }
