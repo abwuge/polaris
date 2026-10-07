@@ -47,13 +47,13 @@ impl Store {
             .await?;
 
         let store = Self { pool };
-        store.migrate().await?;
-        store.settings_migrate().await?;
-        store.memory_migrate().await?;
+        store.initialize_schema().await?;
+        store.initialize_settings_schema().await?;
+        store.initialize_memory_schema().await?;
         Ok(store)
     }
 
-    async fn migrate(&self) -> Result<()> {
+    async fn initialize_schema(&self) -> Result<()> {
         let stmts = [
             "CREATE TABLE IF NOT EXISTS goals (
                 id TEXT PRIMARY KEY,

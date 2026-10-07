@@ -9,7 +9,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 impl Store {
-    pub(crate) async fn memory_migrate(&self) -> Result<()> {
+    pub(crate) async fn initialize_memory_schema(&self) -> Result<()> {
         for sql in [
             "CREATE TABLE IF NOT EXISTS memory_records(id TEXT PRIMARY KEY, scope TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS memory_scope ON memory_records(scope,status)",

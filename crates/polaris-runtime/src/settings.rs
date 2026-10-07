@@ -46,7 +46,7 @@ fn credential_path(
 }
 
 impl Store {
-    pub async fn settings_migrate(&self) -> Result<()> {
+    pub(crate) async fn initialize_settings_schema(&self) -> Result<()> {
         let stmts = [
             "CREATE TABLE IF NOT EXISTS providers (
                 id TEXT PRIMARY KEY,
@@ -145,7 +145,7 @@ impl Store {
             .await?;
         if let Some(r) = row {
             let raw: String = r.get("value");
-            return Ok(serde_json::from_str(&raw).unwrap_or_else(|_| AppSettings::defaults()));
+            return Ok(serde_json::from_str(&raw)?);
         }
         Ok(AppSettings::defaults())
     }
@@ -204,7 +204,6 @@ fn read_credential(
     provider_id: &str,
 ) -> std::result::Result<Option<String>, String> {
     let path = credential_path(root, provider_id)?;
-    // COMPAT: legacy keychain entries are deliberately not queried. Re-enter once to migrate.
     match std::fs::read_to_string(path) {
         Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
         Ok(_) => Ok(None),
@@ -267,5 +266,40 @@ mod credential_tests {
             std::fs::read_to_string(dir.path().join("target")).unwrap(),
             "original"
         );
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn saved_settings_errors_are_not_replaced_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("polaris.db")).await.unwrap();
+        let defaults = serde_json::to_value(AppSettings::defaults()).unwrap();
+        assert_eq!(
+            serde_json::to_value(store.load_app_settings().await.unwrap()).unwrap(),
+            defaults
+        );
+        store
+            .save_app_settings(&AppSettings::defaults())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(store.load_app_settings().await.unwrap()).unwrap(),
+            defaults
+        );
+        for invalid in ["{", "{}"] {
+            sqlx::query("UPDATE app_settings SET value=? WHERE key='app'")
+                .bind(invalid)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            assert!(matches!(
+                store.load_app_settings().await,
+                Err(StoreError::Json(_))
+            ));
+        }
     }
 }

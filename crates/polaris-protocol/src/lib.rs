@@ -11,10 +11,6 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-fn default_memory_enabled() -> bool {
-    true
-}
-
 pub const PROTOCOL_VERSION: &str = "0.4";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -48,7 +44,6 @@ pub enum Command {
         goal: String,
         dod: DefinitionOfDone,
         workspace: PathBuf,
-        #[serde(default = "default_memory_enabled")]
         use_memory: bool,
     },
     StopTask {
@@ -271,15 +266,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn older_task_commands_keep_memory_enabled_by_default() {
-        let command:Command=serde_json::from_value(serde_json::json!({"type":"start_task","goal":"task","dod":{"criteria":[],"checks":[]},"workspace":"/tmp"})).unwrap();
-        assert!(matches!(
-            command,
-            Command::StartTask {
-                use_memory: true,
-                ..
-            }
-        ));
+    fn task_commands_require_explicit_memory_choice() {
+        let mut value = serde_json::json!({"type":"start_task","goal":"task","dod":{"criteria":[],"checks":[]},"workspace":"/tmp"});
+        assert!(serde_json::from_value::<Command>(value.clone()).is_err());
+        for enabled in [true, false] {
+            value["use_memory"] = enabled.into();
+            let command: Command = serde_json::from_value(value.clone()).unwrap();
+            assert!(
+                matches!(command, Command::StartTask { use_memory, .. } if use_memory == enabled)
+            );
+        }
     }
     #[test]
     fn frame_round_trips() {

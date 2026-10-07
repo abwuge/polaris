@@ -2,6 +2,10 @@
 
 Maintain the memory system located at `/Users/wuhanxun/.claude/projects/-Users-wuhanxun-project-polaris/memory/`.
 
+## Development stage
+
+Polaris is in personal development. Implement only the current interfaces, configuration and data formats. Remove historical-version compatibility code; do not add migrations, legacy aliases, dual-format readers or old-version fallbacks. Update clients and server together when contracts change.
+
 ## Product participation principle
 
 Allow users to participate throughout, or leave the whole process to Polaris. Memory extraction, revision, conflict handling and maintenance run autonomously without approval queues. Keep inspection, editing, undo, locking and task opt-out available; defaults must not require user setup.

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(default)]
 pub struct EmbeddingSettings {
     /// local, remote, or disabled. Never falls back to a remote service.
     pub backend: String,
@@ -26,7 +25,6 @@ impl Default for EmbeddingSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(default)]
 pub struct MemorySettings {
     pub enabled: bool,
     pub maintenance_paused: bool,
@@ -157,7 +155,6 @@ pub struct MemoryExclusion {
 pub struct MemoryUsage {
     pub id: String,
     pub task_id: TaskId,
-    #[serde(default)]
     pub embedding_tokens: u32,
     pub packet: ContextPacket,
     pub excluded: Vec<MemoryExclusion>,

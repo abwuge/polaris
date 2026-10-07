@@ -93,24 +93,18 @@ impl Default for SandboxSettings {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 pub struct AppSettings {
-    #[serde(default)]
     pub memory: crate::MemorySettings,
     pub executor: RoleSettings,
-    // COMPAT: read pre-company settings until all saved profiles use explicit role names.
-    #[serde(default, alias = "supervisor")]
     pub goal_keeper: RoleSettings,
-    #[serde(default, alias = "qa")]
     pub quality_gate: RoleSettings,
-    #[serde(default)]
     pub tech_director: RoleSettings,
     pub default_workspace: String,
     pub default_max_steps: u64,
     pub default_supervise_every: u64,
     pub default_checkpoint_every: u64,
-    #[serde(default = "default_max_revisions")]
     pub default_max_revisions: u64,
-    #[serde(default)]
     pub sandbox: SandboxSettings,
 }
 
@@ -126,14 +120,10 @@ impl AppSettings {
             default_max_steps: 30,
             default_supervise_every: 5,
             default_checkpoint_every: 5,
-            default_max_revisions: default_max_revisions(),
+            default_max_revisions: 2,
             sandbox: SandboxSettings::default(),
         }
     }
-}
-
-fn default_max_revisions() -> u64 {
-    2
 }
 
 #[cfg(test)]
@@ -166,33 +156,46 @@ mod tests {
 }
 
 #[cfg(test)]
-mod migration_tests {
+mod settings_tests {
     use super::*;
+
     #[test]
-    fn previous_role_bindings_survive_settings_migration() {
-        let mut old = serde_json::to_value(AppSettings::defaults()).unwrap();
-        let obj = old.as_object_mut().unwrap();
-        obj.remove("goal_keeper");
-        obj.remove("quality_gate");
-        obj.remove("tech_director");
-        obj.remove("memory");
-        obj.remove("default_max_revisions");
-        obj.insert(
-            "supervisor".into(),
-            serde_json::json!({"profile_id":"high", "model_override":"gpt-6.1-sol"}),
-        );
-        obj.insert(
-            "qa".into(),
-            serde_json::json!({"profile_id":"low", "model_override":"gpt-6-luna"}),
-        );
-        let settings: AppSettings = serde_json::from_value(old).unwrap();
-        assert_eq!(settings.goal_keeper.profile_id, "high");
-        assert_eq!(settings.quality_gate.model_override, "gpt-6-luna");
-        assert_eq!(settings.default_max_revisions, 2);
-        assert!(settings.memory.enabled);
-        assert_eq!(settings.memory.embedding.backend, "local");
-        let saved = serde_json::to_value(settings).unwrap();
-        assert!(saved.get("supervisor").is_none());
-        assert!(saved.get("qa").is_none());
+    fn settings_require_current_fields_and_role_names() {
+        let value = serde_json::to_value(AppSettings::defaults()).unwrap();
+        let settings: AppSettings = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(settings).unwrap(), value);
+
+        for field in [
+            "memory",
+            "goal_keeper",
+            "quality_gate",
+            "tech_director",
+            "default_max_revisions",
+            "sandbox",
+        ] {
+            let mut incomplete = value.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<AppSettings>(incomplete).is_err(),
+                "missing {field}"
+            );
+        }
+        for name in ["supervisor", "qa"] {
+            let mut invalid = value.clone();
+            invalid.as_object_mut().unwrap().insert(
+                name.into(),
+                serde_json::json!({"profile_id":"old", "model_override":""}),
+            );
+            assert!(
+                serde_json::from_value::<AppSettings>(invalid).is_err(),
+                "unknown {name}"
+            );
+        }
+        let mut incomplete_memory = value;
+        incomplete_memory["memory"]
+            .as_object_mut()
+            .unwrap()
+            .remove("embedding");
+        assert!(serde_json::from_value::<AppSettings>(incomplete_memory).is_err());
     }
 }
