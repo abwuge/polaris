@@ -180,18 +180,7 @@ impl Orchestrator {
                 OrchestratorError::BudgetExhausted => TaskStatus::Halted,
                 _ => TaskStatus::Failed,
             };
-            self.store.set_task_status(id, status).await?;
-        }
-        for role in polaris_core::TASK_ROLES {
-            while let Some(message) = self.store.pending_chat(id, role).await? {
-                self.store
-                    .finish_delivery(
-                        message.id,
-                        role,
-                        Some("任务已结束，这条消息尚未处理；请重新发送以继续交流"),
-                    )
-                    .await?;
-            }
+            self.store.finish_task_and_pending_chat(id, status).await?;
         }
         if self.memory_enabled(id).await {
             let _ = self
@@ -284,6 +273,7 @@ impl Orchestrator {
         let mut usage = BudgetUsage::default();
         let mut revisions = 0;
         let mut qa_outcome = None;
+        let mut success_sha = None;
         let mut status = TaskStatus::Halted;
         let sandbox_for_qa = Sandbox::new(self.config.sandbox.clone());
 
@@ -504,6 +494,22 @@ impl Orchestrator {
                 if self.store.latest_user_message(task_id).await? != chat_version {
                     continue;
                 }
+                let sha = git.checkpoint(&format!(
+                    "polaris: final @ step {} (Succeeded)",
+                    usage.steps
+                ))?;
+                if self.cancel.load(Ordering::SeqCst) {
+                    status = TaskStatus::Aborted;
+                    break;
+                }
+                if !self
+                    .store
+                    .complete_task_after_chat(task_id, chat_version)
+                    .await?
+                {
+                    continue;
+                }
+                success_sha = Some(sha);
                 status = TaskStatus::Succeeded;
                 break;
             }
@@ -573,12 +579,19 @@ impl Orchestrator {
             }
         }
 
-        let final_sha = Some(git.checkpoint(&format!(
-            "polaris: final @ step {} ({status:?})",
-            usage.steps
-        ))?);
+        let final_sha = Some(match success_sha {
+            Some(sha) => sha,
+            None => git.checkpoint(&format!(
+                "polaris: final @ step {} ({status:?})",
+                usage.steps
+            ))?,
+        });
         usage.wall_clock_secs = started.elapsed().as_secs();
-        self.store.set_task_status(task_id, status).await?;
+        if status != TaskStatus::Succeeded {
+            self.store
+                .finish_task_and_pending_chat(task_id, status)
+                .await?;
+        }
         self.publish_progress(task_id, &usage).await?;
         Ok(RunReport {
             task_id,

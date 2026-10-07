@@ -267,6 +267,39 @@ impl Store {
         Ok(())
     }
 
+    pub async fn finish_task_and_pending_chat(
+        &self,
+        task: TaskId,
+        status: TaskStatus,
+    ) -> Result<()> {
+        let status = serde_json::to_value(status)?
+            .as_str()
+            .ok_or_else(|| StoreError::Invalid("task status must be a string".into()))?
+            .to_owned();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE tasks SET status=?,updated_at=? WHERE id=?")
+            .bind(status)
+            .bind(Utc::now().to_rfc3339())
+            .bind(task.0.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE chat_deliveries SET status='failed',error='任务已结束，这条消息尚未处理；请重新发送以继续交流' WHERE status='pending' AND message_id IN (SELECT id FROM chat_messages WHERE task_id=?)")
+            .bind(task.0.to_string()).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Close only the reviewed conversation revision, atomically with the status change.
+    pub async fn complete_task_after_chat(
+        &self,
+        task: TaskId,
+        reviewed_user_seq: u64,
+    ) -> Result<bool> {
+        let result=sqlx::query("UPDATE tasks SET status='succeeded',updated_at=? WHERE id=? AND status='running' AND NOT EXISTS(SELECT 1 FROM chat_messages WHERE task_id=? AND seq>? AND json_extract(body,'$.sender.type')='user') AND NOT EXISTS(SELECT 1 FROM chat_deliveries d JOIN chat_messages m ON m.id=d.message_id WHERE m.task_id=? AND d.status='pending')")
+            .bind(Utc::now().to_rfc3339()).bind(task.0.to_string()).bind(task.0.to_string()).bind(reviewed_user_seq as i64).bind(task.0.to_string()).execute(&self.pool).await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub async fn latest_user_message(&self, task: TaskId) -> Result<u64> {
         let seq: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM chat_messages WHERE task_id=? AND json_extract(body,'$.sender.type')='user'")
             .bind(task.0.to_string()).fetch_one(&self.pool).await?;

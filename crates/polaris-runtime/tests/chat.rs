@@ -390,3 +390,196 @@ async fn user_chat_changes_actual_execution_and_is_accounted_in_task_budget() {
         .iter()
         .any(|m| m.kind == ChatKind::Tool && m.content.contains("退出码：0")));
 }
+
+#[tokio::test]
+async fn completion_cannot_skip_unanswered_or_newly_arrived_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("test.db")).await.unwrap();
+    let id = task(&store).await;
+    let first = store
+        .send_user_message(
+            id,
+            Uuid::new_v4(),
+            "Use the existing helper".into(),
+            vec![],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let reviewed = store.latest_user_message(id).await.unwrap();
+    assert!(!store.complete_task_after_chat(id, reviewed).await.unwrap());
+    store
+        .finish_delivery(first.id, AgentRole::GoalKeeper, None)
+        .await
+        .unwrap();
+    let late = store
+        .send_user_message(
+            id,
+            Uuid::new_v4(),
+            "Also verify cancellation".into(),
+            vec![AgentRole::Executor],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .finish_delivery(late.id, AgentRole::Executor, None)
+        .await
+        .unwrap();
+    assert!(!store.complete_task_after_chat(id, reviewed).await.unwrap());
+    assert_eq!(
+        store.get_task(id).await.unwrap().0.status,
+        TaskStatus::Running
+    );
+    let updated = store.latest_user_message(id).await.unwrap();
+    assert!(store.complete_task_after_chat(id, updated).await.unwrap());
+    assert_eq!(
+        store.get_task(id).await.unwrap().0.status,
+        TaskStatus::Succeeded
+    );
+}
+
+struct Reviewing {
+    entered: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+#[async_trait]
+impl LlmClient for Reviewing {
+    async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(LlmResponse {
+            text: json!({"passed":true,"reason":"reviewed actual file"}).to_string(),
+            usage: TokenUsage {
+                input_tokens: 7,
+                output_tokens: 3,
+            },
+        })
+    }
+}
+struct RevisingExecutor {
+    step: Mutex<usize>,
+}
+#[async_trait]
+impl LlmClient for RevisingExecutor {
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        let response = if req
+            .system
+            .as_ref()
+            .is_some_and(|s| s.contains("speaking directly"))
+        {
+            json!({"reply":"I will revise it","handoffs":[]})
+        } else {
+            let mut n = self.step.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                json!({"step":"edit","file":"result.txt","contents":"initial","intent":"write initial value"})
+            } else if *n == 3 {
+                assert!(req
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("late correction")));
+                json!({"step":"edit","file":"result.txt","contents":"corrected","intent":"apply late correction"})
+            } else {
+                json!({"step":"done","summary":"result.txt written"})
+            }
+        };
+        Ok(LlmResponse {
+            text: response.to_string(),
+            usage: TokenUsage {
+                input_tokens: 7,
+                output_tokens: 3,
+            },
+        })
+    }
+}
+#[tokio::test]
+async fn message_received_during_acceptance_changes_work_before_task_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let quality = Arc::new(Reviewing {
+        entered: entered.clone(),
+        resume: resume.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let role = |client: Arc<dyn LlmClient>| RoleClient {
+        client,
+        model: "mock".into(),
+    };
+    let runner = Arc::new(Orchestrator::new(
+        store.clone(),
+        OrchestratorConfig {
+            workspace: work.path().into(),
+            budget: Budget::default(),
+            context: ContextSettings::default(),
+            rule_config: RuleConfig::default(),
+            supervisor_every_n_steps: 100,
+            checkpoint_every_n_steps: 5,
+            max_revisions: None,
+            executor: role(Arc::new(RevisingExecutor {
+                step: Mutex::new(0),
+            })),
+            quality_gate: role(quality.clone()),
+            goal_keeper: role(capture(
+                json!({"level":"allow","rationale":"verified","confidence":0.9}),
+            )),
+            tech_director: role(capture(json!({"instruction":"unused"}))),
+            sandbox: SandboxConfig::local(work.path()),
+        },
+    ));
+    let id = runner
+        .prepare(
+            "Write a value".into(),
+            DefinitionOfDone {
+                criteria: vec!["result.txt exists".into()],
+                checks: vec!["test -f result.txt".into()],
+            },
+        )
+        .await
+        .unwrap();
+    let background = tokio::spawn(async move { runner.run_prepared(id).await });
+    entered.notified().await;
+    let message = store
+        .send_user_message(
+            id,
+            Uuid::new_v4(),
+            "Apply this late correction".into(),
+            vec![AgentRole::Executor],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    resume.notify_one();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), background)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.status, TaskStatus::Succeeded);
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("result.txt")).unwrap(),
+        "corrected"
+    );
+    assert_eq!(quality.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(
+        store
+            .chat_messages(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == message.id)
+            .unwrap()
+            .deliveries[0]
+            .status,
+        DeliveryStatus::Delivered
+    );
+}

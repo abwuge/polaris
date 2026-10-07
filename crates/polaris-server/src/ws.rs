@@ -793,7 +793,10 @@ async fn start_task(
     let pool = state.pool.clone();
     let global_tx = state.global_tx.clone();
 
+    let chat_pool = pool.clone();
     let join = tokio::spawn(async move {
+        let lock = chat_pool.chat_lock(task_id).await;
+        let _guard = lock.lock().await;
         match orchestrator.run_prepared(task_id).await {
             Ok(report) => {
                 info!(?report.status, "task finished {}", report.task_id);
