@@ -440,11 +440,6 @@ main {
   color: var(--muted);
   font-size: 12px;
 }
-.role-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
 .role-card {
   display: block;
   text-align: left;
@@ -467,41 +462,6 @@ main {
 }
 .role-card .status-dot {
   margin: 0;
-}
-.feedback .row-between select {
-  width: 150px;
-  margin: 0;
-  padding: 7px;
-}
-.decision {
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px solid var(--border);
-  font-size: 13px;
-}
-.decision p {
-  margin: 12px 0 0;
-}
-.timeline-item {
-  border-top: 1px solid var(--border);
-  padding: 16px 0;
-  margin: 0;
-}
-.timeline-item summary {
-  list-style: none;
-  display: grid;
-  grid-template-columns: 70px minmax(0, 1fr);
-  gap: 12px;
-}
-.timeline-item summary span {
-  font-size: 11px;
-  color: var(--accent);
-}
-.timeline-item summary p {
-  font-size: 13px;
-  color: var(--text-primary);
-  margin: 0;
-  overflow-wrap: anywhere;
 }
 .settings-layout {
   display: grid;
@@ -731,7 +691,6 @@ main {
   .page {
     padding: 18px;
   }
-  .role-grid,
   .field-grid {
     grid-template-columns: 1fr;
   }

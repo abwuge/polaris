@@ -11,7 +11,7 @@
   let channel = $state('all');
   const conversations = $derived([...new Set(session.messages.map(conversationKey).filter(key => key.includes(',')))]);
   const groupMessages = $derived(channel.startsWith('role:') ? session.messages.filter(m => inRole(m,channel.slice(5) as AgentRole)) : channel === 'all' ? session.messages : session.messages.filter(m => conversationKey(m) === channel || (m.reply_to && conversationKey(session.messages.find(p => p.id === m.reply_to) ?? m) === channel)));
-  function channelLabel(key: string) { if (key.startsWith('role:')) return `私聊 · ${roleLabel(key.slice(5))}`; const roles = key.split(',') as AgentRole[]; return roles.length === 4 ? '全体成员交流' : `协作 · ${roles.map(roleLabel).join('、')}`; }
+  function channelLabel(key: string) { if (key.startsWith('role:')) return `私聊 · ${roleLabel(key.slice(5))}`; const roles = key.split(',') as AgentRole[]; return roles.length === 4 ? '全体成员交流' : roles.length === 2 ? `角色私聊 · ${roles.map(roleLabel).join(' ↔ ')}` : `工作群 · ${roles.map(roleLabel).join('、')}`; }
 </script>
 <section class="card task-overview">
   <div class="row-between"><span class:running={session.status === 'running'} class="status-badge">{taskStatusLabel(session.status)}</span>{#if session.status === 'running'}<button onclick={() => session.send({ type: 'stop_task', task_id: session.selected! })}><Square size={13}/>停止</button>{/if}</div>
