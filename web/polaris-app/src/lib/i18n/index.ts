@@ -1,12 +1,7 @@
 export {
-  alertKindLabel,
   connectionDetailLabel,
-  connectionStateLabel,
-  deviationLabel,
-  eventKindLabel,
-  interventionLabel,
-  protocolLabel,
-  serverErrorLabel,
   taskStatusLabel,
-  zhCN
+  protocolLabel,
+  interventionLabel,
+  roleLabel,
 } from "./zh-CN";

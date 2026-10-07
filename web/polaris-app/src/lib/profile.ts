@@ -10,13 +10,13 @@ export interface ConnectionProfile {
   url: string;
   token: string;
   ws: string;
-  info: string;
   transport: TransportKind;
 }
 
 declare global {
   interface Window {
     __POLARIS_BOOTSTRAP__?: unknown;
+    __POLARIS_OPEN_EXTERNAL__?: (url: string) => void;
   }
 }
 
@@ -24,7 +24,9 @@ export function readProfiles(): ConnectionProfile[] {
   // Native custom-protocol pages cannot reliably persist cookies.
   const desktop = window.__POLARIS_BOOTSTRAP__;
   const saved = readWebProfiles();
-  return isProfile(desktop) ? [desktop, ...saved.filter((profile) => profile.id !== desktop.id)] : saved;
+  return isProfile(desktop)
+    ? [desktop, ...saved.filter((profile) => profile.id !== desktop.id)]
+    : saved;
 }
 
 function readWebProfiles(): ConnectionProfile[] {
@@ -43,7 +45,11 @@ function readWebProfiles(): ConnectionProfile[] {
 }
 
 export function writeProfiles(profiles: ConnectionProfile[]): void {
-  const value = encodeURIComponent(JSON.stringify(profiles));
+  const value = encodeURIComponent(
+    JSON.stringify(
+      profiles.filter((profile) => profile.id !== "desktop-local"),
+    ),
+  );
   const secure = location.protocol === "https:" ? "; Secure" : "";
   document.cookie = `${COOKIE}=${value}; path=/; max-age=${COOKIE_MAX_AGE}; SameSite=Lax${secure}`;
 }
@@ -58,7 +64,11 @@ export function removeProfile(id: string): void {
   writeProfiles(readProfiles().filter((item) => item.id !== id));
 }
 
-export function createProfile(label: string, url: string, token: string): ConnectionProfile {
+export function createProfile(
+  label: string,
+  url: string,
+  token: string,
+): ConnectionProfile {
   const endpoints = normalizeEndpoint(url);
   return {
     id: `p_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`,
@@ -66,34 +76,12 @@ export function createProfile(label: string, url: string, token: string): Connec
     url: url || endpoints.host,
     token,
     ws: endpoints.ws,
-    info: endpoints.info,
-    transport: endpoints.transport
+    transport: endpoints.transport,
   };
-}
-
-export async function probeProfile(profile: ConnectionProfile): Promise<void> {
-  if (!profile.info) {
-    return;
-  }
-  const ctrl = new AbortController();
-  const timer = window.setTimeout(() => ctrl.abort(), 8000);
-  try {
-    const response = await fetch(profile.info, { method: "GET", signal: ctrl.signal });
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
-    const json = (await response.json()) as { protocol?: string };
-    if (!json.protocol) {
-      throw new Error("not a polaris server");
-    }
-  } finally {
-    window.clearTimeout(timer);
-  }
 }
 
 function normalizeEndpoint(input: string): {
   host: string;
-  info: string;
   ws: string;
   transport: TransportKind;
 } {
@@ -101,32 +89,26 @@ function normalizeEndpoint(input: string): {
   if (!text) {
     return {
       host: "polaris.hxwu.top",
-      info: "",
       ws: DEFAULT_P2P_WS,
-      transport: "webrtc-direct"
+      transport: "webrtc-direct",
     };
   }
   if (!/^[a-z]+:\/\//i.test(text)) {
     text = `http://${text}`;
   }
   const url = new URL(text);
-  let httpProtocol: "http:" | "https:";
   let wsProtocol: "ws:" | "wss:";
   switch (url.protocol) {
     case "http:":
-      httpProtocol = "http:";
       wsProtocol = "ws:";
       break;
     case "https:":
-      httpProtocol = "https:";
       wsProtocol = "wss:";
       break;
     case "ws:":
-      httpProtocol = "http:";
       wsProtocol = "ws:";
       break;
     case "wss:":
-      httpProtocol = "https:";
       wsProtocol = "wss:";
       break;
     default:
@@ -138,17 +120,15 @@ function normalizeEndpoint(input: string): {
     const isSignalingRoot = url.pathname.endsWith("/p2p");
     return {
       host: url.host,
-      info: "",
       ws: `${wsProtocol}//${url.host}${url.pathname}${url.search}`,
-      transport: isSignalingRoot ? "webrtc-direct" : "websocket"
+      transport: isSignalingRoot ? "webrtc-direct" : "websocket",
     };
   }
 
   return {
     host: url.host,
-    info: `${httpProtocol}//${url.host}/info`,
     ws: `${wsProtocol}//${url.host}/ws`,
-    transport: "websocket"
+    transport: "websocket",
   };
 }
 
@@ -161,7 +141,6 @@ function isProfile(value: unknown): value is ConnectionProfile {
     typeof item.url === "string" &&
     typeof item.token === "string" &&
     typeof item.ws === "string" &&
-    typeof item.info === "string" &&
     (item.transport === "websocket" || item.transport === "webrtc-direct")
   );
 }

@@ -1,0 +1,315 @@
+import { PolarisClient } from "./protocol/client";
+import { readProfiles, type ConnectionProfile } from "./profile";
+import { connectionDetailLabel, taskStatusLabel } from "./i18n";
+import type {
+  AppSettings,
+  Command,
+  Decision,
+  Event,
+  MemorySnapshot,
+  ProgressView,
+  ProviderListItem,
+  ServerEvent,
+  TaskRow,
+} from "./protocol/generated";
+
+export type View = "tasks" | "memory" | "settings";
+export class Session {
+  view = $state<View>("tasks");
+  connection = $state<"idle" | "connecting" | "connected" | "failed">("idle");
+  connectionName = $state("");
+  detail = $state("");
+  error = $state("");
+  notice = $state("");
+  profiles = $state<ConnectionProfile[]>([]);
+  providers = $state<ProviderListItem[]>([]);
+  settings = $state<AppSettings | null>(null);
+  tasks = $state<TaskRow[]>([]);
+  selected = $state<string | null>(null);
+  status = $state("");
+  branch = $state("");
+  goal = $state("");
+  events = $state<Event[]>([]);
+  decisions = $state<Decision[]>([]);
+  progress = $state<ProgressView>({
+    steps: 0,
+    tokens_used: 0,
+    wall_clock_secs: 0,
+    pct_used: 0,
+  });
+  taskMemory = $state(true);
+  memory = $state<MemorySnapshot | null>(null);
+  loginPending = $state(false);
+  loginUrl = $state("");
+  client: PolarisClient | null = null;
+  #generation = 0;
+  #memoryId: string | null = null;
+  get connected(): boolean {
+    return this.connection === "connected";
+  }
+  get ready(): boolean {
+    if (!this.connected || !this.settings) return false;
+    const roles = [
+      this.settings.executor,
+      this.settings.goal_keeper,
+      this.settings.quality_gate,
+      this.settings.tech_director,
+    ];
+    const primaryId = roles.find((r) => r.profile_id)?.profile_id;
+    const primary = primaryId
+      ? this.providers.find((p) => p.profile.id === primaryId)
+      : this.providers[0];
+    return roles.every((r) => {
+      const p = r.profile_id
+        ? this.providers.find((p) => p.profile.id === r.profile_id)
+        : primary;
+      return Boolean(
+        p &&
+        (r.model_override || p.profile.default_model) &&
+        (p.profile.protocol !== "chat_gpt" || p.account?.plan_enabled),
+      );
+    });
+  }
+  async init(): Promise<void> {
+    this.profiles = readProfiles();
+    if (this.profiles[0]) await this.connect(this.profiles[0]);
+  }
+  async connect(profile: ConnectionProfile): Promise<void> {
+    const generation = ++this.#generation;
+    this.client?.close();
+    this.client = null;
+    this.settings = null;
+    this.providers = [];
+    this.tasks = [];
+    this.clearTask();
+    this.memory = null;
+    this.connection = "connecting";
+    this.connectionName = profile.label;
+    this.error = "";
+    try {
+      const client = await PolarisClient.connect({
+        url: profile.ws,
+        token: profile.token,
+        transport: profile.transport,
+        clientKind: window.__POLARIS_BOOTSTRAP__ ? "desktop_native" : "web",
+        onStatus: (_stage, detail) => {
+          if (generation === this.#generation)
+            this.detail = connectionDetailLabel(detail);
+        },
+        onEvent: (event) => {
+          if (generation === this.#generation) this.handle(event);
+        },
+        onClose: () => {
+          if (generation === this.#generation) {
+            this.connection = "failed";
+            this.error = "连接已断开，请在设置中重新连接。";
+          }
+        },
+      });
+      if (generation !== this.#generation) {
+        client.close();
+        return;
+      }
+      this.client = client;
+      this.connection = "connected";
+      this.detail = "";
+      for (const command of [
+        { type: "subscribe_alerts" },
+        { type: "list_tasks" },
+        { type: "list_providers" },
+        { type: "get_settings" },
+      ] as Command[])
+        this.send(command);
+    } catch (error) {
+      if (generation === this.#generation) {
+        this.connection = "failed";
+        this.fail(error);
+      }
+    }
+  }
+  close(): void {
+    ++this.#generation;
+    this.client?.close();
+  }
+  send(command: Command): void {
+    void this.request(command).catch((error) => this.fail(error));
+  }
+  async request(command: Command): Promise<ServerEvent> {
+    if (!this.client) throw new Error("请先连接 Polaris");
+    return this.client.request(command);
+  }
+  fail(error: unknown): void {
+    this.error = connectionDetailLabel(
+      error instanceof Error ? error.message : String(error),
+    );
+    this.notice = "";
+  }
+  async perform(
+    action: () => Promise<unknown>,
+    message = "",
+  ): Promise<boolean> {
+    this.error = "";
+    this.notice = "";
+    try {
+      await action();
+      this.notice = message;
+      return true;
+    } catch (error) {
+      this.fail(error);
+      return false;
+    }
+  }
+  clearTask(): void {
+    this.selected = null;
+    this.status = "";
+    this.branch = "";
+    this.goal = "";
+    this.events = [];
+    this.decisions = [];
+    this.progress = {
+      steps: 0,
+      tokens_used: 0,
+      wall_clock_secs: 0,
+      pct_used: 0,
+    };
+  }
+  openTask(id: string): void {
+    if (this.selected)
+      this.send({ type: "unsubscribe_task", task_id: this.selected });
+    this.clearTask();
+    this.selected = id;
+    this.send({ type: "subscribe_task", task_id: id, since_seq: null });
+    this.send({ type: "get_task_snapshot", task_id: id });
+  }
+  async refreshMemory(id?: string): Promise<void> {
+    this.#memoryId = id ?? null;
+    await this.request({
+      type: "get_memories",
+      workspace: null,
+      memory_id: this.#memoryId,
+    });
+  }
+  async saveSettings(settings: AppSettings): Promise<void> {
+    await this.request({ type: "save_settings", ...settings });
+  }
+  async login(providerId: string | null = null): Promise<void> {
+    await this.perform(async () => {
+      const result = await this.request({
+        type: "begin_chat_gpt_login",
+        provider_id: providerId,
+      });
+      if (result.type === "chat_gpt_login_started") {
+        this.loginPending = true;
+        this.loginUrl = result.url;
+        openExternal(result.url);
+      }
+    });
+  }
+  async cancelLogin(): Promise<void> {
+    await this.perform(async () => {
+      await this.request({ type: "cancel_chat_gpt_login" });
+      this.loginPending = false;
+      this.loginUrl = "";
+    });
+  }
+  handle(event: ServerEvent): void {
+    switch (event.type) {
+      case "hello_rejected":
+        this.connection = "failed";
+        this.fail(event.reason);
+        break;
+      case "err":
+        this.fail(event.message);
+        break;
+      case "task_list":
+        this.tasks = event.tasks;
+        break;
+      case "provider_list":
+        this.providers = event.providers;
+        break;
+      case "settings":
+        this.settings = event.settings;
+        break;
+      case "providers_changed":
+        this.send({ type: "list_providers" });
+        break;
+      case "settings_changed":
+        this.send({ type: "get_settings" });
+        break;
+      case "tasks_changed":
+        this.send({ type: "list_tasks" });
+        break;
+      case "task_started":
+        this.view = "tasks";
+        this.openTask(event.task_id);
+        this.send({ type: "list_tasks" });
+        break;
+      case "task_snapshot":
+        if (this.selected === event.task_id) {
+          this.events = event.recent_events;
+          this.decisions = event.decisions;
+          this.status = event.status;
+          this.branch = event.branch;
+          this.goal = event.goal_text;
+          this.progress = event.progress;
+          this.taskMemory = event.use_memory;
+        }
+        break;
+      case "task_event":
+        if (
+          this.selected === event.task_id &&
+          !this.events.some((e) => e.seq === event.event.seq)
+        )
+          this.events = [...this.events, event.event]
+            .sort((a, b) => a.seq - b.seq)
+            .slice(-500);
+        break;
+      case "task_decision":
+        if (this.selected === event.task_id)
+          this.decisions = [
+            ...this.decisions.filter((d) => d.id !== event.decision.id),
+            event.decision,
+          ];
+        break;
+      case "task_status_changed":
+        this.tasks = this.tasks.map((t) =>
+          t.id === event.task_id ? { ...t, status: event.status } : t,
+        );
+        if (this.selected === event.task_id) this.status = event.status;
+        break;
+      case "task_progress":
+        if (this.selected === event.task_id) this.progress = event.progress;
+        break;
+      case "memory_snapshot":
+        this.memory = event.snapshot;
+        break;
+      case "memory_changed":
+        if (this.view === "memory")
+          void this.refreshMemory(this.#memoryId ?? undefined).catch((e) =>
+            this.fail(e),
+          );
+        break;
+      case "chat_gpt_login_finished":
+        this.loginPending = false;
+        this.loginUrl = "";
+        if (event.error) this.fail(event.error);
+        else this.notice = "ChatGPT 已连接";
+        break;
+      case "chat_gpt_signed_out":
+        this.notice = event.revocation_confirmed
+          ? "已退出 ChatGPT"
+          : "已在本机退出；远程撤销未确认，可在 ChatGPT 设置中断开 Polaris。";
+        break;
+      case "alert":
+        if (event.kind === "task_completed") {
+          this.notice = `任务${taskStatusLabel((event.payload as { status: string }).status)}`;
+          this.send({ type: "list_tasks" });
+        }
+        break;
+    }
+  }
+}
+export function openExternal(url: string): void {
+  if (window.__POLARIS_OPEN_EXTERNAL__) window.__POLARIS_OPEN_EXTERNAL__(url);
+  else window.open(url, "_blank", "noopener,noreferrer");
+}

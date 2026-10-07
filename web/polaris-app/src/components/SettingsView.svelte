@@ -1,0 +1,318 @@
+<script lang="ts">
+  import { Plus, Check, ExternalLink } from "@lucide/svelte";
+  import type { Session } from "../lib/session.svelte";
+  import { openExternal } from "../lib/session.svelte";
+  import type { AppSettings, ModelOption } from "../lib/protocol/generated";
+  import ApiProviderEditor from "./ApiProviderEditor.svelte";
+  import RoleBinding from "./RoleBinding.svelte";
+  import MemorySettings from "./MemorySettings.svelte";
+  import ConnectionSettings from "./ConnectionSettings.svelte";
+  let { session }: { session: Session } = $props();
+  let tab = $state<"models" | "execution" | "memory" | "connection">("models");
+  let draft = $state<AppSettings | null>(null);
+  let selected = $state("");
+  let editing = $state(false);
+  let models = $state<ModelOption[]>([]);
+  let model = $state("");
+  let busy = $state(false);
+  const item = $derived(
+    session.providers.find((p) => p.profile.id === selected) ?? null,
+  );
+  $effect(() => {
+    if (!draft && session.settings)
+      draft = structuredClone($state.snapshot(session.settings));
+  });
+  async function choose(id: string): Promise<void> {
+    selected = id;
+    editing = true;
+    models = [];
+    model =
+      session.providers.find((p) => p.profile.id === id)?.profile
+        .default_model || "";
+    if (
+      session.providers.find((p) => p.profile.id === id)?.account?.plan_enabled
+    )
+      await session.perform(async () => {
+        const result = await session.request({
+          type: "list_provider_models",
+          provider_id: id,
+        });
+        if (result.type === "provider_models" && selected === id)
+          models = result.models;
+      });
+  }
+  async function save(): Promise<void> {
+    if (!draft) return;
+    busy = true;
+    await session.perform(
+      () => session.saveSettings($state.snapshot(draft!)),
+      "设置已保存",
+    );
+    busy = false;
+  }
+  async function remove(id: string): Promise<void> {
+    busy = true;
+    const ok = await session.perform(async () => {
+      await session.request({ type: "delete_provider", id });
+      await session.request({ type: "list_providers" });
+      await session.request({ type: "get_settings" });
+    }, "模型配置已移除");
+    if (ok) {
+      selected = "";
+      editing = false;
+      draft = structuredClone($state.snapshot(session.settings));
+    }
+    busy = false;
+  }
+  async function signOut(id: string): Promise<void> {
+    await session.perform(() =>
+      session.request({ type: "sign_out_chat_gpt", provider_id: id }),
+    );
+  }
+  async function saveModel(): Promise<void> {
+    if (!item) return;
+    busy = true;
+    await session.perform(
+      () =>
+        session.request({
+          type: "upsert_provider",
+          ...item.profile,
+          default_model: model,
+        }),
+      "模型已保存",
+    );
+    busy = false;
+  }
+</script>
+
+<div class="page settings-page">
+  <header class="page-header">
+    <div>
+      <span class="eyebrow">PREFERENCES</span>
+      <h1>设置</h1>
+    </div>
+  </header>
+  <div class="settings-layout">
+    <nav class="settings-nav" aria-label="设置分类">
+      <button class:active={tab === "models"} onclick={() => (tab = "models")}
+        >模型与账号</button
+      ><button
+        class:active={tab === "execution"}
+        onclick={() => (tab = "execution")}>执行</button
+      ><button class:active={tab === "memory"} onclick={() => (tab = "memory")}
+        >记忆</button
+      ><button
+        class:active={tab === "connection"}
+        onclick={() => (tab = "connection")}>连接</button
+      >
+    </nav>
+    <div class="settings-content">
+      {#if tab === "connection" || !session.connected}<ConnectionSettings
+          {session}
+        />
+      {:else if tab === "models"}
+        <section class="settings-section">
+          <h2>模型与账号</h2>
+          <div class="setup-options">
+            <button
+              class="chatgpt-button"
+              disabled={session.loginPending}
+              onclick={() => session.login()}>Continue with ChatGPT</button
+            ><button
+              onclick={() => {
+                selected = "";
+                editing = true;
+              }}><Plus size={16} />添加 API</button
+            >
+          </div>
+          {#if session.loginPending}<div class="login-status">
+              <p>在浏览器中完成 ChatGPT 授权</p>
+              <div class="button-row">
+                <button onclick={() => openExternal(session.loginUrl)}
+                  >打开登录页<ExternalLink size={14} /></button
+                ><button onclick={() => session.cancelLogin()}>取消登录</button>
+              </div>
+            </div>{/if}
+          <div class="provider-list">
+            {#each session.providers as p (p.profile.id)}<div
+                class="provider-item"
+                class:selected={selected === p.profile.id}
+              >
+                <button
+                  class="provider-select"
+                  onclick={() => choose(p.profile.id)}
+                  ><strong>{p.profile.name}</strong><small
+                    >{p.account
+                      ? p.account.plan_enabled
+                        ? "订阅已授权"
+                        : p.account.signed_in
+                          ? "订阅未授权"
+                          : "已退出"
+                      : p.profile.default_model}</small
+                  ></button
+                ><button
+                  class="text-button"
+                  disabled={busy}
+                  onclick={() => remove(p.profile.id)}>移除</button
+                >
+              </div>{/each}
+          </div>
+          {#if draft && session.providers.length}<label
+              >默认配置<select
+                bind:value={draft.executor.profile_id}
+                onchange={() => save()}
+                ><option value="">自动选择</option
+                >{#each session.providers as p}<option value={p.profile.id}
+                    >{p.profile.name}</option
+                  >{/each}</select
+              ></label
+            >{/if}
+        </section>
+        {#if editing}
+          {#if item?.profile.protocol === "chat_gpt"}<section
+              class="settings-section"
+            >
+              <h2>{item.profile.name}</h2>
+              <div class="button-row">
+                <button
+                  disabled={session.loginPending}
+                  onclick={() => session.login(item!.profile.id)}
+                  >{item.account?.plan_enabled
+                    ? "重新登录"
+                    : "登录并授权订阅"}</button
+                >{#if item.account?.signed_in}<button
+                    onclick={() => signOut(item!.profile.id)}>退出账号</button
+                  >{/if}<button
+                  onclick={() =>
+                    openExternal("https://chatgpt.com/settings/usage")}
+                  >用量与额度<ExternalLink size={14} /></button
+                >
+              </div>
+              {#if item.account?.plan_enabled}<label
+                  >模型<select bind:value={model}
+                    >{#if model && !models.some((m) => m.id === model)}<option
+                        value={model}>{model}</option
+                      >{/if}{#each models as m}<option value={m.id}
+                        >{m.name}</option
+                      >{/each}</select
+                  ></label
+                >
+                <div class="button-row">
+                  <button onclick={() => choose(item!.profile.id)}
+                    >刷新模型</button
+                  ><button
+                    class="primary"
+                    disabled={!model || busy}
+                    onclick={saveModel}>保存模型</button
+                  >
+                </div>{/if}
+            </section>
+          {:else}{#key selected}<ApiProviderEditor
+                {session}
+                {item}
+                onSaved={(id) => {
+                  selected = id;
+                }}
+              />{/key}{/if}
+        {/if}
+      {:else if draft}
+        {#if tab === "execution"}<section class="settings-section">
+            <h2>工作目录</h2>
+            <label
+              >默认工作目录<input
+                bind:value={draft.default_workspace}
+                placeholder="每次任务也可以指定"
+              /></label
+            >
+          </section>
+          <section class="settings-section">
+            <h2>角色模型</h2>
+            <RoleBinding
+              label="执行"
+              binding={draft.executor}
+              providers={session.providers}
+            /><RoleBinding
+              label="目标守护"
+              binding={draft.goal_keeper}
+              providers={session.providers}
+            /><RoleBinding
+              label="质检"
+              binding={draft.quality_gate}
+              providers={session.providers}
+            /><RoleBinding
+              label="技术指导"
+              binding={draft.tech_director}
+              providers={session.providers}
+            />
+          </section>
+          <section class="settings-section">
+            <h2>任务预算</h2>
+            <div class="field-grid">
+              <label
+                >最大步数<input
+                  type="number"
+                  min="1"
+                  bind:value={draft.default_max_steps}
+                /></label
+              ><label
+                >最大修订次数<input
+                  type="number"
+                  min="0"
+                  bind:value={draft.default_max_revisions}
+                /></label
+              ><label
+                >监管间隔（步）<input
+                  type="number"
+                  min="1"
+                  bind:value={draft.default_supervise_every}
+                /></label
+              ><label
+                >检查点间隔（步）<input
+                  type="number"
+                  min="1"
+                  bind:value={draft.default_checkpoint_every}
+                /></label
+              >
+            </div>
+          </section>
+          <section class="settings-section">
+            <h2>执行环境</h2>
+            <label
+              >环境<select bind:value={draft.sandbox.kind}
+                ><option value="local">本机</option><option value="docker"
+                  >Docker</option
+                ></select
+              ></label
+            >{#if draft.sandbox.kind === "docker"}<label
+                >镜像<input bind:value={draft.sandbox.docker_image} /></label
+              >
+              <div class="field-grid">
+                <label
+                  >内存（MB）<input
+                    type="number"
+                    min="128"
+                    bind:value={draft.sandbox.docker_memory_mb}
+                  /></label
+                ><label
+                  >CPU 核数<input
+                    type="number"
+                    min="0.1"
+                    step="0.1"
+                    bind:value={draft.sandbox.docker_cpus}
+                  /></label
+                >
+              </div>{/if}
+          </section>
+        {:else}<MemorySettings
+            bind:config={draft.memory}
+            providers={session.providers}
+          />{/if}
+        <div class="settings-save">
+          <button class="primary" disabled={busy} onclick={save}
+            ><Check size={16} />{busy ? "正在保存" : "保存设置"}</button
+          >
+        </div>
+      {:else}<p class="empty">正在载入设置…</p>{/if}
+    </div>
+  </div>
+</div>

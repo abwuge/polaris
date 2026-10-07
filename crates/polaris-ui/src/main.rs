@@ -38,7 +38,16 @@ fn main() -> Result<()> {
     let builder = WebViewBuilder::new()
         .with_initialization_script(profile)
         .with_custom_protocol("polaris".into(), |_id, request| asset_response(request))
-        .with_url("polaris://app/index.html?auto=1")
+        .with_ipc_handler(|request| {
+            if let Ok(url) = serde_json::from_str::<String>(request.body()) {
+                if url.starts_with("https://auth.openai.com/")
+                    || url.starts_with("https://chatgpt.com/settings/")
+                {
+                    let _ = open_browser(&url);
+                }
+            }
+        })
+        .with_url("polaris://app/index.html")
         .with_devtools(cfg!(debug_assertions));
 
     #[cfg(any(
@@ -127,7 +136,22 @@ fn desktop_profile_script(server: &ServerJson) -> String {
         "info": format!("http://{}:{}/info", server.host, server.port),
         "transport": "websocket",
     });
-    format!("window.__POLARIS_BOOTSTRAP__ = {profile};")
+    format!("window.__POLARIS_BOOTSTRAP__ = {profile}; window.__POLARIS_OPEN_EXTERNAL__ = url => window.ipc.postMessage(JSON.stringify(url));")
+}
+
+fn open_browser(url: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut cmd = std::process::Command::new("rundll32");
+        cmd.arg("url.dll,FileProtocolHandler");
+        cmd
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = std::process::Command::new("xdg-open");
+    command.arg(url).spawn().context("opening browser")?;
+    Ok(())
 }
 
 fn asset_response(request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {

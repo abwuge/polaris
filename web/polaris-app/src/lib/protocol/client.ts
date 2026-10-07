@@ -37,14 +37,20 @@ export class PolarisClient {
         ? await connectWebRtc(options)
         : await connectWebSocket(options);
 
-    client.send({
+    const hello = await client.request({
       type: "hello",
       token: options.token,
       client_id: crypto.randomUUID(),
       client_kind: options.clientKind,
-      protocol_version: PROTOCOL_VERSION
+      protocol_version: PROTOCOL_VERSION,
     });
 
+    if (hello.type !== "hello_accepted") {
+      client.close();
+      throw new Error(
+        hello.type === "hello_rejected" ? hello.reason : "认证响应无效",
+      );
+    }
     return client;
   }
 
@@ -53,14 +59,10 @@ export class PolarisClient {
     const frame: Frame<Command> = {
       seq,
       correlation: null,
-      payload: command
+      payload: command,
     };
     const text = JSON.stringify(frame);
-    if (this.#wire instanceof WebSocket) {
-      this.#wire.send(text);
-    } else {
-      this.#wire.send(text);
-    }
+    this.#wire.send(text);
     return seq;
   }
 
@@ -105,12 +107,21 @@ export class PolarisClient {
       this.#onEvent?.(frame.payload);
     };
     this.#wire.addEventListener("message", handleMessage as EventListener);
-    this.#wire.addEventListener("close", () => onClose?.("connection closed"));
+    this.#wire.addEventListener("close", () => {
+      for (const pending of this.#pending.values()) {
+        window.clearTimeout(pending.timer);
+        pending.reject(new Error("connection closed"));
+      }
+      this.#pending.clear();
+      onClose?.("connection closed");
+    });
     this.#wire.addEventListener("error", () => onClose?.("connection error"));
   }
 }
 
-async function connectWebSocket(options: ConnectOptions): Promise<PolarisClient> {
+async function connectWebSocket(
+  options: ConnectOptions,
+): Promise<PolarisClient> {
   options.onStatus?.("connecting", "opening websocket");
   const ws = new WebSocket(options.url);
   await waitForWebSocket(ws, "websocket");
@@ -127,7 +138,7 @@ async function connectWebRtc(options: ConnectOptions): Promise<PolarisClient> {
   options.onStatus?.("signaling-open", "signaling websocket open");
 
   const pc = new RTCPeerConnection({
-    iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+    iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
   });
   const dc = pc.createDataChannel("polaris");
 
@@ -142,8 +153,8 @@ async function connectWebRtc(options: ConnectOptions): Promise<PolarisClient> {
     signaling.send(
       JSON.stringify({
         type: "webrtc_candidate",
-        candidate: event.candidate.toJSON()
-      })
+        candidate: event.candidate.toJSON(),
+      }),
     );
   });
 
@@ -187,15 +198,15 @@ async function connectWebRtc(options: ConnectOptions): Promise<PolarisClient> {
       type: "webrtc_offer",
       session: options.token,
       secret: options.token,
-      sdp: offer.sdp
-    })
+      sdp: offer.sdp,
+    }),
   );
   options.onStatus?.("offer-sent", "sent WebRTC offer");
 
   const sdp = await raceWithTimeout(
     Promise.race([answer.promise, failure.promise]),
     20_000,
-    "webrtc answer timeout"
+    "webrtc answer timeout",
   );
   await pc.setRemoteDescription({ type: "answer", sdp });
 
@@ -282,12 +293,16 @@ function deferred<T>(): {
   return { promise, resolve, reject };
 }
 
-function raceWithTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+function raceWithTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  message: string,
+): Promise<T> {
   return Promise.race([
     promise,
     new Promise<T>((_, reject) => {
       window.setTimeout(() => reject(new Error(message)), ms);
-    })
+    }),
   ]);
 }
 
