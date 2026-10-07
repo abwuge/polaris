@@ -218,8 +218,10 @@ code {
   letter-spacing: -0.4px;
 }
 .brand-mark {
-  color: var(--accent);
-  display: flex;
+  display: block;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
 }
 .sidebar nav {
   display: grid;

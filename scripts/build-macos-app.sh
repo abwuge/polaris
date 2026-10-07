@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 APP_DIR="${1:-target/release/Polaris.app}"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 if [[ ! -x target/release/polaris-ui || ! -x target/release/polaris-server ]]; then
   echo "missing release binaries; run: cargo build -p polaris-server -p polaris-ui --release" >&2
@@ -14,10 +15,11 @@ if [[ ! -x target/release/polaris-ui || ! -x target/release/polaris-server ]]; t
 fi
 
 rm -rf "$APP_DIR"
-mkdir -p "$MACOS_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 install -m 755 target/release/polaris-ui "$MACOS_DIR/polaris-ui"
 install -m 755 target/release/polaris-server "$MACOS_DIR/polaris-server"
+install -m 644 assets/branding/polaris.icns "$RESOURCES_DIR/Polaris.icns"
 
 cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -32,6 +34,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
   <string>polaris-ui</string>
   <key>CFBundleIdentifier</key>
   <string>top.hxwu.polaris</string>
+  <key>CFBundleIconFile</key>
+  <string>Polaris.icns</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>

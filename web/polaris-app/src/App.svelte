@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import {
-    Sparkles,
     ListTodo,
     BrainCircuit,
     Settings,
@@ -36,7 +35,7 @@
 <div class="app-shell">
   <aside class="sidebar">
     <div class="brand">
-      <span class="brand-mark"><Sparkles size={22} /></span><strong
+      <img class="brand-mark" src="/polaris-icon.png" alt="" /><strong
         >Polaris</strong
       >
     </div>
