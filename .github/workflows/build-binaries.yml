@@ -42,6 +42,11 @@ jobs:
       - name: install rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: install node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: cache cargo
         uses: Swatinem/rust-cache@v2
 
@@ -65,8 +70,18 @@ jobs:
             xinput \
             pkg-config
 
+      - name: test workspace
+        run: cargo test --workspace --locked
+
+      - name: build web client
+        shell: bash
+        run: bash scripts/build-web.sh
+
       - name: build release binaries
         run: cargo build --release --locked --bin polaris-ui --bin polaris-server --bin polaris-p2p
+
+      - name: verify packaged runtime starts
+        run: target/release/polaris-server --help
 
       - name: package unix binaries
         if: runner.os != 'Windows'
@@ -81,7 +96,8 @@ jobs:
           Polaris release binaries
 
           polaris-ui starts the desktop app and launches polaris-server automatically when both binaries are in the same directory.
-          polaris-server runs the local runtime API.
+          polaris-server runs the local runtime API with statically linked ONNX Runtime. No separate ONNX installation is required.
+          The multilingual-e5-small model is verified and cached independently in the server data directory.
           polaris-p2p runs the rendezvous/sidecar utility.
           EOF
           tar -czf "dist/${{ matrix.archive }}" -C dist "polaris-${{ matrix.platform }}"
@@ -99,7 +115,8 @@ jobs:
           Polaris release binaries
 
           polaris-ui.exe starts the desktop app and launches polaris-server.exe automatically when both binaries are in the same directory.
-          polaris-server.exe runs the local runtime API.
+          polaris-server.exe runs the local runtime API with statically linked ONNX Runtime. No separate ONNX installation is required.
+          The multilingual-e5-small model is verified and cached independently in the server data directory.
           polaris-p2p.exe runs the rendezvous/sidecar utility.
           "@ | Set-Content -Path "$bundleDir/README.txt"
           Compress-Archive -Path $bundleDir -DestinationPath "dist/${{ matrix.archive }}" -Force
@@ -111,6 +128,15 @@ jobs:
           path: dist/${{ matrix.archive }}
           if-no-files-found: error
           retention-days: 14
+
+  msrv:
+    name: runtime Rust 1.88 compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+      - run: cargo check --locked -p polaris-runtime -p polaris-protocol
 
   release:
     name: attach tag release assets
