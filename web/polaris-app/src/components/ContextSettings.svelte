@@ -7,7 +7,7 @@
 <section class="settings-section">
   <h2>上下文压缩</h2>
   <label class="toggle"><input type="checkbox" bind:checked={config.enabled} />自动压缩执行历史</label>
-  <p class="muted">模型接口报告上下文已满时，将较早的执行历史整理成摘要后继续。当前目标、验收标准、补充方向和最近的步骤保留原文。</p>
+  <p class="muted">GPT 使用模型接口的远程压缩；其他模型将较早的执行历史整理成摘要。当前目标、验收标准、补充方向和最近的步骤保留原文。</p>
   {#if config.enabled}
     <details>
       <summary>高级设置</summary>

@@ -1,4 +1,4 @@
-use super::{chatgpt::ChatGptAuth, LlmClient, LlmError, LlmRequest, LlmResponse, Role, TokenUsage};
+use super::{chatgpt::ChatGptAuth, LlmClient, LlmError, LlmRequest, LlmResponse, TokenUsage};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -20,19 +20,22 @@ impl ChatGptClient {
 }
 #[async_trait]
 impl LlmClient for ChatGptClient {
+    async fn compact(&self, request: LlmRequest) -> Result<super::CompactResponse, LlmError> {
+        let token = self
+            .auth
+            .access_token(&self.provider_id)
+            .await
+            .map_err(|e| LlmError::Provider(e.to_string()))?;
+        super::remote_compaction::compact(&self.http, "https://api.openai.com/v1", &token, request)
+            .await
+    }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         let token = self
             .auth
             .access_token(&self.provider_id)
             .await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
-        let mut input = Vec::new();
-        if let Some(system) = request.system {
-            input.push(json!({"role":"developer", "content":system}));
-        }
-        for message in request.messages {
-            input.push(json!({"role": match message.role { Role::User=>"user", Role::Assistant=>"assistant" }, "content":message.content}));
-        }
+        let input = request.response_input();
         let mut body = json!({"model":request.model.0,"input":input,"store":false,"stream":true});
         if let Some(max) = request.max_tokens {
             body["max_output_tokens"] = max.into();

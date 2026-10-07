@@ -36,6 +36,7 @@ pub(crate) async fn ask<T: DeserializeOwned>(
 ) -> RoleResult<T> {
     let response = client
         .complete(LlmRequest {
+            context_items: vec![],
             model: model.clone(),
             system: Some(system.to_owned()),
             messages: vec![Message {

@@ -18,7 +18,7 @@
   let name = $state("API");
   let endpoint = $state("https://api.openai.com/v1");
   let model = $state("");
-  let protocol = $state<Protocol>("open_ai_cc");
+  let protocol = $state<Protocol>("open_ai");
   let key = $state("");
   let busy = $state(false);
   let initialized = false;
@@ -34,8 +34,8 @@
     }
   });
   const protocols: Protocol[] = [
-    "open_ai_cc",
     "open_ai",
+    "open_ai_cc",
     "anthropic",
     "gemini",
     "ollama",

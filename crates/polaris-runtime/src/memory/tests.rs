@@ -378,6 +378,7 @@ impl LlmClient for Capture {
 }
 fn request() -> LlmRequest {
     LlmRequest {
+        context_items: vec![],
         model: ModelId::new("mock"),
         system: Some("current user goal has priority".into()),
         messages: vec![Message {

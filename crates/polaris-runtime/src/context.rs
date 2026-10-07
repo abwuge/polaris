@@ -13,6 +13,7 @@ pub(crate) fn summarize<'a>(
     Box::pin(async move {
         let result = client
             .complete(LlmRequest {
+                context_items: vec![],
                 model: model.clone(),
                 system: Some(SUMMARY_SYSTEM.into()),
                 messages: vec![Message {

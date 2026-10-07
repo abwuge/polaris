@@ -93,6 +93,7 @@ async fn fixture_response(
 
 fn request() -> LlmRequest {
     LlmRequest {
+        context_items: vec![],
         model: ModelId::new("gpt-6-luna"),
         system: None,
         messages: vec![Message {
@@ -139,4 +140,118 @@ async fn http_failures_explain_recovery_without_exposing_response_bodies() {
         assert!(!error.contains("test-secret-in-response"));
         worker.await.unwrap();
     }
+}
+
+async fn exchange(
+    socket: &mut tokio::net::TcpStream,
+    path: &str,
+    content_type: &str,
+    status: &str,
+    body: &str,
+) -> serde_json::Value {
+    let mut request = Vec::new();
+    let boundary;
+    loop {
+        let mut bytes = [0; 4096];
+        let n = socket.read(&mut bytes).await.unwrap();
+        assert!(n > 0);
+        request.extend_from_slice(&bytes[..n]);
+        if let Some(index) = request.windows(4).position(|s| s == b"\r\n\r\n") {
+            boundary = index + 4;
+            break;
+        }
+    }
+    let headers = String::from_utf8_lossy(&request[..boundary]);
+    assert!(headers.starts_with(&format!("POST {path} ")));
+    let length: usize = headers
+        .lines()
+        .find_map(|line| {
+            line.to_lowercase()
+                .strip_prefix("content-length:")
+                .map(|size| size.trim().parse().unwrap())
+        })
+        .unwrap();
+    while request.len() < boundary + length {
+        let mut bytes = [0; 4096];
+        let n = socket.read(&mut bytes).await.unwrap();
+        assert!(n > 0);
+        request.extend_from_slice(&bytes[..n]);
+    }
+    let value = serde_json::from_slice(&request[boundary..boundary + length]).unwrap();
+    let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+    socket.write_all(response.as_bytes()).await.unwrap();
+    socket.shutdown().await.unwrap();
+    value
+}
+
+#[tokio::test]
+async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canonical_window() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let window = json!([
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"retained goal"}]},
+        {"type":"compaction","id":"cmp_1","encrypted_content":"opaque-state","extra":"preserve"},
+        {"type":"reasoning","id":"rs_1","encrypted_content":"opaque-reasoning"}
+    ]);
+    let expected = window.clone();
+    let worker = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let body = json!({"object":"response.compaction","output":window,"usage":{"input_tokens":45,"output_tokens":7}}).to_string();
+        let compact = exchange(
+            &mut socket,
+            "/v1/responses/compact",
+            "application/json",
+            "200 OK",
+            &body,
+        )
+        .await;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let body = format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"type":"response.output_text.delta","delta":"continued"}),
+            json!({"type":"response.completed","response":{"id":"continued","model":"gpt-6-luna","status":"completed","output":[],"usage":{"input_tokens":12,"output_tokens":3}}})
+        );
+        let continuation = exchange(
+            &mut socket,
+            "/v1/responses",
+            "text/event-stream",
+            "200 OK",
+            &body,
+        )
+        .await;
+        (compact, continuation)
+    });
+    let client = GenaiClient::from_profile_with_key(
+        &ProviderProfile {
+            id: "test".into(),
+            name: "test".into(),
+            protocol: Protocol::OpenAi,
+            endpoint: format!("http://{address}/v1"),
+            default_model: "gpt-6-luna".into(),
+        },
+        "fixture-key".into(),
+    )
+    .unwrap();
+    let mut input = request();
+    input.system = Some("trusted instructions".into());
+    input.context_items = vec![
+        json!({"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"}),
+        json!({"type":"function_call_output","call_id":"call_1","output":"observed"}),
+    ];
+    let compacted = client.compact(input).await.unwrap();
+    assert_eq!(compacted.output, expected.as_array().unwrap().clone());
+    assert_eq!(compacted.usage.total(), 52);
+    let mut next = request();
+    next.system = Some("current trusted instructions".into());
+    next.context_items = compacted.output;
+    let response = client.complete(next).await.unwrap();
+    assert_eq!(response.text, "continued");
+    let (compact, next) = worker.await.unwrap();
+    assert_eq!(compact["instructions"], "trusted instructions");
+    assert_eq!(compact["input"][0]["type"], "function_call");
+    assert_eq!(next["store"], false);
+    let actual = next["input"].as_array().unwrap();
+    assert_eq!(actual[0]["content"], "current trusted instructions");
+    assert_eq!(&actual[1..4], expected.as_array().unwrap().as_slice());
+    assert_eq!(actual[4]["content"], "Return JSON");
 }

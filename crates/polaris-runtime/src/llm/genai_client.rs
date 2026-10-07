@@ -20,6 +20,10 @@ use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUs
 
 pub struct GenaiClient {
     inner: Client,
+    protocol: Protocol,
+    endpoint: String,
+    key: String,
+    http: reqwest::Client,
 }
 
 impl GenaiClient {
@@ -75,7 +79,13 @@ impl GenaiClient {
             .with_service_target_resolver(resolver)
             .build();
 
-        Ok(Self { inner: client })
+        Ok(Self {
+            inner: client,
+            protocol: profile.protocol,
+            endpoint: endpoint_owned.unwrap_or_else(|| "https://api.openai.com/v1/".into()),
+            key,
+            http: reqwest::Client::new(),
+        })
     }
 }
 
@@ -98,7 +108,25 @@ pub(crate) fn adapter_for(p: Protocol) -> Result<AdapterKind, LlmError> {
 
 #[async_trait]
 impl LlmClient for GenaiClient {
+    async fn compact(&self, request: LlmRequest) -> Result<super::CompactResponse, LlmError> {
+        if self.protocol != Protocol::OpenAi {
+            return Err(LlmError::Provider(
+                "GPT 远程压缩需要 OpenAI Responses 协议；请修改模型设置".into(),
+            ));
+        }
+        super::remote_compaction::compact(&self.http, &self.endpoint, &self.key, request).await
+    }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+        let raw_input = if request.context_items.is_empty() {
+            None
+        } else {
+            if self.protocol != Protocol::OpenAi {
+                return Err(LlmError::Provider(
+                    "加密压缩上下文需要 Responses 协议".into(),
+                ));
+            }
+            Some(request.response_input())
+        };
         let messages: Vec<ChatMessage> =
             request.messages.into_iter().map(message_to_genai).collect();
 
@@ -108,6 +136,9 @@ impl LlmClient for GenaiClient {
         }
 
         let mut options = ChatOptions::default().with_capture_usage(true);
+        if let Some(input) = raw_input {
+            options = options.with_extra_body(serde_json::json!({"input":input,"store":false}));
+        }
         if let Some(temp) = request.temperature {
             options = options.with_temperature(temp as f64);
         }

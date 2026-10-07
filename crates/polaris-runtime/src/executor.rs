@@ -72,10 +72,11 @@ pub struct Executor {
     /// Token usage accumulated since `take_usage` was last called.
     pending_usage: TokenUsage,
     context: polaris_core::ContextSettings,
-    summary_client: Arc<dyn LlmClient>,
+    context_client: Arc<dyn LlmClient>,
     working_summary: String,
     archived_steps: usize,
     context_changed: bool,
+    compacted_items: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,7 +95,7 @@ impl Executor {
         dod: Vec<String>,
     ) -> Self {
         Self {
-            summary_client: client.clone(),
+            context_client: client.clone(),
             client,
             model,
             sandbox,
@@ -107,6 +108,7 @@ impl Executor {
             working_summary: String::new(),
             archived_steps: 0,
             context_changed: false,
+            compacted_items: vec![],
         }
     }
 
@@ -116,7 +118,7 @@ impl Executor {
         client: Arc<dyn LlmClient>,
     ) -> Self {
         self.context = settings;
-        self.summary_client = client;
+        self.context_client = client;
         self
     }
 
@@ -147,16 +149,64 @@ impl Executor {
             return Ok(false);
         }
         let source = self.history_text(end);
-        let summary = crate::context::summarize(
-            self.summary_client.as_ref(),
-            &self.model,
-            &source,
-            &mut self.pending_usage,
-        )
-        .await?;
-        // Mutate only after a successful, shorter summary. Tool evidence is stored
+        if self.model.is_gpt() {
+            let mut input = self.compacted_items.clone();
+            for (i, h) in self.history.iter().take(end).enumerate() {
+                let step = serde_json::to_string(&h.step).unwrap_or_default();
+                let name = match &h.step {
+                    ExecutorStep::Read { .. } => Some("polaris_read"),
+                    ExecutorStep::Edit { .. } => Some("polaris_edit"),
+                    ExecutorStep::Run { .. } => Some("polaris_run"),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    let call_id = format!("polaris_step_{}", self.archived_steps + i + 1);
+                    input.push(serde_json::json!({"type":"function_call","call_id":call_id,"name":name,"arguments":step}));
+                    input.push(serde_json::json!({"type":"function_call_output","call_id":call_id,"output":h.observation}));
+                } else {
+                    input.push(serde_json::json!({"role":"assistant","content":step}));
+                }
+            }
+            let response = self
+                .context_client
+                .compact(LlmRequest {
+                    context_items: input,
+                    model: self.model.clone(),
+                    system: Some(EXECUTOR_SYSTEM.into()),
+                    messages: vec![Message {
+                        role: Role::User,
+                        content: format!(
+                            "Current goal: {}\nAcceptance criteria: {}",
+                            self.goal_text,
+                            serde_json::to_string(&self.dod).unwrap_or_default()
+                        ),
+                    }],
+                    temperature: None,
+                    max_tokens: None,
+                })
+                .await?;
+            self.pending_usage.input_tokens = self
+                .pending_usage
+                .input_tokens
+                .saturating_add(response.usage.input_tokens);
+            self.pending_usage.output_tokens = self
+                .pending_usage
+                .output_tokens
+                .saturating_add(response.usage.output_tokens);
+            // The complete returned window is canonical, including retained items.
+            self.compacted_items = response.output;
+        } else {
+            let summary = crate::context::summarize(
+                self.context_client.as_ref(),
+                &self.model,
+                &source,
+                &mut self.pending_usage,
+            )
+            .await?;
+            self.working_summary = summary;
+        }
+        // Replace active history only after successful compaction. Tool evidence is stored
         // separately by the orchestrator; compaction changes only this prompt history.
-        self.working_summary = summary;
         self.history.drain(..end);
         self.archived_steps += end;
         self.context_changed = true;
@@ -184,15 +234,17 @@ impl Executor {
     /// - `None` — no work to do (e.g. Done was reached on a previous step
     ///   and the caller hasn't picked it up yet)
     pub async fn step(&mut self) -> Result<String> {
+        let mut compacted_this_step = false;
         if self.context.enabled
             && self.context.trigger_bytes.is_some_and(|threshold| {
                 self.history_text(self.history.len()).len() as u64 >= threshold
             })
         {
-            self.compact_history().await?;
+            compacted_this_step = self.compact_history().await?;
         }
         let response = loop {
             let request = LlmRequest {
+                context_items: self.compacted_items.clone(),
                 model: self.model.clone(),
                 system: Some(EXECUTOR_SYSTEM.to_string()),
                 messages: vec![Message {
@@ -205,9 +257,13 @@ impl Executor {
             match self.client.complete(request).await {
                 Ok(response) => break response,
                 Err(LlmError::ContextLength) if self.context.enabled => {
+                    if self.model.is_gpt() && compacted_this_step {
+                        return Err(LlmError::ContextLength.into());
+                    }
                     if !self.compact_history().await? {
                         return Err(LlmError::ContextLength.into());
                     }
+                    compacted_this_step = true;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -467,6 +523,85 @@ mod tests {
             },
         })
     }
+    struct Remote {
+        requests: Mutex<Vec<LlmRequest>>,
+        compactions: Mutex<Vec<LlmRequest>>,
+        reject: bool,
+    }
+    #[async_trait::async_trait]
+    impl LlmClient for Remote {
+        async fn complete(
+            &self,
+            request: LlmRequest,
+        ) -> std::result::Result<crate::llm::LlmResponse, LlmError> {
+            self.requests.lock().unwrap().push(request);
+            if self.requests.lock().unwrap().len() == 1 {
+                return Err(LlmError::ContextLength);
+            }
+            response(r#"{"step":"done","summary":"proposal"}"#, 11)
+        }
+        async fn compact(
+            &self,
+            request: LlmRequest,
+        ) -> std::result::Result<crate::llm::CompactResponse, LlmError> {
+            self.compactions.lock().unwrap().push(request);
+            if self.reject {
+                return Err(LlmError::Provider("compact unsupported".into()));
+            }
+            Ok(crate::llm::CompactResponse {
+                output: vec![
+                    serde_json::json!({"type":"message","role":"user","content":"retained input"}),
+                    serde_json::json!({"type":"compaction","encrypted_content":"opaque","unknown_field":"keep"}),
+                ],
+                usage: TokenUsage {
+                    input_tokens: 40,
+                    output_tokens: 5,
+                },
+            })
+        }
+    }
+    #[tokio::test]
+    async fn gpt_uses_remote_compaction_preserves_full_output_and_does_not_fall_back() {
+        let temp = tempfile::tempdir().unwrap();
+        for reject in [false, true] {
+            let remote = Arc::new(Remote {
+                requests: Mutex::new(vec![]),
+                compactions: Mutex::new(vec![]),
+                reject,
+            });
+            let mut executor = executor(remote.clone(), temp.path())
+                .with_context(Default::default(), remote.clone());
+            executor.model = ModelId::from("gpt-6.1-sol");
+            let result = executor.step().await;
+            let compactions = remote.compactions.lock().unwrap();
+            assert_eq!(compactions.len(), 1);
+            assert_eq!(compactions[0].context_items[0]["type"], "function_call");
+            assert_eq!(
+                compactions[0].context_items[1]["type"],
+                "function_call_output"
+            );
+            assert!(compactions[0].context_items[1]["output"]
+                .as_str()
+                .unwrap()
+                .contains("末尾关键证据0"));
+            if reject {
+                assert!(result.is_err());
+                assert_eq!(executor.history.len(), 3);
+                assert!(executor.compacted_items.is_empty());
+                assert_eq!(remote.requests.lock().unwrap().len(), 1);
+            } else {
+                result.unwrap();
+                assert_eq!(executor.take_usage().total(), 59);
+                let requests = remote.requests.lock().unwrap();
+                assert_eq!(requests[1].context_items.len(), 2);
+                assert_eq!(requests[1].context_items[1]["unknown_field"], "keep");
+                assert!(requests[1].messages[0].content.contains("末尾关键证据2"));
+                assert!(requests[1].messages[0].content.contains("保留用户补充"));
+                assert!(executor.working_summary.is_empty());
+            }
+        }
+    }
+
     fn executor(client: Arc<dyn LlmClient>, root: &std::path::Path) -> Executor {
         let mut executor = Executor::new(
             client,

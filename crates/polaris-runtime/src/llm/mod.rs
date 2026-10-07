@@ -9,6 +9,7 @@ pub mod chatgpt;
 pub mod chatgpt_client;
 pub mod genai_client;
 pub mod models;
+pub mod remote_compaction;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,15 @@ impl ModelId {
     pub fn new(s: impl Into<String>) -> Self {
         Self(s.into())
     }
+
+    pub fn is_gpt(&self) -> bool {
+        self.0
+            .rsplit('/')
+            .next()
+            .unwrap_or(&self.0)
+            .to_ascii_lowercase()
+            .starts_with("gpt-")
+    }
 }
 
 impl From<&str> for ModelId {
@@ -59,11 +69,29 @@ impl From<&str> for ModelId {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmRequest {
+    pub context_items: Vec<serde_json::Value>,
     pub model: ModelId,
     pub system: Option<String>,
     pub messages: Vec<Message>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+}
+
+impl LlmRequest {
+    pub(crate) fn response_input(&self) -> Vec<serde_json::Value> {
+        let mut input = Vec::new();
+        if let Some(system) = &self.system {
+            input.push(serde_json::json!({"role":"developer", "content":system}));
+        }
+        input.extend(self.context_items.iter().cloned());
+        input.extend(self.messages.iter().map(|m| serde_json::json!({"role":match m.role { Role::User=>"user", Role::Assistant=>"assistant" }, "content":m.content})));
+        input
+    }
+}
+
+pub struct CompactResponse {
+    pub output: Vec<serde_json::Value>,
+    pub usage: TokenUsage,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,4 +130,7 @@ impl TokenUsage {
 #[async_trait]
 pub trait LlmClient: Send + Sync {
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError>;
+    async fn compact(&self, _request: LlmRequest) -> Result<CompactResponse, LlmError> {
+        Err(LlmError::Provider("GPT 远程压缩需要 Responses 接口；请在模型设置中选择 OpenAI Responses，并确认网关支持 /responses/compact".into()))
+    }
 }
