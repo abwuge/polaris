@@ -115,7 +115,6 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding {bind}"))?;
     let local = listener.local_addr()?;
-    let p2p_target = p2p::local_ws_target(local);
     let p2p_url = if args.no_p2p {
         None
     } else {
@@ -175,7 +174,6 @@ async fn main() -> Result<()> {
             p2p_url,
             token.clone(),
             token.clone(),
-            p2p_target,
             state.clone(),
         ));
     }
@@ -202,7 +200,7 @@ async fn main() -> Result<()> {
     //   GET  /health           — liveness probe
     //   GET  /info             — server_id / version / protocol_version
     //                            (used by the web client to validate its
-    //                            saved profile + protocol compat)
+    //                            saved profile + protocol validation)
     //   GET  /ws               — WebSocket upgrade (auth via Hello frame)
     //
     // CORS is permissive on the HTTP routes so the web client, hosted on
@@ -446,32 +444,9 @@ fn load_or_create_device_token(home: &PathBuf) -> Result<String> {
         return Ok(token);
     }
 
-    if let Some(token) = read_legacy_server_token(home)? {
-        write_private_text_file(&path, &format!("{token}\n"))?;
-        return Ok(token);
-    }
-
     let token = generate_token();
     write_private_text_file(&path, &format!("{token}\n"))?;
     Ok(token)
-}
-
-fn read_legacy_server_token(home: &PathBuf) -> Result<Option<String>> {
-    let path = paths::server_json_path(home);
-    if !path.exists() {
-        return Ok(None);
-    }
-
-    let raw =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-    let Some(token) = value.get("token").and_then(|x| x.as_str()) else {
-        return Ok(None);
-    };
-    let token = token.to_string();
-    validate_token(&token).with_context(|| format!("invalid token in {}", path.display()))?;
-    Ok(Some(token))
 }
 
 fn validate_token(token: &str) -> Result<()> {
@@ -619,26 +594,6 @@ mod tests {
         std::fs::write(paths::device_token_path(&home), "not-a-token")?;
 
         assert!(load_or_create_device_token(&home).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn migrates_legacy_server_json_token() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let home = dir.path().to_path_buf();
-        let token = generate_token();
-        std::fs::write(
-            paths::server_json_path(&home),
-            serde_json::json!({ "token": token }).to_string(),
-        )?;
-
-        let migrated = load_or_create_device_token(&home)?;
-
-        assert_eq!(migrated, token);
-        assert_eq!(
-            std::fs::read_to_string(paths::device_token_path(&home))?.trim(),
-            token
-        );
         Ok(())
     }
 }

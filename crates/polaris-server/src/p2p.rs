@@ -1,4 +1,3 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,9 +35,6 @@ enum Control {
     ServerRegistered {
         session: String,
     },
-    IncomingTunnel {
-        tunnel_id: u64,
-    },
     #[serde(rename = "incoming_webrtc")]
     IncomingWebRtc {
         session: String,
@@ -68,18 +64,6 @@ enum Control {
     },
 }
 
-pub fn local_ws_target(addr: SocketAddr) -> SocketAddr {
-    match addr.ip() {
-        IpAddr::V4(ip) if ip == Ipv4Addr::UNSPECIFIED => {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
-        }
-        IpAddr::V6(ip) if ip == Ipv6Addr::UNSPECIFIED => {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
-        }
-        _ => addr,
-    }
-}
-
 pub fn normalize_rendezvous_url(input: &str) -> String {
     let url = if input.starts_with("ws://") || input.starts_with("wss://") {
         input.to_string()
@@ -106,13 +90,12 @@ pub async fn run_server_registration(
     rendezvous: String,
     session: String,
     secret: String,
-    target: SocketAddr,
     state: AppState,
 ) {
     install_rustls_provider();
     let rendezvous = normalize_rendezvous_url(&rendezvous);
     loop {
-        match server_control_loop(&rendezvous, &session, &secret, target, state.clone()).await {
+        match server_control_loop(&rendezvous, &session, &secret, state.clone()).await {
             Ok(()) => warn!("p2p registration ended; reconnecting"),
             Err(e) => warn!("p2p registration failed: {e:#}; reconnecting"),
         }
@@ -124,7 +107,6 @@ async fn server_control_loop(
     rendezvous: &str,
     session: &str,
     secret: &str,
-    _target: SocketAddr,
     state: AppState,
 ) -> Result<()> {
     let mut ws = connect_rendezvous(rendezvous).await?;
@@ -148,9 +130,6 @@ async fn server_control_loop(
     while let Some(msg) = ws.next().await {
         match msg? {
             Message::Text(text) => match serde_json::from_str::<Control>(&text)? {
-                Control::IncomingTunnel { tunnel_id } => {
-                    warn!("ignoring legacy p2p relay tunnel {tunnel_id}");
-                }
                 Control::IncomingWebRtc {
                     session,
                     signal_id,

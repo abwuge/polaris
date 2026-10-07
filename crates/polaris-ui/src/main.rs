@@ -188,7 +188,7 @@ fn read_server_json(path: &PathBuf) -> Result<ServerJson> {
         host: value
             .get("host")
             .and_then(|x| x.as_str())
-            .unwrap_or("127.0.0.1")
+            .ok_or_else(|| anyhow::anyhow!("server.json: host missing"))?
             .to_string(),
         port: value
             .get("port")

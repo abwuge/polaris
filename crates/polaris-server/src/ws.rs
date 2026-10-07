@@ -152,9 +152,15 @@ pub async fn handle_text_connection(
                         break;
                     }
                     if protocol_version != PROTOCOL_VERSION {
-                        warn!(
-                            "client protocol version mismatch: got {protocol_version}, expected {PROTOCOL_VERSION}"
-                        );
+                        let _ = out_tx.send((
+                            Some(correlation),
+                            ServerEvent::HelloRejected {
+                                reason: format!(
+                                    "protocol version mismatch: expected {PROTOCOL_VERSION}"
+                                ),
+                            },
+                        ));
+                        break;
                     }
                     info!("client authed: kind={:?}", client_kind);
                     authed = true;
@@ -811,6 +817,38 @@ mod memory_protocol_tests {
             }
         }
     }
+    #[tokio::test]
+    async fn rejects_a_different_protocol_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        let memory = polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into());
+        let (global_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store,
+            memory,
+            pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            global_tx,
+            token: "test-token".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+        let (tx, receiver) = mpsc::unbounded_channel();
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(handle_text_connection(
+            receiver,
+            out,
+            state,
+            "protocol-test",
+        ));
+        assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
+            token: "test-token".into(),
+            client_id: Uuid::new_v4(),
+            client_kind: polaris_protocol::ClientKind::Web,
+            protocol_version: "0.3".into(),
+        }).await, ServerEvent::HelloRejected { reason } if reason.contains("protocol version mismatch")));
+        handle.await.unwrap();
+    }
+
     #[tokio::test]
     async fn authenticated_memory_edits_restore_and_reject_stale_versions() {
         let dir = tempfile::tempdir().unwrap();

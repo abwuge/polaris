@@ -98,7 +98,7 @@ jobs:
           polaris-ui starts the desktop app and launches polaris-server automatically when both binaries are in the same directory.
           polaris-server runs the local runtime API with statically linked ONNX Runtime. No separate ONNX installation is required.
           The multilingual-e5-small model is verified and cached independently in the server data directory.
-          polaris-p2p runs the rendezvous/sidecar utility.
+          polaris-p2p runs the WebRTC signaling rendezvous.
           EOF
           tar -czf "dist/${{ matrix.archive }}" -C dist "polaris-${{ matrix.platform }}"
 
@@ -117,7 +117,7 @@ jobs:
           polaris-ui.exe starts the desktop app and launches polaris-server.exe automatically when both binaries are in the same directory.
           polaris-server.exe runs the local runtime API with statically linked ONNX Runtime. No separate ONNX installation is required.
           The multilingual-e5-small model is verified and cached independently in the server data directory.
-          polaris-p2p.exe runs the rendezvous/sidecar utility.
+          polaris-p2p.exe runs the WebRTC signaling rendezvous.
           "@ | Set-Content -Path "$bundleDir/README.txt"
           Compress-Archive -Path $bundleDir -DestinationPath "dist/${{ matrix.archive }}" -Force
 
