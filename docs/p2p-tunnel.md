@@ -19,7 +19,7 @@ wss://polaris.hxwu.top/p2p
 ```
 
 as a signaling endpoint when the URL field is left empty. The token entered in
-the login form identifies the registered server and also authenticates the
+Settings → Connection identifies the registered server and also authenticates the
 Polaris protocol after the DataChannel opens.
 
 Data path:

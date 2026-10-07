@@ -1,0 +1,40 @@
+# Polaris
+
+Polaris 围绕任务目标执行代码修改，由执行、目标守护、质检和技术指导四个角色协作。验收依据实际代码差异和检查结果，跨任务经验由自主记忆系统维护。
+
+## 开始使用
+
+打开 `Polaris.app`，桌面端自动启动并连接本机服务。
+
+1. 在 **设置 → 模型与账号** 中添加 API 地址、密钥和模型，或选择 **Continue with ChatGPT** 完成订阅授权。
+2. 在任务页输入目标和工作目录，点击 **开始任务**。文字验收标准和检查命令可按任务补充。
+3. 在任务活动中查看执行结果、检查和角色决策；需要调整方向时发送反馈。
+
+配置一个模型即可运行四个角色。角色模型、预算、执行环境、记忆策略和连接都集中在设置中。记忆自主维护，用户可查看、编辑、撤销、锁定或关闭本任务记忆。
+
+ChatGPT 接入采用官方 Sign in with ChatGPT 的开源及本机应用流程。登录必须在运行 Polaris 服务的电脑上完成。账号身份与订阅推理授权分别处理，模型和额度以账号实际授权为准。流程、文档来源及验证范围见 [ChatGPT 登录](docs/chatgpt-sign-in.md)。
+
+## 构建桌面应用
+
+开发环境需要 Rust 1.88+ 和 Node.js。macOS：
+
+```sh
+./scripts/build-web.sh
+cargo build --release --locked --bin polaris-ui --bin polaris-server --bin polaris-p2p
+./scripts/build-macos-app.sh
+open -n target/release/Polaris.app
+```
+
+`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.5，客户端与服务端一起更新。
+
+数据默认位于 `~/.polaris`。API 密钥和 OAuth 凭据保存在该目录的私有 `credentials` 文件中，不使用系统钥匙串。
+
+```sh
+cargo test --workspace --locked
+npm run --prefix web/polaris-app check
+```
+
+- [角色执行与配置](docs/company-roles.md)
+- [自主记忆系统](docs/memory-system.md)
+- [远程连接](docs/p2p-tunnel.md)
+- [静态网页发布](docs/cloudflare-pages.md)
