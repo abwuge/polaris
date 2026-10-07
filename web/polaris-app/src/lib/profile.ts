@@ -158,8 +158,10 @@ function isProfile(value: unknown): value is ConnectionProfile {
   return (
     typeof item.id === "string" &&
     typeof item.label === "string" &&
+    typeof item.url === "string" &&
     typeof item.token === "string" &&
     typeof item.ws === "string" &&
+    typeof item.info === "string" &&
     (item.transport === "websocket" || item.transport === "webrtc-direct")
   );
 }

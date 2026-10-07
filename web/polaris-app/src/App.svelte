@@ -458,7 +458,6 @@
       view = "company";
     }
     try {
-      await ensureRunnableSettings();
       await request({
         type: "start_task",
         goal: nextGoal,
@@ -741,38 +740,6 @@
       providers[0]?.profile.id ??
       "";
     return ensureAssistantSettings(current, fallback);
-  }
-
-  async function ensureRunnableSettings(): Promise<void> {
-    let currentProviders = providers;
-    let currentSettings = settings;
-    try {
-      const providerEvent = await request({ type: "list_providers" });
-      if (providerEvent.type === "provider_list") {
-        currentProviders = providerEvent.providers;
-        providers = currentProviders;
-      }
-      const settingsEvent = await request({ type: "get_settings" });
-      if (settingsEvent.type === "settings") {
-        currentSettings = settingsEvent.settings;
-        settings = currentSettings;
-      }
-    } catch {
-      // If an older connection cannot answer a refresh fast enough, continue with the latest local cache.
-    }
-
-    const next = runnableSettings(currentSettings, currentProviders);
-    settings = next;
-    await request({ type: "save_settings", ...next });
-  }
-
-  function runnableSettings(current: AppSettings, items: ProviderListItem[]): AppSettings {
-    const ids = new Set(items.map((item) => item.profile.id));
-    const fallback =
-      [current.executor.profile_id, current.goal_keeper.profile_id, current.quality_gate.profile_id, current.tech_director.profile_id].find((id) => ids.has(id)) ??
-      items[0]?.profile.id ??
-      "";
-    return fallback ? settingsWithProvider(current, fallback, ids) : current;
   }
 
   function settingsWithProvider(current: AppSettings, providerId: string, ids: Set<string>): AppSettings {
