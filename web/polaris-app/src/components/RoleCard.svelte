@@ -43,6 +43,6 @@
           failed: "失败",
           interrupted: "已中止",
         } as Record<string, string>
-      )[signal.status]} · {signal.input_tokens + signal.output_tokens} tokens</span
+      )[signal.status]}</span
     >{/if}
 </button>
