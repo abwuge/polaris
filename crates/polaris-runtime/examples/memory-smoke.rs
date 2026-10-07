@@ -44,9 +44,8 @@ async fn smoke() -> anyhow::Result<()> {
     settings.memory.enabled = true;
     settings.memory.maintenance_paused = false;
     settings.memory.embedding.backend = "disabled".into();
-    settings.memory.reflection_max_tokens = 2000;
-    settings.memory.reflection_budget_tokens = 12000;
-    settings.memory.reflection_daily_tokens = 24000;
+    settings.memory.reflection_max_tokens = Some(2000);
+    settings.memory.reflection_daily_tokens = Some(24000);
     store.save_app_settings(&settings).await?;
     let service = MemoryService::new(store.clone(), temp.path().into());
     let task = create_task(&store, temp.path().to_str().unwrap(), TaskStatus::Succeeded).await?;

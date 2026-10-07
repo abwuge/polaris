@@ -200,6 +200,16 @@ impl Store {
         if !matches!(s.sandbox.kind.as_str(), "local" | "docker") {
             return Err(StoreError::Invalid("执行环境必须为本机或 Docker".into()));
         }
+        if s.memory.reflection_max_tokens == Some(0) || s.memory.reflection_timeout_secs == 0 {
+            return Err(StoreError::Invalid("反思输出上限和超时必须大于 0".into()));
+        }
+        if s.memory.reflection_daily_tokens.is_some_and(|max| max > 0)
+            && s.memory.reflection_max_tokens.is_none()
+        {
+            return Err(StoreError::Invalid(
+                "设置每日反思限额时，请同时填写单次输出上限，用于请求失败时预留用量".into(),
+            ));
+        }
         if !matches!(
             s.memory.embedding.backend.as_str(),
             "local" | "remote" | "disabled"
@@ -378,6 +388,12 @@ mod settings_tests {
         assert!(store.save_app_settings(&invalid).await.is_err());
         invalid = defaults.clone();
         invalid.sandbox.kind = "unknown".into();
+        assert!(store.save_app_settings(&invalid).await.is_err());
+        invalid = defaults.clone();
+        invalid.memory.reflection_daily_tokens = Some(1000);
+        assert!(store.save_app_settings(&invalid).await.is_err());
+        invalid = defaults.clone();
+        invalid.context.keep_recent_steps = 0;
         assert!(store.save_app_settings(&invalid).await.is_err());
         assert_eq!(
             serde_json::to_value(store.load_app_settings().await.unwrap()).unwrap(),

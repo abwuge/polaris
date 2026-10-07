@@ -52,7 +52,11 @@ impl MemoryService {
             .fetch_optional(&self.store.pool)
             .await?
             .unwrap_or(0);
-        if spent >= settings.memory.reflection_daily_tokens as i64 {
+        if settings
+            .memory
+            .reflection_daily_tokens
+            .is_some_and(|max| spent >= max as i64)
+        {
             return Ok(false);
         }
         // Recover transient failures automatically, with hourly backoff and a daily budget.
@@ -136,48 +140,17 @@ impl MemoryService {
         let evidence = self.store.memory_task_evidence(task_id).await?;
         let records = self.store.memory_records(Some(&workspace)).await?;
         let versions: HashMap<_, _> = records.iter().map(|r| (r.id.clone(), r.version)).collect();
-        let input_limit = settings
-            .reflection_budget_tokens
-            .clamp(1024, 64000)
-            .saturating_sub(settings.reflection_max_tokens.clamp(256, 16000))
-            .saturating_sub(3000) as usize;
-        let mut evidence_budget = input_limit / 2;
-        let mut bounded = Vec::new();
-        for mut e in evidence {
-            if evidence_budget < 600 {
-                break;
-            }
-            let max = evidence_budget.saturating_sub(500).min(4000);
-            if e.content.chars().count() > max {
-                e.content = e.content.chars().take(max).collect();
-                e.truncated = true;
-            }
-            evidence_budget =
-                evidence_budget.saturating_sub(serde_json::to_string(&e)?.chars().count());
-            bounded.push(e);
-        }
-        let mut goal = goal;
-        goal.text = goal.text.chars().take(2000).collect();
-        let mut data = serde_json::json!({"task_id":task_id,"task_status":task.status,"workspace":scope(&workspace),"goal":goal,"evidence":bounded,"existing":[]});
+        let mut data = serde_json::json!({"task_id":task_id,"task_status":task.status,"workspace":scope(&workspace),"goal":goal,"evidence":evidence,"existing":[]});
         let mut ranked = records;
         ranked.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        for mut r in ranked.into_iter().filter(|r| r.status != "deleted") {
-            r.content = r.content.chars().take(1200).collect();
+        for r in ranked.into_iter().filter(|r| r.status != "deleted") {
             let value = serde_json::to_value(&r)?;
             data["existing"].as_array_mut().unwrap().push(value);
-            if serde_json::to_string(&data)?.chars().count() > input_limit {
-                data["existing"].as_array_mut().unwrap().pop();
-            }
             if data["existing"].as_array().unwrap().len() >= 32 {
                 break;
             }
         }
         let user = serde_json::to_string(&data)?;
-        if user.chars().count() > input_limit {
-            return Err(StoreError::Invalid(
-                "reflection input budget exceeded".into(),
-            ));
-        }
         let (client, model) = match client {
             Some(c) => c,
             None => {
@@ -189,28 +162,22 @@ impl MemoryService {
                 (role.client, role.model)
             }
         };
-        let max = settings.reflection_max_tokens.clamp(256, 16000);
+        let max = settings.reflection_max_tokens;
+        let input_estimate = (user.len() + PROMPT.len()).min(u32::MAX as usize) as u32;
+        let usage_estimate = input_estimate.saturating_add(max.unwrap_or(0));
         let day = Utc::now().format("%Y-%m-%d").to_string();
         let spent: i64 = sqlx::query_scalar("SELECT tokens FROM memory_budget WHERE day=?")
             .bind(&day)
             .fetch_optional(&self.store.pool)
             .await?
             .unwrap_or(0);
-        if (user.chars().count() as u64 + max as u64 + 3000).saturating_add(spent as u64)
-            > settings.reflection_daily_tokens as u64
-        {
+        if settings.reflection_daily_tokens.is_some_and(|limit| {
+            (spent as u64).saturating_add(usage_estimate as u64) > limit as u64
+        }) {
             return Err(StoreError::Invalid(
                 "daily reflection budget exhausted".into(),
             ));
         }
-        if user.chars().count() as u32 + max + 2000 > settings.reflection_budget_tokens {
-            return Err(StoreError::Invalid(
-                "reflection token budget exhausted".into(),
-            ));
-        }
-        let usage_estimate = (user.chars().count() as u32)
-            .saturating_add(max)
-            .saturating_add(3000);
         // Reserve before the call: a timeout/disconnection may still be billed by the
         // provider, and a process crash must not erase the independent budget.
         let mut budget_tx = self.store.pool.begin().await?;
@@ -225,7 +192,7 @@ impl MemoryService {
         .await?;
         budget_tx.commit().await?;
         let response = tokio::time::timeout(
-            Duration::from_secs(settings.reflection_timeout_secs.clamp(1, 180)),
+            Duration::from_secs(settings.reflection_timeout_secs),
             client.complete(LlmRequest {
                 model,
                 system: Some(PROMPT.into()),
@@ -234,7 +201,7 @@ impl MemoryService {
                     content: user,
                 }],
                 temperature: Some(0.0),
-                max_tokens: Some(max),
+                max_tokens: max,
             }),
         )
         .await

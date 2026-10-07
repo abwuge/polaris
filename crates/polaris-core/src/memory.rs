@@ -25,15 +25,18 @@ impl Default for EmbeddingSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 pub struct MemorySettings {
     pub enabled: bool,
     pub maintenance_paused: bool,
     pub reflection: RoleSettings,
     pub max_items: u32,
-    pub context_tokens: u32,
-    pub reflection_max_tokens: u32,
-    pub reflection_budget_tokens: u32,
-    pub reflection_daily_tokens: u32,
+    #[serde(deserialize_with = "crate::settings::required_option")]
+    pub recall_max_chars: Option<u32>,
+    #[serde(deserialize_with = "crate::settings::required_option")]
+    pub reflection_max_tokens: Option<u32>,
+    #[serde(deserialize_with = "crate::settings::required_option")]
+    pub reflection_daily_tokens: Option<u32>,
     pub reflection_timeout_secs: u64,
     pub embedding: EmbeddingSettings,
 }
@@ -44,10 +47,9 @@ impl Default for MemorySettings {
             maintenance_paused: false,
             reflection: RoleSettings::default(),
             max_items: 8,
-            context_tokens: 1500,
-            reflection_max_tokens: 6000,
-            reflection_budget_tokens: 20000,
-            reflection_daily_tokens: 100000,
+            recall_max_chars: None,
+            reflection_max_tokens: None,
+            reflection_daily_tokens: None,
             reflection_timeout_secs: 90,
             embedding: EmbeddingSettings::default(),
         }
@@ -142,7 +144,7 @@ pub struct ContextPacket {
     pub scope: String,
     pub role: AgentRole,
     pub items: Vec<ContextItem>,
-    pub estimated_tokens: u32,
+    pub estimated_chars: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

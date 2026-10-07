@@ -67,6 +67,90 @@ fn record(scope: &str, source: String) -> MemoryRecord {
         parent_id: None,
     }
 }
+
+#[tokio::test]
+async fn recall_limits_measure_serialized_characters_and_defaults_preserve_full_records() {
+    let (tmp, m, t) = setup().await;
+    let evidence = m
+        .store
+        .memory_evidence(t, "tool_observation", "实际观察")
+        .await
+        .unwrap();
+    let mut r = record(tmp.path().to_str().unwrap(), evidence.id);
+    r.content = "中文\"换行\n".repeat(400);
+    let stored = m
+        .store
+        .memory_commit(r, 0, "user", "长记录")
+        .await
+        .unwrap()
+        .after;
+    let full = m
+        .compose(t, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap();
+    assert_eq!(full.packet.items[0].content, stored.content);
+    let mut settings = m.store.load_app_settings().await.unwrap();
+    settings.memory.recall_max_chars = Some(800);
+    m.store.save_app_settings(&settings).await.unwrap();
+    let bounded = m
+        .compose(t, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap();
+    assert_eq!(bounded.packet.items.len(), 1);
+    let measured = serde_json::to_string(&bounded.packet.items[0])
+        .unwrap()
+        .chars()
+        .count() as u32;
+    assert_eq!(measured, bounded.packet.estimated_chars);
+    assert!(measured <= 800);
+    assert!(stored.content.starts_with(&bounded.packet.items[0].content));
+    settings.memory.recall_max_chars = Some(0);
+    m.store.save_app_settings(&settings).await.unwrap();
+    assert!(m
+        .compose(t, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap()
+        .packet
+        .items
+        .is_empty());
+}
+
+struct DefaultReflection;
+#[async_trait::async_trait]
+impl LlmClient for DefaultReflection {
+    async fn complete(&self, request: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+        assert!(request.max_tokens.is_none());
+        assert!(request.messages[0].content.contains("长证据尾部"));
+        Ok(LlmResponse {
+            text: r#"{"changes":[]}"#.into(),
+            usage: TokenUsage {
+                input_tokens: 17,
+                output_tokens: 3,
+            },
+        })
+    }
+}
+#[tokio::test]
+async fn reflection_defaults_have_no_fabricated_token_limits_or_character_truncation() {
+    let (_, m, t) = setup().await;
+    m.store
+        .memory_evidence(
+            t,
+            "tool_observation",
+            &format!("{}长证据尾部", "证据".repeat(3000)),
+        )
+        .await
+        .unwrap();
+    m.store.memory_enqueue(t).await.unwrap();
+    assert!(m
+        .process_next_job(Some((Arc::new(DefaultReflection), ModelId::from("mock"))))
+        .await
+        .unwrap());
+    assert_eq!(
+        m.snapshot(None, None).await.unwrap().jobs[0].tokens_used,
+        20
+    );
+}
 #[tokio::test]
 async fn versions_aliases_tombstones_and_restore_are_atomic() {
     let (tmp, m, t) = setup().await;
@@ -620,13 +704,14 @@ async fn pause_and_daily_budget_leave_jobs_durable_without_calling_model() {
         .unwrap());
     assert_eq!(m.snapshot(None, None).await.unwrap().jobs[0].attempts, 0);
     settings.memory.maintenance_paused = false;
-    settings.memory.reflection_daily_tokens = 0;
+    settings.memory.reflection_daily_tokens = Some(0);
     m.store.save_app_settings(&settings).await.unwrap();
     assert!(!m
         .process_next_job(Some((Arc::new(Reflect), ModelId::new("mock"))))
         .await
         .unwrap());
-    settings.memory.reflection_daily_tokens = 100000;
+    settings.memory.reflection_daily_tokens = Some(100000);
+    settings.memory.reflection_max_tokens = Some(6000);
     m.store.save_app_settings(&settings).await.unwrap();
     assert!(m
         .process_next_job(Some((Arc::new(Reflect), ModelId::new("mock"))))
@@ -661,14 +746,15 @@ async fn failed_reflection_preserves_budget_reservation_across_restart() {
         .unwrap());
     let snap = m.snapshot(None, None).await.unwrap();
     assert_eq!(snap.jobs[0].status, "pending");
-    assert!(snap.jobs[0].tokens_used > 6000);
+    assert!(snap.jobs[0].tokens_used > 0);
     let spent: i64 = sqlx::query_scalar("SELECT tokens FROM memory_budget")
         .fetch_one(&m.store.pool)
         .await
         .unwrap();
     assert_eq!(spent, snap.jobs[0].tokens_used as i64);
     let mut settings = m.store.load_app_settings().await.unwrap();
-    settings.memory.reflection_daily_tokens = spent as u32;
+    settings.memory.reflection_daily_tokens = Some(spent as u32);
+    settings.memory.reflection_max_tokens = Some(6000);
     m.store.save_app_settings(&settings).await.unwrap();
     let reopened = MemoryService::new(
         Arc::new(Store::open(tmp.path().join("test.db")).await.unwrap()),

@@ -2,4 +2,4 @@
 import type { AgentRole } from "./AgentRole";
 import type { ContextItem } from "./ContextItem";
 
-export type ContextPacket = { scope: string, role: AgentRole, items: Array<ContextItem>, estimated_tokens: number, };
+export type ContextPacket = { scope: string, role: AgentRole, items: Array<ContextItem>, estimated_chars: number, };

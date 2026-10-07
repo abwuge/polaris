@@ -2,4 +2,4 @@
 import type { EmbeddingSettings } from "./EmbeddingSettings";
 import type { RoleSettings } from "./RoleSettings";
 
-export type MemorySettings = { enabled: boolean, maintenance_paused: boolean, reflection: RoleSettings, max_items: number, context_tokens: number, reflection_max_tokens: number, reflection_budget_tokens: number, reflection_daily_tokens: number, reflection_timeout_secs: number, embedding: EmbeddingSettings, };
+export type MemorySettings = { enabled: boolean, maintenance_paused: boolean, reflection: RoleSettings, max_items: number, recall_max_chars: number | null, reflection_max_tokens: number | null, reflection_daily_tokens: number | null, reflection_timeout_secs: number, embedding: EmbeddingSettings, };

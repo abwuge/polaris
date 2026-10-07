@@ -250,7 +250,7 @@ impl MemoryService {
                 scope: project.clone(),
                 role,
                 items: vec![],
-                estimated_tokens: 0,
+                estimated_chars: 0,
             },
             embedding_tokens: 0,
             excluded: vec![],
@@ -392,40 +392,48 @@ impl MemoryService {
                 });
                 continue;
             }
-            let remaining = settings
-                .context_tokens
-                .min(8000)
-                .saturating_sub(usage.packet.estimated_tokens);
-            // Conservative UTF-8 character estimate, including source metadata.
-            let packet_sources: Vec<_> = r.source_ids.iter().take(4).cloned().collect();
-            let overhead = 100
-                + r.title.chars().count() as u32
-                + packet_sources.iter().map(|s| s.len() as u32).sum::<u32>();
-            if remaining <= overhead + 30 {
-                usage.excluded.push(MemoryExclusion {
-                    memory_id: r.id,
-                    reason: "上下文预算".into(),
-                });
-                continue;
-            }
-            let content: String = r
-                .content
-                .chars()
-                .take((remaining - overhead).min(1200) as usize)
-                .collect();
-            let cost = content.chars().count() as u32 + overhead;
-            usage.packet.items.push(ContextItem {
+            let mut item = ContextItem {
                 memory_id: r.id,
                 version: r.version,
                 title: r.title,
-                content,
+                content: r.content,
                 confidence: r.confidence,
                 status: r.status,
-                source_ids: packet_sources,
+                source_ids: r.source_ids.iter().take(4).cloned().collect(),
                 purpose: format!("{role:?}: contextual evidence"),
                 reason,
-            });
-            usage.packet.estimated_tokens += cost;
+            };
+            let remaining = settings
+                .recall_max_chars
+                .unwrap_or(u32::MAX)
+                .saturating_sub(usage.packet.estimated_chars) as usize;
+            let full_cost = serde_json::to_string(&item)?.chars().count();
+            if full_cost > remaining {
+                // JSON escaping affects the serialized length; measure the actual
+                // candidate instead of treating characters as model tokens.
+                let original: Vec<char> = item.content.chars().collect();
+                item.content.clear();
+                if serde_json::to_string(&item)?.chars().count() >= remaining {
+                    usage.excluded.push(MemoryExclusion {
+                        memory_id: item.memory_id,
+                        reason: "召回材料长度限制".into(),
+                    });
+                    continue;
+                }
+                let (mut low, mut high) = (0, original.len());
+                while low < high {
+                    let mid = low + (high - low).div_ceil(2);
+                    item.content = original[..mid].iter().collect();
+                    if serde_json::to_string(&item)?.chars().count() <= remaining {
+                        low = mid;
+                    } else {
+                        high = mid - 1;
+                    }
+                }
+                item.content = original[..low].iter().collect();
+            }
+            usage.packet.estimated_chars += serde_json::to_string(&item)?.chars().count() as u32;
+            usage.packet.items.push(item);
         }
         self.store.memory_save_usage(&usage).await?;
         Ok(usage)

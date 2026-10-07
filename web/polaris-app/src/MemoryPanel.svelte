@@ -380,7 +380,7 @@
         <strong
           >{u.packet.role} · 任务 {u.task_id.slice(0, 8)} · {u.created_at}</strong
         >
-        <p>{u.packet.scope} · 约 {u.packet.estimated_tokens} tokens</p>
+        <p>{u.packet.scope} · 约 {u.packet.estimated_chars} 字符</p>
         {#each u.packet.items as item}<section class="recall-item">
             <strong
               >{item.title} · v{item.version} · {statuses[item.status]} · {item.confidence}</strong
