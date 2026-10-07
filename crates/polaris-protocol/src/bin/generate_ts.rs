@@ -79,7 +79,7 @@ fn main() -> anyhow::Result<()> {
         }
         let relative = path.strip_prefix(&out_dir)?;
         let module = relative.with_extension("");
-        let module = module.to_string_lossy();
+        let module = module.to_string_lossy().replace('\\', "/");
         index.push_str(&format!("export * from \"./{module}\";\n"));
     }
     fs::write(out_dir.join("index.ts"), index)?;
