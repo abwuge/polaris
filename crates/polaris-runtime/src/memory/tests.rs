@@ -132,7 +132,7 @@ impl LlmClient for DefaultReflection {
 }
 #[tokio::test]
 async fn reflection_defaults_have_no_fabricated_token_limits_or_character_truncation() {
-    let (_, m, t) = setup().await;
+    let (_tmp, m, t) = setup().await;
     m.store
         .memory_evidence(
             t,
