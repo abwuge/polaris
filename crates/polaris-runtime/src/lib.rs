@@ -3,6 +3,7 @@
 pub mod executor;
 pub mod git;
 pub mod llm;
+pub mod memory;
 pub mod orchestrator;
 pub mod qa;
 pub mod roles;

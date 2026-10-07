@@ -49,6 +49,7 @@ impl Store {
         let store = Self { pool };
         store.migrate().await?;
         store.settings_migrate().await?;
+        store.memory_migrate().await?;
         Ok(store)
     }
 

@@ -7,7 +7,9 @@ pub mod checkpoint;
 pub mod decision;
 pub mod event;
 pub mod goal;
+pub mod memory;
 pub mod settings;
+pub use memory::*;
 pub mod task;
 
 pub use budget::{Budget, BudgetUsage};

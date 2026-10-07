@@ -94,6 +94,8 @@ impl Default for SandboxSettings {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub memory: crate::MemorySettings,
     pub executor: RoleSettings,
     // COMPAT: read pre-company settings until all saved profiles use explicit role names.
     #[serde(default, alias = "supervisor")]
@@ -115,6 +117,7 @@ pub struct AppSettings {
 impl AppSettings {
     pub fn defaults() -> Self {
         Self {
+            memory: crate::MemorySettings::default(),
             executor: RoleSettings::default(),
             goal_keeper: RoleSettings::default(),
             quality_gate: RoleSettings::default(),
@@ -172,6 +175,7 @@ mod migration_tests {
         obj.remove("goal_keeper");
         obj.remove("quality_gate");
         obj.remove("tech_director");
+        obj.remove("memory");
         obj.remove("default_max_revisions");
         obj.insert(
             "supervisor".into(),
@@ -185,6 +189,8 @@ mod migration_tests {
         assert_eq!(settings.goal_keeper.profile_id, "high");
         assert_eq!(settings.quality_gate.model_override, "gpt-6-luna");
         assert_eq!(settings.default_max_revisions, 2);
+        assert!(settings.memory.enabled);
+        assert_eq!(settings.memory.embedding.backend, "local");
         let saved = serde_json::to_value(settings).unwrap();
         assert!(saved.get("supervisor").is_none());
         assert!(saved.get("qa").is_none());
