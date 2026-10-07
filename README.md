@@ -8,7 +8,7 @@ Polaris 围绕任务目标执行代码修改，由执行、目标守护、质检
 
 1. 在 **设置 → 模型与账号** 中添加 API 地址、密钥和模型，或选择 **Continue with ChatGPT** 完成订阅授权。
 2. 在任务页输入目标和工作目录，点击 **开始任务**。文字验收标准和检查命令可按任务补充。
-3. 在任务活动中查看执行结果、检查和角色决策；需要调整方向时发送反馈。
+3. 提交后进入角色组织树。点击角色查看聊天、工具结果和干涉；在角色聊天或群聊中发送补充来调整工作。
 
 配置一个模型即可运行四个角色。角色模型、可选任务限额、上下文压缩、执行环境、记忆策略和连接都集中在设置中。记忆自主维护，用户可查看、编辑、撤销、锁定或关闭本任务记忆。
 
@@ -25,7 +25,7 @@ cargo build --release --locked --bin polaris-ui --bin polaris-server --bin polar
 open -n target/release/Polaris.app
 ```
 
-`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.6，客户端与服务端一起更新。
+`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.7，客户端与服务端一起更新。
 
 设置无法读取时，在设置中选择“恢复默认设置”，重新设置角色绑定、预算和记忆策略；已有 API 配置、凭据、任务和记忆数据保留。
 
@@ -37,6 +37,7 @@ npm run --prefix web/polaris-app check
 ```
 
 - [角色执行与配置](docs/company-roles.md)
+- [角色聊天与消息接收](docs/role-conversations.md)
 - [自主记忆系统](docs/memory-system.md)
 - [远程连接](docs/p2p-tunnel.md)
 - [静态网页发布](docs/cloudflare-pages.md)
