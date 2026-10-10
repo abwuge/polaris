@@ -4,11 +4,11 @@
  * Acceptance criteria. v0.1 only supports user-provided DoD; auto-derivation
  * from the goal text comes later.
  */
-export type DefinitionOfDone = { 
+export type DefinitionOfDone = {
 /**
  * Human-readable acceptance criteria. QA evaluates these.
  */
-criteria: Array<string>, 
+criteria: Array<string>,
 /**
  * Optional shell commands that must exit 0 for the task to be complete.
  */

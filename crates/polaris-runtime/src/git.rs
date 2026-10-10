@@ -9,6 +9,8 @@ use git2::{IndexAddOption, ObjectType, Repository, ResetType, Signature};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
+    #[error("git operation failed: {0}")]
+    Operation(String),
     #[error("git error: {0}")]
     Git(#[from] git2::Error),
     #[error("io error: {0}")]
@@ -82,14 +84,25 @@ impl GitOps {
 
         // If tree matches parent's tree, no-op.
         if let Some(p) = &parent {
-            if p.tree()?.id() == tree.id() {
+            if p.tree()?.id() == tree.id() && repo.state() != git2::RepositoryState::Merge {
                 return Ok(p.id().to_string());
             }
         }
 
         let sig = Signature::now("polaris", "polaris@local")?;
-        let parents: Vec<&git2::Commit> = parent.as_ref().map(|c| vec![c]).unwrap_or_default();
+        let merge_parent = if repo.state() == git2::RepositoryState::Merge {
+            Some(repo.revparse_single("MERGE_HEAD")?.peel_to_commit()?)
+        } else {
+            None
+        };
+        let mut parents: Vec<&git2::Commit> = parent.as_ref().map(|c| vec![c]).unwrap_or_default();
+        if let Some(merged) = &merge_parent {
+            parents.push(merged);
+        }
         let oid = repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)?;
+        if merge_parent.is_some() {
+            repo.cleanup_state()?;
+        }
         Ok(oid.to_string())
     }
 
@@ -191,4 +204,107 @@ fn ensure_initial_commit(repo: &Repository) -> Result<()> {
     let tree = repo.find_tree(tree_oid)?;
     repo.commit(Some("HEAD"), &sig, &sig, "polaris: initial", &tree, &[])?;
     Ok(())
+}
+
+/// A child has its own checkout and branch; its commits survive checkout cleanup.
+pub struct ChildWorkspace {
+    parent: PathBuf,
+    directory: tempfile::TempDir,
+    pub branch: String,
+}
+impl ChildWorkspace {
+    pub fn create(parent: &Path, branch: String) -> Result<Self> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("work");
+        git_command(
+            parent,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                &branch,
+                &path.to_string_lossy(),
+                "HEAD",
+            ],
+        )?;
+        Ok(Self {
+            parent: parent.into(),
+            directory,
+            branch,
+        })
+    }
+    pub fn path(&self) -> PathBuf {
+        self.directory.path().join("work")
+    }
+    pub fn merge_into(&self, parent: &Path) -> Result<String> {
+        let output = std::process::Command::new("git")
+            .current_dir(parent)
+            .args(["merge", "--no-ff", "--no-commit", &self.branch])
+            .output()?;
+        let repo = Repository::open(parent)?;
+        if repo.index()?.has_conflicts() {
+            return Ok(format!(
+                "合并冲突，需要上层解决并 git add 后提交：\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        if !output.status.success() {
+            return Err(GitError::Operation(
+                String::from_utf8_lossy(&output.stderr).into(),
+            ));
+        }
+        if repo.state() == git2::RepositoryState::Merge {
+            let tree_id = repo.index()?.write_tree()?;
+            let tree = repo.find_tree(tree_id)?;
+            let head = repo.head()?.peel_to_commit()?;
+            let child = repo.revparse_single("MERGE_HEAD")?.peel_to_commit()?;
+            let sig = Signature::now("polaris", "polaris@local")?;
+            repo.commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                &format!("polaris: integrate {}", self.branch),
+                &tree,
+                &[&head, &child],
+            )?;
+            repo.cleanup_state()?;
+        }
+        Ok("子任务已合并".into())
+    }
+}
+impl Drop for ChildWorkspace {
+    fn drop(&mut self) {
+        let _ = git_command(
+            &self.parent,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                &self.path().to_string_lossy(),
+            ],
+        );
+    }
+}
+fn git_command(workspace: &Path, args: &[&str]) -> Result<()> {
+    let output = std::process::Command::new("git")
+        .current_dir(workspace)
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(GitError::Operation(
+            String::from_utf8_lossy(&output.stderr).into(),
+        ));
+    }
+    Ok(())
+}
+impl GitOps {
+    pub fn has_conflicts(&self) -> Result<bool> {
+        Ok(Repository::open(&self.workspace)?.index()?.has_conflicts())
+    }
+    pub fn rollback_speculation(&self, sha: &str) -> Result<()> {
+        self.rollback_to(sha)?;
+        git_command(&self.workspace, &["clean", "-fd"])
+    }
 }

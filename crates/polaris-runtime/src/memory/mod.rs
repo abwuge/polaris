@@ -347,7 +347,7 @@ impl MemoryService {
                 AgentRole::QualityGate => {
                     ["procedure", "identity", "project_state"].contains(&r.kind.as_str())
                 }
-                AgentRole::GoalKeeper => {
+                AgentRole::Assistant => {
                     ["preference", "identity", "project_state"].contains(&r.kind.as_str())
                 }
                 AgentRole::TechDirector => ["fact", "procedure"].contains(&r.kind.as_str()),

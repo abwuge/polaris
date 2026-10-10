@@ -1,6 +1,6 @@
 # Polaris
 
-Polaris 围绕任务目标执行代码修改，由执行、目标守护、质检和技术指导四个角色协作。验收依据实际代码差异和检查结果，跨任务经验由自主记忆系统维护。
+Polaris 由助理接收目标，按任务需要直接执行或生成技术负责人和执行者。成员组成可伸缩的指挥树，独立质检在旁路监管执行。验收依据实际代码差异和检查结果，跨任务经验由自主记忆系统维护。
 
 ## 开始使用
 
@@ -10,7 +10,7 @@ Polaris 围绕任务目标执行代码修改，由执行、目标守护、质检
 2. 在任务页输入目标和工作目录，点击 **开始任务**。文字验收标准和检查命令可按任务补充。
 3. 提交后进入角色组织树。点击角色查看聊天、工具结果和干涉；在角色聊天或群聊中发送补充来调整工作。
 
-配置一个模型即可运行四个角色。角色模型、可选任务限额、上下文压缩、执行环境、记忆策略和连接都集中在设置中。记忆自主维护，用户可查看、编辑、撤销、锁定或关闭本任务记忆。
+配置一个模型即可开始，规划与工作模型可分别选择。角色模型、可选任务限额、上下文压缩、执行环境、记忆策略和连接都集中在设置中。记忆自主维护，用户可查看、编辑、撤销、锁定或关闭本任务记忆。
 
 ChatGPT 接入采用官方 Sign in with ChatGPT 的开源及本机应用流程。登录必须在运行 Polaris 服务的电脑上完成。账号身份与订阅推理授权分别处理，模型和额度以账号实际授权为准。流程、文档来源及验证范围见 [ChatGPT 登录](docs/chatgpt-sign-in.md)。
 
@@ -25,7 +25,7 @@ cargo build --release --locked --bin polaris-ui --bin polaris-server --bin polar
 open -n target/release/Polaris.app
 ```
 
-`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.7，客户端与服务端一起更新。
+`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.8，客户端与服务端一起更新。
 
 设置无法读取时，在设置中选择“恢复默认设置”，重新设置角色绑定、预算和记忆策略；已有 API 配置、凭据、任务和记忆数据保留。
 
@@ -36,7 +36,8 @@ cargo test --workspace --locked
 npm run --prefix web/polaris-app check
 ```
 
-- [角色执行与配置](docs/company-roles.md)
+- [最初设计草案](docs/supervisor-agent-design.md)
+- [任务树与执行配置](docs/company-roles.md)
 - [角色聊天与消息接收](docs/role-conversations.md)
 - [自主记忆系统](docs/memory-system.md)
 - [远程连接](docs/p2p-tunnel.md)

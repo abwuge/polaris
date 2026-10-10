@@ -44,11 +44,21 @@ impl TaskChannel {
 pub struct RuntimePool {
     tasks: Mutex<HashMap<TaskId, Arc<TaskChannel>>>,
     chats: Mutex<HashMap<TaskId, Arc<Mutex<()>>>>,
+    workspaces: Mutex<HashMap<std::path::PathBuf, Arc<Mutex<()>>>>,
 }
 
 impl RuntimePool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub async fn workspace_lock(&self, path: std::path::PathBuf) -> Arc<Mutex<()>> {
+        self.workspaces
+            .lock()
+            .await
+            .entry(path)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub async fn chat_lock(&self, id: TaskId) -> Arc<Mutex<()>> {

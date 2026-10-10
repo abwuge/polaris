@@ -77,6 +77,16 @@ fn main() -> anyhow::Result<()> {
         if stem == "index" {
             continue;
         }
+        let source = fs::read_to_string(&path)?;
+        fs::write(
+            &path,
+            source
+                .lines()
+                .map(str::trim_end)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )?;
         let relative = path.strip_prefix(&out_dir)?;
         let module = relative.with_extension("");
         let module = module.to_string_lossy().replace('\\', "/");

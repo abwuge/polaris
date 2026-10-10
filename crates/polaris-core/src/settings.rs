@@ -144,7 +144,7 @@ impl Default for ContextSettings {
 pub struct AppSettings {
     pub memory: crate::MemorySettings,
     pub executor: RoleSettings,
-    pub goal_keeper: RoleSettings,
+    pub assistant: RoleSettings,
     pub quality_gate: RoleSettings,
     pub tech_director: RoleSettings,
     pub default_workspace: String,
@@ -162,7 +162,7 @@ impl Default for AppSettings {
         Self {
             memory: crate::MemorySettings::default(),
             executor: RoleSettings::default(),
-            goal_keeper: RoleSettings::default(),
+            assistant: RoleSettings::default(),
             quality_gate: RoleSettings::default(),
             tech_director: RoleSettings::default(),
             default_workspace: String::new(),
@@ -219,7 +219,7 @@ mod settings_tests {
             "memory",
             "task_budget",
             "context",
-            "goal_keeper",
+            "assistant",
             "quality_gate",
             "tech_director",
             "default_max_revisions",

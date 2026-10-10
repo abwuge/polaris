@@ -54,13 +54,14 @@ pub enum InterventionLevel {
 
 /// A supervisor decision tied to a specific point in the event stream.
 ///
-/// `applies_at` is the `EventSeq` the decision was based on. If the stream
-/// has advanced past this seq by the time the decision is dispatched, it is
-/// stale and must be re-evaluated.
+/// `applies_at` identifies the immutable evidence snapshot. New user guidance
+/// invalidates pending decisions; speculative corrections restore that snapshot
+/// before applying the instruction to the addressed node.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct Decision {
     pub id: DecisionId,
     pub task_id: super::TaskId,
+    pub agent_id: super::AgentId,
     pub applies_at: EventSeq,
     pub deviation: DeviationLevel,
     pub level: InterventionLevel,

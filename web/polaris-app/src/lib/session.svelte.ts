@@ -3,6 +3,7 @@ import { readProfiles, type ConnectionProfile } from "./profile";
 import { connectionDetailLabel, taskStatusLabel } from "./i18n";
 import type {
   AppSettings,
+  AgentNode,
   Command,
   ChatMessage,
   Decision,
@@ -32,6 +33,7 @@ export class Session {
   branch = $state("");
   goal = $state("");
   events = $state<Event[]>([]);
+  agents = $state<AgentNode[]>([]);
   messages = $state<ChatMessage[]>([]);
   decisions = $state<Decision[]>([]);
   progress = $state<ProgressView>({
@@ -54,7 +56,7 @@ export class Session {
     if (!this.connected || !this.settings) return false;
     const roles = [
       this.settings.executor,
-      this.settings.goal_keeper,
+      this.settings.assistant,
       this.settings.quality_gate,
       this.settings.tech_director,
     ];
@@ -74,7 +76,7 @@ export class Session {
     if (!this.settings) return undefined;
     const id = [
       this.settings.executor,
-      this.settings.goal_keeper,
+      this.settings.assistant,
       this.settings.quality_gate,
       this.settings.tech_director,
     ].find((r) => r.profile_id)?.profile_id;
@@ -192,6 +194,7 @@ export class Session {
     this.branch = "";
     this.goal = "";
     this.events = [];
+    this.agents = [];
     this.messages = [];
     this.decisions = [];
     this.progress = {
@@ -278,6 +281,7 @@ export class Session {
       case "task_snapshot":
         if (this.selected === event.task_id) {
           this.events = event.recent_events;
+          this.agents = event.agents;
           this.messages = event.messages;
           this.decisions = event.decisions;
           this.status = event.status;
@@ -288,13 +292,13 @@ export class Session {
         }
         break;
       case "task_event":
-        if (
-          this.selected === event.task_id &&
-          !this.events.some((e) => e.seq === event.event.seq)
-        )
-          this.events = [...this.events, event.event]
-            .sort((a, b) => a.seq - b.seq)
-            .slice(-500);
+        if (this.selected === event.task_id && !this.events.some(e => e.seq === event.event.seq)) {
+          this.events = [...this.events, event.event].sort((a,b) => a.seq-b.seq).slice(-500);
+          if (event.event.kind.type === 'agent_changed') {
+            const node = event.event.kind.node;
+            this.agents = [...this.agents.filter(n => n.id !== node.id), node];
+          }
+        }
         break;
       case "task_decision":
         if (this.selected === event.task_id)

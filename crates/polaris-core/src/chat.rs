@@ -3,20 +3,13 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-use crate::{AgentRole, TaskId};
-
-pub const TASK_ROLES: [AgentRole; 4] = [
-    AgentRole::GoalKeeper,
-    AgentRole::TechDirector,
-    AgentRole::Executor,
-    AgentRole::QualityGate,
-];
+use crate::{AgentId, TaskId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", content = "role", rename_all = "snake_case")]
 pub enum ChatSender {
     User,
-    Role(AgentRole),
+    Role(AgentId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -35,7 +28,7 @@ pub struct ChatMessage {
     pub task_id: TaskId,
     pub timestamp: DateTime<Utc>,
     pub sender: ChatSender,
-    pub recipients: Vec<AgentRole>,
+    pub recipients: Vec<AgentId>,
     pub kind: ChatKind,
     pub content: String,
     pub reply_to: Option<Uuid>,
@@ -44,7 +37,7 @@ pub struct ChatMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ChatDelivery {
-    pub role: AgentRole,
+    pub role: AgentId,
     pub status: DeliveryStatus,
     pub error: Option<String>,
 }
@@ -58,27 +51,32 @@ pub enum DeliveryStatus {
 }
 
 pub fn message_recipients(
-    recipients: Vec<AgentRole>,
+    recipients: Vec<AgentId>,
     broadcast: bool,
     confirmation: Option<&str>,
-) -> Result<Vec<AgentRole>, &'static str> {
+    members: &[AgentId],
+    root: AgentId,
+) -> Result<Vec<AgentId>, &'static str> {
     if broadcast {
         if confirmation != Some("YES") {
             return Err("向全体成员发送前需要输入 YES");
         }
-        return Ok(TASK_ROLES.to_vec());
+        return Ok(members.to_vec());
     }
     let mut unique = Vec::new();
-    for role in recipients {
-        if !unique.contains(&role) {
-            unique.push(role);
+    for id in recipients {
+        if !members.contains(&id) {
+            return Err("接收对象不属于这个任务");
+        }
+        if !unique.contains(&id) {
+            unique.push(id);
         }
     }
-    if unique.len() == TASK_ROLES.len() {
+    if members.len() > 1 && unique.len() == members.len() {
         return Err("请使用 @全体成员并输入 YES 确认");
     }
     if unique.is_empty() {
-        unique.push(AgentRole::GoalKeeper);
+        unique.push(root);
     }
     Ok(unique)
 }

@@ -1,29 +1,30 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { Send, ArrowLeft, X } from '@lucide/svelte';
-  import type { AgentRole, ChatMessage } from '../lib/protocol/generated';
+  import type { AgentId, ChatMessage } from '../lib/protocol/generated';
   import type { Session } from '../lib/session.svelte';
-  import { roleLabel } from '../lib/i18n';
-  import { taskRoles } from '../lib/chat';
-  let { session, messages, title, role = null, onback }: { session: Session; messages: ChatMessage[]; title: string; role?: AgentRole | null; onback?: () => void } = $props();
+  import { memberLabel } from '../lib/chat';
+  let { session, messages, title, role = null, onback }: { session: Session; messages: ChatMessage[]; title: string; role?: AgentId | null; onback?: () => void } = $props();
+  const roleLabel = (id: AgentId) => memberLabel(session.agents, id);
+  const taskRoles = $derived(session.agents.map(n => n.id));
   let draft = $state('');
-  let recipients = $state<AgentRole[]>([]);
+  let recipients = $state<AgentId[]>([]);
   let broadcast = $state(false);
   let busy = $state(false);
   let error = $state('');
-  let failed = $state<{ id: string; content: string; recipients: AgentRole[]; broadcast: boolean } | null>(null);
+  let failed = $state<{ id: string; content: string; recipients: AgentId[]; broadcast: boolean } | null>(null);
   let dialog: HTMLDialogElement;
   let confirmInput: HTMLInputElement;
   let confirmation = $state('');
   let viewport: HTMLDivElement;
   let follow = $state(true);
-  const targets = $derived(role ? [role] : broadcast ? taskRoles : recipients.length ? recipients : ['goal_keeper'] as AgentRole[]);
-  const activity = $derived(role ? session.events.map(e => e.kind).filter(k => k.type === 'role_activity' && k.role === role).at(-1) : null);
+  const targets = $derived(role ? [role] : broadcast ? taskRoles : recipients.length ? recipients : session.agents.filter(n => n.role === 'assistant' && n.parent_id === null).map(n => n.id));
+  const activity = $derived(role ? session.events.filter(e => e.agent_id === role).map(e => e.kind).filter(k => k.type === 'role_activity').at(-1) : null);
   $effect(() => {
     messages.length;
     if (follow) void tick().then(() => { if (viewport) viewport.scrollTop = viewport.scrollHeight; });
   });
-  function toggle(id: AgentRole) {
+  function toggle(id: AgentId) {
     broadcast = false;
     recipients = recipients.includes(id) ? recipients.filter(r => r !== id) : [...recipients, id];
     if (recipients.length === taskRoles.length) { recipients = []; broadcast = true; }
@@ -70,7 +71,7 @@
       {#each taskRoles as id}<button type="button" class:selected={recipients.includes(id) && !broadcast} aria-pressed={recipients.includes(id) && !broadcast} onclick={() => toggle(id)}> @{roleLabel(id)}</button>{/each}
       <button type="button" class:selected={broadcast} aria-pressed={broadcast} onclick={() => { broadcast = !broadcast; recipients = []; }}>@全体成员</button>
     </div>{/if}
-    <textarea aria-label="聊天消息" rows="3" bind:value={draft} placeholder={role ? `发送给${roleLabel(role)}` : '发送消息；未选择 @ 对象时发给项目负责人'} onkeydown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); void submit(); } }}></textarea>
+    <textarea aria-label="聊天消息" rows="3" bind:value={draft} placeholder={role ? `发送给${roleLabel(role)}` : '发送消息；未选择 @ 对象时发给助理'} onkeydown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); void submit(); } }}></textarea>
     <div class="row-between"><small>发送给 {broadcast ? '全体成员' : targets.map(roleLabel).join('、')}</small><button class="primary" disabled={!session.connected || !draft.trim() || busy} type="submit"><Send size={14}/>{busy ? '发送中' : '发送'}</button></div>
   </form>
 </section>

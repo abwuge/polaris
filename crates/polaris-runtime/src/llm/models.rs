@@ -22,7 +22,7 @@ impl Models {
         // Empty role bindings mean automatic selection; explicit bindings must exist.
         let id = [
             &settings.executor,
-            &settings.goal_keeper,
+            &settings.assistant,
             &settings.quality_gate,
             &settings.tech_director,
         ]

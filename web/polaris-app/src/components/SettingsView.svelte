@@ -275,7 +275,7 @@
               providers={session.providers}
             /><RoleBinding
               label="目标守护"
-              binding={draft.goal_keeper}
+              binding={draft.assistant}
               providers={session.providers}
             /><RoleBinding
               label="质检"

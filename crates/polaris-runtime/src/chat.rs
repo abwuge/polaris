@@ -27,7 +27,7 @@ impl Store {
     }
 
     pub async fn append_chat(&self, mut message: ChatMessage) -> Result<ChatMessage> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let existing: Option<String> =
             sqlx::query_scalar("SELECT body FROM chat_messages WHERE id=?")
                 .bind(message.id.to_string())
@@ -76,7 +76,7 @@ impl Store {
         task: TaskId,
         id: Uuid,
         content: String,
-        recipients: Vec<AgentRole>,
+        recipients: Vec<AgentId>,
         broadcast: bool,
         confirmation: Option<&str>,
     ) -> Result<ChatMessage> {
@@ -84,7 +84,14 @@ impl Store {
         if content.is_empty() || content.len() > 64_000 {
             return Err(StoreError::Invalid("消息不能为空且需小于 64 KB".into()));
         }
-        let recipients = message_recipients(recipients, broadcast, confirmation)
+        let nodes = self.agents(task).await?;
+        let root = nodes
+            .iter()
+            .find(|n| n.parent_id.is_none() && n.role == polaris_core::AgentRole::Assistant)
+            .ok_or_else(|| StoreError::Invalid("任务缺少助理节点".into()))?
+            .id;
+        let members: Vec<_> = nodes.iter().map(|n| n.id).collect();
+        let recipients = message_recipients(recipients, broadcast, confirmation, &members, root)
             .map_err(|s| StoreError::Invalid(s.into()))?;
         let deliveries = recipients
             .iter()
@@ -112,8 +119,8 @@ impl Store {
     pub async fn role_message(
         &self,
         task: TaskId,
-        role: AgentRole,
-        recipients: Vec<AgentRole>,
+        role: AgentId,
+        recipients: Vec<AgentId>,
         kind: ChatKind,
         content: String,
         reply_to: Option<Uuid>,
@@ -151,7 +158,7 @@ impl Store {
                 .iter()
                 .filter(|d| d.get::<String, _>("message_id") == message.id.to_string())
             {
-                let role: AgentRole = serde_json::from_str(d.get("role"))?;
+                let role: AgentId = serde_json::from_str(d.get("role"))?;
                 if let Some(delivery) = message.deliveries.iter_mut().find(|d| d.role == role) {
                     delivery.status = match d.get::<&str, _>("status") {
                         "delivered" => DeliveryStatus::Delivered,
@@ -165,7 +172,7 @@ impl Store {
         Ok(messages)
     }
 
-    pub async fn role_chat(&self, task: TaskId, role: AgentRole) -> Result<Vec<ChatMessage>> {
+    pub async fn role_chat(&self, task: TaskId, role: AgentId) -> Result<Vec<ChatMessage>> {
         Ok(self
             .chat_messages(task)
             .await?
@@ -174,7 +181,7 @@ impl Store {
             .collect())
     }
 
-    pub async fn pending_chat(&self, task: TaskId, role: AgentRole) -> Result<Option<ChatMessage>> {
+    pub async fn pending_chat(&self, task: TaskId, role: AgentId) -> Result<Option<ChatMessage>> {
         let body: Option<String> = sqlx::query_scalar("SELECT m.body FROM chat_messages m JOIN chat_deliveries d ON d.message_id=m.id WHERE m.task_id=? AND d.role=? AND d.status='pending' ORDER BY m.seq LIMIT 1")
             .bind(task.0.to_string()).bind(serde_json::to_string(&role)?).fetch_optional(&self.pool).await?;
         body.map(|s| serde_json::from_str(&s).map_err(StoreError::from))
@@ -190,7 +197,7 @@ impl Store {
     async fn complete_chat_delivery(
         &self,
         task: TaskId,
-        role: AgentRole,
+        role: AgentId,
         original: Uuid,
         reply: ChatReply,
         running: bool,
@@ -223,7 +230,7 @@ impl Store {
                 });
             }
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let claimed=sqlx::query("UPDATE chat_deliveries SET status='delivered',error=NULL WHERE message_id=? AND role=? AND status='pending'")
             .bind(original.to_string()).bind(serde_json::to_string(&role)?).execute(&mut *tx).await?.rows_affected();
         if claimed == 0 {
@@ -250,7 +257,7 @@ impl Store {
     pub async fn finish_delivery(
         &self,
         id: Uuid,
-        role: AgentRole,
+        role: AgentId,
         error: Option<&str>,
     ) -> Result<()> {
         sqlx::query("UPDATE chat_deliveries SET status=?,error=? WHERE message_id=? AND role=?")
@@ -276,7 +283,7 @@ impl Store {
             .as_str()
             .ok_or_else(|| StoreError::Invalid("task status must be a string".into()))?
             .to_owned();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("UPDATE tasks SET status=?,updated_at=? WHERE id=?")
             .bind(status)
             .bind(Utc::now().to_rfc3339())
@@ -311,7 +318,7 @@ pub fn scoped_client(
     inner: Arc<dyn LlmClient>,
     store: Arc<Store>,
     task: TaskId,
-    role: AgentRole,
+    role: AgentId,
 ) -> Arc<dyn LlmClient> {
     Arc::new(ChatClient {
         inner,
@@ -324,7 +331,7 @@ struct ChatClient {
     inner: Arc<dyn LlmClient>,
     store: Arc<Store>,
     task: TaskId,
-    role: AgentRole,
+    role: AgentId,
 }
 #[async_trait]
 impl LlmClient for ChatClient {
@@ -366,14 +373,14 @@ struct ChatReply {
 }
 #[derive(Deserialize)]
 struct Handoff {
-    recipients: Vec<AgentRole>,
+    recipients: Vec<AgentId>,
     content: String,
 }
 
 pub async fn respond_pending(
     store: &Arc<Store>,
     task: TaskId,
-    role: AgentRole,
+    role: AgentId,
     client: &Arc<dyn LlmClient>,
     model: &ModelId,
 ) -> crate::roles::RoleResult<bool> {
@@ -396,9 +403,17 @@ pub async fn respond_pending(
         .role_chat(task, role)
         .await
         .map_err(|e| crate::roles::RoleError::new(e.to_string()))?;
+    let nodes = store
+        .agents(task)
+        .await
+        .map_err(|e| crate::roles::RoleError::new(e.to_string()))?;
+    let node = nodes
+        .iter()
+        .find(|n| n.id == role)
+        .ok_or_else(|| crate::roles::RoleError::new("unknown agent"))?;
     let result = crate::roles::ask::<ChatReply>(client.as_ref(), model,
-        "You are a Polaris task role speaking directly with the user. Reply naturally in the user's language, explaining actual work and responding to their request. Return JSON {\"reply\":\"text\",\"handoffs\":[{\"recipients\":[role_id],\"content\":\"instruction\"}]}. Role IDs: goal_keeper (project lead), tech_director (technical lead), executor, quality_gate. You see only messages sent to you or by you. The user sees all messages. Never output @ markup. When action requires another role, explicitly hand off to that role; keep the message focused and do not forward unrelated private history. No tools run in this chat turn. Handoffs are applied in the recipient's next business call, not proof of execution. Preserve original acceptance requirements and actual check authority. If the task has ended, explain that changes require a new task; no execution resumes. Return an empty handoffs array unless needed. Do not claim checks or changes without evidence.",
-        serde_json::json!({"role":role,"goal":goal,"task_status":state.status,"conversation":history,"respond_to":message.id})).await;
+        "You are a Polaris task role speaking directly with the user. Reply naturally in the user's language, explaining actual work and responding to their request. Return JSON {\"reply\":\"text\",\"handoffs\":[{\"recipients\":[role_id],\"content\":\"instruction\"}]}. Recipients are agent UUIDs from the supplied team, never role type names. Handoffs follow the command tree: only your parent or direct children; quality may report to the assistant. You see only messages sent to you or by you. The user sees all messages. Never output @ markup. When action requires another role, explicitly hand off to that role; keep the message focused and do not forward unrelated private history. No tools run in this chat turn. Handoffs are applied in the recipient's next business call, not proof of execution. Preserve original acceptance requirements and actual check authority. If the task has ended, explain that changes require a new task; no execution resumes. Return an empty handoffs array unless needed. Do not claim checks or changes without evidence.",
+        serde_json::json!({"agent":node,"team":nodes,"goal":goal,"task_status":state.status,"conversation":history,"respond_to":message.id})).await;
     let usage;
     let outcome: std::result::Result<(), String> = match result {
         Ok((reply, tokens)) => {
@@ -407,7 +422,15 @@ pub async fn respond_pending(
                 || reply.handoffs.iter().any(|h| {
                     h.content.trim().is_empty()
                         || h.recipients.is_empty()
-                        || h.recipients.contains(&role)
+                        || h.recipients.iter().any(|id| {
+                            !nodes.iter().any(|n| {
+                                n.id == *id
+                                    && (Some(n.id) == node.parent_id
+                                        || n.parent_id == Some(role)
+                                        || (node.role == polaris_core::AgentRole::QualityGate
+                                            && n.role == polaris_core::AgentRole::Assistant))
+                            })
+                        })
                 })
             {
                 Err("角色回复或转交对象无效".into())

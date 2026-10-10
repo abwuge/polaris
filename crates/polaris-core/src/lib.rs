@@ -25,3 +25,6 @@ pub use task::{TaskId, TaskState, TaskStatus};
 
 pub mod chat;
 pub use chat::*;
+
+pub mod agent;
+pub use agent::*;

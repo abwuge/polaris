@@ -31,11 +31,23 @@ pub struct CheckResult {
     pub truncated: bool,
 }
 
+pub struct AcceptanceEvidence<'a> {
+    pub goal: &'a str,
+    pub dod: &'a DefinitionOfDone,
+    pub proposal: &'a str,
+    pub workspace_diff: &'a str,
+    pub events: &'a [polaris_core::Event],
+}
+
 pub struct QualityGate {
     client: Arc<dyn LlmClient>,
     model: ModelId,
     memory: Option<Arc<crate::memory::MemoryService>>,
-    chat: Option<Arc<crate::Store>>,
+    chat: Option<(
+        Arc<crate::Store>,
+        polaris_core::AgentId,
+        polaris_core::AgentId,
+    )>,
 }
 
 impl QualityGate {
@@ -48,8 +60,13 @@ impl QualityGate {
         }
     }
 
-    pub fn with_chat(mut self, store: Arc<crate::Store>) -> Self {
-        self.chat = Some(store);
+    pub fn with_chat(
+        mut self,
+        store: Arc<crate::Store>,
+        quality: polaris_core::AgentId,
+        recipient: polaris_core::AgentId,
+    ) -> Self {
+        self.chat = Some((store, quality, recipient));
         self
     }
 
@@ -60,12 +77,10 @@ impl QualityGate {
     pub async fn evaluate(
         &self,
         task_id: TaskId,
-        goal_text: &str,
-        dod: &DefinitionOfDone,
         sandbox: &Sandbox,
-        executor_summary: &str,
-        workspace_evidence: &str,
+        evidence: AcceptanceEvidence<'_>,
     ) -> RoleResult<QaOutcome> {
+        let dod = evidence.dod;
         let mut failed_checks = Vec::new();
         let mut check_results = Vec::new();
         for cmd in &dod.checks {
@@ -78,15 +93,12 @@ impl QualityGate {
                     let _=memory.store.memory_evidence_bounded(task_id,"acceptance_result",&serde_json::json!({"command":cmd,"exit_code":out.exit_code,"stdout":tail(&out.stdout,4000),"stderr":tail(&out.stderr,4000)}).to_string(),out.stdout.len()>4000||out.stderr.len()>4000).await;
                 }
             }
-            if let Some(store) = &self.chat {
+            if let Some((store, quality, recipient)) = &self.chat {
                 store
                     .role_message(
                         task_id,
-                        polaris_core::AgentRole::QualityGate,
-                        vec![
-                            polaris_core::AgentRole::GoalKeeper,
-                            polaris_core::AgentRole::TechDirector,
-                        ],
+                        *quality,
+                        vec![*recipient],
                         polaris_core::ChatKind::Tool,
                         format!(
                             "$ {cmd}\n退出码：{}\n\n{}\n{}",
@@ -133,8 +145,8 @@ impl QualityGate {
             self.client.as_ref(),
             &self.model,
             include_str!("../../../prompts/qa.md"),
-            serde_json::json!({"goal": goal_text, "dod": dod, "executor_summary": executor_summary,
-                "workspace_evidence": workspace_evidence, "check_results": check_results}),
+            serde_json::json!({"goal": evidence.goal, "dod": dod, "executor_summary": evidence.proposal,
+                "workspace_evidence": evidence.workspace_diff, "execution_events": evidence.events, "check_results": check_results}),
         )
         .await?;
         Ok((

@@ -725,6 +725,7 @@ async fn build_snapshot(store: &Store, task_id: TaskId) -> anyhow::Result<Server
     Ok(ServerEvent::TaskSnapshot {
         task_id,
         recent_events,
+        agents: store.agents(task_id).await?,
         messages: store.chat_messages(task_id).await?,
         use_memory: store.memory_task_enabled(task_id).await?,
         decisions,
@@ -742,11 +743,18 @@ async fn start_task(
     workspace: std::path::PathBuf,
     use_memory: bool,
 ) -> anyhow::Result<TaskId> {
+    let workspace = std::fs::canonicalize(workspace)?;
+    let workspace_guard = state
+        .pool
+        .workspace_lock(workspace.clone())
+        .await
+        .try_lock_owned()
+        .map_err(|_| anyhow::anyhow!("该工作目录已有任务运行，请先等待完成或停止任务"))?;
     let settings = state.store.load_app_settings().await?;
     let models = &state.memory.models;
     let primary = models.primary(&settings).await?;
     let exec_client = models.role(&settings.executor, &primary).await?;
-    let keeper_client = models.role(&settings.goal_keeper, &primary).await?;
+    let keeper_client = models.role(&settings.assistant, &primary).await?;
     let quality_client = models.role(&settings.quality_gate, &primary).await?;
     let director_client = models.role(&settings.tech_director, &primary).await?;
 
@@ -769,7 +777,7 @@ async fn start_task(
         checkpoint_every_n_steps: settings.default_checkpoint_every,
         max_revisions: settings.default_max_revisions,
         executor: exec_client,
-        goal_keeper: keeper_client,
+        assistant: keeper_client,
         quality_gate: quality_client,
         tech_director: director_client,
         sandbox: SandboxConfig {
@@ -795,6 +803,7 @@ async fn start_task(
 
     let chat_pool = pool.clone();
     let join = tokio::spawn(async move {
+        let _workspace_guard = workspace_guard;
         let lock = chat_pool.chat_lock(task_id).await;
         let _guard = lock.lock().await;
         match orchestrator.run_prepared(task_id).await {
@@ -819,10 +828,11 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) {
         let settings = state.store.load_app_settings().await?;
         let models = &state.memory.models;
         let primary = models.primary(&settings).await?;
-        for role in polaris_core::TASK_ROLES {
-            let binding = match role {
+        for node in state.store.agents(task).await? {
+            let role = node.id;
+            let binding = match node.role {
                 polaris_core::AgentRole::Executor => &settings.executor,
-                polaris_core::AgentRole::GoalKeeper => &settings.goal_keeper,
+                polaris_core::AgentRole::Assistant => &settings.assistant,
                 polaris_core::AgentRole::TechDirector => &settings.tech_director,
                 polaris_core::AgentRole::QualityGate => &settings.quality_gate,
             };
@@ -874,7 +884,8 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) {
     }
     .await;
     if let Err(error) = result {
-        for role in polaris_core::TASK_ROLES {
+        for node in state.store.agents(task).await.unwrap_or_default() {
+            let role = node.id;
             while let Ok(Some(message)) = state.store.pending_chat(task, role).await {
                 if state
                     .store

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.7";
+pub const PROTOCOL_VERSION: &str = "0.8";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -53,7 +53,7 @@ pub enum Command {
         task_id: TaskId,
         message_id: Uuid,
         content: String,
-        recipients: Vec<polaris_core::AgentRole>,
+        recipients: Vec<polaris_core::AgentId>,
         broadcast: bool,
         confirmation: Option<String>,
     },
@@ -211,6 +211,7 @@ pub enum ServerEvent {
     TaskSnapshot {
         task_id: TaskId,
         recent_events: Vec<Event>,
+        agents: Vec<polaris_core::AgentNode>,
         messages: Vec<polaris_core::ChatMessage>,
         use_memory: bool,
         decisions: Vec<Decision>,

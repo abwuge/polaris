@@ -18,7 +18,7 @@ pub use orchestrator::{
     CancelHandle, Orchestrator, OrchestratorConfig, ProgressSnapshot, RunReport,
 };
 pub use qa::{QaOutcome, QualityGate};
-pub use roles::{DeviationAnalyzer, DeviationReport, GoalKeeper, TechDirector};
+pub use roles::{Assistant, DeviationAnalyzer, DeviationReport, TechDirector};
 pub use sandbox::{Sandbox, SandboxConfig, SandboxKind};
 pub use settings::{AppSettings, Protocol, ProviderProfile, RoleSettings, SandboxSettings};
 pub use store::Store;

@@ -34,6 +34,10 @@ pub type Result<T> = std::result::Result<T, ExecutorError>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum ExecutorStep {
+    Delegate {
+        tasks: Vec<DelegatedTask>,
+        intent: String,
+    },
     Read {
         file: String,
         intent: String,
@@ -59,7 +63,24 @@ pub enum ExecutorStep {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegatedTask {
+    pub title: String,
+    pub instruction: String,
+    pub role: polaris_core::AgentRole,
+    pub dod: polaris_core::DefinitionOfDone,
+}
+#[derive(Clone)]
+pub struct ExecutionCheckpoint {
+    history: Vec<HistoryEntry>,
+    working_summary: String,
+    archived_steps: usize,
+    compacted_items: Vec<serde_json::Value>,
+}
+
 pub struct Executor {
+    system: String,
+    can_delegate: bool,
     client: Arc<dyn LlmClient>,
     model: ModelId,
     sandbox: Sandbox,
@@ -95,6 +116,8 @@ impl Executor {
         dod: Vec<String>,
     ) -> Self {
         Self {
+            system: EXECUTOR_SYSTEM.into(),
+            can_delegate: false,
             context_client: client.clone(),
             client,
             model,
@@ -109,6 +132,38 @@ impl Executor {
             archived_steps: 0,
             context_changed: false,
             compacted_items: vec![],
+        }
+    }
+
+    pub fn as_controller(mut self) -> Self {
+        self.system = include_str!("../../../prompts/controller.md").into();
+        self.can_delegate = true;
+        self
+    }
+    pub fn checkpoint(&self) -> ExecutionCheckpoint {
+        ExecutionCheckpoint {
+            history: self.history.clone(),
+            working_summary: self.working_summary.clone(),
+            archived_steps: self.archived_steps,
+            compacted_items: self.compacted_items.clone(),
+        }
+    }
+    pub fn rewind(&mut self, checkpoint: &ExecutionCheckpoint) {
+        self.history = checkpoint.history.clone();
+        self.working_summary = checkpoint.working_summary.clone();
+        self.archived_steps = checkpoint.archived_steps;
+        self.compacted_items = checkpoint.compacted_items.clone();
+        self.pending_intervention = None;
+    }
+    pub fn delegated_tasks(&self) -> Option<Vec<DelegatedTask>> {
+        match &self.history.last()?.step {
+            ExecutorStep::Delegate { tasks, .. } => Some(tasks.clone()),
+            _ => None,
+        }
+    }
+    pub fn finish_delegation(&mut self, result: String) {
+        if let Some(h) = self.history.last_mut() {
+            h.observation = result;
         }
     }
 
@@ -172,7 +227,7 @@ impl Executor {
                 .compact(LlmRequest {
                     context_items: input,
                     model: self.model.clone(),
-                    system: Some(EXECUTOR_SYSTEM.into()),
+                    system: Some(self.system.clone()),
                     messages: vec![Message {
                         role: Role::User,
                         content: format!(
@@ -246,7 +301,7 @@ impl Executor {
             let request = LlmRequest {
                 context_items: self.compacted_items.clone(),
                 model: self.model.clone(),
-                system: Some(EXECUTOR_SYSTEM.to_string()),
+                system: Some(self.system.clone()),
                 messages: vec![Message {
                     role: Role::User,
                     content: self.build_user_prompt(),
@@ -293,6 +348,9 @@ impl Executor {
     pub fn latest_chat(&self) -> Option<(polaris_core::ChatKind, String)> {
         let h = self.history.last()?;
         let content = match &h.step {
+            ExecutorStep::Delegate { tasks, intent } => {
+                format!("{intent}\n委派 {} 个子任务\n{}", tasks.len(), h.observation)
+            }
             ExecutorStep::Read { file, intent } => {
                 format!("读取 {file}\n{intent}\n\n{}", h.observation)
             }
@@ -383,6 +441,24 @@ impl Executor {
 
     async fn apply_step(&self, step: &ExecutorStep) -> Result<(String, String, bool)> {
         match step {
+            ExecutorStep::Delegate { tasks, intent } => {
+                if !self.can_delegate
+                    || tasks.is_empty()
+                    || tasks.iter().any(|t| {
+                        t.title.trim().is_empty()
+                            || t.instruction.trim().is_empty()
+                            || !matches!(
+                                t.role,
+                                polaris_core::AgentRole::Executor
+                                    | polaris_core::AgentRole::TechDirector
+                            )
+                    })
+                {
+                    return Err(ExecutorError::Parse("invalid delegation; only controllers create execution or technical children".into(), String::new()));
+                }
+                Ok(("子任务待执行".into(), serde_json::json!({"type":"report","step":self.archived_steps+self.history.len()+1,
+                    "current_action":intent,"completed":[],"self_assessment":"delegating"}).to_string(), false))
+            }
             ExecutorStep::Read { file, intent } => {
                 let path = self.sandbox.workspace().join(file);
                 let contents = match tokio::fs::read_to_string(&path).await {

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use polaris_core::{
-    Decision, DecisionId, DeviationLevel, Event, EventSeq, Goal, InterventionLevel, TaskId,
+    Decision, DecisionId, DeviationLevel, Event, EventSeq, Goal, InterventionLevel,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -96,7 +96,7 @@ impl DeviationAnalyzer {
     }
 }
 
-pub struct GoalKeeper {
+pub struct Assistant {
     client: Arc<dyn LlmClient>,
     model: ModelId,
 }
@@ -108,14 +108,14 @@ struct Judgement {
     confidence: f32,
 }
 
-impl GoalKeeper {
+impl Assistant {
     pub fn new(client: Arc<dyn LlmClient>, model: ModelId) -> Self {
         Self { client, model }
     }
 
     pub async fn decide(
         &self,
-        task_id: TaskId,
+        node: &polaris_core::AgentNode,
         goal: &Goal,
         applies_at: EventSeq,
         report: &DeviationReport,
@@ -125,7 +125,7 @@ impl GoalKeeper {
         let (mut judgement, usage): (Judgement, _) = ask(
             self.client.as_ref(),
             &self.model,
-            include_str!("../../../prompts/goal-keeper.md"),
+            include_str!("../../../prompts/assistant.md"),
             serde_json::json!({ "goal": goal, "review": report, "previous_decision": last_decision,
                 "completion": completion }),
         )
@@ -154,7 +154,8 @@ impl GoalKeeper {
         Ok((
             Decision {
                 id: DecisionId::new(),
-                task_id,
+                task_id: node.task_id,
+                agent_id: node.id,
                 applies_at,
                 deviation: report.deviation,
                 level: judgement.level,

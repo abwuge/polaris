@@ -56,6 +56,9 @@ impl Store {
 
     async fn initialize_schema(&self) -> Result<()> {
         let stmts = [
+            "CREATE TABLE IF NOT EXISTS decision_agents (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS agent_nodes (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, body TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS event_agents (task_id TEXT NOT NULL, seq INTEGER NOT NULL, agent_id TEXT NOT NULL, PRIMARY KEY(task_id,seq))",
             "CREATE TABLE IF NOT EXISTS goals (
                 id TEXT PRIMARY KEY,
                 text TEXT NOT NULL,
@@ -219,18 +222,55 @@ impl Store {
     // ----- Events -----------------------------------------------------------
 
     pub async fn append_event(&self, event: &Event) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
-            "INSERT INTO events(task_id, seq, timestamp, kind_json, executor_intent)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO events(task_id,seq,timestamp,kind_json,executor_intent) VALUES(?,?,?,?,?)",
         )
-        .bind(event.task_id.0.to_string())
+        .bind(event.task_id.to_string())
         .bind(event.seq.0 as i64)
         .bind(event.timestamp.to_rfc3339())
         .bind(serde_json::to_string(&event.kind)?)
         .bind(event.executor_intent.as_deref())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if let Some(id) = event.agent_id {
+            sqlx::query("INSERT INTO event_agents(task_id,seq,agent_id) VALUES(?,?,?)")
+                .bind(event.task_id.to_string())
+                .bind(event.seq.0 as i64)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
+    }
+
+    pub async fn put_agent(&self, node: &polaris_core::AgentNode) -> Result<()> {
+        sqlx::query("INSERT INTO agent_nodes(id,task_id,body) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body")
+            .bind(node.id.to_string()).bind(node.task_id.to_string()).bind(serde_json::to_string(node)?)
+            .execute(&self.pool).await?;
+        Ok(())
+    }
+    pub async fn agents(&self, task: TaskId) -> Result<Vec<polaris_core::AgentNode>> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT body FROM agent_nodes WHERE task_id=? ORDER BY rowid")
+                .bind(task.to_string())
+                .fetch_all(&self.pool)
+                .await?;
+        rows.into_iter()
+            .map(|body| serde_json::from_str(&body).map_err(StoreError::from))
+            .collect()
+    }
+    pub async fn agent(
+        &self,
+        task: TaskId,
+        id: polaris_core::AgentId,
+    ) -> Result<polaris_core::AgentNode> {
+        self.agents(task)
+            .await?
+            .into_iter()
+            .find(|n| n.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("agent {id}")))
     }
 
     pub async fn last_event_seq(&self, task_id: TaskId) -> Result<EventSeq> {
@@ -244,7 +284,7 @@ impl Store {
 
     pub async fn recent_events(&self, task_id: TaskId, limit: u32) -> Result<Vec<Event>> {
         let rows = sqlx::query(
-            "SELECT seq, timestamp, kind_json, executor_intent
+            "SELECT seq, timestamp, kind_json, executor_intent, (SELECT agent_id FROM event_agents a WHERE a.task_id=events.task_id AND a.seq=events.seq) AS agent_id
              FROM events WHERE task_id = ?
              ORDER BY seq DESC LIMIT ?",
         )
@@ -262,6 +302,11 @@ impl Store {
             out.push(Event {
                 seq: EventSeq(r.get::<i64, _>("seq") as u64),
                 task_id,
+                agent_id: r
+                    .get::<Option<String>, _>("agent_id")
+                    .map(|s| Uuid::parse_str(&s).map(polaris_core::AgentId))
+                    .transpose()
+                    .map_err(|e| StoreError::Invalid(e.to_string()))?,
                 timestamp,
                 kind,
                 executor_intent: r.get("executor_intent"),
@@ -275,7 +320,7 @@ impl Store {
     /// poll for incremental updates without rescanning the whole stream.
     pub async fn events_after(&self, task_id: TaskId, after: EventSeq) -> Result<Vec<Event>> {
         let rows = sqlx::query(
-            "SELECT seq, timestamp, kind_json, executor_intent
+            "SELECT seq, timestamp, kind_json, executor_intent, (SELECT agent_id FROM event_agents a WHERE a.task_id=events.task_id AND a.seq=events.seq) AS agent_id
              FROM events WHERE task_id = ? AND seq > ?
              ORDER BY seq ASC",
         )
@@ -293,6 +338,11 @@ impl Store {
             out.push(Event {
                 seq: EventSeq(r.get::<i64, _>("seq") as u64),
                 task_id,
+                agent_id: r
+                    .get::<Option<String>, _>("agent_id")
+                    .map(|s| Uuid::parse_str(&s).map(polaris_core::AgentId))
+                    .transpose()
+                    .map_err(|e| StoreError::Invalid(e.to_string()))?,
                 timestamp,
                 kind,
                 executor_intent: r.get("executor_intent"),
@@ -313,6 +363,7 @@ impl Store {
     // ----- Decisions --------------------------------------------------------
 
     pub async fn put_decision(&self, d: &Decision) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO decisions(id, task_id, applies_at, deviation, level, rationale, instruction, confidence, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -327,15 +378,18 @@ impl Store {
         .bind(d.instruction.as_deref())
         .bind(d.confidence)
         .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        sqlx::query("INSERT INTO decision_agents(id,agent_id) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET agent_id=excluded.agent_id")
+            .bind(d.id.0.to_string()).bind(d.agent_id.to_string()).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
     pub async fn last_decision(&self, task_id: TaskId) -> Result<Option<Decision>> {
         let row = sqlx::query(
-            "SELECT id, applies_at, deviation, level, rationale, instruction, confidence
-             FROM decisions WHERE task_id = ? ORDER BY applies_at DESC LIMIT 1",
+            "SELECT decisions.id, applies_at, deviation, level, rationale, instruction, confidence, decision_agents.agent_id
+             FROM decisions JOIN decision_agents ON decisions.id=decision_agents.id WHERE task_id = ? ORDER BY applies_at DESC LIMIT 1",
         )
         .bind(task_id.0.to_string())
         .fetch_optional(&self.pool)
@@ -344,6 +398,7 @@ impl Store {
         Ok(Some(Decision {
             id: DecisionId(parse_uuid(r.get("id"))?),
             task_id,
+            agent_id: polaris_core::AgentId(parse_uuid(r.get("agent_id"))?),
             applies_at: EventSeq(r.get::<i64, _>("applies_at") as u64),
             deviation: parse_deviation(r.get("deviation"))?,
             level: parse_intervention(r.get("level"))?,
@@ -355,8 +410,8 @@ impl Store {
 
     pub async fn list_decisions(&self, task_id: TaskId) -> Result<Vec<Decision>> {
         let rows = sqlx::query(
-            "SELECT id, applies_at, deviation, level, rationale, instruction, confidence
-             FROM decisions WHERE task_id = ? ORDER BY applies_at ASC",
+            "SELECT decisions.id, applies_at, deviation, level, rationale, instruction, confidence, decision_agents.agent_id
+             FROM decisions JOIN decision_agents ON decisions.id=decision_agents.id WHERE task_id = ? ORDER BY applies_at ASC",
         )
         .bind(task_id.0.to_string())
         .fetch_all(&self.pool)
@@ -366,6 +421,7 @@ impl Store {
             out.push(Decision {
                 id: DecisionId(parse_uuid(r.get("id"))?),
                 task_id,
+                agent_id: polaris_core::AgentId(parse_uuid(r.get("agent_id"))?),
                 applies_at: EventSeq(r.get::<i64, _>("applies_at") as u64),
                 deviation: parse_deviation(r.get("deviation"))?,
                 level: parse_intervention(r.get("level"))?,

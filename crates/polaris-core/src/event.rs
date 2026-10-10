@@ -8,7 +8,7 @@ use uuid::Uuid;
 pub enum AgentRole {
     Executor,
     QualityGate,
-    GoalKeeper,
+    Assistant,
     TechDirector,
 }
 
@@ -53,6 +53,7 @@ impl std::fmt::Display for EventSeq {
 pub struct Event {
     pub seq: EventSeq,
     pub task_id: super::TaskId,
+    pub agent_id: Option<super::AgentId>,
     pub timestamp: DateTime<Utc>,
     pub kind: EventKind,
     /// Verbatim "intent" string from the executor, if any. Never paraphrased.
@@ -62,6 +63,9 @@ pub struct Event {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
+    AgentChanged {
+        node: super::AgentNode,
+    },
     RoleActivity {
         role: AgentRole,
         status: RoleStatus,

@@ -215,6 +215,7 @@ impl Telemetry {
         Event {
             seq,
             task_id: self.task_id,
+            agent_id: None,
             timestamp: Utc::now(),
             kind,
             executor_intent: intent,

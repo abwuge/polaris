@@ -140,7 +140,7 @@ impl Store {
             let mut settings: AppSettings = serde_json::from_str(&saved)?;
             for role in [
                 &mut settings.executor,
-                &mut settings.goal_keeper,
+                &mut settings.assistant,
                 &mut settings.quality_gate,
                 &mut settings.tech_director,
                 &mut settings.memory.reflection,

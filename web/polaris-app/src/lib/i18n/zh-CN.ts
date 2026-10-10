@@ -55,7 +55,7 @@ export function roleLabel(role: string): string {
       {
         executor: "执行者",
         quality_gate: "质检负责人",
-        goal_keeper: "项目负责人",
+        assistant: "助理",
         tech_director: "技术负责人",
       } as Record<string, string>
     )[role] ?? role
