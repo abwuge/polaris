@@ -16,6 +16,13 @@
   let checks = $state("");
   let useMemory = $state(true);
   let busy = $state(false);
+  const assistantProvider = $derived(
+    session.settings?.assistant.profile_id
+      ? session.providers.find(
+          (p) => p.profile.id === session.settings?.assistant.profile_id,
+        )
+      : session.primaryProvider,
+  );
   function lines(value: string): string[] {
     return value
       .split(/\r?\n/)
@@ -116,11 +123,11 @@
               />使用长期记忆</label
             >
           </details>
-          {#if session.primaryProvider?.account?.plan_enabled}<div
+          {#if assistantProvider?.account?.plan_enabled}<div
               class="plan-usage"
             >
               <span
-                >使用 ChatGPT 订阅 · {session.primaryProvider.account
+                >使用 ChatGPT 订阅 · {assistantProvider.account
                   .email}</span
               ><button
                 class="text-button"
@@ -132,8 +139,8 @@
             </div>{/if}
           <div class="form-footer">
             <span class="muted"
-              >{session.settings?.executor.model_override ||
-                session.primaryProvider?.profile.default_model ||
+              >{session.settings?.assistant.model_override ||
+                assistantProvider?.profile.default_model ||
                 ""}</span
             ><button
               type="submit"
