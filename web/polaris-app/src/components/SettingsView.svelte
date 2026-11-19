@@ -44,6 +44,9 @@
   let busy = $state(false);
 
   const tab = $derived(session.settingsTab);
+  const effectiveTab = $derived<SettingsTab>(
+    !session.connected && tab !== "appearance" ? "connection" : tab,
+  );
 
   const item = $derived(
     session.providers.find((p) => p.profile.id === selected) ?? null,
@@ -182,7 +185,7 @@
         <button
           type="button"
           class="settings-nav-btn"
-          class:active={tab === nav.id}
+          class:active={effectiveTab === nav.id}
           onclick={() => setTab(nav.id)}
         >
           {#if nav.id === "models"}
@@ -861,6 +864,12 @@
     display: grid;
     grid-template-columns: 28% 1fr;
     overflow: hidden;
+    background-clip: padding-box;
+  }
+
+  .pv-rail,
+  .pv-stage {
+    height: 100%;
   }
 
   .theme-preview[data-preview="dark"] {

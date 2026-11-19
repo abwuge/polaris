@@ -1015,7 +1015,7 @@
   }
 
   .empty-card {
-    max-width: 420px;
+    max-width: 440px;
     text-align: center;
     padding: 32px 28px;
     border-radius: var(--radius-xl);
@@ -1026,6 +1026,11 @@
     flex-direction: column;
     align-items: center;
     gap: 12px;
+  }
+
+  .empty-card p {
+    text-wrap: balance;
+    line-height: 1.6;
   }
 
   .empty-icon {

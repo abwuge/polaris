@@ -13,8 +13,14 @@ export class Theme {
   }
 
   setMode(mode: ThemeMode): void {
+    document.documentElement.dataset.themeSwitching = "true";
     this.mode = mode;
     this.apply();
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        delete document.documentElement.dataset.themeSwitching;
+      });
+    });
     try {
       localStorage.setItem("polaris.theme", mode);
     } catch {

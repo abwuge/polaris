@@ -394,6 +394,7 @@
     font-size: 13.5px;
     max-width: 520px;
     line-height: 1.6;
+    text-wrap: balance;
   }
 
   /* Setup Callout */
