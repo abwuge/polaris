@@ -16,8 +16,17 @@ import type {
 } from "./protocol/generated";
 
 export type View = "tasks" | "memory" | "settings";
+export type SettingsTab =
+  | "models"
+  | "execution"
+  | "context"
+  | "memory"
+  | "appearance"
+  | "connection";
+
 export class Session {
   view = $state<View>("tasks");
+  settingsTab = $state<SettingsTab>("models");
   connection = $state<"idle" | "connecting" | "connected" | "failed">("idle");
   connectionName = $state("");
   detail = $state("");
@@ -204,7 +213,20 @@ export class Session {
       pct_used: 0,
     };
   }
+  openSettings(tab?: SettingsTab): void {
+    if (tab) this.settingsTab = tab;
+    this.view = "settings";
+  }
+  newTask(): void {
+    if (this.selected) {
+      this.send({ type: "unsubscribe_task", task_id: this.selected });
+    }
+    this.clearTask();
+    this.view = "tasks";
+  }
   openTask(id: string): void {
+    this.view = "tasks";
+    if (this.selected === id) return;
     if (this.selected)
       this.send({ type: "unsubscribe_task", task_id: this.selected });
     this.clearTask();

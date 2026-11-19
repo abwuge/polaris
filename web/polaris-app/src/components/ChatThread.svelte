@@ -1,85 +1,1119 @@
 <script lang="ts">
-  import { tick } from 'svelte';
-  import { Send, ArrowLeft, X } from '@lucide/svelte';
-  import type { AgentId, ChatMessage } from '../lib/protocol/generated';
-  import type { Session } from '../lib/session.svelte';
-  import { memberLabel } from '../lib/chat';
-  let { session, messages, title, role = null, onback }: { session: Session; messages: ChatMessage[]; title: string; role?: AgentId | null; onback?: () => void } = $props();
-  const roleLabel = (id: AgentId) => memberLabel(session.agents, id);
-  const taskRoles = $derived(session.agents.map(n => n.id));
-  let draft = $state('');
+  import { tick } from "svelte";
+  import {
+    Send,
+    X,
+    Terminal,
+    ChevronDown,
+    ArrowDown,
+    Compass,
+    Layers,
+    ShieldCheck,
+    Users,
+    Check,
+    Clock,
+    AlertCircle,
+    Info,
+    Copy,
+    Megaphone,
+  } from "@lucide/svelte";
+  import type {
+    AgentId,
+    AgentNode,
+    ChatMessage,
+  } from "../lib/protocol/generated";
+  import type { Session } from "../lib/session.svelte";
+  import { memberLabel } from "../lib/chat";
+  import { roleLabel as roleTypeLabel, agentStatusLabel } from "../lib/i18n";
+  import { formatShortTime } from "../lib/format";
+
+  let {
+    session,
+    messages,
+    title,
+    role = null,
+    subtitle = "",
+  }: {
+    session: Session;
+    messages: ChatMessage[];
+    title: string;
+    role?: AgentId | null;
+    subtitle?: string;
+  } = $props();
+
+  const agentNode = $derived<AgentNode | null>(
+    role ? (session.agents.find((n) => n.id === role) ?? null) : null,
+  );
+  const roleName = (id: AgentId) => memberLabel(session.agents, id);
+  const roleType = (id: AgentId) =>
+    session.agents.find((n) => n.id === id)?.role ?? "executor";
+  const taskRoles = $derived(session.agents.map((n) => n.id));
+
+  let draft = $state("");
   let recipients = $state<AgentId[]>([]);
   let broadcast = $state(false);
   let busy = $state(false);
-  let error = $state('');
-  let failed = $state<{ id: string; content: string; recipients: AgentId[]; broadcast: boolean } | null>(null);
+  let error = $state("");
+  let failed = $state<{
+    id: string;
+    content: string;
+    recipients: AgentId[];
+    broadcast: boolean;
+  } | null>(null);
+  let showBrief = $state(false);
+  let copiedId = $state("");
+
   let dialog: HTMLDialogElement;
   let confirmInput: HTMLInputElement;
-  let confirmation = $state('');
+  let confirmation = $state("");
   let viewport: HTMLDivElement;
   let follow = $state(true);
-  const targets = $derived(role ? [role] : broadcast ? taskRoles : recipients.length ? recipients : session.agents.filter(n => n.role === 'assistant' && n.parent_id === null).map(n => n.id));
-  const activity = $derived(role ? session.events.filter(e => e.agent_id === role).map(e => e.kind).filter(k => k.type === 'role_activity').at(-1) : null);
+
+  const targets = $derived(
+    role
+      ? [role]
+      : broadcast
+        ? taskRoles
+        : recipients.length
+          ? recipients
+          : session.agents
+              .filter((n) => n.role === "assistant" && n.parent_id === null)
+              .map((n) => n.id),
+  );
+
+  const activity = $derived(
+    role
+      ? session.events
+          .filter((e) => e.agent_id === role)
+          .map((e) => e.kind)
+          .filter((k) => k.type === "role_activity")
+          .at(-1)
+      : null,
+  );
+
   $effect(() => {
     messages.length;
-    if (follow) void tick().then(() => { if (viewport) viewport.scrollTop = viewport.scrollHeight; });
+    if (follow) {
+      void tick().then(() => {
+        if (viewport) viewport.scrollTop = viewport.scrollHeight;
+      });
+    }
   });
-  function toggle(id: AgentId) {
-    broadcast = false;
-    recipients = recipients.includes(id) ? recipients.filter(r => r !== id) : [...recipients, id];
-    if (recipients.length === taskRoles.length) { recipients = []; broadcast = true; }
+
+  function scrollToBottom(): void {
+    follow = true;
+    if (viewport) {
+      viewport.scrollTo({ top: viewport.scrollHeight, behavior: "smooth" });
+    }
   }
-  async function submit(confirmed = false) {
+
+  function toggleRecipient(id: AgentId): void {
+    broadcast = false;
+    recipients = recipients.includes(id)
+      ? recipients.filter((r) => r !== id)
+      : [...recipients, id];
+    if (recipients.length === taskRoles.length && taskRoles.length > 0) {
+      recipients = [];
+      broadcast = true;
+    }
+  }
+
+  async function submit(confirmed = false): Promise<void> {
     if (!draft.trim() || busy) return;
     if (broadcast && !confirmed) {
-      confirmation = ''; dialog.showModal(); await tick(); confirmInput.focus(); return;
+      confirmation = "";
+      dialog.showModal();
+      await tick();
+      confirmInput?.focus();
+      return;
     }
-    const message = failed && failed.content === draft.trim() && failed.broadcast === broadcast && JSON.stringify(failed.recipients) === JSON.stringify(targets) ? failed : { id: crypto.randomUUID(), content: draft.trim(), recipients: [...targets], broadcast };
-    busy = true; error = '';
+    const trimmed = draft.trim();
+    const message =
+      failed &&
+      failed.content === trimmed &&
+      failed.broadcast === broadcast &&
+      JSON.stringify(failed.recipients) === JSON.stringify(targets)
+        ? failed
+        : {
+            id: crypto.randomUUID(),
+            content: trimmed,
+            recipients: [...targets],
+            broadcast,
+          };
+    busy = true;
+    error = "";
     try {
-      await session.request({ type: 'send_message', task_id: session.selected!, message_id: message.id, content: message.content, recipients: message.recipients, broadcast: message.broadcast, confirmation: confirmed ? 'YES' : null });
-      draft = ''; failed = null; follow = true;
-      session.send({ type: 'get_task_snapshot', task_id: session.selected! });
-    } catch (e) { error = e instanceof Error ? e.message : String(e); failed = message; }
-    finally { busy = false; }
+      await session.request({
+        type: "send_message",
+        task_id: session.selected!,
+        message_id: message.id,
+        content: message.content,
+        recipients: message.recipients,
+        broadcast: message.broadcast,
+        confirmation: confirmed ? "YES" : null,
+      });
+      draft = "";
+      failed = null;
+      follow = true;
+      session.send({ type: "get_task_snapshot", task_id: session.selected! });
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+      failed = message;
+    } finally {
+      busy = false;
+    }
   }
-  function delivery(message: ChatMessage): string {
-    if (!message.deliveries.length) return '';
-    return message.deliveries.map(d => `${roleLabel(d.role)}：${d.status === 'pending' ? '等待接收' : d.status === 'delivered' ? '已回复' : d.error || '回复失败'}`).join(' · ');
+
+  async function copyText(id: string, text: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedId = id;
+      window.setTimeout(() => {
+        if (copiedId === id) copiedId = "";
+      }, 1500);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts.
+    }
   }
+
+  const hasBrief = $derived(
+    Boolean(
+      agentNode &&
+        (agentNode.instruction ||
+          agentNode.result ||
+          agentNode.dod.criteria.length ||
+          agentNode.dod.checks.length),
+    ),
+  );
 </script>
-<section class="chat-thread card" aria-label={title}>
-  <header class="chat-header">
-    <div class="chat-heading">{#if onback}<button class="icon-button" aria-label="返回角色树" onclick={onback}><ArrowLeft size={18}/></button>{/if}<div><h3>{title}</h3>{#if activity?.type === 'role_activity'}<small>{activity.summary}</small>{/if}</div></div>
-    <small>{messages.length} 条消息</small>
-  </header>
-  <div class="chat-messages" bind:this={viewport} onscroll={() => { follow = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 80; }}>
-    {#each messages as message (message.id)}
-      <article class="chat-message" class:from-user={message.sender.type === 'user'} class:tool-message={message.kind === 'tool'}>
-        <div class="message-meta"><strong>{message.sender.type === 'user' ? '你' : roleLabel(message.sender.role)}</strong><span>{message.kind === 'tool' ? '工具调用' : message.kind === 'handoff' ? '工作指令' : ''}</span><time datetime={message.timestamp}>{new Date(message.timestamp).toLocaleTimeString('zh-CN', {hour:'2-digit',minute:'2-digit'})}</time></div>
-        <div class="message-bubble">
-          {#if message.recipients.length}<div class="message-targets">{#each message.recipients as target}<span>@{roleLabel(target)}</span>{/each}</div>{/if}
-          {#if message.kind === 'tool'}<details><summary>{message.content.split('\n')[0]}</summary><pre>{message.content}</pre></details>{:else}<p>{message.content}</p>{/if}
+
+<section class="chat-studio" aria-label={title}>
+  <header class="chat-top">
+    <div class="chat-top-left">
+      <span class="chat-avatar" data-role={agentNode?.role ?? "group"}>
+        {#if agentNode?.role === "assistant"}
+          <Compass size={15} />
+        {:else if agentNode?.role === "tech_director"}
+          <Layers size={15} />
+        {:else if agentNode?.role === "quality_gate"}
+          <ShieldCheck size={15} />
+        {:else if agentNode}
+          <Terminal size={15} />
+        {:else}
+          <Users size={15} />
+        {/if}
+      </span>
+      <div class="chat-title-group">
+        <div class="chat-title-row">
+          <h3>{title}</h3>
+          {#if agentNode}
+            <span class="pill sm-pill">{roleTypeLabel(agentNode.role)}</span>
+            <span
+              class="pill sm-pill"
+              class:running={agentNode.status === "running"}
+              class:succeeded={agentNode.status === "succeeded"}
+              class:failed={agentNode.status === "failed"}
+              class:waiting={agentNode.status === "waiting"}
+            >
+              {agentStatusLabel(agentNode.status)}
+            </span>
+          {/if}
         </div>
-        {#if message.deliveries.length}<small class:delivery-error={message.deliveries.some(d => d.status === 'failed')}>{delivery(message)}</small>{/if}
-      </article>
-    {:else}<div class="chat-empty"><p>这里显示{role ? roleLabel(role) : '任务团队'}的交流和工作记录。</p></div>{/each}
-    {#if failed}<article class="chat-message from-user"><div class="message-bubble failed-message"><p>{failed.content}</p></div><small class="delivery-error">发送失败 · {error} · 可点击发送重试</small></article>{/if}
+        {#if activity?.type === "role_activity"}
+          <span class="chat-subtitle">
+            {#if activity.model}
+              <code>{activity.model}</code> ·
+            {/if}
+            {activity.summary}
+          </span>
+        {:else if subtitle}
+          <span class="chat-subtitle">{subtitle}</span>
+        {/if}
+      </div>
+    </div>
+
+    <div class="chat-top-right">
+      {#if hasBrief}
+        <button
+          type="button"
+          class="sm ghost"
+          class:brief-active={showBrief}
+          onclick={() => (showBrief = !showBrief)}
+        >
+          <Info size={13} />
+          <span>职责与结果</span>
+        </button>
+      {/if}
+      <span class="muted tabular msg-count">{messages.length} 条</span>
+    </div>
+  </header>
+
+  {#if showBrief && agentNode}
+    <div class="agent-brief">
+      {#if agentNode.instruction}
+        <div class="brief-item">
+          <span class="brief-label">分配指令</span>
+          <p>{agentNode.instruction}</p>
+        </div>
+      {/if}
+      {#if agentNode.dod.criteria.length > 0}
+        <div class="brief-item">
+          <span class="brief-label">验收标准</span>
+          <ul>
+            {#each agentNode.dod.criteria as item}
+              <li>{item}</li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
+      {#if agentNode.dod.checks.length > 0}
+        <div class="brief-item">
+          <span class="brief-label">检查命令</span>
+          <div class="brief-checks">
+            {#each agentNode.dod.checks as cmd}
+              <code>{cmd}</code>
+            {/each}
+          </div>
+        </div>
+      {/if}
+      {#if agentNode.result}
+        <div class="brief-item">
+          <span class="brief-label">执行结果</span>
+          <p>{agentNode.result}</p>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  <div class="chat-body-wrap">
+    <div
+      class="chat-stream"
+      bind:this={viewport}
+      onscroll={() => {
+        if (!viewport) return;
+        follow =
+          viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 90;
+      }}
+    >
+      {#each messages as message (message.id)}
+        {@const isUser = message.sender.type === "user"}
+        {@const senderRole =
+          message.sender.type === "role" ? roleType(message.sender.role) : "user"}
+        <article
+          class="msg"
+          class:from-user={isUser}
+          class:is-tool={message.kind === "tool"}
+          class:is-handoff={message.kind === "handoff"}
+        >
+          <div class="msg-header">
+            {#if !isUser}
+              <span class="msg-dot" data-role={senderRole}></span>
+            {/if}
+            <strong class="msg-sender">
+              {message.sender.type === "user" ? "你" : roleName(message.sender.role)}
+            </strong>
+            {#if message.kind === "handoff"}
+              <span class="kind-tag handoff">工作指令</span>
+            {:else if message.kind === "tool"}
+              <span class="kind-tag tool">工具调用</span>
+            {/if}
+            <time class="msg-time tabular" datetime={message.timestamp}>
+              {formatShortTime(message.timestamp)}
+            </time>
+          </div>
+
+          {#if message.kind === "tool"}
+            <details class="tool-card">
+              <summary class="tool-card-head">
+                <span class="tool-card-left">
+                  <Terminal size={13} />
+                  <span class="tool-card-title">
+                    {message.content.split("\n")[0] || "工具输出"}
+                  </span>
+                </span>
+                <span class="tool-card-chevron"><ChevronDown size={14} /></span>
+              </summary>
+              <div class="tool-card-body">
+                <div class="tool-card-actions">
+                  <button
+                    type="button"
+                    class="sm ghost"
+                    onclick={() => copyText(message.id, message.content)}
+                  >
+                    {#if copiedId === message.id}
+                      <Check size={12} />
+                      已复制
+                    {:else}
+                      <Copy size={12} />
+                      复制
+                    {/if}
+                  </button>
+                </div>
+                <pre>{message.content}</pre>
+              </div>
+            </details>
+          {:else}
+            <div class="msg-bubble">
+              {#if message.recipients.length > 0}
+                <div class="msg-mentions">
+                  {#each message.recipients as target}
+                    <span class="mention-chip">@{roleName(target)}</span>
+                  {/each}
+                </div>
+              {/if}
+              <p class="msg-text">{message.content}</p>
+            </div>
+          {/if}
+
+          {#if message.deliveries.length > 0}
+            <div class="msg-deliveries">
+              {#each message.deliveries as d}
+                <span
+                  class="delivery-chip"
+                  class:delivered={d.status === "delivered"}
+                  class:pending={d.status === "pending"}
+                  class:failed={d.status === "failed"}
+                >
+                  {#if d.status === "delivered"}
+                    <Check size={11} />
+                  {:else if d.status === "pending"}
+                    <Clock size={11} />
+                  {:else}
+                    <AlertCircle size={11} />
+                  {/if}
+                  <span>
+                    {roleName(d.role)}
+                    {#if d.status === "pending"}
+                      · 等待接收
+                    {:else if d.status === "delivered"}
+                      · 已回复
+                    {:else}
+                      · {d.error || "回复失败"}
+                    {/if}
+                  </span>
+                </span>
+              {/each}
+            </div>
+          {/if}
+        </article>
+      {:else}
+        <div class="chat-empty">
+          <div class="chat-empty-icon">
+            {#if role}
+              <Compass size={22} />
+            {:else}
+              <Users size={22} />
+            {/if}
+          </div>
+          <p>
+            这里显示{role ? roleName(role) : "任务团队"}的交流、工具结果与补充指令。
+          </p>
+          <span class="muted">
+            你可以随时发送补充要求来调整执行方向，无需打断整个任务。
+          </span>
+        </div>
+      {/each}
+
+      {#if failed}
+        <article class="msg from-user">
+          <div class="msg-bubble failed-bubble">
+            <p class="msg-text">{failed.content}</p>
+          </div>
+          <div class="msg-deliveries">
+            <span class="delivery-chip failed">
+              <AlertCircle size={11} />
+              发送失败 · {error} · 点击发送即可重试
+            </span>
+          </div>
+        </article>
+      {/if}
+    </div>
+
+    {#if !follow && messages.length > 3}
+      <button
+        type="button"
+        class="jump-bottom"
+        onclick={scrollToBottom}
+        aria-label="滚动到最新消息"
+      >
+        <ArrowDown size={13} />
+        <span>最新消息</span>
+      </button>
+    {/if}
   </div>
-  <form class="chat-composer" onsubmit={(e) => { e.preventDefault(); void submit(); }}>
-    {#if !role}<div class="recipient-picker" aria-label="消息接收对象">
-      {#each taskRoles as id}<button type="button" class:selected={recipients.includes(id) && !broadcast} aria-pressed={recipients.includes(id) && !broadcast} onclick={() => toggle(id)}> @{roleLabel(id)}</button>{/each}
-      <button type="button" class:selected={broadcast} aria-pressed={broadcast} onclick={() => { broadcast = !broadcast; recipients = []; }}>@全体成员</button>
-    </div>{/if}
-    <textarea aria-label="聊天消息" rows="3" bind:value={draft} placeholder={role ? `发送给${roleLabel(role)}` : '发送消息；未选择 @ 对象时发给助理'} onkeydown={(e) => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); void submit(); } }}></textarea>
-    <div class="row-between"><small>发送给 {broadcast ? '全体成员' : targets.map(roleLabel).join('、')}</small><button class="primary" disabled={!session.connected || !draft.trim() || busy} type="submit"><Send size={14}/>{busy ? '发送中' : '发送'}</button></div>
+
+  <form
+    class="chat-composer"
+    onsubmit={(e) => {
+      e.preventDefault();
+      void submit();
+    }}
+  >
+    {#if !role && taskRoles.length > 0}
+      <div class="recipient-bar" aria-label="消息接收对象">
+        {#each taskRoles as id}
+          <button
+            type="button"
+            class="recipient-pill"
+            class:selected={recipients.includes(id) && !broadcast}
+            aria-pressed={recipients.includes(id) && !broadcast}
+            onclick={() => toggleRecipient(id)}
+          >
+            @{roleName(id)}
+          </button>
+        {/each}
+        <button
+          type="button"
+          class="recipient-pill broadcast-pill"
+          class:selected={broadcast}
+          aria-pressed={broadcast}
+          onclick={() => {
+            broadcast = !broadcast;
+            recipients = [];
+          }}
+        >
+          <Megaphone size={11} />
+          @全体成员
+        </button>
+      </div>
+    {/if}
+
+    <div class="composer-box">
+      <textarea
+        aria-label="聊天消息"
+        rows="2"
+        bind:value={draft}
+        placeholder={role
+          ? `给 ${roleName(role)} 发送补充指令或提问…`
+          : "发送消息调整方向；未选择 @ 对象时默认发给助理…"}
+        onkeydown={(e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+            e.preventDefault();
+            void submit();
+          }
+        }}
+      ></textarea>
+      <div class="composer-bar">
+        <span class="target-hint">
+          发送给
+          <strong>
+            {broadcast
+              ? "全体成员"
+              : targets.length
+                ? targets.map(roleName).join("、")
+                : "助理"}
+          </strong>
+        </span>
+        <div class="row-gap">
+          <span class="kbd-hint">⌘↵</span>
+          <button
+            class="primary sm"
+            disabled={!session.connected || !draft.trim() || busy}
+            type="submit"
+          >
+            <Send size={13} />
+            <span>{busy ? "发送中…" : "发送"}</span>
+          </button>
+        </div>
+      </div>
+    </div>
   </form>
 </section>
-<dialog bind:this={dialog} class="broadcast-dialog" onclose={() => { confirmation = ''; }}>
-  <form onsubmit={(e) => { e.preventDefault(); if (confirmation !== 'YES') return; dialog.close(); void submit(true); }}>
-    <div class="row-between"><h3>发送给全体成员</h3><button type="button" class="icon-button" aria-label="取消广播" onclick={() => dialog.close()}><X size={18}/></button></div>
-    <p>所有角色都会接收这条消息。请输入 <strong>YES</strong> 确认发送。</p>
-    <label>确认文字<input bind:this={confirmInput} bind:value={confirmation} aria-label="输入 YES 确认广播" autocomplete="off" /></label>
-    <div class="dialog-actions"><button type="button" onclick={() => dialog.close()}>取消</button><button class="primary" type="submit" disabled={confirmation !== 'YES'}>确认发送</button></div>
+
+<dialog
+  bind:this={dialog}
+  class="modal"
+  onclose={() => {
+    confirmation = "";
+  }}
+>
+  <form
+    onsubmit={(e) => {
+      e.preventDefault();
+      if (confirmation !== "YES") return;
+      dialog.close();
+      void submit(true);
+    }}
+  >
+    <div class="modal-header">
+      <div class="row-gap">
+        <Megaphone size={16} />
+        <h3>广播给全体成员</h3>
+      </div>
+      <button
+        type="button"
+        class="icon-btn"
+        aria-label="取消广播"
+        onclick={() => dialog.close()}
+      >
+        <X size={16} />
+      </button>
+    </div>
+    <div class="modal-body">
+      <p class="secondary">
+        当前任务中的所有角色都会同时收到这条消息并据此调整行为。请输入
+        <strong>YES</strong> 确认发送。
+      </p>
+      <div class="field">
+        <label class="field-label" for="broadcast-confirm">确认文字</label>
+        <input
+          id="broadcast-confirm"
+          bind:this={confirmInput}
+          bind:value={confirmation}
+          aria-label="输入 YES 确认广播"
+          placeholder="输入 YES"
+          autocomplete="off"
+        />
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" onclick={() => dialog.close()}>取消</button>
+      <button class="primary" type="submit" disabled={confirmation !== "YES"}>
+        确认发送
+      </button>
+    </div>
   </form>
 </dialog>
+
+<style>
+  .chat-studio {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    background: var(--bg-canvas);
+  }
+
+  .chat-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    flex-shrink: 0;
+  }
+
+  .chat-top-left {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+  }
+
+  .chat-avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .chat-avatar[data-role="tech_director"] {
+    background: var(--status-director-soft);
+    color: var(--status-director);
+  }
+
+  .chat-avatar[data-role="quality_gate"] {
+    background: var(--status-info-soft);
+    color: var(--status-info);
+  }
+
+  .chat-avatar[data-role="executor"] {
+    background: var(--status-running-soft);
+    color: var(--status-running);
+  }
+
+  .chat-title-group {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .chat-title-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .chat-title-row h3 {
+    font-size: 14px;
+    font-weight: 620;
+  }
+
+  .sm-pill {
+    font-size: 10.5px;
+    padding: 1px 7px;
+  }
+
+  .chat-subtitle {
+    font-size: 12px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .chat-top-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .brief-active {
+    background: var(--accent-soft) !important;
+    color: var(--accent) !important;
+  }
+
+  .msg-count {
+    font-size: 12px;
+  }
+
+  /* Agent Brief Drawer */
+  .agent-brief {
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface-2);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-height: 220px;
+    overflow-y: auto;
+    flex-shrink: 0;
+  }
+
+  .brief-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .brief-label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+
+  .brief-item p {
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+  }
+
+  .brief-item ul {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    line-height: 1.55;
+  }
+
+  .brief-checks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .brief-checks code {
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: var(--bg-code);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+
+  /* Message Stream */
+  .chat-body-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .chat-stream {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .msg {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-width: min(84%, 720px);
+    align-self: flex-start;
+    min-width: 0;
+  }
+
+  .msg.from-user {
+    align-self: flex-end;
+    align-items: flex-end;
+  }
+
+  .msg.is-tool {
+    width: min(100%, 720px);
+    max-width: min(94%, 760px);
+  }
+
+  .msg-header {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    padding: 0 2px;
+  }
+
+  .msg-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .msg-dot[data-role="tech_director"] {
+    background: var(--status-director);
+  }
+
+  .msg-dot[data-role="quality_gate"] {
+    background: var(--status-info);
+  }
+
+  .msg-dot[data-role="executor"] {
+    background: var(--status-running);
+  }
+
+  .msg-sender {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .kind-tag {
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    font-weight: 550;
+  }
+
+  .kind-tag.handoff {
+    background: var(--status-director-soft);
+    color: var(--status-director);
+  }
+
+  .kind-tag.tool {
+    background: var(--status-info-soft);
+    color: var(--status-info);
+  }
+
+  .msg-time {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .msg-bubble {
+    padding: 11px 15px;
+    border-radius: 4px 14px 14px 14px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-sm);
+    overflow-wrap: anywhere;
+  }
+
+  .msg.from-user .msg-bubble {
+    border-radius: 14px 4px 14px 14px;
+    background: color-mix(in srgb, var(--accent) 13%, var(--bg-surface));
+    border-color: var(--accent-border);
+  }
+
+  .msg.is-handoff .msg-bubble {
+    border-left: 3px solid var(--status-director);
+  }
+
+  .failed-bubble {
+    border-color: color-mix(in srgb, var(--status-danger) 55%, transparent) !important;
+  }
+
+  .msg-mentions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 6px;
+  }
+
+  .mention-chip {
+    font-size: 11.5px;
+    font-weight: 550;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 1px 7px;
+    border-radius: var(--radius-pill);
+  }
+
+  .msg-text {
+    white-space: pre-wrap;
+    font-size: 13.5px;
+    line-height: 1.65;
+    color: var(--text-primary);
+  }
+
+  /* Tool Accordion Card */
+  .tool-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    overflow: hidden;
+    width: 100%;
+  }
+
+  .tool-card-head {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    cursor: pointer;
+    user-select: none;
+    color: var(--text-secondary);
+    transition: background 0.14s ease;
+  }
+
+  .tool-card-head::-webkit-details-marker {
+    display: none;
+  }
+
+  .tool-card-head:hover {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+
+  .tool-card-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .tool-card-title {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tool-card-chevron {
+    display: flex;
+    flex-shrink: 0;
+    transition: transform 0.16s ease;
+  }
+
+  .tool-card[open] .tool-card-chevron {
+    transform: rotate(180deg);
+  }
+
+  .tool-card-body {
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-code);
+    padding: 8px 12px 12px;
+  }
+
+  .tool-card-actions {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 4px;
+  }
+
+  .tool-card-body pre {
+    max-height: 320px;
+    overflow-y: auto;
+    font-size: 12px;
+    line-height: 1.6;
+  }
+
+  /* Deliveries */
+  .msg-deliveries {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 0 2px;
+  }
+
+  .delivery-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .delivery-chip.delivered {
+    color: var(--status-success);
+  }
+
+  .delivery-chip.failed {
+    color: var(--status-danger);
+  }
+
+  /* Empty State */
+  .chat-empty {
+    margin: auto;
+    text-align: center;
+    max-width: 360px;
+    padding: 28px 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .chat-empty-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    display: grid;
+    place-items: center;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    margin-bottom: 4px;
+  }
+
+  .chat-empty p {
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .jump-bottom {
+    position: absolute;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 6px 12px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-glass);
+    backdrop-filter: blur(10px);
+    box-shadow: var(--shadow-md);
+    font-size: 12px;
+  }
+
+  /* Composer */
+  .chat-composer {
+    padding: 12px 18px 16px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    flex-shrink: 0;
+  }
+
+  .recipient-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .recipient-pill {
+    padding: 3px 9px;
+    font-size: 11.5px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+
+  .recipient-pill.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .recipient-pill.broadcast-pill.selected {
+    background: var(--status-warn-soft);
+    border-color: color-mix(in srgb, var(--status-warn) 40%, transparent);
+    color: var(--status-warn);
+  }
+
+  .composer-box {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    overflow: hidden;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .composer-box:focus-within {
+    border-color: var(--accent-border);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .composer-box textarea {
+    border: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    padding: 10px 12px 6px !important;
+    font-size: 13.5px;
+    min-height: 54px;
+    max-height: 160px;
+    resize: none;
+  }
+
+  .composer-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 10px 8px 12px;
+  }
+
+  .target-hint {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .target-hint strong {
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+
+  .kbd-hint {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  @media (max-width: 600px) {
+    .chat-stream {
+      padding: 14px 12px;
+    }
+    .msg {
+      max-width: 94%;
+    }
+    .chat-top,
+    .chat-composer {
+      padding-left: 12px;
+      padding-right: 12px;
+    }
+    .kbd-hint {
+      display: none;
+    }
+  }
+</style>
