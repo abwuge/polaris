@@ -156,7 +156,7 @@ impl MemoryService {
             None => {
                 let role = self
                     .models
-                    .reflection(settings)
+                    .reflection(task_id, settings)
                     .await
                     .map_err(|e| StoreError::Invalid(e.to_string()))?;
                 (role.client, role.model)

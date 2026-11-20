@@ -42,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
         model_override: model.into(),
     };
     settings.executor = binding(&low);
-    settings.assistant = binding(&high);
+    settings.primary_provider = profile.id.clone();
     settings.tech_director = binding(&high);
     settings.quality_gate = binding(&high);
     store.save_app_settings(&settings).await?;

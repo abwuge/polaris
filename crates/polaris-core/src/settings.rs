@@ -27,6 +27,8 @@ pub struct ProviderAccount {
 pub struct ModelOption {
     pub id: String,
     pub name: String,
+    pub capabilities: Option<String>,
+    pub cost_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -38,7 +40,7 @@ pub struct ProviderProfile {
     pub default_model: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RoleSettings {
     pub profile_id: String,
     pub model_override: String,
@@ -89,7 +91,8 @@ impl Default for ContextSettings {
 pub struct AppSettings {
     pub memory: crate::MemorySettings,
     pub executor: RoleSettings,
-    pub assistant: RoleSettings,
+    pub primary_provider: String,
+    pub model_preference: String,
     pub quality_gate: RoleSettings,
     pub tech_director: RoleSettings,
     pub default_workspace: String,
@@ -107,7 +110,8 @@ impl Default for AppSettings {
         Self {
             memory: crate::MemorySettings::default(),
             executor: RoleSettings::default(),
-            assistant: RoleSettings::default(),
+            primary_provider: String::new(),
+            model_preference: String::new(),
             quality_gate: RoleSettings::default(),
             tech_director: RoleSettings::default(),
             default_workspace: String::new(),
@@ -135,7 +139,8 @@ mod settings_tests {
             "memory",
             "task_budget",
             "context",
-            "assistant",
+            "primary_provider",
+            "model_preference",
             "quality_gate",
             "tech_director",
             "default_max_revisions",

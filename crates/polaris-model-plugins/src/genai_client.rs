@@ -274,6 +274,131 @@ fn http_error(status: u16) -> String {
     }
 }
 
+pub struct ApiProvider;
+
+#[async_trait]
+impl polaris_runtime::llm::models::ModelProvider for ApiProvider {
+    fn protocols(&self) -> &[&str] {
+        &[
+            "openai",
+            "openai_cc",
+            "anthropic",
+            "gemini",
+            "ollama",
+            "xai",
+            "deepseek",
+        ]
+    }
+
+    async fn client(
+        &self,
+        profile: &ProviderProfile,
+    ) -> anyhow::Result<std::sync::Arc<dyn LlmClient>> {
+        Ok(std::sync::Arc::new(GenaiClient::from_profile(profile)?))
+    }
+
+    fn cost_description(&self, profile: &ProviderProfile) -> &'static str {
+        if profile.protocol == "ollama" {
+            "local inference; no remote token charge"
+        } else {
+            "API; price depends on the configured gateway"
+        }
+    }
+
+    async fn models(
+        &self,
+        profile: &ProviderProfile,
+    ) -> anyhow::Result<Vec<polaris_core::ModelOption>> {
+        let client = GenaiClient::from_profile(profile)?;
+        let adapter = adapter_for(&profile.protocol)?;
+        let target = client
+            .inner
+            .resolve_service_target(ModelIden::new(adapter, ""))
+            .await
+            .map_err(|_| anyhow::anyhow!("无法读取模型服务的连接配置"))?;
+        // Discovery uses the same resolved endpoint and credentials as inference.
+        let base = target.endpoint.base_url();
+        let key = target.auth.single_key_value().ok();
+        let mut request = client
+            .http
+            .get(format!(
+                "{}{}",
+                base,
+                if profile.protocol == "ollama" {
+                    "api/tags"
+                } else {
+                    "models"
+                }
+            ))
+            .timeout(std::time::Duration::from_secs(10));
+        if let Some(key) = key {
+            request = match profile.protocol.as_str() {
+                "anthropic" => request
+                    .header("x-api-key", key)
+                    .header("anthropic-version", "2023-06-01"),
+                "gemini" => request.header("x-goog-api-key", key),
+                _ => request.bearer_auth(key),
+            };
+        }
+        let data: serde_json::Value =
+            async { request.send().await?.error_for_status()?.json().await }
+                .await
+                .map_err(|_| anyhow::anyhow!("无法读取模型列表，请检查连接或填写模型名称"))?;
+        let (list, field) = match profile.protocol.as_str() {
+            "ollama" | "gemini" => ("models", "name"),
+            _ => ("data", "id"),
+        };
+        let models = data[list]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("模型列表格式无法识别"))?;
+        let mut result = Vec::new();
+        for item in models {
+            if profile.protocol == "gemini"
+                && !item["supportedGenerationMethods"]
+                    .as_array()
+                    .is_some_and(|methods| methods.iter().any(|method| method == "generateContent"))
+            {
+                continue;
+            }
+            let Some(name) = item[field].as_str() else {
+                continue;
+            };
+            let id = name.strip_prefix("models/").unwrap_or(name);
+            if id.is_empty()
+                || [
+                    "text-embedding",
+                    "whisper",
+                    "tts",
+                    "dall-e",
+                    "gpt-image",
+                    "omni-moderation",
+                ]
+                .iter()
+                .any(|prefix| id.starts_with(prefix))
+                || ["-realtime", "-audio", "-transcribe"]
+                    .iter()
+                    .any(|suffix| id.contains(suffix))
+                || result
+                    .iter()
+                    .any(|m: &polaris_core::ModelOption| m.id == id)
+            {
+                continue;
+            }
+            result.push(polaris_core::ModelOption {
+                id: id.into(),
+                name: item["display_name"]
+                    .as_str()
+                    .or_else(|| item["displayName"].as_str())
+                    .unwrap_or(id)
+                    .into(),
+                capabilities: None,
+                cost_hint: None,
+            });
+        }
+        Ok(result)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::adapter_for;
@@ -319,39 +444,5 @@ mod tests {
     #[test]
     fn openai_cc_protocol_uses_chat_completions() {
         assert_eq!(adapter_for("openai_cc").unwrap(), AdapterKind::OpenAI);
-    }
-}
-
-pub struct ApiProvider;
-
-#[async_trait]
-impl polaris_runtime::llm::models::ModelProvider for ApiProvider {
-    fn protocols(&self) -> &[&str] {
-        &[
-            "openai",
-            "openai_cc",
-            "anthropic",
-            "gemini",
-            "ollama",
-            "xai",
-            "deepseek",
-        ]
-    }
-
-    async fn client(
-        &self,
-        profile: &ProviderProfile,
-    ) -> anyhow::Result<std::sync::Arc<dyn LlmClient>> {
-        Ok(std::sync::Arc::new(GenaiClient::from_profile(profile)?))
-    }
-
-    async fn models(
-        &self,
-        profile: &ProviderProfile,
-    ) -> anyhow::Result<Vec<polaris_core::ModelOption>> {
-        Ok(vec![polaris_core::ModelOption {
-            id: profile.default_model.clone(),
-            name: profile.default_model.clone(),
-        }])
     }
 }

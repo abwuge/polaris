@@ -48,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
     let settings = configured.load_app_settings().await?;
     let models = Models::new(configured, polaris_model_plugins::providers(home));
     let primary = models.primary(&settings).await?;
-    let mut assistant = models.role(&settings.assistant, &primary).await?;
+    let mut assistant = models.role(&Default::default(), &primary).await?;
     let executor = models.role(&settings.executor, &primary).await?;
     let quality_gate = models.role(&settings.quality_gate, &primary).await?;
     let tech_director = models.role(&settings.tech_director, &primary).await?;

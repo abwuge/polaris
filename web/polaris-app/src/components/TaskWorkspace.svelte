@@ -13,7 +13,7 @@
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
   import type { AgentId } from "../lib/protocol/generated";
-  import { taskStatusLabel } from "../lib/i18n";
+  import { roleLabel, taskStatusLabel } from "../lib/i18n";
   import { formatDuration, formatTokens } from "../lib/format";
   import { inRole, conversationKey, memberLabel } from "../lib/chat";
   import RoleTree from "./RoleTree.svelte";
@@ -276,6 +276,17 @@
             onselect={selectAgent}
           />
         {:else}
+          {#if session.taskModels.length}
+            <details class="disclosure">
+              <summary>任务模型分配</summary>
+              <dl class="disclosure-body">
+                {#each session.taskModels as assignment (assignment.role)}
+                  <dt>{assignment.role === "reflection" ? "记忆反思" : roleLabel(assignment.role)}</dt>
+                  <dd>{assignment.model} · {session.providers.find((p) => p.profile.id === assignment.connection_id)?.profile.name ?? assignment.connection_id}</dd>
+                {/each}
+              </dl>
+            </details>
+          {/if}
           <ActivityFeed
             nodes={session.agents}
             events={session.events}

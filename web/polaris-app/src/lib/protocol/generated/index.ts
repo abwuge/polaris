@@ -41,6 +41,7 @@ export * from "./MemoryRevision";
 export * from "./MemorySettings";
 export * from "./MemorySnapshot";
 export * from "./MemoryUsage";
+export * from "./ModelAssignment";
 export * from "./ModelOption";
 export * from "./ProgressView";
 export * from "./ProviderAccount";

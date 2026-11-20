@@ -441,6 +441,8 @@ impl ChatGptAuth {
             .map(|m| ModelOption {
                 id: m.slug,
                 name: m.display_name,
+                capabilities: None,
+                cost_hint: None,
             })
             .collect())
     }
@@ -536,6 +538,98 @@ async fn reply(
     socket.write_all(body.as_bytes()).await?;
     Ok(())
 }
+use polaris_core::ProviderProfile;
+use polaris_runtime::llm::{
+    models::{AccountLogin, ConnectedAccount, ModelProvider},
+    LlmClient,
+};
+
+pub struct ChatGptProvider(pub Arc<ChatGptAuth>);
+
+#[async_trait::async_trait]
+impl ModelProvider for ChatGptProvider {
+    fn protocols(&self) -> &[&str] {
+        &["chatgpt"]
+    }
+
+    async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {
+        anyhow::ensure!(
+            self.0
+                .account(&profile.id)
+                .await?
+                .is_some_and(|a| a.plan_enabled),
+            "请登录 ChatGPT 并授权使用订阅"
+        );
+        Ok(Arc::new(super::chatgpt_client::ChatGptClient::new(
+            self.0.clone(),
+            profile.id.clone(),
+        )))
+    }
+
+    fn cost_description(&self, _profile: &ProviderProfile) -> &'static str {
+        "subscription quota"
+    }
+
+    async fn ready(&self, profile: &ProviderProfile) -> Result<bool> {
+        Ok(self
+            .0
+            .account(&profile.id)
+            .await?
+            .is_some_and(|a| a.plan_enabled))
+    }
+
+    async fn account(&self, id: &str) -> Result<Option<ProviderAccount>> {
+        self.0.account(id).await
+    }
+
+    async fn models(&self, profile: &ProviderProfile) -> Result<Vec<ModelOption>> {
+        self.0.models(&profile.id).await
+    }
+
+    async fn begin(&self, id: Option<String>) -> Result<AccountLogin> {
+        let attempt = self.0.begin(id).await?;
+        let url = attempt.url.clone();
+        let auth = self.0.clone();
+        let finish = Box::pin(async move {
+            let (id, account) = auth.finish(attempt).await?;
+            let models = if account.plan_enabled {
+                auth.models(&id).await.ok()
+            } else {
+                Some(Vec::new())
+            };
+            let default_model = models
+                .as_ref()
+                .and_then(|models| models.first())
+                .map(|model| model.id.clone())
+                .unwrap_or_default();
+            let suffix: String = account
+                .client_id
+                .chars()
+                .skip(account.client_id.chars().count().saturating_sub(6))
+                .collect();
+            Ok(ConnectedAccount {
+                profile: ProviderProfile {
+                    id,
+                    name: format!("ChatGPT · {} · {suffix}", account.email),
+                    protocol: "chatgpt".into(),
+                    endpoint: RESOURCE.into(),
+                    default_model,
+                },
+                models,
+            })
+        });
+        Ok(AccountLogin { url, finish })
+    }
+
+    async fn sign_out(&self, id: &str) -> Result<bool> {
+        self.0.sign_out(id).await
+    }
+
+    async fn forget(&self, id: &str) -> Result<Option<bool>> {
+        self.0.forget(id).await.map(Some)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,90 +745,5 @@ mod tests {
         assert!(read_credential(&auth.root, "chatgpt-accounts")
             .unwrap()
             .is_none());
-    }
-}
-
-use polaris_core::ProviderProfile;
-use polaris_runtime::llm::{
-    models::{AccountLogin, ModelProvider},
-    LlmClient,
-};
-
-pub struct ChatGptProvider(pub Arc<ChatGptAuth>);
-
-#[async_trait::async_trait]
-impl ModelProvider for ChatGptProvider {
-    fn protocols(&self) -> &[&str] {
-        &["chatgpt"]
-    }
-
-    async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {
-        anyhow::ensure!(
-            self.0
-                .account(&profile.id)
-                .await?
-                .is_some_and(|a| a.plan_enabled),
-            "请登录 ChatGPT 并授权使用订阅"
-        );
-        Ok(Arc::new(super::chatgpt_client::ChatGptClient::new(
-            self.0.clone(),
-            profile.id.clone(),
-        )))
-    }
-
-    async fn ready(&self, profile: &ProviderProfile) -> Result<bool> {
-        Ok(self
-            .0
-            .account(&profile.id)
-            .await?
-            .is_some_and(|a| a.plan_enabled))
-    }
-
-    async fn account(&self, id: &str) -> Result<Option<ProviderAccount>> {
-        self.0.account(id).await
-    }
-
-    async fn models(&self, profile: &ProviderProfile) -> Result<Vec<ModelOption>> {
-        self.0.models(&profile.id).await
-    }
-
-    async fn begin(&self, id: Option<String>) -> Result<AccountLogin> {
-        let attempt = self.0.begin(id).await?;
-        let url = attempt.url.clone();
-        let auth = self.0.clone();
-        let finish = Box::pin(async move {
-            let (id, account) = auth.finish(attempt).await?;
-            let default_model = if account.plan_enabled {
-                auth.models(&id)
-                    .await?
-                    .into_iter()
-                    .next()
-                    .map(|m| m.id)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let suffix: String = account
-                .client_id
-                .chars()
-                .skip(account.client_id.chars().count().saturating_sub(6))
-                .collect();
-            Ok(ProviderProfile {
-                id,
-                name: format!("ChatGPT · {} · {suffix}", account.email),
-                protocol: "chatgpt".into(),
-                endpoint: RESOURCE.into(),
-                default_model,
-            })
-        });
-        Ok(AccountLogin { url, finish })
-    }
-
-    async fn sign_out(&self, id: &str) -> Result<bool> {
-        self.0.sign_out(id).await
-    }
-
-    async fn forget(&self, id: &str) -> Result<Option<bool>> {
-        self.0.forget(id).await.map(Some)
     }
 }

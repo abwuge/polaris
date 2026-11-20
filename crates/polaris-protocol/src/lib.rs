@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.10";
+pub const PROTOCOL_VERSION: &str = "0.11";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +71,10 @@ pub enum Command {
     ListTasks,
     ListProviders,
     GetSettings,
+    SetPrimaryModel {
+        provider_id: String,
+        model: String,
+    },
     RestoreDefaultSettings,
     BeginAccountLogin {
         protocol: String,
@@ -153,6 +157,13 @@ pub struct ProviderListItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ModelAssignment {
+    pub role: String,
+    pub connection_id: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ProgressView {
     pub steps: u64,
     pub tokens_used: u64,
@@ -173,6 +184,7 @@ pub enum ServerEvent {
     HelloAccepted {
         server_version: String,
         server_id: Uuid,
+        execution_backends: Vec<String>,
     },
     HelloRejected {
         reason: String,
@@ -214,6 +226,7 @@ pub enum ServerEvent {
     TaskSnapshot {
         task_id: TaskId,
         recent_events: Vec<Event>,
+        models: Vec<ModelAssignment>,
         agents: Vec<polaris_core::AgentNode>,
         messages: Vec<polaris_core::ChatMessage>,
         use_memory: bool,
@@ -246,6 +259,9 @@ pub enum ServerEvent {
         progress: ProgressView,
     },
 
+    TaskModelsChanged {
+        task_id: TaskId,
+    },
     ChatChanged {
         task_id: TaskId,
     },

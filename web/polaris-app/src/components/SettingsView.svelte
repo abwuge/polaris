@@ -22,6 +22,7 @@
   import type { Session, SettingsTab } from "../lib/session.svelte";
   import type { AppSettings } from "../lib/protocol/generated";
   import { protocolLabel } from "../lib/i18n";
+  import PrimaryModel from "./PrimaryModel.svelte";
   import ChatGptConnection from "./ChatGptConnection.svelte";
   import ApiProviderEditor from "./ApiProviderEditor.svelte";
   import RoleBinding from "./RoleBinding.svelte";
@@ -106,15 +107,13 @@
   }
 
   const showSaveFooter = $derived(
-    session.connected &&
-      !session.settingsError &&
-      Boolean(draft) &&
-      (tab === "execution" || tab === "context" || tab === "memory"),
+    session.connected && !session.settingsError && Boolean(draft) &&
+      (tab === "models" || tab === "execution" || tab === "context" || tab === "memory"),
   );
 
   const navItems: Array<{ id: SettingsTab; label: string }> = [
     { id: "models", label: "模型与账号" },
-    { id: "execution", label: "执行与角色" },
+    { id: "execution", label: "任务执行" },
     { id: "context", label: "上下文压缩" },
     { id: "memory", label: "记忆策略" },
     { id: "appearance", label: "外观主题" },
@@ -132,7 +131,6 @@
   <header class="settings-header">
     <div>
       <h1>设置</h1>
-      <p class="muted">管理模型接入、团队角色分配、上下文压缩、记忆与工作环境。</p>
     </div>
   </header>
 
@@ -217,7 +215,7 @@
                 <h2>设置无法载入</h2>
               </div>
               <p class="secondary">
-                恢复默认设置会重置角色绑定、任务限额与记忆策略；已有 API 配置、凭据、任务历史与记忆数据均会保留。
+                恢复默认设置会重置模型偏好、任务限额与记忆策略；已有 API 配置、凭据、任务历史与记忆数据均会保留。
               </p>
               <div>
                 <button
@@ -230,11 +228,17 @@
               </div>
             </section>
           {:else if tab === "models"}
+            {#if draft && session.providers.some((p) => p.ready)}
+              <PrimaryModel
+                {session}
+                onSaved={(id) => { if (draft) draft.primary_provider = id; }}
+              />
+            {/if}
             <section class="surface-card settings-card">
               <div class="card-head">
                 <h2>模型与账号</h2>
                 <p class="field-hint">
-                  配置一个模型即可开始工作；如需按角色区分规划与执行模型，可前往“执行与角色”。
+                  主模型负责理解目标和分配工作。其他模型由它按任务选择。
                 </p>
               </div>
 
@@ -314,23 +318,6 @@
                 {/each}
               </div>
 
-              {#if draft && session.providers.length > 0}
-                <div class="field default-provider-field">
-                  <label class="field-label" for="default-provider">
-                    默认执行配置
-                  </label>
-                  <select
-                    id="default-provider"
-                    bind:value={draft.executor.profile_id}
-                    onchange={() => save()}
-                  >
-                    <option value="">自动选择可用配置</option>
-                    {#each session.providers as p}
-                      <option value={p.profile.id}>{p.profile.name}</option>
-                    {/each}
-                  </select>
-                </div>
-              {/if}
             </section>
 
             {#if editing}
@@ -347,6 +334,51 @@
                   />
                 {/key}
               {/if}
+            {/if}
+            {#if draft}
+              <details class="surface-card settings-card disclosure">
+                <summary>高级模型设置 <ChevronDown size={14} /></summary>
+                <div class="field">
+                  <label for="model-preference">选型偏好</label>
+                  <textarea id="model-preference" bind:value={draft.model_preference}
+                    placeholder="例如：常规执行优先低成本，关键验收优先准确"></textarea>
+                </div>
+                <div class="binding-list">
+                  <RoleBinding
+                    label="技术负责人"
+                    description="拆分架构与技术方案指导"
+                    icon="tech_director"
+                    binding={draft.tech_director}
+                    providers={session.providers}
+                    automatic="由主模型选择"
+                  />
+                  <RoleBinding
+                    label="执行者"
+                    description="编码、调试与工具调用"
+                    icon="executor"
+                    binding={draft.executor}
+                    providers={session.providers}
+                    automatic="由主模型选择"
+                  />
+                  <RoleBinding
+                    label="质检负责人"
+                    description="旁路监管偏离与验收核查"
+                    icon="quality_gate"
+                    binding={draft.quality_gate}
+                    providers={session.providers}
+                    automatic="由主模型选择"
+                  />
+                  <RoleBinding
+                    label="记忆反思"
+                    description="提取和修订跨任务经验"
+                    icon="reflection"
+                    binding={draft.memory.reflection}
+                    providers={session.providers}
+                    automatic="由主模型选择"
+                  />
+                </div>
+              </details>
+
             {/if}
           {:else if draft}
             {#if tab === "execution"}
@@ -371,44 +403,6 @@
                 </div>
               </section>
 
-              <section class="surface-card settings-card">
-                <div class="card-head">
-                  <h2>团队角色模型绑定</h2>
-                  <p class="field-hint">
-                    留空时自动沿用默认配置；可为规划、指导、执行与质检分别指定不同模型。
-                  </p>
-                </div>
-                <div class="binding-list">
-                  <RoleBinding
-                    label="助理 / 目标守护"
-                    description="承接用户目标与总控调度"
-                    icon="assistant"
-                    binding={draft.assistant}
-                    providers={session.providers}
-                  />
-                  <RoleBinding
-                    label="技术负责人"
-                    description="拆分架构与技术方案指导"
-                    icon="tech_director"
-                    binding={draft.tech_director}
-                    providers={session.providers}
-                  />
-                  <RoleBinding
-                    label="执行者"
-                    description="编码、调试与工具调用"
-                    icon="executor"
-                    binding={draft.executor}
-                    providers={session.providers}
-                  />
-                  <RoleBinding
-                    label="质检负责人"
-                    description="旁路监管偏离与验收核查"
-                    icon="quality_gate"
-                    binding={draft.quality_gate}
-                    providers={session.providers}
-                  />
-                </div>
-              </section>
 
               <section class="surface-card settings-card">
                 <div class="card-head">
@@ -433,6 +427,7 @@
                       <span class="muted">直接使用当前主机工具链与环境</span>
                     </div>
                   </button>
+                  {#if session.executionBackends.includes("docker")}
                   <button
                     type="button"
                     class="env-mode-card"
@@ -447,9 +442,12 @@
                       <span class="muted">在隔离容器镜像中受限运行</span>
                     </div>
                   </button>
+                  {/if}
                 </div>
 
-                {#if draft.sandbox.kind === "docker"}
+                {#if draft.sandbox.kind === "docker" && !session.executionBackends.includes("docker")}
+                  <p class="field-hint">当前服务未启用 Docker。选择本机执行并保存后可继续。</p>
+                {:else if draft.sandbox.kind === "docker"}
                   <div class="docker-fields">
                     <div class="field">
                       <label class="field-label" for="docker-img">镜像名称</label>
@@ -591,9 +589,6 @@
     flex-shrink: 0;
   }
 
-  .settings-header p {
-    margin-top: 3px;
-  }
 
   .settings-body {
     flex: 1;
@@ -901,10 +896,6 @@
     border-radius: var(--radius-md);
   }
 
-  .default-provider-field {
-    padding-top: 6px;
-    border-top: 1px solid var(--border-subtle);
-  }
 
   .binding-list {
     display: flex;

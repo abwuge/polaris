@@ -19,7 +19,6 @@
 
   let name = $state("API");
   let endpoint = $state("https://api.openai.com/v1");
-  let model = $state("");
   let protocol = $state<string>("openai");
   let key = $state("");
   let busy = $state(false);
@@ -30,7 +29,6 @@
       if (item) {
         name = item.profile.name;
         endpoint = item.profile.endpoint;
-        model = item.profile.default_model;
         protocol = item.profile.protocol;
       }
       initialized = true;
@@ -55,7 +53,7 @@
       name: name.trim(),
       endpoint: endpoint.trim(),
       protocol,
-      default_model: model.trim(),
+      default_model: item?.profile.default_model ?? "",
     };
     const ok = await session.perform(async () => {
       await session.request({ type: "upsert_provider", ...profile });
@@ -110,31 +108,18 @@
     />
   </div>
 
-  <div class="field-grid">
-    <div class="field">
-      <label class="field-label" for="api-key">API Key</label>
-      <input
-        id="api-key"
-        type="password"
-        autocomplete="off"
-        bind:value={key}
-        placeholder={item?.has_key ? "已保存，输入新密钥可替换" : "sk-…"}
-      />
-    </div>
-
-    <div class="field">
-      <label class="field-label" for="api-model">默认模型</label>
-      <input
-        id="api-model"
-        class="mono-input"
-        required
-        bind:value={model}
-        placeholder="例如 gpt-5.2 / claude-sonnet-4-5"
-      />
-    </div>
+  <div class="field">
+    <label class="field-label" for="api-key">API Key</label>
+    <input
+      id="api-key"
+      type="password"
+      autocomplete="off"
+      bind:value={key}
+      placeholder={item?.has_key ? "已保存，输入新密钥可替换" : ""}
+    />
   </div>
 
-  <details class="disclosure" open={!item}>
+  <details class="disclosure">
     <summary>
       <span class="row-gap">
         <SlidersHorizontal size={14} />

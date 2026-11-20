@@ -56,6 +56,7 @@ impl Store {
                 default_model TEXT NOT NULL,
                 created_at TEXT NOT NULL
             )",
+            "CREATE TABLE IF NOT EXISTS task_model_plans (task_id TEXT PRIMARY KEY, body TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -138,7 +139,6 @@ impl Store {
             let mut settings: AppSettings = serde_json::from_str(&saved)?;
             for role in [
                 &mut settings.executor,
-                &mut settings.assistant,
                 &mut settings.quality_gate,
                 &mut settings.tech_director,
                 &mut settings.memory.reflection,
@@ -146,6 +146,9 @@ impl Store {
                 if role.profile_id == id {
                     *role = RoleSettings::default();
                 }
+            }
+            if settings.primary_provider == id {
+                settings.primary_provider.clear();
             }
             if settings.memory.embedding.provider_id == id {
                 settings.memory.embedding.provider_id.clear();
@@ -160,6 +163,35 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         wipe_api_key(id).map_err(StoreError::Invalid)?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_primary_model(&self, provider_id: &str, model: &str) -> Result<()> {
+        if model.trim().is_empty() {
+            return Err(StoreError::Invalid("请选择主模型".into()));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let saved: Option<String> =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key='app'")
+                .fetch_optional(&mut *tx)
+                .await?;
+        let mut settings: AppSettings = saved
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        let result = sqlx::query("UPDATE providers SET default_model=? WHERE id=?")
+            .bind(model.trim())
+            .bind(provider_id)
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::Invalid("模型连接已移除".into()));
+        }
+        settings.primary_provider = provider_id.to_owned();
+        sqlx::query("INSERT INTO app_settings(key,value) VALUES('app',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            .bind(serde_json::to_string(&settings)?).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }

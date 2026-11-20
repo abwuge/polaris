@@ -10,7 +10,6 @@
     MemorySettings,
     ProviderListItem,
   } from "../lib/protocol/generated";
-  import RoleBinding from "./RoleBinding.svelte";
   import OptionalNumber from "./OptionalNumber.svelte";
 
   let {
@@ -127,17 +126,9 @@
 <section class="surface-card settings-card">
   <div class="card-head">
     <h2>自动反思与召回限额</h2>
-    <p class="field-hint">配置负责任务后经验提炼的模型以及召回预算。</p>
+    <p class="field-hint">设置反思与召回的使用限额。</p>
   </div>
 
-  <RoleBinding
-    label="反思模型"
-    description="提取并修订跨任务经验"
-    icon="reflection"
-    binding={config.reflection}
-    {providers}
-    automatic="使用质检模型"
-  />
 
   <details class="disclosure">
     <summary>

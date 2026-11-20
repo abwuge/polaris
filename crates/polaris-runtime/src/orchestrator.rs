@@ -111,6 +111,18 @@ impl Orchestrator {
         self.memory = Some(memory);
         self
     }
+    pub fn with_workers(
+        mut self,
+        executor: RoleClient,
+        technical: RoleClient,
+        quality: RoleClient,
+    ) -> Self {
+        self.config.executor = executor;
+        self.config.tech_director = technical;
+        self.config.quality_gate = quality;
+        self
+    }
+
     pub fn cancel_handle(&self) -> CancelHandle {
         CancelHandle {
             flag: self.cancel.clone(),
@@ -172,6 +184,16 @@ impl Orchestrator {
         self.run_prepared(id).await
     }
     pub async fn run_prepared(&self, id: TaskId) -> Result<RunReport> {
+        self.run_prepared_with_planning(id, Instant::now(), TokenUsage::default())
+            .await
+    }
+
+    pub async fn run_prepared_with_planning(
+        &self,
+        id: TaskId,
+        started: Instant,
+        planning_usage: TokenUsage,
+    ) -> Result<RunReport> {
         let (task, _) = self.store.get_task(id).await?;
         let goal = self.store.get_goal(task.goal_id).await?;
         let root = self
@@ -185,7 +207,7 @@ impl Orchestrator {
             runner: self.clone(),
             task: id,
             goal,
-            started: Instant::now(),
+            started,
             usage: Mutex::new(BudgetUsage::default()),
             events: Mutex::new(Telemetry::new(
                 id,
@@ -197,6 +219,9 @@ impl Orchestrator {
             last_qa: Mutex::new(None),
             reviews_active: Arc::new(AtomicUsize::new(0)),
         });
+        if planning_usage.total() > 0 {
+            run.charge(planning_usage, 0).await?;
+        }
         if run.memory_enabled().await {
             self.store
                 .memory_evidence(
@@ -208,6 +233,7 @@ impl Orchestrator {
         }
         let git = GitOps::new(&self.config.workspace);
         let result = async {
+            run.check_budget().await?;
             git.init_or_open_branch(&task.branch)?;
             git.checkpoint("polaris: task baseline")?;
             run.node(root, self.config.workspace.clone()).await

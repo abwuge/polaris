@@ -9,6 +9,7 @@ import type {
   Decision,
   Event,
   MemorySnapshot,
+  ModelAssignment,
   ProgressView,
   ProviderListItem,
   ServerEvent,
@@ -33,6 +34,7 @@ export class Session {
   error = $state("");
   notice = $state("");
   profiles = $state<ConnectionProfile[]>([]);
+  executionBackends = $state<string[]>([]);
   enabledProtocols = $state<string[]>([]);
   providers = $state<ProviderListItem[]>([]);
   settings = $state<AppSettings | null>(null);
@@ -44,6 +46,7 @@ export class Session {
   goal = $state("");
   events = $state<Event[]>([]);
   agents = $state<AgentNode[]>([]);
+  taskModels = $state<ModelAssignment[]>([]);
   messages = $state<ChatMessage[]>([]);
   decisions = $state<Decision[]>([]);
   progress = $state<ProgressView>({
@@ -63,40 +66,15 @@ export class Session {
     return this.connection === "connected";
   }
   get ready(): boolean {
-    if (!this.connected || !this.settings) return false;
-    const roles = [
-      this.settings.executor,
-      this.settings.assistant,
-      this.settings.quality_gate,
-      this.settings.tech_director,
-    ];
-    const primary = this.primaryProvider;
-    return roles.every((r) => {
-      const p = r.profile_id
-        ? this.providers.find((p) => p.profile.id === r.profile_id)
-        : primary;
-      return Boolean(
-        p &&
-        (r.model_override || p.profile.default_model) &&
-        p.ready,
-      );
-    });
+    return Boolean(this.connected && this.settings && this.primaryProvider?.ready &&
+      this.primaryProvider.profile.default_model);
   }
   get primaryProvider(): ProviderListItem | undefined {
     if (!this.settings) return undefined;
-    const id = [
-      this.settings.executor,
-      this.settings.assistant,
-      this.settings.quality_gate,
-      this.settings.tech_director,
-    ].find((r) => r.profile_id)?.profile_id;
+    const id = this.settings.primary_provider;
     return id
       ? this.providers.find((p) => p.profile.id === id)
-      : this.providers.find(
-          (p) =>
-            p.profile.default_model &&
-            p.ready,
-        );
+      : this.providers.find((p) => p.ready && p.profile.default_model);
   }
   async init(): Promise<void> {
     this.profiles = readProfiles();
@@ -109,6 +87,7 @@ export class Session {
     this.settings = null;
     this.settingsError = "";
     this.providers = [];
+    this.executionBackends = [];
     this.enabledProtocols = [];
     this.tasks = [];
     this.clearTask();
@@ -206,6 +185,7 @@ export class Session {
     this.goal = "";
     this.events = [];
     this.agents = [];
+    this.taskModels = [];
     this.messages = [];
     this.decisions = [];
     this.progress = {
@@ -270,6 +250,9 @@ export class Session {
   }
   handle(event: ServerEvent): void {
     switch (event.type) {
+      case "hello_accepted":
+        this.executionBackends = event.execution_backends;
+        break;
       case "hello_rejected":
         this.connection = "failed";
         this.fail(event.reason);
@@ -308,6 +291,7 @@ export class Session {
         if (this.selected === event.task_id) {
           this.events = event.recent_events;
           this.agents = event.agents;
+          this.taskModels = event.models;
           this.messages = event.messages;
           this.decisions = event.decisions;
           this.status = event.status;
@@ -342,6 +326,7 @@ export class Session {
       case "task_progress":
         if (this.selected === event.task_id) this.progress = event.progress;
         break;
+      case "task_models_changed":
       case "chat_changed":
         if (this.selected === event.task_id) this.send({ type: "get_task_snapshot", task_id: event.task_id });
         break;

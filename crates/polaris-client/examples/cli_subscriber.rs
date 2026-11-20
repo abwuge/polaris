@@ -33,6 +33,7 @@ async fn main() -> anyhow::Result<()> {
                 ServerEvent::HelloAccepted {
                     server_version,
                     server_id,
+                    ..
                 } => {
                     println!("HelloAccepted v={server_version} id={server_id}");
                 }

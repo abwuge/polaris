@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { Check, ExternalLink, LogOut, RefreshCw, Sparkles } from "@lucide/svelte";
+  import { ExternalLink, LogOut, Sparkles } from "@lucide/svelte";
   import { openExternal, type Session } from "../lib/session.svelte";
-  import type { ModelOption, ProviderListItem } from "../lib/protocol/generated";
+  import type { ProviderListItem } from "../lib/protocol/generated";
 
   let {
     session, item = null, mode,
@@ -11,38 +11,10 @@
     mode: "connect" | "pending" | "edit";
   } = $props();
 
-  let models = $state<ModelOption[]>([]);
-  let model = $state("");
-  let busy = $state(false);
-
-  $effect(() => {
-    if (item?.account?.plan_enabled) void loadModels(item.profile.id);
-  });
-
-  async function loadModels(id: string): Promise<void> {
-    await session.perform(async () => {
-      const result = await session.request({ type: "list_provider_models", provider_id: id });
-      if (result.type === "provider_models" && item?.profile.id === id) {
-        models = result.models;
-        model = item.profile.default_model;
-      }
-    });
-  }
-
   async function signOut(id: string): Promise<void> {
     await session.perform(() => session.request({ type: "sign_out_account", provider_id: id }));
   }
 
-  async function saveModel(): Promise<void> {
-    if (!item) return;
-    const profile = item.profile;
-    busy = true;
-    await session.perform(
-      () => session.request({ type: "upsert_provider", ...profile, default_model: model }),
-      "模型已保存",
-    );
-    busy = false;
-  }
 </script>
 
 {#if mode === "connect"}
@@ -129,40 +101,6 @@
     </div>
   </div>
 
-  {#if item.account?.plan_enabled}
-    <div class="field">
-      <label class="field-label" for="chatgpt-model">
-        默认推理模型
-      </label>
-      <select id="chatgpt-model" bind:value={model}>
-        {#if model && !models.some((m) => m.id === model)}
-          <option value={model}>{model}</option>
-        {/if}
-        {#each models as m}
-          <option value={m.id}>{m.name}</option>
-        {/each}
-      </select>
-    </div>
-    <div class="form-actions">
-      <button
-        type="button"
-        class="sm"
-        onclick={() => loadModels(item!.profile.id)}
-      >
-        <RefreshCw size={13} />
-        刷新模型列表
-      </button>
-      <button
-        type="button"
-        class="primary sm"
-        disabled={!model || busy}
-        onclick={saveModel}
-      >
-        <Check size={13} />
-        保存模型
-      </button>
-    </div>
-  {/if}
 </section>
 {/if}
 
@@ -190,10 +128,5 @@
     border-radius: var(--radius-md);
     background: var(--accent-soft);
     border: 1px solid var(--accent-border);
-  }
-  .form-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
   }
 </style>

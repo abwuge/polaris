@@ -1,6 +1,5 @@
 <script lang="ts">
   import {
-    Compass,
     Layers,
     Terminal,
     ShieldCheck,
@@ -21,7 +20,7 @@
   }: {
     label: string;
     description?: string;
-    icon?: "executor" | "assistant" | "quality_gate" | "tech_director" | "reflection";
+    icon?: "executor" | "quality_gate" | "tech_director" | "reflection";
     binding: RoleSettings;
     providers: ProviderListItem[];
     automatic?: string;
@@ -31,9 +30,7 @@
 <div class="binding-card">
   <div class="binding-info">
     <span class="binding-icon" data-role={icon}>
-      {#if icon === "assistant"}
-        <Compass size={15} />
-      {:else if icon === "tech_director"}
+      {#if icon === "tech_director"}
         <Layers size={15} />
       {:else if icon === "quality_gate"}
         <ShieldCheck size={15} />

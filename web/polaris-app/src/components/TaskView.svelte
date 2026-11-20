@@ -11,7 +11,7 @@
     WifiOff,
     LoaderCircle,
   } from "@lucide/svelte";
-  import { openExternal, type Session } from "../lib/session.svelte";
+  import type { Session } from "../lib/session.svelte";
   import TaskWorkspace from "./TaskWorkspace.svelte";
 
   let { session }: { session: Session } = $props();
@@ -25,19 +25,7 @@
   let showChecks = $state(false);
   let busy = $state(false);
 
-  const assistantProvider = $derived(
-    session.settings?.assistant.profile_id
-      ? session.providers.find(
-          (p) => p.profile.id === session.settings?.assistant.profile_id,
-        )
-      : session.primaryProvider,
-  );
-
-  const assistantModel = $derived(
-    session.settings?.assistant.model_override ||
-      assistantProvider?.profile.default_model ||
-      "",
-  );
+  const assistantModel = $derived(session.primaryProvider?.profile.default_model || "");
 
   const criteriaLines = $derived(lines(criteria));
   const checkLines = $derived(lines(checks));
@@ -290,19 +278,7 @@
                 <span>{assistantModel}</span>
               </span>
             {/if}
-            {#if assistantProvider?.account?.plan_enabled}
-              <span class="plan-info">
-                ChatGPT · {assistantProvider.account.email}
-                <button
-                  type="button"
-                  class="inline-link"
-                  onclick={() =>
-                    openExternal("https://chatgpt.com/settings/usage")}
-                >
-                  查看用量
-                </button>
-              </span>
-            {/if}
+
           </div>
 
           <div class="composer-submit">
@@ -610,28 +586,8 @@
     border: 1px solid var(--border-subtle);
   }
 
-  .plan-info {
-    font-size: 12px;
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-  }
 
-  .inline-link {
-    border: 0;
-    background: transparent;
-    padding: 0;
-    font-size: 12px;
-    color: var(--accent);
-    text-decoration: underline;
-    text-underline-offset: 2px;
-  }
 
-  .inline-link:hover:not(:disabled) {
-    background: transparent;
-    color: var(--accent-hover);
-  }
 
   .composer-submit {
     display: flex;

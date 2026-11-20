@@ -9,8 +9,8 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use polaris_core::{AppSettings, DefinitionOfDone, EventSeq, TaskId};
 use polaris_protocol::{
-    Command, Frame, ProgressView, ProviderListItem, ServerEvent, TaskRow, TaskScopedEvent,
-    PROTOCOL_VERSION,
+    Command, Frame, ModelAssignment, ProgressView, ProviderListItem, ServerEvent, TaskRow,
+    TaskScopedEvent, PROTOCOL_VERSION,
 };
 use polaris_runtime::sandbox::SandboxConfig;
 use polaris_runtime::settings::{load_api_key, save_api_key};
@@ -161,6 +161,11 @@ pub async fn handle_text_connection(
                         ServerEvent::HelloAccepted {
                             server_version: state.server_version.clone(),
                             server_id: state.server_id,
+                            execution_backends: vec![
+                                "local".into(),
+                                #[cfg(feature = "docker")]
+                                "docker".into(),
+                            ],
                         },
                     ));
                     // Start pumping global broadcasts to this client.
@@ -246,17 +251,15 @@ pub async fn handle_text_connection(
                         let url = attempt.url.clone();
                         let task = tokio::spawn(async move {
                             let result = async {
-                                let mut profile = attempt.finish.await?;
+                                let connected = attempt.finish.await?;
+                                let mut profile = connected.profile;
                                 let id = profile.id.clone();
                                 if let Some(existing) = app.store.get_provider(&id).await? {
-                                    let plugin = app.models.provider(&profile.protocol)?;
-                                    if !profile.default_model.is_empty()
-                                        && plugin
-                                            .models(&profile)
-                                            .await?
+                                    if connected.models.is_none_or(|models| {
+                                        models
                                             .iter()
                                             .any(|model| model.id == existing.default_model)
-                                    {
+                                    }) {
                                         profile.default_model = existing.default_model;
                                     }
                                 }
@@ -313,11 +316,7 @@ pub async fn handle_text_connection(
             Command::ListProviderModels { provider_id } => {
                 let result = async {
                     let profile = state.models.profile(&provider_id).await?;
-                    state
-                        .models
-                        .provider(&profile.protocol)?
-                        .models(&profile)
-                        .await
+                    state.models.model_options(&profile).await
                 }
                 .await;
                 match result {
@@ -331,6 +330,30 @@ pub async fn handle_text_connection(
                         ));
                     }
                     Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                }
+            }
+            Command::SetPrimaryModel { provider_id, model } => {
+                let result = async {
+                    let profile = state.models.profile(&provider_id).await?;
+                    anyhow::ensure!(
+                        state
+                            .models
+                            .provider(&profile.protocol)?
+                            .ready(&profile)
+                            .await?,
+                        "请先完成模型连接"
+                    );
+                    state.store.set_primary_model(&provider_id, &model).await?;
+                    Ok::<_, anyhow::Error>(())
+                }
+                .await;
+                match result {
+                    Ok(()) => {
+                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                        state.broadcast_global(ServerEvent::SettingsChanged);
+                        state.broadcast_global(ServerEvent::ProvidersChanged);
+                    }
+                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
                 }
             }
             Command::GetSettings => match state.store.load_app_settings().await {
@@ -739,9 +762,32 @@ async fn build_snapshot(store: &Store, task_id: TaskId) -> anyhow::Result<Server
             wall_clock_secs: 0,
             pct_used: 0,
         });
+    let models = store
+        .task_model_plan(task_id)
+        .await?
+        .map(|plan| {
+            [
+                ("assistant", plan.assistant),
+                ("tech_director", plan.tech_director),
+                ("executor", plan.executor),
+                ("quality_gate", plan.quality_gate),
+                ("reflection", plan.reflection),
+            ]
+            .into_iter()
+            .filter_map(|(role, binding)| {
+                (!binding.model_override.is_empty()).then_some(ModelAssignment {
+                    role: role.into(),
+                    connection_id: binding.profile_id,
+                    model: binding.model_override,
+                })
+            })
+            .collect()
+        })
+        .unwrap_or_default();
     Ok(ServerEvent::TaskSnapshot {
         task_id,
         recent_events,
+        models,
         agents: store.agents(task_id).await?,
         messages: store.chat_messages(task_id).await?,
         use_memory: store.memory_task_enabled(task_id).await?,
@@ -770,10 +816,20 @@ async fn start_task(
     let settings = state.store.load_app_settings().await?;
     let models = &state.models;
     let primary = models.primary(&settings).await?;
-    let exec_client = models.role(&settings.executor, &primary).await?;
-    let keeper_client = models.role(&settings.assistant, &primary).await?;
-    let quality_client = models.role(&settings.quality_gate, &primary).await?;
-    let director_client = models.role(&settings.tech_director, &primary).await?;
+    let mut initial = polaris_runtime::llm::models::ModelPlan::new(&settings, &primary);
+    let keeper_client = models.binding(&initial.assistant).await?;
+    let exec_client = models.binding(&initial.executor).await?;
+    let quality_client = models.binding(&initial.quality_gate).await?;
+    let director_client = models.binding(&initial.tech_director).await?;
+    initial.executor.model_override = exec_client.model.0.clone();
+    initial.quality_gate.model_override = quality_client.model.0.clone();
+    initial.tech_director.model_override = director_client.model.0.clone();
+    if use_memory && settings.memory.enabled {
+        let reflection = models.binding(&initial.reflection).await?;
+        initial.reflection.model_override = reflection.model.0;
+    } else {
+        initial.reflection = Default::default();
+    }
 
     let sandbox = match settings.sandbox.kind.as_str() {
         "local" => SandboxConfig::local(workspace.clone()),
@@ -788,15 +844,15 @@ async fn start_task(
     let cfg = OrchestratorConfig {
         workspace: workspace.clone(),
         budget: settings.task_budget,
-        context: settings.context,
+        context: settings.context.clone(),
         rule_config: RuleConfig::default(),
         supervisor_every_n_steps: settings.default_supervise_every,
         checkpoint_every_n_steps: settings.default_checkpoint_every,
         max_revisions: settings.default_max_revisions,
-        executor: exec_client,
-        assistant: keeper_client,
-        quality_gate: quality_client,
-        tech_director: director_client,
+        executor: exec_client.clone(),
+        assistant: keeper_client.clone(),
+        quality_gate: quality_client.clone(),
+        tech_director: director_client.clone(),
         sandbox,
     };
 
@@ -809,23 +865,101 @@ async fn start_task(
         .store
         .set_memory_task_enabled(task_id, use_memory)
         .await?;
-    state.pool.set_cancel(task_id, cancel).await;
+    state.pool.set_cancel(task_id, cancel.clone()).await;
 
     let store = state.store.clone();
     let pool = state.pool.clone();
     let global_tx = state.global_tx.clone();
 
     let chat_pool = pool.clone();
+    let models = state.models.clone();
+    let task_store = store.clone();
     let join = tokio::spawn(async move {
         let _workspace_guard = workspace_guard;
         let lock = chat_pool.chat_lock(task_id).await;
         let _guard = lock.lock().await;
-        match orchestrator.run_prepared(task_id).await {
+        let started = std::time::Instant::now();
+        let result: anyhow::Result<_> = async {
+            let (task, workspace) = task_store.get_task(task_id).await?;
+            let goal = task_store.get_goal(task.goal_id).await?;
+            let plan_timeout = std::time::Duration::from_secs(
+                settings
+                    .task_budget
+                    .max_wall_clock_secs
+                    .unwrap_or(30)
+                    .min(30),
+            );
+            let selection = tokio::select! {
+                result = tokio::time::timeout(plan_timeout, models.choose(
+                    &settings, &primary, &keeper_client, &goal, &workspace, use_memory,
+                )) => result.ok().transpose()?,
+                _ = async {
+                    while !cancel.is_cancelled() {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                } => None,
+            };
+            let mut plan = initial.clone();
+            let mut usage = Default::default();
+            let (mut executor, mut technical, mut quality) =
+                (exec_client, director_client, quality_client);
+            if let Some(selected) = selection {
+                usage = selected.usage;
+                for (wanted, previous, client) in [
+                    (selected.plan.executor, &mut plan.executor, &mut executor),
+                    (
+                        selected.plan.tech_director,
+                        &mut plan.tech_director,
+                        &mut technical,
+                    ),
+                    (
+                        selected.plan.quality_gate,
+                        &mut plan.quality_gate,
+                        &mut quality,
+                    ),
+                ] {
+                    if wanted != *previous && !wanted.model_override.is_empty() {
+                        if let Ok(resolved) = models.binding(&wanted).await {
+                            *previous = wanted;
+                            *client = resolved;
+                        }
+                    }
+                }
+                if use_memory
+                    && settings.memory.enabled
+                    && selected.plan.reflection != plan.reflection
+                    && !selected.plan.reflection.model_override.is_empty()
+                    && models.binding(&selected.plan.reflection).await.is_ok()
+                {
+                    plan.reflection = selected.plan.reflection;
+                }
+            }
+            task_store.save_task_model_plan(task_id, &plan).await?;
+            let _ = global_tx.send(ServerEvent::TaskModelsChanged { task_id });
+            Ok(orchestrator
+                .with_workers(executor, technical, quality)
+                .run_prepared_with_planning(task_id, started, usage)
+                .await?)
+        }
+        .await;
+        match result {
             Ok(report) => {
                 info!(?report.status, "task finished {}", report.task_id);
                 let _ = global_tx.send(ServerEvent::TasksChanged);
             }
-            Err(e) => warn!("orchestrator failed: {e}"),
+            Err(e) => {
+                warn!("orchestrator failed: {e}");
+                if task_store
+                    .get_task(task_id)
+                    .await
+                    .is_ok_and(|(task, _)| task.status == polaris_core::TaskStatus::Running)
+                {
+                    let _ = task_store
+                        .finish_task_and_pending_chat(task_id, polaris_core::TaskStatus::Failed)
+                        .await;
+                }
+                let _ = global_tx.send(ServerEvent::TasksChanged);
+            }
         }
     });
 
@@ -841,16 +975,19 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) {
     let result: anyhow::Result<()> = async {
         let settings = state.store.load_app_settings().await?;
         let models = &state.models;
-        let primary = models.primary(&settings).await?;
+        let plan = match state.store.task_model_plan(task).await? {
+            Some(plan) => plan,
+            None => {
+                let primary = models.primary(&settings).await?;
+                polaris_runtime::llm::models::ModelPlan::new(&settings, &primary)
+            }
+        };
         for node in state.store.agents(task).await? {
             let role = node.id;
-            let binding = match node.role {
-                polaris_core::AgentRole::Executor => &settings.executor,
-                polaris_core::AgentRole::Assistant => &settings.assistant,
-                polaris_core::AgentRole::TechDirector => &settings.tech_director,
-                polaris_core::AgentRole::QualityGate => &settings.quality_gate,
-            };
-            let selected = models.role(binding, &primary).await?;
+            if state.store.pending_chat(task, role).await?.is_none() {
+                continue;
+            }
+            let selected = models.binding(plan.role(node.role)).await?;
             while let Some(message) = state.store.pending_chat(task, role).await? {
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(90),

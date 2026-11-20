@@ -1,13 +1,21 @@
 //! Shared provider selection for business roles and memory reflection.
 use super::{LlmClient, ModelId};
+
+mod selection;
 use crate::{orchestrator::RoleClient, Store};
 use anyhow::{Context, Result};
 use polaris_core::{AppSettings, ModelOption, ProviderAccount, ProviderProfile, RoleSettings};
+pub use selection::{ModelPlan, ModelSelection};
 use std::sync::Arc;
 
 pub struct AccountLogin {
     pub url: String,
-    pub finish: futures_util::future::BoxFuture<'static, Result<ProviderProfile>>,
+    pub finish: futures_util::future::BoxFuture<'static, Result<ConnectedAccount>>,
+}
+
+pub struct ConnectedAccount {
+    pub profile: ProviderProfile,
+    pub models: Option<Vec<ModelOption>>,
 }
 
 #[async_trait::async_trait]
@@ -16,6 +24,9 @@ pub trait ModelProvider: Send + Sync {
     async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>>;
     async fn ready(&self, _profile: &ProviderProfile) -> Result<bool> {
         Ok(true)
+    }
+    fn cost_description(&self, _profile: &ProviderProfile) -> &'static str {
+        "unknown"
     }
     async fn account(&self, _id: &str) -> Result<Option<ProviderAccount>> {
         Ok(None)
@@ -66,38 +77,22 @@ impl Models {
     }
 
     pub async fn primary(&self, settings: &AppSettings) -> Result<ProviderProfile> {
-        // Empty role bindings mean automatic selection; explicit bindings must exist.
-        let id = [
-            &settings.executor,
-            &settings.assistant,
-            &settings.quality_gate,
-            &settings.tech_director,
-        ]
-        .into_iter()
-        .find(|role| !role.profile_id.is_empty())
-        .map(|role| role.profile_id.as_str());
-        match id {
-            Some(id) => self
-                .store
-                .get_provider(id)
-                .await?
-                .context("已选择的模型配置不存在"),
-            None => {
-                for provider in self.store.list_providers().await? {
-                    if provider.default_model.is_empty() {
-                        continue;
-                    }
-                    let Ok(plugin) = self.provider(&provider.protocol) else {
-                        continue;
-                    };
-                    if !plugin.ready(&provider).await? {
-                        continue;
-                    }
-                    return Ok(provider);
-                }
-                anyhow::bail!("请在设置中连接模型")
-            }
+        if !settings.primary_provider.is_empty() {
+            return self.profile(&settings.primary_provider).await;
         }
+        for provider in self.store.list_providers().await? {
+            if provider.default_model.is_empty() {
+                continue;
+            }
+            let Ok(plugin) = self.provider(&provider.protocol) else {
+                continue;
+            };
+            if !plugin.ready(&provider).await? {
+                continue;
+            }
+            return Ok(provider);
+        }
+        anyhow::bail!("请在设置中连接并选择主模型")
     }
     pub async fn role(&self, role: &RoleSettings, primary: &ProviderProfile) -> Result<RoleClient> {
         let provider = if role.profile_id.is_empty() {
@@ -120,16 +115,23 @@ impl Models {
             model: ModelId::new(model.clone()),
         })
     }
-    pub async fn reflection(&self, settings: &polaris_core::MemorySettings) -> Result<RoleClient> {
+    pub async fn reflection(
+        &self,
+        task: polaris_core::TaskId,
+        settings: &polaris_core::MemorySettings,
+    ) -> Result<RoleClient> {
+        if let Some(plan) = self.store.task_model_plan(task).await? {
+            if !plan.reflection.profile_id.is_empty() {
+                return self.binding(&plan.reflection).await;
+            }
+        }
         let app = self.store.load_app_settings().await?;
         let primary = self.primary(&app).await?;
-        let mut role = app.quality_gate;
-        if !settings.reflection.profile_id.is_empty() {
-            role = settings.reflection.clone();
-        }
-        if !settings.reflection.model_override.is_empty() {
-            role.model_override = settings.reflection.model_override.clone();
-        }
-        self.role(&role, &primary).await
+        self.role(&settings.reflection, &primary).await
+    }
+
+    pub async fn binding(&self, binding: &RoleSettings) -> Result<RoleClient> {
+        let profile = self.profile(&binding.profile_id).await?;
+        self.role(binding, &profile).await
     }
 }
