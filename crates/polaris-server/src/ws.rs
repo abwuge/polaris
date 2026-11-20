@@ -395,6 +395,19 @@ pub async fn handle_text_connection(
                     Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
                 }
             }
+            Command::GetTaskChat {
+                task_id,
+                after_seq,
+                pending,
+            } => match state.store.chat_since(task_id, after_seq, &pending).await {
+                Ok(messages) => {
+                    let _ = out_tx.send((
+                        Some(correlation),
+                        ServerEvent::TaskChat { task_id, messages },
+                    ));
+                }
+                Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+            },
             Command::SubscribeTask { task_id, since_seq } => {
                 if let Some(prev) = task_subs.remove(&task_id) {
                     prev.abort();
@@ -510,7 +523,6 @@ pub async fn handle_text_connection(
                     .await
                 {
                     Ok(_) => {
-                        state.broadcast_global(ServerEvent::ChatChanged { task_id });
                         let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
                         if state
                             .store
@@ -518,6 +530,7 @@ pub async fn handle_text_connection(
                             .await
                             .is_ok_and(|(task, _)| task.status != polaris_core::TaskStatus::Running)
                         {
+                            state.broadcast_global(ServerEvent::ChatChanged { task_id });
                             let state = state.clone();
                             tokio::spawn(async move {
                                 respond_closed_chat(&state, task_id).await;

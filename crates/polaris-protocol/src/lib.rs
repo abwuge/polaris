@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.12";
+pub const PROTOCOL_VERSION: &str = "0.13";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +89,11 @@ pub enum Command {
     },
     GetTaskSnapshot {
         task_id: TaskId,
+    },
+    GetTaskChat {
+        task_id: TaskId,
+        after_seq: u64,
+        pending: Vec<Uuid>,
     },
 
     // ---- Memory (autonomous by default, always editable) ----
@@ -263,6 +268,10 @@ pub enum ServerEvent {
     },
     ChatChanged {
         task_id: TaskId,
+    },
+    TaskChat {
+        task_id: TaskId,
+        messages: Vec<polaris_core::ChatMessage>,
     },
 
     // ---- Global alerts ----

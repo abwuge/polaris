@@ -77,6 +77,7 @@ export class Session {
   #generation = 0;
   #catalogRevision = 0;
   #memoryId: string | null = null;
+  #chatRefresh: { task: string; again: boolean } | null = null;
   get connected(): boolean {
     return this.connection === "connected";
   }
@@ -220,6 +221,7 @@ export class Session {
   }
   clearTask(): void {
     this.selected = null;
+    this.#chatRefresh = null;
     this.status = "";
     this.branch = "";
     this.goal = "";
@@ -255,6 +257,38 @@ export class Session {
     this.selected = id;
     this.send({ type: "subscribe_task", task_id: id, since_seq: null });
     this.send({ type: "get_task_snapshot", task_id: id });
+  }
+  async refreshTaskChat(task: string): Promise<void> {
+    if (this.selected !== task) return;
+    if (this.#chatRefresh?.task === task) {
+      this.#chatRefresh.again = true;
+      return;
+    }
+    const refresh = { task, again: false };
+    this.#chatRefresh = refresh;
+    try {
+      do {
+        refresh.again = false;
+        const result = await this.request({
+          type: "get_task_chat",
+          task_id: task,
+          after_seq: this.messages.at(-1)?.seq ?? 0,
+          pending: this.messages
+            .filter((message) => message.deliveries.some((d) => d.status === "pending"))
+            .map((message) => message.id),
+        });
+        if (this.#chatRefresh !== refresh || result.type !== "task_chat") return;
+        if (result.messages.length) {
+          const merged = new Map(this.messages.map((message) => [message.id, message]));
+          for (const message of result.messages) merged.set(message.id, message);
+          this.messages = [...merged.values()].sort((a, b) => a.seq - b.seq);
+        }
+      } while (refresh.again);
+    } catch (error) {
+      if (this.#chatRefresh === refresh) this.fail(error);
+    } finally {
+      if (this.#chatRefresh === refresh) this.#chatRefresh = null;
+    }
   }
   async refreshMemory(id?: string): Promise<void> {
     this.#memoryId = id ?? null;
@@ -370,14 +404,19 @@ export class Session {
         this.tasks = this.tasks.map((t) =>
           t.id === event.task_id ? { ...t, status: event.status } : t,
         );
-        if (this.selected === event.task_id) this.status = event.status;
+        if (this.selected === event.task_id) {
+          this.status = event.status;
+          if (event.status !== "running") void this.refreshTaskChat(event.task_id);
+        }
         break;
       case "task_progress":
         if (this.selected === event.task_id) this.progress = event.progress;
         break;
       case "task_models_changed":
-      case "chat_changed":
         if (this.selected === event.task_id) this.send({ type: "get_task_snapshot", task_id: event.task_id });
+        break;
+      case "chat_changed":
+        void this.refreshTaskChat(event.task_id);
         break;
       case "memory_snapshot":
         this.memory = event.snapshot;

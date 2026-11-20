@@ -142,34 +142,35 @@ impl Store {
     }
 
     pub async fn chat_messages(&self, task: TaskId) -> Result<Vec<ChatMessage>> {
-        let rows: Vec<String> =
-            sqlx::query_scalar("SELECT body FROM chat_messages WHERE task_id=? ORDER BY seq")
-                .bind(task.0.to_string())
-                .fetch_all(&self.pool)
-                .await?;
-        let deliveries = sqlx::query("SELECT d.message_id,d.role,d.status,d.error FROM chat_deliveries d JOIN chat_messages m ON m.id=d.message_id WHERE m.task_id=?")
-            .bind(task.0.to_string()).fetch_all(&self.pool).await?;
-        let mut messages = rows
-            .into_iter()
-            .map(|body| serde_json::from_str::<ChatMessage>(&body))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for message in &mut messages {
-            for d in deliveries
-                .iter()
-                .filter(|d| d.get::<String, _>("message_id") == message.id.to_string())
-            {
-                let role: AgentId = serde_json::from_str(d.get("role"))?;
-                if let Some(delivery) = message.deliveries.iter_mut().find(|d| d.role == role) {
-                    delivery.status = match d.get::<&str, _>("status") {
-                        "delivered" => DeliveryStatus::Delivered,
-                        "failed" => DeliveryStatus::Failed,
-                        _ => DeliveryStatus::Pending,
-                    };
-                    delivery.error = d.get("error");
-                }
-            }
-        }
-        Ok(messages)
+        self.chat_since(task, 0, &[]).await
+    }
+
+    pub async fn chat_since(
+        &self,
+        task: TaskId,
+        after_seq: u64,
+        pending: &[Uuid],
+    ) -> Result<Vec<ChatMessage>> {
+        let rows = sqlx::query(
+            "SELECT m.body,
+                (SELECT json_group_array(json_object('role', json(d.role), 'status', d.status, 'error', d.error))
+                 FROM chat_deliveries d WHERE d.message_id=m.id) AS deliveries
+             FROM chat_messages m
+             WHERE m.task_id=? AND (m.seq>? OR m.id IN (SELECT value FROM json_each(?)))
+             ORDER BY m.seq",
+        )
+        .bind(task.to_string())
+        .bind(after_seq.min(i64::MAX as u64) as i64)
+        .bind(serde_json::to_string(pending)?)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let mut message: ChatMessage = serde_json::from_str(row.get("body"))?;
+                message.deliveries = serde_json::from_str(row.get("deliveries"))?;
+                Ok(message)
+            })
+            .collect()
     }
 
     pub(crate) async fn recent_tool_output(

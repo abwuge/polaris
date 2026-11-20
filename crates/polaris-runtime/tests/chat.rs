@@ -352,6 +352,17 @@ async fn failed_reply_and_task_end_set_delivery_status_without_claiming_executio
         .finish_task_and_pending_chat(t.task, TaskStatus::Aborted)
         .await
         .unwrap();
+    let changes = store.chat_since(t.task, bad.seq, &[bad.id]).await.unwrap();
+    assert_eq!(
+        changes.iter().map(|m| m.id).collect::<Vec<_>>(),
+        [bad.id, pending.id]
+    );
+    assert_eq!(changes[0].deliveries[0].status, DeliveryStatus::Failed);
+    assert!(store
+        .chat_since(t.task, pending.seq, &[])
+        .await
+        .unwrap()
+        .is_empty());
     let messages = store.chat_messages(t.task).await.unwrap();
     for id in [bad.id, pending.id] {
         assert_eq!(
