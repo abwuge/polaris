@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Polaris runtime: LLM clients, sandbox, telemetry, supervisor loop"
+description = "Polaris runtime: model execution, task orchestration and memory"
 
 [dependencies]
 polaris-core = { path = "../polaris-core" }

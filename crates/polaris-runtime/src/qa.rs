@@ -1,11 +1,11 @@
 //! Acceptance checks and an evidence-based quality report.
 
+use crate::command;
 use crate::llm::{LlmClient, ModelId, TokenUsage};
 use crate::roles::{ask, RoleError, RoleResult};
-use crate::sandbox::Sandbox;
 use polaris_core::{DefinitionOfDone, TaskId};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QaOutcome {
@@ -79,15 +79,14 @@ impl QualityGate {
     pub async fn evaluate(
         &self,
         task_id: TaskId,
-        sandbox: &Sandbox,
+        workspace: &Path,
         evidence: AcceptanceEvidence<'_>,
     ) -> RoleResult<QaOutcome> {
         let dod = evidence.dod;
         let mut failed_checks = Vec::new();
         let mut check_results = Vec::new();
         for cmd in &dod.checks {
-            let out = sandbox
-                .exec_shell(cmd)
+            let out = command::run(workspace, cmd)
                 .await
                 .map_err(|e| RoleError::new(e.to_string()))?;
             if let Some(memory) = &self.memory {
@@ -199,23 +198,6 @@ fn tail(s: &str, n: usize) -> String {
 mod tests {
     use super::*;
     use crate::llm::{LlmError, LlmRequest, LlmResponse};
-    use crate::sandbox::{CommandRunner, ExecOutput, SandboxConfig};
-    use std::path::Path;
-
-    struct TestRunner(i32);
-
-    #[async_trait::async_trait]
-    impl CommandRunner for TestRunner {
-        async fn run(&self, _: &Path, command: &str) -> crate::sandbox::Result<ExecOutput> {
-            assert_eq!(command, "check-project");
-            Ok(ExecOutput {
-                exit_code: self.0,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        }
-    }
-
     struct Review;
 
     #[async_trait::async_trait]
@@ -241,19 +223,15 @@ mod tests {
         )
         .unwrap();
         let gate = QualityGate::new(Arc::new(Review), ModelId::new("review"));
-        let explicit = DefinitionOfDone {
-            criteria: vec![],
-            checks: vec!["check-project".into()],
-        };
         for exit_code in [1, 0] {
-            let sandbox = Sandbox::new(SandboxConfig::new(
-                workspace.path().to_owned(),
-                Arc::new(TestRunner(exit_code)),
-            ));
+            let explicit = DefinitionOfDone {
+                criteria: vec![],
+                checks: vec![format!("exit {exit_code}")],
+            };
             let (outcome, _) = gate
                 .evaluate(
                     TaskId::new(),
-                    &sandbox,
+                    workspace.path(),
                     AcceptanceEvidence {
                         goal: "Fix the regression",
                         dod: &explicit,
@@ -270,7 +248,7 @@ mod tests {
             if outcome.passed {
                 assert_eq!(outcome.criteria, ["Existing tests pass"]);
             } else {
-                assert_eq!(outcome.failed_checks[0].command, "check-project");
+                assert_eq!(outcome.failed_checks[0].command, "exit 1");
             }
         }
     }

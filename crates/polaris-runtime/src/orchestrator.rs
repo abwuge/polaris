@@ -18,7 +18,6 @@ use crate::llm::models::{ModelPlan, Models};
 use crate::llm::{LlmClient, ModelId, TokenUsage};
 use crate::qa::{QaOutcome, QualityGate};
 use crate::roles::{RoleError, RoleResult};
-use crate::sandbox::{Sandbox, SandboxConfig};
 use crate::store::Store;
 use crate::telemetry::Telemetry;
 use crate::workspace::{ChildWorkspace, Snapshot};
@@ -56,7 +55,6 @@ pub struct OrchestratorConfig {
     pub assistant: RoleClient,
     pub quality_gate: RoleClient,
     pub tech_director: RoleClient,
-    pub sandbox: SandboxConfig,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgressSnapshot {
@@ -446,13 +444,13 @@ impl RunContext {
     async fn wait<T, F: Future<Output = Result<T>>>(&self, future: F) -> Result<T> {
         let cancelled = async {
             loop {
-                self.check_budget().await?;
+                if let Err(error) = self.check_budget().await {
+                    break error;
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            #[allow(unreachable_code)]
-            Ok::<(), OrchestratorError>(())
         };
-        tokio::select! { result = future => result, result = cancelled => { result?; Err(OrchestratorError::Cancelled) } }
+        tokio::select! { result = future => result, error = cancelled => Err(error) }
     }
     async fn call<T: Serialize, F: Future<Output = RoleResult<T>>>(
         &self,

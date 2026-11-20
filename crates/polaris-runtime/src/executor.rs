@@ -1,7 +1,7 @@
 //! Executor — LLM-driven coding agent.
 //!
 //! Each step the Executor produces one ExecutorStep (read / edit / run /
-//! report / done) which the runtime applies via the sandbox. The step is
+//! report / done) which the runtime applies in the workspace. The step is
 //! also serialised as a Telemetry-compatible JSON line so the same parser
 //! handles both real Executor output and synthetic test streams.
 
@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::command::{self, ExecOutput};
 use crate::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role, TokenUsage};
-use crate::sandbox::{ExecOutput, Sandbox, SandboxError};
 
 const EXECUTOR_SYSTEM: &str = include_str!("../../../prompts/executor.md");
 
@@ -19,8 +19,6 @@ const EXECUTOR_SYSTEM: &str = include_str!("../../../prompts/executor.md");
 pub enum ExecutorError {
     #[error(transparent)]
     Llm(#[from] LlmError),
-    #[error("sandbox error: {0}")]
-    Sandbox(#[from] SandboxError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("could not parse executor step: {0}; raw was: {1}")]
@@ -75,7 +73,7 @@ pub struct Executor {
     can_delegate: bool,
     client: Arc<dyn LlmClient>,
     model: ModelId,
-    sandbox: Sandbox,
+    workspace: PathBuf,
     baseline: Option<crate::workspace::Snapshot>,
     /// History of (step, observation) pairs given back to the LLM.
     history: Vec<HistoryEntry>,
@@ -115,7 +113,7 @@ impl Executor {
     pub fn new(
         client: Arc<dyn LlmClient>,
         model: ModelId,
-        sandbox: Sandbox,
+        workspace: PathBuf,
         goal_text: String,
         dod: Vec<String>,
     ) -> Self {
@@ -125,7 +123,7 @@ impl Executor {
             context_client: client.clone(),
             client,
             model,
-            sandbox,
+            workspace,
             baseline: None,
             history: Vec::new(),
             pending_intervention: None,
@@ -147,16 +145,14 @@ impl Executor {
     }
     pub(crate) fn track_workspace(&mut self) -> std::io::Result<()> {
         if self.baseline.is_none() {
-            self.baseline = Some(crate::workspace::Snapshot::capture(
-                self.sandbox.workspace(),
-            )?);
+            self.baseline = Some(crate::workspace::Snapshot::capture(&self.workspace)?);
         }
         Ok(())
     }
 
     pub(crate) fn workspace_evidence(&self) -> std::io::Result<Option<crate::workspace::Changes>> {
         match &self.baseline {
-            Some(baseline) => baseline.evidence(self.sandbox.workspace()),
+            Some(baseline) => baseline.evidence(&self.workspace),
             None => Ok(None),
         }
     }
@@ -268,7 +264,7 @@ impl Executor {
     }
 
     pub fn workspace(&self) -> PathBuf {
-        self.sandbox.workspace().to_path_buf()
+        self.workspace.clone()
     }
 
     /// Drains accumulated token usage. Caller is expected to add this to the
@@ -449,7 +445,7 @@ impl Executor {
                     "current_action":intent,"completed":[],"self_assessment":"delegating"}).to_string(), false))
             }
             ExecutorStep::Read { file, intent } => {
-                let path = self.sandbox.workspace().join(file);
+                let path = self.workspace.join(file);
                 let contents = match tokio::fs::read_to_string(&path).await {
                     Ok(s) => s,
                     Err(e) => format!("(read failed: {e})"),
@@ -472,7 +468,7 @@ impl Executor {
                 contents,
                 intent,
             } => {
-                let path = self.sandbox.workspace().join(file);
+                let path = self.workspace.join(file);
                 if let Some(parent) = path.parent() {
                     tokio::fs::create_dir_all(parent).await.ok();
                 }
@@ -499,7 +495,7 @@ impl Executor {
                 ))
             }
             ExecutorStep::Run { command, intent } => {
-                let output = self.sandbox.exec_shell(command).await?;
+                let output = command::run(&self.workspace, command).await?;
                 let line = serde_json::json!({
                     "type": "tool",
                     "tool": "run",
@@ -725,7 +721,7 @@ mod tests {
         let mut executor = Executor::new(
             client,
             ModelId::from("test"),
-            Sandbox::new(crate::sandbox::SandboxConfig::local(root)),
+            root.to_owned(),
             "保留原始目标".into(),
             vec!["真实验收".into()],
         );

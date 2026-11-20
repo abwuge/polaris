@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use polaris_core::*;
 use polaris_runtime::llm::*;
 use polaris_runtime::orchestrator::RoleClient;
-use polaris_runtime::{Orchestrator, OrchestratorConfig, SandboxConfig, Store};
+use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -126,7 +126,6 @@ async fn setup(
             assistant: binding(root, "gpt-6.1-sol"),
             tech_director: binding(technical, "gpt-6.1-sol"),
             quality_gate: binding(quality, "gpt-6.1-sol"),
-            sandbox: SandboxConfig::local(work.path()),
         },
     );
     (runner, store)

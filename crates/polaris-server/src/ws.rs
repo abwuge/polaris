@@ -12,7 +12,6 @@ use polaris_protocol::{
     Command, Frame, ModelAssignment, ProgressView, ProviderListItem, ServerEvent, TaskRow,
     TaskScopedEvent, PROTOCOL_VERSION,
 };
-use polaris_runtime::sandbox::SandboxConfig;
 use polaris_runtime::settings::{load_api_key, save_api_key};
 use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
 use tokio::sync::mpsc;
@@ -848,7 +847,6 @@ async fn start_task(
         assistant: assistant.clone(),
         quality_gate: assistant.clone(),
         tech_director: assistant,
-        sandbox: SandboxConfig::local(workspace.clone()),
     };
 
     let model_updates = state.global_tx.clone();

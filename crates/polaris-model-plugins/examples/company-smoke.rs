@@ -4,7 +4,7 @@ use polaris_core::*;
 use polaris_runtime::llm::{
     models::Models, LlmClient, LlmError, LlmRequest, LlmResponse, TokenUsage,
 };
-use polaris_runtime::{Orchestrator, OrchestratorConfig, SandboxConfig, Store};
+use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -95,7 +95,6 @@ async fn main() -> anyhow::Result<()> {
             executor,
             quality_gate,
             tech_director,
-            sandbox: SandboxConfig::local(work.path()),
         },
     );
     let start = std::time::Instant::now();

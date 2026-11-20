@@ -41,13 +41,11 @@ impl RunContext {
         workspace: PathBuf,
     ) -> Result<String> {
         let binding = self.binding(node.role).await?;
-        let mut sandbox = self.runner.config.sandbox.clone();
-        sandbox.workspace = workspace.clone();
         let mut executor = Executor::new(
             self.runner
                 .scoped_client(self.task, node, binding.client.clone()),
             binding.model.clone(),
-            Sandbox::new(sandbox.clone()),
+            workspace.clone(),
             node.instruction.clone(),
             node.dod.criteria.clone(),
         )
@@ -170,7 +168,7 @@ impl RunContext {
                             "运行验收命令并检查实际变更",
                             qa.evaluate(
                                 self.task,
-                                &Sandbox::new(sandbox.clone()),
+                                &workspace,
                                 crate::qa::AcceptanceEvidence {
                                     goal: &node.instruction,
                                     dod: &node.dod,
