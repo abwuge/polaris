@@ -17,6 +17,7 @@
     Info,
     Copy,
     Megaphone,
+    RotateCcw,
   } from "@lucide/svelte";
   import type {
     AgentId,
@@ -35,7 +36,11 @@
     role = null,
     initialMessage = "",
     result = "",
+    failedTask = false,
     failure = "",
+    retrying,
+    retryError,
+    onretry,
   }: {
     session: Session;
     messages: ChatMessage[];
@@ -43,7 +48,11 @@
     role?: AgentId | null;
     initialMessage?: string;
     result?: string;
+    failedTask?: boolean;
     failure?: string;
+    retrying: boolean;
+    retryError: string;
+    onretry: () => Promise<void>;
   } = $props();
 
   const agentNode = $derived<AgentNode | null>(
@@ -100,7 +109,9 @@
     initialMessage;
     messages.length;
     result;
+    failedTask;
     failure;
+    retryError;
     if (follow) {
       void tick().then(() => {
         if (viewport) viewport.scrollTop = viewport.scrollHeight;
@@ -421,8 +432,30 @@
         </article>
       {/if}
 
-      {#if failure}
-        <p class="task-failure" role="status"><AlertCircle size={14} />{failure}</p>
+      {#if failedTask}
+        <section class="task-failure">
+          <p role="status"><AlertCircle size={14} /> 任务未完成</p>
+          {#if failure}
+            <details>
+              <summary>错误详情</summary>
+              <p>{failure}</p>
+            </details>
+          {/if}
+          <div class="row-gap">
+            {#if session.ready}
+              <button type="button" class="sm primary" disabled={retrying} onclick={onretry}>
+                <RotateCcw size={13} /> {retrying ? "正在重试…" : "从头重试"}
+              </button>
+            {/if}
+            <button type="button" class="sm" disabled={retrying}
+              onclick={() => session.openSettings(session.connected ? "models" : "connection")}>
+              {session.connected ? "模型设置" : "连接设置"}
+            </button>
+          </div>
+          {#if retryError}
+            <p role="alert">无法启动重试：{retryError}</p>
+          {/if}
+        </section>
       {/if}
 
       {#if failed}
@@ -495,8 +528,8 @@
         rows="2"
         bind:value={draft}
         placeholder={role
-          ? `给 ${roleName(role)} 发送补充指令或提问…`
-          : "发送消息调整方向；未选择 @ 对象时默认发给助理…"}
+          ? `给 ${roleName(role)} 发送${failedTask ? "消息" : "补充指令或提问"}…`
+          : failedTask ? "询问本次任务…" : "发送消息调整方向；未选择 @ 对象时默认发给助理…"}
         onkeydown={(e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
             e.preventDefault();
@@ -747,11 +780,18 @@
 
   .task-failure {
     display: flex;
-    align-items: baseline;
+    flex-direction: column;
+    align-items: flex-start;
     gap: 8px;
-    color: var(--status-danger);
     font-size: 13px;
     overflow-wrap: anywhere;
+  }
+
+  .task-failure > p {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--status-danger);
   }
 
   .chat-stream {

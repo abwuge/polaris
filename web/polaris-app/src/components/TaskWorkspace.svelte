@@ -11,7 +11,7 @@
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
   import type { AgentId, ChatMessage } from "../lib/protocol/generated";
-  import { roleLabel, taskStatusLabel } from "../lib/i18n";
+  import { connectionDetailLabel, roleLabel, taskStatusLabel } from "../lib/i18n";
   import { formatDuration, formatTokens } from "../lib/format";
   import { inRole, conversationKey, memberLabel } from "../lib/chat";
   import RoleTree from "./RoleTree.svelte";
@@ -22,6 +22,8 @@
 
   let activeChannel = $state("all");
   let panel = $state<"team" | "activity" | null>(null);
+  let retrying = $state(false);
+  let retryError = $state("");
 
   const assistant = $derived(
     session.agents.find((agent) => agent.role === "assistant" && agent.parent_id === null),
@@ -110,6 +112,20 @@
   function selectChannel(ch: string): void {
     activeChannel = ch;
     panel = null;
+  }
+
+  async function retryTask(): Promise<void> {
+    const taskId = session.selected;
+    if (!taskId || !session.ready || retrying) return;
+    retrying = true;
+    retryError = "";
+    try {
+      await session.request({ type: "retry_task", task_id: taskId });
+    } catch (error) {
+      retryError = connectionDetailLabel(error instanceof Error ? error.message : String(error));
+    } finally {
+      retrying = false;
+    }
   }
 </script>
 
@@ -258,9 +274,11 @@
             title={activeTitle}
             initialMessage={activeChannel === "all" ? session.goal : ""}
             result={activeChannel === "all" && !deliveredMessage ? result : ""}
-            failure={activeChannel === "all" && session.status === "failed"
-              ? assistant?.result || "任务未能完成"
-              : ""}
+            failedTask={session.status === "failed"}
+            failure={assistant?.result || ""}
+            {retrying}
+            {retryError}
+            onretry={retryTask}
             messages={activeMessages}
           />
         {/key}

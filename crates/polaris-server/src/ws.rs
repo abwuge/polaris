@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use polaris_core::{AppSettings, DefinitionOfDone, EventSeq, TaskId};
+use polaris_core::{AppSettings, DefinitionOfDone, EventSeq, TaskId, TaskStatus};
 use polaris_protocol::{
     Command, Frame, ModelAssignment, ProgressView, ProviderListItem, ServerEvent, TaskRow,
     TaskScopedEvent, PROTOCOL_VERSION,
@@ -455,16 +455,21 @@ pub async fn handle_text_connection(
                 }
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
-            Command::StartTask {
-                goal,
-                dod,
-                workspace,
-                use_memory,
-            } => {
+            command @ (Command::StartTask { .. } | Command::RetryTask { .. }) => {
                 let state2 = state.clone();
                 let out2 = out_tx.clone();
                 tokio::spawn(async move {
-                    match start_task(&state2, goal, dod, workspace.clone(), use_memory).await {
+                    let result = match command {
+                        Command::StartTask {
+                            goal,
+                            dod,
+                            workspace,
+                            use_memory,
+                        } => start_task(&state2, goal, dod, workspace, use_memory).await,
+                        Command::RetryTask { task_id } => retry_task(&state2, task_id).await,
+                        _ => unreachable!(),
+                    };
+                    match result {
                         Ok(task_id) => {
                             let task = state2
                                 .store
@@ -903,6 +908,14 @@ async fn start_task(
     Ok(task_id)
 }
 
+async fn retry_task(state: &AppState, task_id: TaskId) -> anyhow::Result<TaskId> {
+    let (task, workspace) = state.store.get_task(task_id).await?;
+    anyhow::ensure!(task.status == TaskStatus::Failed, "只能重试失败的任务");
+    let goal = state.store.get_goal(task.goal_id).await?;
+    let use_memory = state.store.memory_task_enabled(task_id).await?;
+    start_task(state, goal.text, goal.dod, workspace.into(), use_memory).await
+}
+
 async fn respond_closed_chat(state: &AppState, task: TaskId) {
     let lock = state.pool.chat_lock(task).await;
     let _guard = lock.lock().await;
@@ -1020,6 +1033,137 @@ mod memory_protocol_tests {
                 return frame.payload;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn retry_starts_a_new_run_with_the_original_task_inputs() {
+        use polaris_runtime::llm::{
+            models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse,
+        };
+
+        struct OfflineModel;
+
+        #[async_trait::async_trait]
+        impl ModelProvider for OfflineModel {
+            fn protocols(&self) -> &[&str] {
+                &["test"]
+            }
+
+            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+                Ok(Arc::new(Self))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl LlmClient for OfflineModel {
+            async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
+                Err(LlmError::Provider("offline test model".into()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        store
+            .put_provider(&ProviderProfile {
+                id: "test".into(),
+                name: "Test".into(),
+                protocol: "test".into(),
+                endpoint: String::new(),
+                default_model: "test".into(),
+            })
+            .await
+            .unwrap();
+        let (global_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            models: Arc::new(polaris_runtime::llm::models::Models::new(
+                store.clone(),
+                vec![Arc::new(OfflineModel)],
+            )),
+            memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
+            store: store.clone(),
+            login: Arc::new(tokio::sync::Mutex::new(None)),
+            pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            global_tx,
+            token: "test-token".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+        let goal = Goal {
+            id: GoalId::new(),
+            text: "Original question".into(),
+            dod: DefinitionOfDone {
+                criteria: vec!["Keep this criterion".into()],
+                checks: vec!["true".into()],
+            },
+        };
+        let original = TaskState {
+            id: TaskId::new(),
+            goal_id: goal.id,
+            status: TaskStatus::Running,
+            branch: String::new(),
+        };
+        store.put_goal(&goal).await.unwrap();
+        store
+            .put_task(&original, workspace.to_str().unwrap())
+            .await
+            .unwrap();
+        store
+            .set_memory_task_enabled(original.id, false)
+            .await
+            .unwrap();
+
+        let (tx, receiver) = mpsc::unbounded_channel();
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(handle_text_connection(receiver, out, state, "retry-test"));
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                1,
+                Command::Hello {
+                    token: "test-token".into(),
+                    client_id: Uuid::new_v4(),
+                    client_kind: polaris_protocol::ClientKind::Web,
+                    protocol_version: PROTOCOL_VERSION.into(),
+                }
+            )
+            .await,
+            ServerEvent::HelloAccepted { .. }
+        ));
+        let retry_command = Command::RetryTask {
+            task_id: original.id,
+        };
+        assert!(
+            matches!(roundtrip(&tx, &mut rx, 2, retry_command.clone()).await,
+            ServerEvent::Err { message, .. } if message == "只能重试失败的任务")
+        );
+        assert_eq!(store.list_tasks().await.unwrap().len(), 1);
+        store
+            .set_task_status(original.id, TaskStatus::Failed)
+            .await
+            .unwrap();
+
+        let ServerEvent::TaskStarted {
+            task_id: retry_id, ..
+        } = roundtrip(&tx, &mut rx, 3, retry_command).await
+        else {
+            panic!("expected a new run");
+        };
+        assert_ne!(retry_id, original.id);
+        let (retry, retry_workspace) = store.get_task(retry_id).await.unwrap();
+        let retry_goal = store.get_goal(retry.goal_id).await.unwrap();
+        assert_eq!(retry_workspace, workspace.to_str().unwrap());
+        assert_eq!(retry_goal.text, goal.text);
+        assert_eq!(retry_goal.dod.criteria, goal.dod.criteria);
+        assert_eq!(retry_goal.dod.checks, goal.dod.checks);
+        assert!(!store.memory_task_enabled(retry_id).await.unwrap());
+        assert_eq!(
+            store.get_task(original.id).await.unwrap().0.status,
+            TaskStatus::Failed
+        );
+        tx.send(InboundText::Close).unwrap();
+        handle.await.unwrap();
     }
     #[tokio::test]
     async fn rejects_a_different_protocol_version() {
