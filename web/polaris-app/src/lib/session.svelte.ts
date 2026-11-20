@@ -33,6 +33,7 @@ export class Session {
   error = $state("");
   notice = $state("");
   profiles = $state<ConnectionProfile[]>([]);
+  enabledProtocols = $state<import("./protocol/generated/Protocol").Protocol[]>([]);
   providers = $state<ProviderListItem[]>([]);
   settings = $state<AppSettings | null>(null);
   settingsError = $state("");
@@ -77,7 +78,7 @@ export class Session {
       return Boolean(
         p &&
         (r.model_override || p.profile.default_model) &&
-        (p.profile.protocol !== "chat_gpt" || p.account?.plan_enabled),
+        p.ready,
       );
     });
   }
@@ -94,7 +95,7 @@ export class Session {
       : this.providers.find(
           (p) =>
             p.profile.default_model &&
-            (p.profile.protocol !== "chat_gpt" || p.account?.plan_enabled),
+            p.ready,
         );
   }
   async init(): Promise<void> {
@@ -108,6 +109,7 @@ export class Session {
     this.settings = null;
     this.settingsError = "";
     this.providers = [];
+    this.enabledProtocols = [];
     this.tasks = [];
     this.clearTask();
     this.memory = null;
@@ -170,7 +172,7 @@ export class Session {
     if (!this.client) throw new Error("请先连接 Polaris");
     const timeout =
       command.type === "list_provider_models" ||
-      command.type === "sign_out_chat_gpt" ||
+      command.type === "sign_out_account" ||
       command.type === "delete_provider"
         ? 125_000
         : 15_000;
@@ -245,13 +247,14 @@ export class Session {
   async saveSettings(settings: AppSettings): Promise<void> {
     await this.request({ type: "save_settings", ...settings });
   }
-  async login(providerId: string | null = null): Promise<void> {
+  async login(protocol: import("./protocol/generated/Protocol").Protocol, providerId: string | null = null): Promise<void> {
     await this.perform(async () => {
       const result = await this.request({
-        type: "begin_chat_gpt_login",
+        type: "begin_account_login",
+        protocol,
         provider_id: providerId,
       });
-      if (result.type === "chat_gpt_login_started") {
+      if (result.type === "account_login_started") {
         this.loginPending = true;
         this.loginUrl = result.url;
         openExternal(result.url);
@@ -260,7 +263,7 @@ export class Session {
   }
   async cancelLogin(): Promise<void> {
     await this.perform(async () => {
-      await this.request({ type: "cancel_chat_gpt_login" });
+      await this.request({ type: "cancel_account_login" });
       this.loginPending = false;
       this.loginUrl = "";
     });
@@ -279,6 +282,7 @@ export class Session {
         break;
       case "provider_list":
         this.providers = event.providers;
+        this.enabledProtocols = event.protocols;
         this.loginPending = Boolean(event.pending_login_url);
         this.loginUrl = event.pending_login_url ?? "";
         break;
@@ -350,13 +354,13 @@ export class Session {
             this.fail(e),
           );
         break;
-      case "chat_gpt_login_finished":
+      case "account_login_finished":
         this.loginPending = false;
         this.loginUrl = "";
         if (event.error) this.fail(event.error);
         else this.notice = "ChatGPT 已连接";
         break;
-      case "chat_gpt_signed_out":
+      case "account_signed_out":
         this.notice = event.revocation_confirmed
           ? "已退出 ChatGPT"
           : "已在本机退出；远程撤销未确认，可在 ChatGPT 设置中断开 Polaris。";

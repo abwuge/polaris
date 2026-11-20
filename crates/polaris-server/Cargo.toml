@@ -10,7 +10,14 @@ description = "Polaris server: WebSocket + HTTP host for runtime"
 name = "polaris-server"
 path = "src/main.rs"
 
+[features]
+default = ["api", "chatgpt", "p2p"]
+api = ["dep:polaris-model-plugins", "polaris-model-plugins/api"]
+chatgpt = ["dep:polaris-model-plugins", "polaris-model-plugins/chatgpt"]
+p2p = ["dep:webrtc", "dep:tokio-tungstenite", "dep:rustls"]
+
 [dependencies]
+polaris-model-plugins = { path = "../polaris-model-plugins", optional = true, default-features = false }
 polaris-core = { path = "../polaris-core" }
 polaris-protocol = { path = "../polaris-protocol" }
 polaris-runtime = { path = "../polaris-runtime" }
@@ -34,9 +41,9 @@ rand = "0.8"
 hex = "0.4"
 dirs = "5"
 fs2 = "0.4"
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
-tokio-tungstenite = { version = "0.24", features = ["connect", "rustls-tls-webpki-roots"] }
-webrtc = "0.8"
+rustls = { optional = true, version = "0.23", default-features = false, features = ["ring"] }
+tokio-tungstenite = { optional = true, version = "0.24", features = ["connect", "rustls-tls-webpki-roots"] }
+webrtc = { version = "0.8", optional = true }
 
 [dev-dependencies]
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.8";
+pub const PROTOCOL_VERSION: &str = "0.9";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -72,11 +72,12 @@ pub enum Command {
     ListProviders,
     GetSettings,
     RestoreDefaultSettings,
-    BeginChatGptLogin {
+    BeginAccountLogin {
+        protocol: polaris_core::Protocol,
         provider_id: Option<String>,
     },
-    CancelChatGptLogin,
-    SignOutChatGpt {
+    CancelAccountLogin,
+    SignOutAccount {
         provider_id: String,
     },
     ListProviderModels {
@@ -147,7 +148,8 @@ pub struct TaskRow {
 pub struct ProviderListItem {
     pub profile: ProviderProfile,
     pub has_key: bool,
-    pub account: Option<polaris_core::ChatGptAccount>,
+    pub ready: bool,
+    pub account: Option<polaris_core::ProviderAccount>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -190,18 +192,19 @@ pub enum ServerEvent {
     ProviderList {
         providers: Vec<ProviderListItem>,
         pending_login_url: Option<String>,
+        protocols: Vec<polaris_core::Protocol>,
     },
     Settings {
         settings: Box<AppSettings>,
     },
-    ChatGptLoginStarted {
+    AccountLoginStarted {
         url: String,
     },
-    ChatGptLoginFinished {
+    AccountLoginFinished {
         provider_id: Option<String>,
         error: Option<String>,
     },
-    ChatGptSignedOut {
+    AccountSignedOut {
         revocation_confirmed: bool,
     },
     ProviderModels {

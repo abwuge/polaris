@@ -1,7 +1,6 @@
 use polaris_core::{Protocol, ProviderProfile};
-use polaris_runtime::llm::{
-    genai_client::GenaiClient, LlmClient, LlmRequest, Message, ModelId, Role,
-};
+use polaris_model_plugins::genai_client::GenaiClient;
+use polaris_runtime::llm::{LlmClient, LlmRequest, Message, ModelId, Role};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

@@ -4159,6 +4159,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "polaris-model-plugins"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "dirs 6.0.0",
+ "futures-util",
+ "genai",
+ "jsonwebtoken",
+ "polaris-core",
+ "polaris-runtime",
+ "reqwest 0.13.3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "polaris-p2p"
 version = "0.1.0"
 dependencies = [
@@ -4193,15 +4216,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
  "bollard",
  "chrono",
  "dirs 6.0.0",
  "fastembed",
  "futures-util",
- "genai",
  "git2",
- "jsonwebtoken",
  "notify",
  "polaris-core",
  "regex",
@@ -4232,6 +4252,7 @@ dependencies = [
  "hex",
  "hyper",
  "polaris-core",
+ "polaris-model-plugins",
  "polaris-protocol",
  "polaris-runtime",
  "rand 0.8.6",

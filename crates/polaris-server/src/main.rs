@@ -25,6 +25,7 @@ use polaris_server::paths;
 use polaris_server::runtime_pool::RuntimePool;
 use polaris_server::ws::handle_ws;
 
+#[cfg(feature = "p2p")]
 mod p2p;
 
 #[derive(Parser, Debug)]
@@ -48,9 +49,11 @@ struct Args {
     print_endpoint: bool,
 
     /// P2P root rendezvous URL or host. Defaults to the public Polaris root.
+    #[cfg(feature = "p2p")]
     #[arg(long, default_value = p2p::DEFAULT_P2P_ROOT)]
     p2p_root: String,
 
+    #[cfg(feature = "p2p")]
     /// Disable automatic registration with the P2P root.
     #[arg(long, default_value_t = false)]
     no_p2p: bool,
@@ -117,11 +120,15 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding {bind}"))?;
     let local = listener.local_addr()?;
+    #[cfg(feature = "p2p")]
     let p2p_url = if args.no_p2p {
         None
     } else {
         Some(p2p::normalize_rendezvous_url(&args.p2p_root))
     };
+
+    #[cfg(not(feature = "p2p"))]
+    let p2p_url: Option<String> = None;
 
     let token = load_or_create_device_token(&home)?;
     let store = Arc::new(
@@ -134,9 +141,19 @@ async fn main() -> Result<()> {
     let server_id = uuid::Uuid::new_v4();
     let server_version = env!("CARGO_PKG_VERSION").to_string();
 
-    let memory = polaris_runtime::memory::MemoryService::new(store.clone(), home.clone());
+    #[cfg(any(feature = "api", feature = "chatgpt"))]
+    let providers = polaris_model_plugins::providers(home.clone());
+    #[cfg(not(any(feature = "api", feature = "chatgpt")))]
+    let providers = Vec::new();
+    let models = Arc::new(polaris_runtime::llm::models::Models::new(
+        store.clone(),
+        providers,
+    ));
+    let memory = polaris_runtime::memory::MemoryService::new(store.clone(), home.clone())
+        .with_models(models.clone());
     memory.start();
     let state = AppState {
+        models,
         login: Arc::new(tokio::sync::Mutex::new(None)),
         memory: memory.clone(),
         store: store.clone(),
@@ -172,6 +189,7 @@ async fn main() -> Result<()> {
         p2p_url.as_deref(),
     )?;
 
+    #[cfg(feature = "p2p")]
     if let Some(p2p_url) = p2p_url.clone() {
         tokio::spawn(p2p::run_server_registration(
             p2p_url,
@@ -317,7 +335,9 @@ fn restart_command(home: &Path, args: &Args) -> Result<()> {
     let mut cmd = ProcessCommand::new(exe);
     cmd.arg("--bind").arg(&bind);
     cmd.arg("--data-dir").arg(home);
+    #[cfg(feature = "p2p")]
     cmd.arg("--p2p-root").arg(&args.p2p_root);
+    #[cfg(feature = "p2p")]
     if args.no_p2p {
         cmd.arg("--no-p2p");
     }

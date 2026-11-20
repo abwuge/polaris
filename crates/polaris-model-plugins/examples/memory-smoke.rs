@@ -1,8 +1,9 @@
 //! Optional real-model smoke test. Reuses configured credentials, consumes API tokens,
 //! and keeps all evidence/memory/edits in a temporary database and workspace.
 use polaris_core::*;
+use polaris_model_plugins::genai_client::GenaiClient;
 use polaris_runtime::{
-    llm::{genai_client::GenaiClient, LlmClient, LlmRequest, Message, ModelId, Role},
+    llm::{LlmClient, LlmRequest, Message, ModelId, Role},
     memory::MemoryService,
     Store,
 };

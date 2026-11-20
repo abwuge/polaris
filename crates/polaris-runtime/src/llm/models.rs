@@ -1,23 +1,72 @@
 //! Shared provider selection for business roles and memory reflection.
-use super::{
-    chatgpt::ChatGptAuth, chatgpt_client::ChatGptClient, genai_client::GenaiClient, LlmClient,
-    ModelId,
-};
+use super::{LlmClient, ModelId};
 use crate::{orchestrator::RoleClient, Store};
 use anyhow::{Context, Result};
-use polaris_core::{AppSettings, Protocol, ProviderProfile, RoleSettings};
+use polaris_core::{
+    AppSettings, ModelOption, Protocol, ProviderAccount, ProviderProfile, RoleSettings,
+};
 use std::sync::Arc;
+
+pub struct AccountLogin {
+    pub url: String,
+    pub finish: futures_util::future::BoxFuture<'static, Result<ProviderProfile>>,
+}
+
+#[async_trait::async_trait]
+pub trait ModelProvider: Send + Sync {
+    fn protocols(&self) -> &[Protocol];
+    async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>>;
+    async fn ready(&self, _profile: &ProviderProfile) -> Result<bool> {
+        Ok(true)
+    }
+    async fn account(&self, _id: &str) -> Result<Option<ProviderAccount>> {
+        Ok(None)
+    }
+    async fn models(&self, _profile: &ProviderProfile) -> Result<Vec<ModelOption>> {
+        Ok(Vec::new())
+    }
+    async fn begin(&self, _id: Option<String>) -> Result<AccountLogin> {
+        anyhow::bail!("此连接方式不支持账号登录")
+    }
+    async fn sign_out(&self, _id: &str) -> Result<bool> {
+        anyhow::bail!("此连接方式未使用账号登录")
+    }
+    async fn forget(&self, _id: &str) -> Result<Option<bool>> {
+        Ok(None)
+    }
+}
+
 pub struct Models {
-    pub auth: Arc<ChatGptAuth>,
+    providers: Vec<Arc<dyn ModelProvider>>,
     store: Arc<Store>,
 }
 impl Models {
-    pub fn new(store: Arc<Store>, home: std::path::PathBuf) -> Self {
-        Self {
-            auth: ChatGptAuth::new(home),
-            store,
-        }
+    pub fn new(store: Arc<Store>, providers: Vec<Arc<dyn ModelProvider>>) -> Self {
+        Self { providers, store }
     }
+
+    pub fn protocols(&self) -> Vec<Protocol> {
+        self.providers
+            .iter()
+            .flat_map(|p| p.protocols().iter().copied())
+            .collect()
+    }
+
+    pub fn provider(&self, protocol: Protocol) -> Result<&dyn ModelProvider> {
+        self.providers
+            .iter()
+            .find(|p| p.protocols().contains(&protocol))
+            .map(Arc::as_ref)
+            .context("此连接方式未启用")
+    }
+
+    pub async fn profile(&self, id: &str) -> Result<ProviderProfile> {
+        self.store
+            .get_provider(id)
+            .await?
+            .context("已选择的模型配置不存在")
+    }
+
     pub async fn primary(&self, settings: &AppSettings) -> Result<ProviderProfile> {
         // Empty role bindings mean automatic selection; explicit bindings must exist.
         let id = [
@@ -40,13 +89,10 @@ impl Models {
                     if provider.default_model.is_empty() {
                         continue;
                     }
-                    if provider.protocol == Protocol::ChatGpt
-                        && !self
-                            .auth
-                            .account(&provider.id)
-                            .await?
-                            .is_some_and(|a| a.plan_enabled)
-                    {
+                    let Ok(plugin) = self.provider(provider.protocol) else {
+                        continue;
+                    };
+                    if !plugin.ready(&provider).await? {
                         continue;
                     }
                     return Ok(provider);
@@ -70,18 +116,7 @@ impl Models {
             &role.model_override
         };
         anyhow::ensure!(!model.is_empty(), "请为 {} 选择模型", provider.name);
-        let client: Arc<dyn LlmClient> = if provider.protocol == Protocol::ChatGpt {
-            anyhow::ensure!(
-                self.auth
-                    .account(&provider.id)
-                    .await?
-                    .is_some_and(|a| a.plan_enabled),
-                "请登录 ChatGPT 并授权使用订阅"
-            );
-            Arc::new(ChatGptClient::new(self.auth.clone(), provider.id.clone()))
-        } else {
-            Arc::new(GenaiClient::from_profile(&provider)?)
-        };
+        let client = self.provider(provider.protocol)?.client(&provider).await?;
         Ok(RoleClient {
             client,
             model: ModelId::new(model.clone()),
@@ -98,38 +133,5 @@ impl Models {
             role.model_override = settings.reflection.model_override.clone();
         }
         self.role(&role, &primary).await
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn automatic_selection_does_not_hide_deleted_bindings() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open(dir.path().join("db")).await.unwrap());
-        let models = Models::new(store.clone(), dir.path().into());
-        store
-            .put_provider(&ProviderProfile {
-                id: "signed-out".into(),
-                name: "ChatGPT".into(),
-                protocol: Protocol::ChatGpt,
-                endpoint: "https://api.openai.com/v1".into(),
-                default_model: "test".into(),
-            })
-            .await
-            .unwrap();
-        let profile = ProviderProfile {
-            id: "model".into(),
-            name: "Model".into(),
-            protocol: Protocol::Ollama,
-            endpoint: "http://localhost:11434".into(),
-            default_model: "local".into(),
-        };
-        store.put_provider(&profile).await.unwrap();
-        let mut settings = AppSettings::default();
-        assert_eq!(models.primary(&settings).await.unwrap().id, "model");
-        settings.executor.profile_id = "deleted".into();
-        assert!(models.primary(&settings).await.is_err());
-        assert!(models.role(&settings.executor, &profile).await.is_err());
     }
 }

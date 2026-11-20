@@ -7,13 +7,13 @@ use std::time::Instant;
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use polaris_core::{AppSettings, DefinitionOfDone, EventSeq, Protocol, TaskId};
+use polaris_core::{AppSettings, DefinitionOfDone, EventSeq, TaskId};
 use polaris_protocol::{
     Command, Frame, ProgressView, ProviderListItem, ServerEvent, TaskRow, TaskScopedEvent,
     PROTOCOL_VERSION,
 };
 use polaris_runtime::sandbox::{SandboxConfig, SandboxKind};
-use polaris_runtime::settings::{load_api_key, save_api_key, ProviderProfile};
+use polaris_runtime::settings::{load_api_key, save_api_key};
 use polaris_runtime::telemetry::RuleConfig;
 use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
 use tokio::sync::mpsc;
@@ -213,18 +213,32 @@ pub async fn handle_text_connection(
                         ServerEvent::ProviderList {
                             providers,
                             pending_login_url,
+                            protocols: state.models.protocols(),
                         },
                     ));
                 }
                 Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
             },
-            Command::BeginChatGptLogin { provider_id } => {
+            Command::BeginAccountLogin {
+                protocol,
+                provider_id,
+            } => {
                 let mut login = state.login.lock().await;
-                match state.memory.models.auth.begin(provider_id).await {
+                let begin = async {
+                    if let Some(id) = &provider_id {
+                        anyhow::ensure!(
+                            state.models.profile(id).await?.protocol == protocol,
+                            "账号连接方式不匹配"
+                        );
+                    }
+                    state.models.provider(protocol)?.begin(provider_id).await
+                }
+                .await;
+                match begin {
                     Ok(attempt) => {
                         let _ = out_tx.send((
                             Some(correlation),
-                            ServerEvent::ChatGptLoginStarted {
+                            ServerEvent::AccountLoginStarted {
                                 url: attempt.url.clone(),
                             },
                         ));
@@ -232,40 +246,21 @@ pub async fn handle_text_connection(
                         let url = attempt.url.clone();
                         let task = tokio::spawn(async move {
                             let result = async {
-                                let (id, account) = app.memory.models.auth.finish(attempt).await?;
-                                let mut profile = ProviderProfile {
-                                    id: id.clone(),
-                                    name: format!(
-                                        "ChatGPT · {} · {}",
-                                        account.email,
-                                        account
-                                            .client_id
-                                            .chars()
-                                            .skip(
-                                                account.client_id.chars().count().saturating_sub(6)
-                                            )
-                                            .collect::<String>()
-                                    ),
-                                    protocol: Protocol::ChatGpt,
-                                    endpoint: "https://api.openai.com/v1".into(),
-                                    default_model: app
-                                        .store
-                                        .get_provider(&id)
-                                        .await?
-                                        .map(|p| p.default_model)
-                                        .unwrap_or_default(),
-                                };
-                                app.store.put_provider(&profile).await?;
-                                if account.plan_enabled {
-                                    let models = app.memory.models.auth.models(&id).await?;
-                                    if !models.iter().any(|m| m.id == profile.default_model) {
-                                        profile.default_model = models
-                                            .first()
-                                            .map(|m| m.id.clone())
-                                            .unwrap_or_default();
-                                        app.store.put_provider(&profile).await?;
+                                let mut profile = attempt.finish.await?;
+                                let id = profile.id.clone();
+                                if let Some(existing) = app.store.get_provider(&id).await? {
+                                    let plugin = app.models.provider(profile.protocol)?;
+                                    if !profile.default_model.is_empty()
+                                        && plugin
+                                            .models(&profile)
+                                            .await?
+                                            .iter()
+                                            .any(|model| model.id == existing.default_model)
+                                    {
+                                        profile.default_model = existing.default_model;
                                     }
                                 }
+                                app.store.put_provider(&profile).await?;
                                 Ok::<_, anyhow::Error>(id)
                             }
                             .await;
@@ -275,7 +270,7 @@ pub async fn handle_text_connection(
                             };
                             app.login.lock().await.take();
                             app.broadcast_global(ServerEvent::ProvidersChanged);
-                            app.broadcast_global(ServerEvent::ChatGptLoginFinished {
+                            app.broadcast_global(ServerEvent::AccountLoginFinished {
                                 provider_id,
                                 error,
                             });
@@ -285,19 +280,28 @@ pub async fn handle_text_connection(
                     Err(e) => send_err(&out_tx, correlation, &e.to_string()),
                 }
             }
-            Command::CancelChatGptLogin => {
+            Command::CancelAccountLogin => {
                 if let Some(login) = state.login.lock().await.take() {
                     login.task.abort();
                     let _ = login.task.await;
                 }
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
-            Command::SignOutChatGpt { provider_id } => {
-                match state.memory.models.auth.sign_out(&provider_id).await {
+            Command::SignOutAccount { provider_id } => {
+                let result = async {
+                    let profile = state.models.profile(&provider_id).await?;
+                    state
+                        .models
+                        .provider(profile.protocol)?
+                        .sign_out(&provider_id)
+                        .await
+                }
+                .await;
+                match result {
                     Ok(revocation_confirmed) => {
                         let _ = out_tx.send((
                             Some(correlation),
-                            ServerEvent::ChatGptSignedOut {
+                            ServerEvent::AccountSignedOut {
                                 revocation_confirmed,
                             },
                         ));
@@ -307,7 +311,16 @@ pub async fn handle_text_connection(
                 }
             }
             Command::ListProviderModels { provider_id } => {
-                match state.memory.models.auth.models(&provider_id).await {
+                let result = async {
+                    let profile = state.models.profile(&provider_id).await?;
+                    state
+                        .models
+                        .provider(profile.protocol)?
+                        .models(&profile)
+                        .await
+                }
+                .await;
+                match result {
                     Ok(models) => {
                         let _ = out_tx.send((
                             Some(correlation),
@@ -587,11 +600,11 @@ pub async fn handle_text_connection(
             Command::DeleteProvider { id } => {
                 let result = async {
                     let profile = state.store.get_provider(&id).await?;
-                    let confirmed = if profile.is_some_and(|p| p.protocol == Protocol::ChatGpt) {
-                        Some(state.memory.models.auth.forget(&id).await?)
-                    } else {
-                        None
-                    };
+                    let confirmed =
+                        match profile.and_then(|p| state.models.provider(p.protocol).ok()) {
+                            Some(plugin) => plugin.forget(&id).await?,
+                            None => None,
+                        };
                     state.store.delete_provider(&id).await?;
                     Ok::<_, anyhow::Error>(confirmed)
                 }
@@ -599,7 +612,7 @@ pub async fn handle_text_connection(
                 match result {
                     Ok(confirmed) => {
                         let event = match confirmed {
-                            Some(revocation_confirmed) => ServerEvent::ChatGptSignedOut {
+                            Some(revocation_confirmed) => ServerEvent::AccountSignedOut {
                                 revocation_confirmed,
                             },
                             None => ServerEvent::Ok { correlation },
@@ -681,21 +694,19 @@ async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
 async fn build_provider_list(state: &AppState) -> anyhow::Result<Vec<ProviderListItem>> {
     let mut result = Vec::new();
     for profile in state.store.list_providers().await? {
-        let account = if profile.protocol == Protocol::ChatGpt {
-            state.memory.models.auth.account(&profile.id).await?
-        } else {
-            None
+        let Ok(plugin) = state.models.provider(profile.protocol) else {
+            continue;
         };
-        let has_key = if profile.protocol == Protocol::ChatGpt {
-            false
-        } else {
-            load_api_key(&profile.id)
+        let account = plugin.account(&profile.id).await?;
+        let has_key = account.is_none()
+            && load_api_key(&profile.id)
                 .map_err(anyhow::Error::msg)?
-                .is_some()
-        };
+                .is_some();
+        let ready = plugin.ready(&profile).await?;
         result.push(ProviderListItem {
             profile,
             has_key,
+            ready,
             account,
         });
     }
@@ -751,7 +762,7 @@ async fn start_task(
         .try_lock_owned()
         .map_err(|_| anyhow::anyhow!("该工作目录已有任务运行，请先等待完成或停止任务"))?;
     let settings = state.store.load_app_settings().await?;
-    let models = &state.memory.models;
+    let models = &state.models;
     let primary = models.primary(&settings).await?;
     let exec_client = models.role(&settings.executor, &primary).await?;
     let keeper_client = models.role(&settings.assistant, &primary).await?;
@@ -826,7 +837,7 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) {
     let _guard = lock.lock().await;
     let result: anyhow::Result<()> = async {
         let settings = state.store.load_app_settings().await?;
-        let models = &state.memory.models;
+        let models = &state.models;
         let primary = models.primary(&settings).await?;
         for node in state.store.agents(task).await? {
             let role = node.id;
@@ -943,6 +954,10 @@ mod memory_protocol_tests {
         let memory = polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into());
         let (global_tx, _) = broadcast::channel(16);
         let state = AppState {
+            models: Arc::new(polaris_runtime::llm::models::Models::new(
+                store.clone(),
+                Vec::new(),
+            )),
             store,
             login: Arc::new(tokio::sync::Mutex::new(None)),
             memory,
@@ -976,6 +991,10 @@ mod memory_protocol_tests {
         let memory = polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into());
         let (global_tx, _) = broadcast::channel(16);
         let state = AppState {
+            models: Arc::new(polaris_runtime::llm::models::Models::new(
+                store.clone(),
+                Vec::new(),
+            )),
             store: store.clone(),
             login: Arc::new(tokio::sync::Mutex::new(None)),
             memory,
@@ -1093,10 +1112,10 @@ mod memory_protocol_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
         store
-            .put_provider(&ProviderProfile {
+            .put_provider(&polaris_core::ProviderProfile {
                 id: "api".into(),
                 name: "API".into(),
-                protocol: Protocol::Ollama,
+                protocol: polaris_core::Protocol::Ollama,
                 endpoint: "http://localhost:11434".into(),
                 default_model: "local".into(),
             })
@@ -1113,6 +1132,10 @@ mod memory_protocol_tests {
         let memory = polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into());
         let (global_tx, _) = broadcast::channel(16);
         let state = AppState {
+            models: Arc::new(polaris_runtime::llm::models::Models::new(
+                store.clone(),
+                Vec::new(),
+            )),
             store: store.clone(),
             login: Arc::new(tokio::sync::Mutex::new(None)),
             memory,

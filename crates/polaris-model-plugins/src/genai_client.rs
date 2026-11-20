@@ -14,7 +14,7 @@ use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::Client;
 use genai::{ModelIden, ServiceTarget};
 
-use crate::settings::{load_api_key, Protocol, ProviderProfile};
+use polaris_runtime::settings::{load_api_key, Protocol, ProviderProfile};
 
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUsage};
 
@@ -281,8 +281,8 @@ fn http_error(status: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::adapter_for;
-    use crate::settings::Protocol;
     use genai::adapter::AdapterKind;
+    use polaris_runtime::settings::Protocol;
 
     #[test]
     fn context_rejection_is_distinct_from_rate_and_auth_errors_and_does_not_expose_body() {
@@ -295,7 +295,10 @@ mod tests {
                 canonical_reason: "Bad Request".into(),
                 body: body.into(),
             });
-            assert!(matches!(error, crate::llm::LlmError::ContextLength));
+            assert!(matches!(
+                error,
+                polaris_runtime::llm::LlmError::ContextLength
+            ));
             assert!(!error.to_string().contains("private prompt"));
         }
         for status in [
@@ -308,7 +311,7 @@ mod tests {
                     canonical_reason: "failure".into(),
                     body: "credential value".into()
                 }),
-                crate::llm::LlmError::Provider(_)
+                polaris_runtime::llm::LlmError::Provider(_)
             ));
         }
     }
@@ -327,5 +330,39 @@ mod tests {
             adapter_for(Protocol::OpenAiCc).unwrap(),
             AdapterKind::OpenAI
         );
+    }
+}
+
+pub struct ApiProvider;
+
+#[async_trait]
+impl polaris_runtime::llm::models::ModelProvider for ApiProvider {
+    fn protocols(&self) -> &[Protocol] {
+        &[
+            Protocol::OpenAi,
+            Protocol::OpenAiCc,
+            Protocol::Anthropic,
+            Protocol::Gemini,
+            Protocol::Ollama,
+            Protocol::Xai,
+            Protocol::DeepSeek,
+        ]
+    }
+
+    async fn client(
+        &self,
+        profile: &ProviderProfile,
+    ) -> anyhow::Result<std::sync::Arc<dyn LlmClient>> {
+        Ok(std::sync::Arc::new(GenaiClient::from_profile(profile)?))
+    }
+
+    async fn models(
+        &self,
+        profile: &ProviderProfile,
+    ) -> anyhow::Result<Vec<polaris_core::ModelOption>> {
+        Ok(vec![polaris_core::ModelOption {
+            id: profile.default_model.clone(),
+            name: profile.default_model.clone(),
+        }])
     }
 }

@@ -1,10 +1,10 @@
 //! ChatGPT plan authorization and renewable account registrations.
-use crate::settings::{read_credential, write_credential};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
-use polaris_core::{ChatGptAccount, ModelOption};
+use polaris_core::{ModelOption, ProviderAccount};
+use polaris_runtime::settings::{read_credential, write_credential};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -33,8 +33,8 @@ struct Registration {
     expires_at: i64,
 }
 impl Registration {
-    fn account(&self) -> ChatGptAccount {
-        ChatGptAccount {
+    fn account(&self) -> ProviderAccount {
+        ProviderAccount {
             email: self.email.clone(),
             client_id: self.client_id.clone(),
             signed_in: self.access_token.is_some(),
@@ -113,7 +113,7 @@ impl ChatGptAuth {
         )
         .map_err(anyhow::Error::msg)
     }
-    pub async fn account(&self, id: &str) -> Result<Option<ChatGptAccount>> {
+    pub async fn account(&self, id: &str) -> Result<Option<ProviderAccount>> {
         let mut records = self.registrations.lock().await;
         self.load(&mut records)?;
         Ok(records.as_ref().unwrap().get(id).map(Registration::account))
@@ -199,12 +199,12 @@ impl ChatGptAuth {
             _guard: guard,
         })
     }
-    pub async fn finish(&self, attempt: LoginAttempt) -> Result<(String, ChatGptAccount)> {
+    pub async fn finish(&self, attempt: LoginAttempt) -> Result<(String, ProviderAccount)> {
         tokio::time::timeout(Duration::from_secs(300), self.receive_callback(attempt))
             .await
             .context("ChatGPT 登录超时，请重新登录")?
     }
-    async fn receive_callback(&self, attempt: LoginAttempt) -> Result<(String, ChatGptAccount)> {
+    async fn receive_callback(&self, attempt: LoginAttempt) -> Result<(String, ProviderAccount)> {
         loop {
             let (mut socket, _) = attempt.listener.accept().await?;
             let mut request = Vec::new();
@@ -259,7 +259,7 @@ impl ChatGptAuth {
         &self,
         attempt: &LoginAttempt,
         params: &HashMap<String, String>,
-    ) -> Result<(String, ChatGptAccount)> {
+    ) -> Result<(String, ProviderAccount)> {
         if let Some(error) = params.get("error") {
             bail!("ChatGPT 授权未完成：{error}");
         }
@@ -575,12 +575,10 @@ mod tests {
     fn identity_requires_signature_issuer_audience_expiry_and_nonce() {
         use jsonwebtoken::{encode, EncodingKey, Header};
         let jwks: JwkSet =
-            serde_json::from_str(include_str!("../../tests/fixtures/oauth-test-jwks.json"))
+            serde_json::from_str(include_str!("../tests/fixtures/oauth-test-jwks.json")).unwrap();
+        let key =
+            EncodingKey::from_rsa_pem(include_bytes!("../tests/fixtures/oauth-test-private.pem"))
                 .unwrap();
-        let key = EncodingKey::from_rsa_pem(include_bytes!(
-            "../../tests/fixtures/oauth-test-private.pem"
-        ))
-        .unwrap();
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some("test".into());
         let claims = serde_json::json!({"iss":ISSUER,"aud":"issued","sub":"subject","nonce":"nonce","iat":Utc::now().timestamp(),"exp":Utc::now().timestamp()+3600});
@@ -653,5 +651,90 @@ mod tests {
         assert!(read_credential(&auth.root, "chatgpt-accounts")
             .unwrap()
             .is_none());
+    }
+}
+
+use polaris_core::{Protocol, ProviderProfile};
+use polaris_runtime::llm::{
+    models::{AccountLogin, ModelProvider},
+    LlmClient,
+};
+
+pub struct ChatGptProvider(pub Arc<ChatGptAuth>);
+
+#[async_trait::async_trait]
+impl ModelProvider for ChatGptProvider {
+    fn protocols(&self) -> &[Protocol] {
+        &[Protocol::ChatGpt]
+    }
+
+    async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {
+        anyhow::ensure!(
+            self.0
+                .account(&profile.id)
+                .await?
+                .is_some_and(|a| a.plan_enabled),
+            "请登录 ChatGPT 并授权使用订阅"
+        );
+        Ok(Arc::new(super::chatgpt_client::ChatGptClient::new(
+            self.0.clone(),
+            profile.id.clone(),
+        )))
+    }
+
+    async fn ready(&self, profile: &ProviderProfile) -> Result<bool> {
+        Ok(self
+            .0
+            .account(&profile.id)
+            .await?
+            .is_some_and(|a| a.plan_enabled))
+    }
+
+    async fn account(&self, id: &str) -> Result<Option<ProviderAccount>> {
+        self.0.account(id).await
+    }
+
+    async fn models(&self, profile: &ProviderProfile) -> Result<Vec<ModelOption>> {
+        self.0.models(&profile.id).await
+    }
+
+    async fn begin(&self, id: Option<String>) -> Result<AccountLogin> {
+        let attempt = self.0.begin(id).await?;
+        let url = attempt.url.clone();
+        let auth = self.0.clone();
+        let finish = Box::pin(async move {
+            let (id, account) = auth.finish(attempt).await?;
+            let default_model = if account.plan_enabled {
+                auth.models(&id)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .map(|m| m.id)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let suffix: String = account
+                .client_id
+                .chars()
+                .skip(account.client_id.chars().count().saturating_sub(6))
+                .collect();
+            Ok(ProviderProfile {
+                id,
+                name: format!("ChatGPT · {} · {suffix}", account.email),
+                protocol: Protocol::ChatGpt,
+                endpoint: RESOURCE.into(),
+                default_model,
+            })
+        });
+        Ok(AccountLogin { url, finish })
+    }
+
+    async fn sign_out(&self, id: &str) -> Result<bool> {
+        self.0.sign_out(id).await
+    }
+
+    async fn forget(&self, id: &str) -> Result<Option<bool>> {
+        self.0.forget(id).await.map(Some)
     }
 }

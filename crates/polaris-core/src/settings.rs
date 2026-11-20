@@ -71,7 +71,7 @@ impl Protocol {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
-pub struct ChatGptAccount {
+pub struct ProviderAccount {
     pub email: String,
     pub client_id: String,
     pub signed_in: bool,

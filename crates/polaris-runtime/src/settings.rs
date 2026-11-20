@@ -232,7 +232,7 @@ pub fn save_api_key(provider_id: &str, key: &str) -> std::result::Result<(), Str
     write_credential(&credential_dir()?, provider_id, key)
 }
 
-pub(crate) fn write_credential(
+pub fn write_credential(
     root: &std::path::Path,
     provider_id: &str,
     key: &str,
@@ -264,7 +264,7 @@ pub fn load_api_key(provider_id: &str) -> std::result::Result<Option<String>, St
     read_credential(&credential_dir()?, provider_id)
 }
 
-pub(crate) fn read_credential(
+pub fn read_credential(
     root: &std::path::Path,
     provider_id: &str,
 ) -> std::result::Result<Option<String>, String> {

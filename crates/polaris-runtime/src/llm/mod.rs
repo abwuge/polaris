@@ -2,14 +2,10 @@
 //!
 //! Polaris does not bind any role to a specific provider. Each role gets an
 //! [`LlmClient`] handle and a model identifier; the underlying transport is
-//! supplied by [`genai`] but isolated behind this trait so individual roles
+//! supplied by model plugins through this trait so individual roles
 //! can be swapped to mocks, local models, or rule-based stubs.
 
-pub mod chatgpt;
-pub mod chatgpt_client;
-pub mod genai_client;
 pub mod models;
-pub mod remote_compaction;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -26,7 +22,7 @@ pub enum LlmError {
     Parse(String),
 }
 
-pub(crate) fn context_length_error(body: &str) -> bool {
+pub fn context_length_error(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     [
         "context_length_exceeded",
@@ -78,7 +74,7 @@ pub struct LlmRequest {
 }
 
 impl LlmRequest {
-    pub(crate) fn response_input(&self) -> Vec<serde_json::Value> {
+    pub fn response_input(&self) -> Vec<serde_json::Value> {
         let mut input = Vec::new();
         if let Some(system) = &self.system {
             input.push(serde_json::json!({"role":"developer", "content":system}));

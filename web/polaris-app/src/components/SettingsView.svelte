@@ -109,7 +109,7 @@
     let revocationConfirmed = true;
     const ok = await session.perform(async () => {
       const result = await session.request({ type: "delete_provider", id });
-      if (result.type === "chat_gpt_signed_out") {
+      if (result.type === "account_signed_out") {
         revocationConfirmed = result.revocation_confirmed;
       }
       await session.request({ type: "list_providers" });
@@ -129,7 +129,7 @@
 
   async function signOut(id: string): Promise<void> {
     await session.perform(() =>
-      session.request({ type: "sign_out_chat_gpt", provider_id: id }),
+      session.request({ type: "sign_out_account", provider_id: id }),
     );
   }
 
@@ -282,15 +282,18 @@
               </div>
 
               <div class="setup-actions">
+                {#if session.enabledProtocols.includes("chat_gpt")}
                 <button
                   type="button"
                   class="chatgpt-cta"
                   disabled={session.loginPending}
-                  onclick={() => session.login()}
+                  onclick={() => session.login("chat_gpt")}
                 >
                   <Sparkles size={15} />
                   <span>Continue with ChatGPT</span>
                 </button>
+                {/if}
+                {#if session.enabledProtocols.some((protocol) => protocol !== "chat_gpt")}
                 <button
                   type="button"
                   onclick={() => {
@@ -301,6 +304,7 @@
                   <Plus size={15} />
                   <span>添加 API 配置</span>
                 </button>
+                {/if}
               </div>
 
               {#if session.loginPending}
@@ -425,7 +429,7 @@
                         type="button"
                         class="sm"
                         disabled={session.loginPending}
-                        onclick={() => session.login(item!.profile.id)}
+                        onclick={() => session.login(item!.profile.protocol, item!.profile.id)}
                       >
                         {item.account?.plan_enabled
                           ? "重新授权"

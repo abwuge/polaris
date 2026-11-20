@@ -37,10 +37,7 @@ async fn main() -> anyhow::Result<()> {
                     println!("HelloAccepted v={server_version} id={server_id}");
                 }
                 ServerEvent::TaskList { tasks } => println!("TaskList: {} tasks", tasks.len()),
-                ServerEvent::ProviderList {
-                    providers,
-                    pending_login_url: _,
-                } => {
+                ServerEvent::ProviderList { providers, .. } => {
                     println!("ProviderList: {} providers", providers.len())
                 }
                 ServerEvent::Settings { settings } => {
