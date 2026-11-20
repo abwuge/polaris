@@ -120,10 +120,10 @@
     { id: "connection", label: "工作环境" },
   ];
 
-  const themeOptions: Array<{ mode: ThemeMode; title: string; desc: string }> = [
-    { mode: "system", title: "跟随系统", desc: "自动匹配操作系统浅色/深色外观" },
-    { mode: "dark", title: "深邃松影", desc: "低眩光深色画布，适合长时间聚焦" },
-    { mode: "light", title: "青瓷浅色", desc: "高对比度柔和浅色，日间清晰明快" },
+  const themeOptions: Array<{ mode: ThemeMode; title: string }> = [
+    { mode: "system", title: "跟随系统" },
+    { mode: "dark", title: "深色" },
+    { mode: "light", title: "浅色" },
   ];
 </script>
 
@@ -168,9 +168,6 @@
             <section class="surface-card settings-card">
               <div class="card-head">
                 <h2>外观主题</h2>
-                <p class="field-hint">
-                  切换界面色彩风格，偏好将自动保存在当前设备。
-                </p>
               </div>
 
               <div class="theme-grid" role="radiogroup" aria-label="界面颜色">
@@ -200,7 +197,6 @@
                         {/if}
                         <strong>{opt.title}</strong>
                       </div>
-                      <span class="muted">{opt.desc}</span>
                     </div>
                   </button>
                 {/each}
@@ -704,7 +700,7 @@
     display: grid;
     grid-template-columns: 28% 1fr;
     overflow: hidden;
-    background-clip: padding-box;
+    background: var(--bg-canvas);
   }
 
   .pv-rail,
@@ -712,58 +708,24 @@
     height: 100%;
   }
 
-  .theme-preview[data-preview="dark"] {
-    background: #0c110e;
-  }
-  .theme-preview[data-preview="dark"] .pv-rail {
-    background: #131b17;
-    border-right: 1px solid rgba(210, 236, 220, 0.1);
-  }
-  .theme-preview[data-preview="dark"] .pv-bar {
-    background: #1b2520;
-  }
-  .theme-preview[data-preview="dark"] .pv-card {
-    background: #161f1a;
-    border: 1px solid rgba(210, 236, 220, 0.1);
-  }
-  .theme-preview[data-preview="dark"] .pv-pill {
-    background: #9ae0b0;
-  }
-
-  .theme-preview[data-preview="light"] {
-    background: #f3f6f2;
-  }
-  .theme-preview[data-preview="light"] .pv-rail {
-    background: #e7ede5;
-    border-right: 1px solid rgba(20, 48, 32, 0.1);
-  }
-  .theme-preview[data-preview="light"] .pv-bar {
-    background: #ffffff;
-  }
-  .theme-preview[data-preview="light"] .pv-card {
-    background: #ffffff;
-    border: 1px solid rgba(20, 48, 32, 0.1);
-  }
-  .theme-preview[data-preview="light"] .pv-pill {
-    background: #1f5e3e;
+  .pv-rail {
+    background: var(--bg-rail);
+    border-right: 1px solid var(--border);
   }
 
   .theme-preview[data-preview="system"] {
-    background: linear-gradient(135deg, #0c110e 50%, #f3f6f2 50%);
+    background: #fafafa;
   }
+
   .theme-preview[data-preview="system"] .pv-rail {
-    background: rgba(20, 32, 26, 0.85);
-    border-right: 1px solid rgba(154, 224, 176, 0.2);
+    background: #262626;
   }
-  .theme-preview[data-preview="system"] .pv-bar {
-    background: rgba(154, 224, 176, 0.18);
-  }
-  .theme-preview[data-preview="system"] .pv-card {
-    background: rgba(255, 255, 255, 0.14);
-    border: 1px solid rgba(154, 224, 176, 0.2);
-  }
-  .theme-preview[data-preview="system"] .pv-pill {
-    background: #6fe7a8;
+
+  .theme-preview[data-preview="system"] .pv-stage {
+    --bg-surface: #fff;
+    --bg-surface-2: #e8e8e8;
+    --border: #d6d6d6;
+    --accent: #202020;
   }
 
   .pv-stage {
@@ -774,17 +736,21 @@
   }
 
   .pv-bar {
+    background: var(--bg-surface-2);
     height: 8px;
     border-radius: 3px;
     width: 65%;
   }
 
   .pv-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
     flex: 1;
     border-radius: 4px;
   }
 
   .pv-pill {
+    background: var(--accent);
     height: 6px;
     width: 34%;
     border-radius: 99px;

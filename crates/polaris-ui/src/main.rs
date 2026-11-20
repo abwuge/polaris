@@ -283,6 +283,7 @@ fn mime_for(path: &str) -> &'static str {
         Some("css") => "text/css; charset=utf-8",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
+        Some("ico") => "image/vnd.microsoft.icon",
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("wasm") => "application/wasm",
         _ => "application/octet-stream",

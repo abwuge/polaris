@@ -1,4 +1,5 @@
 <script lang="ts">
+  import polarisIcon from "../../../../assets/branding/polaris-icon.svg";
   import {
     Play,
     ArrowUpRight,
@@ -74,11 +75,10 @@
   {/key}
 {:else}
   <div class="launchpad">
-    <div class="launchpad-glow" aria-hidden="true"></div>
 
     <div class="launchpad-inner">
       <header class="launchpad-hero">
-        <img class="hero-emblem" src="./polaris-icon.png" alt="" />
+        <img class="hero-emblem" src={polarisIcon} alt="" />
         <h1>新建任务</h1>
       </header>
       {#if !session.connected}
@@ -253,25 +253,7 @@
     padding: 48px 24px 64px;
   }
 
-  .launchpad-glow {
-    position: absolute;
-    top: -120px;
-    left: 50%;
-    transform: translateX(-50%);
-    width: min(760px, 100%);
-    height: 360px;
-    background: radial-gradient(
-      ellipse at center,
-      var(--accent-glow) 0%,
-      transparent 70%
-    );
-    pointer-events: none;
-    opacity: 0.9;
-  }
-
   .launchpad-inner {
-    position: relative;
-    z-index: 1;
     width: 100%;
     max-width: 740px;
     margin: auto 0;
@@ -293,8 +275,6 @@
   .hero-emblem {
     width: 48px;
     height: 48px;
-    border-radius: 14px;
-    box-shadow: 0 8px 26px #0004, 0 0 28px var(--accent-glow);
   }
 
   .launchpad-hero h1 {

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import polarisIcon from "../../../assets/branding/polaris-icon.svg";
   import {
     ListTodo,
     BrainCircuit,
@@ -127,7 +128,7 @@
       <div class="brand-row">
         <button class="brand-link" onclick={openNewTask} title="回到任务起始页">
           <span class="brand-mark-wrap">
-            <img class="brand-mark" src="./polaris-icon.png" alt="" />
+            <img class="brand-mark" src={polarisIcon} alt="" />
           </span>
           <span class="brand-name">Polaris</span>
         </button>
