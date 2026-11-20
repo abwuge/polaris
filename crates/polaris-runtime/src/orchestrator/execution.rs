@@ -1,8 +1,8 @@
-//! Command-tree execution, speculation and serial integration.
+//! Command-tree execution and delivery.
 use super::*;
 
 struct RejectedDelivery {
-    diff: Option<String>,
+    fingerprint: Option<[u8; 32]>,
     summary: String,
     tool_output: Vec<String>,
     reason: String,
@@ -40,8 +40,6 @@ impl RunContext {
         node: &mut AgentNode,
         workspace: PathBuf,
     ) -> Result<String> {
-        let git = GitOps::new(&workspace);
-        let baseline = git.head_sha()?;
         let binding = self.runner.binding(node.role);
         let mut sandbox = self.runner.config.sandbox.clone();
         sandbox.workspace = workspace.clone();
@@ -56,10 +54,7 @@ impl RunContext {
         if node.role != AgentRole::Executor {
             executor = executor.as_controller();
         }
-        let mut telemetry =
-            Telemetry::new(self.task, EventSeq::ZERO, self.runner.config.rule_config);
-        let mut pending: Option<PendingReview> = None;
-        let mut node_steps = 0_u64;
+        let mut telemetry = Telemetry::new(self.task, EventSeq::ZERO);
         let mut revisions = 0_u64;
         let has_explicit_acceptance = !node.dod.criteria.is_empty() || !node.dod.checks.is_empty();
         let mut rejected: Option<RejectedDelivery> = None;
@@ -74,101 +69,11 @@ impl RunContext {
                 TokenUsage::default(),
             )
             .await?;
-            enum Next {
-                Step(crate::executor::Result<String>),
-                Review(Review, String, ExecutionCheckpoint),
-            }
-            let mut delayed_instruction = None;
-            let next = {
-                let step = executor.step();
-                tokio::pin!(step);
-                self.wait(async {
-                    loop {
-                        let ready = if let Some(p) = &mut pending {
-                            tokio::select! { biased;
-                                result = &mut p.future => Some(result),
-                                result = &mut step => return Ok(Next::Step(result)),
-                            }
-                        } else {
-                            return Ok(Next::Step(step.await));
-                        };
-                        let review = ready.unwrap()?;
-                        let p = pending.take().unwrap();
-                        if self.runner.store.latest_user_message(self.task).await?
-                            != review.user_seq
-                        {
-                            continue;
-                        }
-                        match review.decision.level {
-                            InterventionLevel::Allow => {}
-                            InterventionLevel::Remind => {
-                                delayed_instruction = Some(
-                                    review
-                                        .decision
-                                        .instruction
-                                        .unwrap_or(review.decision.rationale),
-                                )
-                            }
-                            InterventionLevel::Correct | InterventionLevel::Terminate => {
-                                return Ok(Next::Review(review, p.sha, p.checkpoint))
-                            }
-                        }
-                        // An allow/reminder must not cancel an in-flight model or tool operation.
-                    }
-                })
-                .await?
-            };
+            let result = self.wait(async { Ok(executor.step().await) }).await?;
             let tokens = executor.take_usage();
             self.charge(tokens, 0).await?;
-            let line = match next {
-                Next::Review(review, sha, checkpoint) => {
-                    if self.runner.store.latest_user_message(self.task).await? != review.user_seq {
-                        continue;
-                    }
-                    match review.decision.level {
-                        InterventionLevel::Allow => {}
-                        InterventionLevel::Remind => executor.inject_intervention(
-                            review
-                                .decision
-                                .instruction
-                                .unwrap_or(review.decision.rationale),
-                        ),
-                        InterventionLevel::Correct => {
-                            // Drop the in-flight action before restoring both files and model history.
-                            git.rollback_speculation(&sha)?;
-                            executor.rewind(&checkpoint);
-                            executor.inject_intervention(
-                                review
-                                    .decision
-                                    .instruction
-                                    .unwrap_or(review.decision.rationale),
-                            );
-                            self.emit(
-                                node.id,
-                                EventKind::InterventionApplied {
-                                    decision_id: review.decision.id.0,
-                                },
-                                None,
-                            )
-                            .await?;
-                        }
-                        InterventionLevel::Terminate => {
-                            git.rollback_speculation(&sha)?;
-                            return Err(OrchestratorError::Incomplete(review.decision.rationale));
-                        }
-                    }
-                    continue;
-                }
-                Next::Step(result) => result.map_err(|e| RoleError {
-                    message: e.to_string(),
-                    usage: TokenUsage::default(),
-                })?,
-            };
-            if let Some(instruction) = delayed_instruction {
-                executor.inject_intervention(instruction);
-            }
+            let line = result.map_err(|e| RoleError::new(e.to_string()))?;
             self.charge(TokenUsage::default(), 1).await?;
-            node_steps += 1;
             self.role_event(node, RoleStatus::Completed, "执行步骤完成".into(), tokens)
                 .await?;
             if let Some((kind, text)) = executor.latest_chat() {
@@ -193,43 +98,15 @@ impl RunContext {
                 }
             }
             let mut completion = None;
-            let mut anomaly = false;
             for event in telemetry.ingest_line(&line)?.events {
                 if let EventKind::ExecutorExited { reason, .. } = &event.kind {
                     completion = Some(reason.clone());
-                }
-                if matches!(event.kind, EventKind::AnomalySignal { .. }) {
-                    anomaly = true;
                 }
                 self.emit(node.id, event.kind, event.executor_intent)
                     .await?;
             }
             if let Some(tasks) = executor.delegated_tasks() {
-                // Review snapshots are complete before a new command-tree generation is launched.
-                if let Some(p) = pending.take() {
-                    let review = self.wait(p.future).await?;
-                    if review.user_seq == self.runner.store.latest_user_message(self.task).await?
-                        && matches!(
-                            review.decision.level,
-                            InterventionLevel::Correct | InterventionLevel::Terminate
-                        )
-                    {
-                        if review.decision.level == InterventionLevel::Terminate {
-                            git.rollback_speculation(&p.sha)?;
-                            return Err(OrchestratorError::Incomplete(review.decision.rationale));
-                        }
-                        git.rollback_speculation(&p.sha)?;
-                        executor.rewind(&p.checkpoint);
-                        executor.inject_intervention(
-                            review
-                                .decision
-                                .instruction
-                                .unwrap_or(review.decision.rationale),
-                        );
-                        continue;
-                    }
-                }
-                git.checkpoint("polaris: before delegation")?;
+                executor.track_workspace()?;
                 node.status = AgentStatus::Waiting;
                 self.save_node(node).await?;
                 let result = self.delegate(node, &workspace, tasks).await?;
@@ -237,37 +114,9 @@ impl RunContext {
                 self.save_node(node).await?;
                 executor.finish_delegation(result);
             }
-            if git.has_conflicts()? {
-                executor.inject_intervention(
-                    "先解决实际合并冲突，git add 标记已解决，再继续或提出完成。".into(),
-                );
-                continue;
-            }
             if let Some(summary) = completion {
-                // Acceptance is the barrier: no mutation may run concurrently with checks.
-                if let Some(p) = pending.take() {
-                    let review = self.wait(p.future).await?;
-                    if review.user_seq == self.runner.store.latest_user_message(self.task).await?
-                        && review.decision.level == InterventionLevel::Correct
-                    {
-                        git.rollback_speculation(&p.sha)?;
-                        executor.rewind(&p.checkpoint);
-                        executor.inject_intervention(
-                            review
-                                .decision
-                                .instruction
-                                .unwrap_or(review.decision.rationale),
-                        );
-                        continue;
-                    }
-                    if review.user_seq == self.runner.store.latest_user_message(self.task).await?
-                        && review.decision.level == InterventionLevel::Terminate
-                    {
-                        git.rollback_speculation(&p.sha)?;
-                        return Err(OrchestratorError::Incomplete(review.decision.rationale));
-                    }
-                }
-                let evidence = git.workspace_evidence(&baseline)?;
+                let evidence = executor.workspace_evidence()?;
+                let fingerprint = evidence.as_ref().map(|e| e.fingerprint);
                 let tool_output = if evidence.is_some() || has_explicit_acceptance {
                     self.runner
                         .store
@@ -278,7 +127,7 @@ impl RunContext {
                 };
                 let outcome = if evidence.is_some() || has_explicit_acceptance {
                     if let Some(previous) = &rejected {
-                        if previous.diff == evidence
+                        if previous.fingerprint == fingerprint
                             && previous.summary == summary
                             && previous.tool_output == tool_output
                             && previous.user_seq == user_seq
@@ -323,7 +172,7 @@ impl RunContext {
                                     goal: &node.instruction,
                                     dod: &node.dod,
                                     proposal: &summary,
-                                    workspace_diff: evidence.as_deref(),
+                                    workspace_changes: evidence.as_ref().map(|e| e.paths.as_str()),
                                     tool_output: &tool_output,
                                     events: &execution_events,
                                 },
@@ -345,7 +194,6 @@ impl RunContext {
                     if self.runner.store.latest_user_message(self.task).await? != user_seq {
                         continue;
                     }
-                    git.checkpoint("polaris: accepted result")?;
                     if node.parent_id.is_some()
                         || self
                             .runner
@@ -382,79 +230,13 @@ impl RunContext {
                 }
                 revisions += 1;
                 rejected = Some(RejectedDelivery {
-                    diff: evidence,
+                    fingerprint,
                     summary,
                     tool_output,
                     reason: outcome.reason.clone(),
                     user_seq,
                 });
                 executor.inject_intervention(outcome.reason);
-            } else if let Some(evidence) = if pending.is_none()
-                && (anomaly
-                    || node_steps
-                        .is_multiple_of(self.runner.config.supervisor_every_n_steps.max(1)))
-            {
-                let evidence = git.workspace_evidence(&baseline)?;
-                if anomaly || has_explicit_acceptance {
-                    Some(evidence.unwrap_or_default())
-                } else {
-                    evidence
-                }
-            } else {
-                None
-            } {
-                let sha = git.checkpoint("polaris: review checkpoint")?;
-                let checkpoint = executor.checkpoint();
-                let stored_checkpoint = Checkpoint {
-                    id: CheckpointId::new(),
-                    task_id: self.task,
-                    created_at: chrono::Utc::now(),
-                    git_sha: sha.clone(),
-                    event_seq: self.runner.store.last_event_seq(self.task).await?,
-                    completed_goals: vec![],
-                    note: Some(format!("node={} steps={node_steps}", node.id)),
-                };
-                self.runner.store.put_checkpoint(&stored_checkpoint).await?;
-                self.emit(
-                    node.id,
-                    EventKind::CheckpointCreated {
-                        checkpoint_id: stored_checkpoint.id,
-                    },
-                    None,
-                )
-                .await?;
-                let events: Vec<_> = self
-                    .runner
-                    .store
-                    .recent_events(self.task, 100)
-                    .await?
-                    .into_iter()
-                    .filter(|e| {
-                        e.agent_id == Some(node.id)
-                            && !matches!(
-                                e.kind,
-                                EventKind::RoleActivity { .. } | EventKind::AgentChanged { .. }
-                            )
-                    })
-                    .collect();
-                let seq = self.runner.store.last_event_seq(self.task).await?;
-                let snapshot = node.clone();
-                let context = self.clone();
-                self.reviews_active.fetch_add(1, Ordering::SeqCst);
-                let lease = ReviewLease(self.reviews_active.clone());
-                pending = Some(PendingReview {
-                    future: ReviewTask(tokio::spawn(async move {
-                        let _lease = lease;
-                        context
-                            .review(&snapshot, evidence, events, seq, user_seq)
-                            .await
-                    })),
-                    sha,
-                    checkpoint,
-                });
-            } else if node_steps.is_multiple_of(self.runner.config.checkpoint_every_n_steps.max(1))
-            {
-                git.checkpoint("polaris: execution checkpoint")?;
             }
         }
     }
@@ -464,11 +246,11 @@ impl RunContext {
         workspace: &std::path::Path,
         tasks: Vec<DelegatedTask>,
     ) -> Result<String> {
+        let source = Snapshot::capture(workspace)?;
         let mut children = FuturesUnordered::new();
         for task in tasks {
             let id = AgentId::new();
-            let branch = format!("polaris/{}/{}", self.task, id);
-            let checkout = ChildWorkspace::create(workspace, branch.clone())?;
+            let checkout = ChildWorkspace::create(workspace, &source)?;
             let node = AgentNode {
                 id,
                 task_id: self.task,
@@ -478,7 +260,7 @@ impl RunContext {
                 instruction: task.instruction,
                 dod: task.dod,
                 status: AgentStatus::Pending,
-                branch,
+                branch: String::new(),
                 result: String::new(),
             };
             self.save_node(&node).await?;
@@ -494,38 +276,37 @@ impl RunContext {
                 )
                 .await?;
             children.push(async move {
-                let result = self.node(node.clone(), checkout.path()).await;
+                let result = self.node(node.clone(), checkout.path().to_owned()).await;
                 (node, checkout, result)
             });
         }
         // Keep each checkout until all workers are quiescent, then integrate serially.
         let mut finished = Vec::new();
-        while let Some(child) = self.wait(async { Ok(children.next().await) }).await? {
+        while let Some(child) = children.next().await {
             finished.push(child);
         }
         let mut observations = Vec::new();
-        let mut conflicted = false;
-        for (node, checkout, result) in finished {
+        for (mut node, checkout, result) in finished {
             let result = match result {
-                Ok(summary) if !conflicted => {
-                    format!("{}\n{}", summary, checkout.merge_into(workspace)?)
+                Ok(summary) if !self.runner.cancel.load(Ordering::SeqCst) => {
+                    match checkout.integrate(workspace) {
+                        Ok(()) => format!("{summary}\n子任务已合并"),
+                        Err(error) => format!("{summary}\n未合并：{error}\n{}", checkout.recover()),
+                    }
                 }
-                Ok(summary) => format!(
-                    "{}\n待合并分支：{}；先解决现有冲突，再合并该分支。",
-                    summary, node.branch
-                ),
-                Err(e @ (OrchestratorError::Cancelled | OrchestratorError::BudgetExhausted)) => {
-                    return Err(e)
-                }
-                Err(e) => format!(
-                    "子任务失败；未合并：{}；分支：{}",
-                    crate::memory::scrub(&e.to_string()),
-                    node.branch
+                Ok(summary) => format!("{summary}\n{}", checkout.recover()),
+                Err(error) => format!(
+                    "子任务未交付：{}\n{}",
+                    crate::memory::scrub(&error.to_string()),
+                    checkout.recover(),
                 ),
             };
-            observations.push(format!("{} [{}]: {}", node.title, node.id, result));
-            conflicted = GitOps::new(workspace).has_conflicts()?;
+            node.status = self.runner.store.agent(self.task, node.id).await?.status;
+            node.result = result.trim().to_owned();
+            self.save_node(&node).await?;
+            observations.push(format!("{} [{}]: {}", node.title, node.id, node.result));
         }
+        self.check_budget().await?;
         Ok(observations.join("\n"))
     }
 }

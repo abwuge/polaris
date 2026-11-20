@@ -4,7 +4,7 @@ use polaris_core::*;
 use polaris_runtime::llm::{
     models::Models, LlmClient, LlmError, LlmRequest, LlmResponse, TokenUsage,
 };
-use polaris_runtime::{Orchestrator, OrchestratorConfig, RuleConfig, SandboxConfig, Store};
+use polaris_runtime::{Orchestrator, OrchestratorConfig, SandboxConfig, Store};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -90,9 +90,6 @@ async fn main() -> anyhow::Result<()> {
                 max_wall_clock_secs: Some(300),
             },
             context: settings.context,
-            rule_config: RuleConfig::default(),
-            supervisor_every_n_steps: if delegated { 2 } else { 100 },
-            checkpoint_every_n_steps: 3,
             max_revisions: Some(3),
             assistant,
             executor,

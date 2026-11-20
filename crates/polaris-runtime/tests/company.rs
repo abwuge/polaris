@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use polaris_core::*;
 use polaris_runtime::llm::*;
 use polaris_runtime::orchestrator::RoleClient;
-use polaris_runtime::{Orchestrator, OrchestratorConfig, RuleConfig, SandboxConfig, Store};
+use polaris_runtime::{Orchestrator, OrchestratorConfig, SandboxConfig, Store};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -109,7 +109,6 @@ async fn setup(
     worker: Arc<dyn LlmClient>,
     technical: Arc<dyn LlmClient>,
     quality: Arc<dyn LlmClient>,
-    every: u64,
 ) -> (Orchestrator, Arc<Store>) {
     let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
     let runner = Orchestrator::new(
@@ -122,9 +121,6 @@ async fn setup(
                 max_wall_clock_secs: Some(15),
             },
             context: ContextSettings::default(),
-            rule_config: RuleConfig::default(),
-            supervisor_every_n_steps: every,
-            checkpoint_every_n_steps: 5,
             max_revisions: Some(2),
             executor: binding(worker, "gpt-6-luna"),
             assistant: binding(root, "gpt-6.1-sol"),
@@ -136,7 +132,7 @@ async fn setup(
     (runner, store)
 }
 #[tokio::test]
-async fn read_only_question_skips_periodic_review_and_project_checks() {
+async fn read_only_question_skips_reviews_and_git() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     std::fs::write(work.path().join("Cargo.toml"), "[workspace]").unwrap();
@@ -152,7 +148,6 @@ async fn read_only_question_skips_periodic_review_and_project_checks() {
         root.clone(),
         root.clone(),
         quality.clone(),
-        1,
     )
     .await;
     let report = runner
@@ -167,12 +162,98 @@ async fn read_only_question_skips_periodic_review_and_project_checks() {
         .unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
     assert!(report.qa.is_none());
+    assert!(!work.path().join(".git").exists());
     assert!(quality.calls.lock().unwrap().is_empty());
     assert!(store
         .list_decisions(report.task_id)
         .await
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+async fn task_changes_leave_the_users_git_state_untouched() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(work.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    git(&["init", "-q"]);
+    let staged = work.path().join("staged.txt");
+    std::fs::write(&staged, "original").unwrap();
+    git(&["add", "staged.txt"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "original",
+    ]);
+    std::fs::write(&staged, "staged user change").unwrap();
+    git(&["add", "staged.txt"]);
+    std::fs::write(&staged, "unstaged user change").unwrap();
+    std::fs::write(work.path().join("user.txt"), "user file").unwrap();
+    let head = git(&["rev-parse", "HEAD"]);
+    let branch = git(&["symbolic-ref", "HEAD"]);
+    let refs = git(&["show-ref"]);
+    let index = std::fs::read(work.path().join(".git/index")).unwrap();
+
+    let root = Script::new(vec![edit("result.txt", "done"), done()]);
+    let (runner, _) = setup(
+        &work,
+        &db,
+        root.clone(),
+        root.clone(),
+        root,
+        Arc::new(Quality),
+    )
+    .await;
+    let result = runner
+        .run(
+            "write result.txt".into(),
+            DefinitionOfDone {
+                criteria: vec![],
+                checks: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, TaskStatus::Succeeded);
+    assert!(result.qa.unwrap().check_results.is_empty());
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&["symbolic-ref", "HEAD"]), branch);
+    assert_eq!(git(&["show-ref"]), refs);
+    assert_eq!(
+        std::fs::read(work.path().join(".git/index")).unwrap(),
+        index
+    );
+    assert_eq!(
+        std::fs::read_to_string(staged).unwrap(),
+        "unstaged user change"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("user.txt")).unwrap(),
+        "user file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("result.txt")).unwrap(),
+        "done"
+    );
 }
 
 #[tokio::test]
@@ -188,7 +269,6 @@ async fn simple_task_is_done_by_assistant_without_creating_workers() {
         unused.clone(),
         unused.clone(),
         Arc::new(Quality),
-        100,
     )
     .await;
     let report = runner
@@ -242,7 +322,7 @@ impl LlmClient for ParallelWorkers {
     }
 }
 #[tokio::test]
-async fn independent_workers_run_concurrently_in_isolated_branches_and_merge() {
+async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     let root = Script::new(vec![
@@ -263,7 +343,6 @@ async fn independent_workers_run_concurrently_in_isolated_branches_and_merge() {
         workers.clone(),
         Script::new(vec![]),
         Arc::new(Quality),
-        100,
     )
     .await;
     let result = tokio::time::timeout(
@@ -284,7 +363,6 @@ async fn independent_workers_run_concurrently_in_isolated_branches_and_merge() {
         .collect();
     assert_eq!(leaves.len(), 2);
     assert_ne!(leaves[0].id, leaves[1].id);
-    assert_ne!(leaves[0].branch, leaves[1].branch);
     assert!(leaves.iter().all(|n| n.status == AgentStatus::Succeeded));
     assert!(workers
         .calls
@@ -292,11 +370,7 @@ async fn independent_workers_run_concurrently_in_isolated_branches_and_merge() {
         .unwrap()
         .iter()
         .all(|r| r.model.0 == "gpt-6-luna"));
-    let repo = git2::Repository::open(work.path()).unwrap();
-    assert_eq!(repo.worktrees().unwrap().len(), 0);
-    assert!(repo
-        .find_branch(&leaves[0].branch, git2::BranchType::Local)
-        .is_ok());
+    assert!(!work.path().join(".git").exists());
 }
 #[tokio::test]
 async fn technical_children_create_their_own_workers_and_return_to_parent() {
@@ -327,7 +401,6 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
         Script::new(vec![edit("result.txt", "done"), done()]),
         technical,
         Arc::new(Quality),
-        100,
     )
     .await;
     let result = runner
@@ -374,7 +447,6 @@ async fn failed_hard_check_sends_evidence_directly_to_executor() {
         Script::new(vec![]),
         Script::new(vec![]),
         Arc::new(Quality),
-        100,
     )
     .await;
     let result = runner
@@ -412,7 +484,6 @@ async fn identical_rejected_delivery_does_not_trigger_another_review() {
         root.clone(),
         root.clone(),
         quality.clone(),
-        100,
     )
     .await;
     let report = runner
@@ -424,131 +495,6 @@ async fn identical_rejected_delivery_does_not_trigger_another_review() {
     assert_eq!(store.list_decisions(report.task_id).await.unwrap().len(), 1);
 }
 
-struct DelayedQuality {
-    entered: Arc<Notify>,
-    resume: Arc<Notify>,
-    first: AtomicUsize,
-    correct: bool,
-}
-#[async_trait]
-impl LlmClient for DelayedQuality {
-    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        if !request
-            .system
-            .as_deref()
-            .unwrap_or_default()
-            .contains("acceptance review")
-            && self.first.fetch_add(1, Ordering::SeqCst) == 0
-        {
-            self.entered.notify_one();
-            self.resume.notified().await;
-            Ok(response(
-                json!({"deviation":if self.correct {"severe"} else {"none"},"confidence":0.95,"rationale":"review snapshot","evidence":["snapshot evidence"]}),
-            ))
-        } else {
-            Quality.complete(request).await
-        }
-    }
-}
-struct SpeculativeRoot {
-    actions: Script,
-    quality_entered: Arc<Notify>,
-    advanced: Arc<Notify>,
-    quality_resume: Arc<Notify>,
-    step: AtomicUsize,
-    correct: bool,
-}
-#[async_trait]
-impl LlmClient for SpeculativeRoot {
-    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        let system = request.system.as_deref().unwrap_or_default();
-        if system.starts_with("You are the Assistant reviewing") && self.correct {
-            return Ok(response(
-                json!({"level":"correct","confidence":0.95,"rationale":"repair reviewed deviation"}),
-            ));
-        }
-        if system.starts_with("You are a Polaris command-tree") {
-            let step = self.step.fetch_add(1, Ordering::SeqCst);
-            if step == 1 {
-                self.quality_entered.notified().await;
-            }
-            if step == 2 {
-                self.advanced.notify_one();
-                self.quality_resume.notify_one();
-                std::future::pending::<()>().await;
-            }
-        }
-        self.actions.complete(request).await
-    }
-}
-#[tokio::test]
-async fn quality_runs_without_blocking_work_and_correction_flushes_speculation() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let entered = Arc::new(Notify::new());
-    let resume = Arc::new(Notify::new());
-    let advanced = Arc::new(Notify::new());
-    let root = Arc::new(SpeculativeRoot {
-        actions: Script {
-            actions: Mutex::new(
-                vec![
-                    edit("result.txt", "wrong"),
-                    edit("speculative.txt", "discard me"),
-                    edit("result.txt", "done"),
-                    done(),
-                ]
-                .into(),
-            ),
-            calls: Mutex::new(vec![]),
-            corrections: AtomicUsize::new(0),
-        },
-        quality_entered: entered.clone(),
-        advanced: advanced.clone(),
-        quality_resume: resume.clone(),
-        step: AtomicUsize::new(0),
-        correct: true,
-    });
-    let quality = Arc::new(DelayedQuality {
-        entered,
-        resume,
-        first: AtomicUsize::new(0),
-        correct: true,
-    });
-    let (runner, store) = setup(
-        &work,
-        &db,
-        root,
-        Script::new(vec![]),
-        Script::new(vec![]),
-        quality,
-        1,
-    )
-    .await;
-    let result = tokio::time::timeout(
-        Duration::from_secs(8),
-        runner.run(
-            "write done".into(),
-            dod(&[
-                "test \"$(cat result.txt)\" = done",
-                "test ! -e speculative.txt",
-            ]),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(result.status, TaskStatus::Succeeded);
-    assert!(!work.path().join("speculative.txt").exists());
-    assert!(store
-        .events_after(result.task_id, EventSeq::ZERO)
-        .await
-        .unwrap()
-        .iter()
-        .any(|e| matches!(e.kind, EventKind::InterventionApplied { .. })));
-    tokio::time::timeout(Duration::from_millis(100), advanced.notified())
-        .await
-        .unwrap();
-}
 struct WaitingWorkers {
     entered: Arc<Barrier>,
 }
@@ -560,7 +506,7 @@ impl LlmClient for WaitingWorkers {
     }
 }
 #[tokio::test]
-async fn cancelling_parent_cancels_active_descendants_and_cleans_worktrees() {
+async fn cancelling_parent_cancels_active_descendants_without_touching_git() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     let entered = Arc::new(Barrier::new(3));
@@ -577,7 +523,6 @@ async fn cancelling_parent_cancels_active_descendants_and_cleans_worktrees() {
         }),
         Script::new(vec![]),
         Arc::new(Quality),
-        100,
     )
     .await;
     let runner = Arc::new(runner);
@@ -600,14 +545,7 @@ async fn cancelling_parent_cancels_active_descendants_and_cleans_worktrees() {
         .unwrap()
         .iter()
         .all(|n| n.status == AgentStatus::Cancelled));
-    assert_eq!(
-        git2::Repository::open(work.path())
-            .unwrap()
-            .worktrees()
-            .unwrap()
-            .len(),
-        0
-    );
+    assert!(!work.path().join(".git").exists());
 }
 #[tokio::test]
 async fn workers_cannot_create_children() {
@@ -636,7 +574,6 @@ async fn workers_cannot_create_children() {
         worker,
         Script::new(vec![]),
         Arc::new(Quality),
-        100,
     )
     .await;
     let report = runner
@@ -661,7 +598,6 @@ async fn autonomous_memory_retains_real_checks_and_runs_after_task() {
         Script::new(vec![]),
         Script::new(vec![]),
         Arc::new(Quality),
-        100,
     )
     .await;
     let mut settings = AppSettings::default();
@@ -680,56 +616,6 @@ async fn autonomous_memory_retains_real_checks_and_runs_after_task() {
     assert_eq!(snapshot.jobs.len(), 1);
 }
 
-struct AllowDuringCommand {
-    marker: std::path::PathBuf,
-}
-#[async_trait]
-impl LlmClient for AllowDuringCommand {
-    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        if !request
-            .system
-            .as_deref()
-            .unwrap_or_default()
-            .contains("acceptance review")
-        {
-            while !self.marker.exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }
-        Quality.complete(request).await
-    }
-}
-#[tokio::test]
-async fn a_clean_async_review_does_not_cancel_an_inflight_command() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![
-        edit("result.txt", "done"),
-        json!({"step":"run","command":"touch marker; sleep 0.2; printf done > kept.txt","intent":"finish useful work"}),
-        done(),
-    ]);
-    let quality = Arc::new(AllowDuringCommand {
-        marker: work.path().join("marker"),
-    });
-    let (runner, _) = setup(
-        &work,
-        &db,
-        root,
-        Script::new(vec![]),
-        Script::new(vec![]),
-        quality,
-        1,
-    )
-    .await;
-    let result = runner
-        .run(
-            "write result and kept".into(),
-            dod(&["test \"$(cat kept.txt)\" = done"]),
-        )
-        .await
-        .unwrap();
-    assert_eq!(result.status, TaskStatus::Succeeded);
-}
 struct LateAcceptance {
     entered: Arc<Notify>,
     resume: Arc<Notify>,
@@ -769,7 +655,6 @@ async fn user_guidance_arriving_during_acceptance_is_applied_before_delivery() {
         Script::new(vec![]),
         Script::new(vec![]),
         quality,
-        100,
     )
     .await;
     let id = runner
@@ -815,29 +700,4 @@ async fn user_guidance_arriving_during_acceptance_is_applied_before_delivery() {
         .messages
         .iter()
         .any(|m| m.content.contains("Please write corrected")));
-}
-#[test]
-fn conflicting_worker_results_remain_available_and_resolution_has_both_merge_parents() {
-    use polaris_runtime::git::ChildWorkspace;
-    use polaris_runtime::GitOps;
-    let dir = tempfile::tempdir().unwrap();
-    let git = GitOps::new(dir.path());
-    git.init_or_open_branch("root").unwrap();
-    std::fs::write(dir.path().join("shared.txt"), "base\n").unwrap();
-    git.checkpoint("base").unwrap();
-    let left = ChildWorkspace::create(dir.path(), "left".into()).unwrap();
-    let right = ChildWorkspace::create(dir.path(), "right".into()).unwrap();
-    std::fs::write(left.path().join("shared.txt"), "left\n").unwrap();
-    GitOps::new(left.path()).checkpoint("left").unwrap();
-    std::fs::write(right.path().join("shared.txt"), "right\n").unwrap();
-    GitOps::new(right.path()).checkpoint("right").unwrap();
-    left.merge_into(dir.path()).unwrap();
-    assert!(right.merge_into(dir.path()).unwrap().contains("冲突"));
-    assert!(git.has_conflicts().unwrap());
-    std::fs::write(dir.path().join("shared.txt"), "combined\n").unwrap();
-    git.checkpoint("resolved").unwrap();
-    let repo = git2::Repository::open(dir.path()).unwrap();
-    let head = repo.head().unwrap().peel_to_commit().unwrap();
-    assert_eq!(head.parent_count(), 2);
-    assert_eq!(repo.state(), git2::RepositoryState::Clean);
 }

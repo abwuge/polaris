@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use polaris_core::{
-    AgentRole, AppSettings, Budget, BudgetUsage, Checkpoint, CheckpointId, Decision, DecisionId,
+    AgentRole, AppSettings, Budget, BudgetUsage, CheckpointId, Decision, DecisionId,
     DefinitionOfDone, DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId, InterventionLevel,
     ProviderProfile, RoleSettings, RoleStatus, TaskId, TaskState, TaskStatus, ToolCall,
 };
@@ -28,7 +28,6 @@ fn main() -> anyhow::Result<()> {
     export::<RoleStatus>(&cfg)?;
     export::<Budget>(&cfg)?;
     export::<BudgetUsage>(&cfg)?;
-    export::<Checkpoint>(&cfg)?;
     export::<CheckpointId>(&cfg)?;
     export::<Decision>(&cfg)?;
     export::<DecisionId>(&cfg)?;

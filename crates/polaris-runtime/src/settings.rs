@@ -208,9 +208,6 @@ impl Store {
     }
 
     pub async fn save_app_settings(&self, s: &AppSettings) -> Result<()> {
-        if s.default_supervise_every == 0 || s.default_checkpoint_every == 0 {
-            return Err(StoreError::Invalid("检查间隔必须大于 0".into()));
-        }
         if s.context.keep_recent_steps == 0 || s.context.trigger_bytes == Some(0) {
             return Err(StoreError::Invalid(
                 "压缩触发长度和保留步数必须大于 0".into(),

@@ -14,7 +14,6 @@ use polaris_protocol::{
 };
 use polaris_runtime::sandbox::SandboxConfig;
 use polaris_runtime::settings::{load_api_key, save_api_key};
-use polaris_runtime::telemetry::RuleConfig;
 use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -837,9 +836,6 @@ async fn start_task(
         workspace: workspace.clone(),
         budget: settings.task_budget,
         context: settings.context.clone(),
-        rule_config: RuleConfig::default(),
-        supervisor_every_n_steps: settings.default_supervise_every,
-        checkpoint_every_n_steps: settings.default_checkpoint_every,
         max_revisions: settings.default_max_revisions,
         executor: exec_client.clone(),
         assistant: keeper_client.clone(),

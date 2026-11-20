@@ -1,7 +1,7 @@
-//! Dynamic command tree with independent, speculative quality monitoring.
+//! Dynamic command tree and independent delivery checks.
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,24 +10,23 @@ use polaris_core::*;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::executor::{DelegatedTask, ExecutionCheckpoint, Executor};
+use crate::executor::{DelegatedTask, Executor};
 
 mod execution;
-mod supervision;
-use crate::git::{ChildWorkspace, GitOps};
 use crate::llm::{LlmClient, ModelId, TokenUsage};
 use crate::qa::{QaOutcome, QualityGate};
-use crate::roles::{Assistant, DeviationAnalyzer, RoleError, RoleResult, TechDirector};
+use crate::roles::{RoleError, RoleResult};
 use crate::sandbox::{Sandbox, SandboxConfig};
 use crate::store::Store;
-use crate::telemetry::{RuleConfig, Telemetry};
+use crate::telemetry::Telemetry;
+use crate::workspace::{ChildWorkspace, Snapshot};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OrchestratorError {
     #[error(transparent)]
     Store(#[from] crate::store::StoreError),
     #[error(transparent)]
-    Git(#[from] crate::git::GitError),
+    Workspace(#[from] std::io::Error),
     #[error(transparent)]
     Telemetry(#[from] crate::telemetry::TelemetryError),
     #[error(transparent)]
@@ -50,9 +49,6 @@ pub struct OrchestratorConfig {
     pub workspace: PathBuf,
     pub budget: Budget,
     pub context: ContextSettings,
-    pub rule_config: RuleConfig,
-    pub supervisor_every_n_steps: u64,
-    pub checkpoint_every_n_steps: u64,
     pub max_revisions: Option<u64>,
     pub executor: RoleClient,
     pub assistant: RoleClient,
@@ -75,7 +71,6 @@ pub struct RunReport {
     pub steps: u64,
     pub usage: BudgetUsage,
     pub qa: Option<QaOutcome>,
-    pub final_sha: Option<String>,
 }
 #[derive(Clone)]
 pub struct Orchestrator {
@@ -155,7 +150,7 @@ impl Orchestrator {
             id,
             goal_id: goal.id,
             status: TaskStatus::Running,
-            branch: format!("polaris/{}/root", id),
+            branch: String::new(),
         };
         self.store
             .put_task(&task, &self.config.workspace.display().to_string())
@@ -207,15 +202,10 @@ impl Orchestrator {
             goal,
             started,
             usage: Mutex::new(BudgetUsage::default()),
-            events: Mutex::new(Telemetry::new(
-                id,
-                self.store.last_event_seq(id).await?,
-                self.config.rule_config,
-            )),
+            events: Mutex::new(Telemetry::new(id, self.store.last_event_seq(id).await?)),
             chat_lock: Mutex::new(()),
             qa_node: Mutex::new(None),
             last_qa: Mutex::new(None),
-            reviews_active: Arc::new(AtomicUsize::new(0)),
         });
         if planning_usage.total() > 0 {
             run.charge(planning_usage, 0).await?;
@@ -229,22 +219,12 @@ impl Orchestrator {
                 )
                 .await?;
         }
-        let git = GitOps::new(&self.config.workspace);
-        let result = async {
-            run.check_budget().await?;
-            git.init_or_open_branch(&task.branch)?;
-            git.checkpoint("polaris: task baseline")?;
-            run.node(root, self.config.workspace.clone()).await
-        }
-        .await;
-        while run.reviews_active.load(Ordering::SeqCst) > 0 {
-            tokio::task::yield_now().await;
-        }
-        let (status, final_sha) = match &result {
-            Ok(_) => (TaskStatus::Succeeded, Some(git.head_sha()?)),
-            Err(OrchestratorError::Cancelled) => (TaskStatus::Aborted, None),
-            Err(OrchestratorError::BudgetExhausted) => (TaskStatus::Halted, None),
-            Err(_) => (TaskStatus::Failed, None),
+        let result = run.node(root, self.config.workspace.clone()).await;
+        let status = match &result {
+            Ok(_) => TaskStatus::Succeeded,
+            Err(OrchestratorError::Cancelled) => TaskStatus::Aborted,
+            Err(OrchestratorError::BudgetExhausted) => TaskStatus::Halted,
+            Err(_) => TaskStatus::Failed,
         };
         self.store.finish_task_and_pending_chat(id, status).await?;
         // Dropping structured child/review futures cancels the entire subtree. Persist that state.
@@ -278,12 +258,11 @@ impl Orchestrator {
             steps: usage.steps,
             usage,
             qa: run.last_qa.lock().await.clone(),
-            final_sha,
         };
         match result {
             Err(
                 e @ (OrchestratorError::Store(_)
-                | OrchestratorError::Git(_)
+                | OrchestratorError::Workspace(_)
                 | OrchestratorError::Telemetry(_)
                 | OrchestratorError::Role(_)),
             ) => Err(e),
@@ -302,44 +281,6 @@ struct RunContext {
     chat_lock: Mutex<()>,
     qa_node: Mutex<Option<AgentNode>>,
     last_qa: Mutex<Option<QaOutcome>>,
-    reviews_active: Arc<AtomicUsize>,
-}
-struct Review {
-    decision: Decision,
-    user_seq: u64,
-}
-struct PendingReview {
-    future: ReviewTask,
-    sha: String,
-    checkpoint: ExecutionCheckpoint,
-}
-struct ReviewTask(tokio::task::JoinHandle<Result<Review>>);
-impl Future for ReviewTask {
-    type Output = Result<Review>;
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        match std::pin::Pin::new(&mut self.0).poll(cx) {
-            std::task::Poll::Ready(Ok(result)) => std::task::Poll::Ready(result),
-            std::task::Poll::Ready(Err(_)) => std::task::Poll::Ready(Err(RoleError::new(
-                "quality task stopped unexpectedly",
-            )
-            .into())),
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
-    }
-}
-impl Drop for ReviewTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-struct ReviewLease(Arc<AtomicUsize>);
-impl Drop for ReviewLease {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 impl RunContext {
     async fn memory_enabled(&self) -> bool {

@@ -13,7 +13,7 @@ pub use memory::*;
 pub mod task;
 
 pub use budget::{Budget, BudgetUsage};
-pub use checkpoint::{Checkpoint, CheckpointId};
+pub use checkpoint::CheckpointId;
 pub use decision::{Decision, DecisionId, DeviationLevel, InterventionLevel};
 pub use event::{AgentRole, Event, EventKind, EventSeq, RoleStatus, ToolCall};
 pub use goal::{DefinitionOfDone, Goal, GoalId};

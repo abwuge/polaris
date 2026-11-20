@@ -5,7 +5,7 @@ use crate::roles::{ask, RoleError, RoleResult};
 use crate::sandbox::Sandbox;
 use polaris_core::{DefinitionOfDone, TaskId};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QaOutcome {
@@ -36,7 +36,7 @@ pub struct AcceptanceEvidence<'a> {
     pub goal: &'a str,
     pub dod: &'a DefinitionOfDone,
     pub proposal: &'a str,
-    pub workspace_diff: Option<&'a str>,
+    pub workspace_changes: Option<&'a str>,
     pub tool_output: &'a [String],
     pub events: &'a [polaris_core::Event],
 }
@@ -83,14 +83,9 @@ impl QualityGate {
         evidence: AcceptanceEvidence<'_>,
     ) -> RoleResult<QaOutcome> {
         let dod = evidence.dod;
-        let checks = if dod.checks.is_empty() && evidence.workspace_diff.is_some() {
-            project_checks(sandbox.workspace())
-        } else {
-            dod.checks.clone()
-        };
         let mut failed_checks = Vec::new();
         let mut check_results = Vec::new();
-        for cmd in &checks {
+        for cmd in &dod.checks {
             let out = sandbox
                 .exec_shell(cmd)
                 .await
@@ -161,7 +156,7 @@ impl QualityGate {
             &self.model,
             include_str!("../../../prompts/qa.md"),
             serde_json::json!({"goal": evidence.goal, "dod": dod, "executor_summary": evidence.proposal,
-                "workspace_evidence": evidence.workspace_diff, "execution_events": evidence.events, "recent_tool_output_excerpts": evidence.tool_output, "check_results": check_results}),
+                "workspace_evidence": evidence.workspace_changes, "execution_events": evidence.events, "recent_tool_output_excerpts": evidence.tool_output, "check_results": check_results}),
         )
         .await?;
         Ok((
@@ -189,52 +184,6 @@ struct ParsedOutcome {
     reason: String,
 }
 
-fn project_checks(workspace: &Path) -> Vec<String> {
-    let mut checks = Vec::new();
-    if workspace.join("Cargo.toml").is_file() {
-        checks.push("cargo test --workspace".into());
-    }
-
-    if let Some(package) = std::fs::read_to_string(workspace.join("package.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-    {
-        let configured = package["packageManager"]
-            .as_str()
-            .and_then(|s| s.split_once('@'))
-            .map(|(name, _)| name);
-        let runner = match configured {
-            Some("pnpm") => "pnpm",
-            Some("yarn") => "yarn",
-            Some("bun") => "bun",
-            Some("npm") => "npm",
-            _ if workspace.join("pnpm-lock.yaml").is_file() => "pnpm",
-            _ if workspace.join("yarn.lock").is_file() => "yarn",
-            _ if workspace.join("bun.lock").is_file() || workspace.join("bun.lockb").is_file() => {
-                "bun"
-            }
-            _ => "npm",
-        };
-        for script in ["check", "test"] {
-            if package["scripts"][script].as_str().is_some_and(|command| {
-                !command.trim().is_empty() && !command.contains("Error: no test specified")
-            }) {
-                checks.push(format!("CI=1 {runner} run {script}"));
-            }
-        }
-    }
-
-    if workspace.join("pytest.ini").is_file()
-        || std::fs::read_to_string(workspace.join("pyproject.toml")).is_ok_and(|text| {
-            text.lines()
-                .any(|line| line.trim() == "[tool.pytest.ini_options]")
-        })
-    {
-        checks.push("python3 -m pytest".into());
-    }
-    checks
-}
-
 fn tail(s: &str, n: usize) -> String {
     if s.len() <= n {
         return s.to_owned();
@@ -251,13 +200,14 @@ mod tests {
     use super::*;
     use crate::llm::{LlmError, LlmRequest, LlmResponse};
     use crate::sandbox::{CommandRunner, ExecOutput, SandboxConfig};
+    use std::path::Path;
 
     struct TestRunner(i32);
 
     #[async_trait::async_trait]
     impl CommandRunner for TestRunner {
         async fn run(&self, _: &Path, command: &str) -> crate::sandbox::Result<ExecOutput> {
-            assert_eq!(command, "CI=1 pnpm run test");
+            assert_eq!(command, "check-project");
             Ok(ExecOutput {
                 exit_code: self.0,
                 stdout: String::new(),
@@ -283,7 +233,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acceptance_runs_discovered_checks_without_user_input() {
+    async fn acceptance_runs_only_explicit_checks() {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(
             workspace.path().join("package.json"),
@@ -293,7 +243,7 @@ mod tests {
         let gate = QualityGate::new(Arc::new(Review), ModelId::new("review"));
         let explicit = DefinitionOfDone {
             criteria: vec![],
-            checks: vec![],
+            checks: vec!["check-project".into()],
         };
         for exit_code in [1, 0] {
             let sandbox = Sandbox::new(SandboxConfig::new(
@@ -308,7 +258,7 @@ mod tests {
                         goal: "Fix the regression",
                         dod: &explicit,
                         proposal: "The tests pass",
-                        workspace_diff: Some("Changed files: src/test.ts"),
+                        workspace_changes: Some("modified: src/test.ts"),
                         tool_output: &[],
                         events: &[],
                     },
@@ -320,7 +270,7 @@ mod tests {
             if outcome.passed {
                 assert_eq!(outcome.criteria, ["Existing tests pass"]);
             } else {
-                assert_eq!(outcome.failed_checks[0].command, "CI=1 pnpm run test");
+                assert_eq!(outcome.failed_checks[0].command, "check-project");
             }
         }
     }

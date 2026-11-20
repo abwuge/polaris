@@ -20,11 +20,9 @@ uuid.workspace = true
 chrono.workspace = true
 
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "chrono", "uuid"] }
-notify = "6.1"
-git2 = { version = "0.19", default-features = false }
+ignore = "0.4"
 regex = "1.10"
 tempfile = "3.10"
-which = "6.0"
 dirs = "6.0"
 fastembed = { version = "=7.1.0", default-features = false, features = ["ort-download-binaries", "hf-hub-rustls-tls"] }
 sha2 = "0.10"

@@ -399,7 +399,7 @@
                 <summary>
                   <span class="row-gap">
                     <SlidersHorizontal size={14} />
-                    <span>任务限额与运行节奏</span>
+                    <span>任务限额</span>
                   </span>
                   <ChevronDown size={14} />
                 </summary>
@@ -425,28 +425,6 @@
                       min={0}
                       bind:value={draft.default_max_revisions}
                     />
-                    <div class="field">
-                      <label class="field-label" for="supervise-every">
-                        监管间隔（步）
-                      </label>
-                      <input
-                        id="supervise-every"
-                        type="number"
-                        min="1"
-                        bind:value={draft.default_supervise_every}
-                      />
-                    </div>
-                    <div class="field">
-                      <label class="field-label" for="checkpoint-every">
-                        检查点间隔（步）
-                      </label>
-                      <input
-                        id="checkpoint-every"
-                        type="number"
-                        min="1"
-                        bind:value={draft.default_checkpoint_every}
-                      />
-                    </div>
                   </div>
                 </div>
               </details>

@@ -79,8 +79,6 @@ pub struct AppSettings {
     pub default_workspace: String,
     pub task_budget: crate::Budget,
     pub context: ContextSettings,
-    pub default_supervise_every: u64,
-    pub default_checkpoint_every: u64,
     #[serde(deserialize_with = "required_option")]
     pub default_max_revisions: Option<u64>,
 }
@@ -97,8 +95,6 @@ impl Default for AppSettings {
             default_workspace: String::new(),
             task_budget: crate::Budget::default(),
             context: ContextSettings::default(),
-            default_supervise_every: 5,
-            default_checkpoint_every: 5,
             default_max_revisions: None,
         }
     }

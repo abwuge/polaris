@@ -70,20 +70,13 @@ pub struct DelegatedTask {
     pub role: polaris_core::AgentRole,
     pub dod: polaris_core::DefinitionOfDone,
 }
-#[derive(Clone)]
-pub struct ExecutionCheckpoint {
-    history: Vec<HistoryEntry>,
-    working_summary: String,
-    archived_steps: usize,
-    compacted_items: Vec<serde_json::Value>,
-}
-
 pub struct Executor {
     system: String,
     can_delegate: bool,
     client: Arc<dyn LlmClient>,
     model: ModelId,
     sandbox: Sandbox,
+    baseline: Option<crate::workspace::Snapshot>,
     /// History of (step, observation) pairs given back to the LLM.
     history: Vec<HistoryEntry>,
     /// Latest correction / reminder injected from the Supervisor.
@@ -133,6 +126,7 @@ impl Executor {
             client,
             model,
             sandbox,
+            baseline: None,
             history: Vec::new(),
             pending_intervention: None,
             goal_text,
@@ -151,21 +145,22 @@ impl Executor {
         self.can_delegate = true;
         self
     }
-    pub fn checkpoint(&self) -> ExecutionCheckpoint {
-        ExecutionCheckpoint {
-            history: self.history.clone(),
-            working_summary: self.working_summary.clone(),
-            archived_steps: self.archived_steps,
-            compacted_items: self.compacted_items.clone(),
+    pub(crate) fn track_workspace(&mut self) -> std::io::Result<()> {
+        if self.baseline.is_none() {
+            self.baseline = Some(crate::workspace::Snapshot::capture(
+                self.sandbox.workspace(),
+            )?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn workspace_evidence(&self) -> std::io::Result<Option<crate::workspace::Changes>> {
+        match &self.baseline {
+            Some(baseline) => baseline.evidence(self.sandbox.workspace()),
+            None => Ok(None),
         }
     }
-    pub fn rewind(&mut self, checkpoint: &ExecutionCheckpoint) {
-        self.history = checkpoint.history.clone();
-        self.working_summary = checkpoint.working_summary.clone();
-        self.archived_steps = checkpoint.archived_steps;
-        self.compacted_items = checkpoint.compacted_items.clone();
-        self.pending_intervention = None;
-    }
+
     pub fn delegated_tasks(&self) -> Option<Vec<DelegatedTask>> {
         match &self.history.last()?.step {
             ExecutorStep::Delegate { tasks, .. } => Some(tasks.clone()),
@@ -333,6 +328,9 @@ impl Executor {
         let step = parse_step(&response.text)
             .map_err(|e| ExecutorError::Parse(e, response.text.clone()))?;
 
+        if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Run { .. }) {
+            self.track_workspace()?;
+        }
         let (observation, telemetry_line, truncated) = self.apply_step(&step).await?;
         self.history.push(HistoryEntry {
             step,

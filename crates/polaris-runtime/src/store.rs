@@ -1,4 +1,4 @@
-//! SQLite-backed persistence for goals, events, decisions, checkpoints.
+//! SQLite-backed persistence for goals, events and decisions.
 //!
 //! Single source of truth for crash recovery: every state change is committed
 //! before the runtime acts on it. On restart we replay from the event log.
@@ -8,8 +8,8 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use polaris_core::{
-    Checkpoint, CheckpointId, Decision, DecisionId, DeviationLevel, Event, EventKind, EventSeq,
-    Goal, GoalId, InterventionLevel, TaskId, TaskState, TaskStatus,
+    Decision, DecisionId, DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId,
+    InterventionLevel, TaskId, TaskState, TaskStatus,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Pool, Row, Sqlite};
@@ -94,15 +94,6 @@ impl Store {
                 confidence REAL NOT NULL,
                 created_at TEXT NOT NULL
             )",
-            "CREATE TABLE IF NOT EXISTS checkpoints (
-                id TEXT PRIMARY KEY,
-                task_id TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                git_sha TEXT NOT NULL,
-                event_seq INTEGER NOT NULL,
-                completed_goals_json TEXT NOT NULL,
-                note TEXT
-            )",
             "CREATE TABLE IF NOT EXISTS task_progress (
                 task_id TEXT PRIMARY KEY,
                 steps INTEGER NOT NULL,
@@ -113,7 +104,6 @@ impl Store {
             )",
             "CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq)",
             "CREATE INDEX IF NOT EXISTS idx_decisions_task ON decisions(task_id)",
-            "CREATE INDEX IF NOT EXISTS idx_checkpoints_task ON checkpoints(task_id, event_seq)",
         ];
         for s in stmts {
             sqlx::query(s).execute(&self.pool).await?;
@@ -431,47 +421,6 @@ impl Store {
             });
         }
         Ok(out)
-    }
-
-    // ----- Checkpoints ------------------------------------------------------
-
-    pub async fn put_checkpoint(&self, c: &Checkpoint) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO checkpoints(id, task_id, created_at, git_sha, event_seq, completed_goals_json, note)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(c.id.0.to_string())
-        .bind(c.task_id.0.to_string())
-        .bind(c.created_at.to_rfc3339())
-        .bind(&c.git_sha)
-        .bind(c.event_seq.0 as i64)
-        .bind(serde_json::to_string(&c.completed_goals)?)
-        .bind(c.note.as_deref())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn last_checkpoint(&self, task_id: TaskId) -> Result<Option<Checkpoint>> {
-        let row = sqlx::query(
-            "SELECT id, created_at, git_sha, event_seq, completed_goals_json, note
-             FROM checkpoints WHERE task_id = ? ORDER BY event_seq DESC LIMIT 1",
-        )
-        .bind(task_id.0.to_string())
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(r) = row else { return Ok(None) };
-        Ok(Some(Checkpoint {
-            id: CheckpointId(parse_uuid(r.get("id"))?),
-            task_id,
-            created_at: DateTime::parse_from_rfc3339(r.get::<&str, _>("created_at"))
-                .map_err(|e| StoreError::Invalid(e.to_string()))?
-                .with_timezone(&Utc),
-            git_sha: r.get("git_sha"),
-            event_seq: EventSeq(r.get::<i64, _>("event_seq") as u64),
-            completed_goals: serde_json::from_str(r.get::<&str, _>("completed_goals_json"))?,
-            note: r.get("note"),
-        }))
     }
 
     pub async fn put_progress(
