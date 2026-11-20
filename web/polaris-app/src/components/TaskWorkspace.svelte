@@ -10,7 +10,7 @@
     Activity,
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
-  import type { AgentId } from "../lib/protocol/generated";
+  import type { AgentId, ChatMessage } from "../lib/protocol/generated";
   import { roleLabel, taskStatusLabel } from "../lib/i18n";
   import { formatDuration, formatTokens } from "../lib/format";
   import { inRole, conversationKey, memberLabel } from "../lib/chat";
@@ -20,19 +20,15 @@
 
   let { session }: { session: Session } = $props();
 
-  let activeChannel = $state("task");
+  let activeChannel = $state("all");
   let panel = $state<"team" | "activity" | null>(null);
 
   const assistant = $derived(
     session.agents.find((agent) => agent.role === "assistant" && agent.parent_id === null),
   );
-  const result = $derived(
-    assistant?.status === "succeeded" || assistant?.status === "failed"
-      ? assistant.result
-      : "",
-  );
+  const result = $derived(assistant?.status === "succeeded" ? assistant.result : "");
   const deliveredMessage = $derived(
-    assistant?.status === "succeeded"
+    result && assistant
       ? session.messages.filter((message) =>
           message.sender.type === "role" &&
           message.sender.role === assistant.id &&
@@ -42,14 +38,6 @@
         ).at(-1)
       : undefined,
   );
-  const progress = $derived(
-    session.status === "running"
-      ? session.events.filter((event) =>
-          event.agent_id === assistant?.id && event.executor_intent,
-        ).at(-1)?.executor_intent ?? "正在处理任务…"
-      : "",
-  );
-
   const roleName = (id: AgentId) => memberLabel(session.agents, id);
 
   const selectedAgent = $derived<AgentId | null>(
@@ -63,42 +51,43 @@
       selectedAgent &&
       !session.agents.some((n) => n.id === selectedAgent)
     ) {
-      activeChannel = "task";
+      activeChannel = "all";
     }
   });
 
+  function isInteraction(message: ChatMessage): boolean {
+    return message.kind === "message" ||
+      message.kind === "handoff" ||
+      (message.kind === "reply" &&
+        (message.reply_to !== null || message.id === deliveredMessage?.id));
+  }
+
+  const groupMessages = $derived(session.messages.filter(isInteraction));
+
   const groupChannels = $derived([
-    ...new Set(
-      session.messages
-        .map(conversationKey)
-        .filter((key) => key.includes(",")),
-    ),
+    ...new Set(groupMessages.map(conversationKey).filter((key) => key.includes(","))),
   ]);
 
   const activeMessages = $derived.by(() => {
-    if (activeChannel === "task") {
+    if (activeChannel === "all") return groupMessages;
+    if (selectedAgent) {
       return session.messages.filter((message) =>
-        message.id === deliveredMessage?.id ||
-        message.sender.type === "user" ||
-        (message.sender.role === assistant?.id && message.reply_to !== null),
+        isInteraction(message)
+          ? inRole(message, selectedAgent)
+          : message.sender.type === "role" && message.sender.role === selectedAgent,
       );
     }
-    if (activeChannel === "all") return session.messages;
-    if (selectedAgent) {
-      return session.messages.filter((message) => inRole(message, selectedAgent));
-    }
-    return session.messages.filter((message) =>
+    return groupMessages.filter((message) =>
       conversationKey(message) === activeChannel ||
       (message.reply_to &&
         conversationKey(
-          session.messages.find((parent) => parent.id === message.reply_to) ?? message,
+          groupMessages.find((parent) => parent.id === message.reply_to) ?? message,
         ) === activeChannel),
     );
   });
 
   const activeTitle = $derived.by(() => {
-    if (activeChannel === "task") return "助理";
-    if (activeChannel === "all") return "成员消息";
+    if (activeChannel === "all") return "全体成员群聊";
     return selectedAgent ? roleName(selectedAgent) : channelLabel(activeChannel);
   });
 
@@ -151,8 +140,8 @@
     </div>
 
     <div class="ws-header-actions">
-      {#if activeChannel !== "task" || panel}
-        <button type="button" class="sm" onclick={() => selectChannel("task")}>返回任务对话</button>
+      {#if activeChannel !== "all" || panel}
+        <button type="button" class="sm" onclick={() => selectChannel("all")}>返回群聊</button>
       {/if}
       <button type="button" class="sm" aria-pressed={panel === "team"}
         onclick={() => panel = panel === "team" ? null : "team"}>
@@ -197,7 +186,6 @@
       <aside class="ws-left">
         <div class="ws-left-scroll">
           {#if panel === "team"}
-            <button type="button" class="sm" onclick={() => selectChannel("all")}>全部成员消息</button>
             <RoleTree
               nodes={session.agents}
               events={session.events}
@@ -268,9 +256,7 @@
             {session}
             role={selectedAgent}
             title={activeTitle}
-            result={activeChannel === "task" && !deliveredMessage ? result : ""}
-            progress={activeChannel === "task" ? progress : ""}
-            taskConversation={activeChannel === "task"}
+            result={activeChannel === "all" && !deliveredMessage ? result : ""}
             messages={activeMessages}
           />
         {/key}
