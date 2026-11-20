@@ -99,6 +99,7 @@ async fn team(store: &Store) -> Team {
 fn request() -> LlmRequest {
     LlmRequest {
         context_items: vec![],
+        prompt_cache_key: None,
         model: "mock".into(),
         system: None,
         messages: vec![],

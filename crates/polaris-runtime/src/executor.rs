@@ -70,6 +70,7 @@ pub struct DelegatedTask {
 }
 pub struct Executor {
     system: String,
+    prompt_cache_key: String,
     can_delegate: bool,
     client: Arc<dyn LlmClient>,
     model: ModelId,
@@ -119,6 +120,7 @@ impl Executor {
     ) -> Self {
         Self {
             system: EXECUTOR_SYSTEM.into(),
+            prompt_cache_key: uuid::Uuid::new_v4().to_string(),
             can_delegate: false,
             context_client: client.clone(),
             client,
@@ -228,6 +230,7 @@ impl Executor {
                 .context_client
                 .compact(LlmRequest {
                     context_items: input,
+                    prompt_cache_key: None,
                     model: self.model.clone(),
                     system: Some(self.system.clone()),
                     messages: vec![Message {
@@ -293,14 +296,21 @@ impl Executor {
             compacted_this_step = self.compact_history().await?;
         }
         let response = loop {
+            let mut messages = self.build_messages();
+            if let Some(intervention) = &self.pending_intervention {
+                messages.push(Message {
+                    role: Role::User,
+                    content: format!(
+                        "## Supervisor intervention (act on this NOW)\n{intervention}"
+                    ),
+                });
+            }
             let request = LlmRequest {
                 context_items: self.compacted_items.clone(),
+                prompt_cache_key: Some(self.prompt_cache_key.clone()),
                 model: self.model.clone(),
                 system: Some(self.system.clone()),
-                messages: vec![Message {
-                    role: Role::User,
-                    content: self.build_user_prompt(),
-                }],
+                messages,
                 temperature: None,
                 max_tokens: None,
             };
@@ -386,7 +396,7 @@ impl Executor {
         ))
     }
 
-    fn build_user_prompt(&self) -> String {
+    fn build_messages(&self) -> Vec<Message> {
         let mut s = String::new();
         s.push_str("## Goal\n");
         s.push_str(&self.goal_text);
@@ -406,22 +416,26 @@ impl Executor {
             s.push_str(&self.working_summary);
             s.push('\n');
         }
-        for (i, h) in self.history.iter().enumerate() {
-            let step_json = h.action_json();
-            s.push_str(&format!(
-                "step {}: {}\nobservation{}: {}\n\n",
-                self.archived_steps + i + 1,
-                step_json,
-                if h.truncated { " (truncated)" } else { "" },
-                h.observation
-            ));
-        }
-        if let Some(int) = &self.pending_intervention {
-            s.push_str("\n## Supervisor intervention (act on this NOW)\n");
-            s.push_str(int);
-            s.push('\n');
-        }
-        s
+        let mut messages = vec![Message {
+            role: Role::User,
+            content: s,
+        }];
+        messages.extend(
+            self.history
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| Message {
+                    role: Role::User,
+                    content: format!(
+                        "step {}: {}\nobservation{}: {}",
+                        self.archived_steps + index + 1,
+                        entry.action_json(),
+                        if entry.truncated { " (truncated)" } else { "" },
+                        entry.observation
+                    ),
+                }),
+        );
+        messages
     }
 
     async fn apply_step(&self, step: &ExecutorStep) -> Result<(String, String, bool)> {
@@ -656,23 +670,39 @@ mod tests {
             })
         }
     }
-    #[test]
-    fn new_steps_extend_the_prompt_before_variable_guidance() {
+    #[tokio::test]
+    async fn new_steps_append_responses_items_before_variable_guidance() {
         let workspace = tempfile::tempdir().unwrap();
-        let client = Arc::new(Remote {
-            requests: Mutex::new(vec![]),
-            compactions: Mutex::new(vec![]),
-            reject: false,
-        });
-        let mut executor = executor(client, workspace.path());
+        let client = Scripted::new(vec![
+            response(
+                r#"{"step":"report","current_action":"continue","completed":[],"self_assessment":"working"}"#,
+                11,
+            ),
+            response(r#"{"step":"done","summary":"proposal"}"#, 11),
+        ]);
+        let mut executor = executor(client.clone(), workspace.path());
+        executor.model = ModelId::from("gpt-6.2-sol");
         executor.pending_intervention = None;
-        let prefix = executor.build_user_prompt();
-        let step = executor.history.last().unwrap().clone();
-        executor.history.push(step);
+        executor.step().await.unwrap();
         executor.inject_intervention("new guidance".into());
-        let next = executor.build_user_prompt();
+        executor.step().await.unwrap();
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(
+            requests[0].prompt_cache_key.as_deref(),
+            Some(executor.prompt_cache_key.as_str())
+        );
+        assert_eq!(requests[0].prompt_cache_key, requests[1].prompt_cache_key);
+        let prefix = requests[0].response_input();
+        let next = requests[1].response_input();
         assert!(next.starts_with(&prefix));
-        assert!(next.find("step 4:").unwrap() < next.find("new guidance").unwrap());
+        assert!(next[prefix.len()]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("step 4:"));
+        assert!(next.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("new guidance"));
     }
 
     #[tokio::test]
@@ -710,8 +740,8 @@ mod tests {
                 let requests = remote.requests.lock().unwrap();
                 assert_eq!(requests[1].context_items.len(), 2);
                 assert_eq!(requests[1].context_items[1]["unknown_field"], "keep");
-                assert!(requests[1].messages[0].content.contains("末尾关键证据2"));
-                assert!(requests[1].messages[0].content.contains("保留用户补充"));
+                assert!(requests[1].messages[1].content.contains("末尾关键证据2"));
+                assert!(requests[1].messages[2].content.contains("保留用户补充"));
                 assert!(executor.working_summary.is_empty());
             }
         }
@@ -761,7 +791,12 @@ mod tests {
         assert!(executor.take_context_changed());
         assert_eq!(executor.archived_steps, 2);
         let requests = business.requests.lock().unwrap();
-        let prompt = &requests[1].messages[0].content;
+        let prompt = requests[1]
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         for text in [
             "保留原始目标",
             "真实验收",

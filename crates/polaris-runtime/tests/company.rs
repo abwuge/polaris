@@ -307,7 +307,11 @@ impl LlmClient for ParallelWorkers {
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         self.calls.lock().unwrap().push(request.clone());
         let text = request.messages[0].content.clone();
-        if text.ends_with("## History\n") {
+        if !request
+            .messages
+            .iter()
+            .any(|message| message.content.starts_with("step "))
+        {
             self.barrier.wait().await;
             let file = if text.contains("write left.txt") {
                 "left.txt"

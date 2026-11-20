@@ -195,6 +195,7 @@ impl MemoryService {
             Duration::from_secs(settings.reflection_timeout_secs),
             client.complete(LlmRequest {
                 context_items: vec![],
+                prompt_cache_key: None,
                 model,
                 system: Some(PROMPT.into()),
                 messages: vec![Message {

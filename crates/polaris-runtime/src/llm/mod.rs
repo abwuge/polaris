@@ -66,6 +66,7 @@ impl From<&str> for ModelId {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmRequest {
     pub context_items: Vec<serde_json::Value>,
+    pub prompt_cache_key: Option<String>,
     pub model: ModelId,
     pub system: Option<String>,
     pub messages: Vec<Message>,

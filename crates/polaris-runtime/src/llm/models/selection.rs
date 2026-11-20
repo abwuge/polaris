@@ -239,6 +239,7 @@ impl Models {
         let request = LlmRequest {
             model: assistant.model.clone(),
             context_items: vec![],
+            prompt_cache_key: None,
             system: Some(SYSTEM.to_owned()),
             messages: vec![Message {
                 role: Role::User,

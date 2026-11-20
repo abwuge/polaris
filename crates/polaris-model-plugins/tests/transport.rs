@@ -93,6 +93,7 @@ async fn fixture_response(
 fn request() -> LlmRequest {
     LlmRequest {
         context_items: vec![],
+        prompt_cache_key: None,
         model: ModelId::new("gpt-6-luna"),
         system: None,
         messages: vec![Message {
@@ -112,6 +113,37 @@ async fn streaming_responses_collect_text_and_usage() {
     assert_eq!(response.usage.total(), 12);
     assert_eq!(response.usage.cached_input_tokens, Some(4));
     assert_eq!(worker.await.unwrap()["stream"], true);
+}
+
+#[tokio::test]
+async fn responses_preserve_append_only_message_boundaries() {
+    let (client, worker) = fixture(Some("completed")).await;
+    let mut request = request();
+    request.model = ModelId::new("gpt-6.2-sol");
+    request.prompt_cache_key = Some("executor-session".into());
+    request.system = Some("Stable instructions".into());
+    client.complete(request.clone()).await.unwrap();
+    let before = worker.await.unwrap();
+    let (client, worker) = fixture(Some("completed")).await;
+    request.messages.push(Message {
+        role: Role::User,
+        content: "Step observation".into(),
+    });
+    request.messages.push(Message {
+        role: Role::User,
+        content: "Current recalled context".into(),
+    });
+    client.complete(request).await.unwrap();
+    let after = worker.await.unwrap();
+    assert_eq!(before["prompt_cache_key"], "executor-session");
+    assert_eq!(after["prompt_cache_key"], before["prompt_cache_key"]);
+    let before_input = before["input"].as_array().unwrap();
+    let after_input = after["input"].as_array().unwrap();
+    assert_eq!(before_input.len(), 2);
+    assert_eq!(after_input.len(), 4);
+    assert!(after_input.starts_with(before_input));
+    assert_eq!(after_input[2]["content"], "Step observation");
+    assert_eq!(after_input[3]["content"], "Current recalled context");
 }
 
 #[tokio::test]

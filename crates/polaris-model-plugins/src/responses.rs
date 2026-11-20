@@ -10,6 +10,9 @@ pub(crate) async fn complete(
 ) -> Result<LlmResponse, LlmError> {
     let input = request.response_input();
     let mut body = json!({"model":request.model.0,"input":input,"store":false,"stream":true});
+    if let Some(cache_key) = request.prompt_cache_key {
+        body["prompt_cache_key"] = cache_key.into();
+    }
     if let Some(max) = request.max_tokens {
         body["max_output_tokens"] = max.into();
     }
