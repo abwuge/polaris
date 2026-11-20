@@ -40,11 +40,12 @@ impl RunContext {
         node: &mut AgentNode,
         workspace: PathBuf,
     ) -> Result<String> {
-        let binding = self.runner.binding(node.role);
+        let binding = self.binding(node.role).await?;
         let mut sandbox = self.runner.config.sandbox.clone();
         sandbox.workspace = workspace.clone();
         let mut executor = Executor::new(
-            self.runner.client(self.task, node),
+            self.runner
+                .scoped_client(self.task, node, binding.client.clone()),
             binding.model.clone(),
             Sandbox::new(sandbox.clone()),
             node.instruction.clone(),
@@ -137,9 +138,11 @@ impl RunContext {
                         }
                     }
                     let quality = self.quality_node().await?;
+                    let binding = self.binding(quality.role).await?;
                     let mut qa = QualityGate::new(
-                        self.runner.client(self.task, &quality),
-                        self.runner.config.quality_gate.model.clone(),
+                        self.runner
+                            .scoped_client(self.task, &quality, binding.client),
+                        binding.model,
                     )
                     .with_chat(self.runner.store.clone(), quality.id, node.id);
                     if let Some(memory) = &self.runner.memory {

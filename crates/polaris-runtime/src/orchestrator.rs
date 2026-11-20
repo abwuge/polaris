@@ -1,4 +1,5 @@
 //! Dynamic command tree and independent delivery checks.
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +14,7 @@ use tokio::sync::Mutex;
 use crate::executor::{DelegatedTask, Executor};
 
 mod execution;
+use crate::llm::models::{ModelPlan, Models};
 use crate::llm::{LlmClient, ModelId, TokenUsage};
 use crate::qa::{QaOutcome, QualityGate};
 use crate::roles::{RoleError, RoleResult};
@@ -78,7 +80,15 @@ pub struct Orchestrator {
     config: OrchestratorConfig,
     cancel: Arc<AtomicBool>,
     memory: Option<Arc<crate::memory::MemoryService>>,
+    model_selection: Option<Arc<DeferredModels>>,
 }
+struct DeferredModels {
+    models: Arc<Models>,
+    settings: AppSettings,
+    primary: ProviderProfile,
+    changed: Box<dyn Fn(TaskId) + Send + Sync>,
+}
+
 #[derive(Clone, Default)]
 pub struct CancelHandle {
     flag: Arc<AtomicBool>,
@@ -98,21 +108,26 @@ impl Orchestrator {
             config,
             cancel: Arc::new(AtomicBool::new(false)),
             memory: None,
+            model_selection: None,
         }
     }
     pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryService>) -> Self {
         self.memory = Some(memory);
         self
     }
-    pub fn with_workers(
+    pub fn with_model_selection(
         mut self,
-        executor: RoleClient,
-        technical: RoleClient,
-        quality: RoleClient,
+        models: Arc<Models>,
+        settings: AppSettings,
+        primary: ProviderProfile,
+        changed: impl Fn(TaskId) + Send + Sync + 'static,
     ) -> Self {
-        self.config.executor = executor;
-        self.config.tech_director = technical;
-        self.config.quality_gate = quality;
+        self.model_selection = Some(Arc::new(DeferredModels {
+            models,
+            settings,
+            primary,
+            changed: Box::new(changed),
+        }));
         self
     }
 
@@ -129,8 +144,12 @@ impl Orchestrator {
             AgentRole::QualityGate => &self.config.quality_gate,
         }
     }
-    fn client(&self, task: TaskId, node: &AgentNode) -> Arc<dyn LlmClient> {
-        let inner = self.binding(node.role).client.clone();
+    fn scoped_client(
+        &self,
+        task: TaskId,
+        node: &AgentNode,
+        inner: Arc<dyn LlmClient>,
+    ) -> Arc<dyn LlmClient> {
         let inner = self
             .memory
             .as_ref()
@@ -177,16 +196,6 @@ impl Orchestrator {
         self.run_prepared(id).await
     }
     pub async fn run_prepared(&self, id: TaskId) -> Result<RunReport> {
-        self.run_prepared_with_planning(id, Instant::now(), TokenUsage::default())
-            .await
-    }
-
-    pub async fn run_prepared_with_planning(
-        &self,
-        id: TaskId,
-        started: Instant,
-        planning_usage: TokenUsage,
-    ) -> Result<RunReport> {
         let (task, _) = self.store.get_task(id).await?;
         let goal = self.store.get_goal(task.goal_id).await?;
         let root = self
@@ -200,16 +209,14 @@ impl Orchestrator {
             runner: self.clone(),
             task: id,
             goal,
-            started,
+            started: Instant::now(),
             usage: Mutex::new(BudgetUsage::default()),
             events: Mutex::new(Telemetry::new(id, self.store.last_event_seq(id).await?)),
             chat_lock: Mutex::new(()),
             qa_node: Mutex::new(None),
+            role_clients: Mutex::new(HashMap::new()),
             last_qa: Mutex::new(None),
         });
-        if planning_usage.total() > 0 {
-            run.charge(planning_usage, 0).await?;
-        }
         if run.memory_enabled().await {
             self.store
                 .memory_evidence(
@@ -280,9 +287,82 @@ struct RunContext {
     events: Mutex<Telemetry>,
     chat_lock: Mutex<()>,
     qa_node: Mutex<Option<AgentNode>>,
+    role_clients: Mutex<HashMap<AgentRole, RoleClient>>,
     last_qa: Mutex<Option<QaOutcome>>,
 }
 impl RunContext {
+    async fn binding(&self, role: AgentRole) -> Result<RoleClient> {
+        let Some(selection) = &self.runner.model_selection else {
+            return Ok(self.runner.binding(role).clone());
+        };
+        if role == AgentRole::Assistant {
+            return Ok(self.runner.config.assistant.clone());
+        }
+        let mut clients = self.role_clients.lock().await;
+        if let Some(binding) = clients.get(&role) {
+            return Ok(binding.clone());
+        }
+        let mut plan = self
+            .runner
+            .store
+            .task_model_plan(self.task)
+            .await?
+            .ok_or_else(|| RoleError::new("task has no model plan"))?;
+        let (role_name, slot) = match role {
+            AgentRole::Executor => ("executor", &mut plan.executor),
+            AgentRole::TechDirector => ("tech_director", &mut plan.tech_director),
+            AgentRole::QualityGate => ("quality_gate", &mut plan.quality_gate),
+            AgentRole::Assistant => ("assistant", &mut plan.assistant),
+        };
+        let workspace = self.runner.config.workspace.to_string_lossy();
+        let use_memory = self.memory_enabled().await;
+        let selected = self
+            .wait(async {
+                selection
+                    .models
+                    .choose(
+                        &selection.settings,
+                        &selection.primary,
+                        &self.runner.config.assistant,
+                        &self.goal,
+                        use_memory.then_some(workspace.as_ref()),
+                        &[role_name],
+                    )
+                    .await
+                    .map_err(|e| RoleError::new(e.to_string()).into())
+            })
+            .await?;
+        self.charge(selected.usage, 0).await?;
+
+        let wanted = selected.plan.role(role);
+        let default_plan = ModelPlan::new(&selection.settings, &selection.primary);
+        let default = default_plan.role(role);
+        let (mut assignment, binding) = self
+            .wait(async {
+                if wanted != default {
+                    if let Ok(binding) = selection.models.binding(wanted).await {
+                        return Ok((wanted.clone(), binding));
+                    }
+                }
+                let binding = selection
+                    .models
+                    .binding(default)
+                    .await
+                    .map_err(|e| RoleError::new(e.to_string()))?;
+                Ok((default.clone(), binding))
+            })
+            .await?;
+        assignment.model_override = binding.model.0.clone();
+        *slot = assignment;
+        self.runner
+            .store
+            .save_task_model_plan(self.task, &plan)
+            .await?;
+        (selection.changed)(self.task);
+        clients.insert(role, binding.clone());
+        Ok(binding)
+    }
+
     async fn memory_enabled(&self) -> bool {
         if let Some(m) = &self.runner.memory {
             m.enabled_for(self.task).await
@@ -352,7 +432,7 @@ impl RunContext {
             EventKind::RoleActivity {
                 role: node.role,
                 status,
-                model: self.runner.binding(node.role).model.0.clone(),
+                model: self.binding(node.role).await?.model.0,
                 summary,
                 input_tokens: tokens.input_tokens,
                 output_tokens: tokens.output_tokens,
@@ -438,7 +518,7 @@ impl RunContext {
                 .await?
                 .is_some()
             {
-                let binding = self.runner.binding(node.role);
+                let binding = self.binding(node.role).await?;
                 self.call(
                     &node,
                     "处理用户消息",
@@ -466,7 +546,7 @@ impl RunContext {
             parent_id: None,
             role: AgentRole::QualityGate,
             title: "独立质检".into(),
-            instruction: "监控所有执行节点并独立验收".into(),
+            instruction: "独立核对实际交付和检查结果".into(),
             dod: self.goal.dod.clone(),
             status: AgentStatus::Running,
             branch: String::new(),

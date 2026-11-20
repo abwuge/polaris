@@ -818,17 +818,11 @@ async fn start_task(
     let models = &state.models;
     let primary = models.primary(&settings).await?;
     let mut initial = polaris_runtime::llm::models::ModelPlan::new(&settings, &primary);
-    let keeper_client = models.binding(&initial.assistant).await?;
-    let exec_client = models.binding(&initial.executor).await?;
-    let quality_client = models.binding(&initial.quality_gate).await?;
-    let director_client = models.binding(&initial.tech_director).await?;
-    initial.executor.model_override = exec_client.model.0.clone();
-    initial.quality_gate.model_override = quality_client.model.0.clone();
-    initial.tech_director.model_override = director_client.model.0.clone();
-    if use_memory && settings.memory.enabled {
-        let reflection = models.binding(&initial.reflection).await?;
-        initial.reflection.model_override = reflection.model.0;
-    } else {
+    let assistant = models.binding(&initial.assistant).await?;
+    initial.executor = Default::default();
+    initial.tech_director = Default::default();
+    initial.quality_gate = Default::default();
+    if !use_memory || !settings.memory.enabled {
         initial.reflection = Default::default();
     }
 
@@ -837,99 +831,41 @@ async fn start_task(
         budget: settings.task_budget,
         context: settings.context.clone(),
         max_revisions: settings.default_max_revisions,
-        executor: exec_client.clone(),
-        assistant: keeper_client.clone(),
-        quality_gate: quality_client.clone(),
-        tech_director: director_client.clone(),
+        executor: assistant.clone(),
+        assistant: assistant.clone(),
+        quality_gate: assistant.clone(),
+        tech_director: assistant,
         sandbox: SandboxConfig::local(workspace.clone()),
     };
 
-    let orchestrator =
-        Orchestrator::new(state.store.clone(), cfg).with_memory(state.memory.clone());
-    let cancel = orchestrator.cancel_handle();
-
+    let model_updates = state.global_tx.clone();
+    let orchestrator = Orchestrator::new(state.store.clone(), cfg)
+        .with_memory(state.memory.clone())
+        .with_model_selection(state.models.clone(), settings, primary, move |task_id| {
+            let _ = model_updates.send(ServerEvent::TaskModelsChanged { task_id });
+        });
     let task_id = orchestrator.prepare(goal_text, dod).await?;
     state
         .store
         .set_memory_task_enabled(task_id, use_memory)
         .await?;
-    state.pool.set_cancel(task_id, cancel.clone()).await;
+    state.store.save_task_model_plan(task_id, &initial).await?;
+    state
+        .pool
+        .set_cancel(task_id, orchestrator.cancel_handle())
+        .await;
 
     let store = state.store.clone();
     let pool = state.pool.clone();
     let global_tx = state.global_tx.clone();
 
     let chat_pool = pool.clone();
-    let models = state.models.clone();
     let task_store = store.clone();
-    let join = tokio::spawn(async move {
+    tokio::spawn(async move {
         let _workspace_guard = workspace_guard;
         let lock = chat_pool.chat_lock(task_id).await;
         let _guard = lock.lock().await;
-        let started = std::time::Instant::now();
-        let result: anyhow::Result<_> = async {
-            let (task, workspace) = task_store.get_task(task_id).await?;
-            let goal = task_store.get_goal(task.goal_id).await?;
-            let plan_timeout = std::time::Duration::from_secs(
-                settings
-                    .task_budget
-                    .max_wall_clock_secs
-                    .unwrap_or(30)
-                    .min(30),
-            );
-            let selection = tokio::select! {
-                result = tokio::time::timeout(plan_timeout, models.choose(
-                    &settings, &primary, &keeper_client, &goal, &workspace, use_memory,
-                )) => result.ok().transpose()?,
-                _ = async {
-                    while !cancel.is_cancelled() {
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                } => None,
-            };
-            let mut plan = initial.clone();
-            let mut usage = Default::default();
-            let (mut executor, mut technical, mut quality) =
-                (exec_client, director_client, quality_client);
-            if let Some(selected) = selection {
-                usage = selected.usage;
-                for (wanted, previous, client) in [
-                    (selected.plan.executor, &mut plan.executor, &mut executor),
-                    (
-                        selected.plan.tech_director,
-                        &mut plan.tech_director,
-                        &mut technical,
-                    ),
-                    (
-                        selected.plan.quality_gate,
-                        &mut plan.quality_gate,
-                        &mut quality,
-                    ),
-                ] {
-                    if wanted != *previous && !wanted.model_override.is_empty() {
-                        if let Ok(resolved) = models.binding(&wanted).await {
-                            *previous = wanted;
-                            *client = resolved;
-                        }
-                    }
-                }
-                if use_memory
-                    && settings.memory.enabled
-                    && selected.plan.reflection != plan.reflection
-                    && !selected.plan.reflection.model_override.is_empty()
-                    && models.binding(&selected.plan.reflection).await.is_ok()
-                {
-                    plan.reflection = selected.plan.reflection;
-                }
-            }
-            task_store.save_task_model_plan(task_id, &plan).await?;
-            let _ = global_tx.send(ServerEvent::TaskModelsChanged { task_id });
-            Ok(orchestrator
-                .with_workers(executor, technical, quality)
-                .run_prepared_with_planning(task_id, started, usage)
-                .await?)
-        }
-        .await;
+        let result = orchestrator.run_prepared(task_id).await;
         match result {
             Ok(report) => {
                 info!(?report.status, "task finished {}", report.task_id);
@@ -953,7 +889,6 @@ async fn start_task(
 
     spawn_task_tailer(store, pool, task_id, state.global_tx.clone());
 
-    drop(join);
     Ok(task_id)
 }
 

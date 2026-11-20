@@ -132,8 +132,8 @@ impl Models {
         primary: &ProviderProfile,
         assistant: &RoleClient,
         goal: &polaris_core::Goal,
-        workspace: &str,
-        use_memory: bool,
+        recall_workspace: Option<&str>,
+        requested_roles: &[&str],
     ) -> Result<ModelSelection> {
         let roles = [
             ("executor", is_auto(&settings.executor)),
@@ -141,9 +141,12 @@ impl Models {
             ("quality_gate", is_auto(&settings.quality_gate)),
             (
                 "reflection",
-                use_memory && settings.memory.enabled && is_auto(&settings.memory.reflection),
+                recall_workspace.is_some()
+                    && settings.memory.enabled
+                    && is_auto(&settings.memory.reflection),
             ),
-        ];
+        ]
+        .map(|(role, auto)| (role, auto && requested_roles.contains(&role)));
         let automatic: Vec<_> = roles
             .iter()
             .filter_map(|(role, auto)| auto.then_some(*role))
@@ -218,7 +221,8 @@ impl Models {
                 )
             })
             .collect();
-        let outcomes = if use_memory && settings.memory.enabled {
+        let outcomes = if let Some(workspace) = recall_workspace.filter(|_| settings.memory.enabled)
+        {
             self.store.model_outcomes(workspace).await?
         } else {
             Vec::new()
@@ -456,7 +460,14 @@ mod tests {
             },
         };
         let first = models
-            .choose(&settings, &primary, &assistant, &goal, "work", true)
+            .choose(
+                &settings,
+                &primary,
+                &assistant,
+                &goal,
+                Some("work"),
+                &["executor", "tech_director", "quality_gate", "reflection"],
+            )
             .await
             .unwrap();
         assert_eq!(first.plan.executor.model_override, "main");
@@ -503,7 +514,14 @@ mod tests {
             .unwrap();
 
         let chosen = models
-            .choose(&settings, &primary, &assistant, &goal, "work", true)
+            .choose(
+                &settings,
+                &primary,
+                &assistant,
+                &goal,
+                Some("work"),
+                &["executor", "tech_director", "quality_gate", "reflection"],
+            )
             .await
             .unwrap();
         assert_eq!(chosen.plan.assistant.model_override, "main");
@@ -512,8 +530,28 @@ mod tests {
         assert_eq!(chosen.plan.executor.model_override, "gpt-6-luna");
         assert_eq!(chosen.plan.reflection.model_override, "gpt-6-luna");
         assert_eq!(chosen.usage.total(), 29);
+        let worker_only = models
+            .choose(
+                &settings,
+                &primary,
+                &assistant,
+                &goal,
+                Some("work"),
+                &["executor"],
+            )
+            .await
+            .unwrap();
+        assert_eq!(worker_only.plan.executor.model_override, "gpt-6-luna");
+        assert_eq!(worker_only.plan.reflection.model_override, "main");
         let private = models
-            .choose(&settings, &primary, &assistant, &goal, "work", false)
+            .choose(
+                &settings,
+                &primary,
+                &assistant,
+                &goal,
+                None,
+                &["executor", "tech_director", "quality_gate", "reflection"],
+            )
             .await
             .unwrap();
         assert_eq!(private.plan.executor.model_override, "main");
