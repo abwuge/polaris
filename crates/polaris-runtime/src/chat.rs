@@ -172,6 +172,26 @@ impl Store {
         Ok(messages)
     }
 
+    pub(crate) async fn recent_tool_output(
+        &self,
+        task: TaskId,
+        role: AgentId,
+    ) -> Result<Vec<String>> {
+        let mut outputs: Vec<String> = sqlx::query_scalar(
+            "SELECT substr(json_extract(body, '$.content'), 1, 2000)
+             FROM chat_messages
+             WHERE task_id=? AND json_extract(body, '$.kind')='tool'
+               AND json_extract(body, '$.sender.role')=?
+             ORDER BY seq DESC LIMIT 8",
+        )
+        .bind(task.0.to_string())
+        .bind(role.0.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        outputs.reverse();
+        Ok(outputs)
+    }
+
     pub async fn role_chat(&self, task: TaskId, role: AgentId) -> Result<Vec<ChatMessage>> {
         Ok(self
             .chat_messages(task)

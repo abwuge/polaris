@@ -17,9 +17,7 @@ mod supervision;
 use crate::git::{ChildWorkspace, GitOps};
 use crate::llm::{LlmClient, ModelId, TokenUsage};
 use crate::qa::{QaOutcome, QualityGate};
-use crate::roles::{
-    Assistant, DeviationAnalyzer, DeviationReport, RoleError, RoleResult, TechDirector,
-};
+use crate::roles::{Assistant, DeviationAnalyzer, RoleError, RoleResult, TechDirector};
 use crate::sandbox::{Sandbox, SandboxConfig};
 use crate::store::Store;
 use crate::telemetry::{RuleConfig, Telemetry};

@@ -8,7 +8,6 @@ use polaris_core::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::llm::{LlmClient, LlmRequest, Message, ModelId, Role, TokenUsage};
-use crate::qa::QaOutcome;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
@@ -120,30 +119,16 @@ impl Assistant {
         applies_at: EventSeq,
         report: &DeviationReport,
         last_decision: Option<&Decision>,
-        completion: Option<&QaOutcome>,
     ) -> RoleResult<Decision> {
         let (mut judgement, usage): (Judgement, _) = ask(
             self.client.as_ref(),
             &self.model,
             include_str!("../../../prompts/assistant.md"),
-            serde_json::json!({ "goal": goal, "review": report, "previous_decision": last_decision,
-                "completion": completion }),
+            serde_json::json!({ "goal": goal, "review": report, "previous_decision": last_decision }),
         )
         .await?;
         validate_confidence(judgement.confidence, usage)?;
-        // A model decision cannot waive a failed acceptance check.
-        if completion.is_some_and(|qa| !qa.passed)
-            && matches!(
-                judgement.level,
-                InterventionLevel::Allow | InterventionLevel::Remind
-            )
-        {
-            judgement.level = InterventionLevel::Correct;
-            judgement.rationale = format!("验收未通过，需要补做。{}", judgement.rationale);
-        }
-        // Weak semantic evidence can justify a reminder, not a forced correction.
-        if completion.is_none()
-            && report.confidence < 0.7
+        if report.confidence < 0.7
             && matches!(
                 judgement.level,
                 InterventionLevel::Correct | InterventionLevel::Terminate
@@ -189,14 +174,13 @@ impl TechDirector {
         decision: &Decision,
         report: &DeviationReport,
         workspace_evidence: &str,
-        completion: Option<&QaOutcome>,
     ) -> RoleResult<String> {
         let (correction, usage): (Correction, _) = ask(
             self.client.as_ref(),
             &self.model,
             include_str!("../../../prompts/tech-director.md"),
             serde_json::json!({ "goal": goal, "decision": decision, "review": report,
-                "workspace_evidence": workspace_evidence, "completion": completion }),
+                "workspace_evidence": workspace_evidence }),
         )
         .await?;
         if correction.instruction.trim().is_empty() {

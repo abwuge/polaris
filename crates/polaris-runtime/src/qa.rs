@@ -36,7 +36,8 @@ pub struct AcceptanceEvidence<'a> {
     pub goal: &'a str,
     pub dod: &'a DefinitionOfDone,
     pub proposal: &'a str,
-    pub workspace_diff: &'a str,
+    pub workspace_diff: Option<&'a str>,
+    pub tool_output: &'a [String],
     pub events: &'a [polaris_core::Event],
 }
 
@@ -82,7 +83,7 @@ impl QualityGate {
         evidence: AcceptanceEvidence<'_>,
     ) -> RoleResult<QaOutcome> {
         let dod = evidence.dod;
-        let checks = if dod.checks.is_empty() {
+        let checks = if dod.checks.is_empty() && evidence.workspace_diff.is_some() {
             project_checks(sandbox.workspace())
         } else {
             dod.checks.clone()
@@ -136,11 +137,18 @@ impl QualityGate {
             return Ok((
                 QaOutcome {
                     passed: false,
-                    reason: format!(
-                        "{} of {} acceptance check(s) failed",
-                        failed_checks.len(),
-                        checks.len()
-                    ),
+                    reason: failed_checks
+                        .iter()
+                        .map(|check| {
+                            format!(
+                                "`{}` 退出码 {}\n{}",
+                                check.command,
+                                check.exit_code,
+                                check.tail.trim()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
                     criteria: dod.criteria.clone(),
                     failed_checks,
                     check_results,
@@ -153,7 +161,7 @@ impl QualityGate {
             &self.model,
             include_str!("../../../prompts/qa.md"),
             serde_json::json!({"goal": evidence.goal, "dod": dod, "executor_summary": evidence.proposal,
-                "workspace_evidence": evidence.workspace_diff, "execution_events": evidence.events, "check_results": check_results}),
+                "workspace_evidence": evidence.workspace_diff, "execution_events": evidence.events, "recent_tool_output_excerpts": evidence.tool_output, "check_results": check_results}),
         )
         .await?;
         Ok((
@@ -300,7 +308,8 @@ mod tests {
                         goal: "Fix the regression",
                         dod: &explicit,
                         proposal: "The tests pass",
-                        workspace_diff: "Changed files: src/test.ts",
+                        workspace_diff: Some("Changed files: src/test.ts"),
+                        tool_output: &[],
                         events: &[],
                     },
                 )

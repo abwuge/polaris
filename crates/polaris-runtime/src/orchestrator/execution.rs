@@ -1,5 +1,13 @@
 //! Command-tree execution, speculation and serial integration.
 use super::*;
+
+struct RejectedDelivery {
+    diff: Option<String>,
+    summary: String,
+    tool_output: Vec<String>,
+    reason: String,
+    user_seq: u64,
+}
 impl RunContext {
     pub(super) fn node<'a>(
         self: &'a Arc<Self>,
@@ -53,6 +61,8 @@ impl RunContext {
         let mut pending: Option<PendingReview> = None;
         let mut node_steps = 0_u64;
         let mut revisions = 0_u64;
+        let has_explicit_acceptance = !node.dod.criteria.is_empty() || !node.dod.checks.is_empty();
+        let mut rejected: Option<RejectedDelivery> = None;
         loop {
             self.check_budget().await?;
             self.process_chat().await?;
@@ -258,57 +268,77 @@ impl RunContext {
                     }
                 }
                 let evidence = git.workspace_evidence(&baseline)?;
-                let quality = self.quality_node().await?;
-                let mut qa = QualityGate::new(
-                    self.runner.client(self.task, &quality),
-                    self.runner.config.quality_gate.model.clone(),
-                )
-                .with_chat(self.runner.store.clone(), quality.id, node.id);
-                if let Some(memory) = &self.runner.memory {
-                    qa = qa.with_memory(memory.clone());
-                }
-                let execution_events: Vec<_> = self
-                    .runner
-                    .store
-                    .events_after(self.task, EventSeq::ZERO)
-                    .await?
-                    .into_iter()
-                    .filter(|e| {
-                        e.agent_id == Some(node.id)
-                            && !matches!(
-                                e.kind,
-                                EventKind::RoleActivity { .. } | EventKind::AgentChanged { .. }
-                            )
-                    })
-                    .collect();
-                let outcome = self
-                    .call(
-                        &quality,
-                        "运行验收命令并检查实际变更",
-                        qa.evaluate(
-                            self.task,
-                            &Sandbox::new(sandbox.clone()),
-                            crate::qa::AcceptanceEvidence {
-                                goal: &node.instruction,
-                                dod: &node.dod,
-                                proposal: &summary,
-                                workspace_diff: &evidence,
-                                events: &execution_events,
-                            },
-                        ),
+                let tool_output = if evidence.is_some() || has_explicit_acceptance {
+                    self.runner
+                        .store
+                        .recent_tool_output(self.task, node.id)
+                        .await?
+                } else {
+                    Vec::new()
+                };
+                let outcome = if evidence.is_some() || has_explicit_acceptance {
+                    if let Some(previous) = &rejected {
+                        if previous.diff == evidence
+                            && previous.summary == summary
+                            && previous.tool_output == tool_output
+                            && previous.user_seq == user_seq
+                            && self.runner.store.latest_user_message(self.task).await? == user_seq
+                        {
+                            return Err(OrchestratorError::Incomplete(previous.reason.clone()));
+                        }
+                    }
+                    let quality = self.quality_node().await?;
+                    let mut qa = QualityGate::new(
+                        self.runner.client(self.task, &quality),
+                        self.runner.config.quality_gate.model.clone(),
                     )
-                    .await?;
-                if node.parent_id.is_none() {
-                    *self.last_qa.lock().await = Some(outcome.clone());
-                }
-                let seq = self.runner.store.last_event_seq(self.task).await?;
-                let review = self
-                    .review(node, evidence, vec![], seq, user_seq, Some(outcome))
-                    .await?;
+                    .with_chat(self.runner.store.clone(), quality.id, node.id);
+                    if let Some(memory) = &self.runner.memory {
+                        qa = qa.with_memory(memory.clone());
+                    }
+                    let execution_events: Vec<_> = self
+                        .runner
+                        .store
+                        .events_after(self.task, EventSeq::ZERO)
+                        .await?
+                        .into_iter()
+                        .filter(|e| {
+                            e.agent_id == Some(node.id)
+                                && !matches!(
+                                    e.kind,
+                                    EventKind::RoleActivity { .. } | EventKind::AgentChanged { .. }
+                                )
+                        })
+                        .collect();
+                    let outcome = self
+                        .call(
+                            &quality,
+                            "运行验收命令并检查实际变更",
+                            qa.evaluate(
+                                self.task,
+                                &Sandbox::new(sandbox.clone()),
+                                crate::qa::AcceptanceEvidence {
+                                    goal: &node.instruction,
+                                    dod: &node.dod,
+                                    proposal: &summary,
+                                    workspace_diff: evidence.as_deref(),
+                                    tool_output: &tool_output,
+                                    events: &execution_events,
+                                },
+                            ),
+                        )
+                        .await?;
+                    Some(outcome)
+                } else {
+                    None
+                };
                 if self.runner.store.latest_user_message(self.task).await? != user_seq {
                     continue;
                 }
-                if review.decision.level == InterventionLevel::Allow {
+                if node.parent_id.is_none() {
+                    *self.last_qa.lock().await = outcome.clone();
+                }
+                if outcome.as_ref().is_none_or(|outcome| outcome.passed) {
                     self.process_chat().await?;
                     if self.runner.store.latest_user_message(self.task).await? != user_seq {
                         continue;
@@ -325,27 +355,52 @@ impl RunContext {
                     }
                     continue;
                 }
-                if review.decision.level == InterventionLevel::Terminate
-                    || self
-                        .runner
-                        .config
-                        .max_revisions
-                        .is_some_and(|max| revisions >= max)
+                let outcome = outcome.unwrap();
+                self.runner
+                    .store
+                    .put_decision(&Decision {
+                        id: DecisionId::new(),
+                        task_id: self.task,
+                        agent_id: node.id,
+                        applies_at: self.runner.store.last_event_seq(self.task).await?,
+                        deviation: DeviationLevel::Moderate,
+                        level: InterventionLevel::Correct,
+                        rationale: outcome.reason.clone(),
+                        instruction: None,
+                        confidence: 1.0,
+                    })
+                    .await?;
+                if self
+                    .runner
+                    .config
+                    .max_revisions
+                    .is_some_and(|max| revisions >= max)
                 {
-                    return Err(OrchestratorError::Incomplete(review.decision.rationale));
+                    return Err(OrchestratorError::Incomplete(outcome.reason));
                 }
                 revisions += 1;
-                executor.inject_intervention(
-                    review
-                        .decision
-                        .instruction
-                        .unwrap_or(review.decision.rationale),
-                );
-            } else if pending.is_none()
+                rejected = Some(RejectedDelivery {
+                    diff: evidence,
+                    summary,
+                    tool_output,
+                    reason: outcome.reason.clone(),
+                    user_seq,
+                });
+                executor.inject_intervention(outcome.reason);
+            } else if let Some(evidence) = if pending.is_none()
                 && (anomaly
                     || node_steps
                         .is_multiple_of(self.runner.config.supervisor_every_n_steps.max(1)))
             {
+                let evidence = git.workspace_evidence(&baseline)?;
+                if anomaly || has_explicit_acceptance {
+                    Some(evidence.unwrap_or_default())
+                } else {
+                    evidence
+                }
+            } else {
+                None
+            } {
                 let sha = git.checkpoint("polaris: review checkpoint")?;
                 let checkpoint = executor.checkpoint();
                 let stored_checkpoint = Checkpoint {
@@ -366,7 +421,6 @@ impl RunContext {
                     None,
                 )
                 .await?;
-                let evidence = git.workspace_evidence(&baseline)?;
                 let events: Vec<_> = self
                     .runner
                     .store
@@ -390,7 +444,7 @@ impl RunContext {
                     future: ReviewTask(tokio::spawn(async move {
                         let _lease = lease;
                         context
-                            .review(&snapshot, evidence, events, seq, user_seq, None)
+                            .review(&snapshot, evidence, events, seq, user_seq)
                             .await
                     })),
                     sha,

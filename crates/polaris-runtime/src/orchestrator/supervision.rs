@@ -8,7 +8,6 @@ impl RunContext {
         events: Vec<Event>,
         applies_at: EventSeq,
         user_seq: u64,
-        acceptance: Option<QaOutcome>,
     ) -> Result<Review> {
         let quality = self.quality_node().await?;
         let subgoal = Goal {
@@ -16,33 +15,17 @@ impl RunContext {
             text: node.instruction.clone(),
             dod: node.dod.clone(),
         };
-        let report = if let Some(outcome) = &acceptance {
-            DeviationReport {
-                deviation: if outcome.passed {
-                    DeviationLevel::None
-                } else {
-                    DeviationLevel::Moderate
-                },
-                confidence: 1.0,
-                rationale: outcome.reason.clone(),
-                evidence: outcome
-                    .check_results
-                    .iter()
-                    .map(|c| format!("{}: {}", c.command, c.exit_code))
-                    .collect(),
-            }
-        } else {
-            let analyzer = DeviationAnalyzer::new(
-                self.runner.client(self.task, &quality),
-                self.runner.config.quality_gate.model.clone(),
-            );
-            self.call(
+        let analyzer = DeviationAnalyzer::new(
+            self.runner.client(self.task, &quality),
+            self.runner.config.quality_gate.model.clone(),
+        );
+        let report = self
+            .call(
                 &quality,
                 "检查执行快照",
                 analyzer.analyze(&subgoal, &events, &evidence),
             )
-            .await?
-        };
+            .await?;
         let root = self
             .runner
             .store
@@ -52,7 +35,7 @@ impl RunContext {
             .find(|n| n.role == AgentRole::Assistant && n.parent_id.is_none())
             .unwrap();
         // Monitoring bypasses intermediate command nodes. Clean reports do not disturb the assistant.
-        let mut decision = if acceptance.is_none() && report.deviation == DeviationLevel::None {
+        let mut decision = if report.deviation == DeviationLevel::None {
             Decision {
                 id: DecisionId::new(),
                 task_id: self.task,
@@ -80,14 +63,7 @@ impl RunContext {
             self.call(
                 &root,
                 "根据质检决定是否干预",
-                assistant.decide(
-                    node,
-                    &subgoal,
-                    applies_at,
-                    &report,
-                    previous.as_ref(),
-                    acceptance.as_ref(),
-                ),
+                assistant.decide(node, &subgoal, applies_at, &report, previous.as_ref()),
             )
             .await?
         };
@@ -117,7 +93,7 @@ impl RunContext {
                 self.call(
                     &controller,
                     "生成可执行的纠正指令",
-                    director.direct(&subgoal, &decision, &report, &evidence, acceptance.as_ref()),
+                    director.direct(&subgoal, &decision, &report, &evidence),
                 )
                 .await?,
             );

@@ -135,6 +135,46 @@ async fn setup(
     (runner, store)
 }
 #[tokio::test]
+async fn read_only_question_skips_periodic_review_and_project_checks() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("Cargo.toml"), "[workspace]").unwrap();
+    let root = Script::new(vec![
+        json!({"step":"read","file":"Cargo.toml","intent":"inspect workspace"}),
+        json!({"step":"done","summary":"This repository has a Cargo workspace."}),
+    ]);
+    let quality = Script::new(vec![]);
+    let (runner, store) = setup(
+        &work,
+        &db,
+        root.clone(),
+        root.clone(),
+        root.clone(),
+        quality.clone(),
+        1,
+    )
+    .await;
+    let report = runner
+        .run(
+            "How is this repository organized?".into(),
+            DefinitionOfDone {
+                criteria: vec![],
+                checks: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    assert!(report.qa.is_none());
+    assert!(quality.calls.lock().unwrap().is_empty());
+    assert!(store
+        .list_decisions(report.task_id)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn simple_task_is_done_by_assistant_without_creating_workers() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
@@ -158,7 +198,7 @@ async fn simple_task_is_done_by_assistant_without_creating_workers() {
         .await
         .unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
-    assert_eq!(report.usage.tokens_used, 40);
+    assert_eq!(report.usage.tokens_used, 30);
     assert!(unused.calls.lock().unwrap().is_empty());
     let nodes = store.agents(report.task_id).await.unwrap();
     assert_eq!(
@@ -317,7 +357,7 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
     );
 }
 #[tokio::test]
-async fn failed_hard_check_forces_repair_even_if_assistant_says_allow() {
+async fn failed_hard_check_sends_evidence_directly_to_executor() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     let root = Script::new(vec![
@@ -344,15 +384,17 @@ async fn failed_hard_check_forces_repair_even_if_assistant_says_allow() {
         .await
         .unwrap();
     assert_eq!(result.status, TaskStatus::Succeeded);
-    assert_eq!(root.corrections.load(Ordering::SeqCst), 1);
+    assert_eq!(root.corrections.load(Ordering::SeqCst), 0);
     assert_eq!(
         store.list_decisions(result.task_id).await.unwrap()[0].level,
         InterventionLevel::Correct
     );
-    assert!(root.calls.lock().unwrap().iter().any(|r| r
-        .messages
+    assert!(root
+        .calls
+        .lock()
+        .unwrap()
         .iter()
-        .any(|m| m.content.contains("Write done into result.txt"))));
+        .any(|r| r.messages.iter().any(|m| m.content.contains("退出码 1"))));
 }
 struct DelayedQuality {
     entered: Arc<Notify>,
@@ -393,13 +435,9 @@ impl LlmClient for SpeculativeRoot {
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         let system = request.system.as_deref().unwrap_or_default();
         if system.starts_with("You are the Assistant reviewing") && self.correct {
-            // Only the deviation decision is corrective; completion may still succeed.
-            let payload = &request.messages[0].content;
-            if payload.contains("\"completion\":null") {
-                return Ok(response(
-                    json!({"level":"correct","confidence":0.95,"rationale":"repair reviewed deviation"}),
-                ));
-            }
+            return Ok(response(
+                json!({"level":"correct","confidence":0.95,"rationale":"repair reviewed deviation"}),
+            ));
         }
         if system.starts_with("You are a Polaris command-tree") {
             let step = self.step.fetch_add(1, Ordering::SeqCst);

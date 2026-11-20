@@ -147,7 +147,7 @@ impl GitOps {
     }
 
     /// Bounded code evidence, including edits not yet checkpointed.
-    pub fn workspace_evidence(&self, baseline: &str) -> Result<String> {
+    pub fn workspace_evidence(&self, baseline: &str) -> Result<Option<String>> {
         let repo = Repository::open(&self.workspace)?;
         let tree = repo
             .find_object(git2::Oid::from_str(baseline)?, Some(ObjectType::Commit))?
@@ -168,6 +168,9 @@ impl GitOps {
                     .map(|p| p.display().to_string())
             })
             .collect::<Vec<_>>();
+        if paths.is_empty() {
+            return Ok(None);
+        }
         let mut patch = Vec::new();
         let mut truncated = false;
         diff.print(git2::DiffFormat::Patch, |_, _, line| {
@@ -181,7 +184,7 @@ impl GitOps {
             patch.extend_from_slice(line.content());
             true
         })?;
-        Ok(format!(
+        Ok(Some(format!(
             "Changed files: {}\n{}\n{}",
             paths.join(", "),
             String::from_utf8_lossy(&patch),
@@ -190,7 +193,7 @@ impl GitOps {
             } else {
                 ""
             }
-        ))
+        )))
     }
 }
 
