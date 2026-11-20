@@ -1,4 +1,4 @@
-use polaris_core::{Protocol, ProviderProfile};
+use polaris_core::ProviderProfile;
 use polaris_model_plugins::genai_client::GenaiClient;
 use polaris_runtime::llm::{LlmClient, LlmRequest, Message, ModelId, Role};
 use serde_json::json;
@@ -80,7 +80,7 @@ async fn fixture_response(
         &ProviderProfile {
             id: "test".into(),
             name: "test".into(),
-            protocol: Protocol::OpenAi,
+            protocol: "openai".into(),
             endpoint: format!("http://{address}/v1/"),
             default_model: "gpt-6-luna".into(),
         },
@@ -224,7 +224,7 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
         &ProviderProfile {
             id: "test".into(),
             name: "test".into(),
-            protocol: Protocol::OpenAi,
+            protocol: "openai".into(),
             endpoint: format!("http://{address}/v1"),
             default_model: "gpt-6-luna".into(),
         },

@@ -2,9 +2,7 @@
 use super::{LlmClient, ModelId};
 use crate::{orchestrator::RoleClient, Store};
 use anyhow::{Context, Result};
-use polaris_core::{
-    AppSettings, ModelOption, Protocol, ProviderAccount, ProviderProfile, RoleSettings,
-};
+use polaris_core::{AppSettings, ModelOption, ProviderAccount, ProviderProfile, RoleSettings};
 use std::sync::Arc;
 
 pub struct AccountLogin {
@@ -14,7 +12,7 @@ pub struct AccountLogin {
 
 #[async_trait::async_trait]
 pub trait ModelProvider: Send + Sync {
-    fn protocols(&self) -> &[Protocol];
+    fn protocols(&self) -> &[&str];
     async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>>;
     async fn ready(&self, _profile: &ProviderProfile) -> Result<bool> {
         Ok(true)
@@ -45,14 +43,14 @@ impl Models {
         Self { providers, store }
     }
 
-    pub fn protocols(&self) -> Vec<Protocol> {
+    pub fn protocols(&self) -> Vec<String> {
         self.providers
             .iter()
-            .flat_map(|p| p.protocols().iter().copied())
+            .flat_map(|p| p.protocols().iter().map(|protocol| (*protocol).to_owned()))
             .collect()
     }
 
-    pub fn provider(&self, protocol: Protocol) -> Result<&dyn ModelProvider> {
+    pub fn provider(&self, protocol: &str) -> Result<&dyn ModelProvider> {
         self.providers
             .iter()
             .find(|p| p.protocols().contains(&protocol))
@@ -89,7 +87,7 @@ impl Models {
                     if provider.default_model.is_empty() {
                         continue;
                     }
-                    let Ok(plugin) = self.provider(provider.protocol) else {
+                    let Ok(plugin) = self.provider(&provider.protocol) else {
                         continue;
                     };
                     if !plugin.ready(&provider).await? {
@@ -116,7 +114,7 @@ impl Models {
             &role.model_override
         };
         anyhow::ensure!(!model.is_empty(), "请为 {} 选择模型", provider.name);
-        let client = self.provider(provider.protocol)?.client(&provider).await?;
+        let client = self.provider(&provider.protocol)?.client(&provider).await?;
         Ok(RoleClient {
             client,
             model: ModelId::new(model.clone()),

@@ -2,7 +2,6 @@
   import {
     Plus,
     Check,
-    ExternalLink,
     Sparkles,
     Cpu,
     Layers,
@@ -12,9 +11,7 @@
     FolderOpen,
     Container,
     Laptop,
-    RefreshCw,
     Trash2,
-    LogOut,
     ChevronDown,
     SlidersHorizontal,
     AlertTriangle,
@@ -23,9 +20,9 @@
     Moon,
   } from "@lucide/svelte";
   import type { Session, SettingsTab } from "../lib/session.svelte";
-  import { openExternal } from "../lib/session.svelte";
-  import type { AppSettings, ModelOption } from "../lib/protocol/generated";
+  import type { AppSettings } from "../lib/protocol/generated";
   import { protocolLabel } from "../lib/i18n";
+  import ChatGptConnection from "./ChatGptConnection.svelte";
   import ApiProviderEditor from "./ApiProviderEditor.svelte";
   import RoleBinding from "./RoleBinding.svelte";
   import MemorySettings from "./MemorySettings.svelte";
@@ -39,8 +36,6 @@
   let draft = $state<AppSettings | null>(null);
   let selected = $state("");
   let editing = $state(false);
-  let models = $state<ModelOption[]>([]);
-  let model = $state("");
   let busy = $state(false);
 
   const tab = $derived(session.settingsTab);
@@ -62,26 +57,9 @@
     session.settingsTab = next;
   }
 
-  async function choose(id: string): Promise<void> {
+  function choose(id: string): void {
     selected = id;
     editing = true;
-    models = [];
-    model =
-      session.providers.find((p) => p.profile.id === id)?.profile
-        .default_model || "";
-    if (
-      session.providers.find((p) => p.profile.id === id)?.account?.plan_enabled
-    ) {
-      await session.perform(async () => {
-        const result = await session.request({
-          type: "list_provider_models",
-          provider_id: id,
-        });
-        if (result.type === "provider_models" && selected === id) {
-          models = result.models;
-        }
-      });
-    }
   }
 
   async function save(): Promise<void> {
@@ -124,27 +102,6 @@
       editing = false;
       draft = structuredClone($state.snapshot(session.settings));
     }
-    busy = false;
-  }
-
-  async function signOut(id: string): Promise<void> {
-    await session.perform(() =>
-      session.request({ type: "sign_out_account", provider_id: id }),
-    );
-  }
-
-  async function saveModel(): Promise<void> {
-    if (!item) return;
-    busy = true;
-    await session.perform(
-      () =>
-        session.request({
-          type: "upsert_provider",
-          ...item.profile,
-          default_model: model,
-        }),
-      "模型已保存",
-    );
     busy = false;
   }
 
@@ -282,18 +239,8 @@
               </div>
 
               <div class="setup-actions">
-                {#if session.enabledProtocols.includes("chat_gpt")}
-                <button
-                  type="button"
-                  class="chatgpt-cta"
-                  disabled={session.loginPending}
-                  onclick={() => session.login("chat_gpt")}
-                >
-                  <Sparkles size={15} />
-                  <span>Continue with ChatGPT</span>
-                </button>
-                {/if}
-                {#if session.enabledProtocols.some((protocol) => protocol !== "chat_gpt")}
+                <ChatGptConnection {session} mode="connect" />
+                {#if session.enabledProtocols.some((protocol) => protocol !== "chatgpt")}
                 <button
                   type="button"
                   onclick={() => {
@@ -307,35 +254,7 @@
                 {/if}
               </div>
 
-              {#if session.loginPending}
-                <div class="oauth-banner">
-                  <div>
-                    <strong>等待在浏览器中完成 ChatGPT 授权</strong>
-                    {#if !window.__POLARIS_BOOTSTRAP__}
-                      <p class="field-hint">
-                        请在运行 Polaris 服务的电脑上打开登录页完成回调。
-                      </p>
-                    {/if}
-                  </div>
-                  <div class="row-gap">
-                    <button
-                      type="button"
-                      class="sm primary"
-                      onclick={() => openExternal(session.loginUrl)}
-                    >
-                      打开登录页
-                      <ExternalLink size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      class="sm"
-                      onclick={() => session.cancelLogin()}
-                    >
-                      取消登录
-                    </button>
-                  </div>
-                </div>
-              {/if}
+              <ChatGptConnection {session} mode="pending" />
 
               <div class="provider-list">
                 {#each session.providers as p (p.profile.id)}
@@ -415,83 +334,8 @@
             </section>
 
             {#if editing}
-              {#if item?.profile.protocol === "chat_gpt"}
-                <section class="surface-card settings-card">
-                  <div class="row-between">
-                    <div>
-                      <h2>{item.profile.name}</h2>
-                      <p class="field-hint">
-                        {item.account?.email || "ChatGPT 订阅授权账号"}
-                      </p>
-                    </div>
-                    <div class="row-gap">
-                      <button
-                        type="button"
-                        class="sm"
-                        disabled={session.loginPending}
-                        onclick={() => session.login(item!.profile.protocol, item!.profile.id)}
-                      >
-                        {item.account?.plan_enabled
-                          ? "重新授权"
-                          : "登录并授权订阅"}
-                      </button>
-                      {#if item.account?.signed_in}
-                        <button
-                          type="button"
-                          class="sm"
-                          onclick={() => signOut(item!.profile.id)}
-                        >
-                          <LogOut size={13} />
-                          退出账号
-                        </button>
-                      {/if}
-                      <button
-                        type="button"
-                        class="sm ghost"
-                        onclick={() =>
-                          openExternal("https://chatgpt.com/settings/usage")}
-                      >
-                        用量与额度
-                        <ExternalLink size={13} />
-                      </button>
-                    </div>
-                  </div>
-
-                  {#if item.account?.plan_enabled}
-                    <div class="field">
-                      <label class="field-label" for="chatgpt-model">
-                        默认推理模型
-                      </label>
-                      <select id="chatgpt-model" bind:value={model}>
-                        {#if model && !models.some((m) => m.id === model)}
-                          <option value={model}>{model}</option>
-                        {/if}
-                        {#each models as m}
-                          <option value={m.id}>{m.name}</option>
-                        {/each}
-                      </select>
-                    </div>
-                    <div class="form-actions">
-                      <button
-                        type="button"
-                        class="sm"
-                        onclick={() => choose(item!.profile.id)}
-                      >
-                        <RefreshCw size={13} />
-                        刷新模型列表
-                      </button>
-                      <button
-                        type="button"
-                        class="primary sm"
-                        disabled={!model || busy}
-                        onclick={saveModel}
-                      >
-                        <Check size={13} />
-                        保存模型
-                      </button>
-                    </div>
-                  {/if}
-                </section>
+              {#if item?.profile.protocol === "chatgpt"}
+                <ChatGptConnection {session} {item} mode="edit" />
               {:else}
                 {#key selected}
                   <ApiProviderEditor
@@ -973,31 +817,8 @@
     gap: 10px;
   }
 
-  .chatgpt-cta {
-    background: var(--text-primary);
-    border-color: var(--text-primary);
-    color: var(--bg-canvas);
-    font-weight: 600;
-    padding: 9px 16px;
-  }
 
-  .chatgpt-cta:hover:not(:disabled) {
-    opacity: 0.9;
-    background: var(--text-primary);
-    border-color: var(--text-primary);
-  }
 
-  .oauth-banner {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-    padding: 13px 15px;
-    border-radius: var(--radius-md);
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
-  }
 
   .provider-list {
     display: flex;
@@ -1139,11 +960,6 @@
     font-size: 12.5px !important;
   }
 
-  .form-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-  }
 
   .error-recovery {
     border-color: color-mix(in srgb, var(--status-warn) 38%, transparent);

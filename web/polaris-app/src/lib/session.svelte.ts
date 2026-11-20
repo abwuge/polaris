@@ -33,7 +33,7 @@ export class Session {
   error = $state("");
   notice = $state("");
   profiles = $state<ConnectionProfile[]>([]);
-  enabledProtocols = $state<import("./protocol/generated/Protocol").Protocol[]>([]);
+  enabledProtocols = $state<string[]>([]);
   providers = $state<ProviderListItem[]>([]);
   settings = $state<AppSettings | null>(null);
   settingsError = $state("");
@@ -247,7 +247,7 @@ export class Session {
   async saveSettings(settings: AppSettings): Promise<void> {
     await this.request({ type: "save_settings", ...settings });
   }
-  async login(protocol: import("./protocol/generated/Protocol").Protocol, providerId: string | null = null): Promise<void> {
+  async login(protocol: string, providerId: string | null = null): Promise<void> {
     await this.perform(async () => {
       const result = await this.request({
         type: "begin_account_login",

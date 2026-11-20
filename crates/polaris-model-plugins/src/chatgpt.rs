@@ -654,7 +654,7 @@ mod tests {
     }
 }
 
-use polaris_core::{Protocol, ProviderProfile};
+use polaris_core::ProviderProfile;
 use polaris_runtime::llm::{
     models::{AccountLogin, ModelProvider},
     LlmClient,
@@ -664,8 +664,8 @@ pub struct ChatGptProvider(pub Arc<ChatGptAuth>);
 
 #[async_trait::async_trait]
 impl ModelProvider for ChatGptProvider {
-    fn protocols(&self) -> &[Protocol] {
-        &[Protocol::ChatGpt]
+    fn protocols(&self) -> &[&str] {
+        &["chatgpt"]
     }
 
     async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {
@@ -722,7 +722,7 @@ impl ModelProvider for ChatGptProvider {
             Ok(ProviderProfile {
                 id,
                 name: format!("ChatGPT · {} · {suffix}", account.email),
-                protocol: Protocol::ChatGpt,
+                protocol: "chatgpt".into(),
                 endpoint: RESOURCE.into(),
                 default_model,
             })

@@ -43,7 +43,6 @@ export * from "./MemorySnapshot";
 export * from "./MemoryUsage";
 export * from "./ModelOption";
 export * from "./ProgressView";
-export * from "./Protocol";
 export * from "./ProviderAccount";
 export * from "./ProviderListItem";
 export * from "./ProviderProfile";

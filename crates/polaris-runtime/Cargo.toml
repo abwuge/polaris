@@ -20,7 +20,6 @@ uuid.workspace = true
 chrono.workspace = true
 
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "chrono", "uuid"] }
-bollard = "0.17"
 notify = "6.1"
 git2 = { version = "0.19", default-features = false }
 regex = "1.10"

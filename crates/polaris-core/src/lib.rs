@@ -18,8 +18,8 @@ pub use decision::{Decision, DecisionId, DeviationLevel, InterventionLevel};
 pub use event::{AgentRole, Event, EventKind, EventSeq, RoleStatus, ToolCall};
 pub use goal::{DefinitionOfDone, Goal, GoalId};
 pub use settings::{
-    AppSettings, ContextSettings, ModelOption, Protocol, ProviderAccount, ProviderProfile,
-    RoleSettings, SandboxSettings,
+    AppSettings, ContextSettings, ModelOption, ProviderAccount, ProviderProfile, RoleSettings,
+    SandboxSettings,
 };
 pub use task::{TaskId, TaskState, TaskStatus};
 

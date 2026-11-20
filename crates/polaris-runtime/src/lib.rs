@@ -19,8 +19,8 @@ pub use orchestrator::{
 };
 pub use qa::{QaOutcome, QualityGate};
 pub use roles::{Assistant, DeviationAnalyzer, DeviationReport, TechDirector};
-pub use sandbox::{Sandbox, SandboxConfig, SandboxKind};
-pub use settings::{AppSettings, Protocol, ProviderProfile, RoleSettings, SandboxSettings};
+pub use sandbox::{Sandbox, SandboxConfig};
+pub use settings::{AppSettings, ProviderProfile, RoleSettings, SandboxSettings};
 pub use store::Store;
 pub use telemetry::{RuleConfig, Telemetry};
 mod context;

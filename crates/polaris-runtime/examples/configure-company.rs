@@ -1,7 +1,5 @@
 //! Configure the company's models. Read the API key from stdin.
-use polaris_runtime::settings::{
-    save_api_key, AppSettings, Protocol, ProviderProfile, RoleSettings,
-};
+use polaris_runtime::settings::{save_api_key, AppSettings, ProviderProfile, RoleSettings};
 use polaris_runtime::Store;
 use std::io::Read;
 
@@ -31,7 +29,7 @@ async fn main() -> anyhow::Result<()> {
     let profile = ProviderProfile {
         id: "company".into(),
         name: "多角色模型".into(),
-        protocol: Protocol::OpenAi,
+        protocol: "openai".into(),
         endpoint,
         default_model: high.clone(),
     };

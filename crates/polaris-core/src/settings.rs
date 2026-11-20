@@ -15,61 +15,6 @@ where
     Option::<T>::deserialize(deserializer)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum Protocol {
-    ChatGpt,
-    Anthropic,
-    OpenAi,
-    OpenAiCc,
-    Gemini,
-    Ollama,
-    Xai,
-    DeepSeek,
-}
-
-impl Protocol {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Protocol::ChatGpt => "chatgpt",
-            Protocol::Anthropic => "anthropic",
-            Protocol::OpenAi => "openai",
-            Protocol::OpenAiCc => "openai_cc",
-            Protocol::Gemini => "gemini",
-            Protocol::Ollama => "ollama",
-            Protocol::Xai => "xai",
-            Protocol::DeepSeek => "deepseek",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "chatgpt" => Protocol::ChatGpt,
-            "anthropic" => Protocol::Anthropic,
-            "openai" => Protocol::OpenAi,
-            "openai_cc" => Protocol::OpenAiCc,
-            "gemini" => Protocol::Gemini,
-            "ollama" => Protocol::Ollama,
-            "xai" => Protocol::Xai,
-            "deepseek" => Protocol::DeepSeek,
-            _ => return None,
-        })
-    }
-
-    pub fn all() -> &'static [Protocol] {
-        &[
-            Protocol::ChatGpt,
-            Protocol::Anthropic,
-            Protocol::OpenAi,
-            Protocol::OpenAiCc,
-            Protocol::Gemini,
-            Protocol::Ollama,
-            Protocol::Xai,
-            Protocol::DeepSeek,
-        ]
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ProviderAccount {
     pub email: String,
@@ -88,7 +33,7 @@ pub struct ModelOption {
 pub struct ProviderProfile {
     pub id: String,
     pub name: String,
-    pub protocol: Protocol,
+    pub protocol: String,
     pub endpoint: String,
     pub default_model: String,
 }
@@ -173,35 +118,6 @@ impl Default for AppSettings {
             default_max_revisions: None,
             sandbox: SandboxSettings::default(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Protocol;
-
-    #[test]
-    fn parses_openai_protocol_variants() {
-        assert_eq!(Protocol::parse("openai"), Some(Protocol::OpenAi));
-        assert_eq!(Protocol::parse("openai_cc"), Some(Protocol::OpenAiCc));
-    }
-
-    #[test]
-    fn lists_openai_responses_before_chat_completions() {
-        let protocols = Protocol::all();
-
-        let openai = protocols
-            .iter()
-            .position(|p| *p == Protocol::OpenAi)
-            .expect("openai protocol should be listed");
-        let openai_cc = protocols
-            .iter()
-            .position(|p| *p == Protocol::OpenAiCc)
-            .expect("openai_cc protocol should be listed");
-
-        assert!(openai < openai_cc);
-        assert_eq!(Protocol::OpenAi.as_str(), "openai");
-        assert_eq!(Protocol::OpenAiCc.as_str(), "openai_cc");
     }
 }
 

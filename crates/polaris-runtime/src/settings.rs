@@ -3,7 +3,7 @@
 //! Pure types live in `polaris_core::settings`. This module wires Store
 //! impls (SQLite) and per-provider credentials under the Polaris home.
 
-pub use polaris_core::{AppSettings, Protocol, ProviderProfile, RoleSettings, SandboxSettings};
+pub use polaris_core::{AppSettings, ProviderProfile, RoleSettings, SandboxSettings};
 
 use sqlx::Row;
 
@@ -80,8 +80,7 @@ impl Store {
             out.push(ProviderProfile {
                 id: r.get("id"),
                 name: r.get("name"),
-                protocol: Protocol::parse(&proto_str)
-                    .ok_or_else(|| StoreError::Invalid(format!("unknown protocol {proto_str}")))?,
+                protocol: proto_str,
                 endpoint: r.get("endpoint"),
                 default_model: r.get("default_model"),
             });
@@ -102,8 +101,7 @@ impl Store {
         Ok(Some(ProviderProfile {
             id: r.get("id"),
             name: r.get("name"),
-            protocol: Protocol::parse(&proto_str)
-                .ok_or_else(|| StoreError::Invalid(format!("unknown protocol {proto_str}")))?,
+            protocol: proto_str,
             endpoint: r.get("endpoint"),
             default_model: r.get("default_model"),
         }))
@@ -347,7 +345,7 @@ mod settings_tests {
             .put_provider(&ProviderProfile {
                 id: id.clone(),
                 name: "test".into(),
-                protocol: Protocol::OpenAi,
+                protocol: "openai".into(),
                 endpoint: "https://example.test/v1".into(),
                 default_model: "test".into(),
             })

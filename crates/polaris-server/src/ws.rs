@@ -12,7 +12,7 @@ use polaris_protocol::{
     Command, Frame, ProgressView, ProviderListItem, ServerEvent, TaskRow, TaskScopedEvent,
     PROTOCOL_VERSION,
 };
-use polaris_runtime::sandbox::{SandboxConfig, SandboxKind};
+use polaris_runtime::sandbox::SandboxConfig;
 use polaris_runtime::settings::{load_api_key, save_api_key};
 use polaris_runtime::telemetry::RuleConfig;
 use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
@@ -231,7 +231,7 @@ pub async fn handle_text_connection(
                             "账号连接方式不匹配"
                         );
                     }
-                    state.models.provider(protocol)?.begin(provider_id).await
+                    state.models.provider(&protocol)?.begin(provider_id).await
                 }
                 .await;
                 match begin {
@@ -249,7 +249,7 @@ pub async fn handle_text_connection(
                                 let mut profile = attempt.finish.await?;
                                 let id = profile.id.clone();
                                 if let Some(existing) = app.store.get_provider(&id).await? {
-                                    let plugin = app.models.provider(profile.protocol)?;
+                                    let plugin = app.models.provider(&profile.protocol)?;
                                     if !profile.default_model.is_empty()
                                         && plugin
                                             .models(&profile)
@@ -292,7 +292,7 @@ pub async fn handle_text_connection(
                     let profile = state.models.profile(&provider_id).await?;
                     state
                         .models
-                        .provider(profile.protocol)?
+                        .provider(&profile.protocol)?
                         .sign_out(&provider_id)
                         .await
                 }
@@ -315,7 +315,7 @@ pub async fn handle_text_connection(
                     let profile = state.models.profile(&provider_id).await?;
                     state
                         .models
-                        .provider(profile.protocol)?
+                        .provider(&profile.protocol)?
                         .models(&profile)
                         .await
                 }
@@ -590,7 +590,13 @@ pub async fn handle_text_connection(
                 }
                 Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
             },
-            Command::UpsertProvider(profile) => match state.store.put_provider(&profile).await {
+            Command::UpsertProvider(profile) => match async {
+                state.models.provider(&profile.protocol)?;
+                state.store.put_provider(&profile).await?;
+                Ok::<_, anyhow::Error>(())
+            }
+            .await
+            {
                 Ok(()) => {
                     let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
                     state.broadcast_global(ServerEvent::ProvidersChanged);
@@ -601,7 +607,7 @@ pub async fn handle_text_connection(
                 let result = async {
                     let profile = state.store.get_provider(&id).await?;
                     let confirmed =
-                        match profile.and_then(|p| state.models.provider(p.protocol).ok()) {
+                        match profile.and_then(|p| state.models.provider(&p.protocol).ok()) {
                             Some(plugin) => plugin.forget(&id).await?,
                             None => None,
                         };
@@ -694,7 +700,7 @@ async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
 async fn build_provider_list(state: &AppState) -> anyhow::Result<Vec<ProviderListItem>> {
     let mut result = Vec::new();
     for profile in state.store.list_providers().await? {
-        let Ok(plugin) = state.models.provider(profile.protocol) else {
+        let Ok(plugin) = state.models.provider(&profile.protocol) else {
             continue;
         };
         let account = plugin.account(&profile.id).await?;
@@ -769,14 +775,14 @@ async fn start_task(
     let quality_client = models.role(&settings.quality_gate, &primary).await?;
     let director_client = models.role(&settings.tech_director, &primary).await?;
 
-    let sandbox_kind = match settings.sandbox.kind.as_str() {
-        "docker" => SandboxKind::Docker {
-            image: settings.sandbox.docker_image.clone(),
-            network_allowlist: vec![],
-            memory_mb: settings.sandbox.docker_memory_mb,
-            cpus: settings.sandbox.docker_cpus,
-        },
-        _ => SandboxKind::Local,
+    let sandbox = match settings.sandbox.kind.as_str() {
+        "local" => SandboxConfig::local(workspace.clone()),
+        #[cfg(feature = "docker")]
+        "docker" => SandboxConfig::new(
+            workspace.clone(),
+            Arc::new(crate::docker::DockerRunner(settings.sandbox.clone())),
+        ),
+        _ => anyhow::bail!("当前服务未启用所选执行环境"),
     };
 
     let cfg = OrchestratorConfig {
@@ -791,10 +797,7 @@ async fn start_task(
         assistant: keeper_client,
         quality_gate: quality_client,
         tech_director: director_client,
-        sandbox: SandboxConfig {
-            workspace: workspace.clone(),
-            kind: sandbox_kind,
-        },
+        sandbox,
     };
 
     let orchestrator =
@@ -1115,7 +1118,7 @@ mod memory_protocol_tests {
             .put_provider(&polaris_core::ProviderProfile {
                 id: "api".into(),
                 name: "API".into(),
-                protocol: polaris_core::Protocol::Ollama,
+                protocol: "ollama".into(),
                 endpoint: "http://localhost:11434".into(),
                 default_model: "local".into(),
             })

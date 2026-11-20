@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use polaris_core::{
     AgentRole, AppSettings, Budget, BudgetUsage, Checkpoint, CheckpointId, Decision, DecisionId,
     DefinitionOfDone, DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId, InterventionLevel,
-    Protocol, ProviderProfile, RoleSettings, RoleStatus, SandboxSettings, TaskId, TaskState,
-    TaskStatus, ToolCall,
+    ProviderProfile, RoleSettings, RoleStatus, SandboxSettings, TaskId, TaskState, TaskStatus,
+    ToolCall,
 };
 use polaris_protocol::{
     AlertKind, ClientKind, Command, Frame, ProgressView, ProviderListItem, ServerEvent, TaskRow,
@@ -41,7 +41,6 @@ fn main() -> anyhow::Result<()> {
     export::<Goal>(&cfg)?;
     export::<GoalId>(&cfg)?;
     export::<InterventionLevel>(&cfg)?;
-    export::<Protocol>(&cfg)?;
     export::<ProviderProfile>(&cfg)?;
     export::<RoleSettings>(&cfg)?;
     export::<SandboxSettings>(&cfg)?;

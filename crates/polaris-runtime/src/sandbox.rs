@@ -1,14 +1,7 @@
-//! Sandbox abstraction.
-//!
-//! v0.1 supports two backends: `Local` (host-direct, for dev) and `Docker`
-//! (strong isolation; required for unattended use). Both expose the same
-//! interface — a workspace directory and a way to execute shell commands.
-//!
-//! The Docker variant is wired to the [`bollard`] client. Image / network
-//! whitelisting come from [`SandboxConfig`].
+//! Workspace command execution. The host supplies optional execution backends.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::{process::Stdio, sync::Arc};
 
 use tokio::process::Command;
 
@@ -16,37 +9,30 @@ use tokio::process::Command;
 pub enum SandboxError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("docker error: {0}")]
-    Docker(String),
     #[error("command failed (exit {code}): {stderr}")]
     Command { code: i32, stderr: String },
 }
 
 pub type Result<T> = std::result::Result<T, SandboxError>;
 
-#[derive(Debug, Clone)]
-pub enum SandboxKind {
-    Local,
-    Docker {
-        image: String,
-        network_allowlist: Vec<String>,
-        memory_mb: u64,
-        cpus: f32,
-    },
+#[async_trait::async_trait]
+pub trait CommandRunner: Send + Sync {
+    async fn run(&self, workspace: &Path, cmd: &str) -> Result<ExecOutput>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SandboxConfig {
     pub workspace: PathBuf,
-    pub kind: SandboxKind,
+    runner: Arc<dyn CommandRunner>,
 }
 
 impl SandboxConfig {
+    pub fn new(workspace: PathBuf, runner: Arc<dyn CommandRunner>) -> Self {
+        Self { workspace, runner }
+    }
+
     pub fn local(workspace: impl Into<PathBuf>) -> Self {
-        Self {
-            workspace: workspace.into(),
-            kind: SandboxKind::Local,
-        }
+        Self::new(workspace.into(), Arc::new(LocalShell))
     }
 }
 
@@ -73,53 +59,20 @@ impl Sandbox {
     /// Execute `cmd` with stdin/stdout/stderr captured. Times out at the
     /// caller's discretion via tokio::time::timeout if needed.
     pub async fn exec_shell(&self, cmd: &str) -> Result<ExecOutput> {
-        match &self.config.kind {
-            SandboxKind::Local => self.exec_local(cmd).await,
-            SandboxKind::Docker { image, .. } => self.exec_docker(cmd, image).await,
-        }
+        self.config.runner.run(&self.config.workspace, cmd).await
     }
+}
 
-    async fn exec_local(&self, cmd: &str) -> Result<ExecOutput> {
+struct LocalShell;
+
+#[async_trait::async_trait]
+impl CommandRunner for LocalShell {
+    async fn run(&self, workspace: &Path, cmd: &str) -> Result<ExecOutput> {
         let out = Command::new("sh")
             .kill_on_drop(true)
             .arg("-c")
             .arg(cmd)
-            .current_dir(&self.config.workspace)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
-        Ok(ExecOutput {
-            exit_code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
-    }
-
-    /// Docker exec via `docker run --rm` (one-shot per command). Heavier than
-    /// a long-lived container but simpler and good enough for v0.1.
-    async fn exec_docker(&self, cmd: &str, image: &str) -> Result<ExecOutput> {
-        // We rely on the `docker` CLI being on PATH; switching to bollard's
-        // bidirectional API is straightforward when we move to a long-lived
-        // container in v0.2.
-        let mount = format!("{}:/work", self.config.workspace.display());
-        let out = Command::new("docker")
-            .kill_on_drop(true)
-            .args([
-                "run",
-                "--rm",
-                "-w",
-                "/work",
-                "-v",
-                &mount,
-                "--network",
-                "none",
-                image,
-                "sh",
-                "-c",
-                cmd,
-            ])
+            .current_dir(workspace)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

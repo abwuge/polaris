@@ -14,13 +14,13 @@ use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::Client;
 use genai::{ModelIden, ServiceTarget};
 
-use polaris_runtime::settings::{load_api_key, Protocol, ProviderProfile};
+use polaris_runtime::settings::{load_api_key, ProviderProfile};
 
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUsage};
 
 pub struct GenaiClient {
     inner: Client,
-    protocol: Protocol,
+    protocol: String,
     endpoint: String,
     key: String,
     http: reqwest::Client,
@@ -51,7 +51,7 @@ impl GenaiClient {
             Some(e)
         };
 
-        let adapter = adapter_for(profile.protocol)?;
+        let adapter = adapter_for(&profile.protocol)?;
 
         let resolver_owned_endpoint = endpoint_owned.clone();
         let resolver_key = key.clone();
@@ -81,7 +81,7 @@ impl GenaiClient {
 
         Ok(Self {
             inner: client,
-            protocol: profile.protocol,
+            protocol: profile.protocol.clone(),
             endpoint: endpoint_owned.unwrap_or_else(|| "https://api.openai.com/v1/".into()),
             key,
             http: reqwest::Client::new(),
@@ -89,27 +89,23 @@ impl GenaiClient {
     }
 }
 
-pub(crate) fn adapter_for(p: Protocol) -> Result<AdapterKind, LlmError> {
+pub(crate) fn adapter_for(p: &str) -> Result<AdapterKind, LlmError> {
     Ok(match p {
-        Protocol::ChatGpt => {
-            return Err(LlmError::Provider(
-                "ChatGPT requires the OAuth client".into(),
-            ))
-        }
-        Protocol::Anthropic => AdapterKind::Anthropic,
-        Protocol::OpenAi => AdapterKind::OpenAIResp,
-        Protocol::OpenAiCc => AdapterKind::OpenAI,
-        Protocol::Gemini => AdapterKind::Gemini,
-        Protocol::Ollama => AdapterKind::Ollama,
-        Protocol::Xai => AdapterKind::Xai,
-        Protocol::DeepSeek => AdapterKind::DeepSeek,
+        "anthropic" => AdapterKind::Anthropic,
+        "openai" => AdapterKind::OpenAIResp,
+        "openai_cc" => AdapterKind::OpenAI,
+        "gemini" => AdapterKind::Gemini,
+        "ollama" => AdapterKind::Ollama,
+        "xai" => AdapterKind::Xai,
+        "deepseek" => AdapterKind::DeepSeek,
+        _ => return Err(LlmError::Provider("不支持此 API 连接方式".into())),
     })
 }
 
 #[async_trait]
 impl LlmClient for GenaiClient {
     async fn compact(&self, request: LlmRequest) -> Result<super::CompactResponse, LlmError> {
-        if self.protocol != Protocol::OpenAi {
+        if self.protocol != "openai" {
             return Err(LlmError::Provider(
                 "GPT 远程压缩需要 OpenAI Responses 协议；请修改模型设置".into(),
             ));
@@ -120,7 +116,7 @@ impl LlmClient for GenaiClient {
         let raw_input = if request.context_items.is_empty() {
             None
         } else {
-            if self.protocol != Protocol::OpenAi {
+            if self.protocol != "openai" {
                 return Err(LlmError::Provider(
                     "加密压缩上下文需要 Responses 协议".into(),
                 ));
@@ -282,7 +278,6 @@ fn http_error(status: u16) -> String {
 mod tests {
     use super::adapter_for;
     use genai::adapter::AdapterKind;
-    use polaris_runtime::settings::Protocol;
 
     #[test]
     fn context_rejection_is_distinct_from_rate_and_auth_errors_and_does_not_expose_body() {
@@ -318,18 +313,12 @@ mod tests {
 
     #[test]
     fn openai_protocol_uses_responses_api() {
-        assert_eq!(
-            adapter_for(Protocol::OpenAi).unwrap(),
-            AdapterKind::OpenAIResp
-        );
+        assert_eq!(adapter_for("openai").unwrap(), AdapterKind::OpenAIResp);
     }
 
     #[test]
     fn openai_cc_protocol_uses_chat_completions() {
-        assert_eq!(
-            adapter_for(Protocol::OpenAiCc).unwrap(),
-            AdapterKind::OpenAI
-        );
+        assert_eq!(adapter_for("openai_cc").unwrap(), AdapterKind::OpenAI);
     }
 }
 
@@ -337,15 +326,15 @@ pub struct ApiProvider;
 
 #[async_trait]
 impl polaris_runtime::llm::models::ModelProvider for ApiProvider {
-    fn protocols(&self) -> &[Protocol] {
+    fn protocols(&self) -> &[&str] {
         &[
-            Protocol::OpenAi,
-            Protocol::OpenAiCc,
-            Protocol::Anthropic,
-            Protocol::Gemini,
-            Protocol::Ollama,
-            Protocol::Xai,
-            Protocol::DeepSeek,
+            "openai",
+            "openai_cc",
+            "anthropic",
+            "gemini",
+            "ollama",
+            "xai",
+            "deepseek",
         ]
     }
 

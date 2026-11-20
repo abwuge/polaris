@@ -3,8 +3,7 @@
   import type {
     ProviderListItem,
     ProviderProfile,
-    Protocol,
-  } from "../lib/protocol/generated";
+    } from "../lib/protocol/generated";
   import { protocolLabel } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
 
@@ -21,7 +20,7 @@
   let name = $state("API");
   let endpoint = $state("https://api.openai.com/v1");
   let model = $state("");
-  let protocol = $state<Protocol>("open_ai");
+  let protocol = $state<string>("openai");
   let key = $state("");
   let busy = $state(false);
   let initialized = false;
@@ -38,14 +37,14 @@
     }
   });
 
-  const protocols: Protocol[] = [
-    "open_ai",
-    "open_ai_cc",
+  const protocols: string[] = [
+    "openai",
+    "openai_cc",
     "anthropic",
     "gemini",
     "ollama",
     "xai",
-    "deep_seek",
+    "deepseek",
   ];
 
   async function save(): Promise<void> {

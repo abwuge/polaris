@@ -90,14 +90,14 @@ export function protocolLabel(protocol: string): string {
   return (
     (
       {
-        chat_gpt: "ChatGPT",
+        chatgpt: "ChatGPT",
         anthropic: "Anthropic",
-        open_ai: "OpenAI Responses",
-        open_ai_cc: "OpenAI Chat Completions",
+        openai: "OpenAI Responses",
+        openai_cc: "OpenAI Chat Completions",
         gemini: "Gemini",
         ollama: "Ollama",
         xai: "xAI",
-        deep_seek: "DeepSeek",
+        deepseek: "DeepSeek",
       } as Record<string, string>
     )[protocol] ?? protocol
   );

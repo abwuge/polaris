@@ -7,3 +7,6 @@ pub mod app;
 pub mod paths;
 pub mod runtime_pool;
 pub mod ws;
+
+#[cfg(feature = "docker")]
+mod docker;
