@@ -43,6 +43,7 @@ export class Session {
   settingsTab = $state<SettingsTab>("models");
   connection = $state<"idle" | "connecting" | "connected" | "failed">("idle");
   connectionName = $state("");
+  connectionProfileId = $state("");
   detail = $state("");
   error = $state("");
   notice = $state("");
@@ -110,6 +111,7 @@ export class Session {
     this.memory = null;
     this.connection = "connecting";
     this.connectionName = profile.label;
+    this.connectionProfileId = profile.id;
     this.error = "";
     try {
       const client = await PolarisClient.connect({

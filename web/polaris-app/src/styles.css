@@ -1161,3 +1161,56 @@ dialog.modal::backdrop {
     animation: none !important;
   }
 }
+
+.task-control {
+  position: relative;
+  min-width: 0;
+}
+
+.task-control-trigger {
+  gap: 6px;
+  max-width: 100%;
+  padding: 5px 9px;
+  font-size: 12px;
+  border-radius: var(--radius-pill);
+}
+
+.task-control-trigger span,
+.task-control-option span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-control-popup {
+  position: absolute;
+  z-index: 4;
+  top: calc(100% + 7px);
+  left: 0;
+  min-width: max(220px, 100%);
+  max-width: min(360px, 76vw);
+  max-height: 260px;
+  overflow: auto;
+  padding: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+
+.task-control-option {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border-color: transparent;
+  font-size: 13px;
+}
+
+.task-control-group {
+  padding: 6px 9px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}

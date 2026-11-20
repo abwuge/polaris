@@ -1,11 +1,9 @@
 <script lang="ts">
   import {
     Play,
-    FolderOpen,
     ArrowUpRight,
     CheckSquare,
     Terminal,
-    ChevronDown,
     SlidersHorizontal,
     Sparkles,
     AlertTriangle,
@@ -13,30 +11,31 @@
     LoaderCircle,
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
-  import PrimaryModel from "./PrimaryModel.svelte";
+  import TaskModelMenu from "./TaskModelMenu.svelte";
+  import WorkspacePicker from "./WorkspacePicker.svelte";
   import TaskWorkspace from "./TaskWorkspace.svelte";
 
   let { session }: { session: Session } = $props();
 
   let goal = $state("");
   let workspace = $state("");
+  let workspaceProfile = $state("");
   let criteria = $state("");
   let checks = $state("");
   let useMemory = $state(true);
   let showOptions = $state(false);
-  let showModels = $state(false);
+  let changingModel = $state(false);
   let busy = $state(false);
-
-  const assistantModel = $derived(session.primaryProvider?.profile.default_model || "");
 
   const criteriaLines = $derived(lines(criteria));
   const checkLines = $derived(lines(checks));
   const resolvedWorkspace = $derived(
-    workspace.trim() || session.settings?.default_workspace || "",
+    (workspaceProfile === session.connectionProfileId && workspace) ||
+      session.tasks[0]?.workspace || session.settings?.default_workspace || "",
   );
 
   const canStart = $derived(
-    session.ready && Boolean(goal.trim()) && Boolean(resolvedWorkspace) && !busy && !showModels,
+    session.ready && Boolean(goal.trim()) && Boolean(resolvedWorkspace) && !busy && !changingModel,
   );
 
   function lines(value: string): string[] {
@@ -78,6 +77,10 @@
     <div class="launchpad-glow" aria-hidden="true"></div>
 
     <div class="launchpad-inner">
+      <header class="launchpad-hero">
+        <img class="hero-emblem" src="./polaris-icon.png" alt="" />
+        <h1>新建任务</h1>
+      </header>
       {#if !session.connected}
         <section class="setup-callout">
           <div class="setup-callout-icon">
@@ -169,18 +172,6 @@
           ></textarea>
         </div>
 
-        <div class="composer-workspace">
-          <span class="workspace-icon"><FolderOpen size={15} /></span>
-          <input
-            class="workspace-input"
-            aria-label="工作目录"
-            bind:value={workspace}
-            placeholder={session.settings?.default_workspace ||
-              "工作目录"}
-          />
-
-        </div>
-
         {#if showOptions}
           <div class="composer-drawers">
             <div class="field">
@@ -221,15 +212,13 @@
 
         <div class="composer-footer">
           <div class="composer-meta">
-            {#if assistantModel}
-              <button type="button" class="model-pill" aria-expanded={showModels}
-                aria-label={`切换主模型，当前 ${assistantModel}`}
-                onclick={() => { showModels = !showModels; }}>
-                <Sparkles size={12} />
-                <span>{assistantModel}</span>
-                <ChevronDown size={12} />
-              </button>
+            {#if session.primaryProvider?.profile.default_model}
+              <TaskModelMenu {session} bind:busy={changingModel} />
             {/if}
+            <WorkspacePicker {session} current={resolvedWorkspace} onChoose={(path) => {
+              workspaceProfile = session.connectionProfileId;
+              workspace = path;
+            }} />
             <button type="button" class="composer-more ghost" aria-expanded={showOptions}
               onclick={() => { showOptions = !showOptions; }}>
               <SlidersHorizontal size={13} />
@@ -247,9 +236,7 @@
         </div>
       </form>
 
-      {#if showModels}
-        <PrimaryModel {session} compact onSaved={() => { showModels = false; }} />
-      {/if}
+
     </div>
   </div>
 {/if}
@@ -296,6 +283,24 @@
 
 
 
+
+  .launchpad-hero {
+    display: grid;
+    justify-items: center;
+    gap: 12px;
+  }
+
+  .hero-emblem {
+    width: 48px;
+    height: 48px;
+    border-radius: 14px;
+    box-shadow: 0 8px 26px #0004, 0 0 28px var(--accent-glow);
+  }
+
+  .launchpad-hero h1 {
+    font-size: 26px;
+    font-weight: 680;
+  }
 
   /* Setup Callout */
   .setup-callout {
@@ -354,7 +359,6 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-xl);
     box-shadow: var(--shadow-md);
-    overflow: hidden;
     display: flex;
     flex-direction: column;
     transition: border-color 0.2s ease, box-shadow 0.2s ease;
@@ -381,38 +385,6 @@
     min-height: 112px;
     resize: none;
   }
-
-  .composer-workspace {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: 4px 16px 12px;
-    padding: 7px 12px;
-    border-radius: 10px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .composer-workspace:focus-within {
-    border-color: var(--accent-border);
-  }
-
-  .workspace-icon {
-    color: var(--text-muted);
-    display: flex;
-    flex-shrink: 0;
-  }
-
-  .workspace-input {
-    border: 0 !important;
-    background: transparent !important;
-    box-shadow: none !important;
-    padding: 0 !important;
-    font-family: var(--font-mono);
-    font-size: 12.5px;
-    color: var(--text-primary);
-  }
-
 
   .composer-more {
     font-size: 12px;
@@ -445,6 +417,7 @@
   }
 
   .composer-footer {
+    border-radius: 0 0 var(--radius-xl) var(--radius-xl);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -462,22 +435,6 @@
     gap: 10px;
     min-width: 0;
   }
-
-  .model-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 12px;
-    font-family: var(--font-mono);
-    color: var(--text-secondary);
-    padding: 3px 9px;
-    border-radius: var(--radius-pill);
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-  }
-
-
-
 
   .composer-submit {
     display: flex;

@@ -2,7 +2,7 @@
   import { Check, ChevronDown } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
 
-  let { session, onSaved, compact = false }: { session: Session; onSaved: (id: string) => void; compact?: boolean } = $props();
+  let { session, onSaved }: { session: Session; onSaved: (id: string) => void } = $props();
 
   const connections = $derived(session.providers.filter((provider) => provider.ready));
   let selectedId = $state("");
@@ -23,15 +23,15 @@
     model = connection?.profile.default_model ?? "";
   });
 
-  async function save(selectedModel = model): Promise<void> {
-    if (!connection?.ready || !selectedModel.trim() || busy) return;
+  async function save(): Promise<void> {
+    if (!connection?.ready || !model.trim() || busy) return;
     const providerId = connection.profile.id;
     busy = true;
     const ok = await session.perform(
       () => session.request({
-        type: "set_primary_model", provider_id: providerId, model: selectedModel.trim(),
+        type: "set_primary_model", provider_id: providerId, model: model.trim(),
       }),
-      compact ? "" : "主模型已保存",
+      "主模型已保存",
     );
     if (ok) onSaved(providerId);
     busy = false;
@@ -39,7 +39,7 @@
 </script>
 
 <section class="surface-card settings-card">
-  {#if !compact}<h2>主模型</h2>{/if}
+  <h2>主模型</h2>
 
   <div class="field-grid">
     {#if connections.length > 1}
@@ -58,9 +58,8 @@
     {/if}
     {#if models.length || loading}
       <div class="field">
-        {#if !compact}<label for="primary-model">模型</label>{/if}
+        <label for="primary-model">模型</label>
         <select id="primary-model" aria-label="主模型" bind:value={model}
-          onchange={(event) => { if (compact) void save(event.currentTarget.value); }}
           disabled={loading || busy}>
           {#if !model}<option value="" disabled>选择模型</option>{/if}
           {#if loading}<option value={model}>正在读取模型…</option>{/if}
@@ -74,7 +73,7 @@
       </div>
     {/if}
   </div>
-  {#if connection?.account == null && !loading && (!compact || !models.length)}
+  {#if connection?.account == null && !loading}
     <details class="disclosure" open={!models.length}>
       <summary>手动填写模型 <ChevronDown size={14} /></summary>
       <div class="field disclosure-body">
@@ -95,7 +94,7 @@
     </div>
   {/if}
 
-  {#if !compact && (notes?.capabilities || notes?.cost_hint)}
+  {#if notes?.capabilities || notes?.cost_hint}
     <details class="disclosure">
       <summary>模型能力与成本 <ChevronDown size={14} /></summary>
       <div class="disclosure-body">
@@ -105,13 +104,11 @@
     </details>
   {/if}
 
-  {#if !compact || (!loading && (!models.length || connection?.profile.id !== session.primaryProvider?.profile.id))}
   <div class="row-gap">
     <button type="button" class="primary" onclick={() => save()} disabled={!connection?.ready || !model.trim() || busy || loading}>
       <Check size={14} /> 设为主模型
     </button>
   </div>
-  {/if}
 </section>
 
 <style>

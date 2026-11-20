@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, StartCause, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoop};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::WindowBuilder;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -16,6 +16,13 @@ use wry::WebViewBuilder;
 
 static WEB_ASSETS: include_dir::Dir<'_> =
     include_dir::include_dir!("$CARGO_MANIFEST_DIR/../polaris-web/web");
+
+enum DesktopEvent {
+    #[cfg(target_os = "macos")]
+    PickWorkspace(String),
+    #[cfg(target_os = "macos")]
+    WorkspacePicked(Option<String>),
+}
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -28,7 +35,11 @@ fn main() -> Result<()> {
     let server = ensure_server()?;
     let profile = desktop_profile_script(&server);
 
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    let event_proxy = event_loop.create_proxy();
+    #[cfg(target_os = "macos")]
+    let ipc_proxy = event_proxy.clone();
     let window = WindowBuilder::new()
         .with_title("Polaris")
         .with_inner_size(LogicalSize::new(1280.0, 860.0))
@@ -39,7 +50,12 @@ fn main() -> Result<()> {
     let builder = WebViewBuilder::new()
         .with_initialization_script(profile)
         .with_custom_protocol("polaris".into(), |_id, request| asset_response(request))
-        .with_ipc_handler(|request| {
+        .with_ipc_handler(move |request| {
+            #[cfg(target_os = "macos")]
+            if let Ok(WorkspaceRequest { workspace }) = serde_json::from_str(request.body()) {
+                let _ = ipc_proxy.send_event(DesktopEvent::PickWorkspace(workspace));
+                return;
+            }
             if let Ok(url) = serde_json::from_str::<String>(request.body()) {
                 if url.starts_with("https://auth.openai.com/")
                     || url.starts_with("https://chatgpt.com/settings/")
@@ -76,6 +92,17 @@ fn main() -> Result<()> {
         let _keep_alive = (&window, &webview);
         *control_flow = ControlFlow::Wait;
         match event {
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::PickWorkspace(current)) => {
+                pick_workspace(&window, &current, event_proxy.clone());
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::WorkspacePicked(chosen)) => {
+                let path = serde_json::to_string(&chosen).expect("serialize folder path");
+                let _ = webview.evaluate_script(&format!(
+                    "window.dispatchEvent(new CustomEvent('polaris-workspace', {{detail: {path}}}));"
+                ));
+            }
             Event::NewEvents(StartCause::Init) => info!("desktop event loop started"),
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -135,7 +162,65 @@ fn desktop_profile_script(server: &ServerJson) -> String {
         "ws": format!("ws://{}:{}/ws", server.host, server.port),
         "transport": "websocket",
     });
-    format!("window.__POLARIS_BOOTSTRAP__ = {profile}; window.__POLARIS_OPEN_EXTERNAL__ = url => window.ipc.postMessage(JSON.stringify(url));")
+    let script = format!("window.__POLARIS_BOOTSTRAP__ = {profile}; window.__POLARIS_OPEN_EXTERNAL__ = url => window.ipc.postMessage(JSON.stringify(url));");
+    if cfg!(target_os = "macos") {
+        script
+            + r#"
+            window.__POLARIS_PICK_WORKSPACE__ = workspace => new Promise(resolve => {
+                window.addEventListener('polaris-workspace', event => resolve(event.detail), { once: true });
+                window.ipc.postMessage(JSON.stringify({ workspace }));
+            });
+        "#
+    } else {
+        script
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
+struct WorkspaceRequest {
+    workspace: String,
+}
+
+#[cfg(target_os = "macos")]
+fn pick_workspace(
+    window: &tao::window::Window,
+    current: &str,
+    events: tao::event_loop::EventLoopProxy<DesktopEvent>,
+) {
+    use block2::RcBlock;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel, NSWindow};
+    use objc2_foundation::{NSString, NSURL};
+    use tao::platform::macos::WindowExtMacOS;
+
+    let panel = NSOpenPanel::openPanel(MainThreadMarker::new().expect("desktop event thread"));
+    panel.setCanChooseDirectories(true);
+    panel.setCanChooseFiles(false);
+    panel.setAllowsMultipleSelection(false);
+    panel.setCanCreateDirectories(true);
+    panel.setPrompt(Some(&NSString::from_str("选择")));
+    if Path::new(current).is_dir() {
+        let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(current), true);
+        panel.setDirectoryURL(Some(&url));
+    }
+    // Tao owns this NSWindow for the duration of the event loop.
+    let parent = unsafe { &*window.ns_window().cast::<NSWindow>() };
+    let selection = panel.clone();
+    panel.beginSheetModalForWindow_completionHandler(
+        parent,
+        &RcBlock::new(move |result: NSModalResponse| {
+            let chosen = if result == NSModalResponseOK {
+                selection
+                    .URL()
+                    .and_then(|url| url.path())
+                    .map(|path| path.to_string())
+            } else {
+                None
+            };
+            let _ = events.send_event(DesktopEvent::WorkspacePicked(chosen));
+        }),
+    );
 }
 
 fn open_browser(url: &str) -> Result<()> {

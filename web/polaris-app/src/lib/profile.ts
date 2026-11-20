@@ -17,6 +17,7 @@ declare global {
   interface Window {
     __POLARIS_BOOTSTRAP__?: unknown;
     __POLARIS_OPEN_EXTERNAL__?: (url: string) => void;
+    __POLARIS_PICK_WORKSPACE__?: (current: string) => Promise<string | null>;
   }
 }
 
