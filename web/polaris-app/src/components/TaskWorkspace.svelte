@@ -256,7 +256,11 @@
             {session}
             role={selectedAgent}
             title={activeTitle}
+            initialMessage={activeChannel === "all" ? session.goal : ""}
             result={activeChannel === "all" && !deliveredMessage ? result : ""}
+            failure={activeChannel === "all" && session.status === "failed"
+              ? assistant?.result || "任务未能完成"
+              : ""}
             messages={activeMessages}
           />
         {/key}

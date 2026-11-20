@@ -33,13 +33,17 @@
     messages,
     title,
     role = null,
+    initialMessage = "",
     result = "",
+    failure = "",
   }: {
     session: Session;
     messages: ChatMessage[];
     title: string;
     role?: AgentId | null;
+    initialMessage?: string;
     result?: string;
+    failure?: string;
   } = $props();
 
   const agentNode = $derived<AgentNode | null>(
@@ -93,8 +97,10 @@
   );
 
   $effect(() => {
+    initialMessage;
     messages.length;
     result;
+    failure;
     if (follow) {
       void tick().then(() => {
         if (viewport) viewport.scrollTop = viewport.scrollHeight;
@@ -294,6 +300,13 @@
           viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 90;
       }}
     >
+      {#if initialMessage}
+        <article class="msg from-user">
+          <div class="msg-header"><strong class="msg-sender">你</strong></div>
+          <div class="msg-bubble"><p class="msg-text">{initialMessage}</p></div>
+        </article>
+      {/if}
+
       {#each messages as message (message.id)}
         {@const isUser = message.sender.type === "user"}
         {@const senderRole =
@@ -406,6 +419,10 @@
           <div class="msg-header"><strong class="msg-sender">助理</strong></div>
           <div class="msg-bubble"><Markdown text={result} /></div>
         </article>
+      {/if}
+
+      {#if failure}
+        <p class="task-failure" role="status"><AlertCircle size={14} />{failure}</p>
       {/if}
 
       {#if failed}
@@ -726,6 +743,15 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
+  }
+
+  .task-failure {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    color: var(--status-danger);
+    font-size: 13px;
+    overflow-wrap: anywhere;
   }
 
   .chat-stream {
