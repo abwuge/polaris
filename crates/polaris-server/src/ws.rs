@@ -78,6 +78,7 @@ pub async fn handle_text_connection(
 ) {
     let conn_started = Instant::now();
 
+    let mut catalog_requests = tokio::task::JoinSet::new();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(Option<u64>, ServerEvent)>();
     let server_seq = Arc::new(AtomicU64::new(0));
 
@@ -314,23 +315,28 @@ pub async fn handle_text_connection(
                 }
             }
             Command::ListProviderModels { provider_id } => {
-                let result = async {
-                    let profile = state.models.profile(&provider_id).await?;
-                    state.models.model_options(&profile).await
-                }
-                .await;
-                match result {
-                    Ok(models) => {
-                        let _ = out_tx.send((
-                            Some(correlation),
-                            ServerEvent::ProviderModels {
-                                provider_id,
-                                models,
-                            },
-                        ));
+                while catalog_requests.try_join_next().is_some() {}
+                let models_service = state.models.clone();
+                let out_tx = out_tx.clone();
+                catalog_requests.spawn(async move {
+                    let result = async {
+                        let profile = models_service.profile(&provider_id).await?;
+                        models_service.model_options(&profile).await
                     }
-                    Err(e) => send_err(&out_tx, correlation, &e.to_string()),
-                }
+                    .await;
+                    match result {
+                        Ok(models) => {
+                            let _ = out_tx.send((
+                                Some(correlation),
+                                ServerEvent::ProviderModels {
+                                    provider_id,
+                                    models,
+                                },
+                            ));
+                        }
+                        Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                    }
+                });
             }
             Command::SetPrimaryModel { provider_id, model } => {
                 let result = async {
@@ -679,6 +685,7 @@ pub async fn handle_text_connection(
     if let Some(g) = global_pump {
         g.abort();
     }
+    catalog_requests.shutdown().await;
     drop(out_tx);
     let _ = writer.await;
     info!(

@@ -10,11 +10,24 @@ import type {
   Event,
   MemorySnapshot,
   ModelAssignment,
+  ModelOption,
   ProgressView,
   ProviderListItem,
   ServerEvent,
   TaskRow,
 } from "./protocol/generated";
+
+type ModelCatalog = {
+  key: string;
+  revision: number;
+  status: "loading" | "ready" | "failed";
+  models: ModelOption[];
+};
+
+function catalogKey(provider: ProviderListItem): string {
+  const { protocol, endpoint } = provider.profile;
+  return JSON.stringify([protocol, endpoint, provider.has_key]);
+}
 
 export type View = "tasks" | "memory" | "settings";
 export type SettingsTab =
@@ -37,6 +50,7 @@ export class Session {
   executionBackends = $state<string[]>([]);
   enabledProtocols = $state<string[]>([]);
   providers = $state<ProviderListItem[]>([]);
+  modelCatalogs = $state<Record<string, ModelCatalog>>({});
   settings = $state<AppSettings | null>(null);
   settingsError = $state("");
   tasks = $state<TaskRow[]>([]);
@@ -61,6 +75,7 @@ export class Session {
   loginUrl = $state("");
   client: PolarisClient | null = null;
   #generation = 0;
+  #catalogRevision = 0;
   #memoryId: string | null = null;
   get connected(): boolean {
     return this.connection === "connected";
@@ -87,6 +102,7 @@ export class Session {
     this.settings = null;
     this.settingsError = "";
     this.providers = [];
+    this.modelCatalogs = {};
     this.executionBackends = [];
     this.enabledProtocols = [];
     this.tasks = [];
@@ -155,7 +171,31 @@ export class Session {
       command.type === "delete_provider"
         ? 125_000
         : 15_000;
-    return this.client.request(command, timeout);
+    const result = await this.client.request(command, timeout);
+    if (command.type === "set_api_key") {
+      delete this.modelCatalogs[command.provider_id];
+      this.send({ type: "list_providers" });
+    }
+    return result;
+  }
+  async refreshModelCatalog(provider: ProviderListItem): Promise<void> {
+    const { id } = provider.profile;
+    const key = catalogKey(provider);
+    if (this.modelCatalogs[id]?.key === key && this.modelCatalogs[id].status === "loading") return;
+    const generation = this.#generation;
+    const revision = ++this.#catalogRevision;
+    this.modelCatalogs[id] = { key, revision, status: "loading", models: [] };
+    try {
+      const response = await this.request({ type: "list_provider_models", provider_id: id });
+      if (generation === this.#generation && this.modelCatalogs[id]?.revision === revision &&
+          response.type === "provider_models") {
+        this.modelCatalogs[id] = { key, revision, status: "ready", models: response.models };
+      }
+    } catch {
+      if (generation === this.#generation && this.modelCatalogs[id]?.revision === revision) {
+        this.modelCatalogs[id] = { key, revision, status: "failed", models: [] };
+      }
+    }
   }
   fail(error: unknown): void {
     this.error = connectionDetailLabel(
@@ -265,6 +305,16 @@ export class Session {
         break;
       case "provider_list":
         this.providers = event.providers;
+        const connected = event.providers.filter((provider) => provider.ready);
+        for (const id of Object.keys(this.modelCatalogs)) {
+          if (!connected.some((provider) => provider.profile.id === id)) delete this.modelCatalogs[id];
+        }
+        for (const provider of connected) {
+          const { id } = provider.profile;
+          if (this.modelCatalogs[id]?.key !== catalogKey(provider)) {
+            void this.refreshModelCatalog(provider);
+          }
+        }
         this.enabledProtocols = event.protocols;
         this.loginPending = Boolean(event.pending_login_url);
         this.loginUrl = event.pending_login_url ?? "";
@@ -343,7 +393,10 @@ export class Session {
         this.loginPending = false;
         this.loginUrl = "";
         if (event.error) this.fail(event.error);
-        else this.notice = "ChatGPT 已连接";
+        else if (event.provider_id) {
+          delete this.modelCatalogs[event.provider_id];
+          this.send({ type: "list_providers" });
+        }
         break;
       case "account_signed_out":
         this.notice = event.revocation_confirmed

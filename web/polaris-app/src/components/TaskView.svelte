@@ -78,13 +78,6 @@
     <div class="launchpad-glow" aria-hidden="true"></div>
 
     <div class="launchpad-inner">
-      <header class="launchpad-hero">
-        <div class="hero-emblem">
-          <img src="./polaris-icon.png" alt="" />
-        </div>
-        <h1>新建任务</h1>
-      </header>
-
       {#if !session.connected}
         <section class="setup-callout">
           <div class="setup-callout-icon">
@@ -97,12 +90,10 @@
           <div class="setup-callout-body">
             <strong>
               {session.connection === "connecting"
-                ? "正在连接 Polaris 服务…"
+                ? "正在连接…"
                 : "尚未连接到工作环境"}
             </strong>
-            <span>
-              {session.detail || "前往连接设置配置本机或远程 Polaris 服务地址与令牌。"}
-            </span>
+
           </div>
           <button
             class="primary sm"
@@ -119,7 +110,6 @@
           </div>
           <div class="setup-callout-body">
             <strong>设置无法载入</strong>
-            <span>可在设置中恢复默认配置，已有 API 凭据与任务历史会保留。</span>
           </div>
           <button
             class="primary sm"
@@ -135,8 +125,7 @@
             <LoaderCircle size={18} class="spin" />
           </div>
           <div class="setup-callout-body">
-            <strong>正在载入工作区配置…</strong>
-            <span>正在同步模型与角色配置。</span>
+            <strong>正在载入设置…</strong>
           </div>
         </section>
       {:else if !session.ready}
@@ -146,7 +135,6 @@
           </div>
           <div class="setup-callout-body">
             <strong>连接模型即可开始</strong>
-            <span>添加任意模型 API，或通过 Continue with ChatGPT 完成订阅授权。</span>
           </div>
           <button
             class="primary sm"
@@ -171,7 +159,7 @@
             aria-label="任务目标"
             rows="4"
             bind:value={goal}
-            placeholder="你想完成什么？例如：重构认证模块、修复并发竞态并补充单元测试…"
+            placeholder="你想完成什么？"
             onkeydown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                 e.preventDefault();
@@ -188,11 +176,9 @@
             aria-label="工作目录"
             bind:value={workspace}
             placeholder={session.settings?.default_workspace ||
-              "工作目录路径，例如 /Users/name/project/repo"}
+              "工作目录"}
           />
-          {#if !workspace && session.settings?.default_workspace}
-            <span class="workspace-default-tag">默认</span>
-          {/if}
+
         </div>
 
         {#if showOptions}
@@ -200,27 +186,27 @@
             <div class="field">
               <label class="field-label" for="dod-criteria">
                 <CheckSquare size={13} />
-                补充验收条件（可选）
+                补充验收条件
               </label>
               <textarea
                 id="dod-criteria"
                 rows="3"
                 bind:value={criteria}
-                placeholder="例如：&#10;所有 API 响应保持向后兼容&#10;关键错误路径提供清晰提示"
+
               ></textarea>
             </div>
 
             <div class="field">
               <label class="field-label" for="dod-checks">
                 <Terminal size={13} />
-                指定检查命令（可选）
+                检查命令
               </label>
               <textarea
                 id="dod-checks"
                 class="mono-input"
                 rows="3"
                 bind:value={checks}
-                placeholder="例如：&#10;cargo test --workspace&#10;npm run check"
+
               ></textarea>
             </div>
             {#if session.settings?.memory.enabled}
@@ -253,7 +239,6 @@
           </div>
 
           <div class="composer-submit">
-            <span class="shortcut-hint">⌘↵ 开始</span>
             <button type="submit" class="primary launch-btn" disabled={!canStart}>
               <Play size={14} />
               <span>{busy ? "正在启动…" : "开始任务"}</span>
@@ -263,7 +248,7 @@
       </form>
 
       {#if showModels}
-        <PrimaryModel {session} onSaved={() => { showModels = false; }} />
+        <PrimaryModel {session} compact onSaved={() => { showModels = false; }} />
       {/if}
     </div>
   </div>
@@ -308,37 +293,9 @@
     gap: 20px;
   }
 
-  .launchpad-hero {
-    text-align: center;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 10px;
-    margin-bottom: 4px;
-  }
 
-  .hero-emblem {
-    width: 48px;
-    height: 48px;
-    border-radius: 14px;
-    overflow: hidden;
-    box-shadow:
-      0 8px 26px rgba(0, 0, 0, 0.3),
-      0 0 28px var(--accent-glow);
-    margin-bottom: 4px;
-  }
 
-  .hero-emblem img {
-    width: 100%;
-    height: 100%;
-    display: block;
-  }
 
-  .launchpad-hero h1 {
-    font-size: 26px;
-    font-weight: 680;
-    letter-spacing: -0.03em;
-  }
 
   /* Setup Callout */
   .setup-callout {
@@ -390,11 +347,6 @@
     font-weight: 600;
   }
 
-  .setup-callout-body span {
-    font-size: 12.5px;
-    color: var(--text-secondary);
-    line-height: 1.45;
-  }
 
   /* Composer Card */
   .composer-card {
@@ -461,15 +413,6 @@
     color: var(--text-primary);
   }
 
-  .workspace-default-tag {
-    font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: var(--radius-pill);
-    background: var(--bg-surface-2);
-    color: var(--text-muted);
-    border: 1px solid var(--border-subtle);
-    flex-shrink: 0;
-  }
 
   .composer-more {
     font-size: 12px;
@@ -543,11 +486,6 @@
     margin-left: auto;
   }
 
-  .shortcut-hint {
-    font-size: 11.5px;
-    font-family: var(--font-mono);
-    color: var(--text-muted);
-  }
 
   .launch-btn {
     padding: 8px 16px;
@@ -568,14 +506,8 @@
     .launchpad {
       padding: 24px 14px 40px;
     }
-    .launchpad-hero h1 {
-      font-size: 22px;
-    }
     .setup-callout {
       flex-wrap: wrap;
-    }
-    .shortcut-hint {
-      display: none;
     }
   }
 </style>

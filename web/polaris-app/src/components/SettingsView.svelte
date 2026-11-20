@@ -237,9 +237,6 @@
             <section class="surface-card settings-card">
               <div class="card-head">
                 <h2>模型与账号</h2>
-                <p class="field-hint">
-                  主模型负责理解目标和分配工作。其他模型由它按任务选择。
-                </p>
               </div>
 
               <div class="setup-actions">

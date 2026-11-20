@@ -99,6 +99,7 @@ export class PolarisClient {
           this.#pending.delete(frame.correlation);
           if (frame.payload.type === "err") {
             pending.reject(new Error(frame.payload.message));
+            return;
           } else {
             pending.resolve(frame.payload);
           }

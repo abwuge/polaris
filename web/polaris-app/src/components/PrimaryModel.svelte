@@ -1,9 +1,8 @@
 <script lang="ts">
   import { Check, ChevronDown } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
-  import type { ModelOption } from "../lib/protocol/generated";
 
-  let { session, onSaved }: { session: Session; onSaved: (id: string) => void } = $props();
+  let { session, onSaved, compact = false }: { session: Session; onSaved: (id: string) => void; compact?: boolean } = $props();
 
   const connections = $derived(session.providers.filter((provider) => provider.ready));
   let selectedId = $state("");
@@ -13,50 +12,26 @@
       connections[0],
   );
   let model = $state("");
-  let models = $state<ModelOption[]>([]);
-  let loading = $state(false);
   let busy = $state(false);
-  let manual = $state(false);
-  let discovery = $state<AbortController | null>(null);
+  const catalog = $derived(connection && session.modelCatalogs[connection.profile.id]);
+  const models = $derived(catalog?.models ?? []);
+  const loading = $derived(catalog?.status === "loading");
+  const failed = $derived(catalog?.status === "failed");
   const notes = $derived(models.find((candidate) => candidate.id === model));
 
   $effect(() => {
-    if (connection?.ready) {
-      const { id, default_model } = connection.profile;
-      model = default_model;
-      const stop = new AbortController();
-      discovery = stop;
-      void load(id, stop.signal);
-      return () => stop.abort();
-    }
+    model = connection?.profile.default_model ?? "";
   });
 
-  async function load(id: string, signal: AbortSignal): Promise<void> {
-    models = [];
-    loading = true;
-    manual = false;
-    try {
-      const result = await session.request({ type: "list_provider_models", provider_id: id });
-      if (!signal.aborted && result.type === "provider_models") {
-        models = result.models;
-        if (!model && models.length) model = models[0].id;
-      }
-    } catch {
-      if (!signal.aborted) manual = true;
-    } finally {
-      if (!signal.aborted) loading = false;
-    }
-  }
-
-  async function save(): Promise<void> {
-    if (!connection?.ready || !model.trim()) return;
+  async function save(selectedModel = model): Promise<void> {
+    if (!connection?.ready || !selectedModel.trim() || busy) return;
     const providerId = connection.profile.id;
     busy = true;
     const ok = await session.perform(
       () => session.request({
-        type: "set_primary_model", provider_id: providerId, model: model.trim(),
+        type: "set_primary_model", provider_id: providerId, model: selectedModel.trim(),
       }),
-      "主模型已保存",
+      compact ? "" : "主模型已保存",
     );
     if (ok) onSaved(providerId);
     busy = false;
@@ -64,12 +39,7 @@
 </script>
 
 <section class="surface-card settings-card">
-  <div class="row-between">
-    <h2>主模型</h2>
-    {#if session.primaryProvider?.ready && session.primaryProvider.profile.default_model}
-      <span class="pill success">{session.primaryProvider.profile.default_model}</span>
-    {/if}
-  </div>
+  {#if !compact}<h2>主模型</h2>{/if}
 
   <div class="field-grid">
     {#if connections.length > 1}
@@ -88,8 +58,11 @@
     {/if}
     {#if models.length || loading}
       <div class="field">
-        <label for="primary-model">模型</label>
-        <select id="primary-model" bind:value={model} disabled={loading}>
+        {#if !compact}<label for="primary-model">模型</label>{/if}
+        <select id="primary-model" aria-label="主模型" bind:value={model}
+          onchange={(event) => { if (compact) void save(event.currentTarget.value); }}
+          disabled={loading || busy}>
+          {#if !model}<option value="" disabled>选择模型</option>{/if}
           {#if loading}<option value={model}>正在读取模型…</option>{/if}
           {#if !loading && model && !models.some((candidate) => candidate.id === model)}
             <option value={model}>{model}</option>
@@ -101,8 +74,8 @@
       </div>
     {/if}
   </div>
-  {#if connection?.account == null && !loading}
-    <details class="disclosure" open={manual || !models.length}>
+  {#if connection?.account == null && !loading && (!compact || !models.length)}
+    <details class="disclosure" open={!models.length}>
       <summary>手动填写模型 <ChevronDown size={14} /></summary>
       <div class="field disclosure-body">
         <label for="primary-model-name">模型名称</label>
@@ -111,18 +84,18 @@
     </details>
   {/if}
 
-  {#if connection?.account && !loading && !models.length}
+  {#if connection && !loading && !models.length && (connection.account || failed)}
     <div class="row-between">
-      <p class="field-hint">{manual ? "暂时无法读取模型列表。" : "当前账号没有可用模型。"}</p>
-      {#if manual}
+      <p class="field-hint">{failed ? "模型列表读取失败" : "没有可用模型"}</p>
+      {#if failed}
         <button type="button" class="sm" onclick={() => {
-          if (connection && discovery) void load(connection.profile.id, discovery.signal);
+          if (connection) void session.refreshModelCatalog(connection);
         }}>重试</button>
       {/if}
     </div>
   {/if}
 
-  {#if notes?.capabilities || notes?.cost_hint}
+  {#if !compact && (notes?.capabilities || notes?.cost_hint)}
     <details class="disclosure">
       <summary>模型能力与成本 <ChevronDown size={14} /></summary>
       <div class="disclosure-body">
@@ -132,11 +105,13 @@
     </details>
   {/if}
 
+  {#if !compact || (!loading && (!models.length || connection?.profile.id !== session.primaryProvider?.profile.id))}
   <div class="row-gap">
-    <button type="button" class="primary" onclick={save} disabled={!connection?.ready || !model.trim() || busy || loading}>
+    <button type="button" class="primary" onclick={() => save()} disabled={!connection?.ready || !model.trim() || busy || loading}>
       <Check size={14} /> 设为主模型
     </button>
   </div>
+  {/if}
 </section>
 
 <style>

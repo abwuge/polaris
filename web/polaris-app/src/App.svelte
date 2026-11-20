@@ -185,10 +185,9 @@
       </nav>
     </div>
 
-    <div class="sidebar-section-header">
-      <span>最近任务</span>
-      <span class="tabular">{session.tasks.length}</span>
-    </div>
+    {#if session.tasks.length}
+      <div class="sidebar-section-header">最近任务</div>
+    {/if}
 
     {#if session.tasks.length > 4}
       <div class="sidebar-search">
@@ -228,15 +227,7 @@
           </div>
         </button>
       {:else}
-        <div class="sidebar-empty">
-          {#if taskQuery.trim()}
-            没有匹配 “{taskQuery.trim()}” 的任务
-          {:else if session.connected}
-            还没有任务记录<br />点击上方“新建任务”开始
-          {:else}
-            连接工作环境后显示任务
-          {/if}
-        </div>
+        {#if taskQuery.trim()}<div class="sidebar-empty">没有匹配的任务</div>{/if}
       {/each}
     </div>
 
