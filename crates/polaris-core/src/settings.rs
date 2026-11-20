@@ -68,7 +68,6 @@ impl Default for ContextSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(deny_unknown_fields)]
 pub struct AppSettings {
     pub memory: crate::MemorySettings,
     pub executor: RoleSettings,
@@ -127,17 +126,24 @@ mod settings_tests {
                 "missing {field}"
             );
         }
-        for name in ["supervisor", "qa"] {
-            let mut invalid = value.clone();
-            invalid.as_object_mut().unwrap().insert(
-                name.into(),
-                serde_json::json!({"profile_id":"old", "model_override":""}),
-            );
-            assert!(
-                serde_json::from_value::<AppSettings>(invalid).is_err(),
-                "unknown {name}"
-            );
-        }
+        let mut with_extra_fields = value.clone();
+        with_extra_fields["sandbox"] = serde_json::json!({"kind": "local"});
+        with_extra_fields["default_supervise_every"] = serde_json::json!(5);
+        with_extra_fields["default_checkpoint_every"] = serde_json::json!(5);
+        with_extra_fields["default_workspace"] = serde_json::json!("/work");
+        let saved: AppSettings = serde_json::from_value(with_extra_fields).unwrap();
+        assert_eq!(saved.default_workspace, "/work");
+        let serialized = serde_json::to_value(saved).unwrap();
+        assert!(!serialized.as_object().unwrap().contains_key("sandbox"));
+        assert!(!serialized
+            .as_object()
+            .unwrap()
+            .contains_key("default_supervise_every"));
+        assert!(!serialized
+            .as_object()
+            .unwrap()
+            .contains_key("default_checkpoint_every"));
+
         let mut incomplete_memory = value;
         incomplete_memory["memory"]
             .as_object_mut()
