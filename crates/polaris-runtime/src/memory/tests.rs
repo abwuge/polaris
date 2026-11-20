@@ -393,6 +393,45 @@ fn request() -> LlmRequest {
     }
 }
 #[tokio::test]
+async fn execution_recall_preserves_the_wire_prefix_when_ranking_changes() {
+    let (tmp, service, task) = setup().await;
+    let source = service
+        .store
+        .memory_evidence(task, "tool_observation", "fixture")
+        .await
+        .unwrap();
+    for title in ["violet", "amber"] {
+        let mut item = record(tmp.path().to_str().unwrap(), source.id.clone());
+        item.title = title.into();
+        item.content = title.into();
+        service
+            .store
+            .memory_commit(item, 0, "user", "fixture")
+            .await
+            .unwrap();
+    }
+    let capture = Arc::new(Capture(Mutex::new(vec![])));
+    let client = service.client(capture.clone(), task, AgentRole::Executor);
+    let mut first = request();
+    first.prompt_cache_key = Some("execution".into());
+    first.messages[0].content = "violet ".repeat(20);
+    client.complete(first.clone()).await.unwrap();
+    first.messages.push(Message {
+        role: Role::User,
+        content: "amber ".repeat(20),
+    });
+    client.complete(first).await.unwrap();
+    let requests = capture.0.lock().unwrap();
+    let before = requests[0].response_input();
+    let after = requests[1].response_input();
+    assert_eq!(before.len(), 3);
+    assert!(after.starts_with(&before));
+    let recalled = before[2]["content"].as_str().unwrap();
+    assert!(recalled.contains("amber") && recalled.contains("violet"));
+    assert!(!recalled.contains("全文="));
+}
+
+#[tokio::test]
 async fn autonomous_learning_cross_task_correction_changes_next_prompt() {
     let (tmp, m, t) = setup().await;
     m.store
