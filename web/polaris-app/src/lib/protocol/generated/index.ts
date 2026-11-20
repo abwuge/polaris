@@ -49,7 +49,6 @@ export * from "./ProviderListItem";
 export * from "./ProviderProfile";
 export * from "./RoleSettings";
 export * from "./RoleStatus";
-export * from "./SandboxSettings";
 export * from "./ServerEvent";
 export * from "./TaskId";
 export * from "./TaskRow";

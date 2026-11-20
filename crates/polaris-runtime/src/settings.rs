@@ -3,7 +3,7 @@
 //! Pure types live in `polaris_core::settings`. This module wires Store
 //! impls (SQLite) and per-provider credentials under the Polaris home.
 
-pub use polaris_core::{AppSettings, ProviderProfile, RoleSettings, SandboxSettings};
+pub use polaris_core::{AppSettings, ProviderProfile, RoleSettings};
 
 use sqlx::Row;
 
@@ -227,9 +227,6 @@ impl Store {
                 "任务限额必须大于 0；留空表示不设限".into(),
             ));
         }
-        if !matches!(s.sandbox.kind.as_str(), "local" | "docker") {
-            return Err(StoreError::Invalid("执行环境必须为本机或 Docker".into()));
-        }
         if s.memory.reflection_max_tokens == Some(0) || s.memory.reflection_timeout_secs == 0 {
             return Err(StoreError::Invalid("反思输出上限和超时必须大于 0".into()));
         }
@@ -415,9 +412,6 @@ mod settings_tests {
         store.save_app_settings(&defaults).await.unwrap();
         let mut invalid = defaults.clone();
         invalid.task_budget.max_steps = Some(0);
-        assert!(store.save_app_settings(&invalid).await.is_err());
-        invalid = defaults.clone();
-        invalid.sandbox.kind = "unknown".into();
         assert!(store.save_app_settings(&invalid).await.is_err());
         invalid = defaults.clone();
         invalid.memory.reflection_daily_tokens = Some(1000);

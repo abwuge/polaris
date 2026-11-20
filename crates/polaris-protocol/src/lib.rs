@@ -184,7 +184,6 @@ pub enum ServerEvent {
     HelloAccepted {
         server_version: String,
         server_id: Uuid,
-        execution_backends: Vec<String>,
     },
     HelloRejected {
         reason: String,

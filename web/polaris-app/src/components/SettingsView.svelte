@@ -9,8 +9,6 @@
     Palette,
     Plug,
     FolderOpen,
-    Container,
-    Laptop,
     Trash2,
     ChevronDown,
     SlidersHorizontal,
@@ -396,88 +394,6 @@
                 </div>
               </section>
 
-
-              <section class="surface-card settings-card">
-                <div class="card-head">
-                  <h2>执行环境</h2>
-                  <p class="field-hint">
-                    选择执行者运行命令与修改文件所处的隔离环境。
-                  </p>
-                </div>
-
-                <div class="env-mode-grid" role="radiogroup" aria-label="执行环境">
-                  <button
-                    type="button"
-                    class="env-mode-card"
-                    class:active={draft.sandbox.kind === "local"}
-                    onclick={() => {
-                      if (draft) draft.sandbox.kind = "local";
-                    }}
-                  >
-                    <Laptop size={16} />
-                    <div>
-                      <strong>本机执行</strong>
-                      <span class="muted">直接使用当前主机工具链与环境</span>
-                    </div>
-                  </button>
-                  {#if session.executionBackends.includes("docker")}
-                  <button
-                    type="button"
-                    class="env-mode-card"
-                    class:active={draft.sandbox.kind === "docker"}
-                    onclick={() => {
-                      if (draft) draft.sandbox.kind = "docker";
-                    }}
-                  >
-                    <Container size={16} />
-                    <div>
-                      <strong>Docker 容器</strong>
-                      <span class="muted">在隔离容器镜像中受限运行</span>
-                    </div>
-                  </button>
-                  {/if}
-                </div>
-
-                {#if draft.sandbox.kind === "docker" && !session.executionBackends.includes("docker")}
-                  <p class="field-hint">当前服务未启用 Docker。选择本机执行并保存后可继续。</p>
-                {:else if draft.sandbox.kind === "docker"}
-                  <div class="docker-fields">
-                    <div class="field">
-                      <label class="field-label" for="docker-img">镜像名称</label>
-                      <input
-                        id="docker-img"
-                        class="mono-input"
-                        bind:value={draft.sandbox.docker_image}
-                      />
-                    </div>
-                    <div class="field-grid">
-                      <div class="field">
-                        <label class="field-label" for="docker-mem">
-                          内存上限（MB）
-                        </label>
-                        <input
-                          id="docker-mem"
-                          type="number"
-                          min="128"
-                          bind:value={draft.sandbox.docker_memory_mb}
-                        />
-                      </div>
-                      <div class="field">
-                        <label class="field-label" for="docker-cpu">
-                          CPU 核数
-                        </label>
-                        <input
-                          id="docker-cpu"
-                          type="number"
-                          min="0.1"
-                          step="0.1"
-                          bind:value={draft.sandbox.docker_cpus}
-                        />
-                      </div>
-                    </div>
-                  </div>
-                {/if}
-              </section>
 
               <details class="disclosure">
                 <summary>
@@ -866,49 +782,6 @@
     gap: 10px;
   }
 
-  .env-mode-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
-
-  .env-mode-card {
-    display: flex;
-    align-items: flex-start;
-    justify-content: flex-start;
-    gap: 11px;
-    padding: 13px 14px;
-    border-radius: var(--radius-md);
-    background: var(--bg-surface-2);
-    border: 1px solid var(--border-subtle);
-    text-align: left;
-    white-space: normal;
-  }
-
-  .env-mode-card.active {
-    border-color: var(--accent-border);
-    background: color-mix(in srgb, var(--accent) 8%, var(--bg-surface));
-    color: var(--text-primary);
-  }
-
-  .env-mode-card div {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .env-mode-card strong {
-    font-size: 13.5px;
-    font-weight: 600;
-  }
-
-  .docker-fields {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    padding-top: 4px;
-  }
-
   .mono-input {
     font-family: var(--font-mono);
     font-size: 12.5px !important;
@@ -943,9 +816,6 @@
       padding: 12px 16px;
     }
     .theme-grid {
-      grid-template-columns: 1fr;
-    }
-    .env-mode-grid {
       grid-template-columns: 1fr;
     }
   }

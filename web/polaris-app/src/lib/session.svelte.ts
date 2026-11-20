@@ -48,7 +48,6 @@ export class Session {
   error = $state("");
   notice = $state("");
   profiles = $state<ConnectionProfile[]>([]);
-  executionBackends = $state<string[]>([]);
   enabledProtocols = $state<string[]>([]);
   providers = $state<ProviderListItem[]>([]);
   modelCatalogs = $state<Record<string, ModelCatalog>>({});
@@ -104,7 +103,6 @@ export class Session {
     this.settingsError = "";
     this.providers = [];
     this.modelCatalogs = {};
-    this.executionBackends = [];
     this.enabledProtocols = [];
     this.tasks = [];
     this.clearTask();
@@ -293,7 +291,6 @@ export class Session {
   handle(event: ServerEvent): void {
     switch (event.type) {
       case "hello_accepted":
-        this.executionBackends = event.execution_backends;
         break;
       case "hello_rejected":
         this.connection = "failed";

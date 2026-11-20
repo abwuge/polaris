@@ -11,14 +11,12 @@ name = "polaris-server"
 path = "src/main.rs"
 
 [features]
-default = ["api", "chatgpt", "docker", "p2p"]
-docker = ["dep:async-trait"]
+default = ["api", "chatgpt", "p2p"]
 api = ["dep:polaris-model-plugins", "polaris-model-plugins/api"]
 chatgpt = ["dep:polaris-model-plugins", "polaris-model-plugins/chatgpt"]
 p2p = ["dep:webrtc", "dep:tokio-tungstenite", "dep:rustls"]
 
 [dependencies]
-async-trait = { workspace = true, optional = true }
 polaris-model-plugins = { path = "../polaris-model-plugins", optional = true, default-features = false }
 polaris-core = { path = "../polaris-core" }
 polaris-protocol = { path = "../polaris-protocol" }

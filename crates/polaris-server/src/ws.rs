@@ -162,11 +162,6 @@ pub async fn handle_text_connection(
                         ServerEvent::HelloAccepted {
                             server_version: state.server_version.clone(),
                             server_id: state.server_id,
-                            execution_backends: vec![
-                                "local".into(),
-                                #[cfg(feature = "docker")]
-                                "docker".into(),
-                            ],
                         },
                     ));
                     // Start pumping global broadcasts to this client.
@@ -838,16 +833,6 @@ async fn start_task(
         initial.reflection = Default::default();
     }
 
-    let sandbox = match settings.sandbox.kind.as_str() {
-        "local" => SandboxConfig::local(workspace.clone()),
-        #[cfg(feature = "docker")]
-        "docker" => SandboxConfig::new(
-            workspace.clone(),
-            Arc::new(crate::docker::DockerRunner(settings.sandbox.clone())),
-        ),
-        _ => anyhow::bail!("当前服务未启用所选执行环境"),
-    };
-
     let cfg = OrchestratorConfig {
         workspace: workspace.clone(),
         budget: settings.task_budget,
@@ -860,7 +845,7 @@ async fn start_task(
         assistant: keeper_client.clone(),
         quality_gate: quality_client.clone(),
         tech_director: director_client.clone(),
-        sandbox,
+        sandbox: SandboxConfig::local(workspace.clone()),
     };
 
     let orchestrator =

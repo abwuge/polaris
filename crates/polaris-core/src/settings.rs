@@ -1,4 +1,4 @@
-//! Settings types: providers, role bindings, sandbox.
+//! Settings types: providers, role bindings and execution limits.
 //!
 //! These are pure serde structs so the wire protocol crate (`polaris-protocol`)
 //! can use them directly. Storage and private credential files live in
@@ -47,25 +47,6 @@ pub struct RoleSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
-pub struct SandboxSettings {
-    pub kind: String,
-    pub docker_image: String,
-    pub docker_memory_mb: u64,
-    pub docker_cpus: f32,
-}
-
-impl Default for SandboxSettings {
-    fn default() -> Self {
-        Self {
-            kind: "local".to_string(),
-            docker_image: "alpine:3.20".to_string(),
-            docker_memory_mb: 4096,
-            docker_cpus: 2.0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct ContextSettings {
     pub enabled: bool,
@@ -102,7 +83,6 @@ pub struct AppSettings {
     pub default_checkpoint_every: u64,
     #[serde(deserialize_with = "required_option")]
     pub default_max_revisions: Option<u64>,
-    pub sandbox: SandboxSettings,
 }
 
 impl Default for AppSettings {
@@ -120,7 +100,6 @@ impl Default for AppSettings {
             default_supervise_every: 5,
             default_checkpoint_every: 5,
             default_max_revisions: None,
-            sandbox: SandboxSettings::default(),
         }
     }
 }
@@ -144,7 +123,6 @@ mod settings_tests {
             "quality_gate",
             "tech_director",
             "default_max_revisions",
-            "sandbox",
         ] {
             let mut incomplete = value.clone();
             incomplete.as_object_mut().unwrap().remove(field);

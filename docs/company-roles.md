@@ -39,7 +39,7 @@ cargo build --release --locked --bin polaris-ui --bin polaris-server --bin polar
 ./scripts/build-macos-app.sh
 ```
 
-服务端通过 Cargo 特性装配 `api`、`chatgpt`、`docker` 和 `p2p`。`--no-default-features` 构建核心服务，可按需启用特定插件。项目在 [模型能力表](../crates/polaris-runtime/src/llm/models/catalog.json) 维护已验证的能力和成本依据。任务模型分配随任务保存，后续选型参考工作区近期验收及实际用量。
+服务端通过 Cargo 特性装配 `api`、`chatgpt` 和 `p2p`。`--no-default-features` 构建核心服务，可按需启用特定插件。项目在 [模型能力表](../crates/polaris-runtime/src/llm/models/catalog.json) 维护已验证的能力和成本依据。任务模型分配随任务保存，后续选型参考工作区近期验收及实际用量。
 
 `configure-company` 示例从标准输入读取密钥，配置规划模型和工作模型。`company-smoke --premature` 在临时库中验证提前声称完成后的补做；`company-smoke --delegate` 验证两个真实工作模型执行者的隔离、合并和整体验收。这些测试实际消耗 API tokens。
 
