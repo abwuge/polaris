@@ -247,13 +247,17 @@ fn copy_entry(source: &Path, target: &Path, entry: &Entry) -> io::Result<()> {
         Entry::File { .. } => fs::copy(source, target).map(|_| ()),
         Entry::Link(link) => {
             #[cfg(unix)]
-            return std::os::unix::fs::symlink(link, target);
+            {
+                std::os::unix::fs::symlink(link, target)
+            }
             #[cfg(windows)]
-            return if source.is_dir() {
-                std::os::windows::fs::symlink_dir(link, target)
-            } else {
-                std::os::windows::fs::symlink_file(link, target)
-            };
+            {
+                if source.is_dir() {
+                    std::os::windows::fs::symlink_dir(link, target)
+                } else {
+                    std::os::windows::fs::symlink_file(link, target)
+                }
+            }
         }
     }
 }

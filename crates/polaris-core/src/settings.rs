@@ -67,7 +67,7 @@ impl Default for ContextSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 pub struct AppSettings {
     pub memory: crate::MemorySettings,
     pub executor: RoleSettings,
@@ -80,23 +80,6 @@ pub struct AppSettings {
     pub context: ContextSettings,
     #[serde(deserialize_with = "required_option")]
     pub default_max_revisions: Option<u64>,
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            memory: crate::MemorySettings::default(),
-            executor: RoleSettings::default(),
-            primary_provider: String::new(),
-            model_preference: String::new(),
-            quality_gate: RoleSettings::default(),
-            tech_director: RoleSettings::default(),
-            default_workspace: String::new(),
-            task_budget: crate::Budget::default(),
-            context: ContextSettings::default(),
-            default_max_revisions: None,
-        }
-    }
 }
 
 #[cfg(test)]
