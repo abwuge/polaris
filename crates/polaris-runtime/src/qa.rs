@@ -222,7 +222,7 @@ fn project_checks(workspace: &Path) -> Vec<String> {
                 .any(|line| line.trim() == "[tool.pytest.ini_options]")
         })
     {
-        checks.push("python -m pytest".into());
+        checks.push("python3 -m pytest".into());
     }
     checks
 }

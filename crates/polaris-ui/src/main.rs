@@ -233,9 +233,33 @@ fn spawn_server(home: &Path) -> Result<()> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    #[cfg(target_os = "macos")]
+    if let Some(path) = login_shell_path() {
+        cmd.env("PATH", path);
+    }
     cmd.spawn()
         .with_context(|| format!("spawning {}", exe.display()))?;
     Ok(())
+}
+
+// LaunchServices does not inherit tool paths from the user's login shell.
+#[cfg(target_os = "macos")]
+fn login_shell_path() -> Option<String> {
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
+    let output = std::process::Command::new(shell)
+        .args(["-lc", "exec /usr/bin/printenv PATH"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout)
+        .ok()?
+        .lines()
+        .last()
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
 }
 
 fn locate_server_binary() -> Result<PathBuf> {
