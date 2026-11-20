@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Markdown from "./Markdown.svelte";
   import { tick } from "svelte";
   import {
     Send,
@@ -32,13 +33,13 @@
     messages,
     title,
     role = null,
-    subtitle = "",
+    result = "",
   }: {
     session: Session;
     messages: ChatMessage[];
     title: string;
     role?: AgentId | null;
-    subtitle?: string;
+    result?: string;
   } = $props();
 
   const agentNode = $derived<AgentNode | null>(
@@ -93,6 +94,7 @@
 
   $effect(() => {
     messages.length;
+    result;
     if (follow) {
       void tick().then(() => {
         if (viewport) viewport.scrollTop = viewport.scrollHeight;
@@ -226,8 +228,6 @@
             {/if}
             {activity.summary}
           </span>
-        {:else if subtitle}
-          <span class="chat-subtitle">{subtitle}</span>
         {/if}
       </div>
     </div>
@@ -244,7 +244,6 @@
           <span>职责与结果</span>
         </button>
       {/if}
-      <span class="muted tabular msg-count">{messages.length} 条</span>
     </div>
   </header>
 
@@ -253,7 +252,7 @@
       {#if agentNode.instruction}
         <div class="brief-item">
           <span class="brief-label">分配指令</span>
-          <p>{agentNode.instruction}</p>
+          <Markdown text={agentNode.instruction} />
         </div>
       {/if}
       {#if agentNode.dod.criteria.length > 0}
@@ -279,7 +278,7 @@
       {#if agentNode.result}
         <div class="brief-item">
           <span class="brief-label">执行结果</span>
-          <p>{agentNode.result}</p>
+          <Markdown text={agentNode.result} />
         </div>
       {/if}
     </div>
@@ -361,7 +360,11 @@
                   {/each}
                 </div>
               {/if}
-              <p class="msg-text">{message.content}</p>
+              {#if isUser}
+                <p class="msg-text">{message.content}</p>
+              {:else}
+                <Markdown text={message.content} />
+              {/if}
             </div>
           {/if}
 
@@ -396,23 +399,14 @@
             </div>
           {/if}
         </article>
-      {:else}
-        <div class="chat-empty">
-          <div class="chat-empty-icon">
-            {#if role}
-              <Compass size={22} />
-            {:else}
-              <Users size={22} />
-            {/if}
-          </div>
-          <p>
-            这里显示{role ? roleName(role) : "任务团队"}的交流、工具结果与补充指令。
-          </p>
-          <span class="muted">
-            你可以随时发送补充要求来调整执行方向，无需打断整个任务。
-          </span>
-        </div>
       {/each}
+
+      {#if result}
+        <article class="msg">
+          <div class="msg-header"><strong class="msg-sender">助理</strong></div>
+          <div class="msg-bubble"><Markdown text={result} /></div>
+        </article>
+      {/if}
 
       {#if failed}
         <article class="msg from-user">
@@ -672,9 +666,6 @@
     color: var(--accent) !important;
   }
 
-  .msg-count {
-    font-size: 12px;
-  }
 
   /* Agent Brief Drawer */
   .agent-brief {
@@ -703,12 +694,6 @@
     color: var(--text-muted);
   }
 
-  .brief-item p {
-    font-size: 12.5px;
-    line-height: 1.55;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-  }
 
   .brief-item ul {
     margin: 0;
@@ -969,34 +954,8 @@
   }
 
   /* Empty State */
-  .chat-empty {
-    margin: auto;
-    text-align: center;
-    max-width: 360px;
-    padding: 28px 16px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 8px;
-  }
 
-  .chat-empty-icon {
-    width: 44px;
-    height: 44px;
-    border-radius: 12px;
-    display: grid;
-    place-items: center;
-    background: var(--bg-surface-2);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-muted);
-    margin-bottom: 4px;
-  }
 
-  .chat-empty p {
-    font-size: 13.5px;
-    font-weight: 500;
-    color: var(--text-secondary);
-  }
 
   .jump-bottom {
     position: absolute;

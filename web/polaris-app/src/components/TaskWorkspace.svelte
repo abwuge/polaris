@@ -7,9 +7,7 @@
     Footprints,
     Ellipsis,
     Users,
-    GitFork,
     Activity,
-    MessageSquare,
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
   import type { AgentId } from "../lib/protocol/generated";
@@ -23,9 +21,16 @@
   let { session }: { session: Session } = $props();
 
   // Channel can be: "all" | "role:<agentId>" | "<id1>,<id2>,..."
-  let activeChannel = $state<string>("all");
-  let leftTab = $state<"tree" | "activity">("tree");
-  let mobilePane = $state<"team" | "chat">("team");
+  let activeChannel = $state("task");
+  let panel = $state<"team" | "activity" | null>(null);
+
+  const assistant = $derived(session.agents.find(
+    (agent) => agent.role === "assistant" && agent.parent_id === null,
+  ));
+  const result = $derived(assistant?.status === "succeeded" || assistant?.status === "failed"
+    ? assistant.result ?? ""
+    : "");
+
 
   const roleName = (id: AgentId) => memberLabel(session.agents, id);
 
@@ -41,7 +46,7 @@
       selectedAgent &&
       !session.agents.some((n) => n.id === selectedAgent)
     ) {
-      activeChannel = "all";
+      activeChannel = "task";
     }
   });
 
@@ -54,7 +59,10 @@
   ]);
 
   const activeMessages = $derived(
-    activeChannel === "all"
+    activeChannel === "task"
+      ? session.messages.filter((m) =>
+          m.sender.type === "user" || (m.sender.role === assistant?.id && m.reply_to !== null))
+      : activeChannel === "all"
       ? session.messages
       : activeChannel.startsWith("role:")
         ? session.messages.filter((m) =>
@@ -71,31 +79,13 @@
   );
 
   const activeTitle = $derived(
-    activeChannel === "all"
-      ? "全体成员群聊"
+    activeChannel === "task"
+      ? "助理"
+      : activeChannel === "all"
+      ? "成员消息"
       : activeChannel.startsWith("role:")
         ? roleName(activeChannel.slice(5))
         : channelLabel(activeChannel),
-  );
-
-  const activeSubtitle = $derived(
-    activeChannel === "all"
-      ? `汇总全部 ${session.agents.length} 名成员的指令、回复与工具记录`
-      : activeChannel.startsWith("role:")
-        ? ""
-        : "多成员协作会话",
-  );
-
-  const notableCount = $derived(
-    session.decisions.length +
-      session.events.filter(
-        (e) =>
-          e.kind.type === "tool_call" ||
-          e.kind.type === "anomaly_signal" ||
-          e.kind.type === "self_report" ||
-          e.kind.type === "checkpoint_created" ||
-          e.kind.type === "executor_exited",
-      ).length,
   );
 
   function channelLabel(key: string): string {
@@ -111,12 +101,12 @@
 
   function selectAgent(id: AgentId): void {
     activeChannel = `role:${id}`;
-    mobilePane = "chat";
+    panel = null;
   }
 
   function selectChannel(ch: string): void {
     activeChannel = ch;
-    mobilePane = "chat";
+    panel = null;
   }
 </script>
 
@@ -145,6 +135,67 @@
         </h2>
       </div>
 
+    </div>
+
+    <div class="ws-header-actions">
+      {#if activeChannel !== "task" || panel}
+        <button type="button" class="sm" onclick={() => selectChannel("task")}>返回任务对话</button>
+      {/if}
+      <button type="button" class="sm" aria-pressed={panel === "team"}
+        onclick={() => panel = panel === "team" ? null : "team"}>
+        <Users size={14} /> 成员
+      </button>
+      <button type="button" class="sm" aria-pressed={panel === "activity"}
+        onclick={() => panel = panel === "activity" ? null : "activity"}>
+        <Activity size={14} /> 运行详情
+      </button>
+
+      {#if session.settings?.memory.enabled}
+        <details class="task-options">
+          <summary aria-label="任务选项" title="任务选项"><Ellipsis size={16} /></summary>
+          <label>
+            <input type="checkbox" checked={!session.taskMemory}
+              onchange={(event) => session.send({
+                type: "set_task_memory",
+                task_id: session.selected!,
+                enabled: !event.currentTarget.checked,
+              })} />
+            本次不使用长期记忆
+          </label>
+        </details>
+      {/if}
+
+      {#if session.status === "running"}
+        <button
+          type="button"
+          class="danger sm"
+          onclick={() =>
+            session.send({ type: "stop_task", task_id: session.selected! })}
+        >
+          <Square size={12} />
+          <span>停止任务</span>
+        </button>
+      {/if}
+    </div>
+  </header>
+
+  <div class="ws-split" class:with-panel={panel !== null}>
+    {#if panel}
+      <aside class="ws-left">
+        <div class="ws-left-scroll">
+          {#if panel === "team"}
+            <button type="button" class="sm" onclick={() => selectChannel("all")}>全部成员消息</button>
+            <RoleTree
+              nodes={session.agents}
+              events={session.events}
+              messages={session.messages}
+              selected={selectedAgent}
+              onselect={selectAgent}
+            />
+            {#each groupChannels as key}
+              <button type="button" class="sm" onclick={() => selectChannel(key)}>{channelLabel(key)}</button>
+            {/each}
+          {:else}
       <div class="ws-metrics">
         {#if session.branch}
           <span class="metric-chip mono" title={`Git 分支：${session.branch}`}>
@@ -176,106 +227,6 @@
           </span>
         {/if}
       </div>
-    </div>
-
-    <div class="ws-header-actions">
-      {#if session.settings?.memory.enabled}
-        <details class="task-options">
-          <summary aria-label="任务选项" title="任务选项"><Ellipsis size={16} /></summary>
-          <label>
-            <input type="checkbox" checked={!session.taskMemory}
-              onchange={(event) => session.send({
-                type: "set_task_memory",
-                task_id: session.selected!,
-                enabled: !event.currentTarget.checked,
-              })} />
-            本次不使用长期记忆
-          </label>
-        </details>
-      {/if}
-
-      {#if session.status === "running"}
-        <button
-          type="button"
-          class="danger sm"
-          onclick={() =>
-            session.send({ type: "stop_task", task_id: session.selected! })}
-        >
-          <Square size={12} />
-          <span>停止任务</span>
-        </button>
-      {/if}
-    </div>
-  </header>
-
-  <div class="mobile-pane-bar">
-    <div class="segmented">
-      <button
-        type="button"
-        class:active={mobilePane === "team"}
-        onclick={() => (mobilePane = "team")}
-      >
-        <GitFork size={13} />
-        团队与动态
-      </button>
-      <button
-        type="button"
-        class:active={mobilePane === "chat"}
-        onclick={() => (mobilePane = "chat")}
-      >
-        <MessageSquare size={13} />
-        对话 ({session.messages.length})
-      </button>
-    </div>
-  </div>
-
-  <div class="ws-split">
-    <aside class="ws-left" class:mobile-hidden={mobilePane !== "team"}>
-      <div class="ws-left-bar">
-        <div class="segmented left-switcher">
-          <button
-            type="button"
-            class:active={leftTab === "tree"}
-            onclick={() => (leftTab = "tree")}
-          >
-            <GitFork size={13} />
-            <span>团队 ({session.agents.length})</span>
-          </button>
-          <button
-            type="button"
-            class:active={leftTab === "activity"}
-            onclick={() => (leftTab = "activity")}
-          >
-            <Activity size={13} />
-            <span>动态 ({notableCount})</span>
-            {#if session.decisions.length > 0}
-              <span class="decision-dot"></span>
-            {/if}
-          </button>
-        </div>
-
-        <button
-          type="button"
-          class="sm"
-          class:group-active={activeChannel === "all"}
-          onclick={() => selectChannel("all")}
-          title="查看全体成员消息流"
-        >
-          <Users size={13} />
-          <span>群聊</span>
-        </button>
-      </div>
-
-      <div class="ws-left-scroll">
-        {#if leftTab === "tree"}
-          <RoleTree
-            nodes={session.agents}
-            events={session.events}
-            messages={session.messages}
-            selected={selectedAgent}
-            onselect={selectAgent}
-          />
-        {:else}
           {#if session.taskModels.length}
             <details class="disclosure">
               <summary>任务模型分配</summary>
@@ -292,64 +243,19 @@
             events={session.events}
             decisions={session.decisions}
           />
-        {/if}
-      </div>
-    </aside>
+          {/if}
+        </div>
+      </aside>
+    {/if}
 
-    <section class="ws-right" class:mobile-hidden={mobilePane !== "chat"}>
-      <div class="channel-strip" role="tablist" aria-label="任务会话频道">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeChannel === "all"}
-          class="channel-tab"
-          class:active={activeChannel === "all"}
-          onclick={() => (activeChannel = "all")}
-        >
-          <Users size={12} />
-          <span>全体群聊</span>
-        </button>
-
-        {#each session.agents as agent (agent.id)}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeChannel === `role:${agent.id}`}
-            class="channel-tab"
-            class:active={activeChannel === `role:${agent.id}`}
-            onclick={() => (activeChannel = `role:${agent.id}`)}
-          >
-            <span
-              class="status-dot mini"
-              class:running={agent.status === "running"}
-              class:succeeded={agent.status === "succeeded"}
-              class:failed={agent.status === "failed"}
-            ></span>
-            <span>{agent.title}</span>
-          </button>
-        {/each}
-
-        {#each groupChannels as key}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeChannel === key}
-            class="channel-tab"
-            class:active={activeChannel === key}
-            onclick={() => (activeChannel = key)}
-          >
-            <span>{channelLabel(key)}</span>
-          </button>
-        {/each}
-      </div>
-
+    <section class="ws-right">
       <div class="ws-chat-host">
         {#key activeChannel}
           <ChatThread
             {session}
             role={selectedAgent}
             title={activeTitle}
-            subtitle={activeSubtitle}
+            result={activeChannel === "task" ? result : ""}
             messages={activeMessages}
           />
         {/key}
@@ -497,22 +403,16 @@
     margin: 0;
   }
 
-  /* Mobile Pane Bar */
-  .mobile-pane-bar {
-    display: none;
-    padding: 8px 14px;
-    border-bottom: 1px solid var(--border-subtle);
-    background: var(--bg-rail);
-    justify-content: center;
-  }
-
-  /* Split Body */
   .ws-split {
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: minmax(300px, 370px) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
     overflow: hidden;
+  }
+
+  .ws-split.with-panel {
+    grid-template-columns: minmax(270px, 340px) minmax(0, 1fr);
   }
 
   .ws-left {
@@ -521,35 +421,6 @@
     min-height: 0;
     border-right: 1px solid var(--border-subtle);
     background: var(--bg-rail);
-  }
-
-  .ws-left-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 10px 12px;
-    border-bottom: 1px solid var(--border-subtle);
-    flex-shrink: 0;
-  }
-
-  .left-switcher {
-    flex: 1;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-  }
-
-  .decision-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--status-warn);
-  }
-
-  .group-active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
   }
 
   .ws-left-scroll {
@@ -567,65 +438,15 @@
     overflow: hidden;
   }
 
-  .channel-strip {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    padding: 8px 14px;
-    border-bottom: 1px solid var(--border-subtle);
-    background: var(--bg-rail);
-    overflow-x: auto;
-    flex-shrink: 0;
-  }
-
-  .channel-tab {
-    padding: 5px 10px;
-    font-size: 12px;
-    border-radius: var(--radius-pill);
-    background: transparent;
-    border: 1px solid transparent;
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .channel-tab:hover:not(:disabled) {
-    background: var(--bg-surface);
-    color: var(--text-primary);
-  }
-
-  .channel-tab.active {
-    background: var(--bg-surface-2);
-    border-color: var(--border);
-    color: var(--text-primary);
-  }
-
-  .status-dot.mini {
-    width: 6px;
-    height: 6px;
-  }
-
   .ws-chat-host {
     flex: 1;
     min-height: 0;
     overflow: hidden;
   }
 
-  @media (max-width: 1080px) {
-    .ws-split {
-      grid-template-columns: 1fr;
-    }
-
-    .mobile-pane-bar {
-      display: flex;
-    }
-
-    .mobile-hidden {
-      display: none !important;
-    }
-
-    .ws-left {
-      border-right: 0;
-    }
+  @media (max-width: 900px) {
+    .ws-split.with-panel { grid-template-columns: minmax(0, 1fr); }
+    .with-panel .ws-right { display: none; }
   }
 
   @media (max-width: 700px) {
