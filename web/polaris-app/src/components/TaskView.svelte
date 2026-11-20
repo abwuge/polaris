@@ -5,13 +5,15 @@
     ArrowUpRight,
     CheckSquare,
     Terminal,
-    BrainCircuit,
+    ChevronDown,
+    SlidersHorizontal,
     Sparkles,
     AlertTriangle,
     WifiOff,
     LoaderCircle,
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
+  import PrimaryModel from "./PrimaryModel.svelte";
   import TaskWorkspace from "./TaskWorkspace.svelte";
 
   let { session }: { session: Session } = $props();
@@ -21,8 +23,8 @@
   let criteria = $state("");
   let checks = $state("");
   let useMemory = $state(true);
-  let showCriteria = $state(false);
-  let showChecks = $state(false);
+  let showOptions = $state(false);
+  let showModels = $state(false);
   let busy = $state(false);
 
   const assistantModel = $derived(session.primaryProvider?.profile.default_model || "");
@@ -34,7 +36,7 @@
   );
 
   const canStart = $derived(
-    session.ready && Boolean(goal.trim()) && Boolean(resolvedWorkspace) && !busy,
+    session.ready && Boolean(goal.trim()) && Boolean(resolvedWorkspace) && !busy && !showModels,
   );
 
   function lines(value: string): string[] {
@@ -60,8 +62,8 @@
       goal = "";
       criteria = "";
       checks = "";
-      showCriteria = false;
-      showChecks = false;
+      useMemory = true;
+      showOptions = false;
     }
     busy = false;
   }
@@ -80,10 +82,7 @@
         <div class="hero-emblem">
           <img src="./polaris-icon.png" alt="" />
         </div>
-        <h1>交由 Polaris 编排执行</h1>
-        <p class="hero-sub">
-          描述目标与工作目录，助理将按需调度技术负责人、执行者与独立质检协同交付。
-        </p>
+        <h1>新建任务</h1>
       </header>
 
       {#if !session.connected}
@@ -196,76 +195,40 @@
           {/if}
         </div>
 
-        <div class="composer-options">
-          <button
-            type="button"
-            class="option-chip"
-            class:active={showCriteria || criteriaLines.length > 0}
-            onclick={() => (showCriteria = !showCriteria)}
-          >
-            <CheckSquare size={13} />
-            <span>验收标准</span>
-            {#if criteriaLines.length > 0}
-              <span class="chip-count">{criteriaLines.length}</span>
-            {/if}
-          </button>
-
-          <button
-            type="button"
-            class="option-chip"
-            class:active={showChecks || checkLines.length > 0}
-            onclick={() => (showChecks = !showChecks)}
-          >
-            <Terminal size={13} />
-            <span>检查命令</span>
-            {#if checkLines.length > 0}
-              <span class="chip-count">{checkLines.length}</span>
-            {/if}
-          </button>
-
-          <button
-            type="button"
-            class="option-chip"
-            class:active={useMemory}
-            aria-pressed={useMemory}
-            onclick={() => (useMemory = !useMemory)}
-          >
-            <BrainCircuit size={13} />
-            <span>长期记忆：{useMemory ? "开启" : "关闭"}</span>
-          </button>
-        </div>
-
-        {#if showCriteria || showChecks}
+        {#if showOptions}
           <div class="composer-drawers">
-            {#if showCriteria}
-              <div class="field">
-                <label class="field-label" for="dod-criteria">
-                  <CheckSquare size={13} />
-                  验收标准（每行一项）
-                </label>
-                <textarea
-                  id="dod-criteria"
-                  rows="3"
-                  bind:value={criteria}
-                  placeholder="例如：&#10;所有 API 响应保持向后兼容&#10;关键错误路径提供清晰提示"
-                ></textarea>
-              </div>
-            {/if}
+            <div class="field">
+              <label class="field-label" for="dod-criteria">
+                <CheckSquare size={13} />
+                补充验收条件（可选）
+              </label>
+              <textarea
+                id="dod-criteria"
+                rows="3"
+                bind:value={criteria}
+                placeholder="例如：&#10;所有 API 响应保持向后兼容&#10;关键错误路径提供清晰提示"
+              ></textarea>
+            </div>
 
-            {#if showChecks}
-              <div class="field">
-                <label class="field-label" for="dod-checks">
-                  <Terminal size={13} />
-                  检查命令（每行一条）
-                </label>
-                <textarea
-                  id="dod-checks"
-                  class="mono-input"
-                  rows="3"
-                  bind:value={checks}
-                  placeholder="例如：&#10;cargo test --workspace&#10;npm run check"
-                ></textarea>
-              </div>
+            <div class="field">
+              <label class="field-label" for="dod-checks">
+                <Terminal size={13} />
+                指定检查命令（可选）
+              </label>
+              <textarea
+                id="dod-checks"
+                class="mono-input"
+                rows="3"
+                bind:value={checks}
+                placeholder="例如：&#10;cargo test --workspace&#10;npm run check"
+              ></textarea>
+            </div>
+            {#if session.settings?.memory.enabled}
+              <label class="memory-option">
+                <input type="checkbox" checked={!useMemory}
+                  onchange={(event) => { useMemory = !event.currentTarget.checked; }} />
+                本次不使用长期记忆
+              </label>
             {/if}
           </div>
         {/if}
@@ -273,12 +236,20 @@
         <div class="composer-footer">
           <div class="composer-meta">
             {#if assistantModel}
-              <span class="model-pill" title="当前助理模型">
+              <button type="button" class="model-pill" aria-expanded={showModels}
+                aria-label={`切换主模型，当前 ${assistantModel}`}
+                onclick={() => { showModels = !showModels; }}>
                 <Sparkles size={12} />
                 <span>{assistantModel}</span>
-              </span>
+                <ChevronDown size={12} />
+              </button>
             {/if}
-
+            <button type="button" class="composer-more ghost" aria-expanded={showOptions}
+              onclick={() => { showOptions = !showOptions; }}>
+              <SlidersHorizontal size={13} />
+              <span>更多选项</span>
+              {#if !useMemory || criteriaLines.length || checkLines.length}<span aria-label="已设置选项">·</span>{/if}
+            </button>
           </div>
 
           <div class="composer-submit">
@@ -290,6 +261,10 @@
           </div>
         </div>
       </form>
+
+      {#if showModels}
+        <PrimaryModel {session} onSaved={() => { showModels = false; }} />
+      {/if}
     </div>
   </div>
 {/if}
@@ -363,14 +338,6 @@
     font-size: 26px;
     font-weight: 680;
     letter-spacing: -0.03em;
-  }
-
-  .hero-sub {
-    color: var(--text-secondary);
-    font-size: 13.5px;
-    max-width: 520px;
-    line-height: 1.6;
-    text-wrap: balance;
   }
 
   /* Setup Callout */
@@ -504,41 +471,21 @@
     flex-shrink: 0;
   }
 
-  .composer-options {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 0 16px 14px;
-  }
-
-  .option-chip {
-    padding: 5px 11px;
+  .composer-more {
     font-size: 12px;
-    border-radius: var(--radius-pill);
-    background: var(--bg-surface-2);
-    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
   }
 
-  .option-chip.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
+  .memory-option {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    font-size: 13px;
   }
 
-  .chip-count {
-    font-size: 10.5px;
-    font-weight: 650;
-    min-width: 16px;
-    height: 16px;
-    padding: 0 4px;
-    border-radius: var(--radius-pill);
-    background: var(--accent);
-    color: var(--accent-ink);
-    display: inline-grid;
-    place-items: center;
-    font-variant-numeric: tabular-nums;
+  .memory-option input {
+    width: auto;
+    margin: 0;
   }
 
   .composer-drawers {

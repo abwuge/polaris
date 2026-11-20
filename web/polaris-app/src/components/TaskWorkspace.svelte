@@ -5,7 +5,7 @@
     Clock,
     Cpu,
     Footprints,
-    BrainCircuit,
+    Ellipsis,
     Users,
     GitFork,
     Activity,
@@ -179,20 +179,20 @@
     </div>
 
     <div class="ws-header-actions">
-      <label class="memory-pill-toggle" title="是否允许此任务读取和沉淀长期记忆">
-        <BrainCircuit size={13} />
-        <span>记忆</span>
-        <input
-          type="checkbox"
-          checked={session.taskMemory}
-          onchange={(e) =>
-            session.send({
-              type: "set_task_memory",
-              task_id: session.selected!,
-              enabled: e.currentTarget.checked,
-            })}
-        />
-      </label>
+      {#if session.settings?.memory.enabled}
+        <details class="task-options">
+          <summary aria-label="任务选项" title="任务选项"><Ellipsis size={16} /></summary>
+          <label>
+            <input type="checkbox" checked={!session.taskMemory}
+              onchange={(event) => session.send({
+                type: "set_task_memory",
+                task_id: session.selected!,
+                enabled: !event.currentTarget.checked,
+              })} />
+            本次不使用长期记忆
+          </label>
+        </details>
+      {/if}
 
       {#if session.status === "running"}
         <button
@@ -457,54 +457,44 @@
     flex-shrink: 0;
   }
 
-  .memory-pill-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    padding: 5px 10px;
-    border-radius: var(--radius-pill);
-    background: var(--bg-surface-2);
-    border: 1px solid var(--border);
-    font-size: 12px;
-    color: var(--text-secondary);
-    cursor: pointer;
-    user-select: none;
-  }
-
-  .memory-pill-toggle input[type="checkbox"] {
-    appearance: none;
-    -webkit-appearance: none;
+  .task-options {
     position: relative;
-    width: 28px;
-    height: 16px;
-    border-radius: 99px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-strong);
+  }
+
+  .task-options summary {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
     cursor: pointer;
-    margin: 0;
-    transition: background 0.16s ease, border-color 0.16s ease;
+    color: var(--text-secondary);
+    border-radius: var(--radius-sm);
   }
 
-  .memory-pill-toggle input[type="checkbox"]::after {
-    content: "";
+  .task-options summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .task-options label {
     position: absolute;
-    top: 1.5px;
-    left: 1.5px;
-    width: 11px;
-    height: 11px;
-    border-radius: 50%;
-    background: var(--text-muted);
-    transition: transform 0.16s ease, background 0.16s ease;
+    top: calc(100% + 4px);
+    right: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px;
+    white-space: nowrap;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--shadow-sm);
+    font-size: 13px;
   }
 
-  .memory-pill-toggle input[type="checkbox"]:checked {
-    background: var(--accent);
-    border-color: var(--accent);
-  }
-
-  .memory-pill-toggle input[type="checkbox"]:checked::after {
-    transform: translateX(12px);
-    background: var(--accent-ink);
+  .task-options input {
+    width: auto;
+    margin: 0;
   }
 
   /* Mobile Pane Bar */
