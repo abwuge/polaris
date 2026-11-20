@@ -34,5 +34,5 @@ Return exactly one JSON object — the next single step. No prose, no markdown f
 - `intent` should be one short sentence — what this step buys you toward the Goal.
 - For `edit`, supply the **full new file contents**. No diffs.
 - Prefer reading before editing when uncertain about current contents.
-- After significant changes, run the project's tests / build to verify (DoD `checks` if any).
+- Discover relevant verification from the workspace and run it after significant changes, including the DoD checks when supplied.
 - Issue `done` only when you believe DoD `criteria` and `checks` will pass — but remember, QA decides.

@@ -31,8 +31,7 @@ pub struct Goal {
     pub dod: DefinitionOfDone,
 }
 
-/// Acceptance criteria. v0.1 only supports user-provided DoD; auto-derivation
-/// from the goal text comes later.
+/// Explicit acceptance requirements supplied with a goal.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct DefinitionOfDone {
     /// Human-readable acceptance criteria. QA evaluates these.
