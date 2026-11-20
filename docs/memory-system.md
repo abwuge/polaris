@@ -11,7 +11,7 @@
 - `memory/mod.rs` 在各业务成员每次模型调用前组装 Context Packet，并运行服务端后台循环。
 - `memory/reflection.rs` 使用独立预算的语言模型生成变更。记忆反思使用主模型为任务分配的模型，也可在设置 → 模型与账号 → 高级模型设置中指定。任务执行和记忆反思共用宿主注册的模型提供方。它没有工具执行权限。
 - `memory/embedding.rs` 管理本地模型和可选远程 embedding。网页和桌面共用服务端模型与结果。
-- `web/polaris-app/src/MemoryPanel.svelte` 提供管理界面。协议为 **0.11**，Rust 定义生成 TypeScript，客户端和服务端应一同更新。
+- `web/polaris-app/src/MemoryPanel.svelte` 提供管理界面。协议为 **0.12**，Rust 定义生成 TypeScript，客户端和服务端应一同更新。
 
 项目范围采用规范化工作区根目录。全局记忆只允许自动泛化偏好、程序经验和身份约定，并保留推断理由。别名统一指向 Memory ID；父子结构和其他关系绑定 ID，修改任何入口都会作用于同一内容。
 

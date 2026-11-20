@@ -415,6 +415,7 @@ impl RunContext {
                 summary,
                 input_tokens: tokens.input_tokens,
                 output_tokens: tokens.output_tokens,
+                cached_input_tokens: tokens.cached_input_tokens,
             },
             None,
         )

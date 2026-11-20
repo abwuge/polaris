@@ -21,6 +21,7 @@ impl LlmClient for Capture {
             usage: TokenUsage {
                 input_tokens: 7,
                 output_tokens: 3,
+                ..TokenUsage::default()
             },
         })
     }

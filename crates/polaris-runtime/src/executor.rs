@@ -107,6 +107,17 @@ struct HistoryEntry {
     truncated: bool,
 }
 
+impl HistoryEntry {
+    fn action_json(&self) -> String {
+        match &self.step {
+            ExecutorStep::Edit { file, intent, .. } => {
+                serde_json::json!({"step":"edit","file":file,"intent":intent}).to_string()
+            }
+            step => serde_json::to_string(step).unwrap_or_default(),
+        }
+    }
+}
+
 impl Executor {
     pub fn new(
         client: Arc<dyn LlmClient>,
@@ -187,7 +198,7 @@ impl Executor {
             text.push_str(&format!(
                 "\nstep {}: {}\nobservation{}: {}\n",
                 self.archived_steps + i + 1,
-                serde_json::to_string(&h.step).unwrap_or_default(),
+                h.action_json(),
                 if h.truncated { " (truncated)" } else { "" },
                 h.observation
             ));
@@ -207,7 +218,7 @@ impl Executor {
         if self.model.is_gpt() {
             let mut input = self.compacted_items.clone();
             for (i, h) in self.history.iter().take(end).enumerate() {
-                let step = serde_json::to_string(&h.step).unwrap_or_default();
+                let step = h.action_json();
                 let name = match &h.step {
                     ExecutorStep::Read { .. } => Some("polaris_read"),
                     ExecutorStep::Edit { .. } => Some("polaris_edit"),
@@ -240,14 +251,7 @@ impl Executor {
                     max_tokens: None,
                 })
                 .await?;
-            self.pending_usage.input_tokens = self
-                .pending_usage
-                .input_tokens
-                .saturating_add(response.usage.input_tokens);
-            self.pending_usage.output_tokens = self
-                .pending_usage
-                .output_tokens
-                .saturating_add(response.usage.output_tokens);
+            self.pending_usage.add(response.usage);
             // The complete returned window is canonical, including retained items.
             self.compacted_items = response.output;
         } else {
@@ -323,14 +327,7 @@ impl Executor {
                 Err(error) => return Err(error.into()),
             }
         };
-        self.pending_usage.input_tokens = self
-            .pending_usage
-            .input_tokens
-            .saturating_add(response.usage.input_tokens);
-        self.pending_usage.output_tokens = self
-            .pending_usage
-            .output_tokens
-            .saturating_add(response.usage.output_tokens);
+        self.pending_usage.add(response.usage);
         self.pending_intervention = None;
 
         let step = parse_step(&response.text)
@@ -407,11 +404,6 @@ impl Executor {
                 s.push_str(&format!("{}. {c}\n", i + 1));
             }
         }
-        if let Some(int) = &self.pending_intervention {
-            s.push_str("\n## Supervisor intervention (act on this NOW)\n");
-            s.push_str(int);
-            s.push('\n');
-        }
         s.push_str("\n## History\n");
         if !self.working_summary.is_empty() {
             s.push_str(
@@ -420,22 +412,21 @@ impl Executor {
             s.push_str(&self.working_summary);
             s.push('\n');
         }
-        if self.history.is_empty() {
-            s.push_str("(empty — first step)\n");
-        } else {
-            for (i, h) in self.history.iter().enumerate() {
-                let step_json = serde_json::to_string(&h.step).unwrap_or_default();
-                s.push_str(&format!(
-                    "step {}: {}\nobservation: {}\n\n",
-                    self.archived_steps + i + 1,
-                    step_json,
-                    h.observation
-                ));
-            }
+        for (i, h) in self.history.iter().enumerate() {
+            let step_json = h.action_json();
+            s.push_str(&format!(
+                "step {}: {}\nobservation{}: {}\n\n",
+                self.archived_steps + i + 1,
+                step_json,
+                if h.truncated { " (truncated)" } else { "" },
+                h.observation
+            ));
         }
-        s.push_str(
-            "\n## Output\nReturn the strict JSON for the next single step (see system prompt).",
-        );
+        if let Some(int) = &self.pending_intervention {
+            s.push_str("\n## Supervisor intervention (act on this NOW)\n");
+            s.push_str(int);
+            s.push('\n');
+        }
         s
     }
 
@@ -551,7 +542,7 @@ impl Executor {
                 let line = serde_json::json!({
                     "type": "exit",
                     "exit_code": 0,
-                    "reason": format!("executor done: {summary}"),
+                    "reason": summary,
                 })
                 .to_string();
                 Ok((format!("done: {summary}"), line, false))
@@ -629,6 +620,7 @@ mod tests {
             usage: TokenUsage {
                 input_tokens: tokens,
                 output_tokens: 3,
+                ..TokenUsage::default()
             },
         })
     }
@@ -665,10 +657,30 @@ mod tests {
                 usage: TokenUsage {
                     input_tokens: 40,
                     output_tokens: 5,
+                    ..TokenUsage::default()
                 },
             })
         }
     }
+    #[test]
+    fn new_steps_extend_the_prompt_before_variable_guidance() {
+        let workspace = tempfile::tempdir().unwrap();
+        let client = Arc::new(Remote {
+            requests: Mutex::new(vec![]),
+            compactions: Mutex::new(vec![]),
+            reject: false,
+        });
+        let mut executor = executor(client, workspace.path());
+        executor.pending_intervention = None;
+        let prefix = executor.build_user_prompt();
+        let step = executor.history.last().unwrap().clone();
+        executor.history.push(step);
+        executor.inject_intervention("new guidance".into());
+        let next = executor.build_user_prompt();
+        assert!(next.starts_with(&prefix));
+        assert!(next.find("step 4:").unwrap() < next.find("new guidance").unwrap());
+    }
+
     #[tokio::test]
     async fn gpt_uses_remote_compaction_preserves_full_output_and_does_not_fall_back() {
         let temp = tempfile::tempdir().unwrap();

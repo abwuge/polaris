@@ -1,5 +1,5 @@
 //! Responses /compact retains the complete opaque output window for continuation.
-use super::{CompactResponse, LlmError, LlmRequest, TokenUsage};
+use super::{CompactResponse, LlmError, LlmRequest};
 use serde_json::{json, Value};
 
 pub(crate) async fn compact(
@@ -67,16 +67,7 @@ fn parse(data: Value) -> Result<CompactResponse, LlmError> {
     }
     Ok(CompactResponse {
         output: output.clone(),
-        usage: TokenUsage {
-            input_tokens: data["usage"]["input_tokens"]
-                .as_u64()
-                .unwrap_or(0)
-                .min(u32::MAX as u64) as u32,
-            output_tokens: data["usage"]["output_tokens"]
-                .as_u64()
-                .unwrap_or(0)
-                .min(u32::MAX as u64) as u32,
-        },
+        usage: super::responses_usage(&data["usage"]),
     })
 }
 

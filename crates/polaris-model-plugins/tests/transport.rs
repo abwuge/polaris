@@ -33,7 +33,7 @@ async fn fixture_response(
             "event: {kind}\ndata: {}\n\n",
             json!({"type":kind,"response":{
                 "id":"test-response","status":status,"model":"gpt-6-luna","output":[],
-                "usage":{"input_tokens":9,"output_tokens":3,"total_tokens":12}
+                "usage":{"input_tokens":9,"output_tokens":3,"total_tokens":12,"input_tokens_details":{"cached_tokens":4}}
             }})
         ));
     }
@@ -110,6 +110,7 @@ async fn streaming_responses_collect_text_and_usage() {
     let response = client.complete(request()).await.unwrap();
     assert_eq!(response.text, "{\"ok\":true}");
     assert_eq!(response.usage.total(), 12);
+    assert_eq!(response.usage.cached_input_tokens, Some(4));
     assert_eq!(worker.await.unwrap()["stream"], true);
 }
 

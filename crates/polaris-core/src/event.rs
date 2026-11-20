@@ -73,6 +73,7 @@ pub enum EventKind {
         summary: String,
         input_tokens: u32,
         output_tokens: u32,
+        cached_input_tokens: Option<u32>,
     },
     ToolCall(ToolCall),
     /// Executor reported its own progress / self-assessment. Advisory only;

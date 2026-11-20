@@ -113,16 +113,28 @@ impl LlmClient for GenaiClient {
         super::remote_compaction::compact(&self.http, &self.endpoint, &self.key, request).await
     }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        let raw_input = if request.context_items.is_empty() {
-            None
-        } else {
-            if self.protocol != "openai" {
-                return Err(LlmError::Provider(
-                    "加密压缩上下文需要 Responses 协议".into(),
-                ));
-            }
-            Some(request.response_input())
-        };
+        if self.protocol == "openai" {
+            let target = self
+                .inner
+                .resolve_service_target(ModelIden::new(
+                    AdapterKind::OpenAIResp,
+                    request.model.0.clone(),
+                ))
+                .await
+                .map_err(provider_error)?;
+            return super::responses::complete(
+                &self.http,
+                target.endpoint.base_url(),
+                target.auth.single_key_value().ok().as_deref(),
+                request,
+            )
+            .await;
+        }
+        if !request.context_items.is_empty() {
+            return Err(LlmError::Provider(
+                "加密压缩上下文需要 Responses 协议".into(),
+            ));
+        }
         let messages: Vec<ChatMessage> =
             request.messages.into_iter().map(message_to_genai).collect();
 
@@ -132,9 +144,6 @@ impl LlmClient for GenaiClient {
         }
 
         let mut options = ChatOptions::default().with_capture_usage(true);
-        if let Some(input) = raw_input {
-            options = options.with_extra_body(serde_json::json!({"input":input,"store":false}));
-        }
         if let Some(temp) = request.temperature {
             options = options.with_temperature(temp as f64);
         }
@@ -170,6 +179,11 @@ impl LlmClient for GenaiClient {
                         usage = TokenUsage {
                             input_tokens: captured.prompt_tokens.unwrap_or(0).max(0) as u32,
                             output_tokens: captured.completion_tokens.unwrap_or(0).max(0) as u32,
+                            cached_input_tokens: captured
+                                .prompt_tokens_details
+                                .and_then(|details| details.cached_tokens)
+                                .and_then(|tokens| u32::try_from(tokens).ok()),
+                            ..TokenUsage::default()
                         };
                     }
                 }
@@ -229,10 +243,12 @@ fn provider_error(error: genai::Error) -> LlmError {
         Error::RequiresApiKey { .. } | Error::NoAuthData { .. } | Error::NoAuthResolver { .. } => {
             "请在设置中填写 API Key".into()
         }
-        Error::HttpError { status, .. } => http_error(status.as_u16()),
+        Error::HttpError { status, .. } => super::http_error(status.as_u16()),
         Error::WebAdapterCall { webc_error, .. } | Error::WebModelCall { webc_error, .. } => {
             match webc_error {
-                webc::Error::ResponseFailedStatus { status, .. } => http_error(status.as_u16()),
+                webc::Error::ResponseFailedStatus { status, .. } => {
+                    super::http_error(status.as_u16())
+                }
                 webc::Error::Reqwest(error) if error.is_timeout() => "模型请求超时，请重试".into(),
                 webc::Error::Reqwest(error) if error.is_connect() => {
                     "无法连接模型接口，请检查服务地址".into()
@@ -242,7 +258,7 @@ fn provider_error(error: genai::Error) -> LlmError {
         }
         Error::WebStream { error, .. } => {
             if let Some(Error::HttpError { status, .. }) = error.downcast_ref::<Error>() {
-                http_error(status.as_u16())
+                super::http_error(status.as_u16())
             } else if let Some(error) = error.downcast_ref::<reqwest::Error>() {
                 if error.is_connect() {
                     "无法连接模型接口，请检查服务地址".into()
@@ -262,16 +278,6 @@ fn provider_error(error: genai::Error) -> LlmError {
         _ => "模型请求失败，请检查接口、协议和模型".into(),
     };
     LlmError::Provider(message)
-}
-fn http_error(status: u16) -> String {
-    match status {
-        401 => "API 认证失败，请检查密钥".into(),
-        403 => "当前账号无权调用该模型".into(),
-        404 => "模型或 API 路径不存在，请检查设置".into(),
-        429 => "模型接口达到用量或速率限制，请稍后重试或查看服务商用量".into(),
-        500..=599 => format!("模型服务暂时不可用（HTTP {status}），请稍后重试"),
-        _ => format!("模型接口拒绝请求（HTTP {status}），请检查协议和模型"),
-    }
 }
 
 pub struct ApiProvider;

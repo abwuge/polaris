@@ -113,11 +113,25 @@ pub struct LlmResponse {
 pub struct TokenUsage {
     pub input_tokens: u32,
     pub output_tokens: u32,
+    pub cached_input_tokens: Option<u32>,
+    pub embedding_tokens: u32,
 }
 
 impl TokenUsage {
     pub fn total(&self) -> u32 {
-        self.input_tokens + self.output_tokens
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.embedding_tokens)
+    }
+
+    pub(crate) fn add(&mut self, usage: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+        self.embedding_tokens = self.embedding_tokens.saturating_add(usage.embedding_tokens);
+        if let Some(cached) = usage.cached_input_tokens {
+            self.cached_input_tokens =
+                Some(self.cached_input_tokens.unwrap_or(0).saturating_add(cached));
+        }
     }
 }
 

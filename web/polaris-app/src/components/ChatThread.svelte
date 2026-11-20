@@ -34,12 +34,16 @@
     title,
     role = null,
     result = "",
+    progress = "",
+    taskConversation = false,
   }: {
     session: Session;
     messages: ChatMessage[];
     title: string;
     role?: AgentId | null;
     result?: string;
+    progress?: string;
+    taskConversation?: boolean;
   } = $props();
 
   const agentNode = $derived<AgentNode | null>(
@@ -190,62 +194,64 @@
 </script>
 
 <section class="chat-studio" aria-label={title}>
-  <header class="chat-top">
-    <div class="chat-top-left">
-      <span class="chat-avatar" data-role={agentNode?.role ?? "group"}>
-        {#if agentNode?.role === "assistant"}
-          <Compass size={15} />
-        {:else if agentNode?.role === "tech_director"}
-          <Layers size={15} />
-        {:else if agentNode?.role === "quality_gate"}
-          <ShieldCheck size={15} />
-        {:else if agentNode}
-          <Terminal size={15} />
-        {:else}
-          <Users size={15} />
-        {/if}
-      </span>
-      <div class="chat-title-group">
-        <div class="chat-title-row">
-          <h3>{title}</h3>
-          {#if agentNode}
-            <span class="pill sm-pill">{roleTypeLabel(agentNode.role)}</span>
-            <span
-              class="pill sm-pill"
-              class:running={agentNode.status === "running"}
-              class:succeeded={agentNode.status === "succeeded"}
-              class:failed={agentNode.status === "failed"}
-              class:waiting={agentNode.status === "waiting"}
-            >
-              {agentStatusLabel(agentNode.status)}
+  {#if !taskConversation}
+    <header class="chat-top">
+      <div class="chat-top-left">
+        <span class="chat-avatar" data-role={agentNode?.role ?? "group"}>
+          {#if agentNode?.role === "assistant"}
+            <Compass size={15} />
+          {:else if agentNode?.role === "tech_director"}
+            <Layers size={15} />
+          {:else if agentNode?.role === "quality_gate"}
+            <ShieldCheck size={15} />
+          {:else if agentNode}
+            <Terminal size={15} />
+          {:else}
+            <Users size={15} />
+          {/if}
+        </span>
+        <div class="chat-title-group">
+          <div class="chat-title-row">
+            <h3>{title}</h3>
+            {#if agentNode}
+              <span class="pill sm-pill">{roleTypeLabel(agentNode.role)}</span>
+              <span
+                class="pill sm-pill"
+                class:running={agentNode.status === "running"}
+                class:succeeded={agentNode.status === "succeeded"}
+                class:failed={agentNode.status === "failed"}
+                class:waiting={agentNode.status === "waiting"}
+              >
+                {agentStatusLabel(agentNode.status)}
+              </span>
+            {/if}
+          </div>
+          {#if activity?.type === "role_activity"}
+            <span class="chat-subtitle">
+              {#if activity.model}
+                <code>{activity.model}</code> ·
+              {/if}
+              {activity.summary}
             </span>
           {/if}
         </div>
-        {#if activity?.type === "role_activity"}
-          <span class="chat-subtitle">
-            {#if activity.model}
-              <code>{activity.model}</code> ·
-            {/if}
-            {activity.summary}
-          </span>
+      </div>
+
+      <div class="chat-top-right">
+        {#if hasBrief}
+          <button
+            type="button"
+            class="sm ghost"
+            class:brief-active={showBrief}
+            onclick={() => (showBrief = !showBrief)}
+          >
+            <Info size={13} />
+            <span>职责与结果</span>
+          </button>
         {/if}
       </div>
-    </div>
-
-    <div class="chat-top-right">
-      {#if hasBrief}
-        <button
-          type="button"
-          class="sm ghost"
-          class:brief-active={showBrief}
-          onclick={() => (showBrief = !showBrief)}
-        >
-          <Info size={13} />
-          <span>职责与结果</span>
-        </button>
-      {/if}
-    </div>
-  </header>
+    </header>
+  {/if}
 
   {#if showBrief && agentNode}
     <div class="agent-brief">
@@ -408,6 +414,10 @@
         </article>
       {/if}
 
+      {#if progress}
+        <p class="muted task-progress">{progress}</p>
+      {/if}
+
       {#if failed}
         <article class="msg from-user">
           <div class="msg-bubble failed-bubble">
@@ -443,7 +453,7 @@
       void submit();
     }}
   >
-    {#if !role && taskRoles.length > 0}
+    {#if !taskConversation && !role && taskRoles.length > 0}
       <div class="recipient-bar" aria-label="消息接收对象">
         {#each taskRoles as id}
           <button
@@ -477,7 +487,9 @@
         aria-label="聊天消息"
         rows="2"
         bind:value={draft}
-        placeholder={role
+        placeholder={taskConversation
+          ? "补充要求或提问…"
+          : role
           ? `给 ${roleName(role)} 发送补充指令或提问…`
           : "发送消息调整方向；未选择 @ 对象时默认发给助理…"}
         onkeydown={(e) => {
@@ -488,16 +500,18 @@
         }}
       ></textarea>
       <div class="composer-bar">
-        <span class="target-hint">
-          发送给
-          <strong>
-            {broadcast
-              ? "全体成员"
-              : targets.length
-                ? targets.map(roleName).join("、")
-                : "助理"}
-          </strong>
-        </span>
+        {#if !taskConversation}
+          <span class="target-hint">
+            发送给
+            <strong>
+              {broadcast
+                ? "全体成员"
+                : targets.length
+                  ? targets.map(roleName).join("、")
+                  : "助理"}
+            </strong>
+          </span>
+        {/if}
         <div class="row-gap">
           <span class="kbd-hint">⌘↵</span>
           <button
@@ -570,6 +584,10 @@
 </dialog>
 
 <style>
+  .composer-bar > .row-gap { margin-inline-start: auto; }
+
+  .task-progress { font-size: 12px; overflow-wrap: anywhere; }
+
   .chat-studio {
     display: flex;
     flex-direction: column;

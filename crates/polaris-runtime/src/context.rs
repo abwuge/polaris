@@ -26,12 +26,7 @@ pub(crate) fn summarize<'a>(
             .await;
         match result {
             Ok(response) => {
-                usage.input_tokens = usage
-                    .input_tokens
-                    .saturating_add(response.usage.input_tokens);
-                usage.output_tokens = usage
-                    .output_tokens
-                    .saturating_add(response.usage.output_tokens);
+                usage.add(response.usage);
                 let summary = response.text.trim();
                 if summary.is_empty() || summary.len() >= text.len() {
                     return Err(LlmError::Parse(
@@ -80,6 +75,7 @@ mod tests {
                 usage: TokenUsage {
                     input_tokens: 10,
                     output_tokens: 2,
+                    ..TokenUsage::default()
                 },
             })
         }

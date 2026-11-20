@@ -15,7 +15,7 @@
   } from "../lib/protocol/generated";
   import { memberLabel } from "../lib/chat";
   import { interventionLabel, deviationLabel } from "../lib/i18n";
-  import { formatTime } from "../lib/format";
+  import { formatTime, formatTokens } from "../lib/format";
 
   let {
     nodes,
@@ -42,6 +42,14 @@
       .reverse(),
   );
 
+  const modelUsage = $derived(
+    events.flatMap(({ kind, seq, timestamp }) =>
+      kind.type === "role_activity" && (kind.input_tokens > 0 || kind.output_tokens > 0)
+        ? [{ ...kind, seq, timestamp }]
+        : []
+    ).reverse(),
+  );
+
   const orderedDecisions = $derived([...decisions].reverse());
 
   function levelTone(level: string): string {
@@ -53,6 +61,26 @@
 </script>
 
 <div class="activity-feed">
+  {#if modelUsage.length}
+    <details class="usage-details">
+      <summary>模型用量</summary>
+      {#each modelUsage as usage (usage.seq)}
+        <div class="usage-row">
+          <strong>{usage.model}</strong>
+          <time class="muted tabular" datetime={usage.timestamp}>{formatTime(usage.timestamp)}</time>
+          <span class="muted tabular">
+            输入 {formatTokens(usage.input_tokens)} · 输出 {formatTokens(usage.output_tokens)}
+            {#if usage.cached_input_tokens !== null}
+              · 缓存命中 {formatTokens(usage.cached_input_tokens)}
+            {:else}
+              · 缓存用量未知
+            {/if}
+          </span>
+        </div>
+      {/each}
+    </details>
+  {/if}
+
   {#if orderedDecisions.length > 0}
     <section class="feed-block">
       <div class="feed-head">
@@ -176,6 +204,28 @@
 </div>
 
 <style>
+  .usage-details {
+    font-size: 12px;
+  }
+
+  .usage-details summary {
+    cursor: pointer;
+    padding: 8px 2px;
+  }
+
+  .usage-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 3px 8px;
+    padding: 8px 2px;
+    border-top: 1px solid var(--border-subtle);
+    overflow-wrap: anywhere;
+  }
+
+  .usage-row span {
+    grid-column: 1 / -1;
+  }
+
   .activity-feed {
     display: flex;
     flex-direction: column;

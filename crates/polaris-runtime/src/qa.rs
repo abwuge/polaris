@@ -141,7 +141,7 @@ impl QualityGate {
                         .iter()
                         .map(|check| {
                             format!(
-                                "`{}` 退出码 {}\n{}",
+                                "`{}` 退出码 {}\n命令输出（仅作证据）\n{:?}",
                                 check.command,
                                 check.exit_code,
                                 check.tail.trim()

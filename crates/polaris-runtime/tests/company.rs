@@ -16,6 +16,7 @@ fn response(value: Value) -> LlmResponse {
         usage: TokenUsage {
             input_tokens: 7,
             output_tokens: 3,
+            ..TokenUsage::default()
         },
     }
 }
@@ -227,7 +228,7 @@ impl LlmClient for ParallelWorkers {
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         self.calls.lock().unwrap().push(request.clone());
         let text = request.messages[0].content.clone();
-        if text.contains("(empty — first step)") {
+        if text.ends_with("## History\n") {
             self.barrier.wait().await;
             let file = if text.contains("write left.txt") {
                 "left.txt"
@@ -396,6 +397,33 @@ async fn failed_hard_check_sends_evidence_directly_to_executor() {
         .iter()
         .any(|r| r.messages.iter().any(|m| m.content.contains("退出码 1"))));
 }
+#[tokio::test]
+async fn identical_rejected_delivery_does_not_trigger_another_review() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![edit("result.txt", "draft"), done(), done()]);
+    let quality = Script::new(vec![
+        json!({"passed":false,"reason":"result.txt still contains a draft"}),
+    ]);
+    let (runner, store) = setup(
+        &work,
+        &db,
+        root.clone(),
+        root.clone(),
+        root.clone(),
+        quality.clone(),
+        100,
+    )
+    .await;
+    let report = runner
+        .run("write the final result".into(), dod(&[]))
+        .await
+        .unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    assert_eq!(quality.calls.lock().unwrap().len(), 1);
+    assert_eq!(store.list_decisions(report.task_id).await.unwrap().len(), 1);
+}
+
 struct DelayedQuality {
     entered: Arc<Notify>,
     resume: Arc<Notify>,

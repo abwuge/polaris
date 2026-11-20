@@ -306,7 +306,9 @@ impl RunContext {
                             e.agent_id == Some(node.id)
                                 && !matches!(
                                     e.kind,
-                                    EventKind::RoleActivity { .. } | EventKind::AgentChanged { .. }
+                                    EventKind::RoleActivity { .. }
+                                        | EventKind::AgentChanged { .. }
+                                        | EventKind::ExecutorExited { .. }
                                 )
                         })
                         .collect();

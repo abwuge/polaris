@@ -126,6 +126,7 @@ impl LlmClient for DefaultReflection {
             usage: TokenUsage {
                 input_tokens: 17,
                 output_tokens: 3,
+                ..TokenUsage::default()
             },
         })
     }
@@ -361,6 +362,7 @@ impl LlmClient for Reflect {
             usage: TokenUsage {
                 input_tokens: 50,
                 output_tokens: 50,
+                ..TokenUsage::default()
             },
         })
     }
@@ -408,7 +410,7 @@ async fn autonomous_learning_cross_task_correction_changes_next_prompt() {
     let client = m.client(capture.clone(), t2, AgentRole::Executor);
     client.complete(request()).await.unwrap();
     let mut r = m.store.memory_records(None).await.unwrap().pop().unwrap();
-    assert!(capture.0.lock().unwrap()[0].messages[0]
+    assert!(capture.0.lock().unwrap()[0].messages[1]
         .content
         .contains("cargo check"));
     let version = r.version;
@@ -422,8 +424,13 @@ async fn autonomous_learning_cross_task_correction_changes_next_prompt() {
     client.complete(request()).await.unwrap();
     {
         let requests = capture.0.lock().unwrap();
-        assert!(requests[1].messages[0].content.contains("cargo test"));
-        assert!(!requests[1].messages[0].content.contains("cargo check"));
+        assert_eq!(requests[0].system, requests[1].system);
+        assert_eq!(
+            requests[0].messages[0].content,
+            requests[1].messages[0].content
+        );
+        assert!(requests[1].messages[1].content.contains("cargo test"));
+        assert!(!requests[1].messages[1].content.contains("cargo check"));
     }
     let mut stale = r.clone();
     stale.version = 1;

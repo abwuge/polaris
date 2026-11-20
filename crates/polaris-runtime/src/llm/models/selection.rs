@@ -420,7 +420,7 @@ mod tests {
                 text: serde_json::json!({
                     "executor": choice, "quality_gate": 1, "tech_director": 999, "reflection": choice
                 }).to_string(),
-                usage: TokenUsage { input_tokens: 24, output_tokens: 5 },
+                usage: TokenUsage { input_tokens: 24, output_tokens: 5, ..TokenUsage::default() },
             })
         }
     }
@@ -495,6 +495,7 @@ mod tests {
                     summary: String::new(),
                     input_tokens: 12,
                     output_tokens: 2,
+                    cached_input_tokens: None,
                 },
                 executor_intent: None,
             })

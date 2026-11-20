@@ -20,17 +20,35 @@
 
   let { session }: { session: Session } = $props();
 
-  // Channel can be: "all" | "role:<agentId>" | "<id1>,<id2>,..."
   let activeChannel = $state("task");
   let panel = $state<"team" | "activity" | null>(null);
 
-  const assistant = $derived(session.agents.find(
-    (agent) => agent.role === "assistant" && agent.parent_id === null,
-  ));
-  const result = $derived(assistant?.status === "succeeded" || assistant?.status === "failed"
-    ? assistant.result ?? ""
-    : "");
-
+  const assistant = $derived(
+    session.agents.find((agent) => agent.role === "assistant" && agent.parent_id === null),
+  );
+  const result = $derived(
+    assistant?.status === "succeeded" || assistant?.status === "failed"
+      ? assistant.result
+      : "",
+  );
+  const deliveredMessage = $derived(
+    assistant?.status === "succeeded"
+      ? session.messages.filter((message) =>
+          message.sender.type === "role" &&
+          message.sender.role === assistant.id &&
+          message.kind === "reply" &&
+          message.reply_to === null &&
+          message.content === result,
+        ).at(-1)
+      : undefined,
+  );
+  const progress = $derived(
+    session.status === "running"
+      ? session.events.filter((event) =>
+          event.agent_id === assistant?.id && event.executor_intent,
+        ).at(-1)?.executor_intent ?? "正在处理任务…"
+      : "",
+  );
 
   const roleName = (id: AgentId) => memberLabel(session.agents, id);
 
@@ -40,7 +58,6 @@
       : null,
   );
 
-  // If the selected agent disappears (e.g. snapshot reset), fall back to "all"
   $effect(() => {
     if (
       selectedAgent &&
@@ -58,35 +75,32 @@
     ),
   ]);
 
-  const activeMessages = $derived(
-    activeChannel === "task"
-      ? session.messages.filter((m) =>
-          m.sender.type === "user" || (m.sender.role === assistant?.id && m.reply_to !== null))
-      : activeChannel === "all"
-      ? session.messages
-      : activeChannel.startsWith("role:")
-        ? session.messages.filter((m) =>
-            inRole(m, activeChannel.slice(5) as AgentId),
-          )
-        : session.messages.filter(
-            (m) =>
-              conversationKey(m) === activeChannel ||
-              (m.reply_to &&
-                conversationKey(
-                  session.messages.find((p) => p.id === m.reply_to) ?? m,
-                ) === activeChannel),
-          ),
-  );
+  const activeMessages = $derived.by(() => {
+    if (activeChannel === "task") {
+      return session.messages.filter((message) =>
+        message.id === deliveredMessage?.id ||
+        message.sender.type === "user" ||
+        (message.sender.role === assistant?.id && message.reply_to !== null),
+      );
+    }
+    if (activeChannel === "all") return session.messages;
+    if (selectedAgent) {
+      return session.messages.filter((message) => inRole(message, selectedAgent));
+    }
+    return session.messages.filter((message) =>
+      conversationKey(message) === activeChannel ||
+      (message.reply_to &&
+        conversationKey(
+          session.messages.find((parent) => parent.id === message.reply_to) ?? message,
+        ) === activeChannel),
+    );
+  });
 
-  const activeTitle = $derived(
-    activeChannel === "task"
-      ? "助理"
-      : activeChannel === "all"
-      ? "成员消息"
-      : activeChannel.startsWith("role:")
-        ? roleName(activeChannel.slice(5))
-        : channelLabel(activeChannel),
-  );
+  const activeTitle = $derived.by(() => {
+    if (activeChannel === "task") return "助理";
+    if (activeChannel === "all") return "成员消息";
+    return selectedAgent ? roleName(selectedAgent) : channelLabel(activeChannel);
+  });
 
   function channelLabel(key: string): string {
     const roles = key.split(",") as AgentId[];
@@ -134,7 +148,6 @@
           {session.goal || "正在载入任务…"}
         </h2>
       </div>
-
     </div>
 
     <div class="ws-header-actions">
@@ -196,53 +209,53 @@
               <button type="button" class="sm" onclick={() => selectChannel(key)}>{channelLabel(key)}</button>
             {/each}
           {:else}
-      <div class="ws-metrics">
-        {#if session.branch}
-          <span class="metric-chip mono" title={`Git 分支：${session.branch}`}>
-            <GitBranch size={12} />
-            <span>{session.branch}</span>
-          </span>
-        {/if}
-        <span class="metric-chip tabular">
-          <Footprints size={12} />
-          <span>{session.progress.steps} 步</span>
-        </span>
-        <span class="metric-chip tabular">
-          <Cpu size={12} />
-          <span>{formatTokens(session.progress.tokens_used)} tokens</span>
-        </span>
-        <span class="metric-chip tabular">
-          <Clock size={12} />
-          <span>{formatDuration(session.progress.wall_clock_secs)}</span>
-        </span>
-        {#if session.progress.pct_used > 0}
-          <span class="budget-meter" title={`预算已使用 ${Math.round(session.progress.pct_used)}%`}>
-            <span class="budget-bar">
-              <span
-                class="budget-fill"
-                style={`width: ${Math.min(100, Math.max(2, session.progress.pct_used))}%`}
-              ></span>
-            </span>
-            <span class="tabular">{Math.round(session.progress.pct_used)}%</span>
-          </span>
-        {/if}
-      </div>
-          {#if session.taskModels.length}
-            <details class="disclosure">
-              <summary>任务模型分配</summary>
-              <dl class="disclosure-body">
-                {#each session.taskModels as assignment (assignment.role)}
-                  <dt>{assignment.role === "reflection" ? "记忆反思" : roleLabel(assignment.role)}</dt>
-                  <dd>{assignment.model} · {session.providers.find((p) => p.profile.id === assignment.connection_id)?.profile.name ?? assignment.connection_id}</dd>
-                {/each}
-              </dl>
-            </details>
-          {/if}
-          <ActivityFeed
-            nodes={session.agents}
-            events={session.events}
-            decisions={session.decisions}
-          />
+            <div class="ws-metrics">
+              {#if session.branch}
+                <span class="metric-chip mono" title={`Git 分支：${session.branch}`}>
+                  <GitBranch size={12} />
+                  <span>{session.branch}</span>
+                </span>
+              {/if}
+              <span class="metric-chip tabular">
+                <Footprints size={12} />
+                <span>{session.progress.steps} 步</span>
+              </span>
+              <span class="metric-chip tabular">
+                <Cpu size={12} />
+                <span>{formatTokens(session.progress.tokens_used)} tokens</span>
+              </span>
+              <span class="metric-chip tabular">
+                <Clock size={12} />
+                <span>{formatDuration(session.progress.wall_clock_secs)}</span>
+              </span>
+              {#if session.progress.pct_used > 0}
+                <span class="budget-meter" title={`预算已使用 ${Math.round(session.progress.pct_used)}%`}>
+                  <span class="budget-bar">
+                    <span
+                      class="budget-fill"
+                      style={`width: ${Math.min(100, Math.max(2, session.progress.pct_used))}%`}
+                    ></span>
+                  </span>
+                  <span class="tabular">{Math.round(session.progress.pct_used)}%</span>
+                </span>
+              {/if}
+            </div>
+            {#if session.taskModels.length}
+              <details class="disclosure">
+                <summary>任务模型分配</summary>
+                <dl class="disclosure-body">
+                  {#each session.taskModels as assignment (assignment.role)}
+                    <dt>{assignment.role === "reflection" ? "记忆反思" : roleLabel(assignment.role)}</dt>
+                    <dd>{assignment.model} · {session.providers.find((p) => p.profile.id === assignment.connection_id)?.profile.name ?? assignment.connection_id}</dd>
+                  {/each}
+                </dl>
+              </details>
+            {/if}
+            <ActivityFeed
+              nodes={session.agents}
+              events={session.events}
+              decisions={session.decisions}
+            />
           {/if}
         </div>
       </aside>
@@ -255,7 +268,9 @@
             {session}
             role={selectedAgent}
             title={activeTitle}
-            result={activeChannel === "task" ? result : ""}
+            result={activeChannel === "task" && !deliveredMessage ? result : ""}
+            progress={activeChannel === "task" ? progress : ""}
+            taskConversation={activeChannel === "task"}
             messages={activeMessages}
           />
         {/key}

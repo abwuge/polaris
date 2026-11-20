@@ -15,3 +15,6 @@ GPT 执行者调用配置接口的 `POST /responses/compact`，将较早步骤�
 接口格式与续接规则：[OpenAI Compaction](https://developers.openai.com/api/docs/guides/compaction)、[Codex Prompting Guide](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide)。
 
 任务默认不预设 token、时长、步数或补做次数限额。需要设限时在设置 → 执行的折叠详情中填写；留空取消该项限额。实际用量在任务 → 运行详情中查看。
+
+
+执行请求把任务指令和按顺序追加的历史放在前面，当前纠正、补充消息和动态召回放在后面，以便模型服务复用相同前缀。缓存由模型服务决定。任务 → 运行详情 → 模型用量显示输入、输出和可取得的缓存命中 token。同一步内发生的续推理和压缩可合并计量。缓存命中量属于输入量，任务累计用量另计远程记忆检索的嵌入 token。
