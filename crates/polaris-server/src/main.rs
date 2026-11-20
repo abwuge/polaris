@@ -48,15 +48,10 @@ struct Args {
     #[arg(long, default_value_t = false)]
     print_endpoint: bool,
 
-    /// P2P root rendezvous URL or host. Defaults to the public Polaris root.
+    /// Register with this WebRTC signaling endpoint.
     #[cfg(feature = "p2p")]
-    #[arg(long, default_value = p2p::DEFAULT_P2P_ROOT)]
-    p2p_root: String,
-
-    #[cfg(feature = "p2p")]
-    /// Disable automatic registration with the P2P root.
-    #[arg(long, default_value_t = false)]
-    no_p2p: bool,
+    #[arg(long)]
+    p2p_root: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -121,11 +116,7 @@ async fn main() -> Result<()> {
         .with_context(|| format!("binding {bind}"))?;
     let local = listener.local_addr()?;
     #[cfg(feature = "p2p")]
-    let p2p_url = if args.no_p2p {
-        None
-    } else {
-        Some(p2p::normalize_rendezvous_url(&args.p2p_root))
-    };
+    let p2p_url = args.p2p_root.as_deref().map(p2p::normalize_rendezvous_url);
 
     #[cfg(not(feature = "p2p"))]
     let p2p_url: Option<String> = None;
@@ -336,10 +327,8 @@ fn restart_command(home: &Path, args: &Args) -> Result<()> {
     cmd.arg("--bind").arg(&bind);
     cmd.arg("--data-dir").arg(home);
     #[cfg(feature = "p2p")]
-    cmd.arg("--p2p-root").arg(&args.p2p_root);
-    #[cfg(feature = "p2p")]
-    if args.no_p2p {
-        cmd.arg("--no-p2p");
+    if let Some(root) = &args.p2p_root {
+        cmd.arg("--p2p-root").arg(root);
     }
     if args.print_endpoint {
         cmd.arg("--print-endpoint");

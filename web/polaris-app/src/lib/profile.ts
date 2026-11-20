@@ -2,7 +2,6 @@ import type { TransportKind } from "./protocol/client";
 
 const COOKIE = "polaris.profiles";
 const COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
-const DEFAULT_P2P_WS = "wss://polaris.hxwu.top/p2p";
 
 export interface ConnectionProfile {
   id: string;
@@ -74,7 +73,7 @@ export function createProfile(
   return {
     id: `p_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`,
     label: label || endpoints.host,
-    url: url || endpoints.host,
+    url: url.trim(),
     token,
     ws: endpoints.ws,
     transport: endpoints.transport,
@@ -87,13 +86,7 @@ function normalizeEndpoint(input: string): {
   transport: TransportKind;
 } {
   let text = input.trim();
-  if (!text) {
-    return {
-      host: "polaris.hxwu.top",
-      ws: DEFAULT_P2P_WS,
-      transport: "webrtc-direct",
-    };
-  }
+  if (!text) throw new Error("请输入连接地址");
   if (!/^[a-z]+:\/\//i.test(text)) {
     text = `http://${text}`;
   }

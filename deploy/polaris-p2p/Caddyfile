@@ -1,4 +1,4 @@
-polaris.hxwu.top {
+polaris.example.com {
     redir /web /web/
     handle_path /web/* {
         root * /opt/polaris-web

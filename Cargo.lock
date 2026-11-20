@@ -3960,23 +3960,15 @@ name = "polaris-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "futures-util",
- "getrandom 0.2.17",
- "js-sys",
  "polaris-core",
  "polaris-protocol",
- "serde",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "tokio-tungstenite",
  "tracing",
- "url",
  "uuid",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
 ]
 
 [[package]]

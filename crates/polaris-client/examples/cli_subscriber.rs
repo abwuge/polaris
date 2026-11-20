@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use polaris_client::{Client, ConnectOptions, Transport};
+use polaris_client::{Client, ConnectOptions};
 use polaris_protocol::{ClientKind, Command, ServerEvent};
 
 #[tokio::main]
@@ -17,7 +17,6 @@ async fn main() -> anyhow::Result<()> {
         token,
         client_id: uuid::Uuid::new_v4(),
         client_kind: ClientKind::Cli,
-        transport: Transport::WebSocket,
     };
 
     let client = Client::connect(opts).await?;

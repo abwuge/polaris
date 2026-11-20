@@ -23,8 +23,6 @@ use polaris_server::ws::{handle_text_connection, InboundText};
 
 type RootWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
-pub const DEFAULT_P2P_ROOT: &str = "polaris.hxwu.top";
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Control {

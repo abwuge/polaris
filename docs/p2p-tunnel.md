@@ -1,6 +1,6 @@
 # Polaris P2P Connectivity
 
-Polaris uses WebRTC for remote connections. The public root exchanges offer, answer and ICE messages. Business protocol frames travel directly between the client and `polaris-server` over a DataChannel.
+Polaris uses WebRTC for remote connections. The signaling server exchanges offer, answer and ICE messages. Business protocol frames travel directly between the client and `polaris-server` over a DataChannel.
 
 WebRTC direct mode has no TURN server configured. That is intentional: if ICE
 cannot establish a direct candidate pair, the connection fails instead of
@@ -8,19 +8,9 @@ falling back to relaying task data through the root.
 
 ## WebRTC direct mode
 
-`polaris-server` registers itself with the public root automatically unless
-started with `--no-p2p`. The registration key is the device token stored in
-`~/.polaris/device-token` and surfaced in `~/.polaris/server.json`.
-
-The hosted web client uses:
-
-```text
-wss://polaris.hxwu.top/p2p
-```
-
-as a signaling endpoint when the URL field is left empty. The token entered in
-Settings → Connection identifies the registered server and also authenticates the
-Polaris protocol after the DataChannel opens.
+Start the server with `polaris-server --p2p-root wss://polaris.example.com/p2p`.
+In Settings → Connection, enter the same URL and the server’s device token.
+The token identifies the registered server and authenticates the connection.
 
 Data path:
 
@@ -31,7 +21,7 @@ browser <==== WebRTC DataChannel direct path ====> polaris-server
 Signaling path:
 
 ```text
-browser <-- offer/answer/candidates only --> polaris.hxwu.top <-- offer/answer/candidates only --> polaris-server
+browser <-- offer/answer/candidates only --> polaris.example.com <-- offer/answer/candidates only --> polaris-server
 ```
 
 ## Run a signaling root
@@ -45,7 +35,7 @@ polaris-p2p rendezvous --bind 127.0.0.1:7777
 Caddy terminates TLS:
 
 ```caddyfile
-polaris.hxwu.top {
+polaris.example.com {
     reverse_proxy 127.0.0.1:7777
 }
 ```

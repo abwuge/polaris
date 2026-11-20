@@ -4,57 +4,19 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "WebSocket client for polaris-server (native + wasm)"
-
-[lib]
-crate-type = ["cdylib", "rlib"]
+description = "WebSocket client for polaris-server"
 
 [dependencies]
 polaris-core = { path = "../polaris-core" }
 polaris-protocol = { path = "../polaris-protocol" }
-serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 futures-util = "0.3"
-async-trait.workspace = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-anyhow.workspace = true
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { workspace = true }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect"] }
-url = "2.5"
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-js-sys = "0.3"
-uuid = { version = "1.10", features = ["v4", "serde", "js"] }
-getrandom = { version = "0.2", features = ["js"] }
-web-sys = { version = "0.3", features = [
-    "WebSocket",
-    "MessageEvent",
-    "ErrorEvent",
-    "CloseEvent",
-    "BinaryType",
-    "CustomEvent",
-    "CustomEventInit",
-    "EventTarget",
-    "RtcConfiguration",
-    "RtcDataChannel",
-    "RtcDataChannelState",
-    "RtcDataChannelType",
-    "RtcIceCandidate",
-    "RtcIceCandidateInit",
-    "RtcIceServer",
-    "RtcPeerConnection",
-    "RtcPeerConnectionIceEvent",
-    "RtcSdpType",
-    "RtcSessionDescription",
-    "RtcSessionDescriptionInit",
-    "Window",
-    "console",
-] }
+[dev-dependencies]
+anyhow.workspace = true

@@ -1,28 +1,12 @@
-//! Polaris client library — native (tokio-tungstenite) and wasm (web-sys).
-//!
-//! API surface:
-//! - [`Client::connect`] — opens a websocket, sends Hello.
-//! - [`Client::send`] — fire a Command.
-//! - [`Client::events`] — async receiver of inbound `ServerEvent`s.
-//!
-//! On native, reconnection is handled by the caller; the inbound stream
-//! ends when the websocket closes. wasm builds expose the same surface
-//! (callbacks pump into a tokio mpsc-equivalent).
+//! Native WebSocket client.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use polaris_protocol::{ClientKind, Command, Frame, ServerEvent, PROTOCOL_VERSION};
 
-#[cfg(not(target_arch = "wasm32"))]
 mod native;
-#[cfg(target_arch = "wasm32")]
-mod wasm;
-
-#[cfg(not(target_arch = "wasm32"))]
 pub use native::Client;
-#[cfg(target_arch = "wasm32")]
-pub use wasm::Client;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -50,20 +34,10 @@ impl SeqGen {
 
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    /// WebSocket URL for the runtime API, or the signaling URL when
-    /// `transport` is [`Transport::WebRtcDirect`].
     pub url: String,
     pub token: String,
     pub client_id: uuid::Uuid,
     pub client_kind: ClientKind,
-    pub transport: Transport,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Transport {
-    #[default]
-    WebSocket,
-    WebRtcDirect,
 }
 
 pub fn make_hello(opts: &ConnectOptions) -> Command {

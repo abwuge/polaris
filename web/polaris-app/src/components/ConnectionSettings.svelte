@@ -151,14 +151,15 @@
         <label class="field-label" for="conn-url">连接地址</label>
         <input
           id="conn-url"
+          required
           class="mono-input"
           bind:value={url}
-          placeholder="例如 127.0.0.1:7890；留空默认使用 Polaris P2P 根节点"
+          placeholder="127.0.0.1:8787 或 wss://example.com/p2p"
         />
       </div>
 
       <div class="form-actions">
-        <button class="primary" type="submit" disabled={busy || !token.trim()}>
+        <button class="primary" type="submit" disabled={busy || !token.trim() || !url.trim()}>
           <Plug size={14} />
           <span>{busy ? "正在连接…" : "保存并连接"}</span>
         </button>
