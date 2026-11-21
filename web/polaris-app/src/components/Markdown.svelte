@@ -1,6 +1,7 @@
 <script lang="ts">
   import DOMPurify from "dompurify";
   import { marked } from "marked";
+  import { openExternal } from "../lib/session.svelte";
 
   let { text }: { text: string } = $props();
 
@@ -11,10 +12,28 @@
     ALLOWED_ATTR: ["href", "title", "start"],
     ALLOWED_URI_REGEXP: /^https?:\/\//i,
     ALLOW_DATA_ATTR: false,
-  }));
+  }).replaceAll("<a ", '<a target="_blank" rel="noopener noreferrer" '));
+
+  function interceptLinks(node: HTMLElement) {
+    const onClick = (event: MouseEvent) => {
+      const anchor = (event.target as HTMLElement | null)?.closest("a");
+      if (!anchor) return;
+      const href = anchor.getAttribute("href");
+      if (href && /^https?:\/\//i.test(href)) {
+        event.preventDefault();
+        openExternal(href);
+      }
+    };
+    node.addEventListener("click", onClick);
+    return {
+      destroy() {
+        node.removeEventListener("click", onClick);
+      },
+    };
+  }
 </script>
 
-<div class="markdown">{@html html}</div>
+<div class="markdown" use:interceptLinks>{@html html}</div>
 
 <style>
   .markdown {

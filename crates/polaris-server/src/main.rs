@@ -185,7 +185,6 @@ async fn main() -> Result<()> {
         tokio::spawn(p2p::run_server_registration(
             p2p_url,
             token.clone(),
-            token.clone(),
             state.clone(),
         ));
     }

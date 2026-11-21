@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,12 +11,21 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{accept_async, WebSocketStream};
+use tokio_tungstenite::{accept_async_with_config, WebSocketStream};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
 type RootWs = WebSocketStream<TcpStream>;
+
+const MAX_SERVERS: usize = 1024;
+const MAX_PENDING: usize = 1024;
+const MAX_WS_MESSAGE_BYTES: usize = 256 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const SIGNAL_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+const SIGNAL_RELAY_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Parser, Debug)]
 #[command(name = "polaris-p2p", about = "Polaris WebRTC signaling rendezvous")]
@@ -49,14 +57,14 @@ enum Control {
     #[serde(rename = "incoming_webrtc")]
     IncomingWebRtc {
         session: String,
-        signal_id: u64,
+        signal_id: String,
         sdp: String,
     },
     #[serde(rename = "accept_webrtc")]
     AcceptWebRtc {
         session: String,
         secret: String,
-        signal_id: u64,
+        signal_id: String,
     },
     #[serde(rename = "webrtc_offer")]
     WebRtcOffer {
@@ -87,11 +95,15 @@ struct ServerHandle {
     tx: mpsc::UnboundedSender<Control>,
 }
 
+struct PendingSignal {
+    session: String,
+    ws: RootWs,
+}
+
 #[derive(Default)]
 struct RendezvousState {
     servers: Mutex<HashMap<String, ServerHandle>>,
-    pending: Mutex<HashMap<u64, RootWs>>,
-    next_signal_id: AtomicU64,
+    pending: Mutex<HashMap<String, PendingSignal>>,
 }
 
 #[tokio::main]
@@ -128,16 +140,46 @@ async fn serve_rendezvous(listener: TcpListener) -> Result<()> {
     }
 }
 
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig {
+        max_message_size: Some(MAX_WS_MESSAGE_BYTES),
+        max_frame_size: Some(MAX_WS_MESSAGE_BYTES),
+        ..Default::default()
+    }
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let max = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ba ^ bb);
+    }
+    diff == 0
+}
+
+fn session_tag(session: &str) -> &str {
+    &session[..session.len().min(8)]
+}
+
 async fn handle_rendezvous_conn(
     state: Arc<RendezvousState>,
     stream: TcpStream,
     peer: SocketAddr,
 ) -> Result<()> {
-    let mut ws = accept_async(stream)
+    let mut ws = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        accept_async_with_config(stream, Some(ws_config())),
+    )
+    .await
+    .context("websocket handshake timed out")?
+    .with_context(|| format!("accepting websocket from {peer}"))?;
+    let first_text = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_text_ws(&mut ws))
         .await
-        .with_context(|| format!("accepting websocket from {peer}"))?;
-    let first_text = read_text_ws(&mut ws)
-        .await
+        .context("reading first websocket frame timed out")?
         .context("reading first websocket frame")?;
 
     let first: Control = match serde_json::from_str(&first_text) {
@@ -157,9 +199,47 @@ async fn handle_rendezvous_conn(
 
     match first {
         Control::RegisterServer { session, secret } => {
+            if session.is_empty() || secret.is_empty() || session.len() > 128 || secret.len() > 256
+            {
+                write_control_ws(
+                    &mut ws,
+                    &Control::Error {
+                        message: "invalid session or secret".into(),
+                    },
+                )
+                .await
+                .ok();
+                return Ok(());
+            }
             let (tx, mut rx) = mpsc::unbounded_channel::<Control>();
             {
                 let mut servers = state.servers.lock().await;
+                if let Some(existing) = servers.get(&session) {
+                    if !existing.tx.is_closed() && !constant_time_eq(&existing.secret, &secret) {
+                        drop(servers);
+                        write_control_ws(
+                            &mut ws,
+                            &Control::Error {
+                                message: "session is already registered with a different secret"
+                                    .into(),
+                            },
+                        )
+                        .await
+                        .ok();
+                        return Ok(());
+                    }
+                } else if servers.len() >= MAX_SERVERS {
+                    drop(servers);
+                    write_control_ws(
+                        &mut ws,
+                        &Control::Error {
+                            message: "rendezvous capacity reached".into(),
+                        },
+                    )
+                    .await
+                    .ok();
+                    return Ok(());
+                }
                 servers.insert(
                     session.clone(),
                     ServerHandle {
@@ -175,7 +255,10 @@ async fn handle_rendezvous_conn(
                 },
             )
             .await?;
-            info!("server registered session={session} from {peer}");
+            info!(
+                "server registered session={}.. from {peer}",
+                session_tag(&session)
+            );
 
             loop {
                 tokio::select! {
@@ -201,7 +284,7 @@ async fn handle_rendezvous_conn(
             {
                 servers.remove(&session);
             }
-            info!("server unregistered session={session}");
+            info!("server unregistered session={}..", session_tag(&session));
             Ok(())
         }
         Control::WebRtcOffer {
@@ -224,7 +307,7 @@ async fn handle_rendezvous_conn(
                 .ok();
                 return Ok(());
             };
-            if handle.secret != secret {
+            if !constant_time_eq(&handle.secret, &secret) {
                 write_control_ws(
                     &mut ws,
                     &Control::Error {
@@ -236,20 +319,41 @@ async fn handle_rendezvous_conn(
                 return Ok(());
             }
 
-            let signal_id = state.next_signal_id.fetch_add(1, Ordering::Relaxed) + 1;
-            state.pending.lock().await.insert(signal_id, ws);
+            let signal_id = Uuid::new_v4().to_string();
+            {
+                let mut pending = state.pending.lock().await;
+                if pending.len() >= MAX_PENDING {
+                    drop(pending);
+                    write_control_ws(
+                        &mut ws,
+                        &Control::Error {
+                            message: "too many pending signaling sessions".into(),
+                        },
+                    )
+                    .await
+                    .ok();
+                    return Ok(());
+                }
+                pending.insert(
+                    signal_id.clone(),
+                    PendingSignal {
+                        session: session.clone(),
+                        ws,
+                    },
+                );
+            }
             if handle
                 .tx
                 .send(Control::IncomingWebRtc {
                     session: session.clone(),
-                    signal_id,
+                    signal_id: signal_id.clone(),
                     sdp,
                 })
                 .is_err()
             {
                 let mut pending = state.pending.lock().await;
                 if let Some(pending) = pending.remove(&signal_id) {
-                    reject_pending_signal(pending, "server disconnected")
+                    reject_pending_signal(pending.ws, "server disconnected")
                         .await
                         .ok();
                 }
@@ -258,11 +362,11 @@ async fn handle_rendezvous_conn(
 
             let state2 = state.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                tokio::time::sleep(SIGNAL_ACCEPT_TIMEOUT).await;
                 let stale = state2.pending.lock().await.remove(&signal_id);
                 if let Some(pending) = stale {
                     warn!("webrtc signal {signal_id} timed out waiting for server accept");
-                    reject_pending_signal(pending, "server accept timed out")
+                    reject_pending_signal(pending.ws, "server accept timed out")
                         .await
                         .ok();
                 }
@@ -278,7 +382,7 @@ async fn handle_rendezvous_conn(
                 let servers = state.servers.lock().await;
                 servers
                     .get(&session)
-                    .is_some_and(|handle| handle.secret == secret)
+                    .is_some_and(|handle| constant_time_eq(&handle.secret, &secret))
             };
             if !valid {
                 write_control_ws(
@@ -292,7 +396,18 @@ async fn handle_rendezvous_conn(
                 return Ok(());
             }
 
-            let Some(client_ws) = state.pending.lock().await.remove(&signal_id) else {
+            let client_ws = {
+                let mut pending = state.pending.lock().await;
+                let matches_session = pending
+                    .get(&signal_id)
+                    .is_some_and(|entry| entry.session == session);
+                if matches_session {
+                    pending.remove(&signal_id).map(|entry| entry.ws)
+                } else {
+                    None
+                }
+            };
+            let Some(client_ws) = client_ws else {
                 write_control_ws(
                     &mut ws,
                     &Control::Error {
@@ -303,11 +418,16 @@ async fn handle_rendezvous_conn(
                 .ok();
                 return Ok(());
             };
-            info!("paired webrtc signaling {signal_id} for session={session}");
+            info!(
+                "paired webrtc signaling {signal_id} for session={}..",
+                session_tag(&session)
+            );
             tokio::spawn(async move {
-                match relay_websockets(client_ws, ws).await {
-                    Ok(()) => info!("webrtc signaling {signal_id} closed"),
-                    Err(e) => warn!("webrtc signaling {signal_id} failed: {e:#}"),
+                match tokio::time::timeout(SIGNAL_RELAY_TTL, relay_websockets(client_ws, ws)).await
+                {
+                    Ok(Ok(())) => info!("webrtc signaling {signal_id} closed"),
+                    Ok(Err(e)) => warn!("webrtc signaling {signal_id} failed: {e:#}"),
+                    Err(_) => info!("webrtc signaling {signal_id} expired after ttl"),
                 }
             });
             Ok(())
@@ -464,36 +584,144 @@ mod tests {
             let url = format!("ws://{}/p2p", listener.local_addr()?);
             let rendezvous = tokio::spawn(serve_rendezvous(listener));
             let (mut server, _) = connect_async(&url).await?;
-            write_control_ws(&mut server, &Control::RegisterServer { session: "device".into(), secret: "secret".into() }).await?;
-            assert!(matches!(read_control_ws(&mut server).await?, Control::ServerRegistered { .. }));
+            write_control_ws(
+                &mut server,
+                &Control::RegisterServer {
+                    session: "device".into(),
+                    secret: "secret".into(),
+                },
+            )
+            .await?;
+            assert!(matches!(
+                read_control_ws(&mut server).await?,
+                Control::ServerRegistered { .. }
+            ));
+
+            // Another server with wrong secret cannot hijack an active session.
+            let (mut hijacker, _) = connect_async(&url).await?;
+            write_control_ws(
+                &mut hijacker,
+                &Control::RegisterServer {
+                    session: "device".into(),
+                    secret: "other-secret".into(),
+                },
+            )
+            .await?;
+            assert!(matches!(
+                read_control_ws(&mut hijacker).await?,
+                Control::Error { .. }
+            ));
+
+            // Register a second legitimate session and verify it cannot steal device's pending signal.
+            let (mut other_server, _) = connect_async(&url).await?;
+            write_control_ws(
+                &mut other_server,
+                &Control::RegisterServer {
+                    session: "other-device".into(),
+                    secret: "other-secret".into(),
+                },
+            )
+            .await?;
+            assert!(matches!(
+                read_control_ws(&mut other_server).await?,
+                Control::ServerRegistered { .. }
+            ));
 
             let (mut rejected, _) = connect_async(&url).await?;
-            write_control_ws(&mut rejected, &Control::WebRtcOffer { session: "device".into(), secret: "wrong".into(), sdp: "offer".into() }).await?;
-            assert!(matches!(read_control_ws(&mut rejected).await?, Control::Error { .. }));
+            write_control_ws(
+                &mut rejected,
+                &Control::WebRtcOffer {
+                    session: "device".into(),
+                    secret: "wrong".into(),
+                    sdp: "offer".into(),
+                },
+            )
+            .await?;
+            assert!(matches!(
+                read_control_ws(&mut rejected).await?,
+                Control::Error { .. }
+            ));
 
             let (mut client, _) = connect_async(&url).await?;
-            write_control_ws(&mut client, &Control::WebRtcOffer { session: "device".into(), secret: "secret".into(), sdp: "offer".into() }).await?;
+            write_control_ws(
+                &mut client,
+                &Control::WebRtcOffer {
+                    session: "device".into(),
+                    secret: "secret".into(),
+                    sdp: "offer".into(),
+                },
+            )
+            .await?;
             let signal_id = match read_control_ws(&mut server).await? {
-                Control::IncomingWebRtc { session, signal_id, sdp } => {
+                Control::IncomingWebRtc {
+                    session,
+                    signal_id,
+                    sdp,
+                } => {
                     assert_eq!(session, "device");
                     assert_eq!(sdp, "offer");
                     signal_id
                 }
                 other => anyhow::bail!("unexpected offer: {other:?}"),
             };
+
+            // Cross-session AcceptWebRtc must be rejected and leave victim's pending signal intact.
+            let (mut thief, _) = connect_async(&url).await?;
+            write_control_ws(
+                &mut thief,
+                &Control::AcceptWebRtc {
+                    session: "other-device".into(),
+                    secret: "other-secret".into(),
+                    signal_id: signal_id.clone(),
+                },
+            )
+            .await?;
+            assert!(matches!(
+                read_control_ws(&mut thief).await?,
+                Control::Error { .. }
+            ));
+
             let (mut answer, _) = connect_async(&url).await?;
-            write_control_ws(&mut answer, &Control::AcceptWebRtc { session: "device".into(), secret: "secret".into(), signal_id }).await?;
-            write_control_ws(&mut answer, &Control::WebRtcAnswer { sdp: "answer".into() }).await?;
-            assert!(matches!(read_control_ws(&mut client).await?, Control::WebRtcAnswer { sdp } if sdp == "answer"));
+            write_control_ws(
+                &mut answer,
+                &Control::AcceptWebRtc {
+                    session: "device".into(),
+                    secret: "secret".into(),
+                    signal_id,
+                },
+            )
+            .await?;
+            write_control_ws(
+                &mut answer,
+                &Control::WebRtcAnswer {
+                    sdp: "answer".into(),
+                },
+            )
+            .await?;
+            assert!(matches!(
+                read_control_ws(&mut client).await?,
+                Control::WebRtcAnswer { sdp } if sdp == "answer"
+            ));
             let candidate = serde_json::json!({"candidate":"candidate:1", "sdpMid":"0"});
-            write_control_ws(&mut client, &Control::WebRtcCandidate { candidate: candidate.clone() }).await?;
-            assert!(matches!(read_control_ws(&mut answer).await?, Control::WebRtcCandidate { candidate: received } if received == candidate));
+            write_control_ws(
+                &mut client,
+                &Control::WebRtcCandidate {
+                    candidate: candidate.clone(),
+                },
+            )
+            .await?;
+            assert!(matches!(
+                read_control_ws(&mut answer).await?,
+                Control::WebRtcCandidate { candidate: received } if received == candidate
+            ));
             client.close(None).await?;
             answer.close(None).await?;
             server.close(None).await?;
+            other_server.close(None).await?;
             rendezvous.abort();
             anyhow::Ok(())
-        }).await?
+        })
+        .await?
     }
 
     #[tokio::test]
@@ -550,7 +778,7 @@ mod tests {
         let incoming: Control = serde_json::from_value(serde_json::json!({
             "type": "incoming_webrtc",
             "session": "session",
-            "signal_id": 1,
+            "signal_id": "sig-1",
             "sdp": "v=0\r\n"
         }))?;
         assert!(matches!(incoming, Control::IncomingWebRtc { .. }));
@@ -558,7 +786,7 @@ mod tests {
         let accept = Control::AcceptWebRtc {
             session: "session".into(),
             secret: "secret".into(),
-            signal_id: 1,
+            signal_id: "sig-1".into(),
         };
         assert_eq!(
             serde_json::to_value(&accept)?["type"],

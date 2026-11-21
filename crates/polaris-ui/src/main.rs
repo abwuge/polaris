@@ -50,6 +50,21 @@ fn main() -> Result<()> {
     let builder = WebViewBuilder::new()
         .with_initialization_script(profile)
         .with_custom_protocol("polaris".into(), |_id, request| asset_response(request))
+        .with_navigation_handler(|url| {
+            if url.starts_with("polaris://app/") {
+                return true;
+            }
+            if is_external_http_url(&url) {
+                let _ = open_browser(&url);
+            }
+            false
+        })
+        .with_new_window_req_handler(|url, _features| {
+            if is_external_http_url(&url) {
+                let _ = open_browser(&url);
+            }
+            wry::NewWindowResponse::Deny
+        })
         .with_ipc_handler(move |request| {
             #[cfg(target_os = "macos")]
             if let Ok(WorkspaceRequest { workspace }) = serde_json::from_str(request.body()) {
@@ -57,9 +72,7 @@ fn main() -> Result<()> {
                 return;
             }
             if let Ok(url) = serde_json::from_str::<String>(request.body()) {
-                if url.starts_with("https://auth.openai.com/")
-                    || url.starts_with("https://chatgpt.com/settings/")
-                {
+                if is_external_http_url(&url) {
                     let _ = open_browser(&url);
                 }
             }
@@ -162,18 +175,37 @@ fn desktop_profile_script(server: &ServerJson) -> String {
         "ws": format!("ws://{}:{}/ws", server.host, server.port),
         "transport": "websocket",
     });
-    let script = format!("window.__POLARIS_BOOTSTRAP__ = {profile}; window.__POLARIS_OPEN_EXTERNAL__ = url => window.ipc.postMessage(JSON.stringify(url));");
-    if cfg!(target_os = "macos") {
-        script
-            + r#"
-            window.__POLARIS_PICK_WORKSPACE__ = workspace => new Promise(resolve => {
-                window.addEventListener('polaris-workspace', event => resolve(event.detail), { once: true });
-                window.ipc.postMessage(JSON.stringify({ workspace }));
-            });
+    let workspace_hook = if cfg!(target_os = "macos") {
+        r#"
+            let pendingPick = null;
+            window.__POLARIS_PICK_WORKSPACE__ = workspace => {
+                if (pendingPick) return pendingPick;
+                pendingPick = new Promise(resolve => {
+                    window.addEventListener('polaris-workspace', event => {
+                        pendingPick = null;
+                        resolve(event.detail);
+                    }, { once: true });
+                    window.ipc.postMessage(JSON.stringify({ workspace }));
+                });
+                return pendingPick;
+            };
         "#
     } else {
-        script
-    }
+        ""
+    };
+    format!(
+        r#"(() => {{
+            if (window.location.protocol !== 'polaris:') return;
+            window.__POLARIS_BOOTSTRAP__ = {profile};
+            window.__POLARIS_OPEN_EXTERNAL__ = url => window.ipc.postMessage(JSON.stringify(url));
+            {workspace_hook}
+        }})();"#
+    )
+}
+
+fn is_external_http_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && !url.bytes().any(|b| b.is_ascii_control() || b == b' ')
 }
 
 #[cfg(target_os = "macos")]
@@ -306,13 +338,25 @@ fn polaris_home() -> PathBuf {
 
 fn spawn_server(home: &Path) -> Result<()> {
     let exe = locate_server_binary()?;
+    let log_dir = home.join("logs");
+    let (stdout, stderr) = match std::fs::create_dir_all(&log_dir).and_then(|()| {
+        let out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("server.log"))?;
+        let err = out.try_clone()?;
+        Ok((Stdio::from(out), Stdio::from(err)))
+    }) {
+        Ok(pair) => pair,
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("--bind")
         .arg("127.0.0.1:0")
         .arg("--data-dir")
         .arg(home)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
         .stdin(Stdio::null());
     #[cfg(unix)]
     {
@@ -387,7 +431,29 @@ fn which_binary(name: &str) -> Result<PathBuf> {
 }
 
 fn server_reachable(server: &ServerJson) -> bool {
-    format!("{}:{}", server.host, server.port)
-        .parse::<SocketAddr>()
-        .is_ok_and(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok())
+    use std::io::{Read, Write};
+
+    let Ok(addr) = format!("{}:{}", server.host, server.port).parse::<SocketAddr>() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req = format!(
+        "GET /info HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+        server.host, server.port
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 1024];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+    head.starts_with("HTTP/1.1 200")
+        && head.contains("\"server_id\"")
+        && head.contains("\"protocol\"")
 }
