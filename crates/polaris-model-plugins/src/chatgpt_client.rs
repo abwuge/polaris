@@ -12,7 +12,7 @@ impl ChatGptClient {
         Self {
             auth,
             provider_id,
-            http: reqwest::Client::new(),
+            http: super::http_client(),
         }
     }
 }

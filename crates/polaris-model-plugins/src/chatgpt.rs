@@ -219,19 +219,28 @@ impl ChatGptAuth {
             if !matches!(read, Ok(Ok(()))) {
                 continue;
             }
-            let line = String::from_utf8(request)?
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_owned();
-            let target = line
-                .strip_prefix("GET ")
-                .and_then(|v| v.strip_suffix(" HTTP/1.1"))
-                .unwrap_or("");
-            let url = Url::parse(&format!("http://127.0.0.1{target}"))?;
+            let Ok(text) = String::from_utf8(request) else {
+                continue;
+            };
+            let line = text.lines().next().unwrap_or("");
+            let mut parts = line.split_whitespace();
+            let (Some("GET"), Some(target), Some(proto)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                let _ = reply(&mut socket, 400, "登录请求不匹配，请返回 Polaris。", false).await;
+                continue;
+            };
+            if !proto.starts_with("HTTP/1.") {
+                let _ = reply(&mut socket, 400, "登录请求不匹配，请返回 Polaris。", false).await;
+                continue;
+            }
+            let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+                let _ = reply(&mut socket, 400, "登录请求不匹配，请返回 Polaris。", false).await;
+                continue;
+            };
             let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
             if url.path() != "/auth/callback" || params.get("state") != Some(&attempt.state) {
-                reply(&mut socket, 400, "登录请求不匹配，请返回 Polaris。", false).await?;
+                let _ = reply(&mut socket, 400, "登录请求不匹配，请返回 Polaris。", false).await;
                 continue;
             }
             let result = self.exchange(&attempt, &params).await;
@@ -384,7 +393,8 @@ impl ChatGptAuth {
                 .await?;
             if !response.status().is_success() {
                 let status = response.status();
-                let error: serde_json::Value = response.json().await?;
+                let body = response.text().await.unwrap_or_default();
+                let error = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
                 if error["error"].as_str() == Some("invalid_grant") {
                     registration.access_token = None;
                     registration.refresh_token = None;

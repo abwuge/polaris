@@ -49,6 +49,11 @@ pub(crate) async fn complete(
             result.line(line.trim_end_matches(['\r', '\n']))?;
         }
     }
+    if !buffer.is_empty() {
+        let line = String::from_utf8(buffer).map_err(|e| LlmError::Parse(e.to_string()))?;
+        result.line(line.trim_end_matches(['\r', '\n']))?;
+    }
+    result.line("")?;
     result.finish()
 }
 fn provider_error(error: reqwest::Error) -> LlmError {
@@ -85,6 +90,9 @@ impl ResponseStream {
                 return Ok(());
             }
             let data = std::mem::take(&mut self.data);
+            if data.trim() == "[DONE]" {
+                return Ok(());
+            }
             let event: Value =
                 serde_json::from_str(&data).map_err(|e| LlmError::Parse(e.to_string()))?;
             match event["type"].as_str() {
@@ -168,5 +176,23 @@ mod tests {
         assert_eq!(result.text, "完成");
         assert_eq!(result.usage.total(), 20);
         assert_eq!(result.usage.cached_input_tokens, Some(0));
+    }
+    #[test]
+    fn trailing_event_without_blank_line_and_done_sentinel_succeed() {
+        let mut stream = ResponseStream::default();
+        event(
+            &mut stream,
+            json!({"type":"response.output_text.delta","delta":"ok"}),
+        )
+        .unwrap();
+        stream
+            .line(r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":2}}}"#)
+            .unwrap();
+        stream.line("").unwrap();
+        stream.line("data: [DONE]").unwrap();
+        stream.line("").unwrap();
+        let result = stream.finish().unwrap();
+        assert_eq!(result.text, "ok");
+        assert_eq!(result.usage.total(), 7);
     }
 }

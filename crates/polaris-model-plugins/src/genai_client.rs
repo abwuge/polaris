@@ -21,8 +21,6 @@ use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUs
 pub struct GenaiClient {
     inner: Client,
     protocol: String,
-    endpoint: String,
-    key: String,
     http: reqwest::Client,
 }
 
@@ -82,9 +80,7 @@ impl GenaiClient {
         Ok(Self {
             inner: client,
             protocol: profile.protocol.clone(),
-            endpoint: endpoint_owned.unwrap_or_else(|| "https://api.openai.com/v1/".into()),
-            key,
-            http: reqwest::Client::new(),
+            http: super::http_client(),
         })
     }
 }
@@ -110,7 +106,22 @@ impl LlmClient for GenaiClient {
                 "GPT 远程压缩需要 OpenAI Responses 协议；请修改模型设置".into(),
             ));
         }
-        super::remote_compaction::compact(&self.http, &self.endpoint, &self.key, request).await
+        let target = self
+            .inner
+            .resolve_service_target(ModelIden::new(
+                AdapterKind::OpenAIResp,
+                request.model.0.clone(),
+            ))
+            .await
+            .map_err(provider_error)?;
+        let token = target.auth.single_key_value().unwrap_or_default();
+        super::remote_compaction::compact(
+            &self.http,
+            target.endpoint.base_url(),
+            &token,
+            request,
+        )
+        .await
     }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         if self.protocol == "openai" {
@@ -323,13 +334,12 @@ impl polaris_runtime::llm::models::ModelProvider for ApiProvider {
             .await
             .map_err(|_| anyhow::anyhow!("无法读取模型服务的连接配置"))?;
         // Discovery uses the same resolved endpoint and credentials as inference.
-        let base = target.endpoint.base_url();
+        let base = target.endpoint.base_url().trim_end_matches('/');
         let key = target.auth.single_key_value().ok();
         let mut request = client
             .http
             .get(format!(
-                "{}{}",
-                base,
+                "{base}/{}",
                 if profile.protocol == "ollama" {
                     "api/tags"
                 } else {

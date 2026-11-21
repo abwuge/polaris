@@ -25,12 +25,12 @@ pub(crate) async fn compact(
         .await
         .map_err(|_| LlmError::Provider("远程压缩请求无法连接，请检查模型服务地址".into()))?;
     let status = response.status();
-    let data: Value = response
-        .json()
+    let raw = response
+        .text()
         .await
-        .map_err(|_| LlmError::Parse("远程压缩接口返回格式错误".into()))?;
+        .map_err(|_| LlmError::Provider("读取远程压缩响应失败".into()))?;
     if !status.is_success() {
-        if super::context_length_error(&data["error"].to_string()) {
+        if status.is_client_error() && super::context_length_error(&raw) {
             return Err(LlmError::ContextLength);
         }
         let message = match status.as_u16() {
@@ -47,6 +47,8 @@ pub(crate) async fn compact(
         };
         return Err(LlmError::Provider(message));
     }
+    let data: Value =
+        serde_json::from_str(&raw).map_err(|_| LlmError::Parse("远程压缩接口返回格式错误".into()))?;
     parse(data)
 }
 

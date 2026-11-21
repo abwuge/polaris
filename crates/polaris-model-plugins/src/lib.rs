@@ -35,6 +35,15 @@ fn responses_usage(value: &serde_json::Value) -> TokenUsage {
 }
 
 #[cfg(any(feature = "api", feature = "chatgpt"))]
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(300))
+        .build()
+        .expect("HTTP client")
+}
+
+#[cfg(any(feature = "api", feature = "chatgpt"))]
 fn http_error(status: u16) -> String {
     match status {
         401 => "API 认证失败，请检查密钥".into(),
