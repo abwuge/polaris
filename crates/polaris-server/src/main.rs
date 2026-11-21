@@ -127,6 +127,11 @@ async fn main() -> Result<()> {
             .await
             .context("opening Store")?,
     );
+    match store.reconcile_orphaned_tasks().await {
+        Ok(0) => {}
+        Ok(n) => info!("reconciled {n} orphaned running task(s) from previous server session"),
+        Err(e) => tracing::warn!("reconciling orphaned tasks failed: {e}"),
+    }
 
     let (global_tx, _) = broadcast::channel(256);
     let server_id = uuid::Uuid::new_v4();
@@ -306,10 +311,17 @@ fn stop_command(home: &Path) -> Result<()> {
 
 fn restart_command(home: &Path, args: &Args) -> Result<()> {
     let previous = read_server_json(home)?;
-    if previous.as_ref().is_some_and(|info| pid_alive(info.pid)) {
+    if let Some(info) = previous.as_ref().filter(|info| pid_alive(info.pid)) {
         stop_command(home)?;
+        if pid_alive(info.pid) {
+            anyhow::bail!(
+                "previous polaris-server pid {} did not stop within timeout",
+                info.pid
+            );
+        }
     }
 
+    let previous_p2p = previous.as_ref().and_then(|info| info.p2p_url.clone());
     let bind = previous
         .map(|info| format!("{}:{}", info.bound_ip, info.port))
         .unwrap_or_else(|| args.bind.clone());
@@ -326,7 +338,7 @@ fn restart_command(home: &Path, args: &Args) -> Result<()> {
     cmd.arg("--bind").arg(&bind);
     cmd.arg("--data-dir").arg(home);
     #[cfg(feature = "p2p")]
-    if let Some(root) = &args.p2p_root {
+    if let Some(root) = args.p2p_root.as_deref().or(previous_p2p.as_deref()) {
         cmd.arg("--p2p-root").arg(root);
     }
     if args.print_endpoint {
@@ -521,9 +533,8 @@ fn write_server_json(
     version: &str,
     p2p_url: Option<&str>,
 ) -> Result<()> {
-    use std::io::Write;
-
     let path = paths::server_json_path(home);
+    let tmp_path = home.join(format!("server.json.tmp.{}", std::process::id()));
     let pid = std::process::id();
     let host = if addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
         "127.0.0.1".to_string()
@@ -541,14 +552,9 @@ fn write_server_json(
         "started_at": chrono::Utc::now().to_rfc3339(),
         "p2p_url": p2p_url,
     });
-    let mut f = std::fs::File::create(&path)?;
-    f.write_all(serde_json::to_string_pretty(&json)?.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        let _ = std::fs::set_permissions(&path, perms);
-    }
+    let text = serde_json::to_string_pretty(&json)?;
+    write_private_text_file(&tmp_path, &text)?;
+    std::fs::rename(&tmp_path, &path)?;
     Ok(())
 }
 

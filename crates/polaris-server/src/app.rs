@@ -9,6 +9,7 @@ use tokio::sync::broadcast;
 use crate::runtime_pool::RuntimePool;
 
 pub struct PendingLogin {
+    pub id: uuid::Uuid,
     pub url: String,
     pub task: tokio::task::JoinHandle<()>,
 }

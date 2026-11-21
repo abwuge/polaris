@@ -131,9 +131,9 @@ impl MemoryService {
                             this.embeddings.ensure(&settings.memory.embedding);
                         }
                         if !settings.memory.maintenance_paused {
-                            if let Err(_e) = this.process_next_job(None).await {
+                            if let Err(e) = this.process_next_job(None).await {
                                 tracing::warn!(
-                                    "memory maintenance job failed; task results are unaffected"
+                                    "memory maintenance job failed: {e}; task results are unaffected"
                                 );
                             }
                             if tick.is_multiple_of(60) {
@@ -208,11 +208,7 @@ impl MemoryService {
                 return Ok(false);
             }
         };
-        let mut tx = self.store.pool.begin().await?;
-        sqlx::query("UPDATE memory_records SET version=version WHERE id=?")
-            .bind(&record.id)
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
         let current:Option<i64>=sqlx::query_scalar("SELECT version FROM memory_records WHERE id=? AND status IN ('active','tentative','conflict')").bind(&record.id).fetch_optional(&mut *tx).await?;
         if current != Some(record.version as i64) {
             return Ok(false);

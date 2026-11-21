@@ -129,41 +129,53 @@ impl Store {
         Ok(())
     }
 
+    pub fn save_api_key(&self, provider_id: &str, key: &str) -> std::result::Result<(), String> {
+        let res = write_credential(&self.credentials_dir, provider_id, key);
+        self.invalidate_secret_cache();
+        res
+    }
+
+    pub fn load_api_key(&self, provider_id: &str) -> std::result::Result<Option<String>, String> {
+        read_credential(&self.credentials_dir, provider_id)
+    }
+
     pub async fn delete_provider(&self, id: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let saved: Option<String> =
             sqlx::query_scalar("SELECT value FROM app_settings WHERE key='app'")
                 .fetch_optional(&mut *tx)
                 .await?;
         if let Some(saved) = saved {
-            let mut settings: AppSettings = serde_json::from_str(&saved)?;
-            for role in [
-                &mut settings.executor,
-                &mut settings.quality_gate,
-                &mut settings.tech_director,
-                &mut settings.memory.reflection,
-            ] {
-                if role.profile_id == id {
-                    *role = RoleSettings::default();
+            if let Ok(mut settings) = serde_json::from_str::<AppSettings>(&saved) {
+                for role in [
+                    &mut settings.executor,
+                    &mut settings.quality_gate,
+                    &mut settings.tech_director,
+                    &mut settings.memory.reflection,
+                ] {
+                    if role.profile_id == id {
+                        *role = RoleSettings::default();
+                    }
                 }
+                if settings.primary_provider == id {
+                    settings.primary_provider.clear();
+                }
+                if settings.memory.embedding.provider_id == id {
+                    settings.memory.embedding.provider_id.clear();
+                }
+                sqlx::query("UPDATE app_settings SET value=? WHERE key='app'")
+                    .bind(serde_json::to_string(&settings)?)
+                    .execute(&mut *tx)
+                    .await?;
             }
-            if settings.primary_provider == id {
-                settings.primary_provider.clear();
-            }
-            if settings.memory.embedding.provider_id == id {
-                settings.memory.embedding.provider_id.clear();
-            }
-            sqlx::query("UPDATE app_settings SET value=? WHERE key='app'")
-                .bind(serde_json::to_string(&settings)?)
-                .execute(&mut *tx)
-                .await?;
         }
         sqlx::query("DELETE FROM providers WHERE id=?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        wipe_api_key(id).map_err(StoreError::Invalid)?;
         tx.commit().await?;
+        write_credential(&self.credentials_dir, id, "").map_err(StoreError::Invalid)?;
+        self.invalidate_secret_cache();
         Ok(())
     }
 

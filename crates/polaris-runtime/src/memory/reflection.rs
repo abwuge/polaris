@@ -61,10 +61,7 @@ impl MemoryService {
         }
         // Recover transient failures automatically, with hourly backoff and a daily budget.
         sqlx::query("UPDATE memory_jobs SET status='pending',attempts=0 WHERE status='failed' AND next_run<=?").bind(Utc::now().timestamp()).execute(&self.store.pool).await?;
-        let mut tx = self.store.pool.begin().await?;
-        sqlx::query("UPDATE memory_jobs SET attempts=attempts WHERE status='pending'")
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row=sqlx::query("SELECT id,task_id,attempts FROM memory_jobs WHERE status='pending' AND next_run<=? ORDER BY rowid LIMIT 1")
             .bind(Utc::now().timestamp()).fetch_optional(&mut *tx).await?;
         let Some(row) = row else { return Ok(false) };
@@ -79,7 +76,7 @@ impl MemoryService {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        let result = self.reflect(task_id, &settings.memory, client).await;
+        let result = self.reflect(&id, task_id, &settings.memory, client).await;
         match result {
             Ok(_) => {
                 sqlx::query(
@@ -110,10 +107,14 @@ impl MemoryService {
                             30 * (1 << attempts)
                         }
                 };
+                let detail = self.store.memory_scrub(&error.to_string()).await;
+                if !daily {
+                    tracing::warn!(job_id = %id, task_id = %task_id, "memory reflection failed: {detail}");
+                }
                 let message = if daily {
-                    "今日反思预算已用完，明日自动继续"
+                    "今日反思预算已用完，明日自动继续".into()
                 } else {
-                    "反思未完成，将自动重试，任务结果不受影响"
+                    format!("反思未完成（{detail}），将自动重试，任务结果不受影响")
                 };
                 sqlx::query("UPDATE memory_jobs SET status=?,message=?,next_run=? WHERE id=?")
                     .bind(status)
@@ -128,6 +129,7 @@ impl MemoryService {
     }
     async fn reflect(
         &self,
+        job_id: &str,
         task_id: TaskId,
         settings: &MemorySettings,
         client: Option<(Arc<dyn LlmClient>, ModelId)>,
@@ -180,16 +182,14 @@ impl MemoryService {
         }
         // Reserve before the call: a timeout/disconnection may still be billed by the
         // provider, and a process crash must not erase the independent budget.
-        let mut budget_tx = self.store.pool.begin().await?;
+        let mut budget_tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO memory_budget VALUES(?,?) ON CONFLICT(day) DO UPDATE SET tokens=tokens+excluded.tokens")
             .bind(&day).bind(usage_estimate).execute(&mut *budget_tx).await?;
-        sqlx::query(
-            "UPDATE memory_jobs SET tokens_used=tokens_used+? WHERE task_id=? AND status='running'",
-        )
-        .bind(usage_estimate)
-        .bind(task_id.to_string())
-        .execute(&mut *budget_tx)
-        .await?;
+        sqlx::query("UPDATE memory_jobs SET tokens_used=tokens_used+? WHERE id=?")
+            .bind(usage_estimate)
+            .bind(job_id)
+            .execute(&mut *budget_tx)
+            .await?;
         budget_tx.commit().await?;
         let response = tokio::time::timeout(
             Duration::from_secs(settings.reflection_timeout_secs),
@@ -202,13 +202,13 @@ impl MemoryService {
                     role: Role::User,
                     content: user,
                 }],
-                temperature: Some(0.0),
+                temperature: None,
                 max_tokens: max,
             }),
         )
         .await
         .map_err(|_| StoreError::Invalid("reflection timed out".into()))?
-        .map_err(|_| StoreError::Invalid("reflection provider failed".into()))?;
+        .map_err(|e| StoreError::Invalid(format!("reflection provider failed: {e}")))?;
         let reported = response.usage.total();
         let tokens = if reported == 0 {
             usage_estimate
@@ -217,19 +217,17 @@ impl MemoryService {
         };
         // Reconcile successful responses with reported usage; failures retain the reserve.
         let delta = tokens as i64 - usage_estimate as i64;
-        let mut budget_tx = self.store.pool.begin().await?;
+        let mut budget_tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("UPDATE memory_budget SET tokens=tokens+? WHERE day=?")
             .bind(delta)
             .bind(&day)
             .execute(&mut *budget_tx)
             .await?;
-        sqlx::query(
-            "UPDATE memory_jobs SET tokens_used=tokens_used+? WHERE task_id=? AND status='running'",
-        )
-        .bind(delta)
-        .bind(task_id.to_string())
-        .execute(&mut *budget_tx)
-        .await?;
+        sqlx::query("UPDATE memory_jobs SET tokens_used=tokens_used+? WHERE id=?")
+            .bind(delta)
+            .bind(job_id)
+            .execute(&mut *budget_tx)
+            .await?;
         budget_tx.commit().await?;
         #[derive(Deserialize)]
         struct Output {

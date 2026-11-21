@@ -83,6 +83,7 @@ impl RuntimePool {
 
     pub async fn remove(&self, task_id: TaskId) {
         self.tasks.lock().await.remove(&task_id);
+        self.chats.lock().await.remove(&task_id);
     }
 
     pub async fn set_cancel(&self, task_id: TaskId, cancel: CancelHandle) {
@@ -191,10 +192,33 @@ pub fn spawn_task_tailer(
                             | TaskStatus::Halted
                             | TaskStatus::Aborted
                     ) {
-                        // One last sweep of late events.
+                        // Final sweep of late events, chat messages, decisions, and progress.
+                        if let Ok(signature) = store.chat_signature(task_id).await {
+                            if Some(signature) != last_chat {
+                                let _ = global_tx.send(ServerEvent::ChatChanged { task_id });
+                            }
+                        }
                         if let Ok(evs) = store.events_after(task_id, last_event).await {
                             for ev in evs {
                                 channel.send(TaskScopedEvent::Event(ev));
+                            }
+                        }
+                        if let Ok(dec) = store.list_decisions(task_id).await {
+                            for decision in dec {
+                                let value = serde_json::to_string(&decision).unwrap_or_default();
+                                if last_decisions.get(&decision.id) != Some(&value) {
+                                    channel.send(TaskScopedEvent::Decision(decision));
+                                }
+                            }
+                        }
+                        if let Ok(Some(p)) = store.get_progress(task_id).await {
+                            if Some(p) != last_progress {
+                                channel.send(TaskScopedEvent::Progress(ProgressView {
+                                    steps: p.0,
+                                    tokens_used: p.1,
+                                    wall_clock_secs: p.2,
+                                    pct_used: p.3,
+                                }));
                             }
                         }
                         let _ = global_tx.send(ServerEvent::Alert {

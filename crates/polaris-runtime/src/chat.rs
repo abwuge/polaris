@@ -44,7 +44,13 @@ impl Store {
             }
             return Ok(prior);
         }
-        self.get_task(message.task_id).await?;
+        let task_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE id=?")
+            .bind(message.task_id.0.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+        if task_exists.is_none() {
+            return Err(StoreError::NotFound(format!("task {}", message.task_id)));
+        }
         let seq = sqlx::query("INSERT INTO chat_messages(id,task_id,body) VALUES(?,?,?)")
             .bind(message.id.to_string())
             .bind(message.task_id.0.to_string())

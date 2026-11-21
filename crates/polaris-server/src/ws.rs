@@ -12,7 +12,6 @@ use polaris_protocol::{
     Command, Frame, ModelAssignment, ProgressView, ProviderListItem, ServerEvent, TaskRow,
     TaskScopedEvent, PROTOCOL_VERSION,
 };
-use polaris_runtime::settings::{load_api_key, save_api_key};
 use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -110,7 +109,22 @@ pub async fn handle_text_connection(
     // Global broadcast pump (started after Hello accepted).
     let mut global_pump: Option<JoinHandle<()>> = None;
 
-    while let Some(msg) = receiver.recv().await {
+    while let Some(msg) = if authed {
+        receiver.recv().await
+    } else {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv()).await {
+            Ok(msg) => msg,
+            Err(_) => {
+                let _ = out_tx.send((
+                    None,
+                    ServerEvent::HelloRejected {
+                        reason: "hello timeout".into(),
+                    },
+                ));
+                None
+            }
+        }
+    } {
         let text = match msg {
             InboundText::Text(t) => t,
             InboundText::Close => break,
@@ -133,7 +147,7 @@ pub async fn handle_text_connection(
                     client_kind,
                     ..
                 } => {
-                    if token != state.token {
+                    if !constant_time_eq(&token, &state.token) {
                         let _ = out_tx.send((
                             Some(correlation),
                             ServerEvent::HelloRejected {
@@ -222,7 +236,10 @@ pub async fn handle_text_connection(
                 protocol,
                 provider_id,
             } => {
-                let mut login = state.login.lock().await;
+                if let Some(prev) = state.login.lock().await.take() {
+                    prev.task.abort();
+                    let _ = prev.task.await;
+                }
                 let begin = async {
                     if let Some(id) = &provider_id {
                         anyhow::ensure!(
@@ -235,6 +252,7 @@ pub async fn handle_text_connection(
                 .await;
                 match begin {
                     Ok(attempt) => {
+                        let attempt_id = uuid::Uuid::new_v4();
                         let _ = out_tx.send((
                             Some(correlation),
                             ServerEvent::AccountLoginStarted {
@@ -258,6 +276,7 @@ pub async fn handle_text_connection(
                                     }
                                 }
                                 app.store.put_provider(&profile).await?;
+                                app.store.invalidate_secret_cache();
                                 Ok::<_, anyhow::Error>(id)
                             }
                             .await;
@@ -265,14 +284,22 @@ pub async fn handle_text_connection(
                                 Ok(id) => (Some(id), None),
                                 Err(e) => (None, Some(e.to_string())),
                             };
-                            app.login.lock().await.take();
+                            let mut slot = app.login.lock().await;
+                            if slot.as_ref().is_some_and(|pending| pending.id == attempt_id) {
+                                slot.take();
+                            }
+                            drop(slot);
                             app.broadcast_global(ServerEvent::ProvidersChanged);
                             app.broadcast_global(ServerEvent::AccountLoginFinished {
                                 provider_id,
                                 error,
                             });
                         });
-                        *login = Some(PendingLogin { url, task });
+                        *state.login.lock().await = Some(PendingLogin {
+                            id: attempt_id,
+                            url,
+                            task,
+                        });
                     }
                     Err(e) => send_err(&out_tx, correlation, &e.to_string()),
                 }
@@ -281,6 +308,7 @@ pub async fn handle_text_connection(
                 if let Some(login) = state.login.lock().await.take() {
                     login.task.abort();
                     let _ = login.task.await;
+                    state.broadcast_global(ServerEvent::ProvidersChanged);
                 }
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
@@ -411,42 +439,59 @@ pub async fn handle_text_connection(
                 if let Some(prev) = task_subs.remove(&task_id) {
                     prev.abort();
                 }
-                let channel = state.pool.ensure(task_id).await;
-                let mut rx = channel.subscribe();
+                let is_active = state
+                    .store
+                    .get_task(task_id)
+                    .await
+                    .is_ok_and(|(task, _)| {
+                        matches!(task.status, TaskStatus::Pending | TaskStatus::Running)
+                    });
+                let live_rx = if is_active || state.pool.get(task_id).await.is_some() {
+                    Some(state.pool.ensure(task_id).await.subscribe())
+                } else {
+                    None
+                };
                 let out2 = out_tx.clone();
 
-                // Replay missed events from store.
+                // Replay missed events from store and remember the highest seq sent.
                 let after = since_seq.unwrap_or(EventSeq::ZERO);
+                let mut replayed_max = after;
                 if let Ok(events) = state.store.events_after(task_id, after).await {
                     for ev in events {
+                        replayed_max = replayed_max.max(ev.seq);
                         let _ = out2.send((None, ServerEvent::TaskEvent { task_id, event: ev }));
                     }
                 }
 
-                let handle = tokio::spawn(async move {
-                    while let Ok(ev) = rx.recv().await {
-                        let payload = match ev {
-                            TaskScopedEvent::Event(e) => {
-                                ServerEvent::TaskEvent { task_id, event: e }
+                if let Some(mut rx) = live_rx {
+                    let handle = tokio::spawn(async move {
+                        while let Ok(ev) = rx.recv().await {
+                            let payload = match ev {
+                                TaskScopedEvent::Event(e) => {
+                                    if e.seq <= replayed_max {
+                                        continue;
+                                    }
+                                    ServerEvent::TaskEvent { task_id, event: e }
+                                }
+                                TaskScopedEvent::Decision(d) => ServerEvent::TaskDecision {
+                                    task_id,
+                                    decision: d,
+                                },
+                                TaskScopedEvent::Status(s) => {
+                                    ServerEvent::TaskStatusChanged { task_id, status: s }
+                                }
+                                TaskScopedEvent::Progress(p) => ServerEvent::TaskProgress {
+                                    task_id,
+                                    progress: p,
+                                },
+                            };
+                            if out2.send((None, payload)).is_err() {
+                                break;
                             }
-                            TaskScopedEvent::Decision(d) => ServerEvent::TaskDecision {
-                                task_id,
-                                decision: d,
-                            },
-                            TaskScopedEvent::Status(s) => {
-                                ServerEvent::TaskStatusChanged { task_id, status: s }
-                            }
-                            TaskScopedEvent::Progress(p) => ServerEvent::TaskProgress {
-                                task_id,
-                                progress: p,
-                            },
-                        };
-                        if out2.send((None, payload)).is_err() {
-                            break;
                         }
-                    }
-                });
-                task_subs.insert(task_id, handle);
+                    });
+                    task_subs.insert(task_id, handle);
+                }
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
             Command::UnsubscribeTask { task_id } => {
@@ -528,13 +573,10 @@ pub async fn handle_text_connection(
                 {
                     Ok(_) => {
                         let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-                        if state
-                            .store
-                            .get_task(task_id)
-                            .await
-                            .is_ok_and(|(task, _)| task.status != polaris_core::TaskStatus::Running)
-                        {
-                            state.broadcast_global(ServerEvent::ChatChanged { task_id });
+                        state.broadcast_global(ServerEvent::ChatChanged { task_id });
+                        if state.store.get_task(task_id).await.is_ok_and(|(task, _)| {
+                            !matches!(task.status, TaskStatus::Pending | TaskStatus::Running)
+                        }) {
                             let state = state.clone();
                             tokio::spawn(async move {
                                 respond_closed_chat(&state, task_id).await;
@@ -679,13 +721,15 @@ pub async fn handle_text_connection(
                     Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
                 }
             }
-            Command::SetApiKey { provider_id, key } => match save_api_key(&provider_id, &key) {
-                Ok(()) => {
-                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-                    state.broadcast_global(ServerEvent::ProvidersChanged);
+            Command::SetApiKey { provider_id, key } => {
+                match state.store.save_api_key(&provider_id, &key) {
+                    Ok(()) => {
+                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                        state.broadcast_global(ServerEvent::ProvidersChanged);
+                    }
+                    Err(e) => send_err(&out_tx, correlation, &e),
                 }
-                Err(e) => send_err(&out_tx, correlation, &e),
-            },
+            }
         }
     }
 
@@ -703,6 +747,19 @@ pub async fn handle_text_connection(
         "{label} connection closed after {:?}",
         conn_started.elapsed()
     );
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let max = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ba ^ bb);
+    }
+    diff == 0
 }
 
 fn send_err(
@@ -746,7 +803,9 @@ async fn build_provider_list(state: &AppState) -> anyhow::Result<Vec<ProviderLis
         };
         let account = plugin.account(&profile.id).await?;
         let has_key = account.is_none()
-            && load_api_key(&profile.id)
+            && state
+                .store
+                .load_api_key(&profile.id)
                 .map_err(anyhow::Error::msg)?
                 .is_some();
         let ready = plugin.ready(&profile).await?;
@@ -934,7 +993,13 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) {
             if state.store.pending_chat(task, role).await?.is_none() {
                 continue;
             }
-            let selected = models.binding(plan.role(node.role)).await?;
+            let binding = plan.role(node.role);
+            let selected = if binding.profile_id.is_empty() {
+                let primary = models.primary(&settings).await?;
+                models.role(binding, &primary).await?
+            } else {
+                models.binding(binding).await?
+            };
             while let Some(message) = state.store.pending_chat(task, role).await? {
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(90),
@@ -1268,6 +1333,50 @@ mod memory_protocol_tests {
         assert_eq!(status, TaskStatus::Succeeded);
         let plan = store.task_model_plan(task_id).await.unwrap().unwrap();
         assert_eq!(plan.quality_gate.model_override, "main");
+    }
+
+    #[tokio::test]
+    async fn reconcile_orphaned_tasks_marks_running_tasks_and_agents_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("test.db")).await.unwrap();
+        let goal = Goal {
+            id: GoalId::new(),
+            text: "Interrupted".into(),
+            dod: DefinitionOfDone {
+                criteria: vec![],
+                checks: vec![],
+            },
+        };
+        let task = TaskState {
+            id: TaskId::new(),
+            goal_id: goal.id,
+            status: TaskStatus::Running,
+            branch: String::new(),
+        };
+        store.put_goal(&goal).await.unwrap();
+        store.put_task(&task, "/tmp").await.unwrap();
+        let agent = AgentNode {
+            id: AgentId::new(),
+            task_id: task.id,
+            parent_id: None,
+            role: AgentRole::Assistant,
+            title: "助理".into(),
+            instruction: goal.text.clone(),
+            dod: goal.dod.clone(),
+            status: AgentStatus::Running,
+            branch: String::new(),
+            result: String::new(),
+        };
+        store.put_agent(&agent).await.unwrap();
+        assert_eq!(store.reconcile_orphaned_tasks().await.unwrap(), 1);
+        assert_eq!(
+            store.get_task(task.id).await.unwrap().0.status,
+            TaskStatus::Failed
+        );
+        assert_eq!(
+            store.agent(task.id, agent.id).await.unwrap().status,
+            AgentStatus::Failed
+        );
     }
     #[tokio::test]
     async fn rejects_a_different_protocol_version() {

@@ -3,8 +3,9 @@
 //! Single source of truth for crash recovery: every state change is committed
 //! before the runtime acts on it. On restart we replay from the event log.
 
-use std::path::Path;
-use std::str::FromStr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use polaris_core::{
@@ -29,29 +30,88 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+#[derive(Default)]
+pub(crate) struct SecretCache {
+    pub(crate) loaded_at: Option<Instant>,
+    pub(crate) values: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: Pool<Sqlite>,
+    pub(crate) credentials_dir: PathBuf,
+    pub(crate) secret_cache: Arc<Mutex<SecretCache>>,
 }
 
 impl Store {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let opts =
-            SqliteConnectOptions::from_str(&format!("sqlite://{}", path.as_ref().display()))?
-                .create_if_missing(true)
-                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        let path = path.as_ref();
+        let credentials_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("credentials"))
+            .unwrap_or_else(|| PathBuf::from("credentials"));
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
 
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
             .connect_with(opts)
             .await?;
 
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            credentials_dir,
+            secret_cache: Arc::new(Mutex::new(SecretCache::default())),
+        };
         store.initialize_schema().await?;
         store.initialize_chat_schema().await?;
         store.initialize_settings_schema().await?;
         store.initialize_memory_schema().await?;
         Ok(store)
+    }
+
+    pub fn invalidate_secret_cache(&self) {
+        if let Ok(mut cache) = self.secret_cache.lock() {
+            cache.loaded_at = None;
+            cache.values.clear();
+        }
+    }
+
+    /// Reconcile tasks left in `running` status after an unclean server exit.
+    pub async fn reconcile_orphaned_tasks(&self) -> Result<usize> {
+        let orphaned: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM tasks WHERE status IN ('running', 'pending')")
+                .fetch_all(&self.pool)
+                .await?;
+        let count = orphaned.len();
+        for id in orphaned {
+            let Ok(uuid) = Uuid::parse_str(&id) else {
+                continue;
+            };
+            let task_id = TaskId(uuid);
+            self.finish_task_and_pending_chat(task_id, TaskStatus::Failed)
+                .await?;
+            for mut node in self.agents(task_id).await? {
+                if matches!(
+                    node.status,
+                    polaris_core::AgentStatus::Running
+                        | polaris_core::AgentStatus::Waiting
+                        | polaris_core::AgentStatus::Pending
+                ) {
+                    node.status = polaris_core::AgentStatus::Failed;
+                    if node.result.is_empty() {
+                        node.result = "服务重启，任务已中断；可以重试任务。".into();
+                    }
+                    self.put_agent(&node).await?;
+                }
+            }
+        }
+        Ok(count)
     }
 
     async fn initialize_schema(&self) -> Result<()> {

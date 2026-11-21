@@ -116,12 +116,7 @@ impl Store {
             path.uri = self.memory_scrub(&path.uri).await;
         }
         let reason = self.memory_scrub(reason).await;
-        let mut tx = self.pool.begin().await?;
-        // Serialize SQLite writers before reading the version (avoids deferred upgrade BUSY).
-        sqlx::query("UPDATE memory_records SET version=version WHERE id=?")
-            .bind(&record.id)
-            .execute(&mut *tx)
-            .await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let old: Option<String> = sqlx::query_scalar("SELECT body FROM memory_records WHERE id=?")
             .bind(&record.id)
             .fetch_optional(&mut *tx)
@@ -365,16 +360,66 @@ impl Store {
     }
     pub async fn memory_scrub(&self, input: &str) -> String {
         let mut out = scrub(input);
-        if let Ok(providers) = self.list_providers().await {
-            for p in providers {
-                if let Ok(Some(key)) = crate::settings::load_api_key(&p.id) {
-                    if !key.trim().is_empty() {
-                        out = out.replace(key.trim(), "[REDACTED]");
-                    }
-                }
+        let secrets = self.cached_secrets().await;
+        for secret in secrets {
+            if !secret.is_empty() {
+                out = out.replace(&secret, "[REDACTED]");
             }
         }
         out
+    }
+
+    async fn cached_secrets(&self) -> Vec<String> {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        if let Ok(cache) = self.secret_cache.lock() {
+            if cache
+                .loaded_at
+                .is_some_and(|at| at.elapsed() < TTL)
+            {
+                return cache.values.clone();
+            }
+        }
+        let provider_ids: Vec<String> = self
+            .list_providers()
+            .await
+            .map(|list| list.into_iter().map(|p| p.id).collect())
+            .unwrap_or_default();
+        let dir = self.credentials_dir.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let mut values = Vec::new();
+            for id in provider_ids {
+                if let Ok(Some(key)) = crate::settings::read_credential(&dir, &id) {
+                    let trimmed = key.trim();
+                    if !trimmed.is_empty() {
+                        values.push(trimmed.to_owned());
+                    }
+                }
+            }
+            if let Ok(Some(raw)) = crate::settings::read_credential(&dir, "chatgpt-accounts") {
+                if let Ok(map) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(obj) = map.as_object() {
+                        for entry in obj.values() {
+                            for field in ["access_token", "refresh_token", "id_token"] {
+                                if let Some(tok) = entry.get(field).and_then(|v| v.as_str()) {
+                                    let trimmed = tok.trim();
+                                    if !trimmed.is_empty() {
+                                        values.push(trimmed.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            values
+        })
+        .await
+        .unwrap_or_default();
+        if let Ok(mut cache) = self.secret_cache.lock() {
+            cache.loaded_at = Some(std::time::Instant::now());
+            cache.values = loaded.clone();
+        }
+        loaded
     }
     pub async fn memory_evidence(
         &self,
@@ -514,19 +559,25 @@ impl Store {
             .fetch_all(&self.pool)
             .await?;
         let evidence = if let Some(id) = id {
-            let rec = self.memory_record(id).await?;
-            let mut evidence = Vec::new();
-            for id in self.memory_source_ids(&rec.id).await?.into_iter().take(100) {
-                if let Some(b) =
-                    sqlx::query_scalar::<_, String>("SELECT body FROM memory_evidence WHERE id=?")
+            match self.memory_record(id).await {
+                Ok(rec) => {
+                    let mut evidence = Vec::new();
+                    for id in self.memory_source_ids(&rec.id).await?.into_iter().take(100) {
+                        if let Some(b) = sqlx::query_scalar::<_, String>(
+                            "SELECT body FROM memory_evidence WHERE id=?",
+                        )
                         .bind(id)
                         .fetch_optional(&self.pool)
                         .await?
-                {
-                    evidence.push(serde_json::from_str(&b)?);
+                        {
+                            evidence.push(serde_json::from_str(&b)?);
+                        }
+                    }
+                    evidence
                 }
+                Err(StoreError::NotFound(_)) => vec![],
+                Err(error) => return Err(error),
             }
-            evidence
         } else {
             vec![]
         };

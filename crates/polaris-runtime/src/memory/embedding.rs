@@ -477,7 +477,9 @@ impl Embeddings {
             .post(format!("{}/embeddings", s.endpoint.trim_end_matches('/')))
             .json(&serde_json::json!({"model":s.model,"input":texts,"encoding_format":"float"}));
         if !s.provider_id.is_empty() {
-            if let Some(key) = crate::settings::load_api_key(&s.provider_id)? {
+            if let Some(key) =
+                crate::settings::read_credential(&self.home.join("credentials"), &s.provider_id)?
+            {
                 req = req.bearer_auth(key);
             }
         }
