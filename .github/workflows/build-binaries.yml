@@ -73,6 +73,9 @@ jobs:
       - name: test workspace
         run: cargo test --workspace --locked
 
+      - name: lint workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
       - name: build web client
         shell: bash
         run: bash scripts/build-web.sh
