@@ -3,8 +3,6 @@
     ShieldAlert,
     Terminal,
     Flag,
-    AlertTriangle,
-    BookmarkCheck,
     Power,
     Activity,
   } from "@lucide/svelte";
@@ -33,10 +31,7 @@
         (e) =>
           e.kind.type === "tool_call" ||
           e.kind.type === "self_report" ||
-          e.kind.type === "anomaly_signal" ||
-          e.kind.type === "checkpoint_created" ||
-          e.kind.type === "executor_exited" ||
-          e.kind.type === "intervention_applied",
+          e.kind.type === "executor_exited",
       )
       .slice(-80)
       .reverse(),
@@ -138,10 +133,6 @@
             <span class="event-icon" data-kind={ev.kind.type}>
               {#if ev.kind.type === "tool_call"}
                 <Terminal size={12} />
-              {:else if ev.kind.type === "anomaly_signal"}
-                <AlertTriangle size={12} />
-              {:else if ev.kind.type === "checkpoint_created"}
-                <BookmarkCheck size={12} />
               {:else if ev.kind.type === "executor_exited"}
                 <Power size={12} />
               {:else}
@@ -176,18 +167,6 @@
                 {#if ev.kind.blocked}
                   <div class="event-error">受阻：{ev.kind.blocked}</div>
                 {/if}
-              {:else if ev.kind.type === "anomaly_signal"}
-                <div class="event-error">
-                  异常 [{ev.kind.rule}]：{ev.kind.details}
-                </div>
-              {:else if ev.kind.type === "checkpoint_created"}
-                <div class="event-text">
-                  已创建检查点 <code>{ev.kind.checkpoint_id.slice(0, 8)}</code>
-                </div>
-              {:else if ev.kind.type === "intervention_applied"}
-                <div class="event-text">
-                  已应用质检裁决 <code>{ev.kind.decision_id.slice(0, 8)}</code>
-                </div>
               {:else if ev.kind.type === "executor_exited"}
                 <div class="event-text">
                   执行结束（退出码 {ev.kind.exit_code}）：{ev.kind.reason}

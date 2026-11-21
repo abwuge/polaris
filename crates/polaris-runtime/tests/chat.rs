@@ -55,7 +55,6 @@ async fn team(store: &Store) -> Team {
             &TaskState {
                 id: task,
                 goal_id: goal.id,
-                branch: "test".into(),
                 status: TaskStatus::Running,
             },
             "/tmp",
@@ -82,7 +81,6 @@ async fn team(store: &Store) -> Team {
                 instruction: title.into(),
                 dod: goal.dod.clone(),
                 status: AgentStatus::Running,
-                branch: title.into(),
                 result: String::new(),
             })
             .await

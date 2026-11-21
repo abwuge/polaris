@@ -2,9 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use polaris_core::{
-    AgentRole, AppSettings, Budget, BudgetUsage, CheckpointId, Decision, DecisionId,
-    DefinitionOfDone, DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId, InterventionLevel,
-    ProviderProfile, RoleSettings, RoleStatus, TaskId, TaskState, TaskStatus, ToolCall,
+    AgentRole, AppSettings, Budget, BudgetUsage, Decision, DecisionId, DefinitionOfDone,
+    DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId, InterventionLevel, ProviderProfile,
+    RoleSettings, RoleStatus, TaskId, TaskState, TaskStatus, ToolCall,
 };
 use polaris_protocol::{
     AlertKind, ClientKind, Command, Frame, ProgressView, ProviderListItem, ServerEvent, TaskRow,
@@ -28,7 +28,6 @@ fn main() -> anyhow::Result<()> {
     export::<RoleStatus>(&cfg)?;
     export::<Budget>(&cfg)?;
     export::<BudgetUsage>(&cfg)?;
-    export::<CheckpointId>(&cfg)?;
     export::<Decision>(&cfg)?;
     export::<DecisionId>(&cfg)?;
     export::<DefinitionOfDone>(&cfg)?;

@@ -11,7 +11,6 @@ export * from "./ChatDelivery";
 export * from "./ChatKind";
 export * from "./ChatMessage";
 export * from "./ChatSender";
-export * from "./CheckpointId";
 export * from "./ClientKind";
 export * from "./Command";
 export * from "./ContextItem";

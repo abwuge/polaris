@@ -28,7 +28,10 @@
       const p = createProfile(label.trim(), url.trim(), token.trim());
       upsertProfile(p);
       session.profiles = readProfiles();
-      await session.connect(p);
+      const ok = await session.connect(p);
+      if (!ok) {
+        throw new Error(session.error || "连接工作环境失败");
+      }
       label = "";
       url = "";
       token = "";
@@ -48,7 +51,7 @@
   <div class="env-list">
     {#each session.profiles as p (p.id)}
       {@const isCurrent =
-        session.connected && session.connectionName === p.label}
+        session.connected && session.connectionProfileId === p.id}
       <div class="env-row" class:connected={isCurrent}>
         <div class="env-left">
           <span class="env-icon" class:online={isCurrent}>

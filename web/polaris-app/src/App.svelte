@@ -36,7 +36,7 @@
   const filteredTasks = $derived(
     taskQuery.trim()
       ? session.tasks.filter((t) =>
-          `${t.goal_text} ${t.branch} ${t.workspace}`
+          `${t.goal_text} ${t.workspace}`
             .toLowerCase()
             .includes(taskQuery.trim().toLowerCase()),
         )
@@ -196,7 +196,7 @@
           <span class="search-icon"><Search size={13} /></span>
           <input
             aria-label="筛选任务"
-            placeholder="筛选任务或分支…"
+            placeholder="筛选任务或工作区…"
             bind:value={taskQuery}
           />
         </div>
@@ -222,9 +222,6 @@
           </div>
           <div class="task-item-meta">
             <span>{taskStatusLabel(task.status)}</span>
-            {#if task.branch}
-              <span class="task-item-branch">{task.branch}</span>
-            {/if}
           </div>
         </button>
       {:else}

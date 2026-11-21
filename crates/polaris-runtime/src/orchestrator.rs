@@ -67,7 +67,6 @@ pub struct ProgressSnapshot {
 pub struct RunReport {
     pub task_id: TaskId,
     pub status: TaskStatus,
-    pub branch: String,
     pub steps: u64,
     pub usage: BudgetUsage,
     pub qa: Option<QaOutcome>,
@@ -167,7 +166,6 @@ impl Orchestrator {
             id,
             goal_id: goal.id,
             status: TaskStatus::Running,
-            branch: String::new(),
         };
         self.store
             .put_task(&task, &self.config.workspace.display().to_string())
@@ -182,7 +180,6 @@ impl Orchestrator {
                 instruction: goal.text,
                 dod: goal.dod,
                 status: AgentStatus::Pending,
-                branch: task.branch,
                 result: String::new(),
             })
             .await?;
@@ -259,7 +256,6 @@ impl Orchestrator {
         let report = RunReport {
             task_id: id,
             status,
-            branch: task.branch,
             steps: usage.steps,
             usage,
             qa: run.last_qa.lock().await.clone(),
@@ -547,7 +543,6 @@ impl RunContext {
             instruction: "独立核对实际交付和检查结果".into(),
             dod: self.goal.dod.clone(),
             status: AgentStatus::Running,
-            branch: String::new(),
             result: String::new(),
         };
         self.save_node(&node).await?;

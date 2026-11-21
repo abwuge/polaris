@@ -93,7 +93,6 @@ async fn main() -> anyhow::Result<()> {
                 id: task,
                 goal_id: goal.id,
                 status: TaskStatus::Running,
-                branch: "benchmark".into(),
             },
             home.to_str().unwrap(),
         )

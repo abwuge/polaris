@@ -56,7 +56,6 @@ export class Session {
   tasks = $state<TaskRow[]>([]);
   selected = $state<string | null>(null);
   status = $state("");
-  branch = $state("");
   goal = $state("");
   events = $state<Event[]>([]);
   agents = $state<AgentNode[]>([]);
@@ -78,6 +77,8 @@ export class Session {
   #catalogRevision = 0;
   #memoryId: string | null = null;
   #chatRefresh: { task: string; again: boolean } | null = null;
+  #reconnectTimer = 0;
+  #reconnectAttempts = 0;
   get connected(): boolean {
     return this.connection === "connected";
   }
@@ -96,8 +97,10 @@ export class Session {
     this.profiles = readProfiles();
     if (this.profiles[0]) await this.connect(this.profiles[0]);
   }
-  async connect(profile: ConnectionProfile): Promise<void> {
+  async connect(profile: ConnectionProfile): Promise<boolean> {
     const generation = ++this.#generation;
+    window.clearTimeout(this.#reconnectTimer);
+    this.#reconnectTimer = 0;
     this.client?.close();
     this.client = null;
     this.settings = null;
@@ -127,15 +130,23 @@ export class Session {
         },
         onClose: () => {
           if (generation === this.#generation) {
+            this.client = null;
             this.connection = "failed";
             this.error = "连接已断开，请在设置中重新连接。";
+            if (profile.id === "desktop-local" && this.#reconnectAttempts < 5) {
+              const delay = Math.min(8000, 1000 * 2 ** this.#reconnectAttempts++);
+              this.#reconnectTimer = window.setTimeout(() => {
+                if (generation === this.#generation) void this.connect(profile);
+              }, delay);
+            }
           }
         },
       });
       if (generation !== this.#generation) {
         client.close();
-        return;
+        return false;
       }
+      this.#reconnectAttempts = 0;
       this.client = client;
       this.connection = "connected";
       this.detail = "";
@@ -145,16 +156,21 @@ export class Session {
         { type: "get_settings" },
       ] as Command[])
         this.send(command);
+      return true;
     } catch (error) {
       if (generation === this.#generation) {
         this.connection = "failed";
         this.fail(error);
       }
+      return false;
     }
   }
   close(): void {
     ++this.#generation;
+    window.clearTimeout(this.#reconnectTimer);
+    this.#reconnectTimer = 0;
     this.client?.close();
+    this.client = null;
   }
   send(command: Command): void {
     void this.request(command).catch((error) => {
@@ -223,7 +239,6 @@ export class Session {
     this.selected = null;
     this.#chatRefresh = null;
     this.status = "";
-    this.branch = "";
     this.goal = "";
     this.events = [];
     this.agents = [];
@@ -255,8 +270,25 @@ export class Session {
       this.send({ type: "unsubscribe_task", task_id: this.selected });
     this.clearTask();
     this.selected = id;
-    this.send({ type: "subscribe_task", task_id: id, since_seq: null });
-    this.send({ type: "get_task_snapshot", task_id: id });
+    void this.request({ type: "get_task_snapshot", task_id: id })
+      .then((response) => {
+        if (this.selected !== id || response.type !== "task_snapshot") return;
+        const lastSeq = response.recent_events.at(-1)?.seq ?? null;
+        this.send({ type: "subscribe_task", task_id: id, since_seq: lastSeq });
+      })
+      .catch((error) => {
+        if (this.selected === id) this.fail(error);
+      });
+  }
+  async setTaskMemory(taskId: string, enabled: boolean): Promise<void> {
+    const previous = this.taskMemory;
+    this.taskMemory = enabled;
+    try {
+      await this.request({ type: "set_task_memory", task_id: taskId, enabled });
+    } catch (error) {
+      if (this.selected === taskId) this.taskMemory = previous;
+      this.fail(error);
+    }
   }
   async refreshTaskChat(task: string): Promise<void> {
     if (this.selected !== task) return;
@@ -378,7 +410,6 @@ export class Session {
           this.messages = event.messages;
           this.decisions = event.decisions;
           this.status = event.status;
-          this.branch = event.branch;
           this.goal = event.goal_text;
           this.progress = event.progress;
           this.taskMemory = event.use_memory;
@@ -389,7 +420,14 @@ export class Session {
           this.events = [...this.events, event.event].sort((a,b) => a.seq-b.seq).slice(-500);
           if (event.event.kind.type === 'agent_changed') {
             const node = event.event.kind.node;
-            this.agents = [...this.agents.filter(n => n.id !== node.id), node];
+            const idx = this.agents.findIndex(n => n.id === node.id);
+            if (idx >= 0) {
+              const next = [...this.agents];
+              next[idx] = node;
+              this.agents = next;
+            } else {
+              this.agents = [...this.agents, node];
+            }
           }
         }
         break;

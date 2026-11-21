@@ -26,13 +26,22 @@ cp -R "$APP_DIR/dist/." "$WEB_DIR/"
 cat > "$WEB_DIR/_headers" <<'EOF'
 /
   Content-Type: text/html; charset=utf-8
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: no-referrer
+  Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss: http: https:; base-uri 'none'; frame-ancestors 'none'
 
 /index.html
   Content-Type: text/html; charset=utf-8
   Cache-Control: public, max-age=600
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: no-referrer
+  Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss: http: https:; base-uri 'none'; frame-ancestors 'none'
 
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
+  X-Content-Type-Options: nosniff
 
 /*.gz
   Cache-Control: public, max-age=31536000, immutable
@@ -42,6 +51,8 @@ cat > "$WEB_DIR/_headers" <<'EOF'
 
 /*
   Cache-Control: public, max-age=600
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
 EOF
 
 echo "=> precompress"

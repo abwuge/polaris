@@ -917,14 +917,6 @@ details.disclosure > .disclosure-body {
   color: var(--text-muted);
 }
 
-.task-item-branch {
-  font-family: var(--font-mono);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 125px;
-}
-
 .sidebar-empty {
   padding: 28px 16px;
   text-align: center;

@@ -1,7 +1,6 @@
 <script lang="ts">
   import {
     Square,
-    GitBranch,
     Clock,
     Cpu,
     Footprints,
@@ -173,11 +172,10 @@
           <summary aria-label="任务选项" title="任务选项"><Ellipsis size={16} /></summary>
           <label>
             <input type="checkbox" checked={!session.taskMemory}
-              onchange={(event) => session.send({
-                type: "set_task_memory",
-                task_id: session.selected!,
-                enabled: !event.currentTarget.checked,
-              })} />
+              onchange={(event) => void session.setTaskMemory(
+                session.selected!,
+                !event.currentTarget.checked,
+              )} />
             本次不使用长期记忆
           </label>
         </details>
@@ -214,12 +212,6 @@
             {/each}
           {:else}
             <div class="ws-metrics">
-              {#if session.branch}
-                <span class="metric-chip mono" title={`Git 分支：${session.branch}`}>
-                  <GitBranch size={12} />
-                  <span>{session.branch}</span>
-                </span>
-              {/if}
               <span class="metric-chip tabular">
                 <Footprints size={12} />
                 <span>{session.progress.steps} 步</span>
@@ -345,16 +337,6 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-  }
-
-  .metric-chip.mono {
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    padding: 1px 7px;
-    border-radius: 5px;
-    background: var(--bg-surface-2);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
   }
 
   .budget-meter {

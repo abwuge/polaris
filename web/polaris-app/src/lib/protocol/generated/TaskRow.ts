@@ -2,4 +2,4 @@
 import type { TaskId } from "./TaskId";
 import type { TaskStatus } from "./TaskStatus";
 
-export type TaskRow = { id: TaskId, goal_text: string, status: TaskStatus, branch: string, workspace: string, };
+export type TaskRow = { id: TaskId, goal_text: string, status: TaskStatus, workspace: string, };

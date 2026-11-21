@@ -41,5 +41,4 @@ pub struct TaskState {
     pub id: TaskId,
     pub status: TaskStatus,
     pub goal_id: super::GoalId,
-    pub branch: String,
 }

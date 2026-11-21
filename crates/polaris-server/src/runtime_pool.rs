@@ -227,7 +227,6 @@ pub fn spawn_task_tailer(
                             payload: json!({
                                 "task_id": task_id,
                                 "status": task.status,
-                                "branch": task.branch,
                             }),
                         });
                         pool.remove(task_id).await;

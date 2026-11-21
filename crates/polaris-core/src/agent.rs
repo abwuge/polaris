@@ -44,6 +44,5 @@ pub struct AgentNode {
     pub instruction: String,
     pub dod: DefinitionOfDone,
     pub status: AgentStatus,
-    pub branch: String,
     pub result: String,
 }

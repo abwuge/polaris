@@ -5,7 +5,6 @@
     Terminal,
     ShieldCheck,
     MessageSquare,
-    GitBranch,
   } from "@lucide/svelte";
   import type { AgentNode, Event } from "../lib/protocol/generated";
   import { roleLabel, agentStatusLabel } from "../lib/i18n";
@@ -106,12 +105,6 @@
   {/if}
 
   <div class="role-card-foot">
-    {#if node.branch}
-      <span class="role-chip mono" title={node.branch}>
-        <GitBranch size={11} />
-        <span class="truncate">{node.branch}</span>
-      </span>
-    {/if}
     <div class="role-foot-right">
       {#if totalTokens > 0}
         <span class="role-chip tabular">{formatTokens(totalTokens)} tok</span>
@@ -282,15 +275,5 @@
     font-size: 11px;
     color: var(--text-muted);
     max-width: 150px;
-  }
-
-  .role-chip.mono {
-    font-family: var(--font-mono);
-  }
-
-  .truncate {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 </style>

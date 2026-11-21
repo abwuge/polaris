@@ -5,4 +5,4 @@ import type { AgentStatus } from "./AgentStatus";
 import type { DefinitionOfDone } from "./DefinitionOfDone";
 import type { TaskId } from "./TaskId";
 
-export type AgentNode = { id: AgentId, task_id: TaskId, parent_id: AgentId | null, role: AgentRole, title: string, instruction: string, dod: DefinitionOfDone, status: AgentStatus, branch: string, result: string, };
+export type AgentNode = { id: AgentId, task_id: TaskId, parent_id: AgentId | null, role: AgentRole, title: string, instruction: string, dod: DefinitionOfDone, status: AgentStatus, result: string, };

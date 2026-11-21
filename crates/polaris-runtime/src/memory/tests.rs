@@ -29,7 +29,6 @@ async fn task(m: &MemoryService, workspace: &str) -> TaskId {
                 id,
                 goal_id: goal.id,
                 status: TaskStatus::Running,
-                branch: "test".into(),
             },
             workspace,
         )

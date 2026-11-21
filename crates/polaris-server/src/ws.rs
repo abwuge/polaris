@@ -516,18 +516,9 @@ pub async fn handle_text_connection(
                     };
                     match result {
                         Ok(task_id) => {
-                            let task = state2
-                                .store
-                                .get_task(task_id)
-                                .await
-                                .map(|(t, _)| t.branch.clone())
-                                .unwrap_or_default();
                             let _ = out2.send((
                                 Some(correlation),
-                                ServerEvent::TaskStarted {
-                                    task_id,
-                                    branch: task,
-                                },
+                                ServerEvent::TaskStarted { task_id },
                             ));
                             state2.broadcast_global(ServerEvent::TasksChanged);
                         }
@@ -788,7 +779,6 @@ async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
             id: t.id,
             goal_text,
             status: t.status,
-            branch: t.branch,
             workspace: ws,
         });
     }
@@ -870,7 +860,6 @@ async fn build_snapshot(store: &Store, task_id: TaskId) -> anyhow::Result<Server
         use_memory: store.memory_task_enabled(task_id).await?,
         decisions,
         status: task.status,
-        branch: task.branch.clone(),
         goal_text: goal.text,
         progress,
     })
@@ -1166,7 +1155,6 @@ mod memory_protocol_tests {
             id: TaskId::new(),
             goal_id: goal.id,
             status: TaskStatus::Running,
-            branch: String::new(),
         };
         store.put_goal(&goal).await.unwrap();
         store
@@ -1351,7 +1339,6 @@ mod memory_protocol_tests {
             id: TaskId::new(),
             goal_id: goal.id,
             status: TaskStatus::Running,
-            branch: String::new(),
         };
         store.put_goal(&goal).await.unwrap();
         store.put_task(&task, "/tmp").await.unwrap();
@@ -1364,7 +1351,6 @@ mod memory_protocol_tests {
             instruction: goal.text.clone(),
             dod: goal.dod.clone(),
             status: AgentStatus::Running,
-            branch: String::new(),
             result: String::new(),
         };
         store.put_agent(&agent).await.unwrap();

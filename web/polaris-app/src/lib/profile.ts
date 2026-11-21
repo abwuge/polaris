@@ -1,7 +1,7 @@
 import type { TransportKind } from "./protocol/client";
 
-const COOKIE = "polaris.profiles";
-const COOKIE_MAX_AGE = 60 * 60 * 24 * 365;
+const STORAGE_KEY = "polaris.profiles";
+const LEGACY_COOKIE = "polaris.profiles";
 
 export interface ConnectionProfile {
   id: string;
@@ -30,14 +30,10 @@ export function readProfiles(): ConnectionProfile[] {
 }
 
 function readWebProfiles(): ConnectionProfile[] {
-  const raw = document.cookie
-    .split("; ")
-    .map((item) => item.trim())
-    .find((item) => item.startsWith(`${COOKIE}=`));
-  if (!raw) return [];
   try {
-    const value = decodeURIComponent(raw.slice(COOKIE.length + 1));
-    const parsed = JSON.parse(value) as unknown;
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
     return Array.isArray(parsed) ? parsed.filter(isProfile) : [];
   } catch {
     return [];
@@ -45,13 +41,14 @@ function readWebProfiles(): ConnectionProfile[] {
 }
 
 export function writeProfiles(profiles: ConnectionProfile[]): void {
-  const value = encodeURIComponent(
-    JSON.stringify(
-      profiles.filter((profile) => profile.id !== "desktop-local"),
-    ),
-  );
-  const secure = location.protocol === "https:" ? "; Secure" : "";
-  document.cookie = `${COOKIE}=${value}; path=/; max-age=${COOKIE_MAX_AGE}; SameSite=Lax${secure}`;
+  const filtered = profiles.filter((profile) => profile.id !== "desktop-local");
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(filtered));
+  } catch {
+    // Ignore storage quota / private mode failures.
+  }
+  // Clear any legacy cookie so device tokens are never sent in HTTP headers.
+  document.cookie = `${LEGACY_COOKIE}=; path=/; max-age=0; SameSite=Lax`;
 }
 
 export function upsertProfile(profile: ConnectionProfile): void {

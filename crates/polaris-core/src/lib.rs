@@ -3,7 +3,6 @@
 //! Stable, no-LLM data structures shared by every crate.
 
 pub mod budget;
-pub mod checkpoint;
 pub mod decision;
 pub mod event;
 pub mod goal;
@@ -13,7 +12,6 @@ pub use memory::*;
 pub mod task;
 
 pub use budget::{Budget, BudgetUsage};
-pub use checkpoint::CheckpointId;
 pub use decision::{Decision, DecisionId, DeviationLevel, InterventionLevel};
 pub use event::{AgentRole, Event, EventKind, EventSeq, RoleStatus, ToolCall};
 pub use goal::{DefinitionOfDone, Goal, GoalId};

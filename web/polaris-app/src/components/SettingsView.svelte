@@ -33,6 +33,7 @@
   let { session, theme }: { session: Session; theme: Theme } = $props();
 
   let draft = $state<AppSettings | null>(null);
+  let draftProfileId = $state("");
   let selected = $state("");
   let editing = $state(false);
   let busy = $state(false);
@@ -47,8 +48,15 @@
   );
 
   $effect(() => {
-    if (!draft && session.settings) {
+    const profileId = session.connectionProfileId;
+    if (!session.settings) {
+      draft = null;
+      draftProfileId = "";
+      return;
+    }
+    if (!draft || draftProfileId !== profileId) {
       draft = structuredClone($state.snapshot(session.settings));
+      draftProfileId = profileId;
     }
   });
 

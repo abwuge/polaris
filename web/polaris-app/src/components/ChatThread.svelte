@@ -174,7 +174,7 @@
       draft = "";
       failed = null;
       follow = true;
-      session.send({ type: "get_task_snapshot", task_id: session.selected! });
+      void session.refreshTaskChat(session.selected!);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
       failed = message;

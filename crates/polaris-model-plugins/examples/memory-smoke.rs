@@ -118,7 +118,6 @@ async fn create_task(store: &Store, workspace: &str, status: TaskStatus) -> anyh
                 id,
                 goal_id: goal.id,
                 status,
-                branch: "memory-smoke".into(),
             },
             workspace,
         )

@@ -486,7 +486,6 @@ mod tests {
                     id: past,
                     goal_id: goal.id,
                     status: TaskStatus::Succeeded,
-                    branch: "branch".into(),
                 },
                 "work",
             )

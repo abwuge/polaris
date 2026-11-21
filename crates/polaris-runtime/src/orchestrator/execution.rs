@@ -273,7 +273,6 @@ impl RunContext {
                 instruction: task.instruction,
                 dod: task.dod,
                 status: AgentStatus::Pending,
-                branch: String::new(),
                 result: String::new(),
             };
             self.save_node(&node).await?;

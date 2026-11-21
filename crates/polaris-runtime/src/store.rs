@@ -129,7 +129,6 @@ impl Store {
                 id TEXT PRIMARY KEY,
                 goal_id TEXT NOT NULL,
                 status TEXT NOT NULL,
-                branch TEXT NOT NULL,
                 workspace TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
@@ -204,18 +203,16 @@ impl Store {
     pub async fn put_task(&self, task: &TaskState, workspace: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
-            "INSERT INTO tasks(id, goal_id, status, branch, workspace, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO tasks(id, goal_id, status, workspace, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                status = excluded.status,
-               branch = excluded.branch,
                workspace = excluded.workspace,
                updated_at = excluded.updated_at",
         )
         .bind(task.id.0.to_string())
         .bind(task.goal_id.0.to_string())
         .bind(task_status_str(task.status))
-        .bind(&task.branch)
         .bind(workspace)
         .bind(&now)
         .bind(&now)
@@ -235,7 +232,7 @@ impl Store {
     }
 
     pub async fn get_task(&self, id: TaskId) -> Result<(TaskState, String)> {
-        let row = sqlx::query("SELECT goal_id, status, branch, workspace FROM tasks WHERE id = ?")
+        let row = sqlx::query("SELECT goal_id, status, workspace FROM tasks WHERE id = ?")
             .bind(id.0.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -245,14 +242,13 @@ impl Store {
             id,
             goal_id: GoalId(parse_uuid(row.get("goal_id"))?),
             status: parse_task_status(row.get("status"))?,
-            branch: row.get("branch"),
         };
         Ok((task, row.get("workspace")))
     }
 
     pub async fn list_tasks(&self) -> Result<Vec<(TaskState, String)>> {
         let rows = sqlx::query(
-            "SELECT id, goal_id, status, branch, workspace FROM tasks ORDER BY created_at DESC",
+            "SELECT id, goal_id, status, workspace FROM tasks ORDER BY created_at DESC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -262,7 +258,6 @@ impl Store {
                 id: TaskId(parse_uuid(r.get("id"))?),
                 goal_id: GoalId(parse_uuid(r.get("goal_id"))?),
                 status: parse_task_status(r.get("status"))?,
-                branch: r.get("branch"),
             };
             out.push((task, r.get("workspace")));
         }
@@ -401,15 +396,6 @@ impl Store {
         Ok(out)
     }
 
-    pub async fn truncate_events_after(&self, task_id: TaskId, seq: EventSeq) -> Result<u64> {
-        let res = sqlx::query("DELETE FROM events WHERE task_id = ? AND seq > ?")
-            .bind(task_id.0.to_string())
-            .bind(seq.0 as i64)
-            .execute(&self.pool)
-            .await?;
-        Ok(res.rows_affected())
-    }
-
     // ----- Decisions --------------------------------------------------------
 
     pub async fn put_decision(&self, d: &Decision) -> Result<()> {
@@ -434,28 +420,6 @@ impl Store {
             .bind(d.id.0.to_string()).bind(d.agent_id.to_string()).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
-    }
-
-    pub async fn last_decision(&self, task_id: TaskId) -> Result<Option<Decision>> {
-        let row = sqlx::query(
-            "SELECT decisions.id, applies_at, deviation, level, rationale, instruction, confidence, decision_agents.agent_id
-             FROM decisions JOIN decision_agents ON decisions.id=decision_agents.id WHERE task_id = ? ORDER BY applies_at DESC LIMIT 1",
-        )
-        .bind(task_id.0.to_string())
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(r) = row else { return Ok(None) };
-        Ok(Some(Decision {
-            id: DecisionId(parse_uuid(r.get("id"))?),
-            task_id,
-            agent_id: polaris_core::AgentId(parse_uuid(r.get("agent_id"))?),
-            applies_at: EventSeq(r.get::<i64, _>("applies_at") as u64),
-            deviation: parse_deviation(r.get("deviation"))?,
-            level: parse_intervention(r.get("level"))?,
-            rationale: r.get("rationale"),
-            instruction: r.get("instruction"),
-            confidence: r.get("confidence"),
-        }))
     }
 
     pub async fn list_decisions(&self, task_id: TaskId) -> Result<Vec<Decision>> {

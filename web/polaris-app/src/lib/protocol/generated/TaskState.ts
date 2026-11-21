@@ -3,4 +3,4 @@ import type { GoalId } from "./GoalId";
 import type { TaskId } from "./TaskId";
 import type { TaskStatus } from "./TaskStatus";
 
-export type TaskState = { id: TaskId, status: TaskStatus, goal_id: GoalId, branch: string, };
+export type TaskState = { id: TaskId, status: TaskStatus, goal_id: GoalId, };
