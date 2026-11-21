@@ -216,6 +216,7 @@ impl Executor {
                     ExecutorStep::Read { .. } => Some("polaris_read"),
                     ExecutorStep::Edit { .. } => Some("polaris_edit"),
                     ExecutorStep::Run { .. } => Some("polaris_run"),
+                    ExecutorStep::Delegate { .. } => Some("polaris_delegate"),
                     _ => None,
                 };
                 if let Some(name) = name {
@@ -860,6 +861,42 @@ mod tests {
             executor(client, temp.path()).with_context(Default::default(), summaries.clone());
         assert!(active.step().await.is_err());
         assert_eq!(summaries.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn gpt_remote_compaction_preserves_delegation_observations() {
+        let temp = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Remote {
+            requests: Mutex::new(vec![]),
+            compactions: Mutex::new(vec![]),
+            reject: false,
+        });
+        let mut ex = executor(remote.clone(), temp.path())
+            .with_context(Default::default(), remote.clone());
+        ex.model = ModelId::from("gpt-6.1-sol");
+        ex.history[0] = HistoryEntry {
+            step: ExecutorStep::Delegate {
+                tasks: vec![DelegatedTask {
+                    title: "worker".into(),
+                    instruction: "do work".into(),
+                    role: polaris_core::AgentRole::Executor,
+                    dod: polaris_core::DefinitionOfDone {
+                        criteria: vec![],
+                        checks: vec![],
+                    },
+                }],
+                intent: "split work".into(),
+            },
+            observation: "子任务冲突：工作副本：/tmp/polaris-worker-x".into(),
+            truncated: false,
+        };
+        ex.step().await.unwrap();
+        let compactions = remote.compactions.lock().unwrap();
+        assert_eq!(compactions[0].context_items[0]["name"], "polaris_delegate");
+        assert!(compactions[0].context_items[1]["output"]
+            .as_str()
+            .unwrap()
+            .contains("子任务冲突"));
     }
 
     #[test]

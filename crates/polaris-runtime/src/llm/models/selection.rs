@@ -257,8 +257,10 @@ impl Models {
         let body = response.text.trim();
         let body = body
             .strip_prefix("```json")
+            .or_else(|| body.strip_prefix("```"))
             .and_then(|text| text.strip_suffix("```"))
-            .unwrap_or(body);
+            .unwrap_or(body)
+            .trim();
         let Ok(choices) = serde_json::from_str::<Choices>(body) else {
             return Ok(selection);
         };
@@ -307,11 +309,14 @@ impl Store {
         task: TaskId,
         plan: &ModelPlan,
     ) -> crate::store::Result<()> {
-        sqlx::query("INSERT INTO task_model_plans(task_id,body) VALUES(?,?)")
-            .bind(task.to_string())
-            .bind(serde_json::to_string(plan)?)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO task_model_plans(task_id,body) VALUES(?,?)
+             ON CONFLICT(task_id) DO UPDATE SET body=excluded.body",
+        )
+        .bind(task.to_string())
+        .bind(serde_json::to_string(plan)?)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

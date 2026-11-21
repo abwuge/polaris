@@ -1165,6 +1165,110 @@ mod memory_protocol_tests {
         tx.send(InboundText::Close).unwrap();
         handle.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn deferred_role_model_selection_updates_saved_plan_and_completes_qa() {
+        use polaris_runtime::llm::{
+            models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse, TokenUsage,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ScriptedModel(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl ModelProvider for ScriptedModel {
+            fn protocols(&self) -> &[&str] {
+                &["test"]
+            }
+
+            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+                Ok(Arc::new(Self(AtomicUsize::new(0))))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl LlmClient for ScriptedModel {
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                let text = if request
+                    .system
+                    .as_deref()
+                    .is_some_and(|s| s.contains("independent acceptance review"))
+                {
+                    r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#.into()
+                } else {
+                    match self.0.fetch_add(1, Ordering::SeqCst) {
+                        0 => r#"{"step":"edit","file":"out.txt","contents":"ok\n","intent":"write file"}"#.into(),
+                        _ => r#"{"step":"done","summary":"wrote out.txt"}"#.into(),
+                    }
+                };
+                Ok(LlmResponse {
+                    text,
+                    usage: TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        ..TokenUsage::default()
+                    },
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        store
+            .put_provider(&ProviderProfile {
+                id: "test".into(),
+                name: "Test".into(),
+                protocol: "test".into(),
+                endpoint: String::new(),
+                default_model: "main".into(),
+            })
+            .await
+            .unwrap();
+        let (global_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            models: Arc::new(polaris_runtime::llm::models::Models::new(
+                store.clone(),
+                vec![Arc::new(ScriptedModel(AtomicUsize::new(0)))],
+            )),
+            memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
+            store: store.clone(),
+            login: Arc::new(tokio::sync::Mutex::new(None)),
+            pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            global_tx,
+            token: "test-token".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+
+        let task_id = start_task(
+            &state,
+            "Write out.txt".into(),
+            DefinitionOfDone {
+                criteria: vec![],
+                checks: vec![],
+            },
+            workspace.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let (task, _) = store.get_task(task_id).await.unwrap();
+                if task.status != TaskStatus::Running {
+                    break task.status;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, TaskStatus::Succeeded);
+        let plan = store.task_model_plan(task_id).await.unwrap().unwrap();
+        assert_eq!(plan.quality_gate.model_override, "main");
+    }
     #[tokio::test]
     async fn rejects_a_different_protocol_version() {
         let dir = tempfile::tempdir().unwrap();
