@@ -8,12 +8,13 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Entry {
     File { digest: [u8; 32], executable: bool },
     Link(PathBuf),
 }
 
+#[derive(Clone)]
 pub(crate) struct Snapshot(BTreeMap<PathBuf, Entry>);
 
 pub(crate) struct Changes {
@@ -22,6 +23,18 @@ pub(crate) struct Changes {
 }
 
 impl Snapshot {
+    pub(crate) async fn capture_async(root: PathBuf) -> io::Result<Self> {
+        tokio::task::spawn_blocking(move || Self::capture(&root))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    pub(crate) async fn evidence_async(self, root: PathBuf) -> io::Result<Option<Changes>> {
+        tokio::task::spawn_blocking(move || self.evidence(&root))
+            .await
+            .map_err(io::Error::other)?
+    }
+
     pub(crate) fn capture(root: &Path) -> io::Result<Self> {
         Self::capture_including(root, std::iter::empty())
     }
@@ -167,9 +180,24 @@ impl Snapshot {
 pub(crate) struct ChildWorkspace {
     path: PathBuf,
     baseline: Snapshot,
+    retained: bool,
+}
+
+impl Drop for ChildWorkspace {
+    fn drop(&mut self) {
+        if !self.retained {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 }
 
 impl ChildWorkspace {
+    pub(crate) async fn create_async(parent: PathBuf, source: Snapshot) -> io::Result<Self> {
+        tokio::task::spawn_blocking(move || Self::create(&parent, &source))
+            .await
+            .map_err(io::Error::other)?
+    }
+
     pub(crate) fn create(parent: &Path, source: &Snapshot) -> io::Result<Self> {
         let directory = tempfile::Builder::new()
             .prefix("polaris-worker-")
@@ -184,6 +212,7 @@ impl ChildWorkspace {
         Ok(Self {
             path: directory.keep(),
             baseline,
+            retained: false,
         })
     }
 
@@ -191,55 +220,103 @@ impl ChildWorkspace {
         &self.path
     }
 
-    pub(crate) fn integrate(&self, parent: &Path) -> io::Result<()> {
-        let after = Snapshot::capture_including(&self.path, self.baseline.0.keys())?;
-        let current = Snapshot::capture(parent)?;
-        let changes = self.baseline.changes(&after);
-        for path in &changes {
-            let target = parent.join(path);
-            let current_entry = current.0.get(*path);
-            if (current_entry != self.baseline.0.get(*path) && current_entry != after.0.get(*path))
-                || target
-                    .ancestors()
-                    .skip(1)
-                    .take_while(|dir| *dir != parent)
-                    .any(|dir| fs::symlink_metadata(dir).is_ok_and(|meta| !meta.is_dir()))
-                || (current_entry.is_none() && target.symlink_metadata().is_ok())
-            {
-                return Err(io::Error::other(format!(
-                    "工作区路径冲突：{}",
-                    path.display()
-                )));
-            }
-        }
-        for path in changes {
-            let entry = after.0.get(path);
-            if current.0.get(path) == entry {
-                continue;
-            }
-            let target = parent.join(path);
-            if let Some(entry) = entry {
-                fs::create_dir_all(target.parent().unwrap())?;
-                let staging = tempfile::tempdir_in(target.parent().unwrap())?;
-                let staged = staging.path().join("entry");
-                copy_entry(&self.path.join(path), &staged, entry)?;
-                fs::rename(staged, target)?;
-            } else {
-                fs::remove_file(target)?;
-            }
-        }
-        fs::remove_dir_all(&self.path)
+    pub(crate) async fn integrate_async(&mut self, parent: PathBuf) -> io::Result<()> {
+        let path = self.path.clone();
+        let baseline = self.baseline.clone();
+        tokio::task::spawn_blocking(move || integrate_paths(&path, &baseline, &parent))
+            .await
+            .map_err(io::Error::other)??;
+        self.retained = true;
+        Ok(())
     }
 
-    pub(crate) fn recover(&self) -> String {
+    #[cfg(test)]
+    pub(crate) fn integrate(&mut self, parent: &Path) -> io::Result<()> {
+        integrate_paths(&self.path, &self.baseline, parent)?;
+        self.retained = true;
+        Ok(())
+    }
+
+    pub(crate) async fn recover_async(&mut self) -> String {
+        let path = self.path.clone();
+        let baseline = self.baseline.clone();
+        let kept = tokio::task::spawn_blocking(move || {
+            if Snapshot::capture_including(&path, baseline.0.keys())
+                .is_ok_and(|after| baseline.changes(&after).is_empty())
+                && fs::remove_dir_all(&path).is_ok()
+            {
+                None
+            } else {
+                Some(format!("工作副本：{}", path.display()))
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        match kept {
+            Some(msg) => {
+                self.retained = true;
+                msg
+            }
+            None => {
+                self.retained = true;
+                String::new()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recover(&mut self) -> String {
         if Snapshot::capture_including(&self.path, self.baseline.0.keys())
             .is_ok_and(|after| self.baseline.changes(&after).is_empty())
             && fs::remove_dir_all(&self.path).is_ok()
         {
+            self.retained = true;
             return String::new();
         }
+        self.retained = true;
         format!("工作副本：{}", self.path.display())
     }
+}
+
+fn integrate_paths(child_path: &Path, baseline: &Snapshot, parent: &Path) -> io::Result<()> {
+    let after = Snapshot::capture_including(child_path, baseline.0.keys())?;
+    let current = Snapshot::capture(parent)?;
+    let changes = baseline.changes(&after);
+    for path in &changes {
+        let target = parent.join(path);
+        let current_entry = current.0.get(*path);
+        if (current_entry != baseline.0.get(*path) && current_entry != after.0.get(*path))
+            || target
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| *dir != parent)
+                .any(|dir| fs::symlink_metadata(dir).is_ok_and(|meta| !meta.is_dir()))
+            || (current_entry.is_none() && target.symlink_metadata().is_ok())
+        {
+            return Err(io::Error::other(format!(
+                "工作区路径冲突：{}",
+                path.display()
+            )));
+        }
+    }
+    for path in changes {
+        let entry = after.0.get(path);
+        if current.0.get(path) == entry {
+            continue;
+        }
+        let target = parent.join(path);
+        if let Some(entry) = entry {
+            fs::create_dir_all(target.parent().unwrap())?;
+            let staging = tempfile::tempdir_in(target.parent().unwrap())?;
+            let staged = staging.path().join("entry");
+            copy_entry(&child_path.join(path), &staged, entry)?;
+            fs::rename(staged, target)?;
+        } else {
+            fs::remove_file(target)?;
+        }
+    }
+    fs::remove_dir_all(child_path)
 }
 
 fn copy_entry(source: &Path, target: &Path, entry: &Entry) -> io::Result<()> {
@@ -273,8 +350,8 @@ mod tests {
         fs::write(&target, "original").unwrap();
         fs::write(parent.path().join(".gitignore"), "*.tmp\n").unwrap();
         let baseline = Snapshot::capture(parent.path()).unwrap();
-        let first = ChildWorkspace::create(parent.path(), &baseline).unwrap();
-        let second = ChildWorkspace::create(parent.path(), &baseline).unwrap();
+        let mut first = ChildWorkspace::create(parent.path(), &baseline).unwrap();
+        let mut second = ChildWorkspace::create(parent.path(), &baseline).unwrap();
         fs::write(first.path().join("shared.txt"), "accepted").unwrap();
         fs::write(first.path().join("build.tmp"), "ignored").unwrap();
         fs::write(second.path().join("shared.txt"), "conflicting").unwrap();
@@ -288,6 +365,15 @@ mod tests {
             "conflicting"
         );
         assert!(second.recover().contains("polaris-worker-"));
-        fs::remove_dir_all(second.path()).unwrap();
+        let retained_path = second.path().to_owned();
+        drop(second);
+        assert!(retained_path.exists());
+        fs::remove_dir_all(retained_path).unwrap();
+
+        let dropped = ChildWorkspace::create(parent.path(), &baseline).unwrap();
+        let dropped_path = dropped.path().to_owned();
+        assert!(dropped_path.exists());
+        drop(dropped);
+        assert!(!dropped_path.exists());
     }
 }

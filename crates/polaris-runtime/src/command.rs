@@ -1,8 +1,13 @@
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+
+const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(crate) struct ExecOutput {
     pub(crate) exit_code: i32,
@@ -10,20 +15,153 @@ pub(crate) struct ExecOutput {
     pub(crate) stderr: String,
 }
 
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pgid: Option<u32>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{pgid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 pub(crate) async fn run(workspace: &Path, command: &str) -> io::Result<ExecOutput> {
-    let output = Command::new("sh")
+    run_with_timeout(workspace, command, COMMAND_TIMEOUT).await
+}
+
+async fn run_with_timeout(
+    workspace: &Path,
+    command: &str,
+    timeout: Duration,
+) -> io::Result<ExecOutput> {
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(command).process_group(0);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    };
+
+    let mut child = cmd
         .kill_on_drop(true)
-        .arg("-c")
-        .arg(command)
         .current_dir(workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await?;
-    Ok(ExecOutput {
-        exit_code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
+        .spawn()?;
+
+    #[cfg(unix)]
+    let mut pg_guard = ProcessGroupGuard { pgid: child.id() };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let exec = async {
+        let stdout_task = tokio::spawn(async move {
+            match stdout_pipe {
+                Some(pipe) => read_bounded(pipe, MAX_OUTPUT_BYTES).await,
+                None => Ok(String::new()),
+            }
+        });
+        let stderr_task = tokio::spawn(async move {
+            match stderr_pipe {
+                Some(pipe) => read_bounded(pipe, MAX_OUTPUT_BYTES).await,
+                None => Ok(String::new()),
+            }
+        });
+
+        let status = child.wait().await?;
+        let stdout = stdout_task.await.unwrap_or_else(|_| Ok(String::new()))?;
+        let stderr = stderr_task.await.unwrap_or_else(|_| Ok(String::new()))?;
+        Ok::<_, io::Error>(ExecOutput {
+            exit_code: status.code().unwrap_or(-1),
+            stdout,
+            stderr,
+        })
+    };
+
+    match tokio::time::timeout(timeout, exec).await {
+        Ok(result) => {
+            #[cfg(unix)]
+            pg_guard.disarm();
+            result
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            #[cfg(unix)]
+            drop(pg_guard);
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("command timed out after {}s", timeout.as_secs()),
+            ))
+        }
+    }
+}
+
+async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> io::Result<String> {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(kept.len());
+        if remaining > 0 {
+            let take = n.min(remaining);
+            kept.extend_from_slice(&buf[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    let mut text = String::from_utf8_lossy(&kept).into_owned();
+    if truncated {
+        text.push_str("\n... (output truncated)");
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timeout_terminates_stalled_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = if cfg!(windows) {
+            "ping -n 10 127.0.0.1"
+        } else {
+            "sleep 10"
+        };
+        let err = run_with_timeout(dir.path(), cmd, Duration::from_millis(150))
+            .await
+            .err()
+            .expect("should time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
 }

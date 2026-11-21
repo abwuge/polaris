@@ -145,16 +145,16 @@ impl Executor {
         self.can_delegate = true;
         self
     }
-    pub(crate) fn track_workspace(&mut self) -> std::io::Result<()> {
+    pub(crate) async fn track_workspace(&mut self) -> std::io::Result<()> {
         if self.baseline.is_none() {
-            self.baseline = Some(crate::workspace::Snapshot::capture(&self.workspace)?);
+            self.baseline = Some(crate::workspace::Snapshot::capture_async(self.workspace.clone()).await?);
         }
         Ok(())
     }
 
-    pub(crate) fn workspace_evidence(&self) -> std::io::Result<Option<crate::workspace::Changes>> {
+    pub(crate) async fn workspace_evidence(&self) -> std::io::Result<Option<crate::workspace::Changes>> {
         match &self.baseline {
-            Some(baseline) => baseline.evidence(&self.workspace),
+            Some(baseline) => baseline.clone().evidence_async(self.workspace.clone()).await,
             None => Ok(None),
         }
     }
@@ -296,47 +296,67 @@ impl Executor {
         {
             compacted_this_step = self.compact_history().await?;
         }
-        let response = loop {
-            let mut messages = self.build_messages();
-            if let Some(intervention) = &self.pending_intervention {
-                messages.push(Message {
-                    role: Role::User,
-                    content: format!(
-                        "## Supervisor intervention (act on this NOW)\n{intervention}"
-                    ),
-                });
-            }
-            let request = LlmRequest {
-                context_items: self.compacted_items.clone(),
-                prompt_cache_key: Some(self.prompt_cache_key.clone()),
-                model: self.model.clone(),
-                system: Some(self.system.clone()),
-                messages,
-                temperature: None,
-                max_tokens: None,
-            };
-            match self.client.complete(request).await {
-                Ok(response) => break response,
-                Err(LlmError::ContextLength) if self.context.enabled => {
-                    if self.model.is_gpt() && compacted_this_step {
-                        return Err(LlmError::ContextLength.into());
-                    }
-                    if !self.compact_history().await? {
-                        return Err(LlmError::ContextLength.into());
-                    }
-                    compacted_this_step = true;
+        let mut format_retry: Option<String> = None;
+        let step = loop {
+            let response = loop {
+                let mut messages = self.build_messages();
+                if let Some(intervention) = &self.pending_intervention {
+                    messages.push(Message {
+                        role: Role::User,
+                        content: format!(
+                            "## Supervisor intervention (act on this NOW)\n{intervention}"
+                        ),
+                    });
                 }
-                Err(error) => return Err(error.into()),
+                if let Some(reminder) = &format_retry {
+                    messages.push(Message {
+                        role: Role::User,
+                        content: reminder.clone(),
+                    });
+                }
+                let request = LlmRequest {
+                    context_items: self.compacted_items.clone(),
+                    prompt_cache_key: Some(self.prompt_cache_key.clone()),
+                    model: self.model.clone(),
+                    system: Some(self.system.clone()),
+                    messages,
+                    temperature: None,
+                    max_tokens: None,
+                };
+                match self.client.complete(request).await {
+                    Ok(response) => break response,
+                    Err(LlmError::ContextLength) if self.context.enabled => {
+                        if self.model.is_gpt() && compacted_this_step {
+                            return Err(LlmError::ContextLength.into());
+                        }
+                        if !self.compact_history().await? {
+                            return Err(LlmError::ContextLength.into());
+                        }
+                        compacted_this_step = true;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            self.pending_usage.add(response.usage);
+            match parse_step(&response.text) {
+                Ok(step) => {
+                    self.pending_intervention = None;
+                    break step;
+                }
+                Err(error) if format_retry.is_none() => {
+                    format_retry = Some(format!(
+                        "Your previous reply could not be parsed as a valid JSON step ({error}). Return ONLY one valid JSON object matching the step schema."
+                    ));
+                }
+                Err(error) => {
+                    self.pending_intervention = None;
+                    return Err(ExecutorError::Parse(error, response.text));
+                }
             }
         };
-        self.pending_usage.add(response.usage);
-        self.pending_intervention = None;
-
-        let step = parse_step(&response.text)
-            .map_err(|e| ExecutorError::Parse(e, response.text.clone()))?;
 
         if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Run { .. }) {
-            self.track_workspace()?;
+            self.track_workspace().await?;
         }
         let (observation, telemetry_line, truncated) = self.apply_step(&step).await?;
         self.history.push(HistoryEntry {
@@ -460,10 +480,12 @@ impl Executor {
                     "current_action":intent,"completed":[],"self_assessment":"delegating"}).to_string(), false))
             }
             ExecutorStep::Read { file, intent } => {
-                let path = self.workspace.join(file);
-                let contents = match tokio::fs::read_to_string(&path).await {
-                    Ok(s) => s,
-                    Err(e) => format!("(read failed: {e})"),
+                let contents = match resolve_workspace_path(&self.workspace, file) {
+                    Ok(path) => match tokio::fs::read_to_string(&path).await {
+                        Ok(s) => s,
+                        Err(e) => format!("(read failed: {e})"),
+                    },
+                    Err(e) => format!("(read rejected: {e})"),
                 };
                 let line = serde_json::json!({
                     "type": "tool",
@@ -483,9 +505,9 @@ impl Executor {
                 contents,
                 intent,
             } => {
-                let path = self.workspace.join(file);
+                let path = resolve_workspace_path(&self.workspace, file)?;
                 if let Some(parent) = path.parent() {
-                    tokio::fs::create_dir_all(parent).await.ok();
+                    tokio::fs::create_dir_all(parent).await?;
                 }
                 let prev_lines = match tokio::fs::read_to_string(&path).await {
                     Ok(s) => s.lines().count() as i64,
@@ -568,17 +590,102 @@ fn err_summary(o: &ExecOutput) -> Option<String> {
     }
 }
 
+fn resolve_workspace_path(workspace: &std::path::Path, file: &str) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+
+    let rel = std::path::Path::new(file);
+    if file.trim().is_empty() || rel.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("path must be relative to workspace: {file}"),
+        ));
+    }
+    let mut normalized = PathBuf::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("path escapes workspace: {file}"),
+                ));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path must reference a file inside workspace",
+        ));
+    }
+    let root = std::fs::canonicalize(workspace)?;
+    let full = root.join(&normalized);
+    // Verify the deepest existing ancestor (and the path itself if it exists) stays within workspace.
+    for ancestor in full.ancestors() {
+        if ancestor.exists() || ancestor.symlink_metadata().is_ok() {
+            let resolved = std::fs::canonicalize(ancestor)?;
+            if !resolved.starts_with(&root) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("symlink escapes workspace: {file}"),
+                ));
+            }
+            break;
+        }
+    }
+    Ok(full)
+}
+
 fn parse_step(text: &str) -> std::result::Result<ExecutorStep, String> {
     if let Ok(s) = serde_json::from_str::<ExecutorStep>(text.trim()) {
         return Ok(s);
     }
+    let mut last_err = "no JSON".to_string();
     let bytes = text.as_bytes();
-    let start = bytes.iter().position(|&b| b == b'{').ok_or("no JSON")?;
-    let end = bytes.iter().rposition(|&b| b == b'}').ok_or("no JSON")?;
-    if end <= start {
-        return Err("malformed braces".into());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if let Some(end) = find_json_object_end(text, i) {
+                match serde_json::from_str::<ExecutorStep>(&text[i..=end]) {
+                    Ok(step) => return Ok(step),
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
+        }
+        i += 1;
     }
-    serde_json::from_str(&text[start..=end]).map_err(|e| e.to_string())
+    Err(last_err)
+}
+
+fn find_json_object_end(text: &str, start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in text[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(start + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn truncate(s: &str, n: usize) -> &str {
@@ -903,6 +1010,51 @@ mod tests {
     fn parse_step_handles_pure_json() {
         let s = parse_step(r#"{"step":"done","summary":"ok"}"#).unwrap();
         assert!(matches!(s, ExecutorStep::Done { .. }));
+    }
+
+    #[test]
+    fn parse_step_ignores_braces_in_surrounding_prose() {
+        let s = parse_step(
+            r#"I'll inspect {config} next: {"step":"read","file":"a.rs","intent":"check {a}"} (done with {b})"#,
+        )
+        .unwrap();
+        assert!(matches!(s, ExecutorStep::Read { file, .. } if file == "a.rs"));
+    }
+
+    #[test]
+    fn workspace_path_resolution_blocks_traversal_and_symlinks() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+        assert!(resolve_workspace_path(ws.path(), "/etc/passwd").is_err());
+        assert!(resolve_workspace_path(ws.path(), "../escape.txt").is_err());
+        assert!(resolve_workspace_path(ws.path(), "sub/../../escape.txt").is_err());
+        assert!(resolve_workspace_path(ws.path(), "src/main.rs").is_ok());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), ws.path().join("link")).unwrap();
+            assert!(resolve_workspace_path(ws.path(), "link/secret.txt").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_step_json_retries_once_before_failing() {
+        let ws = tempfile::tempdir().unwrap();
+        let client = Scripted::new(vec![
+            response("not valid json at all", 5),
+            response(r#"{"step":"done","summary":"recovered"}"#, 7),
+        ]);
+        let mut ex = Executor::new(
+            client.clone(),
+            ModelId::from("test"),
+            ws.path().to_owned(),
+            "goal".into(),
+            vec![],
+        );
+        let line = ex.step().await.unwrap();
+        assert!(line.contains("recovered"));
+        assert_eq!(client.requests.lock().unwrap().len(), 2);
+        assert_eq!(ex.take_usage().total(), 18);
     }
 
     #[test]

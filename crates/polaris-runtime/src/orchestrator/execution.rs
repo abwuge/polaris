@@ -71,7 +71,15 @@ impl RunContext {
             let result = self.wait(async { Ok(executor.step().await) }).await?;
             let tokens = executor.take_usage();
             self.charge(tokens, 0).await?;
-            let line = result.map_err(|e| RoleError::new(e.to_string()))?;
+            let line = match result {
+                Ok(line) => line,
+                Err(error) => {
+                    let message = crate::memory::scrub(&error.to_string());
+                    self.role_event(node, RoleStatus::Failed, message, tokens)
+                        .await?;
+                    return Err(RoleError::new(error.to_string()).into());
+                }
+            };
             self.charge(TokenUsage::default(), 1).await?;
             self.role_event(node, RoleStatus::Completed, "执行步骤完成".into(), tokens)
                 .await?;
@@ -105,7 +113,7 @@ impl RunContext {
                     .await?;
             }
             if let Some(tasks) = executor.delegated_tasks() {
-                executor.track_workspace()?;
+                executor.track_workspace().await?;
                 node.status = AgentStatus::Waiting;
                 self.save_node(node).await?;
                 let result = self.delegate(node, &workspace, tasks).await?;
@@ -114,7 +122,7 @@ impl RunContext {
                 executor.finish_delegation(result);
             }
             if let Some(summary) = completion {
-                let evidence = executor.workspace_evidence()?;
+                let evidence = executor.workspace_evidence().await?;
                 let fingerprint = evidence.as_ref().map(|e| e.fingerprint);
                 let tool_output = if evidence.is_some() || has_explicit_acceptance {
                     self.runner
@@ -146,7 +154,7 @@ impl RunContext {
                     if let Some(memory) = &self.runner.memory {
                         qa = qa.with_memory(memory.clone());
                     }
-                    let execution_events: Vec<_> = self
+                    let mut execution_events: Vec<_> = self
                         .runner
                         .store
                         .events_after(self.task, EventSeq::ZERO)
@@ -162,6 +170,10 @@ impl RunContext {
                                 )
                         })
                         .collect();
+                    if execution_events.len() > 80 {
+                        let start = execution_events.len() - 80;
+                        execution_events.drain(..start);
+                    }
                     let outcome = self
                         .call(
                             &quality,
@@ -247,11 +259,11 @@ impl RunContext {
         workspace: &std::path::Path,
         tasks: Vec<DelegatedTask>,
     ) -> Result<String> {
-        let source = Snapshot::capture(workspace)?;
+        let source = Snapshot::capture_async(workspace.to_owned()).await?;
         let mut children = FuturesUnordered::new();
         for task in tasks {
             let id = AgentId::new();
-            let checkout = ChildWorkspace::create(workspace, &source)?;
+            let checkout = ChildWorkspace::create_async(workspace.to_owned(), source.clone()).await?;
             let node = AgentNode {
                 id,
                 task_id: self.task,
@@ -287,19 +299,22 @@ impl RunContext {
             finished.push(child);
         }
         let mut observations = Vec::new();
-        for (mut node, checkout, result) in finished {
+        for (mut node, mut checkout, result) in finished {
             let result = match result {
                 Ok(summary) if !self.runner.cancel.load(Ordering::SeqCst) => {
-                    match checkout.integrate(workspace) {
+                    match checkout.integrate_async(workspace.to_owned()).await {
                         Ok(()) => format!("{summary}\n子任务已合并"),
-                        Err(error) => format!("{summary}\n未合并：{error}\n{}", checkout.recover()),
+                        Err(error) => {
+                            let recovery = checkout.recover_async().await;
+                            format!("{summary}\n未合并：{error}\n{recovery}")
+                        }
                     }
                 }
-                Ok(summary) => format!("{summary}\n{}", checkout.recover()),
+                Ok(summary) => format!("{summary}\n{}", checkout.recover_async().await),
                 Err(error) => format!(
                     "子任务未交付：{}\n{}",
                     crate::memory::scrub(&error.to_string()),
-                    checkout.recover(),
+                    checkout.recover_async().await,
                 ),
             };
             node.status = self.runner.store.agent(self.task, node.id).await?.status;

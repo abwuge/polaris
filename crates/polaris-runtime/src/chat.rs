@@ -423,10 +423,12 @@ pub async fn respond_pending(
         .get_goal(state.goal_id)
         .await
         .map_err(|e| crate::roles::RoleError::new(e.to_string()))?;
-    let history = store
-        .role_chat(task, role)
-        .await
-        .map_err(|e| crate::roles::RoleError::new(e.to_string()))?;
+    let history = bound_conversation(
+        store
+            .role_chat(task, role)
+            .await
+            .map_err(|e| crate::roles::RoleError::new(e.to_string()))?,
+    );
     let nodes = store
         .agents(task)
         .await
@@ -484,4 +486,27 @@ pub async fn respond_pending(
     }
     // Chat failure is visible on the message, without ending the coding task.
     Ok((true, usage))
+}
+
+fn bound_conversation(history: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    const MAX_MESSAGES: usize = 40;
+    const MAX_TOOL_CHARS: usize = 2000;
+    const MAX_TOTAL_CHARS: usize = 32_000;
+
+    let mut kept = Vec::new();
+    let mut total = 0usize;
+    for mut msg in history.into_iter().rev().take(MAX_MESSAGES) {
+        if msg.kind == ChatKind::Tool && msg.content.chars().count() > MAX_TOOL_CHARS {
+            let truncated: String = msg.content.chars().take(MAX_TOOL_CHARS).collect();
+            msg.content = format!("{truncated}\n... (truncated)");
+        }
+        let len = msg.content.len();
+        if !kept.is_empty() && total + len > MAX_TOTAL_CHARS {
+            break;
+        }
+        total += len;
+        kept.push(msg);
+    }
+    kept.reverse();
+    kept
 }
