@@ -25,7 +25,7 @@ cargo build --release --locked --bin polaris-ui --bin polaris-server
 open -n target/release/Polaris.app
 ```
 
-`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.18，客户端与服务端一起更新。
+`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.19，客户端与服务端一起更新。
 
 ## 插件
 
@@ -35,7 +35,7 @@ open -n target/release/Polaris.app
 - `local-memory-embeddings` 提供记忆的本地向量计算。
 - `webrtc-remote-connection` 提供 WebRTC 连接、信令和浏览器组件。
 
-运行 `./scripts/build-plugins.sh <目录名>` 生成独立插件包。包位于 `target/plugins/<目录名>`。在 **设置 → 插件** 选择插件包里的 `plugin.json` 安装。连接远程服务时，填写服务所在电脑上的清单路径。已安装的插件可停用、启用或卸载。停用和卸载保留已保存的账号、模型配置与记忆。
+运行 `./scripts/build-plugins.sh <目录名>` 生成 `target/plugins/<目录名>.zip`。在 **设置 → 插件 → 安装插件** 选择 ZIP，无需解压。已安装的插件可停用、启用或卸载。停用和卸载保留已保存的账号、模型配置与记忆。
 
 设置无法读取时，在设置中选择“恢复默认设置”，重新设置模型偏好、任务限额和记忆策略；已有 API 配置、凭据、任务和记忆数据保留。
 

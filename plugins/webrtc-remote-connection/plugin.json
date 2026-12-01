@@ -1,7 +1,7 @@
 {
   "version": 1,
   "id": "webrtc-remote-connection",
-  "name": "WebRTC 远程连接",
-  "description": "通过信令建立浏览器与 Polaris 服务之间的点对点连接。",
+  "name": "跨设备访问",
+  "description": "在另一台电脑或手机上打开这台电脑里的 Polaris。",
   "kind": "transport"
 }

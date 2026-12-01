@@ -2,6 +2,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    io::{Read, Seek, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
@@ -9,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use polaris_protocol::{PluginInfo, PluginKind, PluginManifest};
 use polaris_runtime::{
     llm::models::{ModelProvider, Models},
@@ -24,6 +26,9 @@ use crate::model_plugin::AccountPlugin;
 const MANIFEST: &str = "plugin.json";
 const SETTINGS: &str = "settings.json";
 const WEB: &str = "transport.js";
+pub(crate) const MAX_PACKAGE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_WEB_BYTES: usize = 256 * 1024;
 
 fn worker_name() -> &'static str {
     if cfg!(windows) {
@@ -44,6 +49,49 @@ impl Default for Settings {
             enabled: true,
             endpoint: String::new(),
         }
+    }
+}
+
+pub(crate) struct PackageUpload {
+    file: fs::File,
+    bytes: usize,
+    written: usize,
+}
+
+impl PackageUpload {
+    pub fn begin(bytes: u32) -> Result<Self> {
+        let bytes = bytes as usize;
+        anyhow::ensure!(
+            (1..=MAX_PACKAGE_BYTES).contains(&bytes),
+            "ZIP 插件包超过 128 MB 或为空"
+        );
+        Ok(Self {
+            file: tempfile::tempfile()?,
+            bytes,
+            written: 0,
+        })
+    }
+
+    pub fn append(&mut self, encoded: &str) -> Result<()> {
+        const CHUNK_BYTES: usize = 1024 * 1024;
+        anyhow::ensure!(encoded.len() <= CHUNK_BYTES.div_ceil(3) * 4, "上传分段过大");
+        let chunk = STANDARD.decode(encoded).context("上传分段无效")?;
+        let next = self.written + chunk.len();
+        anyhow::ensure!(
+            !chunk.is_empty() && chunk.len() <= CHUNK_BYTES && next <= self.bytes,
+            "上传大小与选中的文件不符"
+        );
+        self.file.write_all(&chunk)?;
+        self.written = next;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<fs::File> {
+        anyhow::ensure!(
+            self.written == self.bytes,
+            "插件包上传未完成，请重新选择 ZIP"
+        );
+        Ok(self.file)
     }
 }
 
@@ -160,22 +208,13 @@ impl Plugins {
             .collect()
     }
 
-    pub async fn install(&self, input: &Path) -> Result<()> {
-        anyhow::ensure!(input.is_absolute(), "请输入服务所在电脑上的绝对路径");
-        let source = if input.file_name().is_some_and(|name| name == MANIFEST) && input.is_file() {
-            input.parent().context("找不到插件包目录")?
-        } else {
-            input
-        };
-        anyhow::ensure!(
-            source.join(MANIFEST).is_file(),
-            "请选中具体插件包里的 plugin.json，或填写包含它的插件包目录",
-        );
-        anyhow::ensure!(
-            source.join(worker_name()).is_file(),
-            "插件包缺少可执行文件。请选择已构建的插件包",
-        );
-        let manifest = read_manifest(source)?;
+    pub async fn install(&self, file: fs::File) -> Result<(PluginManifest, Option<String>)> {
+        let staged = tempfile::Builder::new()
+            .prefix(".install-")
+            .tempdir_in(&self.root)?;
+        let path = staged.path().to_owned();
+        let (manifest, source) =
+            tokio::task::spawn_blocking(move || unpack_package(file, &path)).await??;
         let mut entries = self.entries.lock().await;
         anyhow::ensure!(!entries.contains_key(&manifest.id), "此插件已经安装");
         match manifest.kind {
@@ -202,17 +241,6 @@ impl Plugins {
             PluginKind::Transport => {}
         }
 
-        let staged = tempfile::Builder::new()
-            .prefix(".install-")
-            .tempdir_in(&self.root)?;
-        fs::copy(source.join(MANIFEST), staged.path().join(MANIFEST))?;
-        fs::copy(
-            source.join(worker_name()),
-            staged.path().join(worker_name()),
-        )?;
-        if manifest.kind == PluginKind::Transport {
-            fs::copy(source.join(WEB), staged.path().join(WEB)).context("缺少浏览器传输组件")?;
-        }
         let settings = Settings::default();
         write_settings(staged.path(), &settings)?;
         let installed = self.root.join(&manifest.id);
@@ -231,9 +259,9 @@ impl Plugins {
             worker: Some(worker),
             error: None,
         };
-        entries.insert(manifest.id, entry);
+        entries.insert(manifest.id.clone(), entry);
         self.publish(&entries);
-        Ok(())
+        Ok((manifest, source))
     }
 
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
@@ -321,7 +349,10 @@ impl Plugins {
             "此插件没有浏览器组件"
         );
         let file = self.root.join(id).join(WEB);
-        anyhow::ensure!(fs::metadata(&file)?.len() <= 256 * 1024, "浏览器组件过大");
+        anyhow::ensure!(
+            fs::metadata(&file)?.len() <= MAX_WEB_BYTES as u64,
+            "浏览器组件过大"
+        );
         Ok(fs::read_to_string(file)?)
     }
 
@@ -383,6 +414,47 @@ impl Plugins {
         self.models.set_providers(providers);
         self.embeddings.set_local_plugin(local);
     }
+}
+
+fn unpack_package(file: fs::File, path: &Path) -> Result<(PluginManifest, Option<String>)> {
+    let mut zip = zip::ZipArchive::new(file).context("无法打开 ZIP 插件包")?;
+    extract_file(&mut zip, path, MANIFEST, MAX_MANIFEST_BYTES)?;
+    let manifest = read_manifest(path)?;
+    let worker = worker_name();
+    extract_file(&mut zip, path, worker, MAX_PACKAGE_BYTES)
+        .context("插件包里没有可在这台电脑上运行的文件")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path.join(worker), fs::Permissions::from_mode(0o700))?;
+    }
+    let source = if manifest.kind == PluginKind::Transport {
+        extract_file(&mut zip, path, WEB, MAX_WEB_BYTES)?;
+        Some(fs::read_to_string(path.join(WEB))?)
+    } else {
+        None
+    };
+    Ok((manifest, source))
+}
+
+fn extract_file(
+    zip: &mut zip::ZipArchive<impl Read + Seek>,
+    path: &Path,
+    name: &str,
+    limit: usize,
+) -> Result<()> {
+    let mut entry = zip
+        .by_name(name)
+        .with_context(|| format!("插件包缺少 {name}"))?;
+    let length = entry.size();
+    anyhow::ensure!(
+        entry.is_file() && length > 0 && length <= limit as u64,
+        "插件包内的 {name} 无效"
+    );
+    let mut file = fs::File::create(path.join(name))?;
+    let written = std::io::copy(&mut (&mut entry).take(limit as u64 + 1), &mut file)?;
+    anyhow::ensure!(written == length, "插件包内的 {name} 不完整");
+    Ok(())
 }
 
 fn valid_id(id: &str) -> bool {

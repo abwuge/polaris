@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::app::{AppState, PendingLogin};
+use crate::plugins::PackageUpload;
 use crate::runtime_pool::spawn_task_tailer;
 
 pub async fn handle_ws(ws: WebSocket, state: AppState) {
@@ -103,6 +104,7 @@ pub async fn handle_text_connection(
 
     // Global broadcast pump (started after Hello accepted).
     let mut global_pump: Option<JoinHandle<()>> = None;
+    let mut package_upload: Option<PackageUpload> = None;
 
     while let Some(text) = if authed {
         receiver.recv().await
@@ -217,12 +219,53 @@ pub async fn handle_text_connection(
                 Ok(source) => { let _ = out_tx.send((Some(correlation), ServerEvent::PluginWeb { source })); }
                 Err(error) => send_err(&out_tx, correlation, &error.to_string()),
             },
-            command @ (Command::InstallPlugin { .. } | Command::SetPluginEnabled { .. }
+            Command::BeginPluginInstall { bytes } => {
+                package_upload = None;
+                match PackageUpload::begin(bytes) {
+                    Ok(upload) => {
+                        package_upload = Some(upload);
+                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                    }
+                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                }
+            }
+            Command::UploadPluginChunk { data } => {
+                let result = package_upload.as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("请重新选择 ZIP 插件包"))
+                    .and_then(|upload| upload.append(&data));
+                match result {
+                    Ok(()) => { let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation })); }
+                    Err(error) => {
+                        package_upload = None;
+                        send_err(&out_tx, correlation, &error.to_string());
+                    }
+                }
+            }
+            Command::CancelPluginInstall => {
+                package_upload = None;
+                let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+            }
+            Command::FinishPluginInstall => {
+                let result = async {
+                    let manager = state.plugins.as_ref().ok_or_else(|| anyhow::anyhow!("插件管理未启用"))?;
+                    let file = package_upload.take()
+                        .ok_or_else(|| anyhow::anyhow!("请重新选择 ZIP 插件包"))?.finish()?;
+                    manager.install(file).await
+                }.await;
+                match result {
+                    Ok((manifest, source)) => {
+                        let _ = out_tx.send((Some(correlation), ServerEvent::PluginInstalled { manifest, source }));
+                        state.broadcast_global(ServerEvent::PluginsChanged);
+                        state.broadcast_global(ServerEvent::ProvidersChanged);
+                    }
+                    Err(error) => send_err(&out_tx, correlation, &format!("{error:#}")),
+                }
+            }
+            command @ (Command::SetPluginEnabled { .. }
             | Command::SetPluginEndpoint { .. } | Command::RemovePlugin { .. }) => {
                 let result = async {
                     let manager = state.plugins.as_ref().ok_or_else(|| anyhow::anyhow!("插件管理未启用"))?;
                     match command {
-                        Command::InstallPlugin { path } => manager.install(std::path::Path::new(&path)).await,
                         Command::SetPluginEnabled { id, enabled } => manager.set_enabled(&id, enabled).await,
                         Command::SetPluginEndpoint { id, endpoint } => manager.configure_endpoint(&id, endpoint).await,
                         Command::RemovePlugin { id } => manager.remove(&id).await,

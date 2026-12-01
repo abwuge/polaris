@@ -11,12 +11,13 @@ export interface WireOptions {
 
 export interface TransportPlugin {
   id: string;
+  packageId: string;
   label: string;
   matches: (url: URL) => boolean;
   connect: (options: WireOptions) => Promise<TextWire>;
 }
 
-export type InstalledTransport = { id: string; label: string };
+export type InstalledTransport = Pick<TransportPlugin, "id" | "packageId" | "label">;
 
 const STORAGE_KEY = "polaris.transport-plugins";
 const plugins = new Map<string, { module: TransportPlugin; source: string }>();
@@ -35,14 +36,15 @@ function saveSources(): void {
 }
 
 async function loadTransport(source: string): Promise<TransportPlugin> {
-  if (source.length > 256 * 1024) throw new Error("浏览器组件过大");
+  if (source.length > 256 * 1024) throw new Error("插件里的连接文件过大，请换用完整的 ZIP 插件包");
   const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
   try {
     const loaded = (await import(/* @vite-ignore */ url)).default as Partial<TransportPlugin> | undefined;
     if (!loaded || typeof loaded.id !== "string" || !/^[a-z0-9-]{1,64}$/.test(loaded.id) ||
-      loaded.id === "websocket" || typeof loaded.matches !== "function" ||
+      loaded.id === "websocket" || typeof loaded.packageId !== "string" ||
+      !/^[a-z0-9-]{1,64}$/.test(loaded.packageId) || typeof loaded.matches !== "function" ||
       typeof loaded.connect !== "function" || typeof loaded.label !== "string") {
-      throw new Error("浏览器插件格式无效");
+      throw new Error("无法读取插件里的连接文件，请换用完整的 ZIP 插件包");
     }
     return loaded as TransportPlugin;
   } finally {
@@ -62,22 +64,40 @@ export async function restoreTransportPlugins(): Promise<void> {
 }
 
 export function installedTransports(): InstalledTransport[] {
-  return [...plugins.values()].map(({ module: { id, label } }) => ({ id, label }));
+  return [...plugins.values()].map(({ module: { id, packageId, label } }) => ({ id, packageId, label }));
 }
 
-export async function installTransport(source: string): Promise<void> {
+export async function installTransport(source: string, expectedPackage?: string): Promise<void> {
   const module = await loadTransport(source);
+  if (expectedPackage && module.packageId !== expectedPackage) {
+    throw new Error("文件与所选插件不匹配，请重新选择完整的插件包");
+  }
+  const previous = plugins.get(module.id);
   plugins.set(module.id, { module, source });
-  saveSources();
+  try {
+    saveSources();
+  } catch (error) {
+    if (previous) plugins.set(module.id, previous);
+    else plugins.delete(module.id);
+    throw error;
+  }
 }
 
 export function removeTransport(id: string): void {
+  const previous = plugins.get(id);
+  if (!previous) return;
   plugins.delete(id);
-  saveSources();
+  try {
+    saveSources();
+  } catch (error) {
+    plugins.set(id, previous);
+    throw error;
+  }
 }
 
 const websocket: TransportPlugin = {
   id: "websocket",
+  packageId: "websocket",
   label: "WebSocket",
   matches: () => true,
   async connect(options) {
@@ -103,7 +123,7 @@ export function transportFor(url: URL): string {
 
 export async function connectWire(id: string, options: WireOptions): Promise<TextWire> {
   const transport = id === websocket.id ? websocket : plugins.get(id)?.module;
-  if (!transport) throw new Error("请在设置 → 插件中安装此连接的浏览器组件");
+  if (!transport) throw new Error("请在设置 → 插件中安装支持此连接的插件");
   return transport.connect(options);
 }
 

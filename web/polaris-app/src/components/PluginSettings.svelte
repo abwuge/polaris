@@ -1,144 +1,162 @@
 <script lang="ts">
   import type { Session } from "../lib/session.svelte";
-  import type { Command } from "../lib/protocol/generated";
+  import { checkPackage, readLocalInterface, uploadPackage } from "../lib/plugin-package";
+  import type { PluginInfo } from "../lib/protocol/generated";
   import { installedTransports, installTransport, removeTransport } from "../lib/protocol/wire";
 
   let { session }: { session: Session } = $props();
-  let packagePath = $state("");
   let endpoints = $state<Record<string, string>>({});
-  let browserPlugins = $state(installedTransports());
+  let localPlugins = $state(installedTransports());
   let busy = $state(false);
-  const nativePicker = $derived(session.connectionProfileId === "desktop-local" && window.__POLARIS_PICK_PLUGIN__);
+  let packageFile: HTMLInputElement;
+  let transfer = $state<number | null>(null);
+  const localOnly = $derived(localPlugins.filter((local) =>
+    !session.plugins.some((installed) => installed.manifest.id === local.packageId),
+  ));
 
-  async function apply(command: Command, notice: string): Promise<boolean> {
+  async function apply(action: () => Promise<void>, notice: string): Promise<boolean> {
     busy = true;
     try {
-      return await session.perform(async () => {
-        await session.request(command);
-        await session.request({ type: "list_plugins" });
-      }, notice);
+      return await session.perform(action, notice);
     } finally {
+      localPlugins = installedTransports();
       busy = false;
     }
   }
 
-  async function install(): Promise<void> {
-    if (await apply({ type: "install_plugin", path: packagePath.trim() }, "插件已安装")) packagePath = "";
+  async function loadInterface(id: string): Promise<void> {
+    const event = await session.request({ type: "get_plugin_web", id });
+    if (event.type !== "plugin_web") throw new Error("无法加载插件所需的文件");
+    await installTransport(event.source, id);
   }
 
-  async function pick(): Promise<void> {
-    if (!nativePicker) return;
-    const path = await nativePicker(packagePath);
-    if (!path) return;
-    if (!path.endsWith("/plugin.json")) {
-      session.fail("请选择插件包里的 plugin.json 文件");
-      return;
+  function removeInterface(packageId: string): void {
+    const local = localPlugins.find((plugin) => plugin.packageId === packageId);
+    if (local) removeTransport(local.id);
+  }
+
+  async function install(file: File): Promise<void> {
+    try {
+      await apply(async () => {
+        checkPackage(file);
+        const client = session.client;
+        if (!client) {
+          const { id, source } = await readLocalInterface(file);
+          await installTransport(source, id);
+          return;
+        }
+        transfer = 0;
+        const { manifest, source } = await uploadPackage(client, file, (sent) => { transfer = sent; });
+        if (source !== null) {
+          try {
+            await installTransport(source, manifest.id);
+          } catch (error) {
+            await client.request({ type: "remove_plugin", id: manifest.id });
+            await client.request({ type: "list_plugins" });
+            throw error;
+          }
+        }
+        await client.request({ type: "list_plugins" });
+      }, "插件已安装");
+    } finally {
+      transfer = null;
     }
-    packagePath = path;
-    await install();
   }
 
-  async function installBrowser(source: () => Promise<string>): Promise<void> {
-    await session.perform(async () => {
-      await installTransport(await source());
-      browserPlugins = installedTransports();
-    }, "浏览器组件已安装");
+  function active(plugin: PluginInfo): boolean {
+    return plugin.enabled && (plugin.manifest.kind !== "transport" ||
+      localPlugins.some((local) => local.packageId === plugin.manifest.id));
   }
 
-  async function fromServer(id: string): Promise<void> {
-    await installBrowser(async () => {
-      const event = await session.request({ type: "get_plugin_web", id });
-      if (event.type !== "plugin_web") throw new Error("服务未返回浏览器组件");
-      return event.source;
-    });
+  async function toggle(plugin: PluginInfo): Promise<void> {
+    const { id, kind } = plugin.manifest;
+    const enabled = !active(plugin);
+    await apply(async () => {
+      await session.request({ type: "set_plugin_enabled", id, enabled });
+      if (enabled && kind === "transport") {
+        try {
+          await loadInterface(id);
+        } catch (error) {
+          if (!plugin.enabled) await session.request({ type: "set_plugin_enabled", id, enabled: false });
+          throw error;
+        }
+      }
+      if (!enabled) removeInterface(id);
+      await session.request({ type: "list_plugins" });
+    }, enabled ? "插件已启用" : "插件已停用");
+  }
+
+  async function remove(id: string): Promise<void> {
+    await apply(async () => {
+      await session.request({ type: "remove_plugin", id });
+      removeInterface(id);
+      await session.request({ type: "list_plugins" });
+    }, "插件已卸载");
   }
 </script>
 
 <section class="surface-card plugin-section">
-  <h2>服务端插件</h2>
-  {#if session.connected}
-    {#each session.plugins as { manifest, enabled, endpoint, error } (manifest.id)}
-      <div class="plugin-row">
-        <div class="row-between">
-          <div>
-            <strong>{manifest.name}</strong>
-            <p class="field-hint">{manifest.description}</p>
-          </div>
-          <div class="row-gap">
-            <button class="sm" disabled={busy} onclick={() => apply(
-              { type: "set_plugin_enabled", id: manifest.id, enabled: !enabled },
-              enabled ? "插件已停用" : "插件已启用",
-            )}>{enabled ? "停用" : "启用"}</button>
-            <button class="sm danger" disabled={busy} onclick={() => apply(
-              { type: "remove_plugin", id: manifest.id }, "插件已卸载",
-            )}>卸载</button>
-          </div>
+  <h2>已安装的插件</h2>
+  {#each session.plugins as plugin (plugin.manifest.id)}
+    {@const { manifest, endpoint, error } = plugin}
+    <div class="plugin-row">
+      <div class="row-between">
+        <div>
+          <strong>{manifest.name}</strong>
+          <p class="field-hint">{manifest.description}</p>
         </div>
-        {#if error}<p class="field-hint">{error}</p>{/if}
-        {#if manifest.kind === "transport"}
-          <form class="row-gap" onsubmit={(event) => {
-            event.preventDefault();
-            void apply({ type: "set_plugin_endpoint", id: manifest.id, endpoint: endpoints[manifest.id] ?? endpoint }, "远程连接已更新");
-          }}>
-            <input aria-label="信令地址" placeholder="wss://example.com/p2p" value={endpoints[manifest.id] ?? endpoint}
-              oninput={(event) => { endpoints[manifest.id] = event.currentTarget.value; }} />
-            <button class="sm" disabled={busy}>保存信令地址</button>
-            <button class="sm" type="button" onclick={() => fromServer(manifest.id)}>安装浏览器组件</button>
-          </form>
-        {/if}
+        <div class="row-gap">
+          <button class="sm" disabled={busy} onclick={() => toggle(plugin)}>{active(plugin) ? "停用" : "启用"}</button>
+          <button class="sm danger" disabled={busy} onclick={() => remove(manifest.id)}>卸载</button>
+        </div>
       </div>
-    {:else}
-      <p class="field-hint">尚未安装服务端插件。</p>
-    {/each}
-    <form class="row-gap" onsubmit={(event) => {
-      event.preventDefault();
-      void install();
-    }}>
-      {#if nativePicker}
-        <button class="primary" type="button" disabled={busy} onclick={pick}>选择插件包并安装</button>
-        <span class="field-hint">选择插件包里的 plugin.json</span>
-      {:else}
-        <input aria-label="插件包路径" placeholder="服务所在电脑上的 plugin.json 路径" bind:value={packagePath} />
-        <button class="primary" disabled={busy || !packagePath.trim()}>安装插件</button>
+      {#if error}<p class="field-hint">{error}</p>{/if}
+      {#if manifest.kind === "transport"}
+        <form class="row-gap" onsubmit={(event) => {
+          event.preventDefault();
+          void apply(async () => {
+            await session.request({ type: "set_plugin_endpoint", id: manifest.id, endpoint: endpoints[manifest.id] ?? endpoint });
+            await session.request({ type: "list_plugins" });
+          }, "连接地址已保存");
+        }}>
+          <input aria-label="跨设备访问地址" placeholder="输入跨设备访问地址" value={endpoints[manifest.id] ?? endpoint}
+            oninput={(event) => { endpoints[manifest.id] = event.currentTarget.value; }} />
+          <button class="sm" disabled={busy}>保存地址</button>
+        </form>
       {/if}
-    </form>
-  {:else}
-    <p class="field-hint">连接工作环境后可管理它的服务端插件。</p>
-  {/if}
-</section>
-
-<section class="surface-card plugin-section">
-  <h2>浏览器插件</h2>
-  {#each browserPlugins as plugin (plugin.id)}
-    <div class="row-between">
-      <strong>{plugin.label}</strong>
-      <button class="sm danger" onclick={() => session.perform(async () => {
-        removeTransport(plugin.id);
-        browserPlugins = installedTransports();
-      }, "浏览器组件已卸载")}>卸载</button>
     </div>
   {/each}
-  <details class="disclosure">
-    <summary>手动安装浏览器组件</summary>
-    <label class="field">
-      <span>选择 WebRTC 插件包里的 transport.js</span>
-      <input type="file" accept=".js" onchange={(event) => {
-        const input = event.currentTarget;
-        const file = input.files?.[0];
-        if (file?.name === "transport.js") {
-          void installBrowser(() => file.text());
-        } else if (file) {
-          session.fail("请选择 WebRTC 插件包里的 transport.js。安装服务端插件请用上方入口。");
-        }
-        input.value = "";
-      }} />
-    </label>
-  </details>
+
+  {#each localOnly as plugin (plugin.id)}
+    <div class="plugin-row row-between">
+      <strong>{plugin.label}</strong>
+      <button class="sm danger" disabled={busy} onclick={() => apply(async () => {
+        removeTransport(plugin.id);
+      }, "插件已卸载")}>卸载</button>
+    </div>
+  {/each}
+
+  {#if !session.plugins.length && !localOnly.length}
+    <p class="field-hint">还没有安装插件。</p>
+  {/if}
+
+  <div class="row-gap">
+    <button class="primary" type="button" disabled={busy} onclick={() => packageFile.click()}>
+      {transfer !== null && transfer < 1 ? `正在上传 ${Math.floor(transfer * 100)}%` : busy ? "处理中…" : "安装插件"}
+    </button>
+    <span class="field-hint">选择 ZIP 插件包</span>
+  </div>
+  <input type="file" hidden accept=".zip,application/zip" bind:this={packageFile} onchange={(event) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (file) void install(file);
+  }} />
 </section>
 
 <style>
   .plugin-section { display: grid; gap: 14px; }
   .plugin-row { display: grid; gap: 8px; padding-block: 10px; border-bottom: 1px solid var(--border-subtle); }
+  .plugin-row.row-between { display: flex; }
   form { flex-wrap: wrap; }
   form input { flex: 1; min-width: 180px; }
 </style>

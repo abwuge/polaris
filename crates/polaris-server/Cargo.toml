@@ -38,6 +38,8 @@ rand = "0.8"
 hex = "0.4"
 dirs = "5"
 fs2 = "0.4"
+zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
+base64 = "0.22"
 
 [dev-dependencies]
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }

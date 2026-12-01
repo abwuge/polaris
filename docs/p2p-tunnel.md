@@ -8,7 +8,7 @@ falling back to relaying task data through the root.
 
 ## WebRTC direct mode
 
-Build the package with `./scripts/build-plugins.sh webrtc-remote-connection`. In **Settings → Plugins**, install the package on the Polaris server and save its signaling address, such as `wss://polaris.example.com/p2p`. Install the browser component on each client that will use WebRTC. The browser component can also be imported from the package’s `transport.js` file.
+Build the package with `./scripts/build-plugins.sh webrtc-remote-connection`. In **Settings → Plugins**, install the package on the Polaris server and save its signaling address, such as `wss://polaris.example.com/p2p`. On another device, use **Settings → Plugins → Install Plugin** and select the same ZIP.
 In Settings → Connection, enter the same URL and the server’s device token.
 The token identifies the registered server and authenticates the connection.
 
@@ -29,7 +29,8 @@ browser <-- offer/answer/candidates only --> polaris.example.com <-- offer/answe
 On a public host:
 
 ```sh
-target/plugins/webrtc-remote-connection/polaris-p2p rendezvous --bind 127.0.0.1:7777
+unzip target/plugins/webrtc-remote-connection.zip polaris-p2p
+./polaris-p2p rendezvous --bind 127.0.0.1:7777
 ```
 
 Caddy terminates TLS:

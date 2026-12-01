@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.18";
+pub const PROTOCOL_VERSION: &str = "0.19";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -77,7 +77,10 @@ pub enum Command {
     ListTasks,
     ListProviders,
     ListPlugins,
-    InstallPlugin { path: String },
+    BeginPluginInstall { bytes: u32 },
+    UploadPluginChunk { data: String },
+    FinishPluginInstall,
+    CancelPluginInstall,
     SetPluginEnabled { id: String, enabled: bool },
     SetPluginEndpoint { id: String, endpoint: String },
     RemovePlugin { id: String },
@@ -258,6 +261,10 @@ pub enum ServerEvent {
     },
     PluginList {
         plugins: Vec<PluginInfo>,
+    },
+    PluginInstalled {
+        manifest: PluginManifest,
+        source: Option<String>,
     },
     PluginsChanged,
     PluginWeb {
