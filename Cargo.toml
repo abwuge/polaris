@@ -4,20 +4,21 @@ members = [
     "crates/polaris-core",
     "crates/polaris-protocol",
     "crates/polaris-runtime",
-    "crates/polaris-model-plugins",
+    "crates/polaris-api-models",
     "crates/polaris-server",
     "crates/polaris-client",
-    "crates/polaris-p2p",
+    "plugins/webrtc-remote-connection",
+    "plugins/chatgpt-subscription",
+    "plugins/local-memory-embeddings",
     "crates/polaris-ui",
 ]
 default-members = [
     "crates/polaris-core",
     "crates/polaris-protocol",
     "crates/polaris-runtime",
-    "crates/polaris-model-plugins",
+    "crates/polaris-api-models",
     "crates/polaris-server",
     "crates/polaris-client",
-    "crates/polaris-p2p",
     "crates/polaris-ui",
 ]
 

@@ -19,19 +19,19 @@ async fn main() -> anyhow::Result<()> {
     let db = home.join("bench.db");
     let store = Arc::new(Store::open(&db).await?);
     let memory = MemoryService::new(store.clone(), home.clone());
-    let mut settings = EmbeddingSettings::default();
+    let executable = PathBuf::from(std::env::var("POLARIS_MEMORY_PLUGIN")?);
+    let plugin = polaris_runtime::plugin_io::Worker::start(&executable, &home)?;
+    memory.embeddings.set_local_plugin(Some((plugin, "memory-bench".into())));
+    let mut settings = EmbeddingSettings { backend: "local".into(), ..EmbeddingSettings::default() };
     if let Ok(dir) = std::env::var("POLARIS_MEMORY_MODEL_DIR") {
         settings.local_model_dir = dir;
     }
     let start = Instant::now();
-    memory.embeddings.ensure(&settings);
     loop {
+        memory.embeddings.prepare(&settings, true).await;
         let status = memory.embeddings.status();
         if status.contains("ready") {
             break;
-        }
-        if status.contains("failed") {
-            memory.embeddings.retry(&settings);
         }
         if start.elapsed() > Duration::from_secs(1800) {
             anyhow::bail!("model initialization timeout: {status}");

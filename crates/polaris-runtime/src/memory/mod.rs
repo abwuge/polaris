@@ -91,7 +91,7 @@ impl MemoryService {
         id: Option<&str>,
     ) -> crate::store::Result<MemorySnapshot> {
         let settings = self.store.load_app_settings().await?.memory.embedding;
-        let key = Embeddings::key(&settings);
+        let key = self.embeddings.key(&settings);
         let total: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM memory_records WHERE status IN ('active','tentative','conflict')",
         )
@@ -125,11 +125,7 @@ impl MemoryService {
             loop {
                 if let Ok(settings) = this.store.load_app_settings().await {
                     if settings.memory.enabled {
-                        if tick.is_multiple_of(60) {
-                            this.embeddings.retry(&settings.memory.embedding);
-                        } else {
-                            this.embeddings.ensure(&settings.memory.embedding);
-                        }
+                        this.embeddings.prepare(&settings.memory.embedding, tick.is_multiple_of(60)).await;
                         if !settings.memory.maintenance_paused {
                             if let Err(e) = this.process_next_job(None).await {
                                 tracing::warn!(
@@ -143,10 +139,10 @@ impl MemoryService {
                         // One record per iteration: queries can jump ahead of background inference.
                         let _ = this.index_one(&settings.memory.embedding).await;
                     } else {
-                        this.embeddings.ensure(&EmbeddingSettings {
+                        this.embeddings.prepare(&EmbeddingSettings {
                             backend: "disabled".into(),
                             ..settings.memory.embedding.clone()
-                        });
+                        }, false).await;
                     }
                 }
                 tick = tick.wrapping_add(1);
@@ -190,10 +186,10 @@ impl MemoryService {
         Ok(())
     }
     pub async fn index_one(&self, settings: &EmbeddingSettings) -> crate::store::Result<bool> {
-        if settings.backend == "disabled" {
+        if !self.embeddings.available(settings) {
             return Ok(false);
         }
-        let key = Embeddings::key(settings);
+        let key = self.embeddings.key(settings);
         let row=sqlx::query("SELECT r.body FROM memory_records r WHERE r.status IN ('active','tentative','conflict') AND NOT EXISTS(SELECT 1 FROM memory_vectors v WHERE v.memory_id=r.id AND v.model_key=?) AND NOT EXISTS(SELECT 1 FROM memory_index_failures f WHERE f.memory_id=r.id AND f.model_key=? AND f.next_run>?) LIMIT 1")
             .bind(&key).bind(&key).bind(Utc::now().timestamp()).fetch_optional(&self.store.pool).await?;
         let Some(row) = row else { return Ok(false) };
@@ -208,6 +204,9 @@ impl MemoryService {
                 return Ok(false);
             }
         };
+        if self.embeddings.key(settings) != key {
+            return Ok(false);
+        }
         let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
         let current:Option<i64>=sqlx::query_scalar("SELECT version FROM memory_records WHERE id=? AND status IN ('active','tentative','conflict')").bind(&record.id).fetch_optional(&mut *tx).await?;
         if current != Some(record.version as i64) {
@@ -272,7 +271,8 @@ impl MemoryService {
         let query: String = query.chars().take(1800).collect();
         let query = self.store.memory_scrub(&query).await;
         let query_words = query_words(&query);
-        let vector = if settings.embedding.backend == "disabled" {
+        let key = self.embeddings.key(&settings.embedding);
+        let vector = if !self.embeddings.available(&settings.embedding) {
             None
         } else {
             tokio::time::timeout(
@@ -288,7 +288,7 @@ impl MemoryService {
                 v.into_iter().next()
             })
         };
-        let key = Embeddings::key(&settings.embedding);
+        let vector = vector.filter(|_| self.embeddings.key(&settings.embedding) == key);
         let mut similarities = std::collections::HashMap::<String, f32>::new();
         if let Some(vector) = vector {
             let rows=sqlx::query("SELECT v.memory_id,v.vector FROM memory_vectors v JOIN memory_records r ON r.id=v.memory_id WHERE v.model_key=? AND r.scope IN (?, 'global') AND r.status IN ('active','tentative','conflict')")

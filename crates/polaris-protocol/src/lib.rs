@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.16";
+pub const PROTOCOL_VERSION: &str = "0.17";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -73,6 +73,12 @@ pub enum Command {
     // ---- Queries ----
     ListTasks,
     ListProviders,
+    ListPlugins,
+    InstallPlugin { folder: String },
+    SetPluginEnabled { id: String, enabled: bool },
+    SetPluginEndpoint { id: String, endpoint: String },
+    RemovePlugin { id: String },
+    GetPluginWeb { id: String },
     GetSettings,
     SetPrimaryModel {
         provider_id: String,
@@ -162,6 +168,43 @@ pub struct PendingAccountLogin {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AccountPluginUi {
+    pub protocol: String,
+    pub name: String,
+    pub login: String,
+    pub pending: String,
+    pub usage_url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginKind {
+    Account,
+    Embedding,
+    Transport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct PluginManifest {
+    pub version: u32,
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub kind: PluginKind,
+    pub account: Option<AccountPluginUi>,
+    pub embedding_space: Option<String>,
+    pub embedding_path_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct PluginInfo {
+    pub manifest: PluginManifest,
+    pub enabled: bool,
+    pub endpoint: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ProviderListItem {
     pub profile: ProviderProfile,
     pub has_key: bool,
@@ -209,6 +252,13 @@ pub enum ServerEvent {
     Err {
         correlation: u64,
         message: String,
+    },
+    PluginList {
+        plugins: Vec<PluginInfo>,
+    },
+    PluginsChanged,
+    PluginWeb {
+        source: String,
     },
     TaskList {
         tasks: Vec<TaskRow>,

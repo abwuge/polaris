@@ -52,6 +52,10 @@ fn main() -> anyhow::Result<()> {
     export::<Frame<ServerEvent>>(&cfg)?;
     export::<ProgressView>(&cfg)?;
     export::<PendingAccountLogin>(&cfg)?;
+    export::<polaris_protocol::AccountPluginUi>(&cfg)?;
+    export::<polaris_protocol::PluginInfo>(&cfg)?;
+    export::<polaris_protocol::PluginKind>(&cfg)?;
+    export::<polaris_protocol::PluginManifest>(&cfg)?;
     export::<ProviderListItem>(&cfg)?;
     export_all::<ServerEvent>(&cfg)?;
     export::<TaskRow>(&cfg)?;

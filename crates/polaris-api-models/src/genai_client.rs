@@ -1,0 +1,489 @@
+//! [`LlmClient`] backed by the [`genai`] crate, configured per provider.
+//!
+//! Multiple [`ProviderProfile`]s can co-exist; each role picks one by id,
+//! and the matching `GenaiClient` is built lazily. Custom endpoints and
+//! API keys flow through `ServiceTargetResolver` so OpenAI Responses,
+//! OpenAI-compatible Chat Completions gateways, self-hosted Ollama, vLLM,
+//! llama.cpp, OpenRouter, etc. just work.
+
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use genai::adapter::AdapterKind;
+use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent};
+use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
+use genai::Client;
+use genai::{ModelIden, ServiceTarget};
+
+use polaris_runtime::settings::{load_api_key, read_credential, write_credential, ProviderProfile};
+
+use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUsage};
+
+pub struct GenaiClient {
+    inner: Client,
+    protocol: String,
+    http: reqwest::Client,
+}
+
+impl GenaiClient {
+    /// Build a client wired to a [`ProviderProfile`]. Looks up the API key
+    /// in the private credential file by the profile id.
+    pub fn from_profile(profile: &ProviderProfile) -> Result<Self, LlmError> {
+        let key = load_api_key(&profile.id)
+            .map_err(|e| LlmError::Provider(format!("credential store: {e}")))?
+            .unwrap_or_default();
+
+        Self::from_profile_with_key(profile, key)
+    }
+
+    /// Supply a credential in memory, e.g. for a bounded smoke test.
+    pub fn from_profile_with_key(profile: &ProviderProfile, key: String) -> Result<Self, LlmError> {
+        let endpoint_owned: Option<String> = if profile.endpoint.trim().is_empty() {
+            None
+        } else {
+            // Endpoint::from_owned wants a path with trailing slash for some
+            // adapters; normalise here once.
+            let mut e = profile.endpoint.trim().to_string();
+            if !e.ends_with('/') {
+                e.push('/');
+            }
+            Some(e)
+        };
+
+        let adapter = adapter_for(&profile.protocol)?;
+
+        let resolver_owned_endpoint = endpoint_owned.clone();
+        let resolver_key = key.clone();
+        let resolver = ServiceTargetResolver::from_resolver_fn(
+            move |target: ServiceTarget| -> Result<ServiceTarget, genai::resolver::Error> {
+                let model = ModelIden::new(adapter, target.model.model_name);
+                let endpoint = match &resolver_owned_endpoint {
+                    Some(e) => Endpoint::from_owned(e.clone()),
+                    None => target.endpoint,
+                };
+                let auth = if resolver_key.is_empty() {
+                    target.auth
+                } else {
+                    AuthData::from_single(resolver_key.clone())
+                };
+                Ok(ServiceTarget {
+                    endpoint,
+                    auth,
+                    model,
+                })
+            },
+        );
+
+        let client = Client::builder()
+            .with_service_target_resolver(resolver)
+            .build();
+
+        Ok(Self {
+            inner: client,
+            protocol: profile.protocol.clone(),
+            http: super::http_client(),
+        })
+    }
+}
+
+pub(crate) fn adapter_for(p: &str) -> Result<AdapterKind, LlmError> {
+    Ok(match p {
+        "anthropic" => AdapterKind::Anthropic,
+        "openai" => AdapterKind::OpenAIResp,
+        "openai_cc" => AdapterKind::OpenAI,
+        "gemini" => AdapterKind::Gemini,
+        "ollama" => AdapterKind::Ollama,
+        "xai" => AdapterKind::Xai,
+        "deepseek" => AdapterKind::DeepSeek,
+        _ => return Err(LlmError::Provider("不支持此 API 连接方式".into())),
+    })
+}
+
+#[async_trait]
+impl LlmClient for GenaiClient {
+    async fn compact(&self, request: LlmRequest) -> Result<super::CompactResponse, LlmError> {
+        if self.protocol != "openai" {
+            return Err(LlmError::Provider(
+                "GPT 远程压缩需要 OpenAI Responses 协议；请修改模型设置".into(),
+            ));
+        }
+        let target = self
+            .inner
+            .resolve_service_target(ModelIden::new(
+                AdapterKind::OpenAIResp,
+                request.model.0.clone(),
+            ))
+            .await
+            .map_err(provider_error)?;
+        let token = target.auth.single_key_value().unwrap_or_default();
+        super::remote_compaction::compact(
+            &self.http,
+            target.endpoint.base_url(),
+            &token,
+            request,
+        )
+        .await
+    }
+    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+        if self.protocol == "openai" {
+            let target = self
+                .inner
+                .resolve_service_target(ModelIden::new(
+                    AdapterKind::OpenAIResp,
+                    request.model.0.clone(),
+                ))
+                .await
+                .map_err(provider_error)?;
+            return super::responses::complete(
+                &self.http,
+                target.endpoint.base_url(),
+                target.auth.single_key_value().ok().as_deref(),
+                request,
+            )
+            .await;
+        }
+        if !request.context_items.is_empty() {
+            return Err(LlmError::Provider(
+                "加密压缩上下文需要 Responses 协议".into(),
+            ));
+        }
+        let messages: Vec<ChatMessage> =
+            request.messages.into_iter().map(message_to_genai).collect();
+
+        let mut chat_req = ChatRequest::new(messages);
+        if let Some(system) = request.system {
+            chat_req = chat_req.with_system(system);
+        }
+
+        let mut options = ChatOptions::default().with_capture_usage(true);
+        if let Some(temp) = request.temperature {
+            options = options.with_temperature(temp as f64);
+        }
+        if let Some(max) = request.max_tokens {
+            options = options.with_max_tokens(max);
+        }
+
+        let model = request.model.0.as_str();
+        let response = self
+            .inner
+            .exec_chat_stream(model, chat_req, Some(&options))
+            .await
+            .map_err(provider_error)?;
+        let mut stream = response.stream;
+        let mut text = String::new();
+        let mut usage = TokenUsage::default();
+        let mut ended = false;
+        while let Some(event) = stream.next().await {
+            match event.map_err(provider_error)? {
+                ChatStreamEvent::Chunk(chunk) => text.push_str(&chunk.content),
+                ChatStreamEvent::End(end) => {
+                    if !matches!(
+                        end.captured_stop_reason,
+                        Some(
+                            genai::chat::StopReason::Completed(_)
+                                | genai::chat::StopReason::StopSequence(_)
+                        )
+                    ) {
+                        return Err(LlmError::Parse("模型生成未完成，请重试".into()));
+                    }
+                    ended = true;
+                    if let Some(captured) = end.captured_usage {
+                        usage = TokenUsage {
+                            input_tokens: captured.prompt_tokens.unwrap_or(0).max(0) as u32,
+                            output_tokens: captured.completion_tokens.unwrap_or(0).max(0) as u32,
+                            cached_input_tokens: captured
+                                .prompt_tokens_details
+                                .and_then(|details| details.cached_tokens)
+                                .and_then(|tokens| u32::try_from(tokens).ok()),
+                            ..TokenUsage::default()
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !ended {
+            return Err(LlmError::Parse("模型响应流中断，请重试".into()));
+        }
+        if text.trim().is_empty() {
+            return Err(LlmError::Parse("模型未返回文本，请重试".into()));
+        }
+
+        Ok(LlmResponse { text, usage })
+    }
+}
+
+fn message_to_genai(m: Message) -> ChatMessage {
+    match m.role {
+        Role::User => ChatMessage::user(m.content),
+        Role::Assistant => ChatMessage::assistant(m.content),
+    }
+}
+
+fn provider_error(error: genai::Error) -> LlmError {
+    use genai::{webc, Error};
+    let context_full = match &error {
+        Error::HttpError { status, body, .. } => {
+            status.is_client_error() && super::context_length_error(body)
+        }
+        Error::WebAdapterCall {
+            webc_error: webc::Error::ResponseFailedStatus { status, body, .. },
+            ..
+        }
+        | Error::WebModelCall {
+            webc_error: webc::Error::ResponseFailedStatus { status, body, .. },
+            ..
+        } => status.is_client_error() && super::context_length_error(body),
+        Error::ChatResponse { body, .. } => super::context_length_error(&body.to_string()),
+        Error::WebStream { error, .. } => {
+            error
+                .downcast_ref::<Error>()
+                .is_some_and(|inner| match inner {
+                    Error::HttpError { body, .. } => super::context_length_error(body),
+                    Error::ChatResponse { body, .. } => {
+                        super::context_length_error(&body.to_string())
+                    }
+                    _ => false,
+                })
+        }
+        _ => false,
+    };
+    if context_full {
+        return LlmError::ContextLength;
+    }
+    let message = match error {
+        Error::RequiresApiKey { .. } | Error::NoAuthData { .. } | Error::NoAuthResolver { .. } => {
+            "请在设置中填写 API Key".into()
+        }
+        Error::HttpError { status, .. } => super::http_error(status.as_u16()),
+        Error::WebAdapterCall { webc_error, .. } | Error::WebModelCall { webc_error, .. } => {
+            match webc_error {
+                webc::Error::ResponseFailedStatus { status, .. } => {
+                    super::http_error(status.as_u16())
+                }
+                webc::Error::Reqwest(error) if error.is_timeout() => "模型请求超时，请重试".into(),
+                webc::Error::Reqwest(error) if error.is_connect() => {
+                    "无法连接模型接口，请检查服务地址".into()
+                }
+                _ => "模型接口返回的内容无法解析，请检查协议和服务地址".into(),
+            }
+        }
+        Error::WebStream { error, .. } => {
+            if let Some(Error::HttpError { status, .. }) = error.downcast_ref::<Error>() {
+                super::http_error(status.as_u16())
+            } else if let Some(error) = error.downcast_ref::<reqwest::Error>() {
+                if error.is_connect() {
+                    "无法连接模型接口，请检查服务地址".into()
+                } else if error.is_timeout() {
+                    "模型请求超时，请重试".into()
+                } else {
+                    "模型响应流中断，请重试".into()
+                }
+            } else {
+                "模型响应流中断，请重试".into()
+            }
+        }
+        Error::StreamParse { .. } | Error::ChatResponseGeneration { .. } => {
+            "模型响应格式错误，请检查协议和模型".into()
+        }
+        Error::NoChatResponse { .. } => "模型未返回内容，请重试".into(),
+        _ => "模型请求失败，请检查接口、协议和模型".into(),
+    };
+    LlmError::Provider(message)
+}
+
+pub(crate) struct ApiProvider {
+    pub credentials: PathBuf,
+}
+
+impl ApiProvider {
+    fn key(&self, profile: &ProviderProfile) -> anyhow::Result<Option<String>> {
+        read_credential(&self.credentials, &profile.id).map_err(anyhow::Error::msg)
+    }
+
+    fn configured_client(&self, profile: &ProviderProfile) -> anyhow::Result<GenaiClient> {
+        Ok(GenaiClient::from_profile_with_key(
+            profile,
+            self.key(profile)?.unwrap_or_default(),
+        )?)
+    }
+}
+
+#[async_trait]
+impl polaris_runtime::llm::models::ModelProvider for ApiProvider {
+    fn protocols(&self) -> Vec<&str> {
+        vec![
+            "openai",
+            "openai_cc",
+            "anthropic",
+            "gemini",
+            "ollama",
+            "xai",
+            "deepseek",
+        ]
+    }
+
+    async fn client(
+        &self,
+        profile: &ProviderProfile,
+    ) -> anyhow::Result<std::sync::Arc<dyn LlmClient>> {
+        Ok(std::sync::Arc::new(self.configured_client(profile)?))
+    }
+
+    fn has_api_key(&self, profile: &ProviderProfile) -> anyhow::Result<bool> {
+        Ok(self.key(profile)?.is_some())
+    }
+
+    fn set_api_key(&self, profile: &ProviderProfile, key: &str) -> anyhow::Result<()> {
+        write_credential(&self.credentials, &profile.id, key).map_err(anyhow::Error::msg)
+    }
+
+    fn cost_description(&self, profile: &ProviderProfile) -> &'static str {
+        if profile.protocol == "ollama" {
+            "local inference; no remote token charge"
+        } else {
+            "API; price depends on the configured gateway"
+        }
+    }
+
+    async fn models(
+        &self,
+        profile: &ProviderProfile,
+    ) -> anyhow::Result<Vec<polaris_core::ModelOption>> {
+        let client = self.configured_client(profile)?;
+        let adapter = adapter_for(&profile.protocol)?;
+        let target = client
+            .inner
+            .resolve_service_target(ModelIden::new(adapter, ""))
+            .await
+            .map_err(|_| anyhow::anyhow!("无法读取模型服务的连接配置"))?;
+        // Discovery uses the same resolved endpoint and credentials as inference.
+        let base = target.endpoint.base_url().trim_end_matches('/');
+        let key = target.auth.single_key_value().ok();
+        let mut request = client
+            .http
+            .get(format!(
+                "{base}/{}",
+                if profile.protocol == "ollama" {
+                    "api/tags"
+                } else {
+                    "models"
+                }
+            ))
+            .timeout(std::time::Duration::from_secs(10));
+        if let Some(key) = key {
+            request = match profile.protocol.as_str() {
+                "anthropic" => request
+                    .header("x-api-key", key)
+                    .header("anthropic-version", "2023-06-01"),
+                "gemini" => request.header("x-goog-api-key", key),
+                _ => request.bearer_auth(key),
+            };
+        }
+        let data: serde_json::Value =
+            async { request.send().await?.error_for_status()?.json().await }
+                .await
+                .map_err(|_| anyhow::anyhow!("无法读取模型列表，请检查连接或填写模型名称"))?;
+        let (list, field) = match profile.protocol.as_str() {
+            "ollama" | "gemini" => ("models", "name"),
+            _ => ("data", "id"),
+        };
+        let models = data[list]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("模型列表格式无法识别"))?;
+        let mut result = Vec::new();
+        for item in models {
+            if profile.protocol == "gemini"
+                && !item["supportedGenerationMethods"]
+                    .as_array()
+                    .is_some_and(|methods| methods.iter().any(|method| method == "generateContent"))
+            {
+                continue;
+            }
+            let Some(name) = item[field].as_str() else {
+                continue;
+            };
+            let id = name.strip_prefix("models/").unwrap_or(name);
+            if id.is_empty()
+                || [
+                    "text-embedding",
+                    "whisper",
+                    "tts",
+                    "dall-e",
+                    "gpt-image",
+                    "omni-moderation",
+                ]
+                .iter()
+                .any(|prefix| id.starts_with(prefix))
+                || ["-realtime", "-audio", "-transcribe"]
+                    .iter()
+                    .any(|suffix| id.contains(suffix))
+                || result
+                    .iter()
+                    .any(|m: &polaris_core::ModelOption| m.id == id)
+            {
+                continue;
+            }
+            result.push(polaris_core::ModelOption {
+                id: id.into(),
+                name: item["display_name"]
+                    .as_str()
+                    .or_else(|| item["displayName"].as_str())
+                    .unwrap_or(id)
+                    .into(),
+                capabilities: None,
+                cost_hint: None,
+            });
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adapter_for;
+    use genai::adapter::AdapterKind;
+
+    #[test]
+    fn context_rejection_is_distinct_from_rate_and_auth_errors_and_does_not_expose_body() {
+        for body in [
+            r#"{"error":{"code":"context_length_exceeded","message":"private prompt"}}"#,
+            "prompt is too long: 201000 tokens",
+        ] {
+            let error = super::provider_error(genai::Error::HttpError {
+                status: reqwest::StatusCode::BAD_REQUEST,
+                canonical_reason: "Bad Request".into(),
+                body: body.into(),
+            });
+            assert!(matches!(
+                error,
+                polaris_runtime::llm::LlmError::ContextLength
+            ));
+            assert!(!error.to_string().contains("private prompt"));
+        }
+        for status in [
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert!(matches!(
+                super::provider_error(genai::Error::HttpError {
+                    status,
+                    canonical_reason: "failure".into(),
+                    body: "credential value".into()
+                }),
+                polaris_runtime::llm::LlmError::Provider(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn openai_protocol_uses_responses_api() {
+        assert_eq!(adapter_for("openai").unwrap(), AdapterKind::OpenAIResp);
+    }
+
+    #[test]
+    fn openai_cc_protocol_uses_chat_completions() {
+        assert_eq!(adapter_for("openai_cc").unwrap(), AdapterKind::OpenAI);
+    }
+}

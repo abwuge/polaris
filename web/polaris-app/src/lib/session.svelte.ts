@@ -1,4 +1,5 @@
-import type { PendingAccountLogin } from "./protocol/generated";
+import { restoreTransportPlugins } from "./protocol/wire";
+import type { PendingAccountLogin, PluginInfo } from "./protocol/generated";
 import { PolarisClient } from "./protocol/client";
 import { readProfiles, type ConnectionProfile } from "./profile";
 import { connectionDetailLabel, taskStatusLabel } from "./i18n";
@@ -37,7 +38,8 @@ export type SettingsTab =
   | "context"
   | "memory"
   | "appearance"
-  | "connection";
+  | "connection"
+  | "plugins";
 
 export class Session {
   view = $state<View>("tasks");
@@ -49,6 +51,7 @@ export class Session {
   error = $state("");
   notice = $state("");
   profiles = $state<ConnectionProfile[]>([]);
+  plugins = $state<PluginInfo[]>([]);
   enabledProtocols = $state<string[]>([]);
   providers = $state<ProviderListItem[]>([]);
   modelCatalogs = $state<Record<string, ModelCatalog>>({});
@@ -94,6 +97,7 @@ export class Session {
       : this.providers.find((p) => p.ready && p.profile.default_model);
   }
   async init(): Promise<void> {
+    await restoreTransportPlugins();
     this.profiles = readProfiles();
     if (this.profiles[0]) await this.connect(this.profiles[0]);
   }
@@ -108,6 +112,7 @@ export class Session {
     this.providers = [];
     this.modelCatalogs = {};
     this.enabledProtocols = [];
+    this.plugins = [];
     this.pendingLogin = null;
     this.tasks = [];
     this.clearTask();
@@ -154,6 +159,7 @@ export class Session {
       for (const command of [
         { type: "list_tasks" },
         { type: "list_providers" },
+        { type: "list_plugins" },
         { type: "get_settings" },
       ] as Command[])
         this.send(command);
@@ -385,6 +391,12 @@ export class Session {
       case "settings":
         this.settings = event.settings;
         this.settingsError = "";
+        break;
+      case "plugin_list":
+        this.plugins = event.plugins;
+        break;
+      case "plugins_changed":
+        this.send({ type: "list_plugins" });
         break;
       case "providers_changed":
         this.send({ type: "list_providers" });

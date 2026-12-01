@@ -10,15 +10,11 @@ description = "Polaris server: WebSocket + HTTP host for runtime"
 name = "polaris-server"
 path = "src/main.rs"
 
-[features]
-default = ["api", "chatgpt", "p2p"]
-api = ["dep:polaris-model-plugins", "polaris-model-plugins/api"]
-chatgpt = ["dep:polaris-model-plugins", "polaris-model-plugins/chatgpt"]
-p2p = ["dep:polaris-p2p"]
-
 [dependencies]
-polaris-p2p = { path = "../polaris-p2p", optional = true, features = ["transport"] }
-polaris-model-plugins = { path = "../polaris-model-plugins", optional = true, default-features = false }
+async-trait.workspace = true
+tempfile = "3.10"
+url = "2"
+polaris-api-models = { path = "../polaris-api-models" }
 polaris-core = { path = "../polaris-core" }
 polaris-protocol = { path = "../polaris-protocol" }
 polaris-runtime = { path = "../polaris-runtime" }
@@ -44,6 +40,4 @@ dirs = "5"
 fs2 = "0.4"
 
 [dev-dependencies]
-async-trait.workspace = true
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
-tempfile = "3.10"

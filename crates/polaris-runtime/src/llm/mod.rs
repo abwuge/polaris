@@ -10,7 +10,7 @@ pub mod models;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, thiserror::Error)]
 pub enum LlmError {
     #[error(
         "模型上下文已满，无法继续压缩；请缩短目标或最近的工具结果，或在设置中选择更大上下文的模型"
@@ -86,6 +86,7 @@ impl LlmRequest {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct CompactResponse {
     pub output: Vec<serde_json::Value>,
     pub usage: TokenUsage,

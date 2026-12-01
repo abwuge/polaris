@@ -1,11 +1,14 @@
 import type { Component } from "svelte";
-import type { ProviderListItem } from "./protocol/generated";
+import type { AccountPluginUi, PluginInfo, ProviderListItem } from "./protocol/generated";
 import type { Session } from "./session.svelte";
+import AccountPlugin from "../components/AccountPlugin.svelte";
+import api from "../components/api/provider";
 
 export type ProviderSetupProps = {
   session: Session;
   create: () => void;
   mode: "connect";
+  ui?: AccountPluginUi;
 };
 
 export type ProviderEditorProps = {
@@ -13,6 +16,7 @@ export type ProviderEditorProps = {
   item: ProviderListItem | null;
   onSaved: (id: string) => void;
   mode: "edit";
+  ui?: AccountPluginUi;
 };
 
 export interface ProviderPlugin {
@@ -20,21 +24,32 @@ export interface ProviderPlugin {
   protocols: Record<string, string>;
   Setup: Component<ProviderSetupProps>;
   Editor: Component<ProviderEditorProps>;
-  Pending?: Component<{ session: Session; mode: "pending" }>;
+  Pending?: Component<{ session: Session; mode: "pending"; ui?: AccountPluginUi }>;
+  ui?: AccountPluginUi;
   embeddingCredentials?: boolean;
 }
 
-export const providerPlugins = Object.values(
-  import.meta.glob<ProviderPlugin>("../plugins/*/provider.ts", {
-    eager: true,
-    import: "default",
-  }),
-);
-
-export function providerPluginFor(protocol: string): ProviderPlugin | undefined {
-  return providerPlugins.find((plugin) => Object.hasOwn(plugin.protocols, protocol));
+export function providerPlugins(installed: PluginInfo[]): ProviderPlugin[] {
+  const providers: ProviderPlugin[] = [api];
+  for (const { enabled, manifest } of installed) {
+    const ui = manifest.account;
+    if (!enabled || !ui) continue;
+    providers.push({
+      id: manifest.id,
+      protocols: { [ui.protocol]: ui.name },
+      Setup: AccountPlugin,
+      Editor: AccountPlugin,
+      Pending: AccountPlugin,
+      ui,
+    });
+  }
+  return providers;
 }
 
-export function protocolLabel(protocol: string): string {
-  return providerPluginFor(protocol)?.protocols[protocol] ?? protocol;
+export function providerPluginFor(protocol: string, plugins: ProviderPlugin[]): ProviderPlugin | undefined {
+  return plugins.find((plugin) => Object.hasOwn(plugin.protocols, protocol));
+}
+
+export function protocolLabel(protocol: string, plugins: ProviderPlugin[]): string {
+  return providerPluginFor(protocol, plugins)?.protocols[protocol] ?? protocol;
 }

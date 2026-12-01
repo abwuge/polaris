@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { providerPluginFor } from "../lib/provider-plugin";
+  import { apiProtocols } from "./api/protocols";
   import {
     HardDrive,
     Cloud,
@@ -10,13 +10,15 @@
   import type {
     MemorySettings,
     ProviderListItem,
+    PluginManifest,
   } from "../lib/protocol/generated";
   import OptionalNumber from "./OptionalNumber.svelte";
 
   let {
     config = $bindable(),
     providers,
-  }: { config: MemorySettings; providers: ProviderListItem[] } = $props();
+    localPlugin,
+  }: { config: MemorySettings; providers: ProviderListItem[]; localPlugin?: PluginManifest } = $props();
 </script>
 
 <section class="surface-card settings-card">
@@ -57,6 +59,7 @@
   </div>
 
   <div class="backend-grid" role="radiogroup" aria-label="索引方式">
+    {#if localPlugin}
     <button
       type="button"
       class="backend-card"
@@ -64,9 +67,10 @@
       onclick={() => (config.embedding.backend = "local")}
     >
       <span class="backend-icon"><HardDrive size={16} /></span>
-      <strong>本地向量模型</strong>
-      <span class="muted">multilingual-e5-small · 首次下载约 487 MB</span>
+      <strong>{localPlugin.name}</strong>
+      <span class="muted">{localPlugin.description}</span>
     </button>
+    {/if}
 
     <button
       type="button"
@@ -82,7 +86,7 @@
     <button
       type="button"
       class="backend-card"
-      class:active={config.embedding.backend === "disabled"}
+      class:active={config.embedding.backend === "disabled" || (config.embedding.backend === "local" && !localPlugin)}
       onclick={() => (config.embedding.backend = "disabled")}
     >
       <span class="backend-icon"><FileSearch size={16} /></span>
@@ -98,7 +102,7 @@
           <label class="field-label" for="emb-provider">凭据来源</label>
           <select id="emb-provider" bind:value={config.embedding.provider_id}>
             <option value="">无凭据</option>
-            {#each providers.filter((p) => providerPluginFor(p.profile.protocol)?.embeddingCredentials) as p}
+            {#each providers.filter((p) => Object.hasOwn(apiProtocols, p.profile.protocol)) as p}
               <option value={p.profile.id}>{p.profile.name}</option>
             {/each}
           </select>
@@ -140,9 +144,9 @@
       <ChevronDown size={14} />
     </summary>
     <div class="disclosure-body">
-      {#if config.embedding.backend === "local"}
+      {#if config.embedding.backend === "local" && localPlugin?.embedding_path_label}
         <div class="field">
-          <label class="field-label" for="emb-local-dir">本地模型目录</label>
+          <label class="field-label" for="emb-local-dir">{localPlugin.embedding_path_label}</label>
           <input
             id="emb-local-dir"
             bind:value={config.embedding.local_model_dir}

@@ -7,3 +7,6 @@ pub mod app;
 pub mod paths;
 pub mod runtime_pool;
 pub mod ws;
+
+mod model_plugin;
+pub mod plugins;

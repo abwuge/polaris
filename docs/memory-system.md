@@ -10,7 +10,7 @@
 - `polaris-runtime/src/memory/store.rs` 在现有 `polaris.db` 增量创建记忆表，不改变已有任务和事件。原始证据、当前内容、历史版本、变化记录、路径、关系、完整来源链、向量、工作集、召回使用记录及后台队列分开保存。
 - `memory/mod.rs` 在各业务成员每次模型调用前组装 Context Packet，并运行服务端后台循环。
 - `memory/reflection.rs` 使用独立预算的语言模型生成变更。记忆反思使用主模型为任务分配的模型，也可在设置 → 模型与账号 → 高级模型设置中指定。任务执行和记忆反思共用宿主注册的模型提供方。它没有工具执行权限。
-- `memory/embedding.rs` 管理本地模型和可选远程 embedding。网页和桌面共用服务端模型与结果。
+- `memory/embedding.rs` 负责远程向量 API 和本地向量插件接口。下载安装、校验和执行本地模型由 `plugins/local-memory-embeddings` 负责。
 - `web/polaris-app/src/MemoryPanel.svelte` 提供管理界面。协议为 **0.12**，Rust 定义生成 TypeScript，客户端和服务端应一同更新。
 
 项目范围采用规范化工作区根目录。全局记忆只允许自动泛化偏好、程序经验和身份约定，并保留推断理由。别名统一指向 Memory ID；父子结构和其他关系绑定 ID，修改任何入口都会作用于同一内容。
@@ -73,7 +73,7 @@
 ```sh
 cargo test --workspace --locked
 bash scripts/build-web.sh
-cargo build --release --locked --bin polaris-ui --bin polaris-server --bin polaris-p2p
+cargo build --release --locked --bin polaris-ui --bin polaris-server
 bash scripts/build-macos-app.sh
 ```
 
@@ -86,7 +86,7 @@ Rust 最低版本声明更新为 **1.88**，本机实际使用 Rust 1.88.0 通�
 ```sh
 # 可选：读取已配置的质检模型和现有凭据，会实际消耗 API tokens。
 # 测试记忆与工作区位于临时目录，不向现有用户记忆写入测试内容。
-cargo run --release --locked -p polaris-model-plugins --example memory-smoke
+cargo run --release --locked -p polaris-api-models --example memory-smoke
 ```
 
 性能工具运行于独立的 `target/memory-bench/bench.db`，不修改实际用户记忆：

@@ -21,12 +21,9 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use polaris_server::app::AppState;
-use polaris_server::paths;
+use polaris_server::{paths, plugins::Plugins};
 use polaris_server::runtime_pool::RuntimePool;
 use polaris_server::ws::handle_ws;
-
-#[cfg(feature = "p2p")]
-use polaris_p2p::transport as p2p;
 
 #[derive(Parser, Debug)]
 #[command(name = "polaris-server", about = "Polaris runtime server")]
@@ -48,10 +45,6 @@ struct Args {
     #[arg(long, default_value_t = false)]
     print_endpoint: bool,
 
-    /// Register with this WebRTC signaling endpoint.
-    #[cfg(feature = "p2p")]
-    #[arg(long)]
-    p2p_root: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -73,7 +66,6 @@ struct ServerJson {
     server_id: String,
     version: String,
     started_at: String,
-    p2p_url: Option<String>,
 }
 
 #[tokio::main]
@@ -115,12 +107,6 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding {bind}"))?;
     let local = listener.local_addr()?;
-    #[cfg(feature = "p2p")]
-    let p2p_url = args.p2p_root.as_deref().map(p2p::normalize_rendezvous_url);
-
-    #[cfg(not(feature = "p2p"))]
-    let p2p_url: Option<String> = None;
-
     let token = load_or_create_device_token(&home)?;
     let store = Arc::new(
         Store::open(paths::db_path(&home))
@@ -137,18 +123,19 @@ async fn main() -> Result<()> {
     let server_id = uuid::Uuid::new_v4();
     let server_version = env!("CARGO_PKG_VERSION").to_string();
 
-    #[cfg(any(feature = "api", feature = "chatgpt"))]
-    let providers = polaris_model_plugins::providers(home.clone());
-    #[cfg(not(any(feature = "api", feature = "chatgpt")))]
-    let providers = Vec::new();
+    let providers = polaris_api_models::providers(home.clone());
     let models = Arc::new(polaris_runtime::llm::models::Models::new(
         store.clone(),
-        providers,
+        providers.clone(),
     ));
     let memory = polaris_runtime::memory::MemoryService::new(store.clone(), home.clone())
         .with_models(models.clone());
+    let plugins = Arc::new(Plugins::open(
+        home.clone(), local, token.clone(), providers, models.clone(), memory.embeddings.clone(),
+    ).await?);
     memory.start();
     let state = AppState {
+        plugins: Some(plugins),
         models,
         login: Arc::new(tokio::sync::Mutex::new(None)),
         memory: memory.clone(),
@@ -182,33 +169,14 @@ async fn main() -> Result<()> {
         &token,
         &server_id.to_string(),
         &server_version,
-        p2p_url.as_deref(),
     )?;
-
-    #[cfg(feature = "p2p")]
-    if let Some(p2p_url) = p2p_url.clone() {
-        let connection_state = state.clone();
-        tokio::spawn(p2p::run_server_registration(
-            p2p_url,
-            token.clone(),
-            Arc::new(move |incoming, outgoing| {
-                Box::pin(polaris_server::ws::handle_text_connection(
-                    incoming,
-                    outgoing,
-                    connection_state.clone(),
-                    "webrtc",
-                ))
-            }),
-        ));
-    }
 
     if args.print_endpoint {
         println!(
-            "POLARIS_ENDPOINT host={} port={} token={} p2p_url={}",
+            "POLARIS_ENDPOINT host={} port={} token={}",
             local.ip(),
             local.port(),
-            token,
-            p2p_url.as_deref().unwrap_or("")
+            token
         );
     }
 
@@ -284,9 +252,6 @@ fn status_command(home: &Path) -> Result<()> {
     println!("  server_id: {}", info.server_id);
     println!("  version: {}", info.version);
     println!("  started_at: {}", info.started_at);
-    if let Some(p2p_url) = info.p2p_url.as_deref() {
-        println!("  p2p_url: {p2p_url}");
-    }
     if !alive {
         println!(
             "  note: {} exists but pid is not alive",
@@ -329,8 +294,6 @@ fn restart_command(home: &Path, args: &Args) -> Result<()> {
         }
     }
 
-    #[cfg(feature = "p2p")]
-    let previous_p2p = previous.as_ref().and_then(|info| info.p2p_url.clone());
     let bind = previous
         .map(|info| format!("{}:{}", info.bound_ip, info.port))
         .unwrap_or_else(|| args.bind.clone());
@@ -346,10 +309,6 @@ fn restart_command(home: &Path, args: &Args) -> Result<()> {
     let mut cmd = ProcessCommand::new(exe);
     cmd.arg("--bind").arg(&bind);
     cmd.arg("--data-dir").arg(home);
-    #[cfg(feature = "p2p")]
-    if let Some(root) = args.p2p_root.as_deref().or(previous_p2p.as_deref()) {
-        cmd.arg("--p2p-root").arg(root);
-    }
     if args.print_endpoint {
         cmd.arg("--print-endpoint");
     }
@@ -540,7 +499,6 @@ fn write_server_json(
     token: &str,
     server_id: &str,
     version: &str,
-    p2p_url: Option<&str>,
 ) -> Result<()> {
     let path = paths::server_json_path(home);
     let tmp_path = home.join(format!("server.json.tmp.{}", std::process::id()));
@@ -559,7 +517,6 @@ fn write_server_json(
         "server_id": server_id,
         "version": version,
         "started_at": chrono::Utc::now().to_rfc3339(),
-        "p2p_url": p2p_url,
     });
     let text = serde_json::to_string_pretty(&json)?;
     write_private_text_file(&tmp_path, &text)?;

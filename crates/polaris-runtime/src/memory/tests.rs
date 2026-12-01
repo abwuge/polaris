@@ -533,10 +533,11 @@ fn vector_spaces_and_normalization_are_checked() {
     assert_eq!(cosine(&[1.0], &[1.0, 0.0]), None);
     assert!(embedding::normalize(vec![0.0, 0.0]).is_err());
     assert!(embedding::normalize(vec![f32::NAN]).is_err());
-    let s = EmbeddingSettings::default();
+    let s = EmbeddingSettings { backend: "local".into(), ..EmbeddingSettings::default() };
     let mut remote = s.clone();
     remote.backend = "remote".into();
-    assert_ne!(Embeddings::key(&s), Embeddings::key(&remote));
+    let embeddings = Embeddings::new(std::env::temp_dir());
+    assert_ne!(embeddings.key(&s), embeddings.key(&remote));
 }
 
 #[tokio::test]

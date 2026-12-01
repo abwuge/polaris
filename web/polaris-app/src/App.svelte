@@ -16,7 +16,7 @@
     CheckCircle2,
     ChevronRight,
   } from "@lucide/svelte";
-  import { Session } from "./lib/session.svelte";
+  import { type SettingsTab, Session } from "./lib/session.svelte";
   import { Theme, type ThemeMode } from "./lib/theme.svelte";
   import { taskStatusLabel } from "./lib/i18n";
   import TaskView from "./components/TaskView.svelte";
@@ -91,7 +91,7 @@
   }
 
   function openSettings(
-    tab?: "models" | "execution" | "context" | "memory" | "appearance" | "connection",
+    tab?: SettingsTab,
   ): void {
     session.openSettings(tab);
     mobileNavOpen = false;

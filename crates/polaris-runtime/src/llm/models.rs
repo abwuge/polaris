@@ -6,13 +6,14 @@ use crate::{orchestrator::RoleClient, Store};
 use anyhow::{Context, Result};
 use polaris_core::{AppSettings, ModelOption, ProviderAccount, ProviderProfile, RoleSettings};
 pub use selection::{ModelPlan, ModelSelection};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 pub struct AccountLogin {
     pub url: String,
     pub finish: futures_util::future::BoxFuture<'static, Result<ConnectedAccount>>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ConnectedAccount {
     pub profile: ProviderProfile,
     pub models: Option<Vec<ModelOption>>,
@@ -20,7 +21,7 @@ pub struct ConnectedAccount {
 
 #[async_trait::async_trait]
 pub trait ModelProvider: Send + Sync {
-    fn protocols(&self) -> &[&str];
+    fn protocols(&self) -> Vec<&str>;
     async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>>;
     async fn ready(&self, _profile: &ProviderProfile) -> Result<bool> {
         Ok(true)
@@ -52,26 +53,30 @@ pub trait ModelProvider: Send + Sync {
 }
 
 pub struct Models {
-    providers: Vec<Arc<dyn ModelProvider>>,
+    providers: RwLock<Vec<Arc<dyn ModelProvider>>>,
     store: Arc<Store>,
 }
 impl Models {
     pub fn new(store: Arc<Store>, providers: Vec<Arc<dyn ModelProvider>>) -> Self {
-        Self { providers, store }
+        Self { providers: RwLock::new(providers), store }
+    }
+
+    pub fn set_providers(&self, providers: Vec<Arc<dyn ModelProvider>>) {
+        *self.providers.write().unwrap() = providers;
     }
 
     pub fn protocols(&self) -> Vec<String> {
-        self.providers
+        self.providers.read().unwrap()
             .iter()
-            .flat_map(|p| p.protocols().iter().map(|protocol| (*protocol).to_owned()))
+            .flat_map(|p| p.protocols().into_iter().map(str::to_owned))
             .collect()
     }
 
-    pub fn provider(&self, protocol: &str) -> Result<&dyn ModelProvider> {
-        self.providers
+    pub fn provider(&self, protocol: &str) -> Result<Arc<dyn ModelProvider>> {
+        self.providers.read().unwrap()
             .iter()
             .find(|p| p.protocols().contains(&protocol))
-            .map(Arc::as_ref)
+            .cloned()
             .context("此连接方式未启用")
     }
 

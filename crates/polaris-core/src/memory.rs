@@ -15,7 +15,7 @@ pub struct EmbeddingSettings {
 impl Default for EmbeddingSettings {
     fn default() -> Self {
         Self {
-            backend: "local".into(),
+            backend: "disabled".into(),
             local_model_dir: String::new(),
             provider_id: String::new(),
             endpoint: String::new(),

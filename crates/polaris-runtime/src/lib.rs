@@ -5,6 +5,7 @@ pub mod executor;
 pub mod llm;
 pub mod memory;
 pub mod orchestrator;
+pub mod plugin_io;
 pub mod qa;
 pub mod roles;
 pub mod settings;

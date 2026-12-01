@@ -3956,6 +3956,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
+name = "polaris-api-models"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "dirs 6.0.0",
+ "futures-util",
+ "genai",
+ "polaris-core",
+ "polaris-runtime",
+ "reqwest 0.13.3",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "polaris-chatgpt-subscription"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "jsonwebtoken",
+ "polaris-api-models",
+ "polaris-core",
+ "polaris-runtime",
+ "reqwest 0.13.3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "polaris-client"
 version = "0.1.0"
 dependencies = [
@@ -3984,46 +4024,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "polaris-model-plugins"
+name = "polaris-local-memory-embeddings"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "dirs 6.0.0",
+ "fastembed",
  "futures-util",
- "genai",
- "jsonwebtoken",
  "polaris-core",
  "polaris-runtime",
  "reqwest 0.13.3",
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
  "tokio",
- "uuid",
-]
-
-[[package]]
-name = "polaris-p2p"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "futures-util",
- "polaris-protocol",
- "rustls 0.23.40",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "webrtc",
 ]
 
 [[package]]
@@ -4047,7 +4060,6 @@ dependencies = [
  "async-trait",
  "chrono",
  "dirs 6.0.0",
- "fastembed",
  "futures-util",
  "ignore",
  "polaris-core",
@@ -4078,9 +4090,8 @@ dependencies = [
  "futures-util",
  "hex",
  "hyper",
+ "polaris-api-models",
  "polaris-core",
- "polaris-model-plugins",
- "polaris-p2p",
  "polaris-protocol",
  "polaris-runtime",
  "rand 0.8.6",
@@ -4094,6 +4105,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
@@ -4114,6 +4126,28 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wry",
+]
+
+[[package]]
+name = "polaris-webrtc-remote-connection"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures-util",
+ "polaris-protocol",
+ "polaris-runtime",
+ "rustls 0.23.40",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "webrtc",
 ]
 
 [[package]]

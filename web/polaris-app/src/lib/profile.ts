@@ -1,4 +1,4 @@
-import { hasTransport, transportFor } from "./protocol/wire";
+import { transportFor } from "./protocol/wire";
 
 const STORAGE_KEY = "polaris.profiles";
 const LEGACY_COOKIE = "polaris.profiles";
@@ -131,6 +131,6 @@ function isProfile(value: unknown): value is ConnectionProfile {
     typeof item.url === "string" &&
     typeof item.token === "string" &&
     typeof item.ws === "string" &&
-    typeof item.transport === "string" && hasTransport(item.transport)
+    typeof item.transport === "string"
   );
 }

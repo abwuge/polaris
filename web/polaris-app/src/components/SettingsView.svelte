@@ -19,6 +19,7 @@
   import type { Session, SettingsTab } from "../lib/session.svelte";
   import type { AppSettings } from "../lib/protocol/generated";
   import { protocolLabel, providerPlugins, providerPluginFor } from "../lib/provider-plugin";
+  import PluginSettings from "./PluginSettings.svelte";
   import PrimaryModel from "./PrimaryModel.svelte";
   import RoleBinding from "./RoleBinding.svelte";
   import MemorySettings from "./MemorySettings.svelte";
@@ -37,18 +38,19 @@
 
   const tab = $derived(session.settingsTab);
   const effectiveTab = $derived<SettingsTab>(
-    !session.connected && tab !== "appearance" ? "connection" : tab,
+    !session.connected && tab !== "appearance" && tab !== "plugins" ? "connection" : tab,
   );
 
   const item = $derived(
     session.providers.find((p) => p.profile.id === selected) ?? null,
   );
 
-  const enabledPlugins = $derived(providerPlugins.filter((plugin) =>
+  const availablePlugins = $derived(providerPlugins(session.plugins));
+  const enabledPlugins = $derived(availablePlugins.filter((plugin) =>
     session.enabledProtocols.some((protocol) => Object.hasOwn(plugin.protocols, protocol)),
   ));
   const editorPlugin = $derived(enabledPlugins.find((plugin) => plugin.id === editorPluginId));
-  const PendingLogin = $derived(providerPluginFor(session.pendingLogin?.protocol ?? "")?.Pending);
+  const pendingPlugin = $derived(providerPluginFor(session.pendingLogin?.protocol ?? "", enabledPlugins));
 
   $effect(() => {
     const profileId = session.connectionProfileId;
@@ -70,7 +72,7 @@
   function choose(id: string): void {
     selected = id;
     const provider = session.providers.find((entry) => entry.profile.id === id);
-    editorPluginId = provider ? providerPluginFor(provider.profile.protocol)?.id ?? "" : "";
+    editorPluginId = provider ? providerPluginFor(provider.profile.protocol, enabledPlugins)?.id ?? "" : "";
   }
 
   async function save(): Promise<void> {
@@ -128,6 +130,7 @@
     { id: "memory", label: "记忆策略" },
     { id: "appearance", label: "外观主题" },
     { id: "connection", label: "工作环境" },
+    { id: "plugins", label: "插件" },
   ];
 
   const themeOptions: Array<{ mode: ThemeMode; title: string }> = [
@@ -212,6 +215,8 @@
                 {/each}
               </div>
             </section>
+          {:else if tab === "plugins"}
+            <PluginSettings {session} />
           {:else if tab === "connection" || !session.connected}
             <ConnectionSettings {session} />
           {:else if session.settingsError}
@@ -247,15 +252,15 @@
 
               <div class="setup-actions">
                 {#each enabledPlugins as plugin (plugin.id)}
-                  <plugin.Setup {session} mode="connect" create={() => {
+                  <plugin.Setup {session} mode="connect" ui={plugin.ui} create={() => {
                     selected = "";
                     editorPluginId = plugin.id;
                   }} />
                 {/each}
               </div>
 
-              {#if PendingLogin}
-                <PendingLogin {session} mode="pending" />
+              {#if pendingPlugin?.Pending}
+                <pendingPlugin.Pending {session} mode="pending" ui={pendingPlugin.ui} />
               {/if}
 
               <div class="provider-list">
@@ -272,7 +277,7 @@
                       <div class="provider-title-row">
                         <strong>{p.profile.name}</strong>
                         <span class="pill sm-pill">
-                          {protocolLabel(p.profile.protocol)}
+                          {protocolLabel(p.profile.protocol, availablePlugins)}
                         </span>
                         {#if p.account}
                           <span
@@ -320,7 +325,7 @@
 
             {#if editorPlugin}
               {#key `${editorPlugin.id}:${selected}`}
-                <editorPlugin.Editor {session} {item} mode="edit" onSaved={(id) => {
+                <editorPlugin.Editor {session} {item} mode="edit" ui={editorPlugin.ui} onSaved={(id) => {
                   selected = id;
                 }} />
               {/key}
@@ -433,6 +438,7 @@
               <MemorySettings
                 bind:config={draft.memory}
                 providers={session.providers}
+                localPlugin={session.plugins.find((plugin) => plugin.enabled && plugin.manifest.kind === "embedding")?.manifest}
               />
             {/if}
           {:else}

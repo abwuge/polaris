@@ -17,6 +17,7 @@ pub struct PendingLogin {
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
+    pub plugins: Option<Arc<crate::plugins::Plugins>>,
     pub models: Arc<polaris_runtime::llm::models::Models>,
     pub memory: Arc<polaris_runtime::memory::MemoryService>,
     pub pool: Arc<RuntimePool>,

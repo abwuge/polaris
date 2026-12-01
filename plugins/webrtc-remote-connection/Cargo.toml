@@ -1,0 +1,43 @@
+[package]
+name = "polaris-webrtc-remote-connection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "WebRTC signaling rendezvous for Polaris client/server connections"
+
+[lib]
+name = "polaris_p2p"
+
+[[bin]]
+name = "polaris-p2p"
+path = "src/main.rs"
+
+[[bin]]
+name = "polaris-webrtc-remote-connection"
+path = "src/bin/worker.rs"
+required-features = ["transport"]
+
+[features]
+transport = ["dep:rustls", "dep:sha2", "dep:webrtc", "dep:polaris-runtime", "dep:url"]
+
+[dependencies]
+polaris-protocol = { path = "../../crates/polaris-protocol" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.24", features = ["connect", "rustls-tls-webpki-roots"] }
+
+rustls = { optional = true, version = "0.23", default-features = false, features = ["ring"] }
+sha2 = { optional = true, version = "0.10" }
+webrtc = { optional = true, version = "0.8" }
+
+polaris-runtime = { path = "../../crates/polaris-runtime", optional = true }
+url = { version = "2", optional = true }

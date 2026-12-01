@@ -6,7 +6,7 @@ Polaris 由助理接收目标，按任务需要直接执行或生成技术负责
 
 打开 `Polaris.app`，桌面端自动启动并连接本机服务。
 
-1. 在 **设置 → 模型与账号** 中连接 API 或通过 **Continue with ChatGPT** 授权订阅，然后选择主模型。
+1. 在 **设置 → 模型与账号** 中连接 API。安装 ChatGPT 订阅插件后，也可以通过 **Continue with ChatGPT** 授权订阅，然后选择主模型。
 2. 在任务页输入目标和工作目录，点击 **开始任务**。Polaris 根据目标和工作区负责验收。需要补充业务条件或指定命令时，打开任务页的**更多选项**。
 3. 提交后进入角色组织树。点击角色查看聊天、工具结果和干涉；在角色聊天或群聊中发送补充来调整工作。
 
@@ -20,14 +20,22 @@ ChatGPT 接入采用官方 Sign in with ChatGPT 的开源及本机应用流程�
 
 ```sh
 ./scripts/build-web.sh
-cargo build --release --locked --bin polaris-ui --bin polaris-server --bin polaris-p2p
+cargo build --release --locked --bin polaris-ui --bin polaris-server
 ./scripts/build-macos-app.sh
 open -n target/release/Polaris.app
 ```
 
-`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.16，客户端与服务端一起更新。
+`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.17，客户端与服务端一起更新。
 
-模型接入的后端实现位于 `crates/polaris-model-plugins`，P2P 信令与服务端传输位于 `crates/polaris-p2p`。Web 插件位于 `web/polaris-app/src/plugins`，由各自的 `provider.ts` 或 `transport.ts` 提供界面或连接实现。服务端的 `api`、`chatgpt`、`p2p` 可分别启用。
+## 插件
+
+核心内置 API 模型和远程向量 API。可选插件各自放在源码根目录的 `plugins/`：
+
+- `chatgpt-subscription` 提供 ChatGPT 订阅登录和推理。
+- `local-memory-embeddings` 提供记忆的本地向量计算。
+- `webrtc-remote-connection` 提供 WebRTC 连接、信令和浏览器组件。
+
+运行 `./scripts/build-plugins.sh <目录名>` 生成独立插件包。包位于 `target/plugins/<目录名>`。在 **设置 → 插件** 选择服务所在电脑上的包目录，可安装、停用、启用或卸载。停用和卸载保留已保存的账号、模型配置与记忆。
 
 设置无法读取时，在设置中选择“恢复默认设置”，重新设置模型偏好、任务限额和记忆策略；已有 API 配置、凭据、任务和记忆数据保留。
 

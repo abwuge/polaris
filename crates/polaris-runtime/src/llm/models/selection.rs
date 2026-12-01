@@ -388,8 +388,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ModelProvider for MockProvider {
-        fn protocols(&self) -> &[&str] {
-            &["test"]
+        fn protocols(&self) -> Vec<&str> {
+            vec!["test"]
         }
 
         async fn client(&self, _: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {

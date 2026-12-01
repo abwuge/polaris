@@ -203,6 +203,41 @@ pub async fn handle_text_connection(
                 }
                 Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
             },
+            Command::ListPlugins => {
+                let plugins = match &state.plugins {
+                    Some(manager) => manager.list().await,
+                    None => Vec::new(),
+                };
+                let _ = out_tx.send((Some(correlation), ServerEvent::PluginList { plugins }));
+            }
+            Command::GetPluginWeb { id } => match async {
+                let manager = state.plugins.as_ref().ok_or_else(|| anyhow::anyhow!("插件管理未启用"))?;
+                manager.web_source(&id).await
+            }.await {
+                Ok(source) => { let _ = out_tx.send((Some(correlation), ServerEvent::PluginWeb { source })); }
+                Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+            },
+            command @ (Command::InstallPlugin { .. } | Command::SetPluginEnabled { .. }
+            | Command::SetPluginEndpoint { .. } | Command::RemovePlugin { .. }) => {
+                let result = async {
+                    let manager = state.plugins.as_ref().ok_or_else(|| anyhow::anyhow!("插件管理未启用"))?;
+                    match command {
+                        Command::InstallPlugin { folder } => manager.install(std::path::Path::new(&folder)).await,
+                        Command::SetPluginEnabled { id, enabled } => manager.set_enabled(&id, enabled).await,
+                        Command::SetPluginEndpoint { id, endpoint } => manager.configure_endpoint(&id, endpoint).await,
+                        Command::RemovePlugin { id } => manager.remove(&id).await,
+                        _ => unreachable!(),
+                    }
+                }.await;
+                match result {
+                    Ok(()) => {
+                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                        state.broadcast_global(ServerEvent::PluginsChanged);
+                        state.broadcast_global(ServerEvent::ProvidersChanged);
+                    }
+                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                }
+            }
             Command::ListProviders => match build_provider_list(&state).await {
                 Ok(providers) => {
                     let pending_login = state
@@ -1094,8 +1129,8 @@ mod memory_protocol_tests {
 
         #[async_trait::async_trait]
         impl ModelProvider for OfflineModel {
-            fn protocols(&self) -> &[&str] {
-                &["test"]
+            fn protocols(&self) -> Vec<&str> {
+                vec!["test"]
             }
 
             async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
@@ -1125,6 +1160,7 @@ mod memory_protocol_tests {
             .unwrap();
         let (global_tx, _) = broadcast::channel(16);
         let state = AppState {
+            plugins: None,
             models: Arc::new(polaris_runtime::llm::models::Models::new(
                 store.clone(),
                 vec![Arc::new(OfflineModel)],
@@ -1225,8 +1261,8 @@ mod memory_protocol_tests {
 
         #[async_trait::async_trait]
         impl ModelProvider for ScriptedModel {
-            fn protocols(&self) -> &[&str] {
-                &["test"]
+            fn protocols(&self) -> Vec<&str> {
+                vec!["test"]
             }
 
             async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
@@ -1275,6 +1311,7 @@ mod memory_protocol_tests {
             .unwrap();
         let (global_tx, _) = broadcast::channel(16);
         let state = AppState {
+            plugins: None,
             models: Arc::new(polaris_runtime::llm::models::Models::new(
                 store.clone(),
                 vec![Arc::new(ScriptedModel(AtomicUsize::new(0)))],
@@ -1366,6 +1403,7 @@ mod memory_protocol_tests {
         let memory = polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into());
         let (global_tx, _) = broadcast::channel(16);
         let state = AppState {
+            plugins: None,
             models: Arc::new(polaris_runtime::llm::models::Models::new(
                 store.clone(),
                 Vec::new(),
@@ -1403,6 +1441,7 @@ mod memory_protocol_tests {
         let memory = polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into());
         let (global_tx, _) = broadcast::channel(16);
         let state = AppState {
+            plugins: None,
             models: Arc::new(polaris_runtime::llm::models::Models::new(
                 store.clone(),
                 Vec::new(),
@@ -1543,6 +1582,7 @@ mod memory_protocol_tests {
         let memory = polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into());
         let (global_tx, _) = broadcast::channel(16);
         let state = AppState {
+            plugins: None,
             models: Arc::new(polaris_runtime::llm::models::Models::new(
                 store.clone(),
                 Vec::new(),
