@@ -1121,6 +1121,7 @@
     min-height: 0;
     display: grid;
     grid-template-columns: 330px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     overflow: hidden;
   }
 
@@ -1128,6 +1129,7 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
+    overflow: hidden;
     border-right: 1px solid var(--border-subtle);
     background: var(--bg-rail);
   }
@@ -1265,6 +1267,7 @@
 
   .editor-scroll {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     padding: 22px 26px 28px;
     display: flex;
@@ -1272,6 +1275,10 @@
     gap: 18px;
     max-width: 880px;
     width: 100%;
+  }
+
+  .editor-scroll > * {
+    flex-shrink: 0;
   }
 
   .version-banner {
@@ -1544,10 +1551,10 @@
 
   @media (max-width: 960px) {
     .library-split {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(0, min(40%, 300px)) minmax(0, 1fr);
     }
     .lib-list-pane {
-      max-height: 300px;
       border-right: 0;
       border-bottom: 1px solid var(--border-subtle);
     }
