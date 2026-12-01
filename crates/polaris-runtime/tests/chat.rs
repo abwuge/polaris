@@ -370,3 +370,48 @@ async fn failed_reply_and_task_end_set_delivery_status_without_claiming_executio
         );
     }
 }
+
+#[tokio::test]
+async fn removing_a_closed_conversation_deletes_only_its_task_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let store = Store::open(&path).await.unwrap();
+    let removed = team(&store).await;
+    let kept = team(&store).await;
+
+    for task in [removed.task, kept.task] {
+        store
+            .send_user_message(
+                task,
+                Uuid::new_v4(),
+                "user message".into(),
+                vec![],
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        store.put_progress(task, 1, 10, 2, 5).await.unwrap();
+    }
+
+    assert!(store.delete_task(removed.task).await.is_err());
+    assert_eq!(store.chat_messages(removed.task).await.unwrap().len(), 1);
+    store
+        .set_task_status(removed.task, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    store.delete_task(removed.task).await.unwrap();
+    store.delete_task(removed.task).await.unwrap();
+
+    let reopened = Store::open(&path).await.unwrap();
+    assert_eq!(reopened.list_tasks().await.unwrap().len(), 1);
+    assert!(reopened.get_task(removed.task).await.is_err());
+    assert!(reopened
+        .chat_messages(removed.task)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(reopened.agents(removed.task).await.unwrap().is_empty());
+    assert!(reopened.get_progress(removed.task).await.unwrap().is_none());
+    assert_eq!(reopened.chat_messages(kept.task).await.unwrap().len(), 1);
+}

@@ -83,7 +83,10 @@ impl RuntimePool {
 
     pub async fn remove(&self, task_id: TaskId) {
         self.tasks.lock().await.remove(&task_id);
-        self.chats.lock().await.remove(&task_id);
+        let mut chats = self.chats.lock().await;
+        if chats.get(&task_id).is_some_and(|lock| Arc::strong_count(lock) == 1) {
+            chats.remove(&task_id);
+        }
     }
 
     pub async fn set_cancel(&self, task_id: TaskId, cancel: CancelHandle) {

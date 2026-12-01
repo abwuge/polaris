@@ -19,9 +19,9 @@ static WEB_ASSETS: include_dir::Dir<'_> =
 
 enum DesktopEvent {
     #[cfg(target_os = "macos")]
-    PickWorkspace(String),
+    PickPath(Picker, String),
     #[cfg(target_os = "macos")]
-    WorkspacePicked(Option<String>),
+    PathPicked(Picker, Option<String>),
 }
 
 fn main() -> Result<()> {
@@ -69,8 +69,8 @@ fn main() -> Result<()> {
         })
         .with_ipc_handler(move |request| {
             #[cfg(target_os = "macos")]
-            if let Ok(WorkspaceRequest { workspace }) = serde_json::from_str(request.body()) {
-                let _ = ipc_proxy.send_event(DesktopEvent::PickWorkspace(workspace));
+            if let Ok(PickRequest { picker, current }) = serde_json::from_str(request.body()) {
+                let _ = ipc_proxy.send_event(DesktopEvent::PickPath(picker, current));
                 return;
             }
             if let Ok(url) = serde_json::from_str::<String>(request.body()) {
@@ -108,14 +108,18 @@ fn main() -> Result<()> {
         *control_flow = ControlFlow::Wait;
         match event {
             #[cfg(target_os = "macos")]
-            Event::UserEvent(DesktopEvent::PickWorkspace(current)) => {
-                pick_workspace(&window, &current, event_proxy.clone());
+            Event::UserEvent(DesktopEvent::PickPath(picker, current)) => {
+                pick_path(&window, picker, &current, event_proxy.clone());
             }
             #[cfg(target_os = "macos")]
-            Event::UserEvent(DesktopEvent::WorkspacePicked(chosen)) => {
-                let path = serde_json::to_string(&chosen).expect("serialize folder path");
+            Event::UserEvent(DesktopEvent::PathPicked(picker, chosen)) => {
+                let path = serde_json::to_string(&chosen).expect("serialize chosen path");
+                let event = match picker {
+                    Picker::Workspace => "polaris-workspace",
+                    Picker::Plugin => "polaris-plugin",
+                };
                 let _ = webview.evaluate_script(&format!(
-                    "window.dispatchEvent(new CustomEvent('polaris-workspace', {{detail: {path}}}));"
+                    "window.dispatchEvent(new CustomEvent('{event}', {{detail: {path}}}));"
                 ));
             }
             Event::NewEvents(StartCause::Init) => info!("desktop event loop started"),
@@ -180,17 +184,19 @@ fn desktop_profile_script(server: &ServerJson) -> String {
     let workspace_hook = if cfg!(target_os = "macos") {
         r#"
             let pendingPick = null;
-            window.__POLARIS_PICK_WORKSPACE__ = workspace => {
-                if (pendingPick) return pendingPick;
+            const pickPath = (picker, current) => {
+                if (pendingPick) return Promise.resolve(null);
                 pendingPick = new Promise(resolve => {
-                    window.addEventListener('polaris-workspace', event => {
+                    window.addEventListener('polaris-' + picker, event => {
                         pendingPick = null;
                         resolve(event.detail);
                     }, { once: true });
-                    window.ipc.postMessage(JSON.stringify({ workspace }));
+                    window.ipc.postMessage(JSON.stringify({ picker, current }));
                 });
                 return pendingPick;
             };
+            window.__POLARIS_PICK_WORKSPACE__ = current => pickPath('workspace', current);
+            window.__POLARIS_PICK_PLUGIN__ = current => pickPath('plugin', current);
         "#
     } else {
         ""
@@ -269,14 +275,24 @@ fn install_edit_menu() {
 }
 
 #[cfg(target_os = "macos")]
-#[derive(serde::Deserialize)]
-struct WorkspaceRequest {
-    workspace: String,
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Picker {
+    Workspace,
+    Plugin,
 }
 
 #[cfg(target_os = "macos")]
-fn pick_workspace(
+#[derive(serde::Deserialize)]
+struct PickRequest {
+    picker: Picker,
+    current: String,
+}
+
+#[cfg(target_os = "macos")]
+fn pick_path(
     window: &tao::window::Window,
+    picker: Picker,
     current: &str,
     events: tao::event_loop::EventLoopProxy<DesktopEvent>,
 ) {
@@ -287,13 +303,26 @@ fn pick_workspace(
     use tao::platform::macos::WindowExtMacOS;
 
     let panel = NSOpenPanel::openPanel(MainThreadMarker::new().expect("desktop event thread"));
-    panel.setCanChooseDirectories(true);
-    panel.setCanChooseFiles(false);
+    let workspace = matches!(picker, Picker::Workspace);
+    panel.setCanChooseDirectories(workspace);
+    panel.setCanChooseFiles(!workspace);
     panel.setAllowsMultipleSelection(false);
-    panel.setCanCreateDirectories(true);
+    panel.setCanCreateDirectories(workspace);
     panel.setPrompt(Some(&NSString::from_str("选择")));
-    if Path::new(current).is_dir() {
-        let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(current), true);
+    if !workspace {
+        panel.setMessage(Some(&NSString::from_str("选择插件包里的 plugin.json")));
+    }
+    let current = Path::new(current);
+    let directory = if current.is_dir() {
+        Some(current)
+    } else {
+        current.parent()
+    };
+    if let Some(directory) = directory.filter(|path| path.is_dir()) {
+        let url = NSURL::fileURLWithPath_isDirectory(
+            &NSString::from_str(&directory.to_string_lossy()),
+            true,
+        );
         panel.setDirectoryURL(Some(&url));
     }
     // Tao owns this NSWindow for the duration of the event loop.
@@ -310,7 +339,7 @@ fn pick_workspace(
             } else {
                 None
             };
-            let _ = events.send_event(DesktopEvent::WorkspacePicked(chosen));
+            let _ = events.send_event(DesktopEvent::PathPicked(picker, chosen));
         }),
     );
 }

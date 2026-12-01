@@ -222,7 +222,7 @@ pub async fn handle_text_connection(
                 let result = async {
                     let manager = state.plugins.as_ref().ok_or_else(|| anyhow::anyhow!("插件管理未启用"))?;
                     match command {
-                        Command::InstallPlugin { folder } => manager.install(std::path::Path::new(&folder)).await,
+                        Command::InstallPlugin { path } => manager.install(std::path::Path::new(&path)).await,
                         Command::SetPluginEnabled { id, enabled } => manager.set_enabled(&id, enabled).await,
                         Command::SetPluginEndpoint { id, endpoint } => manager.configure_endpoint(&id, endpoint).await,
                         Command::RemovePlugin { id } => manager.remove(&id).await,
@@ -567,6 +567,25 @@ pub async fn handle_text_connection(
                     }
                 }
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+            }
+            Command::DeleteTask { task_id } => {
+                let result = async {
+                    let lock = state.pool.chat_lock(task_id).await;
+                    let _guard = lock.try_lock().map_err(|_| anyhow::anyhow!("此对话仍在运行或回复，结束后即可移除"))?;
+                    state.store.delete_task(task_id).await?;
+                    Ok::<_, anyhow::Error>(())
+                }.await;
+                match result {
+                    Ok(()) => {
+                        state.pool.remove(task_id).await;
+                        if let Some(sub) = task_subs.remove(&task_id) {
+                            sub.abort();
+                        }
+                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                        state.broadcast_global(ServerEvent::TasksChanged);
+                    }
+                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                }
             }
             Command::SendMessage {
                 task_id,

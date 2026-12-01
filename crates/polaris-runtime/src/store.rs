@@ -264,6 +264,69 @@ impl Store {
         Ok(out)
     }
 
+    /// Remove a closed conversation and its task-owned execution data.
+    pub async fn delete_task(&self, id: TaskId) -> Result<()> {
+        let id = id.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT goal_id, status FROM tasks WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((goal, status)) = row else {
+            return Ok(());
+        };
+        if matches!(
+            parse_task_status(&status)?,
+            TaskStatus::Pending | TaskStatus::Running
+        ) {
+            return Err(StoreError::Invalid("请先停止任务，再移除对话".into()));
+        }
+        let reflecting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM memory_jobs WHERE task_id = ? AND status = 'running')",
+        )
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if reflecting {
+            return Err(StoreError::Invalid(
+                "此对话正在整理记忆，完成后即可移除".into(),
+            ));
+        }
+        sqlx::query("DELETE FROM chat_deliveries WHERE message_id IN (SELECT id FROM chat_messages WHERE task_id = ?)")
+            .bind(&id).execute(&mut *tx).await?;
+        sqlx::query(
+            "DELETE FROM decision_agents WHERE id IN (SELECT id FROM decisions WHERE task_id = ?)",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+        for statement in [
+            "DELETE FROM chat_messages WHERE task_id = ?",
+            "DELETE FROM decisions WHERE task_id = ?",
+            "DELETE FROM event_agents WHERE task_id = ?",
+            "DELETE FROM events WHERE task_id = ?",
+            "DELETE FROM agent_nodes WHERE task_id = ?",
+            "DELETE FROM task_progress WHERE task_id = ?",
+            "DELETE FROM task_model_plans WHERE task_id = ?",
+            "DELETE FROM memory_jobs WHERE task_id = ?",
+            "DELETE FROM memory_working_sets WHERE task_id = ?",
+            "DELETE FROM memory_tasks WHERE task_id = ?",
+            "DELETE FROM tasks WHERE id = ?",
+        ] {
+            sqlx::query(statement).bind(&id).execute(&mut *tx).await?;
+        }
+        sqlx::query(
+            "DELETE FROM goals WHERE id = ? AND NOT EXISTS(SELECT 1 FROM tasks WHERE goal_id = ?)",
+        )
+        .bind(&goal)
+        .bind(&goal)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     // ----- Events -----------------------------------------------------------
 
     pub async fn append_event(&self, event: &Event) -> Result<()> {

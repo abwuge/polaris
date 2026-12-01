@@ -160,8 +160,21 @@ impl Plugins {
             .collect()
     }
 
-    pub async fn install(&self, source: &Path) -> Result<()> {
-        anyhow::ensure!(source.is_absolute(), "请输入服务所在电脑上的绝对路径");
+    pub async fn install(&self, input: &Path) -> Result<()> {
+        anyhow::ensure!(input.is_absolute(), "请输入服务所在电脑上的绝对路径");
+        let source = if input.file_name().is_some_and(|name| name == MANIFEST) && input.is_file() {
+            input.parent().context("找不到插件包目录")?
+        } else {
+            input
+        };
+        anyhow::ensure!(
+            source.join(MANIFEST).is_file(),
+            "请选中具体插件包里的 plugin.json，或填写包含它的插件包目录",
+        );
+        anyhow::ensure!(
+            source.join(worker_name()).is_file(),
+            "插件包缺少可执行文件。请选择已构建的插件包",
+        );
         let manifest = read_manifest(source)?;
         let mut entries = self.entries.lock().await;
         anyhow::ensure!(!entries.contains_key(&manifest.id), "此插件已经安装");

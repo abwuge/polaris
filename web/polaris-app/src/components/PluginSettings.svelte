@@ -4,10 +4,11 @@
   import { installedTransports, installTransport, removeTransport } from "../lib/protocol/wire";
 
   let { session }: { session: Session } = $props();
-  let folder = $state("");
+  let packagePath = $state("");
   let endpoints = $state<Record<string, string>>({});
   let browserPlugins = $state(installedTransports());
   let busy = $state(false);
+  const nativePicker = $derived(session.connectionProfileId === "desktop-local" && window.__POLARIS_PICK_PLUGIN__);
 
   async function apply(command: Command, notice: string): Promise<boolean> {
     busy = true;
@@ -22,12 +23,19 @@
   }
 
   async function install(): Promise<void> {
-    if (await apply({ type: "install_plugin", folder: folder.trim() }, "插件已安装")) folder = "";
+    if (await apply({ type: "install_plugin", path: packagePath.trim() }, "插件已安装")) packagePath = "";
   }
 
   async function pick(): Promise<void> {
-    const path = await window.__POLARIS_PICK_WORKSPACE__?.(folder);
-    if (path) folder = path;
+    if (!nativePicker) return;
+    const path = await nativePicker(packagePath);
+    if (!path) return;
+    if (!path.endsWith("/plugin.json")) {
+      session.fail("请选择插件包里的 plugin.json 文件");
+      return;
+    }
+    packagePath = path;
+    await install();
   }
 
   async function installBrowser(source: () => Promise<string>): Promise<void> {
@@ -86,11 +94,13 @@
       event.preventDefault();
       void install();
     }}>
-      <input aria-label="插件目录" placeholder="服务所在电脑上的插件目录" bind:value={folder} />
-      {#if session.connectionProfileId === "desktop-local" && window.__POLARIS_PICK_WORKSPACE__}
-        <button type="button" onclick={pick}>选择目录</button>
+      {#if nativePicker}
+        <button class="primary" type="button" disabled={busy} onclick={pick}>选择插件包并安装</button>
+        <span class="field-hint">选择插件包里的 plugin.json</span>
+      {:else}
+        <input aria-label="插件包路径" placeholder="服务所在电脑上的 plugin.json 路径" bind:value={packagePath} />
+        <button class="primary" disabled={busy || !packagePath.trim()}>安装插件</button>
       {/if}
-      <button class="primary" disabled={busy || !folder.trim()}>安装插件</button>
     </form>
   {:else}
     <p class="field-hint">连接工作环境后可管理它的服务端插件。</p>
@@ -108,15 +118,22 @@
       }, "浏览器组件已卸载")}>卸载</button>
     </div>
   {/each}
-  <label class="field">
-    <span>从插件包选择浏览器组件</span>
-    <input type="file" accept=".js" onchange={(event) => {
-      const input = event.currentTarget;
-      const file = input.files?.[0];
-      if (file) void installBrowser(() => file.text());
-      input.value = "";
-    }} />
-  </label>
+  <details class="disclosure">
+    <summary>手动安装浏览器组件</summary>
+    <label class="field">
+      <span>选择 WebRTC 插件包里的 transport.js</span>
+      <input type="file" accept=".js" onchange={(event) => {
+        const input = event.currentTarget;
+        const file = input.files?.[0];
+        if (file?.name === "transport.js") {
+          void installBrowser(() => file.text());
+        } else if (file) {
+          session.fail("请选择 WebRTC 插件包里的 transport.js。安装服务端插件请用上方入口。");
+        }
+        input.value = "";
+      }} />
+    </label>
+  </details>
 </section>
 
 <style>

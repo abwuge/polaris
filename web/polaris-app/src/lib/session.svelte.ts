@@ -372,6 +372,10 @@ export class Session {
         break;
       case "task_list":
         this.tasks = event.tasks;
+        if (this.selected && !this.tasks.some((task) => task.id === this.selected)) {
+          this.send({ type: "unsubscribe_task", task_id: this.selected });
+          this.clearTask();
+        }
         break;
       case "provider_list":
         this.providers = event.providers;

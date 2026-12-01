@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import polarisIcon from "../../../assets/branding/polaris-icon.svg";
   import {
     ListTodo,
@@ -15,8 +15,12 @@
     AlertCircle,
     CheckCircle2,
     ChevronRight,
+    Ellipsis,
+    Square,
+    Trash2,
   } from "@lucide/svelte";
   import { type SettingsTab, Session } from "./lib/session.svelte";
+  import type { TaskRow } from "./lib/protocol/generated";
   import { Theme, type ThemeMode } from "./lib/theme.svelte";
   import { taskStatusLabel } from "./lib/i18n";
   import TaskView from "./components/TaskView.svelte";
@@ -28,6 +32,67 @@
 
   let taskQuery = $state("");
   let mobileNavOpen = $state(false);
+  let taskMenu = $state<{ task: TaskRow; x: number; y: number } | null>(null);
+  let menuAction = $state<HTMLButtonElement>();
+  let menuAnchor: HTMLElement | undefined;
+  let deleteDialog: HTMLDialogElement;
+  let deleting = $state<TaskRow | null>(null);
+  let deleteBusy = $state(false);
+  let deleteError = $state("");
+
+  function activeTask(task: TaskRow): boolean {
+    return task.status === "running" || task.status === "pending";
+  }
+
+  async function openTaskMenu(task: TaskRow, event: MouseEvent): Promise<void> {
+    event.preventDefault();
+    event.stopPropagation();
+    menuAnchor = event.currentTarget as HTMLElement;
+    const bounds = menuAnchor.getBoundingClientRect();
+    const x = event.type === "contextmenu" && event.clientX ? event.clientX : bounds.right;
+    const y = event.type === "contextmenu" && event.clientY ? event.clientY : bounds.bottom;
+    taskMenu = {
+      task,
+      x: Math.max(8, Math.min(x, window.innerWidth - 184)),
+      y: Math.max(8, Math.min(y, window.innerHeight - 54)),
+    };
+    await tick();
+    menuAction?.focus();
+  }
+
+  function closeTaskMenu(restoreFocus = false): void {
+    taskMenu = null;
+    if (restoreFocus) menuAnchor?.focus();
+    menuAnchor = undefined;
+  }
+
+  function chooseTaskAction(task: TaskRow): void {
+    closeTaskMenu(true);
+    if (activeTask(task)) {
+      void session.perform(
+        () => session.request({ type: "stop_task", task_id: task.id }),
+        "已请求停止任务",
+      );
+    } else {
+      deleteError = "";
+      deleting = task;
+      deleteDialog.showModal();
+    }
+  }
+
+  async function removeConversation(): Promise<void> {
+    if (!deleting || deleteBusy) return;
+    const id = deleting.id;
+    deleteBusy = true;
+    deleteError = "";
+    const ok = await session.perform(async () => {
+      await session.request({ type: "delete_task", task_id: id });
+      await session.request({ type: "list_tasks" });
+    }, "对话已移除");
+    deleteBusy = false;
+    if (ok) deleteDialog.close();
+    else deleteError = session.error;
+  }
 
   const runningCount = $derived(
     session.tasks.filter((t) => t.status === "running").length,
@@ -57,6 +122,10 @@
     void session.init();
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && taskMenu) {
+        e.preventDefault();
+        closeTaskMenu(true);
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n" && !e.shiftKey) {
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -64,10 +133,26 @@
         session.newTask();
       }
     };
+    const onContextMenu = (event: MouseEvent) => {
+      if (event.defaultPrevented) return;
+      const target = event.target;
+      if (target instanceof Element && target.closest("input, textarea, a[href], [contenteditable=true]")) return;
+      if (window.getSelection()?.isCollapsed === false) return;
+      event.preventDefault();
+    };
+    const closeOutsideMenu = (event: PointerEvent) => {
+      if (taskMenu && event.target instanceof Element && !event.target.closest(".task-context-menu")) {
+        closeTaskMenu();
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("contextmenu", onContextMenu);
+    document.addEventListener("pointerdown", closeOutsideMenu);
     return () => {
       stopTheme();
       window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("contextmenu", onContextMenu);
+      document.removeEventListener("pointerdown", closeOutsideMenu);
       session.close();
     };
   });
@@ -205,25 +290,39 @@
 
     <div class="sidebar-tasks" role="list" aria-label="任务列表">
       {#each filteredTasks as task (task.id)}
-        <button
-          class="task-item"
-          class:selected={session.view === "tasks" && session.selected === task.id}
-          onclick={() => selectTask(task.id)}
-        >
-          <div class="task-item-top">
-            <span
-              class="status-dot"
-              class:running={task.status === "running"}
-              class:succeeded={task.status === "succeeded"}
-              class:failed={task.status === "failed"}
-              class:halted={task.status === "halted"}
-            ></span>
-            <span class="task-item-title">{task.goal_text}</span>
-          </div>
-          <div class="task-item-meta">
-            <span>{taskStatusLabel(task.status)}</span>
-          </div>
-        </button>
+        <div class="task-row" role="listitem">
+          <button
+            class="task-item"
+            class:selected={session.view === "tasks" && session.selected === task.id}
+            onclick={() => selectTask(task.id)}
+            oncontextmenu={(event) => openTaskMenu(task, event)}
+          >
+            <div class="task-item-top">
+              <span
+                class="status-dot"
+                class:running={task.status === "running"}
+                class:succeeded={task.status === "succeeded"}
+                class:failed={task.status === "failed"}
+                class:halted={task.status === "halted"}
+              ></span>
+              <span class="task-item-title">{task.goal_text}</span>
+            </div>
+            <div class="task-item-meta">
+              <span>{taskStatusLabel(task.status)}</span>
+            </div>
+          </button>
+          <button
+            class="icon-btn task-actions"
+            type="button"
+            aria-label={`对话操作：${task.goal_text}`}
+            aria-haspopup="menu"
+            aria-expanded={taskMenu?.task.id === task.id}
+            onclick={(event) => openTaskMenu(task, event)}
+            oncontextmenu={(event) => openTaskMenu(task, event)}
+          >
+            <Ellipsis size={15} />
+          </button>
+        </div>
       {:else}
         {#if taskQuery.trim()}<div class="sidebar-empty">没有匹配的任务</div>{/if}
       {/each}
@@ -322,3 +421,73 @@
     {/if}
   </main>
 </div>
+
+
+{#if taskMenu}
+  <div class="task-context-menu" role="menu" aria-label="对话操作"
+    style:left={`${taskMenu.x}px`} style:top={`${taskMenu.y}px`}>
+    <button type="button" class="danger" role="menuitem" bind:this={menuAction}
+      onclick={() => taskMenu && chooseTaskAction(taskMenu.task)}>
+      {#if activeTask(taskMenu.task)}
+        <Square size={14} /> 停止任务
+      {:else}
+        <Trash2 size={14} /> 移除对话
+      {/if}
+    </button>
+  </div>
+{/if}
+
+<dialog class="delete-dialog" bind:this={deleteDialog} onclose={() => (deleting = null)}
+  oncancel={(event) => { if (deleteBusy) event.preventDefault(); }}>
+  {#if deleting}
+    <form onsubmit={(event) => { event.preventDefault(); void removeConversation(); }}>
+      <h2>移除对话</h2>
+      <p class="delete-title">{deleting.goal_text}</p>
+      <p class="field-hint">聊天和运行记录将被删除，已经提取的记忆仍可在记忆库中管理。</p>
+      {#if deleteError}<p role="alert">{deleteError}</p>{/if}
+      <div class="row-gap delete-actions">
+        <button type="button" disabled={deleteBusy} onclick={() => deleteDialog.close()}>取消</button>
+        <button type="submit" class="danger" disabled={deleteBusy}>移除对话</button>
+      </div>
+    </form>
+  {/if}
+</dialog>
+
+<style>
+  .task-row { position: relative; }
+  .task-row .task-item { padding-right: 37px; }
+  button.task-actions {
+    position: absolute;
+    inset-block-start: 5px;
+    inset-inline-end: 4px;
+    width: 28px;
+    height: 28px;
+    opacity: 0;
+  }
+  .task-row:hover .task-actions, .task-row:focus-within .task-actions,
+  .task-actions[aria-expanded=true] { opacity: 1; }
+  @media (hover: none) { button.task-actions { opacity: 1; } }
+  .task-context-menu {
+    position: fixed;
+    z-index: 100;
+    width: 176px;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg-surface);
+    box-shadow: var(--shadow-md);
+  }
+  .task-context-menu button { width: 100%; justify-content: flex-start; }
+  .delete-dialog {
+    width: min(420px, calc(100vw - 32px));
+    padding: 20px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    color: var(--text-primary);
+    background: var(--bg-surface);
+  }
+  .delete-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+  .delete-dialog form { display: grid; gap: 12px; }
+  .delete-title { overflow-wrap: anywhere; }
+  .delete-actions { justify-content: flex-end; }
+</style>
