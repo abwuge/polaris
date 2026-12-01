@@ -191,28 +191,51 @@ impl Orchestrator {
         self.run_prepared(id).await
     }
     pub async fn run_prepared(&self, id: TaskId) -> Result<RunReport> {
+        self.run_round(id, false).await
+    }
+
+    pub async fn run_followup(&self, id: TaskId) -> Result<RunReport> {
+        self.run_round(id, true).await
+    }
+
+    async fn run_round(&self, id: TaskId, followup: bool) -> Result<RunReport> {
         let (task, _) = self.store.get_task(id).await?;
-        let goal = self.store.get_goal(task.goal_id).await?;
-        let root = self
+        let mut goal = self.store.get_goal(task.goal_id).await?;
+        let mut root = self
             .store
             .agents(id)
             .await?
             .into_iter()
             .find(|n| n.role == AgentRole::Assistant && n.parent_id.is_none())
             .ok_or_else(|| RoleError::new("task has no assistant"))?;
+        if followup {
+            let (requests, deliveries) = self.store.followup_context(id, root.id).await?;
+            goal.text = format!(
+                "Respond to the latest user requests in this conversation. Use tools to carry out requested work and answer questions normally.\nOriginal request: {}\nPrevious outcome: {}\nRecent accepted replies: {}\nLatest requests, in order: {}",
+                goal.text,
+                root.result,
+                serde_json::to_string(&deliveries).unwrap_or_default(),
+                serde_json::to_string(&requests).unwrap_or_default(),
+            );
+            root.instruction = goal.text.clone();
+        }
+        let event_start = self.store.last_event_seq(id).await?;
+        let chat_start = self.store.chat_signature(id).await?.0 as u64;
         let run = Arc::new(RunContext {
             runner: self.clone(),
             task: id,
             goal,
             started: Instant::now(),
             usage: Mutex::new(BudgetUsage::default()),
-            events: Mutex::new(Telemetry::new(id, self.store.last_event_seq(id).await?)),
+            events: Mutex::new(Telemetry::new(id, event_start)),
+            event_start,
+            chat_start,
             chat_lock: Mutex::new(()),
             qa_node: Mutex::new(None),
             role_clients: Mutex::new(HashMap::new()),
             last_qa: Mutex::new(None),
         });
-        if run.memory_enabled().await {
+        if !followup && run.memory_enabled().await {
             self.store
                 .memory_evidence(
                     id,
@@ -228,7 +251,9 @@ impl Orchestrator {
             Err(OrchestratorError::BudgetExhausted) => TaskStatus::Halted,
             Err(_) => TaskStatus::Failed,
         };
-        self.store.finish_task_and_pending_chat(id, status).await?;
+        if status != TaskStatus::Succeeded {
+            self.store.finish_task_and_pending_chat(id, status).await?;
+        }
         // Dropping structured child/review futures cancels the entire subtree. Persist that state.
         for mut node in self.store.agents(id).await? {
             if matches!(
@@ -279,6 +304,8 @@ struct RunContext {
     started: Instant,
     usage: Mutex<BudgetUsage>,
     events: Mutex<Telemetry>,
+    event_start: EventSeq,
+    chat_start: u64,
     chat_lock: Mutex<()>,
     qa_node: Mutex<Option<AgentNode>>,
     role_clients: Mutex<HashMap<AgentRole, RoleClient>>,

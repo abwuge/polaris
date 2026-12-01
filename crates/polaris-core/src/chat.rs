@@ -17,6 +17,7 @@ pub enum ChatSender {
 pub enum ChatKind {
     Message,
     Reply,
+    Delivery,
     Tool,
     Handoff,
 }

@@ -127,7 +127,7 @@ impl RunContext {
                 let tool_output = if evidence.is_some() || has_explicit_acceptance {
                     self.runner
                         .store
-                        .recent_tool_output(self.task, node.id)
+                        .recent_tool_output(self.task, node.id, self.chat_start)
                         .await?
                 } else {
                     Vec::new()
@@ -157,7 +157,7 @@ impl RunContext {
                     let mut execution_events: Vec<_> = self
                         .runner
                         .store
-                        .events_after(self.task, EventSeq::ZERO)
+                        .events_after(self.task, self.event_start)
                         .await?
                         .into_iter()
                         .filter(|e| {
@@ -211,7 +211,12 @@ impl RunContext {
                         || self
                             .runner
                             .store
-                            .complete_task_after_chat(self.task, user_seq)
+                            .complete_task_after_chat(
+                                self.task,
+                                user_seq,
+                                node.id,
+                                &summary,
+                            )
                             .await?
                     {
                         return Ok(summary);

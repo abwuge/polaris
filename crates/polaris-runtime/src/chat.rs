@@ -26,7 +26,7 @@ impl Store {
         Ok(())
     }
 
-    pub async fn append_chat(&self, mut message: ChatMessage) -> Result<ChatMessage> {
+    pub async fn append_chat(&self, message: ChatMessage) -> Result<ChatMessage> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let existing: Option<String> =
             sqlx::query_scalar("SELECT body FROM chat_messages WHERE id=?")
@@ -51,19 +51,7 @@ impl Store {
         if task_exists.is_none() {
             return Err(StoreError::NotFound(format!("task {}", message.task_id)));
         }
-        let seq = sqlx::query("INSERT INTO chat_messages(id,task_id,body) VALUES(?,?,?)")
-            .bind(message.id.to_string())
-            .bind(message.task_id.0.to_string())
-            .bind(serde_json::to_string(&message)?)
-            .execute(&mut *tx)
-            .await?
-            .last_insert_rowid();
-        message.seq = seq as u64;
-        sqlx::query("UPDATE chat_messages SET body=? WHERE id=?")
-            .bind(serde_json::to_string(&message)?)
-            .bind(message.id.to_string())
-            .execute(&mut *tx)
-            .await?;
+        let message = insert_message(&mut tx, message).await?;
         for d in &message.deliveries {
             sqlx::query(
                 "INSERT INTO chat_deliveries(message_id,role,status) VALUES(?,?,'pending')",
@@ -183,15 +171,17 @@ impl Store {
         &self,
         task: TaskId,
         role: AgentId,
+        after: u64,
     ) -> Result<Vec<String>> {
         let mut outputs: Vec<String> = sqlx::query_scalar(
             "SELECT substr(json_extract(body, '$.content'), 1, 2000)
              FROM chat_messages
-             WHERE task_id=? AND json_extract(body, '$.kind')='tool'
+             WHERE task_id=? AND seq>? AND json_extract(body, '$.kind')='tool'
                AND json_extract(body, '$.sender.role')=?
              ORDER BY seq DESC LIMIT 8",
         )
         .bind(task.0.to_string())
+        .bind(after as i64)
         .bind(role.0.to_string())
         .fetch_all(&self.pool)
         .await?;
@@ -213,6 +203,31 @@ impl Store {
             .bind(task.0.to_string()).bind(serde_json::to_string(&role)?).fetch_optional(&self.pool).await?;
         body.map(|s| serde_json::from_str(&s).map_err(StoreError::from))
             .transpose()
+    }
+
+    pub(crate) async fn followup_context(
+        &self,
+        task: TaskId,
+        role: AgentId,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let history = self.role_chat(task, role).await?;
+        let (pending, previous): (Vec<_>, Vec<_>) = history.into_iter().partition(|message| {
+            message
+                .deliveries
+                .iter()
+                .any(|delivery| delivery.role == role && delivery.status == DeliveryStatus::Pending)
+        });
+        let previous = previous
+            .into_iter()
+            .filter(|message| message.kind == ChatKind::Delivery)
+            .collect();
+        Ok((
+            pending.into_iter().map(|message| message.content).collect(),
+            bound_conversation(previous)
+                .into_iter()
+                .map(|message| message.content)
+                .collect(),
+        ))
     }
 
     pub async fn chat_signature(&self, task: TaskId) -> Result<(i64, i64)> {
@@ -263,19 +278,8 @@ impl Store {
         if claimed == 0 {
             return Ok(());
         }
-        for message in &mut messages {
-            message.seq = sqlx::query("INSERT INTO chat_messages(id,task_id,body) VALUES(?,?,?)")
-                .bind(message.id.to_string())
-                .bind(task.0.to_string())
-                .bind(serde_json::to_string(message)?)
-                .execute(&mut *tx)
-                .await?
-                .last_insert_rowid() as u64;
-            sqlx::query("UPDATE chat_messages SET body=? WHERE id=?")
-                .bind(serde_json::to_string(message)?)
-                .bind(message.id.to_string())
-                .execute(&mut *tx)
-                .await?;
+        for message in messages {
+            insert_message(&mut tx, message).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -323,15 +327,39 @@ impl Store {
         Ok(())
     }
 
-    /// Close only the reviewed conversation revision, atomically with the status change.
+    /// Close only the reviewed conversation revision and publish its accepted reply.
     pub async fn complete_task_after_chat(
         &self,
         task: TaskId,
         reviewed_user_seq: u64,
+        role: AgentId,
+        summary: &str,
     ) -> Result<bool> {
+        let content = self.memory_scrub(summary).await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result=sqlx::query("UPDATE tasks SET status='succeeded',updated_at=? WHERE id=? AND status='running' AND NOT EXISTS(SELECT 1 FROM chat_messages WHERE task_id=? AND seq>? AND json_extract(body,'$.sender.type')='user') AND NOT EXISTS(SELECT 1 FROM chat_deliveries d JOIN chat_messages m ON m.id=d.message_id WHERE m.task_id=? AND d.status='pending')")
-            .bind(Utc::now().to_rfc3339()).bind(task.0.to_string()).bind(task.0.to_string()).bind(reviewed_user_seq as i64).bind(task.0.to_string()).execute(&self.pool).await?;
-        Ok(result.rows_affected() == 1)
+            .bind(Utc::now().to_rfc3339()).bind(task.0.to_string()).bind(task.0.to_string()).bind(reviewed_user_seq as i64).bind(task.0.to_string()).execute(&mut *tx).await?;
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        insert_message(
+            &mut tx,
+            ChatMessage {
+                id: Uuid::new_v4(),
+                seq: 0,
+                task_id: task,
+                timestamp: Utc::now(),
+                sender: ChatSender::Role(role),
+                recipients: vec![],
+                kind: ChatKind::Delivery,
+                content,
+                reply_to: None,
+                deliveries: vec![],
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn latest_user_message(&self, task: TaskId) -> Result<u64> {
@@ -339,6 +367,26 @@ impl Store {
             .bind(task.0.to_string()).fetch_one(&self.pool).await?;
         Ok(seq.unwrap_or(0) as u64)
     }
+}
+
+async fn insert_message(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    mut message: ChatMessage,
+) -> Result<ChatMessage> {
+    let seq = sqlx::query("INSERT INTO chat_messages(id,task_id,body) VALUES(?,?,?)")
+        .bind(message.id.to_string())
+        .bind(message.task_id.0.to_string())
+        .bind(serde_json::to_string(&message)?)
+        .execute(&mut **tx)
+        .await?
+        .last_insert_rowid();
+    message.seq = seq as u64;
+    sqlx::query("UPDATE chat_messages SET body=? WHERE id=?")
+        .bind(serde_json::to_string(&message)?)
+        .bind(message.id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    Ok(message)
 }
 
 pub fn scoped_client(
@@ -444,7 +492,7 @@ pub async fn respond_pending(
         .find(|n| n.id == role)
         .ok_or_else(|| crate::roles::RoleError::new("unknown agent"))?;
     let result = crate::roles::ask::<ChatReply>(client.as_ref(), model,
-        "You are a Polaris task role speaking directly with the user. Reply naturally in the user's language, explaining actual work and responding to their request. Return JSON {\"reply\":\"text\",\"handoffs\":[{\"recipients\":[role_id],\"content\":\"instruction\"}]}. Recipients are agent UUIDs from the supplied team, never role type names. Handoffs follow the command tree: only your parent or direct children; quality may report to the assistant. You see only messages sent to you or by you. The user sees all messages. Never output @ markup. When action requires another role, explicitly hand off to that role; keep the message focused and do not forward unrelated private history. No tools run in this chat turn. Handoffs are applied in the recipient's next business call, not proof of execution. Preserve original acceptance requirements and actual check authority. If the task has ended, explain that changes require a new task; no execution resumes. Return an empty handoffs array unless needed. Do not claim checks or changes without evidence.",
+        "You are a Polaris task role speaking directly with the user. Reply naturally in the user's language, explaining actual work and responding to their request. Return JSON {\"reply\":\"text\",\"handoffs\":[{\"recipients\":[role_id],\"content\":\"instruction\"}]}. Recipients are agent UUIDs from the supplied team, never role type names. Handoffs follow the command tree: only your parent or direct children; quality may report to the assistant. You see only messages sent to you or by you. The user sees all messages. Never output @ markup. When action requires another role, explicitly hand off to that role; keep the message focused and do not forward unrelated private history. No tools run in this chat turn. Handoffs are applied in the recipient's next business call, not proof of execution. Preserve original acceptance requirements and actual check authority. When the role is inactive, answer from the available evidence and do not promise to execute work yourself. Return an empty handoffs array unless needed. Do not claim checks or changes without evidence.",
         serde_json::json!({"agent":node,"team":nodes,"goal":goal,"task_status":state.status,"conversation":history,"respond_to":message.id})).await;
     let usage;
     let outcome: std::result::Result<(), String> = match result {

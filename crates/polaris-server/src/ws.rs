@@ -508,14 +508,7 @@ pub async fn handle_text_connection(
                 if let Some(prev) = task_subs.remove(&task_id) {
                     prev.abort();
                 }
-                let is_active = state
-                    .store
-                    .get_task(task_id)
-                    .await
-                    .is_ok_and(|(task, _)| {
-                        matches!(task.status, TaskStatus::Pending | TaskStatus::Running)
-                    });
-                let live_rx = if is_active || state.pool.get(task_id).await.is_some() {
+                let live_rx = if state.store.get_task(task_id).await.is_ok() {
                     Some(state.pool.ensure(task_id).await.subscribe())
                 } else {
                     None
@@ -658,7 +651,7 @@ pub async fn handle_text_connection(
                         }) {
                             let state = state.clone();
                             tokio::spawn(async move {
-                                respond_closed_chat(&state, task_id).await;
+                                handle_followup(&state, task_id).await;
                             });
                         }
                     }
@@ -971,6 +964,33 @@ async fn start_task(
         .await
         .try_lock_owned()
         .map_err(|_| anyhow::anyhow!("该工作目录已有任务运行，请先等待完成或停止任务"))?;
+    let (orchestrator, initial) = task_runner(state, workspace, use_memory).await?;
+    let task_id = orchestrator.prepare(goal_text, dod).await?;
+    state
+        .store
+        .set_memory_task_enabled(task_id, use_memory)
+        .await?;
+    state.store.save_task_model_plan(task_id, &initial).await?;
+    state
+        .pool
+        .set_cancel(task_id, orchestrator.cancel_handle())
+        .await;
+
+    let state = state.clone();
+    tokio::spawn(async move {
+        let lock = state.pool.chat_lock(task_id).await;
+        let _guard = lock.lock().await;
+        run_task_round(&state, task_id, orchestrator, workspace_guard, false).await;
+    });
+
+    Ok(task_id)
+}
+
+async fn task_runner(
+    state: &AppState,
+    workspace: std::path::PathBuf,
+    use_memory: bool,
+) -> anyhow::Result<(Orchestrator, polaris_runtime::llm::models::ModelPlan)> {
     let settings = state.store.load_app_settings().await?;
     let models = &state.models;
     let primary = models.primary(&settings).await?;
@@ -1000,52 +1020,58 @@ async fn start_task(
         .with_model_selection(state.models.clone(), settings, primary, move |task_id| {
             let _ = model_updates.send(ServerEvent::TaskModelsChanged { task_id });
         });
-    let task_id = orchestrator.prepare(goal_text, dod).await?;
-    state
-        .store
-        .set_memory_task_enabled(task_id, use_memory)
-        .await?;
-    state.store.save_task_model_plan(task_id, &initial).await?;
-    state
-        .pool
-        .set_cancel(task_id, orchestrator.cancel_handle())
-        .await;
+    Ok((orchestrator, initial))
+}
 
-    let store = state.store.clone();
-    let pool = state.pool.clone();
-    let global_tx = state.global_tx.clone();
-
-    let chat_pool = pool.clone();
-    let task_store = store.clone();
-    tokio::spawn(async move {
-        let _workspace_guard = workspace_guard;
-        let lock = chat_pool.chat_lock(task_id).await;
-        let _guard = lock.lock().await;
-        let result = orchestrator.run_prepared(task_id).await;
-        match result {
-            Ok(report) => {
-                info!(?report.status, "task finished {}", report.task_id);
-                let _ = global_tx.send(ServerEvent::TasksChanged);
-            }
-            Err(e) => {
-                warn!("orchestrator failed: {e}");
-                if task_store
-                    .get_task(task_id)
-                    .await
-                    .is_ok_and(|(task, _)| task.status == polaris_core::TaskStatus::Running)
-                {
-                    let _ = task_store
-                        .finish_task_and_pending_chat(task_id, polaris_core::TaskStatus::Failed)
-                        .await;
-                }
-                let _ = global_tx.send(ServerEvent::TasksChanged);
+async fn run_task_round(
+    state: &AppState,
+    task: TaskId,
+    orchestrator: Orchestrator,
+    workspace_guard: tokio::sync::OwnedMutexGuard<()>,
+    followup: bool,
+) {
+    let channel = state.pool.ensure(task).await;
+    channel.send(TaskScopedEvent::Status(TaskStatus::Running));
+    state.broadcast_global(ServerEvent::TasksChanged);
+    let (settle, settled) = tokio::sync::oneshot::channel();
+    let tailer = spawn_task_tailer(
+        state.store.clone(),
+        state.pool.clone(),
+        task,
+        state
+            .store
+            .last_event_seq(task)
+            .await
+            .unwrap_or(EventSeq::ZERO),
+        state.global_tx.clone(),
+        settled,
+    );
+    let result = if followup {
+        orchestrator.run_followup(task).await
+    } else {
+        orchestrator.run_prepared(task).await
+    };
+    match result {
+        Ok(report) => info!(?report.status, "task finished {}", report.task_id),
+        Err(e) => {
+            warn!("orchestrator failed: {e}");
+            if state
+                .store
+                .get_task(task)
+                .await
+                .is_ok_and(|(task, _)| task.status == TaskStatus::Running)
+            {
+                let _ = state
+                    .store
+                    .finish_task_and_pending_chat(task, TaskStatus::Failed)
+                    .await;
             }
         }
-    });
-
-    spawn_task_tailer(store, pool, task_id, state.global_tx.clone());
-
-    Ok(task_id)
+    }
+    drop(workspace_guard);
+    state.broadcast_global(ServerEvent::TasksChanged);
+    let _ = settle.send(());
+    let _ = tailer.await;
 }
 
 async fn retry_task(state: &AppState, task_id: TaskId) -> anyhow::Result<TaskId> {
@@ -1056,84 +1082,48 @@ async fn retry_task(state: &AppState, task_id: TaskId) -> anyhow::Result<TaskId>
     start_task(state, goal.text, goal.dod, workspace.into(), use_memory).await
 }
 
-async fn respond_closed_chat(state: &AppState, task: TaskId) {
-    let lock = state.pool.chat_lock(task).await;
+async fn handle_followup(state: &AppState, task_id: TaskId) {
+    let lock = state.pool.chat_lock(task_id).await;
     let _guard = lock.lock().await;
-    let result: anyhow::Result<()> = async {
-        let settings = state.store.load_app_settings().await?;
-        let models = &state.models;
-        let plan = match state.store.task_model_plan(task).await? {
-            Some(plan) => plan,
-            None => {
-                let primary = models.primary(&settings).await?;
-                polaris_runtime::llm::models::ModelPlan::new(&settings, &primary)
-            }
-        };
-        for node in state.store.agents(task).await? {
-            let role = node.id;
-            if state.store.pending_chat(task, role).await?.is_none() {
-                continue;
-            }
-            let binding = plan.role(node.role);
-            let selected = if binding.profile_id.is_empty() {
-                let primary = models.primary(&settings).await?;
-                models.role(binding, &primary).await?
-            } else {
-                models.binding(binding).await?
-            };
-            while let Some(message) = state.store.pending_chat(task, role).await? {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(90),
-                    polaris_runtime::chat::respond_pending(
-                        &state.store,
-                        task,
-                        role,
-                        &selected.client,
-                        &selected.model,
-                    ),
-                )
+    let result = async {
+        let (_, workspace) = state.store.get_task(task_id).await?;
+        let root = state
+            .store
+            .agents(task_id)
+            .await?
+            .into_iter()
+            .find(|node| {
+                node.role == polaris_core::AgentRole::Assistant && node.parent_id.is_none()
+            })
+            .ok_or_else(|| anyhow::anyhow!("任务缺少助理节点"))?;
+        if state.store.pending_chat(task_id, root.id).await?.is_some() {
+            let workspace = std::fs::canonicalize(workspace)?;
+            let workspace_guard = state
+                .pool
+                .workspace_lock(workspace.clone())
                 .await
-                {
-                    Ok(Ok((_, tokens))) => {
-                        if let Some((steps, used, seconds, pct)) =
-                            state.store.get_progress(task).await?
-                        {
-                            state
-                                .store
-                                .put_progress(
-                                    task,
-                                    steps,
-                                    used + tokens.total() as u64,
-                                    seconds,
-                                    pct,
-                                )
-                                .await?;
-                        }
-                    }
-                    result => {
-                        let error = match result {
-                            Ok(Err(e)) => e.to_string(),
-                            _ => "角色回复超时，请重新发送".into(),
-                        };
-                        state
-                            .store
-                            .finish_delivery(message.id, role, Some(&error))
-                            .await?;
-                    }
-                }
-                state.broadcast_global(ServerEvent::ChatChanged { task_id: task });
-            }
+                .try_lock_owned()
+                .map_err(|_| anyhow::anyhow!("该工作目录已有任务运行，请结束后重新发送"))?;
+            let use_memory = state.store.memory_task_enabled(task_id).await?;
+            let (runner, plan) = task_runner(state, workspace, use_memory).await?;
+            state.store.save_task_model_plan(task_id, &plan).await?;
+            state.store.put_progress(task_id, 0, 0, 0, 0).await?;
+            state.pool.set_cancel(task_id, runner.cancel_handle()).await;
+            state
+                .store
+                .set_task_status(task_id, TaskStatus::Running)
+                .await?;
+            run_task_round(state, task_id, runner, workspace_guard, true).await;
         }
-        Ok(())
+        respond_closed_chat(state, task_id).await
     }
     .await;
     if let Err(error) = result {
-        for node in state.store.agents(task).await.unwrap_or_default() {
-            let role = node.id;
-            while let Ok(Some(message)) = state.store.pending_chat(task, role).await {
+        for node in state.store.agents(task_id).await.unwrap_or_default() {
+            while let Ok(Some(message)) = state.store.pending_chat(task_id, node.id).await {
                 if state
                     .store
-                    .finish_delivery(message.id, role, Some(&error.to_string()))
+                    .finish_delivery(message.id, node.id, Some(&error.to_string()))
                     .await
                     .is_err()
                 {
@@ -1141,8 +1131,73 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) {
                 }
             }
         }
-        state.broadcast_global(ServerEvent::ChatChanged { task_id: task });
+        state.broadcast_global(ServerEvent::ChatChanged { task_id });
     }
+}
+
+async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<()> {
+    let settings = state.store.load_app_settings().await?;
+    let models = &state.models;
+    let plan = match state.store.task_model_plan(task).await? {
+        Some(plan) => plan,
+        None => {
+            let primary = models.primary(&settings).await?;
+            polaris_runtime::llm::models::ModelPlan::new(&settings, &primary)
+        }
+    };
+    for node in state.store.agents(task).await? {
+        if node.role == polaris_core::AgentRole::Assistant && node.parent_id.is_none() {
+            continue;
+        }
+        let role = node.id;
+        if state.store.pending_chat(task, role).await?.is_none() {
+            continue;
+        }
+        let binding = plan.role(node.role);
+        let selected = if binding.profile_id.is_empty() {
+            let primary = models.primary(&settings).await?;
+            models.role(binding, &primary).await?
+        } else {
+            models.binding(binding).await?
+        };
+        while let Some(message) = state.store.pending_chat(task, role).await? {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(90),
+                polaris_runtime::chat::respond_pending(
+                    &state.store,
+                    task,
+                    role,
+                    &selected.client,
+                    &selected.model,
+                ),
+            )
+            .await
+            {
+                Ok(Ok((_, tokens))) => {
+                    if let Some((steps, used, seconds, pct)) =
+                        state.store.get_progress(task).await?
+                    {
+                        state
+                            .store
+                            .put_progress(task, steps, used + tokens.total() as u64, seconds, pct)
+                            .await?;
+                    }
+                }
+                result => {
+                    let error = match result {
+                        Ok(Err(e)) => e.to_string(),
+                        _ => "角色回复超时，请重新发送".into(),
+                    };
+                    state
+                        .store
+                        .finish_delivery(message.id, role, Some(&error))
+                        .await?;
+                }
+            }
+            state.broadcast_global(ServerEvent::ChatChanged { task_id: task });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1313,7 +1368,7 @@ mod memory_protocol_tests {
     }
 
     #[tokio::test]
-    async fn deferred_role_model_selection_updates_saved_plan_and_completes_qa() {
+    async fn followups_edit_the_workspace_and_keep_deliveries_in_one_conversation() {
         use polaris_runtime::llm::{
             models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse, TokenUsage,
         };
@@ -1335,18 +1390,30 @@ mod memory_protocol_tests {
         #[async_trait::async_trait]
         impl LlmClient for ScriptedModel {
             async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-                let text = if request
-                    .system
-                    .as_deref()
-                    .is_some_and(|s| s.contains("independent acceptance review"))
-                {
-                    r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#.into()
-                } else {
-                    match self.0.fetch_add(1, Ordering::SeqCst) {
-                        0 => r#"{"step":"edit","file":"out.txt","contents":"ok\n","intent":"write file"}"#.into(),
-                        _ => r#"{"step":"done","summary":"wrote out.txt"}"#.into(),
+                let system = request.system.as_deref().unwrap_or_default();
+                let text =
+                    if system.contains("independent acceptance review") {
+                        r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#.into()
+                    } else if system.contains("task role speaking directly with the user") {
+                        r#"{"reply":"Received","handoffs":[]}"#.into()
+                    } else {
+                        let goal = &request.messages[0].content;
+                        let contents = if goal.contains("Write third") {
+                            "third"
+                        } else if goal.contains("Write second") {
+                            "second"
+                        } else {
+                            "first"
+                        };
+                        match self.0.fetch_add(1, Ordering::SeqCst) {
+                        0 => serde_json::json!({
+                            "step":"edit","file":"out.txt","contents":contents,"intent":"write file"
+                        }).to_string(),
+                        _ => serde_json::json!({
+                            "step":"done","summary":format!("wrote {contents}")
+                        }).to_string(),
                     }
-                };
+                    };
                 Ok(LlmResponse {
                     text,
                     usage: TokenUsage {
@@ -1401,20 +1468,120 @@ mod memory_protocol_tests {
         .await
         .unwrap();
 
-        let status = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let (task, _) = store.get_task(task_id).await.unwrap();
-                if task.status != TaskStatus::Running {
-                    break task.status;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (tx, receiver) = mpsc::unbounded_channel();
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(handle_text_connection(
+            receiver,
+            out,
+            state,
+            "followup-test",
+        ));
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                1,
+                Command::Hello {
+                    token: "test-token".into(),
+                    client_id: Uuid::new_v4(),
+                    client_kind: polaris_protocol::ClientKind::Web,
+                    protocol_version: PROTOCOL_VERSION.into(),
+                },
+            )
+            .await,
+            ServerEvent::HelloAccepted { .. }
+        ));
+
+        for (index, contents) in ["first", "second", "third"].into_iter().enumerate() {
+            if index > 0 {
+                assert!(matches!(
+                    roundtrip(
+                        &tx,
+                        &mut rx,
+                        index as u64 + 2,
+                        Command::SendMessage {
+                            task_id,
+                            message_id: Uuid::new_v4(),
+                            content: format!("Write {contents}"),
+                            recipients: vec![],
+                            broadcast: false,
+                            confirmation: None,
+                        },
+                    )
+                    .await,
+                    ServerEvent::Ok { .. }
+                ));
             }
-        })
-        .await
-        .unwrap();
-        assert_eq!(status, TaskStatus::Succeeded);
-        let plan = store.task_model_plan(task_id).await.unwrap().unwrap();
-        assert_eq!(plan.quality_gate.model_override, "main");
+            if index > 0 {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    let mut running = false;
+                    loop {
+                        let frame: Frame<ServerEvent> =
+                            serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+                        if let ServerEvent::TaskStatusChanged {
+                            status,
+                            task_id: id,
+                        } = frame.payload
+                        {
+                            assert_eq!(id, task_id);
+                            if status == TaskStatus::Running {
+                                running = true;
+                            }
+                            if running && status == TaskStatus::Succeeded {
+                                break;
+                            }
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            let deliveries = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let messages = store.chat_messages(task_id).await.unwrap();
+                    let deliveries: Vec<_> = messages
+                        .into_iter()
+                        .filter(|message| message.kind == ChatKind::Delivery)
+                        .map(|message| message.content)
+                        .collect();
+                    if deliveries.len() == index + 1 {
+                        break deliveries;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(deliveries[index], format!("wrote {contents}"));
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("out.txt")).unwrap(),
+                contents
+            );
+            assert_eq!(
+                store.get_task(task_id).await.unwrap().0.status,
+                TaskStatus::Succeeded
+            );
+            let plan = store.task_model_plan(task_id).await.unwrap().unwrap();
+            assert_eq!(plan.quality_gate.model_override, "main");
+            if index == 0 {
+                assert!(matches!(
+                    roundtrip(
+                        &tx,
+                        &mut rx,
+                        2,
+                        Command::SubscribeTask {
+                            task_id,
+                            since_seq: None
+                        },
+                    )
+                    .await,
+                    ServerEvent::Ok { .. }
+                ));
+            }
+        }
+        assert_eq!(store.list_tasks().await.unwrap().len(), 1);
+        drop(tx);
+        handle.await.unwrap();
     }
 
     #[tokio::test]

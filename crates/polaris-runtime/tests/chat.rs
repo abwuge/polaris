@@ -290,7 +290,7 @@ async fn completion_is_atomic_with_delivery_and_latest_user_revision() {
         .unwrap();
     let reviewed = store.latest_user_message(t.task).await.unwrap();
     assert!(!store
-        .complete_task_after_chat(t.task, reviewed)
+        .complete_task_after_chat(t.task, reviewed, t.root, "done")
         .await
         .unwrap());
     store.finish_delivery(first.id, t.root, None).await.unwrap();
@@ -307,13 +307,26 @@ async fn completion_is_atomic_with_delivery_and_latest_user_revision() {
         .unwrap();
     store.finish_delivery(late.id, t.left, None).await.unwrap();
     assert!(!store
-        .complete_task_after_chat(t.task, reviewed)
+        .complete_task_after_chat(t.task, reviewed, t.root, "done")
         .await
         .unwrap());
     assert!(store
-        .complete_task_after_chat(t.task, store.latest_user_message(t.task).await.unwrap())
+        .complete_task_after_chat(
+            t.task,
+            store.latest_user_message(t.task).await.unwrap(),
+            t.root,
+            "done",
+        )
         .await
         .unwrap());
+    let messages = store.chat_messages(t.task).await.unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.kind == ChatKind::Delivery)
+            .count(),
+        1
+    );
 }
 #[tokio::test]
 async fn failed_reply_and_task_end_set_delivery_status_without_claiming_execution() {

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use polaris_core::{EventSeq, TaskId, TaskStatus};
+use polaris_core::{EventSeq, TaskId};
 use polaris_protocol::{AlertKind, ProgressView, ServerEvent, TaskScopedEvent};
 use polaris_runtime::{CancelHandle, Store};
 use serde_json::json;
@@ -112,25 +112,25 @@ pub fn spawn_task_tailer(
     store: Arc<Store>,
     pool: Arc<RuntimePool>,
     task_id: TaskId,
+    mut last_event: EventSeq,
     global_tx: broadcast::Sender<ServerEvent>,
-) {
+    mut settled: tokio::sync::oneshot::Receiver<()>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last_chat = None;
-        let mut last_event = EventSeq::ZERO;
         let mut last_decisions = HashMap::new();
         let mut last_progress: Option<(u64, u64, u64, u8)> = None;
-        let mut last_status: Option<TaskStatus> = None;
-
-        // Seed event cursor — subscribers receive only future events live;
-        // the snapshot replay from Store covers the past.
-        if let Ok(seq) = store.last_event_seq(task_id).await {
-            last_event = seq;
-        }
 
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let channel = pool.get(task_id).await;
             let Some(channel) = channel else { break };
+
+            // The last poll starts after the orchestrator has saved its final agent state.
+            let finished = !matches!(
+                settled.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
 
             if let Ok(signature) = store.chat_signature(task_id).await {
                 if Some(signature) != last_chat {
@@ -181,49 +181,10 @@ pub fn spawn_task_tailer(
                 Err(e) => warn!("tailer get_progress failed: {e}"),
             }
 
-            // status
-            match store.get_task(task_id).await {
-                Ok((task, _)) => {
-                    if Some(task.status) != last_status {
-                        last_status = Some(task.status);
+            if finished {
+                match store.get_task(task_id).await {
+                    Ok((task, _)) => {
                         channel.send(TaskScopedEvent::Status(task.status));
-                    }
-                    if matches!(
-                        task.status,
-                        TaskStatus::Succeeded
-                            | TaskStatus::Failed
-                            | TaskStatus::Halted
-                            | TaskStatus::Aborted
-                    ) {
-                        // Final sweep of late events, chat messages, decisions, and progress.
-                        if let Ok(signature) = store.chat_signature(task_id).await {
-                            if Some(signature) != last_chat {
-                                let _ = global_tx.send(ServerEvent::ChatChanged { task_id });
-                            }
-                        }
-                        if let Ok(evs) = store.events_after(task_id, last_event).await {
-                            for ev in evs {
-                                channel.send(TaskScopedEvent::Event(ev));
-                            }
-                        }
-                        if let Ok(dec) = store.list_decisions(task_id).await {
-                            for decision in dec {
-                                let value = serde_json::to_string(&decision).unwrap_or_default();
-                                if last_decisions.get(&decision.id) != Some(&value) {
-                                    channel.send(TaskScopedEvent::Decision(decision));
-                                }
-                            }
-                        }
-                        if let Ok(Some(p)) = store.get_progress(task_id).await {
-                            if Some(p) != last_progress {
-                                channel.send(TaskScopedEvent::Progress(ProgressView {
-                                    steps: p.0,
-                                    tokens_used: p.1,
-                                    wall_clock_secs: p.2,
-                                    pct_used: p.3,
-                                }));
-                            }
-                        }
                         let _ = global_tx.send(ServerEvent::Alert {
                             alert_id: uuid::Uuid::new_v4(),
                             kind: AlertKind::TaskCompleted,
@@ -232,15 +193,11 @@ pub fn spawn_task_tailer(
                                 "status": task.status,
                             }),
                         });
-                        pool.remove(task_id).await;
-                        break;
                     }
+                    Err(e) => warn!("tailer get_task failed: {e}"),
                 }
-                Err(e) => {
-                    warn!("tailer get_task failed: {e}");
-                    break;
-                }
+                break;
             }
         }
-    });
+    })
 }

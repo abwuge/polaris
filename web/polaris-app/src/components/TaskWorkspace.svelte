@@ -29,7 +29,7 @@
   );
   const result = $derived(assistant?.status === "succeeded" ? assistant.result : "");
   const deliveredMessage = $derived(
-    result && assistant
+    result && assistant && !session.messages.some(message => message.kind === "delivery")
       ? session.messages.filter((message) =>
           message.sender.type === "role" &&
           message.sender.role === assistant.id &&
@@ -57,7 +57,8 @@
   });
 
   function isInteraction(message: ChatMessage): boolean {
-    return message.kind === "message" ||
+    return message.kind === "delivery" ||
+      message.kind === "message" ||
       message.kind === "handoff" ||
       (message.kind === "reply" &&
         (message.reply_to !== null || message.id === deliveredMessage?.id));
@@ -265,7 +266,7 @@
             role={selectedAgent}
             title={activeTitle}
             initialMessage={activeChannel === "all" ? session.goal : ""}
-            result={activeChannel === "all" && !deliveredMessage ? result : ""}
+            result={activeChannel === "all" && !session.messages.some(message => message.kind === "delivery") && !deliveredMessage ? result : ""}
             failedTask={session.status === "failed"}
             failure={assistant?.result || ""}
             {retrying}
