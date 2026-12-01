@@ -37,6 +37,8 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
+    install_edit_menu();
+    #[cfg(target_os = "macos")]
     let event_proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
     let ipc_proxy = event_proxy.clone();
@@ -206,6 +208,64 @@ fn desktop_profile_script(server: &ServerJson) -> String {
 fn is_external_http_url(url: &str) -> bool {
     (url.starts_with("https://") || url.starts_with("http://"))
         && !url.bytes().any(|b| b.is_ascii_control() || b == b' ')
+}
+
+#[cfg(target_os = "macos")]
+fn install_edit_menu() {
+    use objc2::{sel, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
+    use objc2_foundation::NSString;
+
+    let main_thread = MainThreadMarker::new().expect("install menu on the main thread");
+    let app = NSApplication::sharedApplication(main_thread);
+    let main = NSMenu::new(main_thread);
+
+    let app_item = NSMenuItem::new(main_thread);
+    let app_menu =
+        NSMenu::initWithTitle(NSMenu::alloc(main_thread), &NSString::from_str("Polaris"));
+    // These selectors are AppKit responder actions. The focused view handles them.
+    unsafe {
+        app_menu.addItemWithTitle_action_keyEquivalent(
+            &NSString::from_str("Quit Polaris"),
+            Some(sel!(terminate:)),
+            &NSString::from_str("q"),
+        );
+    }
+    app_item.setSubmenu(Some(&app_menu));
+    main.addItem(&app_item);
+
+    let edit_item = NSMenuItem::new(main_thread);
+    let edit = NSMenu::initWithTitle(NSMenu::alloc(main_thread), &NSString::from_str("Edit"));
+    for (title, action, key, modifiers) in [
+        ("Undo", sel!(undo:), "z", NSEventModifierFlags::Command),
+        (
+            "Redo",
+            sel!(redo:),
+            "z",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+        ),
+        ("Cut", sel!(cut:), "x", NSEventModifierFlags::Command),
+        ("Copy", sel!(copy:), "c", NSEventModifierFlags::Command),
+        ("Paste", sel!(paste:), "v", NSEventModifierFlags::Command),
+        (
+            "Select All",
+            sel!(selectAll:),
+            "a",
+            NSEventModifierFlags::Command,
+        ),
+    ] {
+        let item = unsafe {
+            edit.addItemWithTitle_action_keyEquivalent(
+                &NSString::from_str(title),
+                Some(action),
+                &NSString::from_str(key),
+            )
+        };
+        item.setKeyEquivalentModifierMask(modifiers);
+    }
+    edit_item.setSubmenu(Some(&edit));
+    main.addItem(&edit_item);
+    app.setMainMenu(Some(&main));
 }
 
 #[cfg(target_os = "macos")]
