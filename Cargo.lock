@@ -4014,13 +4014,16 @@ dependencies = [
  "clap",
  "futures-util",
  "polaris-protocol",
+ "rustls 0.23.40",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webrtc",
 ]
 
 [[package]]
@@ -4077,23 +4080,21 @@ dependencies = [
  "hyper",
  "polaris-core",
  "polaris-model-plugins",
+ "polaris-p2p",
  "polaris-protocol",
  "polaris-runtime",
  "rand 0.8.6",
- "rustls 0.23.40",
  "serde",
  "serde_json",
  "sqlx",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
- "tokio-tungstenite",
  "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
  "uuid",
- "webrtc",
 ]
 
 [[package]]

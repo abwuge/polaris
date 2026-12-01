@@ -9,8 +9,8 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use polaris_core::{AppSettings, DefinitionOfDone, EventSeq, TaskId, TaskStatus};
 use polaris_protocol::{
-    Command, Frame, ModelAssignment, ProgressView, ProviderListItem, ServerEvent, TaskRow,
-    TaskScopedEvent, PROTOCOL_VERSION,
+    Command, Frame, ModelAssignment, PendingAccountLogin, ProgressView, ProviderListItem,
+    ServerEvent, TaskRow, TaskScopedEvent, PROTOCOL_VERSION,
 };
 use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
 use tokio::sync::mpsc;
@@ -22,7 +22,7 @@ use crate::runtime_pool::spawn_task_tailer;
 
 pub async fn handle_ws(ws: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = ws.split();
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<InboundText>();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
     let (raw_out_tx, mut raw_out_rx) = mpsc::unbounded_channel::<String>();
 
     let writer = tokio::spawn(async move {
@@ -45,7 +45,7 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
             };
             match msg {
                 Message::Text(t) => {
-                    if in_tx.send(InboundText::Text(t.to_string())).is_err() {
+                    if in_tx.send(t.to_string()).is_err() {
                         break;
                     }
                 }
@@ -54,7 +54,6 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
                 Message::Close(_) => break,
             }
         }
-        let _ = in_tx.send(InboundText::Close);
     });
 
     handle_text_connection(in_rx, raw_out_tx, state, "ws").await;
@@ -62,13 +61,9 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
     let _ = writer.await;
 }
 
-pub enum InboundText {
-    Text(String),
-    Close,
-}
-
+/// Handles authenticated protocol frames shared by the registered transports.
 pub async fn handle_text_connection(
-    mut receiver: mpsc::UnboundedReceiver<InboundText>,
+    mut receiver: mpsc::UnboundedReceiver<String>,
     raw_out_tx: mpsc::UnboundedSender<String>,
     state: AppState,
     label: &'static str,
@@ -109,7 +104,7 @@ pub async fn handle_text_connection(
     // Global broadcast pump (started after Hello accepted).
     let mut global_pump: Option<JoinHandle<()>> = None;
 
-    while let Some(msg) = if authed {
+    while let Some(text) = if authed {
         receiver.recv().await
     } else {
         match tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv()).await {
@@ -125,11 +120,6 @@ pub async fn handle_text_connection(
             }
         }
     } {
-        let text = match msg {
-            InboundText::Text(t) => t,
-            InboundText::Close => break,
-        };
-
         let frame: Frame<Command> = match serde_json::from_str(&text) {
             Ok(f) => f,
             Err(e) => {
@@ -215,17 +205,17 @@ pub async fn handle_text_connection(
             },
             Command::ListProviders => match build_provider_list(&state).await {
                 Ok(providers) => {
-                    let pending_login_url = state
+                    let pending_login = state
                         .login
                         .lock()
                         .await
                         .as_ref()
-                        .map(|login| login.url.clone());
+                        .map(|login| login.connection.clone());
                     let _ = out_tx.send((
                         Some(correlation),
                         ServerEvent::ProviderList {
                             providers,
-                            pending_login_url,
+                            pending_login,
                             protocols: state.models.protocols(),
                         },
                     ));
@@ -236,7 +226,8 @@ pub async fn handle_text_connection(
                 protocol,
                 provider_id,
             } => {
-                if let Some(prev) = state.login.lock().await.take() {
+                let mut login = state.login.lock().await;
+                if let Some(prev) = login.take() {
                     prev.task.abort();
                     let _ = prev.task.await;
                 }
@@ -295,9 +286,9 @@ pub async fn handle_text_connection(
                                 error,
                             });
                         });
-                        *state.login.lock().await = Some(PendingLogin {
+                        *login = Some(PendingLogin {
                             id: attempt_id,
-                            url,
+                            connection: PendingAccountLogin { protocol, url },
                             task,
                         });
                     }
@@ -713,12 +704,21 @@ pub async fn handle_text_connection(
                 }
             }
             Command::SetApiKey { provider_id, key } => {
-                match state.store.save_api_key(&provider_id, &key) {
+                let result = async {
+                    let profile = state.models.profile(&provider_id).await?;
+                    state
+                        .models
+                        .provider(&profile.protocol)?
+                        .set_api_key(&profile, &key)
+                }
+                .await;
+                match result {
                     Ok(()) => {
+                        state.store.invalidate_secret_cache();
                         let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
                         state.broadcast_global(ServerEvent::ProvidersChanged);
                     }
-                    Err(e) => send_err(&out_tx, correlation, &e),
+                    Err(e) => send_err(&out_tx, correlation, &e.to_string()),
                 }
             }
         }
@@ -792,12 +792,7 @@ async fn build_provider_list(state: &AppState) -> anyhow::Result<Vec<ProviderLis
             continue;
         };
         let account = plugin.account(&profile.id).await?;
-        let has_key = account.is_none()
-            && state
-                .store
-                .load_api_key(&profile.id)
-                .map_err(anyhow::Error::msg)?
-                .is_some();
+        let has_key = plugin.has_api_key(&profile)?;
         let ready = plugin.ready(&profile).await?;
         result.push(ProviderListItem {
             profile,
@@ -1061,19 +1056,19 @@ mod memory_protocol_tests {
     use tokio::sync::{broadcast, mpsc};
     use uuid::Uuid;
     async fn roundtrip(
-        tx: &mpsc::UnboundedSender<InboundText>,
+        tx: &mpsc::UnboundedSender<String>,
         rx: &mut mpsc::UnboundedReceiver<String>,
         seq: u64,
         command: Command,
     ) -> ServerEvent {
-        tx.send(InboundText::Text(
+        tx.send(
             serde_json::to_string(&Frame {
                 seq,
                 correlation: None,
                 payload: command,
             })
             .unwrap(),
-        ))
+        )
         .unwrap();
         loop {
             let frame: Frame<ServerEvent> = serde_json::from_str(
@@ -1215,7 +1210,7 @@ mod memory_protocol_tests {
             store.get_task(original.id).await.unwrap().0.status,
             TaskStatus::Failed
         );
-        tx.send(InboundText::Close).unwrap();
+        drop(tx);
         handle.await.unwrap();
     }
 
@@ -1519,7 +1514,6 @@ mod memory_protocol_tests {
             }
             other => panic!("{other:?}"),
         }
-        tx.send(InboundText::Close).unwrap();
         drop(tx);
         handle.await.unwrap();
     }
@@ -1601,7 +1595,6 @@ mod memory_protocol_tests {
                 .max_steps,
             None
         );
-        tx.send(InboundText::Close).unwrap();
         drop(tx);
         handle.await.unwrap();
     }

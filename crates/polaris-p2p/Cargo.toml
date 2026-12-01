@@ -10,6 +10,9 @@ description = "WebRTC signaling rendezvous for Polaris client/server connections
 name = "polaris-p2p"
 path = "src/main.rs"
 
+[features]
+transport = ["dep:rustls", "dep:sha2", "dep:webrtc"]
+
 [dependencies]
 polaris-protocol = { path = "../polaris-protocol" }
 tokio.workspace = true
@@ -23,3 +26,7 @@ uuid.workspace = true
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.24", features = ["connect", "rustls-tls-webpki-roots"] }
+
+rustls = { optional = true, version = "0.23", default-features = false, features = ["ring"] }
+sha2 = { optional = true, version = "0.10" }
+webrtc = { optional = true, version = "0.8" }

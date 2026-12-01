@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.15";
+pub const PROTOCOL_VERSION: &str = "0.16";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -156,6 +156,12 @@ pub struct TaskRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct PendingAccountLogin {
+    pub protocol: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ProviderListItem {
     pub profile: ProviderProfile,
     pub has_key: bool,
@@ -209,7 +215,7 @@ pub enum ServerEvent {
     },
     ProviderList {
         providers: Vec<ProviderListItem>,
-        pending_login_url: Option<String>,
+        pending_login: Option<PendingAccountLogin>,
         protocols: Vec<String>,
     },
     Settings {

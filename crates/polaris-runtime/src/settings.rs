@@ -129,16 +129,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn save_api_key(&self, provider_id: &str, key: &str) -> std::result::Result<(), String> {
-        let res = write_credential(&self.credentials_dir, provider_id, key);
-        self.invalidate_secret_cache();
-        res
-    }
-
-    pub fn load_api_key(&self, provider_id: &str) -> std::result::Result<Option<String>, String> {
-        read_credential(&self.credentials_dir, provider_id)
-    }
-
     pub async fn delete_provider(&self, id: &str) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let saved: Option<String> =

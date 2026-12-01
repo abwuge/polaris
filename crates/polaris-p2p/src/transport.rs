@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{future::BoxFuture, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::Message;
@@ -20,8 +21,11 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
-use polaris_server::app::AppState;
-use polaris_server::ws::{handle_text_connection, InboundText};
+pub type ConnectionHandler = Arc<
+    dyn Fn(mpsc::UnboundedReceiver<String>, mpsc::UnboundedSender<String>) -> BoxFuture<'static, ()>
+        + Send
+        + Sync,
+>;
 
 type RootWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -86,8 +90,14 @@ struct PartialChunks {
 /// Derive opaque P2P signaling session & secret from the device token so the
 /// rendezvous server never sees or logs the raw device auth token.
 pub fn derive_credentials(device_token: &str) -> (String, String) {
-    let session = polaris_runtime::memory::hash(&format!("polaris-p2p-session:{device_token}"));
-    let secret = polaris_runtime::memory::hash(&format!("polaris-p2p-secret:{device_token}"));
+    let session = format!(
+        "{:x}",
+        Sha256::digest(format!("polaris-p2p-session:{device_token}"))
+    );
+    let secret = format!(
+        "{:x}",
+        Sha256::digest(format!("polaris-p2p-secret:{device_token}"))
+    );
     (session[..32].to_string(), secret)
 }
 
@@ -117,12 +127,16 @@ pub fn normalize_rendezvous_url(input: &str) -> String {
     }
 }
 
-pub async fn run_server_registration(rendezvous: String, device_token: String, state: AppState) {
+pub async fn run_server_registration(
+    rendezvous: String,
+    device_token: String,
+    handle_connection: ConnectionHandler,
+) {
     install_rustls_provider();
     let rendezvous = normalize_rendezvous_url(&rendezvous);
     let (session, secret) = derive_credentials(&device_token);
     loop {
-        match server_control_loop(&rendezvous, &session, &secret, state.clone()).await {
+        match server_control_loop(&rendezvous, &session, &secret, handle_connection.clone()).await {
             Ok(()) => warn!("p2p registration ended; reconnecting"),
             Err(e) => warn!("p2p registration failed: {e:#}; reconnecting"),
         }
@@ -134,7 +148,7 @@ async fn server_control_loop(
     rendezvous: &str,
     session: &str,
     secret: &str,
-    state: AppState,
+    handle_connection: ConnectionHandler,
 ) -> Result<()> {
     let mut ws = connect_rendezvous(rendezvous).await?;
     write_control_ws(
@@ -167,11 +181,17 @@ async fn server_control_loop(
                 } => {
                     let rendezvous = rendezvous.to_string();
                     let secret = secret.to_string();
-                    let state = state.clone();
+                    let handle_connection = handle_connection.clone();
                     tokio::spawn(async move {
-                        if let Err(e) =
-                            accept_webrtc_offer(rendezvous, session, secret, signal_id, sdp, state)
-                                .await
+                        if let Err(e) = accept_webrtc_offer(
+                            rendezvous,
+                            session,
+                            secret,
+                            signal_id,
+                            sdp,
+                            handle_connection,
+                        )
+                        .await
                         {
                             warn!("accepting webrtc direct connection failed: {e:#}");
                         }
@@ -195,7 +215,7 @@ async fn accept_webrtc_offer(
     secret: String,
     signal_id: String,
     offer_sdp: String,
-    state: AppState,
+    handle_connection: ConnectionHandler,
 ) -> Result<()> {
     let rendezvous = normalize_rendezvous_url(&rendezvous);
     let mut signal_ws = connect_rendezvous(&rendezvous).await?;
@@ -275,17 +295,17 @@ async fn accept_webrtc_offer(
         })
     }));
 
-    let state_for_dc = state.clone();
+    let handler_for_dc = handle_connection;
     let done_for_dc = done_tx.clone();
     let connected_for_dc = connected.clone();
     pc.on_data_channel(Box::new(move |dc| {
-        let state = state_for_dc.clone();
+        let handle_connection = handler_for_dc.clone();
         let done_tx = done_for_dc.clone();
         let connected = connected_for_dc.clone();
         Box::pin(async move {
             if dc.label() == "polaris" {
                 connected.notify_one();
-                tokio::spawn(run_data_channel_connection(dc, state, done_tx));
+                tokio::spawn(run_data_channel_connection(dc, handle_connection, done_tx));
             }
         })
     }));
@@ -371,17 +391,18 @@ async fn accept_webrtc_offer(
 
 async fn run_data_channel_connection(
     dc: Arc<RTCDataChannel>,
-    state: AppState,
+    handle_connection: ConnectionHandler,
     done_tx: mpsc::UnboundedSender<()>,
 ) {
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<InboundText>();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
+    let incoming = Arc::new(StdMutex::new(Some(in_tx)));
     let (raw_out_tx, mut raw_out_rx) = mpsc::unbounded_channel::<String>();
     let partials = Arc::new(StdMutex::new(HashMap::<u64, PartialChunks>::new()));
 
-    let in_tx_message = in_tx.clone();
+    let incoming_message = incoming.clone();
     let partials_in = partials.clone();
     dc.on_message(Box::new(move |msg: DataChannelMessage| {
-        let in_tx = in_tx_message.clone();
+        let incoming = incoming_message.clone();
         let partials = partials_in.clone();
         Box::pin(async move {
             if !msg.is_string {
@@ -391,18 +412,19 @@ async fn run_data_channel_connection(
                 return;
             };
             if let Some(full) = reassemble_chunk(&partials, text) {
-                let _ = in_tx.send(InboundText::Text(full));
+                if let Some(sender) = incoming.lock().unwrap().as_ref() {
+                    let _ = sender.send(full);
+                }
             }
         })
     }));
 
-    let in_tx_close = in_tx.clone();
     let done_tx_close = done_tx.clone();
     dc.on_close(Box::new(move || {
-        let in_tx = in_tx_close.clone();
+        let incoming = incoming.clone();
         let done_tx = done_tx_close.clone();
         Box::pin(async move {
-            let _ = in_tx.send(InboundText::Close);
+            incoming.lock().unwrap().take();
             let _ = done_tx.send(());
         })
     }));
@@ -426,7 +448,7 @@ async fn run_data_channel_connection(
         let _ = dc_writer.close().await;
     });
 
-    handle_text_connection(in_rx, raw_out_tx, state, "webrtc").await;
+    handle_connection(in_rx, raw_out_tx).await;
 }
 
 fn split_for_datachannel(text: String, next_id: &AtomicU64) -> Vec<String> {
@@ -451,7 +473,10 @@ fn split_for_datachannel(text: String, next_id: &AtomicU64) -> Vec<String> {
         .collect()
 }
 
-fn reassemble_chunk(partials: &StdMutex<HashMap<u64, PartialChunks>>, text: String) -> Option<String> {
+fn reassemble_chunk(
+    partials: &StdMutex<HashMap<u64, PartialChunks>>,
+    text: String,
+) -> Option<String> {
     if !text.starts_with("{\"polaris_chunk\":") {
         return Some(text);
     }
@@ -465,11 +490,13 @@ fn reassemble_chunk(partials: &StdMutex<HashMap<u64, PartialChunks>>, text: Stri
     if !map.contains_key(&chunk.polaris_chunk) && map.len() >= DC_MAX_PARTIALS {
         return None;
     }
-    let entry = map.entry(chunk.polaris_chunk).or_insert_with(|| PartialChunks {
-        parts: vec![None; chunk.total],
-        received: 0,
-        bytes: 0,
-    });
+    let entry = map
+        .entry(chunk.polaris_chunk)
+        .or_insert_with(|| PartialChunks {
+            parts: vec![None; chunk.total],
+            received: 0,
+            bytes: 0,
+        });
     if entry.parts.len() != chunk.total {
         map.remove(&chunk.polaris_chunk);
         return None;

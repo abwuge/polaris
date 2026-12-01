@@ -1,4 +1,4 @@
-import type { TransportKind } from "./protocol/client";
+import { hasTransport, transportFor } from "./protocol/wire";
 
 const STORAGE_KEY = "polaris.profiles";
 const LEGACY_COOKIE = "polaris.profiles";
@@ -9,7 +9,7 @@ export interface ConnectionProfile {
   url: string;
   token: string;
   ws: string;
-  transport: TransportKind;
+  transport: string;
 }
 
 declare global {
@@ -80,7 +80,7 @@ export function createProfile(
 function normalizeEndpoint(input: string): {
   host: string;
   ws: string;
-  transport: TransportKind;
+  transport: string;
 } {
   let text = input.trim();
   if (!text) throw new Error("请输入连接地址");
@@ -108,11 +108,10 @@ function normalizeEndpoint(input: string): {
 
   const directPath = url.pathname && url.pathname !== "/";
   if (directPath) {
-    const isSignalingRoot = url.pathname.endsWith("/p2p");
     return {
       host: url.host,
       ws: `${wsProtocol}//${url.host}${url.pathname}${url.search}`,
-      transport: isSignalingRoot ? "webrtc-direct" : "websocket",
+      transport: transportFor(url),
     };
   }
 
@@ -132,6 +131,6 @@ function isProfile(value: unknown): value is ConnectionProfile {
     typeof item.url === "string" &&
     typeof item.token === "string" &&
     typeof item.ws === "string" &&
-    (item.transport === "websocket" || item.transport === "webrtc-direct")
+    typeof item.transport === "string" && hasTransport(item.transport)
   );
 }

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ExternalLink, LogOut, Sparkles } from "@lucide/svelte";
-  import { openExternal, type Session } from "../lib/session.svelte";
-  import type { ProviderListItem } from "../lib/protocol/generated";
+  import { openExternal, type Session } from "../../lib/session.svelte";
+  import type { ProviderListItem } from "../../lib/protocol/generated";
 
   let {
     session, item = null, mode,
@@ -12,25 +12,30 @@
   } = $props();
 
   async function signOut(id: string): Promise<void> {
-    await session.perform(() => session.request({ type: "sign_out_account", provider_id: id }));
+    await session.perform(async () => {
+      const result = await session.request({ type: "sign_out_account", provider_id: id });
+      if (result.type === "account_signed_out") {
+        session.notice = result.revocation_confirmed
+          ? "已退出 ChatGPT"
+          : "已在本机退出；远程撤销未确认，可在 ChatGPT 设置中断开 Polaris。";
+      }
+    });
   }
 
 </script>
 
 {#if mode === "connect"}
-{#if session.enabledProtocols.includes("chatgpt")}
 <button
   type="button"
   class="chatgpt-cta"
-  disabled={session.loginPending}
+  disabled={session.pendingLogin !== null}
   onclick={() => session.login("chatgpt")}
 >
   <Sparkles size={15} />
   <span>Continue with ChatGPT</span>
 </button>
-{/if}
 {:else if mode === "pending"}
-{#if session.loginPending}
+{#if session.pendingLogin}
   <div class="oauth-banner">
     <div>
       <strong>等待在浏览器中完成 ChatGPT 授权</strong>
@@ -44,7 +49,7 @@
       <button
         type="button"
         class="sm primary"
-        onclick={() => openExternal(session.loginUrl)}
+        onclick={() => session.pendingLogin && openExternal(session.pendingLogin.url)}
       >
         打开登录页
         <ExternalLink size={13} />
@@ -72,7 +77,7 @@
       <button
         type="button"
         class="sm"
-        disabled={session.loginPending}
+        disabled={session.pendingLogin !== null}
         onclick={() => session.login(item!.profile.protocol, item!.profile.id)}
       >
         {item.account?.plan_enabled

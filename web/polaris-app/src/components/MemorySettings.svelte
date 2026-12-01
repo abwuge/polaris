@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { providerPluginFor } from "../lib/provider-plugin";
   import {
     HardDrive,
     Cloud,
@@ -97,7 +98,7 @@
           <label class="field-label" for="emb-provider">凭据来源</label>
           <select id="emb-provider" bind:value={config.embedding.provider_id}>
             <option value="">无凭据</option>
-            {#each providers.filter((p) => p.profile.protocol !== "chatgpt") as p}
+            {#each providers.filter((p) => providerPluginFor(p.profile.protocol)?.embeddingCredentials) as p}
               <option value={p.profile.id}>{p.profile.name}</option>
             {/each}
           </select>

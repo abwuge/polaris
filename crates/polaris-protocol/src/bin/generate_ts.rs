@@ -7,8 +7,8 @@ use polaris_core::{
     RoleSettings, RoleStatus, TaskId, TaskState, TaskStatus, ToolCall,
 };
 use polaris_protocol::{
-    AlertKind, ClientKind, Command, Frame, ProgressView, ProviderListItem, ServerEvent, TaskRow,
-    PROTOCOL_VERSION,
+    AlertKind, ClientKind, Command, Frame, PendingAccountLogin, ProgressView, ProviderListItem,
+    ServerEvent, TaskRow, PROTOCOL_VERSION,
 };
 use ts_rs::{Config, TS};
 
@@ -51,6 +51,7 @@ fn main() -> anyhow::Result<()> {
     export::<Frame<Command>>(&cfg)?;
     export::<Frame<ServerEvent>>(&cfg)?;
     export::<ProgressView>(&cfg)?;
+    export::<PendingAccountLogin>(&cfg)?;
     export::<ProviderListItem>(&cfg)?;
     export_all::<ServerEvent>(&cfg)?;
     export::<TaskRow>(&cfg)?;

@@ -1,6 +1,5 @@
 <script lang="ts">
   import {
-    Plus,
     Check,
     Sparkles,
     Cpu,
@@ -19,10 +18,8 @@
   } from "@lucide/svelte";
   import type { Session, SettingsTab } from "../lib/session.svelte";
   import type { AppSettings } from "../lib/protocol/generated";
-  import { protocolLabel } from "../lib/i18n";
+  import { protocolLabel, providerPlugins, providerPluginFor } from "../lib/provider-plugin";
   import PrimaryModel from "./PrimaryModel.svelte";
-  import ChatGptConnection from "./ChatGptConnection.svelte";
-  import ApiProviderEditor from "./ApiProviderEditor.svelte";
   import RoleBinding from "./RoleBinding.svelte";
   import MemorySettings from "./MemorySettings.svelte";
   import ConnectionSettings from "./ConnectionSettings.svelte";
@@ -35,7 +32,7 @@
   let draft = $state<AppSettings | null>(null);
   let draftProfileId = $state("");
   let selected = $state("");
-  let editing = $state(false);
+  let editorPluginId = $state("");
   let busy = $state(false);
 
   const tab = $derived(session.settingsTab);
@@ -46,6 +43,12 @@
   const item = $derived(
     session.providers.find((p) => p.profile.id === selected) ?? null,
   );
+
+  const enabledPlugins = $derived(providerPlugins.filter((plugin) =>
+    session.enabledProtocols.some((protocol) => Object.hasOwn(plugin.protocols, protocol)),
+  ));
+  const editorPlugin = $derived(enabledPlugins.find((plugin) => plugin.id === editorPluginId));
+  const PendingLogin = $derived(providerPluginFor(session.pendingLogin?.protocol ?? "")?.Pending);
 
   $effect(() => {
     const profileId = session.connectionProfileId;
@@ -66,7 +69,8 @@
 
   function choose(id: string): void {
     selected = id;
-    editing = true;
+    const provider = session.providers.find((entry) => entry.profile.id === id);
+    editorPluginId = provider ? providerPluginFor(provider.profile.protocol)?.id ?? "" : "";
   }
 
   async function save(): Promise<void> {
@@ -103,10 +107,10 @@
     if (ok) {
       if (!revocationConfirmed) {
         session.notice =
-          "账号已移除；远程撤销未确认，可在 ChatGPT 设置中断开 Polaris。";
+          "账号已移除；远程撤销未确认，请在账号服务的设置中断开 Polaris。";
       }
       selected = "";
-      editing = false;
+      editorPluginId = "";
       draft = structuredClone($state.snapshot(session.settings));
     }
     busy = false;
@@ -242,22 +246,17 @@
               </div>
 
               <div class="setup-actions">
-                <ChatGptConnection {session} mode="connect" />
-                {#if session.enabledProtocols.some((protocol) => protocol !== "chatgpt")}
-                <button
-                  type="button"
-                  onclick={() => {
+                {#each enabledPlugins as plugin (plugin.id)}
+                  <plugin.Setup {session} mode="connect" create={() => {
                     selected = "";
-                    editing = true;
-                  }}
-                >
-                  <Plus size={15} />
-                  <span>添加 API 配置</span>
-                </button>
-                {/if}
+                    editorPluginId = plugin.id;
+                  }} />
+                {/each}
               </div>
 
-              <ChatGptConnection {session} mode="pending" />
+              {#if PendingLogin}
+                <PendingLogin {session} mode="pending" />
+              {/if}
 
               <div class="provider-list">
                 {#each session.providers as p (p.profile.id)}
@@ -312,27 +311,19 @@
                   </div>
                 {:else}
                   <div class="empty-providers">
-                    尚未配置任何模型提供方，点击上方按钮接入 ChatGPT 或 API。
+                    尚未配置模型连接。
                   </div>
                 {/each}
               </div>
 
             </section>
 
-            {#if editing}
-              {#if item?.profile.protocol === "chatgpt"}
-                <ChatGptConnection {session} {item} mode="edit" />
-              {:else}
-                {#key selected}
-                  <ApiProviderEditor
-                    {session}
-                    {item}
-                    onSaved={(id) => {
-                      selected = id;
-                    }}
-                  />
-                {/key}
-              {/if}
+            {#if editorPlugin}
+              {#key `${editorPlugin.id}:${selected}`}
+                <editorPlugin.Editor {session} {item} mode="edit" onSaved={(id) => {
+                  selected = id;
+                }} />
+              {/key}
             {/if}
             {#if draft}
               <details class="surface-card settings-card disclosure">

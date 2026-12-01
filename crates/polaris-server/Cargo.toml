@@ -14,9 +14,10 @@ path = "src/main.rs"
 default = ["api", "chatgpt", "p2p"]
 api = ["dep:polaris-model-plugins", "polaris-model-plugins/api"]
 chatgpt = ["dep:polaris-model-plugins", "polaris-model-plugins/chatgpt"]
-p2p = ["dep:webrtc", "dep:tokio-tungstenite", "dep:rustls"]
+p2p = ["dep:polaris-p2p"]
 
 [dependencies]
+polaris-p2p = { path = "../polaris-p2p", optional = true, features = ["transport"] }
 polaris-model-plugins = { path = "../polaris-model-plugins", optional = true, default-features = false }
 polaris-core = { path = "../polaris-core" }
 polaris-protocol = { path = "../polaris-protocol" }
@@ -41,9 +42,6 @@ rand = "0.8"
 hex = "0.4"
 dirs = "5"
 fs2 = "0.4"
-rustls = { optional = true, version = "0.23", default-features = false, features = ["ring"] }
-tokio-tungstenite = { optional = true, version = "0.24", features = ["connect", "rustls-tls-webpki-roots"] }
-webrtc = { version = "0.8", optional = true }
 
 [dev-dependencies]
 async-trait.workspace = true

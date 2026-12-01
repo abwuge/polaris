@@ -6,7 +6,6 @@ export {
   memoryStatusLabel,
   memoryKindLabel,
   jobStatusLabel,
-  protocolLabel,
   interventionLabel,
   roleLabel,
   memoryStatuses,

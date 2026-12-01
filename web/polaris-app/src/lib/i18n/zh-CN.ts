@@ -86,23 +86,6 @@ export function connectionDetailLabel(detail: string): string {
   return labels[detail] ?? detail;
 }
 
-export function protocolLabel(protocol: string): string {
-  return (
-    (
-      {
-        chatgpt: "ChatGPT",
-        anthropic: "Anthropic",
-        openai: "OpenAI Responses",
-        openai_cc: "OpenAI Chat Completions",
-        gemini: "Gemini",
-        ollama: "Ollama",
-        xai: "xAI",
-        deepseek: "DeepSeek",
-      } as Record<string, string>
-    )[protocol] ?? protocol
-  );
-}
-
 export function interventionLabel(level: string): string {
   return (
     (

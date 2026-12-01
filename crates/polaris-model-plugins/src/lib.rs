@@ -17,7 +17,9 @@ use std::{path::PathBuf, sync::Arc};
 pub fn providers(_home: PathBuf) -> Vec<Arc<dyn ModelProvider>> {
     vec![
         #[cfg(feature = "api")]
-        Arc::new(genai_client::ApiProvider),
+        Arc::new(genai_client::ApiProvider {
+            credentials: _home.join("credentials"),
+        }),
         #[cfg(feature = "chatgpt")]
         Arc::new(chatgpt::ChatGptProvider(chatgpt::ChatGptAuth::new(_home))),
     ]

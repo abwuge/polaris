@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use polaris_protocol::ServerEvent;
+use polaris_protocol::{PendingAccountLogin, ServerEvent};
 use polaris_runtime::Store;
 use tokio::sync::broadcast;
 
@@ -10,7 +10,7 @@ use crate::runtime_pool::RuntimePool;
 
 pub struct PendingLogin {
     pub id: uuid::Uuid,
-    pub url: String,
+    pub connection: PendingAccountLogin,
     pub task: tokio::task::JoinHandle<()>,
 }
 

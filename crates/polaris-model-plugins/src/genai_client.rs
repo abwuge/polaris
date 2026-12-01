@@ -6,6 +6,8 @@
 //! OpenAI-compatible Chat Completions gateways, self-hosted Ollama, vLLM,
 //! llama.cpp, OpenRouter, etc. just work.
 
+use std::path::PathBuf;
+
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use genai::adapter::AdapterKind;
@@ -14,7 +16,7 @@ use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::Client;
 use genai::{ModelIden, ServiceTarget};
 
-use polaris_runtime::settings::{load_api_key, ProviderProfile};
+use polaris_runtime::settings::{load_api_key, read_credential, write_credential, ProviderProfile};
 
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUsage};
 
@@ -291,7 +293,22 @@ fn provider_error(error: genai::Error) -> LlmError {
     LlmError::Provider(message)
 }
 
-pub struct ApiProvider;
+pub(crate) struct ApiProvider {
+    pub credentials: PathBuf,
+}
+
+impl ApiProvider {
+    fn key(&self, profile: &ProviderProfile) -> anyhow::Result<Option<String>> {
+        read_credential(&self.credentials, &profile.id).map_err(anyhow::Error::msg)
+    }
+
+    fn configured_client(&self, profile: &ProviderProfile) -> anyhow::Result<GenaiClient> {
+        Ok(GenaiClient::from_profile_with_key(
+            profile,
+            self.key(profile)?.unwrap_or_default(),
+        )?)
+    }
+}
 
 #[async_trait]
 impl polaris_runtime::llm::models::ModelProvider for ApiProvider {
@@ -311,7 +328,15 @@ impl polaris_runtime::llm::models::ModelProvider for ApiProvider {
         &self,
         profile: &ProviderProfile,
     ) -> anyhow::Result<std::sync::Arc<dyn LlmClient>> {
-        Ok(std::sync::Arc::new(GenaiClient::from_profile(profile)?))
+        Ok(std::sync::Arc::new(self.configured_client(profile)?))
+    }
+
+    fn has_api_key(&self, profile: &ProviderProfile) -> anyhow::Result<bool> {
+        Ok(self.key(profile)?.is_some())
+    }
+
+    fn set_api_key(&self, profile: &ProviderProfile, key: &str) -> anyhow::Result<()> {
+        write_credential(&self.credentials, &profile.id, key).map_err(anyhow::Error::msg)
     }
 
     fn cost_description(&self, profile: &ProviderProfile) -> &'static str {
@@ -326,7 +351,7 @@ impl polaris_runtime::llm::models::ModelProvider for ApiProvider {
         &self,
         profile: &ProviderProfile,
     ) -> anyhow::Result<Vec<polaris_core::ModelOption>> {
-        let client = GenaiClient::from_profile(profile)?;
+        let client = self.configured_client(profile)?;
         let adapter = adapter_for(&profile.protocol)?;
         let target = client
             .inner

@@ -1,3 +1,4 @@
+import type { PendingAccountLogin } from "./protocol/generated";
 import { PolarisClient } from "./protocol/client";
 import { readProfiles, type ConnectionProfile } from "./profile";
 import { connectionDetailLabel, taskStatusLabel } from "./i18n";
@@ -70,8 +71,7 @@ export class Session {
   });
   taskMemory = $state(true);
   memory = $state<MemorySnapshot | null>(null);
-  loginPending = $state(false);
-  loginUrl = $state("");
+  pendingLogin = $state<PendingAccountLogin | null>(null);
   client: PolarisClient | null = null;
   #generation = 0;
   #catalogRevision = 0;
@@ -108,6 +108,7 @@ export class Session {
     this.providers = [];
     this.modelCatalogs = {};
     this.enabledProtocols = [];
+    this.pendingLogin = null;
     this.tasks = [];
     this.clearTask();
     this.memory = null;
@@ -341,8 +342,7 @@ export class Session {
         provider_id: providerId,
       });
       if (result.type === "account_login_started") {
-        this.loginPending = true;
-        this.loginUrl = result.url;
+        this.pendingLogin = { protocol, url: result.url };
         openExternal(result.url);
       }
     });
@@ -350,8 +350,7 @@ export class Session {
   async cancelLogin(): Promise<void> {
     await this.perform(async () => {
       await this.request({ type: "cancel_account_login" });
-      this.loginPending = false;
-      this.loginUrl = "";
+      this.pendingLogin = null;
     });
   }
   handle(event: ServerEvent): void {
@@ -381,8 +380,7 @@ export class Session {
           }
         }
         this.enabledProtocols = event.protocols;
-        this.loginPending = Boolean(event.pending_login_url);
-        this.loginUrl = event.pending_login_url ?? "";
+        this.pendingLogin = event.pending_login;
         break;
       case "settings":
         this.settings = event.settings;
@@ -466,18 +464,12 @@ export class Session {
           );
         break;
       case "account_login_finished":
-        this.loginPending = false;
-        this.loginUrl = "";
+        this.pendingLogin = null;
         if (event.error) this.fail(event.error);
         else if (event.provider_id) {
           delete this.modelCatalogs[event.provider_id];
           this.send({ type: "list_providers" });
         }
-        break;
-      case "account_signed_out":
-        this.notice = event.revocation_confirmed
-          ? "已退出 ChatGPT"
-          : "已在本机退出；远程撤销未确认，可在 ChatGPT 设置中断开 Polaris。";
         break;
       case "alert":
         if (event.kind === "task_completed") {

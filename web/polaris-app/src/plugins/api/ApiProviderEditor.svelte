@@ -3,9 +3,9 @@
   import type {
     ProviderListItem,
     ProviderProfile,
-    } from "../lib/protocol/generated";
-  import { protocolLabel } from "../lib/i18n";
-  import type { Session } from "../lib/session.svelte";
+    } from "../../lib/protocol/generated";
+  import { apiProtocols } from "./protocols";
+  import type { Session } from "../../lib/session.svelte";
 
   let {
     session,
@@ -19,7 +19,7 @@
 
   let name = $state("API");
   let endpoint = $state("https://api.openai.com/v1");
-  let protocol = $state<string>("openai");
+  let protocol = $state(Object.keys(apiProtocols)[0]);
   let key = $state("");
   let busy = $state(false);
   let initialized = false;
@@ -30,20 +30,16 @@
         name = item.profile.name;
         endpoint = item.profile.endpoint;
         protocol = item.profile.protocol;
+      } else if (protocols.length) {
+        protocol = protocols[0];
       }
       initialized = true;
     }
   });
 
-  const protocols: string[] = [
-    "openai",
-    "openai_cc",
-    "anthropic",
-    "gemini",
-    "ollama",
-    "xai",
-    "deepseek",
-  ];
+  const protocols = $derived(
+    Object.keys(apiProtocols).filter((name) => session.enabledProtocols.includes(name)),
+  );
 
   async function save(): Promise<void> {
     busy = true;
@@ -137,7 +133,7 @@
           <label class="field-label" for="api-protocol">接口协议</label>
           <select id="api-protocol" bind:value={protocol}>
             {#each protocols as p}
-              <option value={p}>{protocolLabel(p)}</option>
+              <option value={p}>{apiProtocols[p]}</option>
             {/each}
           </select>
         </div>

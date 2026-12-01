@@ -25,7 +25,9 @@ cargo build --release --locked --bin polaris-ui --bin polaris-server --bin polar
 open -n target/release/Polaris.app
 ```
 
-`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.15，客户端与服务端一起更新。
+`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.16，客户端与服务端一起更新。
+
+模型接入的后端实现位于 `crates/polaris-model-plugins`，P2P 信令与服务端传输位于 `crates/polaris-p2p`。Web 插件位于 `web/polaris-app/src/plugins`，由各自的 `provider.ts` 或 `transport.ts` 提供界面或连接实现。服务端的 `api`、`chatgpt`、`p2p` 可分别启用。
 
 设置无法读取时，在设置中选择“恢复默认设置”，重新设置模型偏好、任务限额和记忆策略；已有 API 配置、凭据、任务和记忆数据保留。
 

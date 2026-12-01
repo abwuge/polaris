@@ -26,7 +26,7 @@ use polaris_server::runtime_pool::RuntimePool;
 use polaris_server::ws::handle_ws;
 
 #[cfg(feature = "p2p")]
-mod p2p;
+use polaris_p2p::transport as p2p;
 
 #[derive(Parser, Debug)]
 #[command(name = "polaris-server", about = "Polaris runtime server")]
@@ -187,10 +187,18 @@ async fn main() -> Result<()> {
 
     #[cfg(feature = "p2p")]
     if let Some(p2p_url) = p2p_url.clone() {
+        let connection_state = state.clone();
         tokio::spawn(p2p::run_server_registration(
             p2p_url,
             token.clone(),
-            state.clone(),
+            Arc::new(move |incoming, outgoing| {
+                Box::pin(polaris_server::ws::handle_text_connection(
+                    incoming,
+                    outgoing,
+                    connection_state.clone(),
+                    "webrtc",
+                ))
+            }),
         ));
     }
 
@@ -321,6 +329,7 @@ fn restart_command(home: &Path, args: &Args) -> Result<()> {
         }
     }
 
+    #[cfg(feature = "p2p")]
     let previous_p2p = previous.as_ref().and_then(|info| info.p2p_url.clone());
     let bind = previous
         .map(|info| format!("{}:{}", info.bound_ip, info.port))

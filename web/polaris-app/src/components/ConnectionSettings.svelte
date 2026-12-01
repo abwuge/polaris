@@ -44,7 +44,7 @@
   <div class="card-head">
     <h2>已保存的工作环境</h2>
     <p class="field-hint">
-      桌面端自动发现并连接本机服务；网页端可通过 WebSocket 或 P2P 信令连接远程主机。
+      桌面端自动发现并连接本机服务；网页端可填写远程服务的连接地址。
     </p>
   </div>
 
@@ -157,7 +157,7 @@
           required
           class="mono-input"
           bind:value={url}
-          placeholder="127.0.0.1:8787 或 wss://example.com/p2p"
+          placeholder="127.0.0.1:8787"
         />
       </div>
 
