@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use polaris_core::*;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{broadcast, Mutex};
 
 use crate::executor::{DelegatedTask, Executor};
 
@@ -249,7 +249,11 @@ impl Orchestrator {
                 )
                 .await?;
         }
-        let result = run.node(root, self.config.workspace.clone()).await;
+        let mut chat_ready = self.store.chat_ready.subscribe();
+        let result = tokio::select! {
+            result = run.node(root, self.config.workspace.clone()) => result,
+            error = run.listen_for_chat(&mut chat_ready) => Err(error),
+        };
         let status = match &result {
             Ok(_) => TaskStatus::Succeeded,
             Err(OrchestratorError::Cancelled) => TaskStatus::Aborted,
@@ -535,6 +539,20 @@ impl RunContext {
             }
         }
     }
+    async fn listen_for_chat(&self, ready: &mut broadcast::Receiver<TaskId>) -> OrchestratorError {
+        loop {
+            match ready.recv().await {
+                Ok(task) if task == self.task => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Ok(_) => continue,
+                Err(broadcast::error::RecvError::Closed) => unreachable!("runner owns the sender"),
+            }
+            if let Err(error) = self.process_chat().await {
+                return error;
+            }
+        }
+    }
+
     async fn process_chat(&self) -> Result<()> {
         let _guard = self.chat_lock.lock().await;
         for node in self.runner.store.agents(self.task).await? {

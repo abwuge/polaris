@@ -704,3 +704,76 @@ async fn user_guidance_arriving_during_acceptance_is_applied_before_delivery() {
         .iter()
         .any(|m| m.content.contains("Please write corrected")));
 }
+
+#[tokio::test]
+async fn chat_replies_while_a_shell_command_is_still_running() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        json!({
+            "step": "run",
+            "command": "touch started; while [ ! -f resume ]; do sleep 0.05; done",
+            "intent": "wait until the test releases the command"
+        }),
+        done(),
+    ]);
+    let (runner, store) = setup(
+        &work,
+        &db,
+        root.clone(),
+        root.clone(),
+        root.clone(),
+        Arc::new(Quality),
+    )
+    .await;
+    let id = runner
+        .prepare("Run the command".into(), dod(&[]))
+        .await
+        .unwrap();
+    let background = tokio::spawn(async move { runner.run_prepared(id).await });
+    let started = work.path().join("started");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let message = store
+        .send_user_message(
+            id,
+            uuid::Uuid::new_v4(),
+            "Continue with the verified inputs".into(),
+            vec![],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !store
+            .chat_messages(id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.reply_to == Some(message.id))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("chat must reply before the command is released");
+
+    std::fs::write(work.path().join("resume"), "").unwrap();
+    assert_eq!(
+        background.await.unwrap().unwrap().status,
+        TaskStatus::Succeeded
+    );
+    let calls = root.calls.lock().unwrap();
+    assert!(calls.last().unwrap().messages.iter().any(|message| {
+        message
+            .content
+            .contains("Continue with the verified inputs")
+    }));
+}

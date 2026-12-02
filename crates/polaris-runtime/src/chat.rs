@@ -62,6 +62,9 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
+        if !message.deliveries.is_empty() {
+            let _ = self.chat_ready.send(message.task_id);
+        }
         Ok(message)
     }
 

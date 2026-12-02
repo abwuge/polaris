@@ -14,6 +14,7 @@ use polaris_core::{
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Pool, Row, Sqlite};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +42,7 @@ pub struct Store {
     pub(crate) pool: Pool<Sqlite>,
     pub(crate) credentials_dir: PathBuf,
     pub(crate) secret_cache: Arc<Mutex<SecretCache>>,
+    pub(crate) chat_ready: broadcast::Sender<TaskId>,
 }
 
 impl Store {
@@ -67,6 +69,7 @@ impl Store {
             pool,
             credentials_dir,
             secret_cache: Arc::new(Mutex::new(SecretCache::default())),
+            chat_ready: broadcast::channel(64).0,
         };
         store.initialize_schema().await?;
         store.initialize_chat_schema().await?;
