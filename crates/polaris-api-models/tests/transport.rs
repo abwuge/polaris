@@ -414,6 +414,14 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
                 {"role":"user","content":"another step"}
             ])
         );
+        ws_event(
+            &mut ws,
+            json!({
+                "type":"response.output_item.done",
+                "item":{"id":"msg_transient","type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":"ok","annotations":[]}]}
+            }),
+        ).await;
         ws_complete(&mut ws, "resp_rebuilt").await;
         ws.close(None).await.unwrap();
 
@@ -421,8 +429,11 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
         let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
         let reconnected = ws_request(&mut ws).await;
         assert!(reconnected.get("previous_response_id").is_none());
-        assert_eq!(reconnected["input"].as_array().unwrap().len(), 4);
-        assert_eq!(reconnected["input"][3]["content"], "after disconnect");
+        assert_eq!(reconnected["input"].as_array().unwrap().len(), 5);
+        assert_eq!(reconnected["input"][3]["role"], "assistant");
+        assert_eq!(reconnected["input"][3]["content"][0]["text"], "ok");
+        assert!(reconnected["input"][3].get("id").is_none());
+        assert_eq!(reconnected["input"][4]["content"], "after disconnect");
         ws_complete(&mut ws, "resp_reconnected").await;
     });
 
