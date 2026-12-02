@@ -151,7 +151,7 @@ async fn reflection_defaults_have_no_fabricated_token_limits_or_character_trunca
 }
 #[tokio::test]
 async fn reflection_reads_only_unprocessed_evidence_and_reports_usage() {
-    let (_tmp, m, task) = setup().await;
+    let (workspace, m, task) = setup().await;
     #[derive(Default)]
     struct ReflectionCapture(Mutex<Vec<LlmRequest>>);
 
@@ -171,6 +171,11 @@ async fn reflection_reads_only_unprocessed_evidence_and_reports_usage() {
         }
     }
 
+    let mut existing = record(workspace.path().to_str().unwrap(), String::new());
+    existing.source_ids.clear();
+    existing.content = format!("{}preserve the complete existing memory", "text ".repeat(1000));
+    let existing = m.store.memory_commit(existing, 0, "user", "fixture").await.unwrap().after;
+
     let client = Arc::new(ReflectionCapture::default());
     for evidence in ["first observation", "follow-up observation"] {
         m.store.memory_evidence(task, "tool_observation", evidence).await.unwrap();
@@ -186,6 +191,7 @@ async fn reflection_reads_only_unprocessed_evidence_and_reports_usage() {
     let first: serde_json::Value = serde_json::from_str(&captured[0].messages[0].content).unwrap();
     let second: serde_json::Value = serde_json::from_str(&captured[1].messages[0].content).unwrap();
     assert_eq!(first["evidence"][0]["content"], "first observation");
+    assert_eq!(first["existing"][0]["content"], existing.content);
     assert_eq!(second["evidence"].as_array().unwrap().len(), 1);
     assert_eq!(second["evidence"][0]["content"], "follow-up observation");
 }

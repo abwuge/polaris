@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 const EVIDENCE_BATCH_SIZE: i64 = 32;
 const EVIDENCE_EXCERPT_CHARS: usize = 2000;
+const EXISTING_MEMORY_BYTES: usize = 64_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -283,15 +284,21 @@ impl MemoryService {
         let project = scope(&workspace);
         let records = self.store.memory_records(Some(&project)).await?;
         let mut existing = reflection_candidates(&goal, &evidence, records);
+        let mut remaining = EXISTING_MEMORY_BYTES;
+        existing.retain(|record| {
+            if let Some(budget) = remaining.checked_sub(record.content.len()) {
+                remaining = budget;
+                true
+            } else {
+                false
+            }
+        });
         existing.truncate(8);
         for entry in &mut evidence {
             if entry.content.chars().count() > EVIDENCE_EXCERPT_CHARS {
                 entry.content = context_excerpt(&entry.content, EVIDENCE_EXCERPT_CHARS);
                 entry.truncated = true;
             }
-        }
-        for record in &mut existing {
-            record.content = context_excerpt(&record.content, EVIDENCE_EXCERPT_CHARS);
         }
         Ok(Some(ReflectionBatch {
             through,
