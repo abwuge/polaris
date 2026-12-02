@@ -336,7 +336,13 @@
             </label>
           </div>
 
-          <MemoryGraph {records} {matches} {selectedId} onSelect={pick} />
+          <MemoryGraph
+            {records}
+            usages={snapshot?.usages ?? []}
+            {matches}
+            {selectedId}
+            onSelect={pick}
+          />
         </aside>
 
         {#if draft}
