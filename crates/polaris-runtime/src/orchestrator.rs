@@ -1,5 +1,5 @@
 //! Dynamic command tree and independent delivery checks.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,7 +78,42 @@ pub struct Orchestrator {
     cancel: Arc<AtomicBool>,
     memory: Option<Arc<crate::memory::MemoryService>>,
     model_selection: Option<Arc<DeferredModels>>,
+    execution_sessions: Arc<ExecutionSessions>,
 }
+/// A bounded set of completed assistant sessions available for immediate follow-ups.
+#[derive(Default)]
+pub struct ExecutionSessions(Mutex<VecDeque<RetainedExecutor>>);
+
+struct RetainedExecutor {
+    task: TaskId,
+    binding: RoleClient,
+    executor: Executor,
+}
+
+impl ExecutionSessions {
+    pub async fn remove(&self, task: TaskId) {
+        self.0.lock().await.retain(|entry| entry.task != task);
+    }
+
+    async fn take(&self, task: TaskId, binding: &RoleClient) -> Option<Executor> {
+        let mut sessions = self.0.lock().await;
+        let position = sessions.iter().position(|entry| entry.task == task)?;
+        let entry = sessions.remove(position)?;
+        let same_client = Arc::ptr_eq(&entry.binding.client, &binding.client)
+            || binding.client.execution_identity().is_some_and(|identity| {
+                entry.binding.client.execution_identity() == Some(identity)
+            });
+        (same_client && entry.binding.model == binding.model).then_some(entry.executor)
+    }
+
+    async fn retain(&self, task: TaskId, binding: RoleClient, executor: Executor) {
+        let mut sessions = self.0.lock().await;
+        sessions.retain(|entry| entry.task != task);
+        sessions.push_front(RetainedExecutor { task, binding, executor });
+        sessions.truncate(8);
+    }
+}
+
 type DelegationModels = Vec<(ProviderProfile, Vec<ModelOption>)>;
 
 struct DeferredModels {
@@ -108,12 +143,18 @@ impl Orchestrator {
             cancel: Arc::new(AtomicBool::new(false)),
             memory: None,
             model_selection: None,
+            execution_sessions: Arc::new(ExecutionSessions::default()),
         }
     }
     pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryService>) -> Self {
         self.memory = Some(memory);
         self
     }
+    pub fn with_execution_sessions(mut self, sessions: Arc<ExecutionSessions>) -> Self {
+        self.execution_sessions = sessions;
+        self
+    }
+
     pub fn with_model_selection(
         mut self,
         models: Arc<Models>,

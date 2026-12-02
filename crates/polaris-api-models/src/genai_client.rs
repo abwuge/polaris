@@ -6,7 +6,11 @@
 //! OpenAI-compatible Chat Completions gateways, self-hosted Ollama, vLLM,
 //! llama.cpp, OpenRouter, etc. just work.
 
+use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
+use std::sync::LazyLock;
+
+static EXECUTION_IDENTITIES: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -23,6 +27,7 @@ use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUs
 pub struct GenaiClient {
     inner: Client,
     protocol: String,
+    execution_identity: u64,
     http: reqwest::Client,
     responses_session: Option<tokio::sync::Mutex<super::responses_ws::Session>>,
 }
@@ -53,6 +58,9 @@ impl GenaiClient {
         };
 
         let adapter = adapter_for(&profile.protocol)?;
+        let execution_identity = EXECUTION_IDENTITIES.hash_one((
+            &profile.id, &profile.protocol, &endpoint_owned, &key,
+        ));
 
         let resolver_owned_endpoint = endpoint_owned.clone();
         let resolver_key = key.clone();
@@ -83,6 +91,7 @@ impl GenaiClient {
         Ok(Self {
             inner: client,
             protocol: profile.protocol.clone(),
+            execution_identity,
             http: super::http_client(),
             responses_session: None,
         })
@@ -104,11 +113,16 @@ pub(crate) fn adapter_for(p: &str) -> Result<AdapterKind, LlmError> {
 
 #[async_trait]
 impl LlmClient for GenaiClient {
+    fn execution_identity(&self) -> Option<u64> {
+        (self.protocol == "openai").then_some(self.execution_identity)
+    }
+
     fn execution_session(&self) -> Option<std::sync::Arc<dyn LlmClient>> {
         (self.protocol == "openai").then(|| {
             std::sync::Arc::new(Self {
                 inner: self.inner.clone(),
                 protocol: self.protocol.clone(),
+                execution_identity: self.execution_identity,
                 http: self.http.clone(),
                 responses_session: Some(Default::default()),
             }) as std::sync::Arc<dyn LlmClient>

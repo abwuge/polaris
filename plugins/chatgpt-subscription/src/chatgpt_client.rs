@@ -1,18 +1,25 @@
 use super::{chatgpt::ChatGptAuth, LlmClient, LlmError, LlmRequest, LlmResponse};
 use async_trait::async_trait;
-use std::sync::Arc;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, LazyLock};
+
+static EXECUTION_IDENTITIES: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 pub struct ChatGptClient {
     auth: Arc<ChatGptAuth>,
     provider_id: String,
+    execution_identity: u64,
     http: reqwest::Client,
     responses_session: Option<tokio::sync::Mutex<polaris_api_models::responses_ws::Session>>,
 }
 impl ChatGptClient {
-    pub fn new(auth: Arc<ChatGptAuth>, provider_id: String) -> Self {
+    pub fn new(auth: Arc<ChatGptAuth>, provider_id: String, account_email: &str) -> Self {
+        let execution_identity =
+            EXECUTION_IDENTITIES.hash_one((Arc::as_ptr(&auth), &provider_id, account_email));
         Self {
             auth,
             provider_id,
+            execution_identity,
             http: polaris_api_models::http_client(),
             responses_session: None,
         }
@@ -20,10 +27,15 @@ impl ChatGptClient {
 }
 #[async_trait]
 impl LlmClient for ChatGptClient {
+    fn execution_identity(&self) -> Option<u64> {
+        Some(self.execution_identity)
+    }
+
     fn execution_session(&self) -> Option<Arc<dyn LlmClient>> {
         Some(Arc::new(Self {
             auth: self.auth.clone(),
             provider_id: self.provider_id.clone(),
+            execution_identity: self.execution_identity,
             http: self.http.clone(),
             responses_session: Some(Default::default()),
         }))

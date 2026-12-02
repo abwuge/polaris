@@ -50,27 +50,39 @@ impl RunContext {
             .as_ref()
             .filter(|_| node.parent_id.is_none());
         let goal = followup.map_or(&node.instruction, |(original, _)| original);
-        let client = binding
-            .client
-            .execution_session()
-            .unwrap_or_else(|| binding.client.clone());
-        let mut executor = Executor::new(
-            self.runner.scoped_client(self.task, node, client),
-            binding.model.clone(),
-            workspace.clone(),
-            goal.clone(),
-            node.dod.criteria.clone(),
-        )
-        .with_context(self.runner.config.context.clone(), binding.client.clone())
-        .with_agent(node.id);
-        if let Some((_, context)) = followup {
-            executor = executor.with_followup(context.clone());
-        }
-        if node.role != AgentRole::Executor {
-            executor = executor
-                .as_controller()
-                .with_delegation_models(self.delegation_models().await?);
-        }
+        let retained = if followup.is_some() {
+            self.runner.execution_sessions.take(self.task, &binding).await
+                .filter(|executor| executor.workspace() == workspace)
+        } else {
+            None
+        };
+        let mut executor = if let Some(mut executor) = retained {
+            executor.resume(self.runner.config.context.clone());
+            executor
+        } else {
+            let client = binding
+                .client
+                .execution_session()
+                .unwrap_or_else(|| binding.client.clone());
+            let mut executor = Executor::new(
+                self.runner.scoped_client(self.task, node, client),
+                binding.model.clone(),
+                workspace.clone(),
+                goal.clone(),
+                node.dod.criteria.clone(),
+            )
+            .with_context(self.runner.config.context.clone(), binding.client.clone())
+            .with_agent(node.id);
+            if let Some((_, context)) = followup {
+                executor = executor.with_followup(context.clone());
+            }
+            if node.role != AgentRole::Executor {
+                executor = executor
+                    .as_controller()
+                    .with_delegation_models(self.delegation_models().await?);
+            }
+            executor
+        };
         let mut telemetry = Telemetry::new(self.task, EventSeq::ZERO);
         let mut revisions = 0_u64;
         let mut dod = node.dod.clone();
@@ -167,7 +179,7 @@ impl RunContext {
                 node.status = AgentStatus::Waiting;
                 self.save_node(node).await?;
                 let result = if node.id == self.root {
-                    self.delegate_with_chat(node, &workspace, tasks, &executor, user_seq)
+                    self.delegate_with_chat(node, &workspace, tasks, &mut executor, user_seq)
                         .await?
                 } else {
                     self.delegate(node, &workspace, tasks).await?
@@ -281,6 +293,9 @@ impl RunContext {
                             .complete_task_after_chat(self.task, user_seq, node.id, &summary)
                             .await?
                     {
+                        if node.id == self.root {
+                            self.runner.execution_sessions.retain(self.task, binding, executor).await;
+                        }
                         return Ok(summary);
                     }
                     continue;
@@ -328,7 +343,7 @@ impl RunContext {
         parent: &AgentNode,
         workspace: &std::path::Path,
         tasks: Vec<DelegatedTask>,
-        executor: &Executor,
+        executor: &mut Executor,
         started_at_user_seq: u64,
     ) -> Result<String> {
         let mut ready = self.runner.store.chat_ready.subscribe();
@@ -377,7 +392,7 @@ impl RunContext {
     async fn reply_during_delegation(
         &self,
         parent: &AgentNode,
-        executor: &Executor,
+        executor: &mut Executor,
         message: &ChatMessage,
     ) -> Result<()> {
         let children: Vec<_> = self
@@ -422,9 +437,10 @@ impl RunContext {
             "user_message": { "id": message.id, "content": message.content },
             "children": statuses,
         });
+        let model = executor.model().clone();
         self.call(
             parent,
-            executor.model(),
+            &model,
             "回复等待期间的用户消息",
             async {
                 let result = executor.reply_during_delegation(context).await;

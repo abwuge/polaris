@@ -473,6 +473,16 @@ impl Store {
             .await?;
         Ok(e)
     }
+    pub async fn memory_task_evidence(&self, task: TaskId) -> Result<Vec<MemoryEvidence>> {
+        let bodies: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM memory_evidence WHERE task_id=? ORDER BY rowid DESC LIMIT 100",
+        )
+        .bind(task.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        bodies.into_iter().map(|body| Ok(serde_json::from_str(&body)?)).collect()
+    }
+
     pub(super) async fn memory_reflection_evidence(
         &self,
         task: TaskId,

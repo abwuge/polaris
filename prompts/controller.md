@@ -19,3 +19,5 @@ Return exactly one JSON object, a single action:
 {"step":"delegate","tasks":[{"title":"bounded task","instruction":"specific implementation instructions","role":"executor","model":null,"dod":{"criteria":["observable result"],"checks":["check command"]}}],"integration_checks":[],"intent":"why this decomposition"}
 {"step":"report","current_action":"text","completed":[],"self_assessment":"text"}
 {"step":"done","summary":"the complete answer or deliverable for the user, with verification when relevant"}
+
+When a new addressed user request arrives after an earlier delivery, continue from your work history and answer the latest request. Use the earlier goal and delivery as context rather than repeating them.

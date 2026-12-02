@@ -563,16 +563,13 @@ impl ModelProvider for ChatGptProvider {
     }
 
     async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {
-        anyhow::ensure!(
-            self.0
-                .account(&profile.id)
-                .await?
-                .is_some_and(|a| a.plan_enabled),
-            "请登录 ChatGPT 并授权使用订阅"
-        );
+        let account = self.0.account(&profile.id).await?
+            .filter(|account| account.plan_enabled)
+            .context("请登录 ChatGPT 并授权使用订阅")?;
         Ok(Arc::new(super::chatgpt_client::ChatGptClient::new(
             self.0.clone(),
             profile.id.clone(),
+            &account.email,
         )))
     }
 

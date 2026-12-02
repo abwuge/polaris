@@ -81,6 +81,7 @@ pub struct Executor {
     baseline: Option<crate::workspace::Snapshot>,
     /// History of (step, observation) pairs given back to the LLM.
     history: Vec<HistoryEntry>,
+    between_steps: Vec<(usize, Message)>,
     /// Latest correction / reminder injected from the Supervisor.
     pending_intervention: Option<String>,
     goal_text: String,
@@ -101,6 +102,7 @@ struct HistoryEntry {
     step: ExecutorStep,
     observation: String,
     truncated: bool,
+    delegation_announced: bool,
 }
 
 impl HistoryEntry {
@@ -132,6 +134,7 @@ impl Executor {
             workspace,
             baseline: None,
             history: Vec::new(),
+            between_steps: Vec::new(),
             pending_intervention: None,
             goal_text,
             followup: None,
@@ -153,6 +156,11 @@ impl Executor {
     pub(crate) fn with_followup(mut self, context: String) -> Self {
         self.followup = Some(context);
         self
+    }
+
+    pub(crate) fn resume(&mut self, context: polaris_core::ContextSettings) {
+        self.context = context;
+        self.baseline = None;
     }
 
     pub fn as_controller(mut self) -> Self {
@@ -207,8 +215,23 @@ impl Executor {
     }
     pub fn finish_delegation(&mut self, result: String) {
         if let Some(h) = self.history.last_mut() {
+            let announced = h.delegation_announced;
             h.observation = result;
+            if announced {
+                self.append_context(format!(
+                    "Delegation result for step {}:\n{}",
+                    self.archived_steps + self.history.len(),
+                    self.history.last().unwrap().observation,
+                ));
+            }
         }
+    }
+
+    fn append_context(&mut self, content: String) {
+        self.between_steps.push((
+            self.archived_steps + self.history.len(),
+            Message { role: Role::User, content },
+        ));
     }
 
     pub fn with_context(
@@ -303,6 +326,7 @@ impl Executor {
         // separately by the orchestrator; compaction changes only this prompt history.
         self.history.drain(..end);
         self.archived_steps += end;
+        self.between_steps.retain(|(after, _)| *after >= self.archived_steps);
         self.context_changed = true;
         Ok(true)
     }
@@ -336,24 +360,15 @@ impl Executor {
         {
             compacted_this_step = self.compact_history().await?;
         }
-        let mut format_retry: Option<String> = None;
+        if let Some(intervention) = self.pending_intervention.take() {
+            self.append_context(format!(
+                "## Supervisor intervention (act on this NOW)\n{intervention}"
+            ));
+        }
+        let mut retried_format = false;
         let step = loop {
             let response = loop {
-                let mut messages = self.build_messages();
-                if let Some(intervention) = &self.pending_intervention {
-                    messages.push(Message {
-                        role: Role::User,
-                        content: format!(
-                            "## Supervisor intervention (act on this NOW)\n{intervention}"
-                        ),
-                    });
-                }
-                if let Some(reminder) = &format_retry {
-                    messages.push(Message {
-                        role: Role::User,
-                        content: reminder.clone(),
-                    });
-                }
+                let messages = self.build_messages();
                 match self.client.complete(self.request(messages)).await {
                     Ok(response) => break response,
                     Err(LlmError::ContextLength) if self.context.enabled => {
@@ -370,19 +385,14 @@ impl Executor {
             };
             self.pending_usage.add(response.usage);
             match parse_step(&response.text) {
-                Ok(step) => {
-                    self.pending_intervention = None;
-                    break step;
-                }
-                Err(error) if format_retry.is_none() => {
-                    format_retry = Some(format!(
+                Ok(step) => break step,
+                Err(error) if !retried_format => {
+                    retried_format = true;
+                    self.append_context(format!(
                         "Your previous reply could not be parsed as a valid JSON step ({error}). Return ONLY one valid JSON object matching the step schema."
                     ));
                 }
-                Err(error) => {
-                    self.pending_intervention = None;
-                    return Err(ExecutorError::Parse(error, response.text));
-                }
+                Err(error) => return Err(ExecutorError::Parse(error, response.text)),
             }
         };
 
@@ -394,6 +404,7 @@ impl Executor {
             step,
             observation,
             truncated,
+            delegation_announced: false,
         });
         Ok(telemetry_line)
     }
@@ -415,17 +426,16 @@ impl Executor {
     }
 
     pub(crate) async fn reply_during_delegation(
-        &self,
+        &mut self,
         context: serde_json::Value,
     ) -> crate::roles::RoleResult<crate::chat::ChatReply> {
-        let mut messages = self.build_messages();
-        messages.push(Message {
-            role: Role::User,
-            content: context.to_string(),
-        });
+        if let Some(entry) = self.history.last_mut() {
+            entry.delegation_announced = true;
+        }
+        self.append_context(context.to_string());
         let response = self
             .client
-            .complete(self.request(messages))
+            .complete(self.request(self.build_messages()))
             .await
             .map_err(|error| crate::roles::RoleError::new(error.to_string()))?;
         crate::roles::parse_response(response)
@@ -511,21 +521,27 @@ impl Executor {
                 content: context.clone(),
             });
         }
-        messages.extend(
-            self.history
-                .iter()
-                .enumerate()
-                .map(|(index, entry)| Message {
-                    role: Role::User,
-                    content: format!(
-                        "step {}: {}\nobservation{}: {}",
-                        self.archived_steps + index + 1,
-                        entry.action_json(),
-                        if entry.truncated { " (truncated)" } else { "" },
-                        entry.observation
-                    ),
-                }),
-        );
+        let mut between = self.between_steps.iter().peekable();
+        for (index, entry) in self.history.iter().enumerate() {
+            let step = self.archived_steps + index + 1;
+            while let Some((_, message)) = between.next_if(|(after, _)| *after < step) {
+                messages.push(message.clone());
+            }
+            let observation = if entry.delegation_announced {
+                "子任务待执行"
+            } else {
+                &entry.observation
+            };
+            messages.push(Message {
+                role: Role::User,
+                content: format!(
+                    "step {step}: {}\nobservation{}: {observation}",
+                    entry.action_json(),
+                    if entry.truncated { " (truncated)" } else { "" },
+                ),
+            });
+        }
+        messages.extend(between.map(|(_, message)| message.clone()));
         messages
     }
 
@@ -944,6 +960,7 @@ mod tests {
                 },
                 observation: format!("{}末尾关键证据{i}", "结果".repeat(1000)),
                 truncated: false,
+                delegation_announced: false,
             });
         }
         executor.inject_intervention("保留用户补充".into());
@@ -1005,7 +1022,9 @@ mod tests {
         assert_eq!(executor.history.len(), 3);
         assert_eq!(executor.archived_steps, 0);
         assert!(executor.working_summary.is_empty());
-        assert!(executor.pending_intervention.is_some());
+        assert!(executor.build_messages().iter().any(|message| {
+            message.content.contains("Supervisor intervention")
+        }));
         assert_eq!(executor.take_usage().total(), 43);
     }
 
@@ -1071,6 +1090,7 @@ mod tests {
             },
             observation: "子任务冲突：工作副本：/tmp/polaris-worker-x".into(),
             truncated: false,
+            delegation_announced: false,
         };
         ex.step().await.unwrap();
         let compactions = remote.compactions.lock().unwrap();

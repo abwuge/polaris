@@ -94,6 +94,30 @@ impl LlmClient for Script {
         Ok(response(value))
     }
 }
+#[tokio::test]
+async fn assistant_followup_extends_the_previous_request() {
+    let workspace = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let script = Script::new(vec![done(), done()]);
+    let (runner, store) = setup(&workspace, &db, script.clone(), script.clone(),
+        script.clone(), Arc::new(Quality)).await;
+    let task = runner.prepare("Inspect the project".into(), DefinitionOfDone {
+        criteria: vec![],
+        checks: vec![],
+    }).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
+    store.send_user_message(task, uuid::Uuid::new_v4(), "Explain the next change".into(),
+        vec![], false, None).await.unwrap();
+    store.set_task_status(task, TaskStatus::Running).await.unwrap();
+    assert_eq!(runner.run_followup(task).await.unwrap().status, TaskStatus::Succeeded);
+
+    let calls = script.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].response_input().starts_with(&calls[0].response_input()));
+    assert_eq!(calls[1].prompt_cache_key, calls[0].prompt_cache_key);
+    assert!(calls[1].messages.iter().any(|item| item.content.contains("Explain the next change")));
+}
+
 struct Quality;
 #[async_trait]
 impl LlmClient for Quality {

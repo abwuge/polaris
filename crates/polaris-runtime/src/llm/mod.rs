@@ -199,6 +199,11 @@ impl TokenUsage {
 /// the lifetime of one executor without exposing it to the runtime.
 #[async_trait]
 pub trait LlmClient: Send + Sync {
+    /// Process-local identity of a binding, including the endpoint and credential.
+    fn execution_identity(&self) -> Option<u64> {
+        None
+    }
+
     fn execution_session(&self) -> Option<std::sync::Arc<dyn LlmClient>> {
         None
     }

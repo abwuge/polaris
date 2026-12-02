@@ -1025,6 +1025,7 @@ async fn task_runner(
     let model_updates = state.global_tx.clone();
     let orchestrator = Orchestrator::new(state.store.clone(), cfg)
         .with_memory(state.memory.clone())
+        .with_execution_sessions(state.pool.execution_sessions.clone())
         .with_model_selection(state.models.clone(), settings, primary, move |task_id| {
             let _ = model_updates.send(ServerEvent::TaskModelsChanged { task_id });
         });

@@ -94,14 +94,24 @@ impl Session {
                         self.connection = Some(connection);
                         return Ok(response);
                     }
-                    Err(ExchangeError::Reconnect) => continue,
+                    Err(ExchangeError::Reconnect) => {
+                        tracing::debug!("responses websocket reopening after transport interruption");
+                        continue;
+                    }
                     Err(ExchangeError::Inference(error)) => return Err(error),
                 }
             }
             self.http_only = true;
         }
 
-        responses::complete(http, endpoint, token, request).await
+        let response = responses::complete(http, endpoint, token, request).await?;
+        if self.http_only && response.usage.cached_input_tokens == Some(0) {
+            tracing::info!(
+                input_tokens = response.usage.input_tokens,
+                "responses cache miss over HTTP fallback"
+            );
+        }
+        Ok(response)
     }
 }
 
@@ -171,6 +181,19 @@ impl Connection {
             (!suffix.is_empty()).then_some((previous.id.as_str(), suffix))
         });
 
+        let request_shape = if continuation.is_some() {
+            "continuation"
+        } else if let Some(previous) = &self.previous {
+            if &previous.parameters != parameters {
+                "parameters_changed"
+            } else if previous.input == input {
+                "same_input"
+            } else {
+                "prefix_changed"
+            }
+        } else {
+            "no_previous_response"
+        };
         let mut body = parameters.clone();
         body["type"] = "response.create".into();
         if let Some((id, suffix)) = continuation {
@@ -225,6 +248,18 @@ impl Connection {
                     .as_str()
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned);
+                if response.usage.cached_input_tokens == Some(0) {
+                    let previous_items = self.previous.as_ref().map_or(0, |p| p.input.len());
+                    let shared_items = self.previous.as_ref().map_or(0, |p| {
+                        p.input.iter().zip(input).take_while(|(a, b)| a == b).count()
+                    });
+                    let sent_items = continuation.map_or(input.len(), |(_, suffix)| suffix.len());
+                    tracing::info!(
+                        request_shape, previous_items, shared_items, sent_items,
+                        input_tokens = response.usage.input_tokens,
+                        "responses websocket cache miss"
+                    );
+                }
                 return Ok((response, id));
             }
         }

@@ -15,7 +15,7 @@ mod workspace;
 
 pub use executor::{Executor, ExecutorStep};
 pub use orchestrator::{
-    CancelHandle, Orchestrator, OrchestratorConfig, ProgressSnapshot, RunReport,
+    CancelHandle, ExecutionSessions, Orchestrator, OrchestratorConfig, ProgressSnapshot, RunReport,
 };
 pub use qa::{QaOutcome, QualityGate};
 pub use settings::{AppSettings, ProviderProfile, RoleSettings};
