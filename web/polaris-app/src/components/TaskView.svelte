@@ -164,7 +164,7 @@
               workspace = path;
             }} />
             {#if session.settings?.memory.enabled}
-              <TaskMemoryToggle enabled={useMemory} disabled={busy}
+              <TaskMemoryToggle enabled={useMemory} disabled={busy} tooltipAlign="start"
                 ontoggle={(enabled) => { useMemory = enabled; }} />
             {/if}
           </div>
