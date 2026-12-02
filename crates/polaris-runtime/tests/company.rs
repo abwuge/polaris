@@ -717,6 +717,153 @@ async fn rephrased_delivery_does_not_rerun_an_unchanged_failed_check() {
     assert!(!work.path().join("test.txt").exists());
 }
 
+struct RepairingWorker {
+    script: Arc<Script>,
+    entered: Notify,
+    resume: Notify,
+}
+
+#[async_trait]
+impl LlmClient for RepairingWorker {
+    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+        let repairing = self.script.calls.lock().unwrap().len() == 1;
+        if repairing {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        self.script.complete(request).await
+    }
+}
+
+#[tokio::test]
+async fn assistant_replies_and_hands_off_guidance_while_a_child_is_blocked() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        delegate(vec![subtask(
+            "write result",
+            "executor",
+            "write result.txt",
+            &check_file("result.txt"),
+        )]),
+        done(),
+    ]);
+    let worker = Arc::new(RepairingWorker {
+        script: Script::new(vec![
+            done(),
+            json!({"step":"report","current_action":"repairing","completed":[],"self_assessment":"working"}),
+            edit("result.txt", "corrected"),
+            done(),
+        ]),
+        entered: Notify::new(),
+        resume: Notify::new(),
+    });
+    let (runner, store) = setup(
+        &work,
+        &db,
+        root.clone(),
+        worker.clone(),
+        root.clone(),
+        Arc::new(Quality),
+    )
+    .await;
+    let task = runner
+        .prepare("Write result".into(), dod(&[]))
+        .await
+        .unwrap();
+    let assistant = store.agents(task).await.unwrap()[0].id;
+    let run = tokio::spawn(async move { runner.run_prepared(task).await });
+    tokio::time::timeout(Duration::from_secs(5), worker.entered.notified())
+        .await
+        .unwrap();
+    let child = store
+        .agents(task)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|node| node.parent_id == Some(assistant))
+        .unwrap()
+        .id;
+    let guidance = "Write corrected as the file content";
+    root.actions.lock().unwrap().push_front(json!({
+        "reply": "The child check is blocked on the missing result. I passed on your correction.",
+        "handoffs": [{"recipients": [child], "content": guidance}],
+    }));
+
+    let message = store
+        .send_user_message(
+            task,
+            uuid::Uuid::new_v4(),
+            "Why is the check blocked? Ask the child to write corrected.".into(),
+            vec![assistant],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let history = store.chat_messages(task).await.unwrap();
+            if let Some(reply) = history
+                .iter()
+                .find(|entry| entry.kind == ChatKind::Reply && entry.reply_to == Some(message.id))
+            {
+                assert_eq!(reply.sender, ChatSender::Role(assistant));
+                let original = history.iter().find(|entry| entry.id == message.id).unwrap();
+                assert_eq!(original.deliveries[0].status, DeliveryStatus::Delivered);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!run.is_finished());
+    assert!(!work.path().join("result.txt").exists());
+
+    worker.resume.notify_one();
+    let report = run.await.unwrap().unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("result.txt")).unwrap(),
+        "corrected"
+    );
+    let messages = store.chat_messages(task).await.unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|entry| { entry.kind == ChatKind::Reply && entry.reply_to == Some(message.id) })
+            .count(),
+        1
+    );
+    let calls = root.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls
+        .iter()
+        .all(|call| call.prompt_cache_key == calls[0].prompt_cache_key));
+    let reply_context = calls[1]
+        .messages
+        .iter()
+        .find_map(|item| {
+            let item = serde_json::from_str::<Value>(&item.content).ok()?;
+            (item["type"] == "reply_during_delegation").then_some(item)
+        })
+        .unwrap();
+    assert_eq!(reply_context["children"][0]["id"], json!(child));
+    assert!(reply_context["children"][0]["latest_rejection"]
+        .as_str()
+        .unwrap()
+        .contains("退出码 1"));
+    assert!(calls[2]
+        .messages
+        .iter()
+        .any(|item| item.content.contains("I passed on your correction.")));
+    assert!(worker.script.calls.lock().unwrap()[2]
+        .messages
+        .iter()
+        .any(|item| item.content.contains(guidance)));
+}
+
 struct WaitingWorkers {
     entered: Arc<Barrier>,
 }

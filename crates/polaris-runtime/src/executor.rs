@@ -354,16 +354,7 @@ impl Executor {
                         content: reminder.clone(),
                     });
                 }
-                let request = LlmRequest {
-                    context_items: self.compacted_items.clone(),
-                    prompt_cache_key: Some(self.prompt_cache_key.clone()),
-                    model: self.model.clone(),
-                    system: Some(self.system.clone()),
-                    messages,
-                    temperature: None,
-                    max_tokens: None,
-                };
-                match self.client.complete(request).await {
+                match self.client.complete(self.request(messages)).await {
                     Ok(response) => break response,
                     Err(LlmError::ContextLength) if self.context.enabled => {
                         if self.model.is_gpt() && compacted_this_step {
@@ -405,6 +396,39 @@ impl Executor {
             truncated,
         });
         Ok(telemetry_line)
+    }
+
+    fn request(&self, messages: Vec<Message>) -> LlmRequest {
+        LlmRequest {
+            context_items: self.compacted_items.clone(),
+            prompt_cache_key: Some(self.prompt_cache_key.clone()),
+            model: self.model.clone(),
+            system: Some(self.system.clone()),
+            messages,
+            temperature: None,
+            max_tokens: None,
+        }
+    }
+
+    pub(crate) fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    pub(crate) async fn reply_during_delegation(
+        &self,
+        context: serde_json::Value,
+    ) -> crate::roles::RoleResult<crate::chat::ChatReply> {
+        let mut messages = self.build_messages();
+        messages.push(Message {
+            role: Role::User,
+            content: context.to_string(),
+        });
+        let response = self
+            .client
+            .complete(self.request(messages))
+            .await
+            .map_err(|error| crate::roles::RoleError::new(error.to_string()))?;
+        crate::roles::parse_response(response)
     }
 
     pub fn latest_chat(&self) -> Option<(polaris_core::ChatKind, String)> {

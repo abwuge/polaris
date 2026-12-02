@@ -165,7 +165,12 @@ impl RunContext {
                 executor.track_workspace().await?;
                 node.status = AgentStatus::Waiting;
                 self.save_node(node).await?;
-                let result = self.delegate(node, &workspace, tasks).await?;
+                let result = if node.id == self.root {
+                    self.delegate_with_chat(node, &workspace, tasks, &executor, user_seq)
+                        .await?
+                } else {
+                    self.delegate(node, &workspace, tasks).await?
+                };
                 node.status = AgentStatus::Running;
                 self.save_node(node).await?;
                 executor.finish_delegation(result);
@@ -312,6 +317,125 @@ impl RunContext {
                 executor.inject_intervention(outcome.reason);
             }
         }
+    }
+    async fn delegate_with_chat(
+        self: &Arc<Self>,
+        parent: &AgentNode,
+        workspace: &std::path::Path,
+        tasks: Vec<DelegatedTask>,
+        executor: &Executor,
+        started_at_user_seq: u64,
+    ) -> Result<String> {
+        let mut ready = self.runner.store.chat_ready.subscribe();
+        let delegation = self.delegate(parent, workspace, tasks);
+        tokio::pin!(delegation);
+        loop {
+            let pending = async {
+                loop {
+                    if let Some(message) = self
+                        .runner
+                        .store
+                        .pending_chat_after(self.task, parent.id, started_at_user_seq)
+                        .await?
+                    {
+                        return Ok::<_, OrchestratorError>(message);
+                    }
+                    loop {
+                        match ready.recv().await {
+                            Ok(task) if task == self.task => break,
+                            Err(broadcast::error::RecvError::Lagged(_)) => break,
+                            Ok(_) => continue,
+                            Err(broadcast::error::RecvError::Closed) => {
+                                unreachable!("runner owns the sender")
+                            }
+                        }
+                    }
+                }
+            };
+            let message = tokio::select! {
+                result = &mut delegation => return result,
+                message = pending => message?,
+            };
+            let reply = self.reply_during_delegation(parent, executor, &message);
+            tokio::pin!(reply);
+            tokio::select! {
+                result = &mut delegation => {
+                    let result = result?;
+                    reply.await?;
+                    return Ok(result);
+                }
+                result = &mut reply => result?,
+            }
+        }
+    }
+
+    async fn reply_during_delegation(
+        &self,
+        parent: &AgentNode,
+        executor: &Executor,
+        message: &ChatMessage,
+    ) -> Result<()> {
+        let children: Vec<_> = self
+            .runner
+            .store
+            .agents(self.task)
+            .await?
+            .into_iter()
+            .filter(|node| node.parent_id == Some(parent.id))
+            .collect();
+        let decisions = self.runner.store.list_decisions(self.task).await?;
+        let statuses: Vec<_> = children
+            .iter()
+            .map(|child| {
+                let last_check = decisions
+                    .iter()
+                    .rev()
+                    .find(|decision| {
+                        decision.agent_id == child.id && decision.applies_at > self.event_start
+                    })
+                    .map(|decision| decision.rationale.chars().take(2000).collect::<String>());
+                serde_json::json!({
+                    "id": child.id,
+                    "title": child.title,
+                    "status": child.status,
+                    "latest_rejection": last_check,
+                    "result": child.result.chars().take(1000).collect::<String>(),
+                })
+            })
+            .collect();
+        let active: Vec<_> = children
+            .into_iter()
+            .filter(|node| {
+                matches!(
+                    node.status,
+                    AgentStatus::Pending | AgentStatus::Running | AgentStatus::Waiting
+                )
+            })
+            .collect();
+        let context = serde_json::json!({
+            "type": "reply_during_delegation",
+            "user_message": { "id": message.id, "content": message.content },
+            "children": statuses,
+        });
+        self.call(
+            parent,
+            executor.model(),
+            "回复等待期间的用户消息",
+            async {
+                let result = executor.reply_during_delegation(context).await;
+                crate::chat::finish_chat_response(
+                    &self.runner.store,
+                    message,
+                    parent,
+                    &active,
+                    true,
+                    result,
+                )
+                .await
+            },
+        )
+        .await?;
+        Ok(())
     }
     async fn delegate(
         self: &Arc<Self>,

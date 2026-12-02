@@ -2,7 +2,7 @@
 
 use serde::de::DeserializeOwned;
 
-use crate::llm::{LlmClient, LlmRequest, Message, ModelId, Role, TokenUsage};
+use crate::llm::{LlmClient, LlmRequest, LlmResponse, Message, ModelId, Role, TokenUsage};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
@@ -60,6 +60,10 @@ pub(crate) async fn ask_messages<T: DeserializeOwned>(
         })
         .await
         .map_err(|e| RoleError::new(e.to_string()))?;
+    parse_response(response)
+}
+
+pub(crate) fn parse_response<T: DeserializeOwned>(response: LlmResponse) -> RoleResult<T> {
     // Some compatible gateways wrap JSON in a Markdown code block.
     let raw = response.text.trim();
     let raw = raw
