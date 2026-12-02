@@ -238,6 +238,18 @@
   );
 </script>
 
+{#snippet copyAction(id: string, text: string)}
+  <div class="msg-actions">
+    <button type="button" class="sm ghost" onclick={() => void copyText(id, text)}>
+      {#if copiedId === id}
+        <Check size={12} /> 已复制
+      {:else}
+        <Copy size={12} /> 复制
+      {/if}
+    </button>
+  </div>
+{/snippet}
+
 <section class="chat-studio" aria-label={title}>
   <header class="chat-top">
     <div class="chat-top-left">
@@ -347,6 +359,7 @@
         <article class="msg from-user">
           <div class="msg-header"><strong class="msg-sender">你</strong></div>
           <div class="msg-bubble"><p class="msg-text">{initialMessage}</p></div>
+          {@render copyAction("initial", initialMessage)}
         </article>
       {/if}
 
@@ -389,21 +402,6 @@
                 <span class="tool-card-chevron"><ChevronDown size={14} /></span>
               </summary>
               <div class="tool-card-body">
-                <div class="tool-card-actions">
-                  <button
-                    type="button"
-                    class="sm ghost"
-                    onclick={() => copyText(message.id, message.content)}
-                  >
-                    {#if copiedId === message.id}
-                      <Check size={12} />
-                      已复制
-                    {:else}
-                      <Copy size={12} />
-                      复制
-                    {/if}
-                  </button>
-                </div>
                 <pre>{message.content}</pre>
               </div>
             </details>
@@ -423,6 +421,8 @@
               {/if}
             </div>
           {/if}
+
+          {@render copyAction(message.id, message.content)}
 
           {#if message.deliveries.length > 0}
             <div class="msg-deliveries">
@@ -481,6 +481,7 @@
         <article class="msg">
           <div class="msg-header"><strong class="msg-sender">助理</strong></div>
           <div class="msg-bubble"><Markdown text={result} /></div>
+          {@render copyAction("result", result)}
         </article>
       {/if}
 
@@ -1036,10 +1037,9 @@
     padding: 8px 12px 12px;
   }
 
-  .tool-card-actions {
+  .msg-actions {
     display: flex;
-    justify-content: flex-end;
-    margin-bottom: 4px;
+    gap: 4px;
   }
 
   .tool-card-body pre {
