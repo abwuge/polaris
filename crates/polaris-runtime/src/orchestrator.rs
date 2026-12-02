@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use polaris_core::*;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, Mutex, OnceCell};
 
 use crate::executor::{DelegatedTask, Executor};
 
@@ -79,6 +79,8 @@ pub struct Orchestrator {
     memory: Option<Arc<crate::memory::MemoryService>>,
     model_selection: Option<Arc<DeferredModels>>,
 }
+type DelegationModels = Vec<(ProviderProfile, Vec<ModelOption>)>;
+
 struct DeferredModels {
     models: Arc<Models>,
     settings: AppSettings,
@@ -176,6 +178,7 @@ impl Orchestrator {
                 task_id: id,
                 parent_id: None,
                 role: AgentRole::Assistant,
+                model_binding: None,
                 title: "助理".into(),
                 instruction: goal.text,
                 dod: goal.dod,
@@ -238,6 +241,7 @@ impl Orchestrator {
             chat_lock: Mutex::new(()),
             qa_node: Mutex::new(None),
             role_clients: Mutex::new(HashMap::new()),
+            delegation_models: OnceCell::new(),
             last_qa: Mutex::new(None),
         });
         if !followup && run.memory_enabled().await {
@@ -319,6 +323,7 @@ struct RunContext {
     chat_lock: Mutex<()>,
     qa_node: Mutex<Option<AgentNode>>,
     role_clients: Mutex<HashMap<AgentRole, RoleClient>>,
+    delegation_models: OnceCell<DelegationModels>,
     last_qa: Mutex<Option<QaOutcome>>,
 }
 impl RunContext {
@@ -394,6 +399,61 @@ impl RunContext {
         Ok(binding)
     }
 
+    async fn delegation_models(&self) -> Result<&DelegationModels> {
+        self.delegation_models
+            .get_or_try_init(|| {
+                self.wait(async {
+                    match &self.runner.model_selection {
+                        Some(selection) => selection
+                            .models
+                            .delegation_models()
+                            .await
+                            .map_err(|e| RoleError::new(e.to_string()).into()),
+                        None => Ok(Vec::new()),
+                    }
+                })
+            })
+            .await
+    }
+
+    async fn delegated_binding(&self, role: AgentRole, model: &str) -> Result<Option<RoleSettings>> {
+        let Some(selection) = &self.runner.model_selection else {
+            return Ok(None);
+        };
+        let plan = ModelPlan::new(&selection.settings, &selection.primary);
+        let preferred = &plan.role(role).profile_id;
+        let profile = self
+            .delegation_models()
+            .await?
+            .iter()
+            .filter(|(_, options)| options.iter().any(|option| option.id == model))
+            .map(|(profile, _)| profile)
+            .min_by_key(|profile| (profile.id != *preferred, profile.id != selection.primary.id));
+        Ok(profile.map(|profile| RoleSettings {
+            profile_id: profile.id.clone(),
+            model_override: model.to_owned(),
+        }))
+    }
+
+    async fn node_binding(&self, node: &AgentNode) -> Result<RoleClient> {
+        let Some(binding) = &node.model_binding else {
+            return self.binding(node.role).await;
+        };
+        let selection = self
+            .runner
+            .model_selection
+            .as_ref()
+            .ok_or_else(|| RoleError::new("模型连接不可用"))?;
+        self.wait(async {
+            selection
+                .models
+                .binding(binding)
+                .await
+                .map_err(|e| RoleError::new(e.to_string()).into())
+        })
+        .await
+    }
+
     async fn memory_enabled(&self) -> bool {
         if let Some(m) = &self.runner.memory {
             m.enabled_for(self.task).await
@@ -454,6 +514,7 @@ impl RunContext {
     async fn role_event(
         &self,
         node: &AgentNode,
+        model: &ModelId,
         status: RoleStatus,
         summary: String,
         tokens: TokenUsage,
@@ -463,7 +524,7 @@ impl RunContext {
             EventKind::RoleActivity {
                 role: node.role,
                 status,
-                model: self.binding(node.role).await?.model.0,
+                model: model.0.clone(),
                 summary,
                 input_tokens: tokens.input_tokens,
                 output_tokens: tokens.output_tokens,
@@ -488,12 +549,14 @@ impl RunContext {
     async fn call<T: Serialize, F: Future<Output = RoleResult<T>>>(
         &self,
         node: &AgentNode,
+        model: &ModelId,
         work: &str,
         future: F,
     ) -> Result<T> {
         self.check_budget().await?;
         self.role_event(
             node,
+            model,
             RoleStatus::Running,
             work.into(),
             TokenUsage::default(),
@@ -517,7 +580,7 @@ impl RunContext {
                     .or_else(|| encoded.as_str())
                     .unwrap_or("调用完成")
                     .to_owned();
-                self.role_event(node, RoleStatus::Completed, summary.clone(), tokens)
+                self.role_event(node, model, RoleStatus::Completed, summary.clone(), tokens)
                     .await?;
                 if self.memory_enabled().await {
                     self.runner
@@ -530,6 +593,7 @@ impl RunContext {
             Err(e) => {
                 self.role_event(
                     node,
+                    model,
                     RoleStatus::Failed,
                     crate::memory::scrub(&e.to_string()),
                     tokens,
@@ -563,9 +627,10 @@ impl RunContext {
                 .await?
                 .is_some()
             {
-                let binding = self.binding(node.role).await?;
+                let binding = self.node_binding(&node).await?;
                 self.call(
                     &node,
+                    &binding.model,
                     "处理用户消息",
                     crate::chat::respond_pending(
                         &self.runner.store,
@@ -590,6 +655,7 @@ impl RunContext {
             task_id: self.task,
             parent_id: None,
             role: AgentRole::QualityGate,
+            model_binding: None,
             title: "独立质检".into(),
             instruction: "独立核对实际交付和检查结果".into(),
             dod: self.goal.dod.clone(),

@@ -66,6 +66,7 @@ pub struct DelegatedTask {
     pub title: String,
     pub instruction: String,
     pub role: polaris_core::AgentRole,
+    pub model: Option<String>,
     pub dod: polaris_core::DefinitionOfDone,
 }
 pub struct Executor {
@@ -155,6 +156,31 @@ impl Executor {
     pub fn as_controller(mut self) -> Self {
         self.system = include_str!("../../../prompts/controller.md").into();
         self.can_delegate = true;
+        self
+    }
+
+    pub(crate) fn with_delegation_models(
+        mut self,
+        models: &[(polaris_core::ProviderProfile, Vec<polaris_core::ModelOption>)],
+    ) -> Self {
+        let inventory: Vec<_> = models
+            .iter()
+            .map(|(profile, options)| {
+                let entries: Vec<_> = options
+                    .iter()
+                    .map(|option| {
+                        if option.name == option.id {
+                            serde_json::json!({"id": option.id})
+                        } else {
+                            serde_json::json!({"id": option.id, "name": option.name})
+                        }
+                    })
+                    .collect();
+                serde_json::json!({"connection": profile.name, "models": entries})
+            })
+            .collect();
+        self.system.push_str("\nAvailable delegation models (connection data): ");
+        self.system.push_str(&serde_json::Value::Array(inventory).to_string());
         self
     }
     pub(crate) async fn track_workspace(&mut self) -> std::io::Result<()> {
@@ -1004,6 +1030,7 @@ mod tests {
         ex.history[0] = HistoryEntry {
             step: ExecutorStep::Delegate {
                 tasks: vec![DelegatedTask {
+                    model: None,
                     title: "worker".into(),
                     instruction: "do work".into(),
                     role: polaris_core::AgentRole::Executor,

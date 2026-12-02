@@ -105,6 +105,33 @@ impl Models {
         }
         anyhow::bail!("请在设置中连接并选择主模型")
     }
+    pub(crate) async fn discover(&self) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {
+        let profiles = self.store.list_providers().await?;
+        let discovered = futures_util::future::join_all(profiles.into_iter().map(|profile| async {
+            let plugin = self.provider(&profile.protocol).ok()?;
+            if !plugin.ready(&profile).await.unwrap_or(false) {
+                return None;
+            }
+            let models = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                plugin.models(&profile),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+            Some((profile, models))
+        }))
+        .await;
+        Ok(discovered.into_iter().flatten().collect())
+    }
+
+    pub(crate) async fn delegation_models(&self) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {
+        let mut models = self.discover().await?;
+        models.retain(|(_, options)| !options.is_empty());
+        Ok(models)
+    }
+
     pub async fn role(&self, role: &RoleSettings, primary: &ProviderProfile) -> Result<RoleClient> {
         let provider = if role.profile_id.is_empty() {
             primary.clone()

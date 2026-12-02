@@ -130,6 +130,159 @@ async fn setup(
     );
     (runner, store)
 }
+struct ListedModels {
+    primary: Arc<Script>,
+    secondary: Arc<Script>,
+}
+
+#[async_trait]
+impl models::ModelProvider for ListedModels {
+    fn protocols(&self) -> Vec<&str> {
+        vec!["delegation-test"]
+    }
+
+    async fn client(&self, profile: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+        Ok(if profile.id == "primary" {
+            self.primary.clone()
+        } else {
+            self.secondary.clone()
+        })
+    }
+
+    async fn models(&self, profile: &ProviderProfile) -> anyhow::Result<Vec<ModelOption>> {
+        let entries = if profile.id == "primary" {
+            vec![("gpt-6.2-sol", "Sol"), ("gpt-6-luna", "Luna")]
+        } else {
+            vec![("provider/new-model-42", "Terra"), ("gpt-6.1-sol", "Sol 6.1")]
+        };
+        Ok(entries
+            .into_iter()
+            .map(|(id, name)| ModelOption {
+                id: id.into(),
+                name: name.into(),
+                capabilities: None,
+                cost_hint: None,
+            })
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn native_delegation_uses_discovered_models_per_child() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let tasks = [
+        ("luna", Some("gpt-6-luna")),
+        ("terra", Some("provider/new-model-42")),
+        ("unavailable", Some("unlisted-model")),
+        ("default", None),
+    ]
+    .into_iter()
+    .map(|(title, model)| {
+        json!({
+            "title": title,
+            "instruction": "Answer the assigned question",
+            "role": "executor",
+            "model": model,
+            "dod": {"criteria": [], "checks": []}
+        })
+    })
+    .collect();
+    let root = Script::new(vec![delegate(tasks), done()]);
+    let primary_workers = Script::new(vec![done(), done()]);
+    let secondary_workers = Script::new(vec![done()]);
+    let (runner, store) = setup(
+        &work,
+        &db,
+        root.clone(),
+        primary_workers.clone(),
+        root.clone(),
+        Arc::new(Quality),
+    )
+    .await;
+    let primary = ProviderProfile {
+        id: "primary".into(),
+        name: "First connection".into(),
+        protocol: "delegation-test".into(),
+        endpoint: String::new(),
+        default_model: "gpt-6.2-sol".into(),
+    };
+    let secondary = ProviderProfile {
+        id: "secondary".into(),
+        name: "Second connection".into(),
+        default_model: "gpt-6.1-sol".into(),
+        ..primary.clone()
+    };
+    store.put_provider(&primary).await.unwrap();
+    store.put_provider(&secondary).await.unwrap();
+    let settings = AppSettings {
+        executor: RoleSettings {
+            profile_id: primary.id.clone(),
+            model_override: primary.default_model.clone(),
+        },
+        ..AppSettings::default()
+    };
+    let plan = models::ModelPlan::new(&settings, &primary);
+    let models = Arc::new(models::Models::new(
+        store.clone(),
+        vec![Arc::new(ListedModels {
+            primary: primary_workers.clone(),
+            secondary: secondary_workers.clone(),
+        })],
+    ));
+    let runner = runner.with_model_selection(models, settings, primary, |_| {});
+    let task = runner
+        .prepare(
+            "Use Luna and Terra for separate questions".into(),
+            DefinitionOfDone::default(),
+        )
+        .await
+        .unwrap();
+    store.save_task_model_plan(task, &plan).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
+
+    let nodes = store.agents(task).await.unwrap();
+    assert_eq!(nodes.len(), 4);
+    let events = store.events_after(task, EventSeq::ZERO).await.unwrap();
+    for (title, model, connection) in [
+        ("luna", "gpt-6-luna", Some("primary")),
+        ("terra", "provider/new-model-42", Some("secondary")),
+        ("default", "gpt-6.2-sol", None),
+    ] {
+        let node = nodes.iter().find(|node| node.title == title).unwrap();
+        assert_eq!(node.status, AgentStatus::Succeeded);
+        assert_eq!(
+            node.model_binding.as_ref().map(|binding| binding.profile_id.as_str()),
+            connection
+        );
+        assert!(events.iter().any(|event| event.agent_id == Some(node.id)
+            && matches!(&event.kind, EventKind::RoleActivity {
+                model: actual, status: RoleStatus::Completed, ..
+            } if actual == model)));
+    }
+    let mut primary_models: Vec<_> = primary_workers
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.model.0.clone())
+        .collect();
+    primary_models.sort();
+    assert_eq!(primary_models, ["gpt-6-luna", "gpt-6.2-sol"]);
+    assert_eq!(secondary_workers.calls.lock().unwrap()[0].model.0, "provider/new-model-42");
+    assert_eq!(store.task_model_plan(task).await.unwrap().unwrap().executor, plan.executor);
+
+    let calls = root.calls.lock().unwrap();
+    let system = calls[0].system.as_deref().unwrap();
+    for value in ["gpt-6-luna", "provider/new-model-42", "Terra", "gpt-6.1-sol"] {
+        assert!(system.contains(value));
+    }
+    assert!(!system.contains("unlisted-model"));
+    assert!(calls[1].messages.iter().any(|message| {
+        message.content.contains("未列出 unlisted-model，子任务未启动")
+    }));
+}
+
 #[tokio::test]
 async fn read_only_question_skips_reviews_and_git() {
     let work = tempfile::tempdir().unwrap();

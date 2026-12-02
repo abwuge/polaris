@@ -77,6 +77,7 @@ async fn team(store: &Store) -> Team {
                 task_id: task,
                 parent_id: parent,
                 role,
+                model_binding: None,
                 title: title.into(),
                 instruction: title.into(),
                 dod: goal.dod.clone(),

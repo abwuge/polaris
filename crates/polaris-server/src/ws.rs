@@ -1161,7 +1161,10 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
         if state.store.pending_chat(task, role).await?.is_none() {
             continue;
         }
-        let binding = plan.role(node.role);
+        let binding = node
+            .model_binding
+            .as_ref()
+            .unwrap_or_else(|| plan.role(node.role));
         let selected = if binding.profile_id.is_empty() {
             let primary = models.primary(&settings).await?;
             models.role(binding, &primary).await?
@@ -1670,6 +1673,7 @@ mod memory_protocol_tests {
             task_id: task.id,
             parent_id: None,
             role: AgentRole::Assistant,
+            model_binding: None,
             title: "助理".into(),
             instruction: goal.text.clone(),
             dod: goal.dod.clone(),

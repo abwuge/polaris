@@ -161,24 +161,7 @@ impl Models {
 
         let catalog: BTreeMap<String, ModelNotes> = serde_json::from_str(CATALOG)?;
         let mut candidates = vec![(primary.clone(), primary.default_model.clone())];
-        let profiles = self.store.list_providers().await?;
-        let discovered =
-            futures_util::future::join_all(profiles.into_iter().map(|profile| async {
-                let Ok(plugin) = self.provider(&profile.protocol) else {
-                    return None;
-                };
-                if !plugin.ready(&profile).await.unwrap_or(false) {
-                    return None;
-                }
-                let models = tokio::time::timeout(Duration::from_secs(5), plugin.models(&profile))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default();
-                Some((profile, models))
-            }))
-            .await;
-        for (profile, models) in discovered.into_iter().flatten() {
+        for (profile, models) in self.discover().await? {
             let listed = models.into_iter().map(|model| model.id);
             for model in std::iter::once(profile.default_model.clone()).chain(listed) {
                 if !model.is_empty()

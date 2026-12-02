@@ -1,4 +1,4 @@
-use crate::{AgentRole, DefinitionOfDone, TaskId};
+use crate::{AgentRole, DefinitionOfDone, RoleSettings, TaskId};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
@@ -40,6 +40,7 @@ pub struct AgentNode {
     pub task_id: TaskId,
     pub parent_id: Option<AgentId>,
     pub role: AgentRole,
+    pub model_binding: Option<RoleSettings>,
     pub title: String,
     pub instruction: String,
     pub dod: DefinitionOfDone,

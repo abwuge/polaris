@@ -40,7 +40,7 @@ impl RunContext {
         node: &mut AgentNode,
         workspace: PathBuf,
     ) -> Result<String> {
-        let binding = self.binding(node.role).await?;
+        let binding = self.node_binding(node).await?;
         let followup = self
             .root_followup
             .as_ref()
@@ -63,7 +63,9 @@ impl RunContext {
             executor = executor.with_followup(context.clone());
         }
         if node.role != AgentRole::Executor {
-            executor = executor.as_controller();
+            executor = executor
+                .as_controller()
+                .with_delegation_models(self.delegation_models().await?);
         }
         let mut telemetry = Telemetry::new(self.task, EventSeq::ZERO);
         let mut revisions = 0_u64;
@@ -75,6 +77,7 @@ impl RunContext {
             let user_seq = self.runner.store.latest_user_message(self.task).await?;
             self.role_event(
                 node,
+                &binding.model,
                 RoleStatus::Running,
                 "执行下一步".into(),
                 TokenUsage::default(),
@@ -87,14 +90,20 @@ impl RunContext {
                 Ok(line) => line,
                 Err(error) => {
                     let message = crate::memory::scrub(&error.to_string());
-                    self.role_event(node, RoleStatus::Failed, message, tokens)
+                    self.role_event(node, &binding.model, RoleStatus::Failed, message, tokens)
                         .await?;
                     return Err(RoleError::new(error.to_string()).into());
                 }
             };
             self.charge(TokenUsage::default(), 1).await?;
-            self.role_event(node, RoleStatus::Completed, "执行步骤完成".into(), tokens)
-                .await?;
+            self.role_event(
+                node,
+                &binding.model,
+                RoleStatus::Completed,
+                "执行步骤完成".into(),
+                tokens,
+            )
+            .await?;
             if let Some((kind, text)) = executor.latest_chat() {
                 self.runner
                     .store
@@ -160,7 +169,7 @@ impl RunContext {
                     let mut qa = QualityGate::new(
                         self.runner
                             .scoped_client(self.task, &quality, binding.client),
-                        binding.model,
+                        binding.model.clone(),
                     )
                     .with_chat(self.runner.store.clone(), quality.id, node.id);
                     if let Some(memory) = &self.runner.memory {
@@ -189,6 +198,7 @@ impl RunContext {
                     let outcome = self
                         .call(
                             &quality,
+                            &binding.model,
                             "运行验收命令并检查实际变更",
                             qa.evaluate(
                                 self.task,
@@ -278,7 +288,21 @@ impl RunContext {
     ) -> Result<String> {
         let source = Snapshot::capture_async(workspace.to_owned()).await?;
         let mut children = FuturesUnordered::new();
+        let mut observations = Vec::new();
         for task in tasks {
+            let model_binding = match task.model {
+                Some(model) => match self.delegated_binding(task.role, &model).await? {
+                    Some(binding) => Some(binding),
+                    None => {
+                        observations.push(format!(
+                            "{}：已连接的模型服务未列出 {model}，子任务未启动。",
+                            task.title
+                        ));
+                        continue;
+                    }
+                },
+                None => None,
+            };
             let id = AgentId::new();
             let checkout = ChildWorkspace::create_async(workspace.to_owned(), source.clone()).await?;
             let node = AgentNode {
@@ -286,6 +310,7 @@ impl RunContext {
                 task_id: self.task,
                 parent_id: Some(parent.id),
                 role: task.role,
+                model_binding,
                 title: task.title,
                 instruction: task.instruction,
                 dod: task.dod,
@@ -314,7 +339,6 @@ impl RunContext {
         while let Some(child) = children.next().await {
             finished.push(child);
         }
-        let mut observations = Vec::new();
         for (mut node, mut checkout, result) in finished {
             let result = match result {
                 Ok(summary) if !self.runner.cancel.load(Ordering::SeqCst) => {
