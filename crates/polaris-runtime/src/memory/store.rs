@@ -22,6 +22,9 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_blocked_sources(content_hash TEXT PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS memory_budget(day TEXT PRIMARY KEY,tokens INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_jobs(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', tokens_used INTEGER NOT NULL DEFAULT 0, next_run INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS memory_dream(id INTEGER PRIMARY KEY CHECK(id=1),status TEXT NOT NULL,attempts INTEGER NOT NULL,message TEXT NOT NULL,tokens_used INTEGER NOT NULL,next_run INTEGER NOT NULL,anchor_id TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS memory_dream_clusters(signature TEXT PRIMARY KEY,checked_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS memory_dream_reviews(memory_id TEXT PRIMARY KEY,version INTEGER NOT NULL,checked_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_working_sets(task_id TEXT NOT NULL,role TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(task_id,role))",
             "CREATE TABLE IF NOT EXISTS memory_usages(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,body TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_vectors(memory_id TEXT NOT NULL, content_hash TEXT NOT NULL, model_key TEXT NOT NULL, chunk INTEGER NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(memory_id,model_key,chunk))",
@@ -32,7 +35,16 @@ impl Store {
         Ok(())
     }
     pub async fn memory_retry_job(&self, id: &str) -> Result<()> {
-        sqlx::query("UPDATE memory_jobs SET status='pending',attempts=0,next_run=0 WHERE id=? AND status='failed'").bind(id).execute(&self.pool).await?;
+        if id == "dreaming" {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM memory_dream_reviews WHERE memory_id=(SELECT anchor_id FROM memory_dream WHERE id=1 AND status='failed')")
+                .execute(&mut *tx).await?;
+            sqlx::query("UPDATE memory_dream SET status='pending',message='',next_run=0 WHERE id=1 AND status='failed'")
+                .execute(&mut *tx).await?;
+            tx.commit().await?;
+        } else {
+            sqlx::query("UPDATE memory_jobs SET status='pending',attempts=0,next_run=0 WHERE id=? AND status='failed'").bind(id).execute(&self.pool).await?;
+        }
         Ok(())
     }
     pub async fn memory_signature(&self) -> Result<String> {
@@ -49,7 +61,10 @@ impl Store {
         let failures: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_index_failures")
             .fetch_one(&self.pool)
             .await?;
-        Ok(format!("{c}:{u}:{vectors}:{failures}:{}", j.join(":")))
+        let dreaming: Option<String> = sqlx::query_scalar(
+            "SELECT status||attempts||tokens_used||message FROM memory_dream WHERE id=1",
+        ).fetch_optional(&self.pool).await?;
+        Ok(format!("{c}:{u}:{vectors}:{failures}:{}:{}", j.join(":"), dreaming.unwrap_or_default()))
     }
     pub async fn memory_task_enabled(&self, id: TaskId) -> Result<bool> {
         Ok(
@@ -102,10 +117,21 @@ impl Store {
     /// All record/path/revision/index/tombstone writes are one atomic transaction.
     pub async fn memory_commit(
         &self,
+        record: MemoryRecord,
+        expected: u32,
+        actor: &str,
+        reason: &str,
+    ) -> Result<MemoryChange> {
+        self.memory_commit_checked(record, expected, actor, reason, &[]).await
+    }
+
+    pub(super) async fn memory_commit_checked(
+        &self,
         mut record: MemoryRecord,
         expected: u32,
         actor: &str,
         reason: &str,
+        inputs: &[(String, u32)],
     ) -> Result<MemoryChange> {
         validate(&record)?;
         record.content = self.memory_scrub(&record.content).await;
@@ -117,6 +143,16 @@ impl Store {
         }
         let reason = self.memory_scrub(reason).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !inputs.is_empty() {
+            super::dreaming::validate_inputs(&mut tx, inputs).await?;
+            if expected == 0 {
+                let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_records WHERE scope=? AND json_extract(body,'$.title')=?)")
+                    .bind(&record.scope).bind(&record.title).fetch_one(&mut *tx).await?;
+                if exists {
+                    return Err(StoreError::Invalid("同范围已有同标题记忆".into()));
+                }
+            }
+        }
         let old: Option<String> = sqlx::query_scalar("SELECT body FROM memory_records WHERE id=?")
             .bind(&record.id)
             .fetch_optional(&mut *tx)
@@ -556,17 +592,17 @@ impl Store {
         } else {
             vec![]
         };
-        let jobs = sqlx::query("SELECT * FROM memory_jobs ORDER BY rowid DESC LIMIT 50")
+        let mut jobs = sqlx::query("SELECT * FROM memory_jobs ORDER BY rowid DESC LIMIT 50")
             .fetch_all(&self.pool)
             .await?
             .iter()
             .map(|r| {
                 Ok(MemoryJob {
                     id: r.get("id"),
-                    task_id: TaskId(
+                    task_id: Some(TaskId(
                         Uuid::parse_str(r.get::<&str, _>("task_id"))
                             .map_err(|_| StoreError::Invalid("task ID".into()))?,
-                    ),
+                    )),
                     status: r.get("status"),
                     attempts: r.get::<i64, _>("attempts") as u32,
                     message: r.get("message"),
@@ -574,6 +610,17 @@ impl Store {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        if let Some(dream) = sqlx::query("SELECT * FROM memory_dream WHERE id=1")
+            .fetch_optional(&self.pool).await? {
+            jobs.insert(0, MemoryJob {
+                id: "dreaming".into(),
+                task_id: None,
+                status: dream.get("status"),
+                attempts: dream.get::<i64, _>("attempts") as u32,
+                message: dream.get("message"),
+                tokens_used: dream.get::<i64, _>("tokens_used") as u32,
+            });
+        }
         Ok(MemorySnapshot {
             records,
             revisions: revisions

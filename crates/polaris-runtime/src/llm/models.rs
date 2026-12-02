@@ -136,6 +136,13 @@ impl Models {
                 return self.binding(&plan.reflection).await;
             }
         }
+        self.maintenance_model(settings).await
+    }
+
+    pub async fn maintenance_model(&self, settings: &polaris_core::MemorySettings) -> Result<RoleClient> {
+        if !settings.reflection.profile_id.is_empty() {
+            return self.binding(&settings.reflection).await;
+        }
         let app = self.store.load_app_settings().await?;
         let primary = self.primary(&app).await?;
         self.role(&settings.reflection, &primary).await

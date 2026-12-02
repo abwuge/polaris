@@ -163,7 +163,7 @@ pub struct MemoryUsage {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct MemoryJob {
     pub id: String,
-    pub task_id: TaskId,
+    pub task_id: Option<TaskId>,
     pub status: String,
     pub attempts: u32,
     pub message: String,

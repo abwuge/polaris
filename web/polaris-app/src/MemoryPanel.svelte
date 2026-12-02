@@ -886,7 +886,7 @@
                   >
                     {jobStatusLabel(job.status)}
                   </span>
-                  <strong class="mono">任务 {job.task_id.slice(0, 8)}</strong>
+                  <strong class="mono">{job.task_id ? `任务 ${job.task_id.slice(0, 8)}` : "记忆巩固"}</strong>
                   <span class="muted tabular">尝试 {job.attempts} 次</span>
                   <span class="muted tabular">
                     {formatTokens(job.tokens_used)} tokens

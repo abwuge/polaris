@@ -1,4 +1,5 @@
 //! Autonomous, reversible memory. No human approval states exist here.
+mod dreaming;
 pub mod embedding;
 mod reflection;
 mod store;
@@ -126,7 +127,10 @@ impl MemoryService {
             let _ = sqlx::query("UPDATE memory_jobs SET status='pending' WHERE status='running'")
                 .execute(&this.store.pool)
                 .await;
+            let _ = sqlx::query("UPDATE memory_dream SET status='failed',message='上次巩固因重启中断' WHERE id=1 AND status='running'")
+                .execute(&this.store.pool).await;
             let mut tick = 0u32;
+            let mut dreaming: Option<tokio::task::JoinHandle<()>> = None;
             loop {
                 if let Ok(settings) = this.store.load_app_settings().await {
                     if settings.memory.enabled {
@@ -134,10 +138,27 @@ impl MemoryService {
                             .prepare(&settings.memory.embedding, tick.is_multiple_of(60))
                             .await;
                         if !settings.memory.maintenance_paused {
-                            if let Err(e) = this.process_next_job(None).await {
-                                tracing::warn!(
-                                    "memory maintenance job failed: {e}; task results are unaffected"
-                                );
+                            match this.process_next_job(None).await {
+                                Ok(false)
+                                    if tick >= 60
+                                        && tick.is_multiple_of(15)
+                                        && dreaming
+                                            .as_ref()
+                                            .is_none_or(|job| job.is_finished()) =>
+                                {
+                                    let service = this.clone();
+                                    dreaming = Some(tokio::spawn(async move {
+                                        if let Err(error) = service.dream_once(None).await {
+                                            tracing::warn!(
+                                                "memory consolidation unavailable: {error}"
+                                            );
+                                        }
+                                    }));
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    tracing::warn!("memory maintenance job failed: {error}")
+                                }
                             }
                             if tick.is_multiple_of(60) {
                                 let _ = this.expire().await;

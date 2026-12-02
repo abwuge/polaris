@@ -1032,3 +1032,324 @@ async fn reflection_brings_forward_an_old_memory_matching_recent_evidence() {
     assert_eq!(candidates.len(), 32);
     assert_eq!(candidates[0].id, old.id);
 }
+
+struct DreamModel {
+    answer: serde_json::Value,
+    calls: std::sync::atomic::AtomicUsize,
+    start_task: Option<(Arc<Store>, TaskId)>,
+}
+
+#[async_trait::async_trait]
+impl LlmClient for DreamModel {
+    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(request.max_tokens, Some(900));
+        let entries: serde_json::Value =
+            serde_json::from_str(&request.messages[0].content).unwrap();
+        assert_eq!(entries.as_array().unwrap().len(), 2);
+        assert_eq!(
+            entries[0]["sources"][0]["evidence"]["kind"],
+            "tool_observation"
+        );
+        if let Some((store, task)) = &self.start_task {
+            store
+                .set_task_status(*task, TaskStatus::Running)
+                .await
+                .unwrap();
+        }
+        Ok(LlmResponse {
+            text: self.answer.to_string(),
+            usage: TokenUsage {
+                input_tokens: 70,
+                output_tokens: 30,
+                ..Default::default()
+            },
+        })
+    }
+}
+
+impl DreamModel {
+    fn new(answer: serde_json::Value) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            calls: 0.into(),
+            start_task: None,
+        })
+    }
+
+    fn client(self: &Arc<Self>) -> Option<(Arc<dyn LlmClient>, ModelId)> {
+        Some((self.clone(), ModelId::new("dreaming-test")))
+    }
+}
+
+async fn dream_record(
+    service: &MemoryService,
+    task: TaskId,
+    project: &str,
+    suffix: &str,
+) -> MemoryRecord {
+    let evidence = service
+        .store
+        .memory_evidence(
+            task,
+            "tool_observation",
+            &format!("Profiling overhead measured separately in {suffix}"),
+        )
+        .await
+        .unwrap();
+    let mut candidate = record(project, evidence.id);
+    candidate.title = format!("Profiling overhead measurement {suffix}");
+    candidate.content = "Separate kernel time from profiling overhead.".into();
+    service
+        .store
+        .memory_commit(candidate, 0, "user", "fixture")
+        .await
+        .unwrap()
+        .after
+}
+
+#[tokio::test]
+async fn dreaming_generalizes_across_completed_tasks_and_preserves_originals() {
+    let (tmp, service, first) = setup().await;
+    let one = tmp.path().to_str().unwrap();
+    let other = tmp.path().join("second workspace");
+    std::fs::create_dir(&other).unwrap();
+    let two = other.to_str().unwrap();
+    let second = task(&service, two).await;
+    let a = dream_record(&service, first, one, "first").await;
+    let b = dream_record(&service, second, two, "second").await;
+    let model = DreamModel::new(serde_json::json!({
+        "action": "generalize", "support": [a.id,b.id], "source_ids": [&a.source_ids[0],&b.source_ids[0]],
+        "title": "Measure profiling overhead separately",
+        "content": "When diagnosing kernel performance, measure profiler overhead independently.",
+        "reason": "Distinct tasks reproduced the measurement boundary."
+    }));
+    assert!(!service.dream_once(model.client()).await.unwrap());
+    service
+        .store
+        .set_task_status(first, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    service
+        .store
+        .set_task_status(second, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    assert!(service.dream_once(model.client()).await.unwrap());
+    let snapshot = service.snapshot(None, None).await.unwrap();
+    let rule = snapshot
+        .records
+        .iter()
+        .find(|r| r.scope == "global")
+        .unwrap();
+    assert_eq!(rule.status, "tentative");
+    assert!(rule.inference);
+    assert_eq!(rule.source_ids.len(), 2);
+    assert_eq!(
+        service.store.memory_record(&a.id).await.unwrap().version,
+        a.version
+    );
+    assert_eq!(
+        service.store.memory_record(&b.id).await.unwrap().version,
+        b.version
+    );
+    assert_eq!(snapshot.jobs[0].task_id, None);
+    assert_eq!(snapshot.jobs[0].tokens_used, 100);
+    let reopened = MemoryService::new(
+        Arc::new(Store::open(tmp.path().join("test.db")).await.unwrap()),
+        tmp.path().into(),
+    );
+    assert!(!reopened.dream_once(model.client()).await.unwrap());
+    assert_eq!(model.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let change = snapshot
+        .changes
+        .iter()
+        .find(|c| c.memory_id == rule.id)
+        .unwrap();
+    assert_eq!(
+        service
+            .store
+            .memory_undo(&change.id, rule.version)
+            .await
+            .unwrap()
+            .after
+            .status,
+        "deleted"
+    );
+}
+
+#[tokio::test]
+async fn dreaming_merges_duplicates_reversibly_with_complete_provenance() {
+    let (tmp, service, first) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let second = task(&service, project).await;
+    let a = dream_record(&service, first, project, "first").await;
+    let b = dream_record(&service, second, project, "second").await;
+    service
+        .store
+        .set_task_status(first, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    service
+        .store
+        .set_task_status(second, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    let model = DreamModel::new(serde_json::json!({
+        "action": "merge", "target": a.id, "other": b.id, "reason": "Their verified rule and applicability are identical."
+    }));
+    assert!(service.dream_once(model.client()).await.unwrap());
+    let after = service.store.memory_record(&a.id).await.unwrap();
+    assert_eq!(after.content, a.content);
+    assert_eq!(after.supersedes, vec![b.id.clone()]);
+    assert_eq!(
+        service.store.memory_source_ids(&a.id).await.unwrap().len(),
+        2
+    );
+    assert_eq!(
+        service.store.memory_record(&b.id).await.unwrap().version,
+        b.version
+    );
+    let snapshot = service.snapshot(None, None).await.unwrap();
+    let change = snapshot
+        .changes
+        .iter()
+        .find(|c| c.memory_id == a.id && c.actor == "dreaming")
+        .unwrap();
+    let undo = service
+        .store
+        .memory_undo(&change.id, after.version)
+        .await
+        .unwrap();
+    assert!(undo.after.supersedes.is_empty());
+}
+
+#[tokio::test]
+async fn dreaming_discards_work_when_a_new_task_starts_and_honors_opt_out() {
+    let (tmp, service, first) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let second = task(&service, project).await;
+    let a = dream_record(&service, first, project, "first").await;
+    let b = dream_record(&service, second, project, "second").await;
+    service
+        .store
+        .set_task_status(first, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    service
+        .store
+        .set_task_status(second, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    let model = Arc::new(DreamModel {
+        answer: serde_json::json!({"action":"relate", "target": a.id,"other":b.id,"reason":"Observed related experiences"}),
+        calls: 0.into(),
+        start_task: Some((service.store.clone(), first)),
+    });
+    assert!(service.dream_once(model.client()).await.unwrap());
+    assert!(service
+        .store
+        .memory_record(&a.id)
+        .await
+        .unwrap()
+        .related_ids
+        .is_empty());
+    assert_eq!(
+        service.snapshot(None, None).await.unwrap().jobs[0].status,
+        "failed"
+    );
+
+    service
+        .store
+        .set_task_status(first, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    service
+        .store
+        .set_memory_task_enabled(first, false)
+        .await
+        .unwrap();
+    service.store.memory_retry_job("dreaming").await.unwrap();
+    assert!(!service.dream_once(model.client()).await.unwrap());
+    assert_eq!(model.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn dreaming_discovers_an_indexed_pair_and_marks_both_claims_as_disputed() {
+    let (tmp, service, first) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let second = task(&service, project).await;
+    let mut a = dream_record(&service, first, project, "first").await;
+    let mut b = dream_record(&service, second, project, "second").await;
+    a.title = "Usable with cold caches".into();
+    a.content = "The first observation saw stable measurements before warming.".into();
+    b.title = "Warmup prerequisite".into();
+    b.content = "The second observation found cold measurements unstable.".into();
+    a = service
+        .store
+        .memory_commit(a.clone(), a.version, "user", "fixture")
+        .await
+        .unwrap()
+        .after;
+    b = service
+        .store
+        .memory_commit(b.clone(), b.version, "user", "fixture")
+        .await
+        .unwrap()
+        .after;
+    service
+        .store
+        .set_task_status(first, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    service
+        .store
+        .set_task_status(second, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.memory.embedding.backend = "local".into();
+    service.store.save_app_settings(&settings).await.unwrap();
+    let key = service.embeddings.key(&settings.memory.embedding);
+    let vector: Vec<_> = [1.0_f32, 0.0]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    for record in [&a, &b] {
+        sqlx::query("INSERT INTO memory_vectors VALUES(?,'fixture',?,0,?)")
+            .bind(&record.id)
+            .bind(&key)
+            .bind(&vector)
+            .execute(&service.store.pool)
+            .await
+            .unwrap();
+    }
+    let model = DreamModel::new(serde_json::json!({
+        "action": "conflict", "target": a.id, "other": b.id, "reason": "Observations disagree on warming."
+    }));
+    assert!(service.dream_once(model.client()).await.unwrap());
+    let snapshot = service.snapshot(None, None).await.unwrap();
+    let disputed = snapshot
+        .records
+        .iter()
+        .find(|r| r.status == "conflict")
+        .unwrap();
+    assert!(disputed.content.contains(&a.content) && disputed.content.contains(&b.content));
+    assert_eq!(disputed.supersedes, vec![a.id.clone(), b.id.clone()]);
+    assert_eq!(disputed.source_ids.len(), 2);
+    let usage = service
+        .compose(first, AgentRole::Executor, "warmup cold measurements")
+        .await
+        .unwrap();
+    assert!(usage
+        .packet
+        .items
+        .iter()
+        .any(|item| item.memory_id == disputed.id));
+    assert!(!usage
+        .packet
+        .items
+        .iter()
+        .any(|item| item.memory_id == a.id || item.memory_id == b.id));
+}

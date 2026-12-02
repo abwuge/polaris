@@ -203,85 +203,14 @@ impl MemoryService {
                 (role.client, role.model)
             }
         };
-        let max = settings.reflection_max_tokens;
-        let input_estimate = (user.len() + PROMPT.len()).min(u32::MAX as usize) as u32;
-        let usage_estimate = input_estimate.saturating_add(max.unwrap_or(0));
-        let day = Utc::now().format("%Y-%m-%d").to_string();
-        let spent: i64 = sqlx::query_scalar("SELECT tokens FROM memory_budget WHERE day=?")
-            .bind(&day)
-            .fetch_optional(&self.store.pool)
-            .await?
-            .unwrap_or(0);
-        if settings.reflection_daily_tokens.is_some_and(|limit| {
-            (spent as u64).saturating_add(usage_estimate as u64) > limit as u64
-        }) {
-            return Err(StoreError::Invalid(
-                "daily reflection budget exhausted".into(),
-            ));
-        }
-        // Reserve before the call: a timeout/disconnection may still be billed by the
-        // provider, and a process crash must not erase the independent budget.
-        let mut budget_tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("INSERT INTO memory_budget VALUES(?,?) ON CONFLICT(day) DO UPDATE SET tokens=tokens+excluded.tokens")
-            .bind(&day).bind(usage_estimate).execute(&mut *budget_tx).await?;
-        sqlx::query("UPDATE memory_jobs SET tokens_used=tokens_used+? WHERE id=?")
-            .bind(usage_estimate)
-            .bind(job_id)
-            .execute(&mut *budget_tx)
+        let (answer, tokens) = self
+            .memory_completion(Some(job_id), settings, (client, model), PROMPT, user, None)
             .await?;
-        budget_tx.commit().await?;
-        let response = tokio::time::timeout(
-            Duration::from_secs(settings.reflection_timeout_secs),
-            client.complete(LlmRequest {
-                context_items: vec![],
-                prompt_cache_key: None,
-                model,
-                system: Some(PROMPT.into()),
-                messages: vec![Message {
-                    role: Role::User,
-                    content: user,
-                }],
-                temperature: None,
-                max_tokens: max,
-            }),
-        )
-        .await
-        .map_err(|_| StoreError::Invalid("reflection timed out".into()))?
-        .map_err(|e| StoreError::Invalid(format!("reflection provider failed: {e}")))?;
-        let reported = response.usage.total();
-        let tokens = if reported == 0 {
-            usage_estimate
-        } else {
-            reported
-        };
-        // Reconcile successful responses with reported usage; failures retain the reserve.
-        let delta = tokens as i64 - usage_estimate as i64;
-        let mut budget_tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("UPDATE memory_budget SET tokens=tokens+? WHERE day=?")
-            .bind(delta)
-            .bind(&day)
-            .execute(&mut *budget_tx)
-            .await?;
-        sqlx::query("UPDATE memory_jobs SET tokens_used=tokens_used+? WHERE id=?")
-            .bind(delta)
-            .bind(job_id)
-            .execute(&mut *budget_tx)
-            .await?;
-        budget_tx.commit().await?;
         #[derive(Deserialize)]
         struct Output {
             changes: Vec<MemoryProposal>,
         }
-        let raw = response
-            .text
-            .trim()
-            .strip_prefix("```json")
-            .or_else(|| response.text.trim().strip_prefix("```"))
-            .unwrap_or(response.text.trim())
-            .trim()
-            .trim_end_matches("```")
-            .trim();
-        let output: Output = serde_json::from_str(raw)?;
+        let output: Output = serde_json::from_str(json_response(&answer))?;
         if output.changes.len() > 8 {
             return Err(StoreError::Invalid("too many reflection changes".into()));
         }
@@ -315,6 +244,104 @@ impl MemoryService {
             self.apply_proposal(&workspace, proposal).await?;
         }
         Ok(tokens)
+    }
+    pub(super) async fn memory_completion(
+        &self,
+        job_id: Option<&str>,
+        settings: &MemorySettings,
+        (client, model): (Arc<dyn LlmClient>, ModelId),
+        prompt: &str,
+        user: String,
+        output_cap: Option<u32>,
+    ) -> Result<(String, u32)> {
+        let max = match (settings.reflection_max_tokens, output_cap) {
+            (Some(limit), Some(cap)) => Some(limit.min(cap)),
+            (limit, cap) => limit.or(cap),
+        };
+        let input_estimate = (user.len() + prompt.len()).min(u32::MAX as usize) as u32;
+        let usage_estimate = input_estimate.saturating_add(max.unwrap_or(0));
+        let day = Utc::now().format("%Y-%m-%d").to_string();
+        let mut budget_tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if job_id.is_none() && !super::dreaming::idle(&mut budget_tx).await? {
+            return Err(StoreError::Invalid(
+                "巩固暂缓：任务开始或记忆维护已暂停".into(),
+            ));
+        }
+        let spent: i64 = sqlx::query_scalar("SELECT tokens FROM memory_budget WHERE day=?")
+            .bind(&day)
+            .fetch_optional(&mut *budget_tx)
+            .await?
+            .unwrap_or(0);
+        if settings.reflection_daily_tokens.is_some_and(|limit| {
+            (spent as u64).saturating_add(usage_estimate as u64) > limit as u64
+        }) {
+            return Err(StoreError::Invalid(
+                "daily reflection budget exhausted".into(),
+            ));
+        }
+        // Reserve before the call: a timeout/disconnection may still be billed by the
+        // provider, and a process crash must not erase the independent budget.
+        sqlx::query("INSERT INTO memory_budget VALUES(?,?) ON CONFLICT(day) DO UPDATE SET tokens=tokens+excluded.tokens")
+            .bind(&day).bind(usage_estimate).execute(&mut *budget_tx).await?;
+        if let Some(id) = job_id {
+            sqlx::query("UPDATE memory_jobs SET tokens_used=tokens_used+? WHERE id=?")
+                .bind(usage_estimate)
+                .bind(id)
+                .execute(&mut *budget_tx)
+                .await?;
+        } else {
+            sqlx::query("UPDATE memory_dream SET tokens_used=tokens_used+? WHERE id=1")
+                .bind(usage_estimate)
+                .execute(&mut *budget_tx)
+                .await?;
+        }
+        budget_tx.commit().await?;
+        let response = tokio::time::timeout(
+            Duration::from_secs(settings.reflection_timeout_secs),
+            client.complete(LlmRequest {
+                context_items: vec![],
+                prompt_cache_key: None,
+                model,
+                system: Some(prompt.into()),
+                messages: vec![Message {
+                    role: Role::User,
+                    content: user,
+                }],
+                temperature: None,
+                max_tokens: max,
+            }),
+        )
+        .await
+        .map_err(|_| StoreError::Invalid("reflection timed out".into()))?
+        .map_err(|e| StoreError::Invalid(format!("reflection provider failed: {e}")))?;
+        let reported = response.usage.total();
+        let tokens = if reported == 0 {
+            usage_estimate
+        } else {
+            reported
+        };
+        // Reconcile successful responses with reported usage; failures retain the reserve.
+        let delta = tokens as i64 - usage_estimate as i64;
+        let mut budget_tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("UPDATE memory_budget SET tokens=tokens+? WHERE day=?")
+            .bind(delta)
+            .bind(&day)
+            .execute(&mut *budget_tx)
+            .await?;
+        if let Some(id) = job_id {
+            sqlx::query("UPDATE memory_jobs SET tokens_used=tokens_used+? WHERE id=?")
+                .bind(delta)
+                .bind(id)
+                .execute(&mut *budget_tx)
+                .await?;
+        } else {
+            sqlx::query("UPDATE memory_dream SET tokens_used=tokens_used+? WHERE id=1")
+                .bind(delta)
+                .execute(&mut *budget_tx)
+                .await?;
+        }
+        budget_tx.commit().await?;
+        Ok((response.text, tokens))
     }
     pub async fn apply_proposal(
         &self,
@@ -466,4 +493,14 @@ impl MemoryService {
                 .await?,
         ))
     }
+}
+
+pub(super) fn json_response(text: &str) -> &str {
+    let text = text.trim();
+    text.strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .unwrap_or(text)
+        .trim()
+        .trim_end_matches("```")
+        .trim()
 }
