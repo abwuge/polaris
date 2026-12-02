@@ -7,7 +7,7 @@ Polaris 由助理接收目标，按任务需要直接执行或生成技术负责
 打开 `Polaris.app`，桌面端自动启动并连接本机服务。
 
 1. 在 **设置 → 模型与账号** 中连接 API。安装 ChatGPT 订阅插件后，也可以通过 **Continue with ChatGPT** 授权订阅，然后选择主模型。
-2. 在任务页输入目标和工作目录，点击 **开始任务**。Polaris 根据目标和工作区负责验收。需要补充业务条件或指定命令时，打开任务页的**更多选项**。
+2. 在任务页输入目标、选择工作目录，点击 **开始任务**。如果有验收要求，可直接写在任务目标里。
 3. 提交后进入角色组织树。点击角色查看聊天、工具结果和干涉；在角色聊天或群聊中发送补充来调整工作。
 
 主模型按任务挑选其他角色使用的模型。需要指定偏好或手工覆盖时，打开 **模型与账号 → 高级模型设置**。记忆自主维护，用户可查看、编辑、撤销、锁定或关闭本任务记忆。
@@ -25,7 +25,7 @@ cargo build --release --locked --bin polaris-ui --bin polaris-server
 open -n target/release/Polaris.app
 ```
 
-`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态；客户端通过生成的协议类型通信。当前协议为 0.22，客户端与服务端一起更新。
+`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态，客户端通过生成的协议类型通信。当前协议为 0.23，客户端与服务端一起更新。
 
 ## 插件
 

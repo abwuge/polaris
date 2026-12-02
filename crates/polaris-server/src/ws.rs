@@ -569,10 +569,18 @@ pub async fn handle_text_connection(
                     let result = match command {
                         Command::StartTask {
                             goal,
-                            dod,
                             workspace,
                             use_memory,
-                        } => start_task(&state2, goal, dod, workspace, use_memory).await,
+                        } => {
+                            start_task(
+                                &state2,
+                                goal,
+                                DefinitionOfDone::default(),
+                                workspace,
+                                use_memory,
+                            )
+                            .await
+                        }
                         Command::RetryTask { task_id } => retry_task(&state2, task_id).await,
                         _ => unreachable!(),
                     };
@@ -1467,19 +1475,6 @@ mod memory_protocol_tests {
             server_version: "test".into(),
         };
 
-        let task_id = start_task(
-            &state,
-            "Write out.txt".into(),
-            DefinitionOfDone {
-                criteria: vec![],
-                checks: vec![],
-            },
-            workspace.clone(),
-            false,
-        )
-        .await
-        .unwrap();
-
         let (tx, receiver) = mpsc::unbounded_channel();
         let (out, mut rx) = mpsc::unbounded_channel();
         let handle = tokio::spawn(handle_text_connection(
@@ -1504,13 +1499,28 @@ mod memory_protocol_tests {
             ServerEvent::HelloAccepted { .. }
         ));
 
+        let ServerEvent::TaskStarted { task_id, .. } = roundtrip(
+            &tx,
+            &mut rx,
+            2,
+            Command::StartTask {
+                goal: "Write out.txt".into(),
+                workspace: workspace.clone(),
+                use_memory: false,
+            },
+        )
+        .await
+        else {
+            panic!("expected the task to start");
+        };
+
         for (index, contents) in ["first", "second", "third"].into_iter().enumerate() {
             if index > 0 {
                 assert!(matches!(
                     roundtrip(
                         &tx,
                         &mut rx,
-                        index as u64 + 2,
+                        index as u64 + 3,
                         Command::SendMessage {
                             task_id,
                             message_id: Uuid::new_v4(),
@@ -1580,7 +1590,7 @@ mod memory_protocol_tests {
                     roundtrip(
                         &tx,
                         &mut rx,
-                        2,
+                        3,
                         Command::SubscribeTask {
                             task_id,
                             since_seq: None

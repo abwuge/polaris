@@ -3,8 +3,6 @@
   import {
     Play,
     ArrowUpRight,
-    CheckSquare,
-    Terminal,
     SlidersHorizontal,
     Sparkles,
     AlertTriangle,
@@ -21,15 +19,11 @@
   let goal = $state("");
   let workspace = $state("");
   let workspaceProfile = $state("");
-  let criteria = $state("");
-  let checks = $state("");
   let useMemory = $state(true);
   let showOptions = $state(false);
   let changingModel = $state(false);
   let busy = $state(false);
 
-  const criteriaLines = $derived(lines(criteria));
-  const checkLines = $derived(lines(checks));
   const resolvedWorkspace = $derived(
     (workspaceProfile === session.connectionProfileId && workspace) ||
       session.tasks[0]?.workspace || session.settings?.default_workspace || "",
@@ -38,13 +32,6 @@
   const canStart = $derived(
     session.ready && Boolean(goal.trim()) && Boolean(resolvedWorkspace) && !busy && !changingModel,
   );
-
-  function lines(value: string): string[] {
-    return value
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
 
   async function start(): Promise<void> {
     if (!canStart) return;
@@ -55,13 +42,10 @@
         goal: goal.trim(),
         workspace: resolvedWorkspace,
         use_memory: useMemory,
-        dod: { criteria: criteriaLines, checks: checkLines },
       }),
     );
     if (ok) {
       goal = "";
-      criteria = "";
-      checks = "";
       useMemory = true;
       showOptions = false;
     }
@@ -172,41 +156,13 @@
           ></textarea>
         </div>
 
-        {#if showOptions}
-          <div class="composer-drawers">
-            <div class="field">
-              <label class="field-label" for="dod-criteria">
-                <CheckSquare size={13} />
-                补充验收条件
-              </label>
-              <textarea
-                id="dod-criteria"
-                rows="3"
-                bind:value={criteria}
-
-              ></textarea>
-            </div>
-
-            <div class="field">
-              <label class="field-label" for="dod-checks">
-                <Terminal size={13} />
-                检查命令
-              </label>
-              <textarea
-                id="dod-checks"
-                class="mono-input"
-                rows="3"
-                bind:value={checks}
-
-              ></textarea>
-            </div>
-            {#if session.settings?.memory.enabled}
-              <label class="memory-option">
-                <input type="checkbox" checked={!useMemory}
-                  onchange={(event) => { useMemory = !event.currentTarget.checked; }} />
-                本次不使用长期记忆
-              </label>
-            {/if}
+        {#if showOptions && session.settings?.memory.enabled}
+          <div class="composer-options">
+            <label class="memory-option">
+              <input type="checkbox" checked={!useMemory}
+                onchange={(event) => { useMemory = !event.currentTarget.checked; }} />
+              本次不使用长期记忆
+            </label>
           </div>
         {/if}
 
@@ -219,12 +175,14 @@
               workspaceProfile = session.connectionProfileId;
               workspace = path;
             }} />
-            <button type="button" class="composer-more ghost" aria-expanded={showOptions}
-              onclick={() => { showOptions = !showOptions; }}>
-              <SlidersHorizontal size={13} />
-              <span>更多选项</span>
-              {#if !useMemory || criteriaLines.length || checkLines.length}<span aria-label="已设置选项">·</span>{/if}
-            </button>
+            {#if session.settings?.memory.enabled}
+              <button type="button" class="composer-more ghost" aria-expanded={showOptions}
+                onclick={() => { showOptions = !showOptions; }}>
+                <SlidersHorizontal size={13} />
+                <span>更多选项</span>
+                {#if !useMemory}<span aria-label="已设置选项">·</span>{/if}
+              </button>
+            {/if}
           </div>
 
           <div class="composer-submit">
@@ -383,17 +341,10 @@
     margin: 0;
   }
 
-  .composer-drawers {
+  .composer-options {
     padding: 14px 16px;
     border-top: 1px solid var(--border-subtle);
     background: color-mix(in srgb, var(--bg-surface-2) 55%, transparent);
-    display: grid;
-    gap: 14px;
-  }
-
-  .mono-input {
-    font-family: var(--font-mono);
-    font-size: 12.5px;
   }
 
   .composer-footer {

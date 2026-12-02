@@ -32,7 +32,7 @@ pub struct Goal {
 }
 
 /// Explicit acceptance requirements supplied with a goal.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 pub struct DefinitionOfDone {
     /// Human-readable acceptance criteria. QA evaluates these.
     pub criteria: Vec<String>,

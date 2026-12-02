@@ -4,14 +4,12 @@
 
 use std::path::PathBuf;
 
-use polaris_core::{
-    AppSettings, Decision, DefinitionOfDone, Event, EventSeq, ProviderProfile, TaskId, TaskStatus,
-};
+use polaris_core::{AppSettings, Decision, Event, EventSeq, ProviderProfile, TaskId, TaskStatus};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.22";
+pub const PROTOCOL_VERSION: &str = "0.23";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -42,7 +40,6 @@ pub enum Command {
     // ---- Tasks ----
     StartTask {
         goal: String,
-        dod: DefinitionOfDone,
         workspace: PathBuf,
         use_memory: bool,
     },
@@ -376,7 +373,7 @@ mod tests {
 
     #[test]
     fn task_commands_require_explicit_memory_choice() {
-        let mut value = serde_json::json!({"type":"start_task","goal":"task","dod":{"criteria":[],"checks":[]},"workspace":"/tmp"});
+        let mut value = serde_json::json!({"type":"start_task","goal":"task","workspace":"/tmp"});
         assert!(serde_json::from_value::<Command>(value.clone()).is_err());
         for enabled in [true, false] {
             value["use_memory"] = enabled.into();
