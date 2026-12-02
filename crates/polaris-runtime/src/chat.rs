@@ -14,6 +14,16 @@ use crate::llm::{
 use crate::store::{Result, StoreError};
 use crate::Store;
 
+pub struct UserMessage<'a> {
+    pub task: TaskId,
+    pub id: Uuid,
+    pub content: String,
+    pub recipients: Vec<AgentId>,
+    pub broadcast: bool,
+    pub confirmation: Option<&'a str>,
+    pub private: bool,
+}
+
 impl Store {
     pub(crate) async fn initialize_chat_schema(&self) -> Result<()> {
         for stmt in [
@@ -52,6 +62,7 @@ impl Store {
                 || prior.content != message.content
                 || prior.recipients != message.recipients
                 || prior.sender != message.sender
+                || prior.private != message.private
             {
                 return Err(StoreError::Invalid("消息编号已被其他消息使用".into()));
             }
@@ -117,10 +128,19 @@ impl Store {
         broadcast: bool,
         confirmation: Option<&str>,
     ) -> Result<ChatMessage> {
-        let message = self
-            .prepare_user_message(task, id, content, recipients, broadcast, confirmation)
-            .await?;
-        self.append_chat(message).await
+        self.submit_user_message(
+            UserMessage {
+                task,
+                id,
+                content,
+                recipients,
+                broadcast,
+                confirmation,
+                private: false,
+            },
+            false,
+        )
+        .await
     }
 
     /// Save a user message without exposing it to chat or waking the runtime.
@@ -135,21 +155,38 @@ impl Store {
         broadcast: bool,
         confirmation: Option<&str>,
     ) -> Result<ChatMessage> {
-        let message = self
-            .prepare_user_message(task, id, content, recipients, broadcast, confirmation)
-            .await?;
-        self.persist_chat(message, true).await
+        self.submit_user_message(
+            UserMessage {
+                task,
+                id,
+                content,
+                recipients,
+                broadcast,
+                confirmation,
+                private: false,
+            },
+            true,
+        )
+        .await
     }
 
-    async fn prepare_user_message(
+    pub async fn submit_user_message(
         &self,
-        task: TaskId,
-        id: Uuid,
-        content: String,
-        recipients: Vec<AgentId>,
-        broadcast: bool,
-        confirmation: Option<&str>,
+        message: UserMessage<'_>,
+        deferred: bool,
     ) -> Result<ChatMessage> {
+        let UserMessage {
+            task,
+            id,
+            content,
+            recipients,
+            broadcast,
+            confirmation,
+            private,
+        } = message;
+        if private && (broadcast || recipients.len() != 1) {
+            return Err(StoreError::Invalid("私聊需要指定一位成员".into()));
+        }
         let content = content.trim().to_owned();
         if content.is_empty() || content.len() > 64_000 {
             return Err(StoreError::Invalid("消息不能为空且需小于 64 KB".into()));
@@ -171,7 +208,7 @@ impl Store {
                 error: None,
             })
             .collect();
-        Ok(ChatMessage {
+        let message = ChatMessage {
             id,
             seq: 0,
             task_id: task,
@@ -181,8 +218,10 @@ impl Store {
             kind: ChatKind::Message,
             content,
             reply_to: None,
+            private,
             deliveries,
-        })
+        };
+        self.persist_chat(message, deferred).await
     }
 
     pub async fn role_message(
@@ -205,6 +244,7 @@ impl Store {
             kind,
             content,
             reply_to,
+            private: false,
             deliveries: vec![],
         })
         .await
@@ -362,6 +402,7 @@ impl Store {
             kind: ChatKind::Reply,
             content: self.memory_scrub(&reply.reply).await,
             reply_to: Some(original),
+            private: false,
             deliveries: vec![],
         }];
         if running {
@@ -376,6 +417,7 @@ impl Store {
                     kind: ChatKind::Handoff,
                     content: self.memory_scrub(&handoff.content).await,
                     reply_to: Some(original),
+                    private: false,
                     deliveries: vec![],
                 });
             }
@@ -492,6 +534,7 @@ impl Store {
                 kind: ChatKind::Delivery,
                 content,
                 reply_to: None,
+                private: false,
                 deliveries: vec![],
             },
         )

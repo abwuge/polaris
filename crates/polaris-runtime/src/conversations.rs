@@ -80,13 +80,17 @@ impl ConversationAccess<'_> {
                 let content = self.store.memory_scrub(content.trim()).await;
                 let message = self
                     .store
-                    .send_user_message(
-                        *task_id,
-                        uuid::Uuid::new_v4(),
-                        format!("[Polaris · 来自对话 {}]\n{content}", self.current),
-                        recipient.iter().copied().collect(),
+                    .submit_user_message(
+                        crate::chat::UserMessage {
+                            task: *task_id,
+                            id: uuid::Uuid::new_v4(),
+                            content: format!("[Polaris · 来自对话 {}]\n{content}", self.current),
+                            recipients: recipient.iter().copied().collect(),
+                            broadcast: false,
+                            confirmation: None,
+                            private: recipient.is_some(),
+                        },
                         false,
-                        None,
                     )
                     .await?;
                 dispatch(*task_id);

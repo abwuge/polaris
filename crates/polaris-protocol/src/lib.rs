@@ -61,6 +61,8 @@ pub enum Command {
         recipients: Vec<polaris_core::AgentId>,
         broadcast: bool,
         confirmation: Option<String>,
+        #[ts(optional)]
+        private: Option<bool>,
     },
 
     // ---- Subscription ----

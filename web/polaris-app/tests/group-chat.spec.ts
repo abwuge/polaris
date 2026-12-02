@@ -1,0 +1,77 @@
+import { expect, test } from '@playwright/test';
+import type { AgentNode, ChatMessage, Command } from '../src/lib/protocol/generated';
+import { openFixtureApp, runningTask } from './app-fixture';
+
+const taskId = 'layout-task-0';
+const assistant = 'assistant';
+const worker = 'worker';
+const agents: AgentNode[] = [
+  { id: assistant, task_id: taskId, parent_id: null, role: 'assistant', model_binding: null,
+    title: '测试助理', instruction: '', dod: { criteria: [], checks: [] }, status: 'waiting', result: '' },
+  { id: worker, task_id: taskId, parent_id: assistant, role: 'executor', model_binding: null,
+    title: '测试执行者', instruction: '', dod: { criteria: [], checks: [] }, status: 'running', result: '' },
+];
+
+const publicPrompt = 'How is delegation going?';
+const privatePrompt = 'Private note for the same assistant';
+const delegatedReply = 'The worker is still running.';
+const privateReply = 'Reply to the private note';
+const report = 'Internal progress report';
+const tool = 'Internal tool output';
+
+test('group shows replies to group messages while the assistant delegates', async ({ page }) => {
+  const sent: Extract<Command, { type: 'send_message' }>[] = [];
+  const messages: ChatMessage[] = [];
+  const add = (message: Omit<ChatMessage, 'seq' | 'task_id' | 'timestamp' | 'deliveries'>) => {
+    messages.push({ ...message, seq: messages.length + 1, task_id: taskId,
+      timestamp: '2026-12-03T00:00:00Z', deliveries: [] });
+  };
+  add({ id: 'report', sender: { type: 'role', role: assistant }, recipients: [],
+    kind: 'reply', content: report, reply_to: null, private: false });
+  add({ id: 'tool', sender: { type: 'role', role: assistant }, recipients: [],
+    kind: 'tool', content: tool, reply_to: null, private: false });
+
+  await openFixtureApp(page, { command(command) {
+    if (command.type === 'get_task_snapshot') {
+      return { type: 'task_snapshot', task_id: command.task_id, recent_events: [], models: [],
+        agents, messages, use_memory: true, decisions: [], status: 'running', goal_text: runningTask,
+        progress: { steps: 3, tokens_used: 420, wall_clock_secs: 38, pct_used: 0 } };
+    }
+    if (command.type === 'get_task_chat') {
+      return { type: 'task_chat', task_id: command.task_id, messages };
+    }
+    if (command.type === 'send_message') {
+      sent.push(command);
+      add({ id: command.message_id, sender: { type: 'user' }, recipients: command.recipients,
+        kind: 'message', content: command.content, reply_to: null, private: command.private ?? false });
+      add({ id: `reply-${command.message_id}`, sender: { type: 'role', role: assistant }, recipients: [],
+        kind: 'reply', content: command.content === publicPrompt ? delegatedReply : privateReply,
+        reply_to: command.message_id, private: false });
+      return { type: 'ok', correlation: 0 };
+    }
+  } });
+
+  await page.getByRole('listitem').filter({ hasText: runningTask }).locator('.task-item').click();
+  const group = page.locator('[aria-label="全体成员群聊"]');
+  await expect(group).toBeVisible();
+  const send = async (content: string) => {
+    await page.getByRole('textbox', { name: '聊天消息' }).fill(content);
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+  };
+  await send(publicPrompt);
+  await expect(group.getByText(publicPrompt, { exact: true })).toBeVisible();
+  await expect(group.getByText(delegatedReply, { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: '成员', exact: true }).click();
+  await page.getByRole('button', { name: /测试助理/ }).first().click();
+  await send(privatePrompt);
+  await expect(page.getByText(privateReply, { exact: true })).toBeVisible();
+  expect(sent.map(({ recipients, private: isPrivate }) => [recipients, isPrivate ?? false]))
+    .toEqual([[[assistant], false], [[assistant], true]]);
+
+  await page.getByRole('button', { name: '返回群聊' }).click();
+  await expect(group.getByText(delegatedReply, { exact: true })).toBeVisible();
+  for (const content of [privatePrompt, privateReply, report, tool]) {
+    await expect(group.getByText(content, { exact: true })).toHaveCount(0);
+  }
+});

@@ -64,7 +64,18 @@
         (message.reply_to !== null || message.id === deliveredMessage?.id));
   }
 
-  const groupMessages = $derived(session.messages.filter(isInteraction));
+  const chatSession = $derived(selectedAgent ? session.forMemberChat() : session);
+
+  const groupMessages = $derived.by(() => {
+    const groupPosts = new Set(session.messages.filter((message) =>
+      message.sender.type === "user" && message.kind === "message" && !message.private,
+    ).map((message) => message.id));
+    return session.messages.filter((message) => {
+      if (!isInteraction(message)) return false;
+      if (message.sender.type === "user") return groupPosts.has(message.id);
+      return message.reply_to === null || groupPosts.has(message.reply_to);
+    });
+  });
 
   const groupChannels = $derived([
     ...new Set(groupMessages.map(conversationKey).filter((key) => key.includes(","))),
@@ -253,7 +264,7 @@
       <div class="ws-chat-host">
         {#key activeChannel}
           <ChatThread
-            {session}
+            session={chatSession}
             role={selectedAgent}
             title={activeTitle}
             initialMessage={activeChannel === "all" ? session.goal : ""}

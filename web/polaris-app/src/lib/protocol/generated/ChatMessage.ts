@@ -5,4 +5,4 @@ import type { ChatKind } from "./ChatKind";
 import type { ChatSender } from "./ChatSender";
 import type { TaskId } from "./TaskId";
 
-export type ChatMessage = { id: string, seq: number, task_id: TaskId, timestamp: string, sender: ChatSender, recipients: Array<AgentId>, kind: ChatKind, content: string, reply_to: string | null, deliveries: Array<ChatDelivery>, };
+export type ChatMessage = { id: string, seq: number, task_id: TaskId, timestamp: string, sender: ChatSender, recipients: Array<AgentId>, kind: ChatKind, content: string, reply_to: string | null, private: boolean, deliveries: Array<ChatDelivery>, };

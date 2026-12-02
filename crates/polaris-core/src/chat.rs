@@ -33,6 +33,8 @@ pub struct ChatMessage {
     pub kind: ChatKind,
     pub content: String,
     pub reply_to: Option<Uuid>,
+    #[serde(default)]
+    pub private: bool,
     pub deliveries: Vec<ChatDelivery>,
 }
 

@@ -622,15 +622,22 @@ pub async fn handle_text_connection(
                 recipients,
                 broadcast,
                 confirmation,
+                private,
             } => {
                 let admission = state.pool.maintenance.admission().await;
                 let queued = *admission == Phase::Draining;
                 let result = match *admission {
-                    Phase::Open => state.store.send_user_message(
-                        task_id, message_id, content, recipients, broadcast, confirmation.as_deref(),
-                    ).await,
-                    Phase::Draining => state.store.queue_user_message(
-                        task_id, message_id, content, recipients, broadcast, confirmation.as_deref(),
+                    Phase::Open | Phase::Draining => state.store.submit_user_message(
+                        polaris_runtime::chat::UserMessage {
+                            task: task_id,
+                            id: message_id,
+                            content,
+                            recipients,
+                            broadcast,
+                            confirmation: confirmation.as_deref(),
+                            private: private.unwrap_or(false),
+                        },
+                        queued,
                     ).await,
                     Phase::Closing => break,
                 };
@@ -1404,7 +1411,7 @@ mod memory_protocol_tests {
         let message_id = Uuid::new_v4();
         assert!(matches!(roundtrip(&tx, &mut rx, 2, Command::SendMessage {
             task_id: original, message_id, content: "deferred question".into(),
-            recipients: vec![], broadcast: false, confirmation: None,
+            recipients: vec![], broadcast: false, confirmation: None, private: None,
         }).await, ServerEvent::Ok { .. }));
         let queued_command = Command::StartTask {
             request_id: uuid::Uuid::new_v4(),
@@ -1425,7 +1432,7 @@ mod memory_protocol_tests {
         };
         let late_chat = Command::SendMessage {
             task_id: original, message_id: cutover_message, content: "cutover question".into(),
-            recipients: vec![], broadcast: false, confirmation: None,
+            recipients: vec![], broadcast: false, confirmation: None, private: None,
         };
         old.pool.maintenance.seal(old.pool.maintenance.admission().await);
         for (seq, command) in [(4, late_task.clone()), (5, late_chat.clone())] {
@@ -1785,6 +1792,7 @@ mod memory_protocol_tests {
                             recipients: vec![],
                             broadcast: false,
                             confirmation: None,
+                            private: None,
                         },
                     )
                     .await,
@@ -1871,6 +1879,7 @@ mod memory_protocol_tests {
                     recipients: vec![],
                     broadcast: false,
                     confirmation: None,
+                    private: None,
                 },
             )
             .await,

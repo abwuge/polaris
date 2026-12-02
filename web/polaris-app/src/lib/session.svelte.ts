@@ -228,6 +228,21 @@ export class Session {
       if (this.#unconfirmedWork.delete(work)) work.reject(error);
     }
   }
+  // A group mention and a private message can have the same recipient.
+  forMemberChat(): Session {
+    return new Proxy(this, {
+      get(session, key) {
+        if (key === "request") {
+          return (command: Command) => session.request(
+            command.type === "send_message" ? { ...command, private: true } : command,
+          );
+        }
+        const value = Reflect.get(session, key, session);
+        return typeof value === "function" ? value.bind(session) : value;
+      },
+    });
+  }
+
   async request(command: Command): Promise<ServerEvent> {
     if (command.type === "start_task" || command.type === "retry_task" || command.type === "send_message") {
       if (!this.client && !this.#resuming) throw new Error("请先连接 Polaris");
