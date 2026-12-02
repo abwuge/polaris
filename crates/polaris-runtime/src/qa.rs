@@ -3,9 +3,12 @@
 use crate::command;
 use crate::llm::{LlmClient, Message, ModelId, Role, TokenUsage};
 use crate::roles::{ask_messages, RoleError, RoleResult};
-use polaris_core::{DefinitionOfDone, TaskId};
+use polaris_core::{AgentId, DefinitionOfDone, EventSeq, TaskId};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
+use tokio::sync::Mutex;
+
+const REVIEW_HISTORY_BYTES: usize = 384_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QaOutcome {
@@ -33,6 +36,7 @@ pub struct CheckResult {
 }
 
 pub struct AcceptanceEvidence<'a> {
+    pub subject: Option<AgentId>,
     pub goal: &'a str,
     pub dod: &'a DefinitionOfDone,
     pub proposal: &'a str,
@@ -45,15 +49,18 @@ pub struct QualityGate {
     client: Arc<dyn LlmClient>,
     model: ModelId,
     cache_key: String,
-    history: Vec<Message>,
-    last_event: polaris_core::EventSeq,
-    last_tool_output: Vec<String>,
+    history: Mutex<ReviewHistory>,
     memory: Option<Arc<crate::memory::MemoryService>>,
-    chat: Option<(
-        Arc<crate::Store>,
-        polaris_core::AgentId,
-        polaris_core::AgentId,
-    )>,
+    chat: Option<(Arc<crate::Store>, AgentId)>,
+}
+
+#[derive(Default)]
+struct ReviewHistory {
+    messages: Vec<Message>,
+    bytes: usize,
+    subject: Option<AgentId>,
+    last_event: Option<EventSeq>,
+    last_tool_output: Vec<String>,
 }
 
 impl QualityGate {
@@ -62,9 +69,7 @@ impl QualityGate {
             client,
             model,
             cache_key: format!("polaris:quality:{}", uuid::Uuid::new_v4()),
-            history: Vec::new(),
-            last_event: polaris_core::EventSeq::ZERO,
-            last_tool_output: Vec::new(),
+            history: Mutex::default(),
             memory: None,
             chat: None,
         }
@@ -73,10 +78,9 @@ impl QualityGate {
     pub fn with_chat(
         mut self,
         store: Arc<crate::Store>,
-        quality: polaris_core::AgentId,
-        recipient: polaris_core::AgentId,
+        quality: AgentId,
     ) -> Self {
-        self.chat = Some((store, quality, recipient));
+        self.chat = Some((store, quality));
         self
     }
 
@@ -85,7 +89,7 @@ impl QualityGate {
         self
     }
     pub async fn evaluate(
-        &mut self,
+        &self,
         task_id: TaskId,
         workspace: &Path,
         evidence: AcceptanceEvidence<'_>,
@@ -102,12 +106,12 @@ impl QualityGate {
                     let _=memory.store.memory_evidence_bounded(task_id,"acceptance_result",&serde_json::json!({"command":cmd,"exit_code":out.exit_code,"stdout":tail(&out.stdout,4000),"stderr":tail(&out.stderr,4000)}).to_string(),out.stdout.len()>4000||out.stderr.len()>4000).await;
                 }
             }
-            if let Some((store, quality, recipient)) = &self.chat {
+            if let (Some((store, quality)), Some(recipient)) = (&self.chat, evidence.subject) {
                 store
                     .role_message(
                         task_id,
                         *quality,
-                        vec![*recipient],
+                        vec![recipient],
                         polaris_core::ChatKind::Tool,
                         format!(
                             "$ {cmd}\n退出码：{}\n\n{}\n{}",
@@ -158,17 +162,27 @@ impl QualityGate {
                 TokenUsage::default(),
             ));
         }
+        // Checks can run concurrently. Only model requests share the review timeline.
+        let mut history = self.history.lock().await;
+        if history.bytes >= REVIEW_HISTORY_BYTES {
+            *history = ReviewHistory::default();
+        }
+        let new_subject = history.messages.is_empty() || history.subject != evidence.subject;
+        let last_event = if new_subject { None } else { history.last_event };
         let new_events: Vec<_> = evidence
             .events
             .iter()
-            .filter(|event| event.seq > self.last_event)
+            .filter(|event| last_event.is_none_or(|last_seq| event.seq > last_seq))
             .collect();
-        let overlap = (0..=self.last_tool_output.len().min(evidence.tool_output.len()))
+        let previous_output = if new_subject { &[][..] } else { &history.last_tool_output };
+        let overlap = (0..=previous_output.len().min(evidence.tool_output.len()))
             .rev()
-            .find(|&count| self.last_tool_output[self.last_tool_output.len() - count..]
+            .find(|&count| previous_output[previous_output.len() - count..]
                 == evidence.tool_output[..count])
             .unwrap_or(0);
         let mut update = serde_json::json!({
+            "review_subject": evidence.subject,
+            "new_review_subject": new_subject,
             "dod": dod,
             "executor_summary": evidence.proposal,
             "workspace_evidence": evidence.workspace_changes,
@@ -176,29 +190,32 @@ impl QualityGate {
             "new_tool_output_excerpts": &evidence.tool_output[overlap..],
             "check_results": check_results,
         });
-        if self.history.is_empty() {
+        if new_subject {
             update["goal"] = evidence.goal.into();
         }
-        self.history.push(Message {
+        let submission = Message {
             role: Role::User,
             content: update.to_string(),
-        });
+        };
+        let mut messages = history.messages.clone();
+        messages.push(submission.clone());
         let (parsed, usage): (ParsedOutcome, _) = ask_messages(
             self.client.as_ref(),
             &self.model,
             include_str!("../../../prompts/qa.md"),
             Some(self.cache_key.clone()),
-            self.history.clone(),
+            messages,
         )
         .await?;
-        self.history.push(Message {
+        let verdict = Message {
             role: Role::Assistant,
             content: serde_json::to_string(&parsed).expect("review outcome is serializable"),
-        });
-        if let Some(event) = evidence.events.last() {
-            self.last_event = event.seq;
-        }
-        self.last_tool_output = evidence.tool_output.to_vec();
+        };
+        history.bytes += submission.content.len() + verdict.content.len();
+        history.messages.extend([submission, verdict]);
+        history.subject = evidence.subject;
+        history.last_event = evidence.events.last().map(|event| event.seq).or(last_event);
+        history.last_tool_output = evidence.tool_output.to_vec();
         Ok((
             QaOutcome {
                 passed: parsed.passed,
@@ -273,12 +290,19 @@ mod tests {
 
         let client = Arc::new(Revisions::default());
         let workspace = tempfile::tempdir().unwrap();
-        let mut gate = QualityGate::new(client.clone(), ModelId::new("review"));
+        let gate = QualityGate::new(client.clone(), ModelId::new("review"));
         let task = TaskId::new();
         let dod = DefinitionOfDone { criteria: vec![], checks: vec![] };
-        for evidence in [vec![String::from("old")], vec!["old".into(), "new".into()]] {
+        let first = AgentId::new();
+        let second = AgentId::new();
+        for (subject, goal, evidence) in [
+            (first, "Fix layout", vec![String::from("old")]),
+            (first, "Fix layout", vec!["old".into(), "new".into()]),
+            (second, "Verify integration", vec!["new".into(), "integrated".into()]),
+        ] {
             gate.evaluate(task, workspace.path(), AcceptanceEvidence {
-                goal: "Fix layout",
+                subject: Some(subject),
+                goal,
                 dod: &dod,
                 proposal: evidence.last().unwrap(),
                 workspace_changes: None,
@@ -294,6 +318,13 @@ mod tests {
             serde_json::from_str(&requests[1].messages.last().unwrap().content).unwrap();
         assert_eq!(update["new_tool_output_excerpts"], serde_json::json!(["new"]));
         assert!(update.get("goal").is_none());
+
+        assert!(requests[2].response_input().starts_with(&next_input));
+        let independent: serde_json::Value =
+            serde_json::from_str(&requests[2].messages.last().unwrap().content).unwrap();
+        assert_eq!(independent["new_review_subject"], true);
+        assert_eq!(independent["goal"], "Verify integration");
+        assert_eq!(independent["new_tool_output_excerpts"], serde_json::json!(["new", "integrated"]));
     }
 
     #[tokio::test]
@@ -304,7 +335,7 @@ mod tests {
             r#"{"packageManager":"pnpm@10.0.0","scripts":{"test":"vitest run"}}"#,
         )
         .unwrap();
-        let mut gate = QualityGate::new(Arc::new(Review), ModelId::new("review"));
+        let gate = QualityGate::new(Arc::new(Review), ModelId::new("review"));
         for exit_code in [1, 0] {
             let explicit = DefinitionOfDone {
                 criteria: vec![],
@@ -315,6 +346,7 @@ mod tests {
                     TaskId::new(),
                     workspace.path(),
                     AcceptanceEvidence {
+                        subject: None,
                         goal: "Fix the regression",
                         dod: &explicit,
                         proposal: "The tests pass",
