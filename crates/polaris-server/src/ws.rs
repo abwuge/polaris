@@ -1374,7 +1374,9 @@ mod memory_protocol_tests {
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        struct ScriptedModel(AtomicUsize);
+        type Requests = Arc<std::sync::Mutex<Vec<LlmRequest>>>;
+
+        struct ScriptedModel(AtomicUsize, Requests);
 
         #[async_trait::async_trait]
         impl ModelProvider for ScriptedModel {
@@ -1383,7 +1385,7 @@ mod memory_protocol_tests {
             }
 
             async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
-                Ok(Arc::new(Self(AtomicUsize::new(0))))
+                Ok(Arc::new(Self(AtomicUsize::new(0), self.1.clone())))
             }
         }
 
@@ -1397,7 +1399,12 @@ mod memory_protocol_tests {
                     } else if system.contains("task role speaking directly with the user") {
                         r#"{"reply":"Received","handoffs":[]}"#.into()
                     } else {
-                        let goal = &request.messages[0].content;
+                        let goal = request
+                            .messages
+                            .iter()
+                            .map(|message| message.content.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
                         let contents = if goal.contains("Write third") {
                             "third"
                         } else if goal.contains("Write second") {
@@ -1414,6 +1421,7 @@ mod memory_protocol_tests {
                         }).to_string(),
                     }
                     };
+                self.1.lock().unwrap().push(request);
                 Ok(LlmResponse {
                     text,
                     usage: TokenUsage {
@@ -1439,11 +1447,15 @@ mod memory_protocol_tests {
             .await
             .unwrap();
         let (global_tx, _) = broadcast::channel(16);
+        let requests = Requests::default();
         let state = AppState {
             plugins: None,
             models: Arc::new(polaris_runtime::llm::models::Models::new(
                 store.clone(),
-                vec![Arc::new(ScriptedModel(AtomicUsize::new(0)))],
+                vec![Arc::new(ScriptedModel(
+                    AtomicUsize::new(0),
+                    requests.clone(),
+                ))],
             )),
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
             store: store.clone(),
@@ -1582,6 +1594,46 @@ mod memory_protocol_tests {
         assert_eq!(store.list_tasks().await.unwrap().len(), 1);
         drop(tx);
         handle.await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        let execution: Vec<_> = requests
+            .iter()
+            .filter(|request| {
+                request
+                    .prompt_cache_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("polaris:execution:"))
+            })
+            .collect();
+        assert_eq!(execution.len(), 6);
+        let original = execution[0].response_input();
+        let prefix = &original[..2];
+        for request in &execution {
+            assert_eq!(request.prompt_cache_key, execution[0].prompt_cache_key);
+            assert!(request.response_input().starts_with(prefix));
+        }
+        assert!(execution[2].messages.iter().any(|message| message
+            .content
+            .contains("Latest requests, in order: [\"Write second\"]")));
+        assert!(execution[4].messages.iter().any(|message| message
+            .content
+            .contains("Latest requests, in order: [\"Write third\"]")));
+
+        let chat: Vec<_> = requests
+            .iter()
+            .filter(|request| {
+                request
+                    .prompt_cache_key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("polaris:chat:"))
+            })
+            .collect();
+        assert_eq!(chat.len(), 2);
+        assert_eq!(chat[0].prompt_cache_key, chat[1].prompt_cache_key);
+        let before = chat[0].response_input();
+        let after = chat[1].response_input();
+        assert!(after.starts_with(&before[..before.len() - 1]));
+        assert_ne!(before.last(), after.last());
     }
 
     #[tokio::test]

@@ -41,15 +41,24 @@ impl RunContext {
         workspace: PathBuf,
     ) -> Result<String> {
         let binding = self.binding(node.role).await?;
+        let followup = self
+            .root_followup
+            .as_ref()
+            .filter(|_| node.parent_id.is_none());
+        let goal = followup.map_or(&node.instruction, |(original, _)| original);
         let mut executor = Executor::new(
             self.runner
                 .scoped_client(self.task, node, binding.client.clone()),
             binding.model.clone(),
             workspace.clone(),
-            node.instruction.clone(),
+            goal.clone(),
             node.dod.criteria.clone(),
         )
-        .with_context(self.runner.config.context.clone(), binding.client.clone());
+        .with_context(self.runner.config.context.clone(), binding.client.clone())
+        .with_agent(node.id);
+        if let Some((_, context)) = followup {
+            executor = executor.with_followup(context.clone());
+        }
         if node.role != AgentRole::Executor {
             executor = executor.as_controller();
         }

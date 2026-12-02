@@ -81,6 +81,7 @@ pub struct Executor {
     /// Latest correction / reminder injected from the Supervisor.
     pending_intervention: Option<String>,
     goal_text: String,
+    followup: Option<String>,
     dod: Vec<String>,
     /// Token usage accumulated since `take_usage` was last called.
     pending_usage: TokenUsage,
@@ -130,6 +131,7 @@ impl Executor {
             history: Vec::new(),
             pending_intervention: None,
             goal_text,
+            followup: None,
             dod,
             pending_usage: TokenUsage::default(),
             context: polaris_core::ContextSettings::default(),
@@ -138,6 +140,16 @@ impl Executor {
             context_changed: false,
             compacted_items: vec![],
         }
+    }
+
+    pub(crate) fn with_agent(mut self, id: polaris_core::AgentId) -> Self {
+        self.prompt_cache_key = format!("polaris:execution:{id}");
+        self
+    }
+
+    pub(crate) fn with_followup(mut self, context: String) -> Self {
+        self.followup = Some(context);
+        self
     }
 
     pub fn as_controller(mut self) -> Self {
@@ -300,6 +312,12 @@ impl Executor {
         let step = loop {
             let response = loop {
                 let mut messages = self.build_messages();
+                if let Some(context) = &self.followup {
+                    messages.push(Message {
+                        role: Role::User,
+                        content: context.clone(),
+                    });
+                }
                 if let Some(intervention) = &self.pending_intervention {
                     messages.push(Message {
                         role: Role::User,

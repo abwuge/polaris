@@ -208,23 +208,28 @@ impl Orchestrator {
             .into_iter()
             .find(|n| n.role == AgentRole::Assistant && n.parent_id.is_none())
             .ok_or_else(|| RoleError::new("task has no assistant"))?;
-        if followup {
+        let root_followup = if followup {
             let (requests, deliveries) = self.store.followup_context(id, root.id).await?;
-            goal.text = format!(
-                "Respond to the latest user requests in this conversation. Use tools to carry out requested work and answer questions normally.\nOriginal request: {}\nPrevious outcome: {}\nRecent accepted replies: {}\nLatest requests, in order: {}",
-                goal.text,
+            let context = format!(
+                "Respond to the latest user requests in this conversation. Use tools to carry out requested work and answer questions normally.\nPrevious outcome: {}\nRecent accepted replies: {}\nLatest requests, in order: {}",
                 root.result,
                 serde_json::to_string(&deliveries).unwrap_or_default(),
                 serde_json::to_string(&requests).unwrap_or_default(),
             );
+            let original_goal = goal.text;
+            goal.text = format!("Original request: {original_goal}\n{context}");
             root.instruction = goal.text.clone();
-        }
+            Some((original_goal, context))
+        } else {
+            None
+        };
         let event_start = self.store.last_event_seq(id).await?;
         let chat_start = self.store.chat_signature(id).await?.0 as u64;
         let run = Arc::new(RunContext {
             runner: self.clone(),
             task: id,
             goal,
+            root_followup,
             started: Instant::now(),
             usage: Mutex::new(BudgetUsage::default()),
             events: Mutex::new(Telemetry::new(id, event_start)),
@@ -301,6 +306,7 @@ struct RunContext {
     runner: Orchestrator,
     task: TaskId,
     goal: Goal,
+    root_followup: Option<(String, String)>,
     started: Instant,
     usage: Mutex<BudgetUsage>,
     events: Mutex<Telemetry>,
