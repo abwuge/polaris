@@ -120,7 +120,7 @@
     retrying = true;
     retryError = "";
     try {
-      await session.request({ type: "retry_task", task_id: taskId });
+      await session.request({ type: "retry_task", request_id: crypto.randomUUID(), task_id: taskId });
     } catch (error) {
       retryError = connectionDetailLabel(error instanceof Error ? error.message : String(error));
     } finally {

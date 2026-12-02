@@ -16,6 +16,8 @@ type PendingRequest = {
   timer: number;
 };
 
+export class ConnectionLost extends Error {}
+
 export class PolarisClient {
   #seq = 0;
   #wire: TextWire;
@@ -55,6 +57,7 @@ export class PolarisClient {
   }
 
   send(command: Command): number {
+    if (this.#closed) throw new ConnectionLost("connection closed");
     const seq = this.#seq++;
     const frame: Frame<Command> = {
       seq,
@@ -81,7 +84,7 @@ export class PolarisClient {
     this.#closed = true;
     for (const pending of this.#pending.values()) {
       window.clearTimeout(pending.timer);
-      pending.reject(new Error("connection closed"));
+      pending.reject(new ConnectionLost("connection closed"));
     }
     this.#pending.clear();
     this.#wire.close();
@@ -93,7 +96,7 @@ export class PolarisClient {
       this.#closed = true;
       for (const pending of this.#pending.values()) {
         window.clearTimeout(pending.timer);
-        pending.reject(new Error("connection closed"));
+        pending.reject(new ConnectionLost("connection closed"));
       }
       this.#pending.clear();
       this.#wire.close();

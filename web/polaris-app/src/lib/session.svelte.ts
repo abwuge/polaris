@@ -1,6 +1,6 @@
 import { restoreTransportPlugins } from "./protocol/wire";
 import type { PendingAccountLogin, PluginInfo } from "./protocol/generated";
-import { PolarisClient } from "./protocol/client";
+import { ConnectionLost, PolarisClient } from "./protocol/client";
 import { readProfiles, type ConnectionProfile } from "./profile";
 import { connectionDetailLabel, taskStatusLabel } from "./i18n";
 import type {
@@ -18,6 +18,13 @@ import type {
   ServerEvent,
   TaskRow,
 } from "./protocol/generated";
+
+type WorkCommand = Extract<Command, { type: "start_task" | "retry_task" | "send_message" }>;
+type UnconfirmedWork = {
+  command: WorkCommand;
+  resolve: (event: ServerEvent) => void;
+  reject: (error: unknown) => void;
+};
 
 type ModelCatalog = {
   key: string;
@@ -82,6 +89,8 @@ export class Session {
   #chatRefresh: { task: string; again: boolean } | null = null;
   #reconnectTimer = 0;
   #reconnectAttempts = 0;
+  #resuming = false;
+  #unconfirmedWork = new Set<UnconfirmedWork>();
   get connected(): boolean {
     return this.connection === "connected";
   }
@@ -102,14 +111,23 @@ export class Session {
     if (this.profiles[0]) await this.connect(this.profiles[0]);
   }
   #scheduleReconnect(profile: ConnectionProfile, generation: number, resume: { task: string | null }): void {
-    if (this.#reconnectAttempts >= 5) return;
+    if (this.#reconnectAttempts >= 5) {
+      this.#resuming = false;
+      this.#rejectUnconfirmedWork();
+      return;
+    }
+    this.#resuming = true;
     const delay = Math.min(8000, 1000 * 2 ** this.#reconnectAttempts++);
     this.#reconnectTimer = window.setTimeout(() => {
       if (generation === this.#generation) void this.connect(profile, resume);
     }, delay);
   }
   async connect(profile: ConnectionProfile, resume?: { task: string | null }): Promise<boolean> {
-    if (!resume) this.#reconnectAttempts = 0;
+    if (!resume) {
+      this.#reconnectAttempts = 0;
+      this.#resuming = false;
+      this.#rejectUnconfirmedWork();
+    }
     const generation = ++this.#generation;
     window.clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = 0;
@@ -123,7 +141,7 @@ export class Session {
     this.plugins = [];
     this.pendingLogin = null;
     this.tasks = [];
-    this.clearTask();
+    if (!resume) this.clearTask();
     this.memory = null;
     this.connection = "connecting";
     this.connectionName = profile.label;
@@ -158,6 +176,7 @@ export class Session {
       }
       this.#reconnectAttempts = 0;
       this.client = client;
+      this.#resuming = false;
       this.connection = "connected";
       this.detail = "";
       for (const command of [
@@ -167,11 +186,8 @@ export class Session {
         { type: "get_settings" },
       ] as Command[])
         this.send(command);
-      if (resume?.task) {
-        const view = this.view;
-        this.openTask(resume.task);
-        this.view = view;
-      }
+      if (resume?.task && this.selected === resume.task) this.#subscribeTask(resume.task);
+      for (const work of this.#unconfirmedWork) void this.#transmitWork(client, work);
       return true;
     } catch (error) {
       if (generation === this.#generation) {
@@ -183,6 +199,8 @@ export class Session {
     }
   }
   close(): void {
+    this.#resuming = false;
+    this.#rejectUnconfirmedWork();
     ++this.#generation;
     window.clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = 0;
@@ -197,7 +215,28 @@ export class Session {
       this.fail(error);
     });
   }
+  #rejectUnconfirmedWork(): void {
+    for (const work of this.#unconfirmedWork) work.reject(new ConnectionLost("连接已断开，未收到提交确认"));
+    this.#unconfirmedWork.clear();
+  }
+  async #transmitWork(client: PolarisClient, work: UnconfirmedWork): Promise<void> {
+    try {
+      const result = await client.request(work.command);
+      if (this.#unconfirmedWork.delete(work)) work.resolve(result);
+    } catch (error) {
+      if (error instanceof ConnectionLost && (this.#resuming || (this.client && this.client !== client))) return;
+      if (this.#unconfirmedWork.delete(work)) work.reject(error);
+    }
+  }
   async request(command: Command): Promise<ServerEvent> {
+    if (command.type === "start_task" || command.type === "retry_task" || command.type === "send_message") {
+      if (!this.client && !this.#resuming) throw new Error("请先连接 Polaris");
+      return new Promise((resolve, reject) => {
+        const work = { command, resolve, reject };
+        this.#unconfirmedWork.add(work);
+        if (this.client) void this.#transmitWork(this.client, work);
+      });
+    }
     if (!this.client) throw new Error("请先连接 Polaris");
     const timeout =
       command.type === "list_provider_models" ||
@@ -288,6 +327,9 @@ export class Session {
       this.send({ type: "unsubscribe_task", task_id: this.selected });
     this.clearTask();
     this.selected = id;
+    this.#subscribeTask(id);
+  }
+  #subscribeTask(id: string): void {
     void this.request({ type: "get_task_snapshot", task_id: id })
       .then((response) => {
         if (this.selected !== id || response.type !== "task_snapshot") return;

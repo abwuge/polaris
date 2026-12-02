@@ -569,11 +569,14 @@ pub async fn handle_text_connection(
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
             command @ (Command::StartTask { .. } | Command::RetryTask { .. }) => {
+                let signature = serde_json::to_string(&command).expect("serializable task request");
                 let result = match command {
-                    Command::StartTask { goal, workspace, use_memory } => {
-                        start_task(&state, goal, DefinitionOfDone::default(), workspace, use_memory).await
+                    Command::StartTask { request_id, goal, workspace, use_memory } => {
+                        start_task(&state, (TaskId(request_id), &signature), goal, DefinitionOfDone::default(), workspace, use_memory).await
                     }
-                    Command::RetryTask { task_id } => retry_task(&state, task_id).await,
+                    Command::RetryTask { request_id, task_id } => {
+                        retry_task(&state, (TaskId(request_id), &signature), task_id).await
+                    }
                     _ => unreachable!(),
                 };
                 match result {
@@ -581,6 +584,7 @@ pub async fn handle_text_connection(
                         let _ = out_tx.send((Some(correlation), ServerEvent::TaskStarted { task_id }));
                         state.broadcast_global(ServerEvent::TasksChanged);
                     }
+                    Err(error) if error.is::<Cutover>() => break,
                     Err(error) => send_err(&out_tx, correlation, &error.to_string()),
                 }
             }
@@ -932,41 +936,53 @@ async fn build_snapshot(store: &Store, task_id: TaskId) -> anyhow::Result<Server
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("server update cutover")]
+struct Cutover;
+
 async fn start_task(
     state: &AppState,
+    (request_id, signature): (TaskId, &str),
     goal_text: String,
     dod: DefinitionOfDone,
     workspace: std::path::PathBuf,
     use_memory: bool,
 ) -> anyhow::Result<TaskId> {
-    let workspace = std::fs::canonicalize(workspace)?;
     let admission = state.pool.maintenance.admission().await;
-    match *admission {
-        Phase::Draining => return Ok(state.store.queue_task(
-            goal_text, dod, &workspace.display().to_string(), use_memory,
-        ).await?),
-        Phase::Closing => anyhow::bail!("服务正在切换，请重新连接后重试"),
-        Phase::Open => {}
+    if *admission == Phase::Closing {
+        return Err(Cutover.into());
     }
+    if let Some(task) = state.store.submitted_task(request_id, signature).await? {
+        return Ok(task);
+    }
+    let workspace = std::fs::canonicalize(workspace)?;
+    let workspace_text = workspace.display().to_string();
+    let workspace_guard = if *admission == Phase::Open {
+        state.pool.workspace_lock(workspace.clone()).await.try_lock_owned().ok()
+    } else {
+        None
+    };
+    let Some(workspace_guard) = workspace_guard else {
+        let task = state.store.create_submitted_task(
+            request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Pending,
+        ).await?;
+        if *admission == Phase::Open {
+            let state = state.clone();
+            tokio::spawn(async move { run_queued_task(&state, task).await });
+        }
+        return Ok(task);
+    };
+    let (orchestrator, initial) = task_runner(state, workspace, use_memory).await?;
+    let task_id = state.store.create_submitted_task(
+        request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Running,
+    ).await?;
+    if let Err(error) = state.store.save_task_model_plan(task_id, &initial).await {
+        let _ = state.store.finish_task_and_pending_chat(task_id, TaskStatus::Failed).await;
+        return Err(error.into());
+    }
+    state.pool.set_cancel(task_id, orchestrator.cancel_handle()).await;
     let activity = state.pool.maintenance.activity();
     drop(admission);
-    let workspace_guard = state
-        .pool
-        .workspace_lock(workspace.clone())
-        .await
-        .try_lock_owned()
-        .map_err(|_| anyhow::anyhow!("该工作目录已有任务运行，请先等待完成或停止任务"))?;
-    let (orchestrator, initial) = task_runner(state, workspace, use_memory).await?;
-    let task_id = orchestrator.prepare(goal_text, dod).await?;
-    state
-        .store
-        .set_memory_task_enabled(task_id, use_memory)
-        .await?;
-    state.store.save_task_model_plan(task_id, &initial).await?;
-    state
-        .pool
-        .set_cancel(task_id, orchestrator.cancel_handle())
-        .await;
 
     let state = state.clone();
     tokio::spawn(async move {
@@ -1001,13 +1017,11 @@ pub async fn restore_queued_work(state: &AppState) -> anyhow::Result<()> {
 }
 
 async fn run_queued_task(state: &AppState, task: TaskId) {
-    let admission = state.pool.maintenance.admission().await;
-    if *admission != Phase::Open {
-        return;
-    }
-    let _activity = state.pool.maintenance.activity();
-    drop(admission);
     if let Err(error) = execute_queued_task(state, task).await {
+        let admission = state.pool.maintenance.admission().await;
+        if *admission != Phase::Open {
+            return;
+        }
         warn!(%task, %error, "could not start queued task");
         let _ = state.store.finish_task_and_pending_chat(task, TaskStatus::Failed).await;
         state.broadcast_global(ServerEvent::TasksChanged);
@@ -1023,6 +1037,12 @@ async fn execute_queued_task(state: &AppState, task: TaskId) -> anyhow::Result<(
     }
     let workspace = std::fs::canonicalize(workspace)?;
     let workspace_guard = state.pool.workspace_lock(workspace.clone()).await.lock_owned().await;
+    let admission = state.pool.maintenance.admission().await;
+    if *admission != Phase::Open {
+        return Ok(());
+    }
+    let _activity = state.pool.maintenance.activity();
+    drop(admission);
     let use_memory = state.store.memory_task_enabled(task).await?;
     let (orchestrator, plan) = task_runner(state, workspace, use_memory).await?;
     state.store.save_task_model_plan(task, &plan).await?;
@@ -1123,12 +1143,18 @@ async fn run_task_round(
     let _ = tailer.await;
 }
 
-async fn retry_task(state: &AppState, task_id: TaskId) -> anyhow::Result<TaskId> {
+async fn retry_task(state: &AppState, request: (TaskId, &str), task_id: TaskId) -> anyhow::Result<TaskId> {
+    if *state.pool.maintenance.admission().await == Phase::Closing {
+        return Err(Cutover.into());
+    }
+    if let Some(task) = state.store.submitted_task(request.0, request.1).await? {
+        return Ok(task);
+    }
     let (task, workspace) = state.store.get_task(task_id).await?;
     anyhow::ensure!(task.status == TaskStatus::Failed, "只能重试失败的任务");
     let goal = state.store.get_goal(task.goal_id).await?;
     let use_memory = state.store.memory_task_enabled(task_id).await?;
-    start_task(state, goal.text, goal.dod, workspace.into(), use_memory).await
+    start_task(state, request, goal.text, goal.dod, workspace.into(), use_memory).await
 }
 
 pub fn dispatch_chat(state: AppState, task_id: TaskId) {
@@ -1330,7 +1356,11 @@ mod memory_protocol_tests {
         impl LlmClient for Model {
             async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
                 let input = request.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
-                let summary = if input.contains("deferred question") {
+                let summary = if input.contains("cutover question") {
+                    "cutover reply"
+                } else if input.contains("cutover goal") {
+                    "cutover result"
+                } else if input.contains("deferred question") {
                     "deferred reply"
                 } else if input.contains("queued goal") {
                     "queued result"
@@ -1360,7 +1390,7 @@ mod memory_protocol_tests {
             server_id: Uuid::new_v4(), server_version: "test".into(),
         };
         let old = make_state(store.clone());
-        let original = start_task(&old, "original goal".into(), Default::default(), workspace.clone(), false).await.unwrap();
+        let original = start_task(&old, (TaskId::new(), "original"), "original goal".into(), Default::default(), workspace.clone(), false).await.unwrap();
         timeout(Duration::from_secs(3), model.entered.notified()).await.unwrap();
         *old.pool.maintenance.admission().await = Phase::Draining;
 
@@ -1376,9 +1406,11 @@ mod memory_protocol_tests {
             task_id: original, message_id, content: "deferred question".into(),
             recipients: vec![], broadcast: false, confirmation: None,
         }).await, ServerEvent::Ok { .. }));
-        let ServerEvent::TaskStarted { task_id: queued } = roundtrip(&tx, &mut rx, 3, Command::StartTask {
+        let queued_command = Command::StartTask {
+            request_id: uuid::Uuid::new_v4(),
             goal: "queued goal".into(), workspace: workspace.clone(), use_memory: false,
-        }).await else { panic!("expected pending task ID") };
+        };
+        let ServerEvent::TaskStarted { task_id: queued } = roundtrip(&tx, &mut rx, 3, queued_command.clone()).await else { panic!("expected pending task ID") };
         assert_eq!(store.get_task(queued).await.unwrap().0.status, TaskStatus::Pending);
         assert!(!store.chat_messages(original).await.unwrap().iter().any(|m| m.id == message_id));
         assert!(timeout(Duration::from_millis(30), old.pool.maintenance.idle()).await.is_err());
@@ -1386,14 +1418,33 @@ mod memory_protocol_tests {
         timeout(Duration::from_secs(5), old.pool.maintenance.idle()).await.unwrap();
         assert_eq!(store.get_task(original).await.unwrap().0.status, TaskStatus::Succeeded);
         assert!(store.chat_messages(original).await.unwrap().iter().any(|m| m.content == "original result"));
+        let cutover_id = Uuid::new_v4();
+        let cutover_message = Uuid::new_v4();
+        let late_task = Command::StartTask {
+            request_id: cutover_id, goal: "cutover goal".into(), workspace: workspace.clone(), use_memory: false,
+        };
+        let late_chat = Command::SendMessage {
+            task_id: original, message_id: cutover_message, content: "cutover question".into(),
+            recipients: vec![], broadcast: false, confirmation: None,
+        };
         old.pool.maintenance.seal(old.pool.maintenance.admission().await);
+        for (seq, command) in [(4, late_task.clone()), (5, late_chat.clone())] {
+            tx.send(serde_json::to_string(&Frame { seq, correlation: None, payload: command }).unwrap()).unwrap();
+        }
         timeout(Duration::from_secs(3), connection).await.unwrap().unwrap();
+        while let Some(text) = rx.recv().await {
+            let frame: Frame<ServerEvent> = serde_json::from_str(&text).unwrap();
+            assert!(!matches!(frame.correlation, Some(4 | 5)));
+        }
+        assert_eq!(store.list_tasks().await.unwrap().len(), 2);
+        assert!(!store.chat_messages(original).await.unwrap().iter().any(|m| m.id == cutover_message));
         drop(old);
         drop(store);
 
         let store = Arc::new(Store::open(&db).await.unwrap());
         assert_eq!(store.reconcile_orphaned_tasks().await.unwrap(), 0);
-        restore_queued_work(&make_state(store.clone())).await.unwrap();
+        let replacement = make_state(store.clone());
+        restore_queued_work(&replacement).await.unwrap();
         timeout(Duration::from_secs(6), async {
             loop {
                 let messages = store.chat_messages(original).await.unwrap();
@@ -1406,6 +1457,39 @@ mod memory_protocol_tests {
                 sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap();
+        let (tx, receiver) = mpsc::unbounded_channel();
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let connection = tokio::spawn(handle_text_connection(receiver, out, replacement.clone(), "replacement-test"));
+        assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
+            token: "token".into(), client_id: Uuid::new_v4(),
+            client_kind: polaris_protocol::ClientKind::Web, protocol_version: PROTOCOL_VERSION.into(),
+        }).await, ServerEvent::HelloAccepted { .. }));
+        assert!(matches!(roundtrip(&tx, &mut rx, 2, queued_command).await,
+            ServerEvent::TaskStarted { task_id } if task_id == queued));
+        let response = roundtrip(&tx, &mut rx, 3, late_task.clone()).await;
+        let ServerEvent::TaskStarted { task_id: cutover_task } = response else {
+            panic!("expected cutover task to start: {response:?}");
+        };
+        assert!(matches!(roundtrip(&tx, &mut rx, 4, late_task).await,
+            ServerEvent::TaskStarted { task_id } if task_id == cutover_task));
+        for seq in [5, 6] {
+            assert!(matches!(roundtrip(&tx, &mut rx, seq, late_chat.clone()).await, ServerEvent::Ok { .. }));
+        }
+        timeout(Duration::from_secs(6), async {
+            while !store.chat_messages(original).await.unwrap().iter().any(|m| m.content == "cutover reply") {
+                sleep(Duration::from_millis(20)).await;
+            }
+            replacement.pool.maintenance.idle().await;
+        }).await.unwrap();
+        assert_eq!(store.list_tasks().await.unwrap().len(), 3);
+        assert_eq!(store.get_task(cutover_task).await.unwrap().0.status, TaskStatus::Succeeded);
+        let messages = store.chat_messages(original).await.unwrap();
+        assert_eq!(messages.iter().filter(|m| m.id == cutover_message).count(), 1);
+        assert_eq!(messages.iter().filter(|m| m.content == "cutover reply").count(), 1);
+        let messages = store.chat_messages(cutover_task).await.unwrap();
+        assert_eq!(messages.iter().filter(|m| m.content == "cutover result").count(), 1);
+        drop(tx);
+        connection.await.unwrap();
     }
 
     #[tokio::test]
@@ -1505,6 +1589,7 @@ mod memory_protocol_tests {
             ServerEvent::HelloAccepted { .. }
         ));
         let retry_command = Command::RetryTask {
+            request_id: uuid::Uuid::new_v4(),
             task_id: original.id,
         };
         assert!(
@@ -1519,11 +1604,14 @@ mod memory_protocol_tests {
 
         let ServerEvent::TaskStarted {
             task_id: retry_id, ..
-        } = roundtrip(&tx, &mut rx, 3, retry_command).await
+        } = roundtrip(&tx, &mut rx, 3, retry_command.clone()).await
         else {
             panic!("expected a new run");
         };
         assert_ne!(retry_id, original.id);
+        assert!(matches!(roundtrip(&tx, &mut rx, 4, retry_command).await,
+            ServerEvent::TaskStarted { task_id } if task_id == retry_id));
+        assert_eq!(store.list_tasks().await.unwrap().len(), 2);
         let (retry, retry_workspace) = store.get_task(retry_id).await.unwrap();
         let retry_goal = store.get_goal(retry.goal_id).await.unwrap();
         assert_eq!(retry_workspace, workspace.to_str().unwrap());
@@ -1672,6 +1760,7 @@ mod memory_protocol_tests {
             &mut rx,
             2,
             Command::StartTask {
+                request_id: uuid::Uuid::new_v4(),
                 goal: "Write out.txt".into(),
                 workspace: workspace.clone(),
                 use_memory: false,
@@ -1964,6 +2053,7 @@ mod memory_protocol_tests {
 
         let target = start_task(
             &state,
+            (TaskId::new(), "test"),
             "Compute an earlier result".into(),
             DefinitionOfDone::default(),
             workspace.clone(),
@@ -1977,6 +2067,7 @@ mod memory_protocol_tests {
 
         let source = start_task(
             &state,
+            (TaskId::new(), "test"),
             "Find the earlier result and ask for confirmation".into(),
             DefinitionOfDone::default(),
             workspace,

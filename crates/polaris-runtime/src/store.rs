@@ -13,8 +13,9 @@ use polaris_core::{
     DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId, InterventionLevel, TaskId, TaskState,
     TaskStatus,
 };
+use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Pool, Row, Sqlite};
+use sqlx::{Pool, Row, Sqlite, SqliteConnection};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -138,6 +139,11 @@ impl Store {
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (goal_id) REFERENCES goals(id)
             )",
+            "CREATE TABLE IF NOT EXISTS task_submissions (
+                request_id TEXT NOT NULL PRIMARY KEY,
+                signature TEXT NOT NULL,
+                task_id TEXT NOT NULL
+            )",
             "CREATE TABLE IF NOT EXISTS events (
                 task_id TEXT NOT NULL,
                 seq INTEGER NOT NULL,
@@ -213,6 +219,95 @@ impl Store {
         use_memory: bool,
     ) -> Result<TaskId> {
         let id = TaskId::new();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::insert_task(
+            &mut tx,
+            id,
+            text,
+            dod,
+            workspace,
+            use_memory,
+            TaskStatus::Pending,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Look up the accepted task for a submission without creating a task.
+    pub async fn submitted_task(&self, id: TaskId, signature: &str) -> Result<Option<TaskId>> {
+        let digest = format!("{:x}", Sha256::digest(signature.as_bytes()));
+        Self::lookup_submission(&self.pool, id, &digest).await
+    }
+
+    async fn lookup_submission<'e>(
+        executor: impl sqlx::Executor<'e, Database = Sqlite>,
+        id: TaskId,
+        signature: &str,
+    ) -> Result<Option<TaskId>> {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT s.signature, t.id FROM task_submissions s
+             LEFT JOIN tasks t ON t.id = s.task_id WHERE s.request_id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(executor)
+        .await?;
+        let Some((stored_signature, task_id)) = row else {
+            return Ok(None);
+        };
+        if stored_signature != signature {
+            return Err(StoreError::Invalid("此请求 ID 已用于不同的提交".into()));
+        }
+        let task_id =
+            task_id.ok_or_else(|| StoreError::Invalid("此请求对应的任务已移除".into()))?;
+        Ok(Some(TaskId(parse_uuid(&task_id)?)))
+    }
+
+    /// Persist a new submission and its task together, or return the original task on replay.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_submitted_task(
+        &self,
+        id: TaskId,
+        signature: &str,
+        text: String,
+        dod: DefinitionOfDone,
+        workspace: &str,
+        use_memory: bool,
+        status: TaskStatus,
+    ) -> Result<TaskId> {
+        let digest = format!("{:x}", Sha256::digest(signature.as_bytes()));
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(task_id) = Self::lookup_submission(&mut *tx, id, &digest).await? {
+            tx.commit().await?;
+            return Ok(task_id);
+        }
+        if !matches!(status, TaskStatus::Pending | TaskStatus::Running) {
+            return Err(StoreError::Invalid(
+                "提交任务的初始状态必须为等待或运行".into(),
+            ));
+        }
+        let task_id = TaskId::new();
+        // The ledger outlives task deletion, so a replay cannot recreate the task.
+        sqlx::query("INSERT INTO task_submissions(request_id,signature,task_id) VALUES (?,?,?)")
+            .bind(id.to_string())
+            .bind(digest)
+            .bind(task_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        Self::insert_task(&mut tx, task_id, text, dod, workspace, use_memory, status).await?;
+        tx.commit().await?;
+        Ok(task_id)
+    }
+
+    async fn insert_task(
+        conn: &mut SqliteConnection,
+        id: TaskId,
+        text: String,
+        dod: DefinitionOfDone,
+        workspace: &str,
+        use_memory: bool,
+        status: TaskStatus,
+    ) -> Result<()> {
         let goal = GoalId::new();
         let root = AgentNode {
             id: AgentId::new(),
@@ -226,36 +321,35 @@ impl Store {
             status: AgentStatus::Pending,
             result: String::new(),
         };
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = Utc::now().to_rfc3339();
         sqlx::query("INSERT INTO goals(id,text,dod_json,created_at) VALUES (?,?,?,?)")
             .bind(goal.0.to_string())
             .bind(&root.instruction)
             .bind(serde_json::to_string(&root.dod)?)
             .bind(&now)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-        sqlx::query("INSERT INTO tasks(id,goal_id,status,workspace,created_at,updated_at) VALUES (?,?,'pending',?,?,?)")
+        sqlx::query("INSERT INTO tasks(id,goal_id,status,workspace,created_at,updated_at) VALUES (?,?,?,?,?,?)")
             .bind(id.to_string())
             .bind(goal.0.to_string())
+            .bind(task_status_str(status))
             .bind(workspace)
             .bind(&now)
             .bind(&now)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         sqlx::query("INSERT INTO agent_nodes(id,task_id,body) VALUES (?,?,?)")
             .bind(root.id.to_string())
             .bind(id.to_string())
             .bind(serde_json::to_string(&root)?)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         sqlx::query("INSERT INTO memory_tasks(task_id,enabled) VALUES (?,?)")
             .bind(id.to_string())
             .bind(use_memory)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-        tx.commit().await?;
-        Ok(id)
+        Ok(())
     }
 
     /// List queued task IDs in insertion order. This does not claim them.
@@ -695,7 +789,7 @@ fn parse_intervention(s: &str) -> Result<InterventionLevel> {
         other => {
             return Err(StoreError::Invalid(format!(
                 "unknown intervention: {other}"
-            )))
+            )));
         }
     })
 }
@@ -703,6 +797,132 @@ fn parse_intervention(s: &str) -> Result<InterventionLevel> {
 #[cfg(test)]
 mod maintenance_queue_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn submitted_task_replays_after_reopen_and_rejects_conflicts_and_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = Store::open(&path).await.unwrap();
+        let request = TaskId::new();
+        assert_eq!(
+            store.submitted_task(request, "original").await.unwrap(),
+            None
+        );
+        let submit = |store: Store, signature| async move {
+            store
+                .create_submitted_task(
+                    request,
+                    signature,
+                    "goal".into(),
+                    Default::default(),
+                    "/work",
+                    false,
+                    TaskStatus::Pending,
+                )
+                .await
+        };
+        let task = submit(store.clone(), "original").await.unwrap();
+        store.pool.close().await;
+
+        let store = Store::open(&path).await.unwrap();
+        assert_eq!(
+            store.submitted_task(request, "original").await.unwrap(),
+            Some(task)
+        );
+        assert_eq!(submit(store.clone(), "original").await.unwrap(), task);
+        assert!(matches!(
+            store.submitted_task(request, "different").await,
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            submit(store.clone(), "different").await,
+            Err(StoreError::Invalid(_))
+        ));
+        assert_eq!(store.queued_tasks().await.unwrap(), vec![task]);
+        assert_eq!(store.agents(task).await.unwrap().len(), 1);
+        assert!(!store.memory_task_enabled(task).await.unwrap());
+
+        store
+            .set_task_status(task, TaskStatus::Succeeded)
+            .await
+            .unwrap();
+        store.delete_task(task).await.unwrap();
+        assert!(matches!(
+            store.submitted_task(request, "original").await,
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            submit(store.clone(), "original").await,
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(store.list_tasks().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn submitted_task_concurrent_duplicates_create_one_running_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store.sqlite")).await.unwrap();
+        let request = TaskId::new();
+        let submit = || {
+            store.create_submitted_task(
+                request,
+                "signature",
+                "goal".into(),
+                Default::default(),
+                "/work",
+                true,
+                TaskStatus::Running,
+            )
+        };
+        let (first, second) = tokio::join!(submit(), submit());
+        let task = first.unwrap();
+        assert_eq!(second.unwrap(), task);
+        assert_eq!(store.list_tasks().await.unwrap().len(), 1);
+        assert_eq!(
+            store.get_task(task).await.unwrap().0.status,
+            TaskStatus::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn submitted_task_rolls_back_ledger_on_memory_write_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store.sqlite")).await.unwrap();
+        sqlx::query("CREATE TRIGGER reject_memory BEFORE INSERT ON memory_tasks BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+            .execute(&store.pool).await.unwrap();
+        let request = TaskId::new();
+        assert!(
+            store
+                .create_submitted_task(
+                    request,
+                    "signature",
+                    "goal".into(),
+                    Default::default(),
+                    "/work",
+                    false,
+                    TaskStatus::Pending,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store.submitted_task(request, "signature").await.unwrap(),
+            None
+        );
+        for table in [
+            "task_submissions",
+            "goals",
+            "tasks",
+            "agent_nodes",
+            "memory_tasks",
+        ] {
+            let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 0, "unexpected row in {table}");
+        }
+    }
 
     #[tokio::test]
     async fn maintenance_queue_tasks_survive_reopen_and_reconcile_in_fifo_order() {
@@ -763,10 +983,12 @@ mod maintenance_queue_tests {
             .execute(&store.pool)
             .await
             .unwrap();
-        assert!(store
-            .queue_task("goal".into(), Default::default(), "/work", false)
-            .await
-            .is_err());
+        assert!(
+            store
+                .queue_task("goal".into(), Default::default(), "/work", false)
+                .await
+                .is_err()
+        );
         for table in ["goals", "tasks", "agent_nodes", "memory_tasks"] {
             let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
                 .fetch_one(&store.pool)

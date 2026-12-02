@@ -38,6 +38,7 @@
     const ok = await session.perform(() =>
       session.request({
         type: "start_task",
+        request_id: crypto.randomUUID(),
         goal: goal.trim(),
         workspace: resolvedWorkspace,
         use_memory: useMemory,

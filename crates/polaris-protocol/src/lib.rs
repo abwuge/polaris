@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.23";
+pub const PROTOCOL_VERSION: &str = "0.24";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -39,11 +39,13 @@ pub enum Command {
 
     // ---- Tasks ----
     StartTask {
+        request_id: Uuid,
         goal: String,
         workspace: PathBuf,
         use_memory: bool,
     },
     RetryTask {
+        request_id: Uuid,
         task_id: TaskId,
     },
     StopTask {
@@ -373,7 +375,7 @@ mod tests {
 
     #[test]
     fn task_commands_require_explicit_memory_choice() {
-        let mut value = serde_json::json!({"type":"start_task","goal":"task","workspace":"/tmp"});
+        let mut value = serde_json::json!({"type":"start_task","goal":"task","workspace":"/tmp","request_id":Uuid::new_v4()});
         assert!(serde_json::from_value::<Command>(value.clone()).is_err());
         for enabled in [true, false] {
             value["use_memory"] = enabled.into();

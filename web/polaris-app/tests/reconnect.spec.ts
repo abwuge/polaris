@@ -24,3 +24,46 @@ test('retries a server cutover and subscribes to the open conversation again', a
   await expect.poll(() => subscriptions, { timeout: 10000 }).toEqual([1, 3]);
   await expect(page.getByRole('button', { name: '运行详情' })).toBeVisible();
 });
+
+test('replays a task submitted at cutover with the same request ID', async ({ page }) => {
+  const submissions: string[] = [];
+  await openFixtureApp(page, {
+    command(command, attempt, socket) {
+      if (command.type !== 'start_task') return;
+      submissions.push(command.request_id);
+      if (attempt === 1) {
+        socket.close({ code: 1012 });
+        return false;
+      }
+      return { type: 'task_started', task_id: 'layout-task-0' };
+    },
+  });
+  await page.getByRole('textbox', { name: '任务目标' }).fill('Start during cutover');
+  await page.getByRole('button', { name: '开始任务' }).click();
+  await expect(page.getByRole('button', { name: '运行详情' })).toBeVisible();
+  expect(submissions).toHaveLength(2);
+  expect(submissions[0]).toMatch(/^[0-9a-f-]{36}$/);
+  expect(submissions[1]).toBe(submissions[0]);
+});
+
+test('replays an unacknowledged chat message without a new message ID', async ({ page }) => {
+  const submissions: string[] = [];
+  await openFixtureApp(page, {
+    command(command, attempt, socket) {
+      if (command.type !== 'send_message') return;
+      submissions.push(command.message_id);
+      if (attempt === 1) {
+        socket.close({ code: 1012 });
+        return false;
+      }
+      return { type: 'ok', correlation: 0 };
+    },
+  });
+  await page.getByRole('listitem').filter({ hasText: runningTask }).locator('.task-item').click();
+  const draft = page.getByRole('textbox', { name: '聊天消息' });
+  await draft.fill('A message at cutover');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(draft).toHaveValue('');
+  expect(submissions).toHaveLength(2);
+  expect(submissions[1]).toBe(submissions[0]);
+});

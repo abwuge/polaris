@@ -46,6 +46,7 @@ function respond(command: Command, seq: number): ServerEvent {
       records: [], revisions: [], changes: [], usages: [], evidence: [], index_status: 'disabled',
       jobs: [{ id: 'layout-job', task_id: tasks[0].id, status: 'failed', attempts: 1, message: 'Fixture job failed', tokens_used: 0, input_tokens: null, output_tokens: null, cached_input_tokens: null, unconfirmed_tokens: 0 }],
     } };
+    case 'get_task_chat': return { type: 'task_chat', task_id: command.task_id, messages: [] };
     case 'subscribe_task':
     case 'unsubscribe_task':
     case 'stop_task': return { type: 'ok', correlation: seq };
@@ -55,7 +56,7 @@ function respond(command: Command, seq: number): ServerEvent {
 
 export async function openFixtureApp(page: Page, hooks?: {
   connect?: (socket: WebSocketRoute, attempt: number) => boolean | void;
-  command?: (command: Command, attempt: number) => void;
+  command?: (command: Command, attempt: number, socket: WebSocketRoute) => ServerEvent | false | void;
 }) {
   const ws = 'ws://layout-fixture.invalid/ws';
   let connections = 0;
@@ -64,9 +65,10 @@ export async function openFixtureApp(page: Page, hooks?: {
     if (hooks?.connect?.(socket, attempt) === false) return;
     socket.onMessage((message) => {
       const request = JSON.parse(String(message)) as Frame<Command>;
-      hooks?.command?.(request.payload, attempt);
+      const override = hooks?.command?.(request.payload, attempt, socket);
+      if (override === false) return;
       const response: Frame<ServerEvent> = {
-        seq: request.seq, correlation: request.seq, payload: respond(request.payload, request.seq),
+        seq: request.seq, correlation: request.seq, payload: override ?? respond(request.payload, request.seq),
       };
       socket.send(JSON.stringify(response));
     });
