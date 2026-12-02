@@ -460,6 +460,20 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
 
     let violet_id = violet.id.clone();
     let version = violet.version;
+    violet.status = "archived".into();
+    let mut violet = service
+        .store
+        .memory_commit(violet, version, "user", "fixture")
+        .await
+        .unwrap()
+        .after;
+    request.messages.push(Message {
+        role: Role::User,
+        content: "Continue after archiving violet".into(),
+    });
+    client.complete(request.clone()).await.unwrap();
+
+    let version = violet.version;
     violet.status = "deleted".into();
     service
         .store
@@ -480,13 +494,15 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     let repeated = requests[2].response_input();
     let amended = requests[3].response_input();
     let reactivated = requests[4].response_input();
-    let revoked = requests[5].response_input();
-    let disabled = requests[6].response_input();
+    let archived = requests[5].response_input();
+    let revoked = requests[6].response_input();
+    let disabled = requests[7].response_input();
     assert!(after.starts_with(&before));
     assert!(repeated.starts_with(&after));
     assert_eq!(repeated.len(), after.len() + 1);
     assert!(amended.starts_with(&repeated));
     assert!(reactivated.starts_with(&amended));
+    assert!(archived.starts_with(&reactivated));
     assert!(revoked.starts_with(&disabled));
     assert_eq!(revoked.len(), disabled.len() + 1);
 
@@ -514,6 +530,11 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
         serde_json::json!([violet_id])
     );
     assert_eq!(delta(&reactivated)["remove"], serde_json::json!([amber_id]));
+    let archived_delta = delta(&archived);
+    assert_eq!(archived_delta["remove"], serde_json::json!([violet_id]));
+    assert!(!serde_json::to_string(&archived_delta["update"])
+        .unwrap()
+        .contains(&violet_id));
     assert_eq!(delta(&revoked)["update"][0]["id"], amber_id);
     assert_eq!(delta(&revoked)["update"][0]["content"], "amber");
     assert_eq!(

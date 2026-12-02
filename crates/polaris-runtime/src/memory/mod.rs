@@ -381,15 +381,20 @@ impl MemoryService {
             .bind(task.to_string()).bind(serde_json::to_value(role)?.as_str().unwrap_or_default()).fetch_all(&self.store.pool).await?.into_iter().collect();
         let mut candidates = Vec::new();
         for r in records {
-            let excluded = inapplicable
+            let ineligible = inapplicable
                 .contains(&r.id)
                 .then_some("用户标记本任务此角色不适用".into())
-                .or_else(|| valid(&r, now))
                 .or_else(|| active_ids.contains(&r.id).then_some("已被替代".into()))
                 .or_else(|| {
                     (!r.roles.is_empty() && !r.roles.contains(&role))
                         .then_some("不适用于此角色".into())
                 });
+            // Archiving deactivates an item already seen by this role. A lost
+            // scope or role entitlement still clears it from the prompt history.
+            if r.status == "archived" && ineligible.is_none() && validity_period(&r, now).is_none() {
+                previous_ids.remove(&r.id);
+            }
+            let excluded = ineligible.or_else(|| valid(&r, now));
             if let Some(reason) = excluded {
                 usage.excluded.push(MemoryExclusion {
                     memory_id: r.id,
@@ -563,6 +568,10 @@ fn valid(r: &MemoryRecord, now: chrono::DateTime<Utc>) -> Option<String> {
     if !["active", "tentative", "conflict"].contains(&r.status.as_str()) {
         return Some(format!("状态：{}", r.status));
     }
+    validity_period(r, now)
+}
+
+fn validity_period(r: &MemoryRecord, now: chrono::DateTime<Utc>) -> Option<String> {
     if r.valid_until
         .as_deref()
         .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
