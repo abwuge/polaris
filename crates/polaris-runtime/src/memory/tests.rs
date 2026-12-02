@@ -417,7 +417,7 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
                 .after,
         );
     }
-    let [mut violet, amber] = records.try_into().unwrap();
+    let [mut violet, mut amber] = records.try_into().unwrap();
     let capture = Arc::new(Capture(Mutex::new(vec![])));
     let client = service.client(capture.clone(), task, AgentRole::Executor);
     let mut request = request();
@@ -440,6 +440,24 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     });
     client.complete(request.clone()).await.unwrap();
 
+    let amber_id = amber.id.clone();
+    let version = amber.version;
+    amber.confidence = 0.95;
+    service
+        .store
+        .memory_commit(amber, version, "user", "fixture")
+        .await
+        .unwrap();
+    client.complete(request.clone()).await.unwrap();
+
+    for _ in 0..3 {
+        request.messages.push(Message {
+            role: Role::User,
+            content: "violet".into(),
+        });
+    }
+    client.complete(request.clone()).await.unwrap();
+
     let violet_id = violet.id.clone();
     let version = violet.version;
     violet.status = "deleted".into();
@@ -460,11 +478,15 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     let before = requests[0].response_input();
     let after = requests[1].response_input();
     let repeated = requests[2].response_input();
-    let revoked = requests[3].response_input();
-    let disabled = requests[4].response_input();
+    let amended = requests[3].response_input();
+    let reactivated = requests[4].response_input();
+    let revoked = requests[5].response_input();
+    let disabled = requests[6].response_input();
     assert!(after.starts_with(&before));
     assert!(repeated.starts_with(&after));
     assert_eq!(repeated.len(), after.len() + 1);
+    assert!(amended.starts_with(&repeated));
+    assert!(reactivated.starts_with(&amended));
     assert!(revoked.starts_with(&disabled));
     assert_eq!(revoked.len(), disabled.len() + 1);
 
@@ -480,16 +502,31 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     assert_eq!(initial["remove"], serde_json::json!([]));
     let replaced = delta(&after);
     assert_eq!(replaced["update"].as_array().unwrap().len(), 1);
-    assert_eq!(replaced["update"][0]["id"], amber.id);
+    assert_eq!(replaced["update"][0]["id"], amber_id);
     assert_eq!(replaced["remove"], serde_json::json!([violet_id]));
-    assert_eq!(delta(&revoked)["update"], replaced["update"]);
+    assert_eq!(
+        delta(&amended)["update"],
+        serde_json::json!([{"id": amber_id, "confidence": 0.95f32}]),
+    );
+    assert_eq!(delta(&reactivated)["update"], serde_json::json!([]));
+    assert_eq!(
+        delta(&reactivated)["activate"],
+        serde_json::json!([violet_id])
+    );
+    assert_eq!(delta(&reactivated)["remove"], serde_json::json!([amber_id]));
+    assert_eq!(delta(&revoked)["update"][0]["id"], amber_id);
+    assert_eq!(delta(&revoked)["update"][0]["content"], "amber");
+    assert_eq!(
+        delta(&revoked)["update"][0]["confidence"],
+        serde_json::json!(0.95f32)
+    );
     assert_eq!(delta(&revoked)["remove"], serde_json::json!([]));
     assert!(!serde_json::to_string(&revoked)
         .unwrap()
         .contains(&violet_id));
     assert!(!serde_json::to_string(&disabled)
         .unwrap()
-        .contains(&amber.id));
+        .contains(&amber_id));
 }
 
 #[tokio::test]
