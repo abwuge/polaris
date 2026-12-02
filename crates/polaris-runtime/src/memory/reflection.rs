@@ -1,4 +1,4 @@
-use super::{scope, MemoryService};
+use super::{context_excerpt, lexical_score, query_words, scope, MemoryService};
 use crate::{
     llm::{LlmClient, LlmRequest, Message, ModelId, Role},
     store::{Result, StoreError},
@@ -36,6 +36,52 @@ Return ONLY JSON {"changes":[...]}, at most 8 changes. Return an empty list when
 Each change: action (create/update/archive), memory_id (empty for create), expected_version (0 for create, exactly current version otherwise), title, content, status (active/tentative/conflict/archived), confidence (0..1), source_ids (actual evidence IDs), inference (boolean), global (boolean), scope_reason, valid_until (RFC3339 or null), supersedes (IDs merged or replaced), related_ids (IDs), roles (executor/quality_gate/assistant/tech_director, empty=all), reason.
 Write each memory as one independently reusable fact or judgment. Give it a specific title and include enough context, conditions, and evidence to understand it on its own. Split points that can be recalled, corrected, or become stale independently. Keep the steps and observed outcome that support a single procedure together. Do not write topic headings, category records, or multi-topic summaries.
 Update a record only when the same fact or judgment changes. Store a separately useful point in its own record and use related_ids when the link helps recall. Merge only duplicate records about the same point, preserving all their source IDs. If reorganizing an existing broad record, preserve every still-useful point in separate records before removing it from the original. When the change cap prevents a complete split, leave the original intact. Preserve scope unless a generalized preference/procedure is demonstrably useful across projects; explain that inference in scope_reason. Never move project facts to global. User corrections outweigh old preferences/agent conjecture. Resolve contradictions using source kind, scope and time; when unresolved use conflict and explain both sides. Unproven claims/inferences use tentative and low confidence. Overdue records may be archived; forgetting must be reversible. User locks/deletions/edits must be respected. Existing historical sources may support an update together with new evidence. Don't manufacture source IDs or facts. Never store credentials."#;
+
+pub(super) fn reflection_candidates(
+    goal: &Goal,
+    evidence: &[MemoryEvidence],
+    records: Vec<MemoryRecord>,
+) -> Vec<MemoryRecord> {
+    let mut terms = vec![query_words(&context_excerpt(&goal.text, 900))];
+    terms.extend(
+        evidence
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.kind.as_str(),
+                    "user_statement" | "tool_observation" | "acceptance_result"
+                )
+            })
+            .take(16)
+            .map(|entry| query_words(&context_excerpt(&entry.content, 550))),
+    );
+    let evidence_ids: std::collections::HashSet<_> =
+        evidence.iter().map(|entry| &entry.id).collect();
+    let mut ranked: Vec<_> = records
+        .into_iter()
+        .filter(|r| r.status != "deleted")
+        .map(|record| {
+            let text = format!("{} {}", record.title, record.content).to_lowercase();
+            let relevance = terms
+                .iter()
+                .map(|words| lexical_score(words, &text))
+                .fold(0.0, f32::max);
+            let shared_source = record.source_ids.iter().any(|id| evidence_ids.contains(id));
+            (record, relevance, shared_source)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+            .then_with(|| a.0.id.cmp(&b.0.id))
+    });
+    ranked
+        .into_iter()
+        .take(32)
+        .map(|(record, _, _)| record)
+        .collect()
+}
 
 impl MemoryService {
     pub async fn process_next_job(
@@ -140,18 +186,11 @@ impl MemoryService {
         let (task, workspace) = self.store.get_task(task_id).await?;
         let goal = self.store.get_goal(task.goal_id).await?;
         let evidence = self.store.memory_task_evidence(task_id).await?;
-        let records = self.store.memory_records(Some(&workspace)).await?;
-        let versions: HashMap<_, _> = records.iter().map(|r| (r.id.clone(), r.version)).collect();
-        let mut data = serde_json::json!({"task_id":task_id,"task_status":task.status,"workspace":scope(&workspace),"goal":goal,"evidence":evidence,"existing":[]});
-        let mut ranked = records;
-        ranked.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        for r in ranked.into_iter().filter(|r| r.status != "deleted") {
-            let value = serde_json::to_value(&r)?;
-            data["existing"].as_array_mut().unwrap().push(value);
-            if data["existing"].as_array().unwrap().len() >= 32 {
-                break;
-            }
-        }
+        let project = scope(&workspace);
+        let records = self.store.memory_records(Some(&project)).await?;
+        let existing = reflection_candidates(&goal, &evidence, records);
+        let versions: HashMap<_, _> = existing.iter().map(|r| (r.id.clone(), r.version)).collect();
+        let data = serde_json::json!({"task_id":task_id,"task_status":task.status,"workspace":project,"goal":goal,"evidence":evidence,"existing":existing});
         let user = serde_json::to_string(&data)?;
         let (client, model) = match client {
             Some(c) => c,
@@ -255,7 +294,7 @@ impl MemoryService {
                 "memory maintenance paused during reflection".into(),
             ));
         }
-        let latest = self.store.memory_records(Some(&workspace)).await?;
+        let latest = self.store.memory_records(Some(&project)).await?;
         if latest
             .iter()
             .any(|r| versions.get(&r.id).is_some_and(|v| *v != r.version))
@@ -297,8 +336,7 @@ impl MemoryService {
         let mut record = if p.action == "create" {
             let records = self.store.memory_records(Some(&project)).await?;
             if let Some(existing) = records.iter().find(|r| {
-                r.title == p.title
-                    && r.scope == if p.global { "global" } else { &project }
+                r.title == p.title && r.scope == if p.global { "global" } else { &project }
             }) {
                 if p.source_ids
                     .iter()

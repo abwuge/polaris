@@ -898,3 +898,137 @@ async fn index_failures_back_off_without_blocking_other_records_and_edits_reset_
         .unwrap();
     assert_eq!(count, 1);
 }
+
+#[tokio::test]
+async fn recall_uses_the_latest_role_local_observation_after_a_long_goal() {
+    let (workspace, service, task) = setup().await;
+    let source = service
+        .store
+        .memory_evidence(task, "user_statement", "fixture")
+        .await
+        .unwrap();
+    let mut memory = record(workspace.path().to_str().unwrap(), source.id);
+    memory.title = "profiling overhead".into();
+    memory.content = "Measure profiler overhead separately from kernel execution.".into();
+    memory.paths.clear();
+    let stored = service
+        .store
+        .memory_commit(memory, 0, "user", "fixture")
+        .await
+        .unwrap()
+        .after;
+
+    let capture = Arc::new(Capture(Mutex::new(vec![])));
+    let client = service.client(capture, task, AgentRole::Executor);
+    let mut request = request();
+    request.messages[0].content = "generic goal ".repeat(200);
+    request.messages.push(Message {
+        role: Role::User,
+        content: format!(
+            "step 9: run profiler\nobservation: {} profiling overhead",
+            "neutral ".repeat(180)
+        ),
+    });
+    client.complete(request).await.unwrap();
+
+    let snapshot = service.snapshot(None, None).await.unwrap();
+    let item = snapshot.usages[0]
+        .packet
+        .items
+        .iter()
+        .find(|item| item.memory_id == stored.id)
+        .unwrap();
+    assert!(item.reason.contains("近期情境"));
+}
+
+#[tokio::test]
+async fn associations_stop_at_two_hops_and_respect_role_visibility() {
+    let (workspace, service, task) = setup().await;
+    let source = service
+        .store
+        .memory_evidence(task, "user_statement", "fixture")
+        .await
+        .unwrap();
+    let mut records = Vec::new();
+    for title in ["distant", "second", "bridge", "thermometer"] {
+        let mut memory = record(workspace.path().to_str().unwrap(), source.id.clone());
+        memory.title = title.into();
+        memory.content = title.into();
+        memory.paths.clear();
+        memory.related_ids = records
+            .last()
+            .map(|r: &MemoryRecord| vec![r.id.clone()])
+            .unwrap_or_default();
+        records.push(
+            service
+                .store
+                .memory_commit(memory, 0, "user", "fixture")
+                .await
+                .unwrap()
+                .after,
+        );
+    }
+
+    let usage = service
+        .compose(task, AgentRole::Executor, "thermometer")
+        .await
+        .unwrap();
+    assert!(usage
+        .packet
+        .items
+        .iter()
+        .any(|item| item.memory_id == records[1].id && item.reason.contains("二跳关联")));
+    assert!(!usage
+        .packet
+        .items
+        .iter()
+        .any(|item| item.memory_id == records[0].id));
+
+    let mut bridge = records[2].clone();
+    let version = bridge.version;
+    bridge.roles = vec![AgentRole::QualityGate];
+    service
+        .store
+        .memory_commit(bridge, version, "user", "fixture")
+        .await
+        .unwrap();
+    let usage = service
+        .compose(task, AgentRole::Executor, "thermometer")
+        .await
+        .unwrap();
+    assert!(!usage
+        .packet
+        .items
+        .iter()
+        .any(|item| item.memory_id == records[1].id));
+}
+
+#[tokio::test]
+async fn reflection_brings_forward_an_old_memory_matching_recent_evidence() {
+    let (workspace, service, task) = setup().await;
+    let (task_state, _) = service.store.get_task(task).await.unwrap();
+    let goal = service.store.get_goal(task_state.goal_id).await.unwrap();
+    let evidence = service
+        .store
+        .memory_evidence(task, "tool_observation", "thermometer drift")
+        .await
+        .unwrap();
+    let mut old = record(
+        workspace.path().to_str().unwrap(),
+        "previous-evidence".into(),
+    );
+    old.title = "Thermometer drift".into();
+    old.content = "Repeat the zero-point check after any drift.".into();
+    old.updated_at = "2020-01-01T00:00:00Z".into();
+    let mut records = vec![old.clone()];
+    for index in 0..40 {
+        let mut unrelated = record(workspace.path().to_str().unwrap(), "other-evidence".into());
+        unrelated.title = format!("unrelated item {index}");
+        unrelated.content.clear();
+        unrelated.updated_at = "2026-01-01T00:00:00Z".into();
+        records.push(unrelated);
+    }
+    let candidates = super::reflection::reflection_candidates(&goal, &[evidence], records);
+    assert_eq!(candidates.len(), 32);
+    assert_eq!(candidates[0].id, old.id);
+}

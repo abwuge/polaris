@@ -12,7 +12,12 @@ use polaris_core::*;
 pub use reflection::MemoryProposal;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use uuid::Uuid;
 
 pub fn hash(text: &str) -> String {
@@ -125,7 +130,9 @@ impl MemoryService {
             loop {
                 if let Ok(settings) = this.store.load_app_settings().await {
                     if settings.memory.enabled {
-                        this.embeddings.prepare(&settings.memory.embedding, tick.is_multiple_of(60)).await;
+                        this.embeddings
+                            .prepare(&settings.memory.embedding, tick.is_multiple_of(60))
+                            .await;
                         if !settings.memory.maintenance_paused {
                             if let Err(e) = this.process_next_job(None).await {
                                 tracing::warn!(
@@ -139,10 +146,15 @@ impl MemoryService {
                         // One record per iteration: queries can jump ahead of background inference.
                         let _ = this.index_one(&settings.memory.embedding).await;
                     } else {
-                        this.embeddings.prepare(&EmbeddingSettings {
-                            backend: "disabled".into(),
-                            ..settings.memory.embedding.clone()
-                        }, false).await;
+                        this.embeddings
+                            .prepare(
+                                &EmbeddingSettings {
+                                    backend: "disabled".into(),
+                                    ..settings.memory.embedding.clone()
+                                },
+                                false,
+                            )
+                            .await;
                     }
                 }
                 tick = tick.wrapping_add(1);
@@ -240,8 +252,19 @@ impl MemoryService {
         role: AgentRole,
         query: &str,
     ) -> crate::store::Result<MemoryUsage> {
+        self.compose_queries(task, role, vec![("查询", query, 1800)], false)
+            .await
+    }
+
+    async fn compose_queries(
+        &self,
+        task: TaskId,
+        role: AgentRole,
+        queries: Vec<(&str, &str, usize)>,
+        include_goal: bool,
+    ) -> crate::store::Result<MemoryUsage> {
         let settings = self.store.load_app_settings().await?.memory;
-        let (_, workspace) = self.store.get_task(task).await?;
+        let (task_state, workspace) = self.store.get_task(task).await?;
         let project = scope(&workspace);
         let mut usage = MemoryUsage {
             id: Uuid::new_v4().to_string(),
@@ -267,42 +290,59 @@ impl MemoryService {
             .filter(|r| valid(r, now).is_none())
             .flat_map(|r| r.supersedes.iter().cloned())
             .collect();
-        // Queries are bounded and cached locally; composer never needs an online LLM call.
-        let query: String = query.chars().take(1800).collect();
-        let query = self.store.memory_scrub(&query).await;
-        let query_words = query_words(&query);
-        let key = self.embeddings.key(&settings.embedding);
-        let vector = if !self.embeddings.available(&settings.embedding) {
-            None
+        let contract = if include_goal {
+            let goal = self.store.get_goal(task_state.goal_id).await?;
+            std::iter::once(goal.text)
+                .chain(goal.dod.criteria)
+                .chain(goal.dod.checks)
+                .collect::<Vec<_>>()
+                .join("\n")
         } else {
-            tokio::time::timeout(
+            String::new()
+        };
+        let mut seen = HashSet::new();
+        let mut texts = Vec::new();
+        let mut terms = Vec::new();
+        for (source, query, limit) in queries.into_iter().chain([("任务目标", &*contract, 700)])
+        {
+            if query.trim().is_empty() {
+                continue;
+            }
+            let query = context_excerpt(&self.store.memory_scrub(query).await, limit);
+            if seen.insert(query.clone()) {
+                terms.push((source, query_words(&query)));
+                texts.push(query);
+            }
+        }
+        let key = self.embeddings.key(&settings.embedding);
+        let mut similarities = HashMap::<String, f32>::new();
+        if !texts.is_empty() && self.embeddings.available(&settings.embedding) {
+            let result = tokio::time::timeout(
                 Duration::from_millis(350),
                 self.embeddings
-                    .embed_billed(&settings.embedding, vec![query.clone()], true),
+                    .embed_billed(&settings.embedding, texts, true),
             )
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .and_then(|(v, tokens)| {
+            .await;
+            if let Ok(Ok((vectors, tokens))) = result {
                 usage.embedding_tokens = tokens;
-                v.into_iter().next()
-            })
-        };
-        let vector = vector.filter(|_| self.embeddings.key(&settings.embedding) == key);
-        let mut similarities = std::collections::HashMap::<String, f32>::new();
-        if let Some(vector) = vector {
-            let rows=sqlx::query("SELECT v.memory_id,v.vector FROM memory_vectors v JOIN memory_records r ON r.id=v.memory_id WHERE v.model_key=? AND r.scope IN (?, 'global') AND r.status IN ('active','tentative','conflict')")
-                .bind(key).bind(&project).fetch_all(&self.store.pool).await?;
-            for row in rows {
-                let bytes: Vec<u8> = row.get("vector");
-                let stored: Vec<f32> = bytes
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                    .collect();
-                if let Some(sim) = cosine(&vector, &stored) {
-                    let id: String = row.get("memory_id");
-                    let e = similarities.entry(id).or_insert(-1.0);
-                    *e = e.max(sim);
+                if self.embeddings.key(&settings.embedding) == key {
+                    let rows = sqlx::query("SELECT v.memory_id,v.vector FROM memory_vectors v JOIN memory_records r ON r.id=v.memory_id WHERE v.model_key=? AND r.scope IN (?, 'global') AND r.status IN ('active','tentative','conflict')")
+                        .bind(key).bind(&project).fetch_all(&self.store.pool).await?;
+                    for row in rows {
+                        let bytes: Vec<u8> = row.get("vector");
+                        let stored: Vec<f32> = bytes
+                            .chunks_exact(4)
+                            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                            .collect();
+                        if let Some(sim) = vectors
+                            .iter()
+                            .filter_map(|query| cosine(query, &stored))
+                            .max_by(f32::total_cmp)
+                        {
+                            let score = similarities.entry(row.get("memory_id")).or_insert(-1.0);
+                            *score = score.max(sim);
+                        }
+                    }
                 }
             }
         }
@@ -326,14 +366,21 @@ impl MemoryService {
                 });
                 continue;
             }
-            let lex = lexical_score(&query_words, &format!("{} {}", r.title, r.content));
+            let match_text = format!("{} {}", r.title, r.content).to_lowercase();
+            let (lex, source) = terms
+                .iter()
+                .map(|(source, words)| (lexical_score(words, &match_text), *source))
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap_or((0.0, "查询"));
             let fixed = r
                 .paths
                 .iter()
                 .filter(|p| {
                     p.priority >= 80
                         || (!p.disclosure.is_empty()
-                            && lexical_score(&query_words, &p.disclosure) > 0.2)
+                            && terms.iter().any(|(_, words)| {
+                                lexical_score(words, &p.disclosure.to_lowercase()) > 0.2
+                            }))
                 })
                 .map(|p| (p.priority.clamp(0, 100) as f32) / 100.0)
                 .fold(0.0f32, f32::max);
@@ -341,34 +388,29 @@ impl MemoryService {
             let recent = chrono::DateTime::parse_from_rfc3339(&r.updated_at)
                 .ok()
                 .is_some_and(|d| now.signed_duration_since(d).num_days() < 7);
-            let score = (lex * 1.4
-                + semantic.max(0.0) * 0.6
-                + fixed
-                + if recent { 0.08 } else { 0.0 })
-                * (0.4 + r.confidence * 0.6);
-            let reason=format!("全文={lex:.2}, 语义={semantic:.2}, 入口={fixed:.2}, 近期={recent}");
+            let score =
+                (lex * 1.4 + semantic.max(0.0) * 0.6 + fixed + if recent { 0.08 } else { 0.0 })
+                    * (0.4 + r.confidence * 0.6);
+            let reason = if lex > 0.0 {
+                format!(
+                    "全文={lex:.2}（{source}）, 语义={semantic:.2}, 入口={fixed:.2}, 近期={recent}"
+                )
+            } else {
+                format!("全文={lex:.2}, 语义={semantic:.2}, 入口={fixed:.2}, 近期={recent}")
+            };
             candidates.push((r, score, reason));
         }
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
-        let seeds: Vec<_> = candidates
-            .iter()
-            .take(4)
-            .filter(|(_, s, _)| *s > 0.2)
-            .map(|(r, _, _)| r.id.clone())
-            .collect();
-        let mut linked = std::collections::HashSet::new();
-        for seed in seeds {
-            let edges = sqlx::query("SELECT parent_id,child_id FROM memory_links WHERE kind='related' AND (parent_id=? OR child_id=?)")
-                .bind(&seed).bind(&seed).fetch_all(&self.store.pool).await?;
-            for edge in edges {
-                linked.insert(edge.get::<String, _>("parent_id"));
-                linked.insert(edge.get::<String, _>("child_id"));
-            }
-        }
-        for (r, s, reason) in &mut candidates {
-            if linked.contains(&r.id) {
-                *s += 0.25;
-                reason.push_str(", 一跳关联");
+        // Spread only through candidates eligible in this task and role.
+        let links = associations(&candidates);
+        for (r, score, reason) in &mut candidates {
+            if let Some(hops) = links.get(&r.id) {
+                *score += if *hops == 1 { 0.25 } else { 0.125 };
+                reason.push_str(if *hops == 1 {
+                    ", 一跳关联"
+                } else {
+                    ", 二跳关联"
+                });
             }
         }
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
@@ -427,6 +469,64 @@ impl MemoryService {
         Ok(usage)
     }
 }
+fn associations(candidates: &[(MemoryRecord, f32, String)]) -> HashMap<String, usize> {
+    const MAX_LINKED: usize = 32;
+    let eligible: HashSet<_> = candidates.iter().map(|(r, _, _)| r.id.as_str()).collect();
+    let mut neighbors: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (record, _, _) in candidates {
+        for id in record
+            .related_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| eligible.contains(id))
+        {
+            neighbors.entry(&record.id).or_default().push(id);
+            neighbors.entry(id).or_default().push(&record.id);
+        }
+    }
+
+    let mut frontier: Vec<_> = candidates
+        .iter()
+        .take_while(|(_, score, _)| *score > 0.2)
+        .take(4)
+        .map(|(r, _, _)| r.id.as_str())
+        .collect();
+    let mut visited: HashSet<_> = frontier.iter().copied().collect();
+    let mut linked = HashMap::new();
+    for depth in 1..=2 {
+        let mut next = Vec::new();
+        for id in frontier {
+            for &neighbor in neighbors.get(id).into_iter().flatten() {
+                if visited.insert(neighbor) {
+                    linked.insert(neighbor.to_owned(), depth);
+                    if linked.len() == MAX_LINKED {
+                        return linked;
+                    }
+                    next.push(neighbor);
+                }
+            }
+        }
+        frontier = next;
+    }
+    linked
+}
+
+fn context_excerpt(text: &str, limit: usize) -> String {
+    let Some((end, _)) = text.char_indices().nth(limit) else {
+        return text.to_owned();
+    };
+    let start = text[..end]
+        .char_indices()
+        .nth(limit / 2)
+        .map_or(end, |(i, _)| i);
+    let tail = text
+        .char_indices()
+        .rev()
+        .nth(limit - limit / 2 - 1)
+        .map_or(end, |(i, _)| i);
+    format!("{}\n{}", &text[..start], &text[tail..])
+}
+
 fn valid(r: &MemoryRecord, now: chrono::DateTime<Utc>) -> Option<String> {
     if !["active", "tentative", "conflict"].contains(&r.status.as_str()) {
         return Some(format!("状态：{}", r.status));
@@ -456,7 +556,7 @@ fn query_words(query: &str) -> Vec<String> {
         .collect();
     let chars: Vec<_> = q.chars().collect();
     for w in chars.windows(2) {
-        if w.iter().all(|c| !c.is_ascii() && !c.is_whitespace()) {
+        if w.iter().all(|c| !c.is_ascii() && c.is_alphanumeric()) {
             words.push(w.iter().collect());
         }
     }
@@ -468,8 +568,7 @@ fn lexical_score(words: &[String], text: &str) -> f32 {
     if words.is_empty() {
         return 0.0;
     }
-    let t = text.to_lowercase();
-    words.iter().filter(|w| t.contains(w.as_str())).count() as f32 / words.len() as f32
+    words.iter().filter(|w| text.contains(w.as_str())).count() as f32 / words.len() as f32
 }
 
 struct MemoryClient {
@@ -481,14 +580,18 @@ struct MemoryClient {
 #[async_trait::async_trait]
 impl LlmClient for MemoryClient {
     async fn complete(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        let query = request
-            .messages
-            .iter()
-            .filter(|m| matches!(m.role, Role::User))
-            .map(|m| m.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let memory_usage = self.service.compose(self.task_id, self.role, &query).await;
+        let mut queries = Vec::new();
+        let mut messages = request.messages.iter().filter(|m| m.role == Role::User);
+        if let Some(first) = messages.next() {
+            queries.push(("角色任务", first.content.as_str(), 900));
+        }
+        for recent in messages.rev().take(2) {
+            queries.push(("近期情境", recent.content.as_str(), 550));
+        }
+        let memory_usage = self
+            .service
+            .compose_queries(self.task_id, self.role, queries, true)
+            .await;
         let embedding_tokens = memory_usage
             .as_ref()
             .map(|u| u.embedding_tokens)
