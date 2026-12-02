@@ -24,3 +24,4 @@ pub use telemetry::Telemetry;
 mod context;
 
 pub mod chat;
+mod conversations;

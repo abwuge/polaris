@@ -79,6 +79,7 @@ pub struct Orchestrator {
     memory: Option<Arc<crate::memory::MemoryService>>,
     model_selection: Option<Arc<DeferredModels>>,
     execution_sessions: Arc<ExecutionSessions>,
+    chat_dispatch: Option<Arc<crate::conversations::ChatDispatch>>,
 }
 /// A bounded set of completed assistant sessions available for immediate follow-ups.
 #[derive(Default)]
@@ -144,6 +145,7 @@ impl Orchestrator {
             memory: None,
             model_selection: None,
             execution_sessions: Arc::new(ExecutionSessions::default()),
+            chat_dispatch: None,
         }
     }
     pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryService>) -> Self {
@@ -152,6 +154,11 @@ impl Orchestrator {
     }
     pub fn with_execution_sessions(mut self, sessions: Arc<ExecutionSessions>) -> Self {
         self.execution_sessions = sessions;
+        self
+    }
+
+    pub fn with_chat_dispatch(mut self, dispatch: impl Fn(TaskId) + Send + Sync + 'static) -> Self {
+        self.chat_dispatch = Some(Arc::new(dispatch));
         self
     }
 

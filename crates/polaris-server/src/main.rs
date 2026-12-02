@@ -23,7 +23,7 @@ use tracing_subscriber::EnvFilter;
 use polaris_server::app::AppState;
 use polaris_server::{paths, plugins::Plugins};
 use polaris_server::runtime_pool::RuntimePool;
-use polaris_server::ws::handle_ws;
+use polaris_server::ws::{dispatch_chat, handle_ws};
 
 #[derive(Parser, Debug)]
 #[command(name = "polaris-server", about = "Polaris runtime server")]
@@ -170,6 +170,15 @@ async fn main() -> Result<()> {
         &server_id.to_string(),
         &server_version,
     )?;
+
+    match store.tasks_with_pending_chat().await {
+        Ok(tasks) => {
+            for task_id in tasks {
+                dispatch_chat(state.clone(), task_id);
+            }
+        }
+        Err(error) => tracing::warn!("could not resume pending conversations: {error}"),
+    }
 
     if args.print_endpoint {
         println!(

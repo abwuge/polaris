@@ -205,6 +205,22 @@ impl Store {
         self.pending_chat_after(task, role, 0).await
     }
 
+    pub async fn tasks_with_pending_chat(&self) -> Result<Vec<TaskId>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT m.task_id FROM chat_messages m
+             JOIN chat_deliveries d ON d.message_id=m.id WHERE d.status='pending'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        ids.into_iter()
+            .map(|id| {
+                Uuid::parse_str(&id)
+                    .map(TaskId)
+                    .map_err(|error| StoreError::Invalid(format!("invalid task identifier: {error}")))
+            })
+            .collect()
+    }
+
     pub(crate) async fn pending_chat_after(
         &self,
         task: TaskId,

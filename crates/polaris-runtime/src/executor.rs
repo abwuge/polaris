@@ -11,6 +11,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::command::{self, ExecOutput};
+use crate::conversations::{ConversationAccess, ConversationAction};
 use crate::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role, TokenUsage};
 use crate::memory::{LiveReflection, MemoryProposal, LIVE_REFLECTION_OBSERVATIONS};
 
@@ -50,6 +51,11 @@ pub enum ExecutorStep {
     },
     Run {
         command: String,
+        intent: String,
+    },
+    Conversation {
+        #[serde(flatten)]
+        action: ConversationAction,
         intent: String,
     },
     /// Self-report — advisory only.
@@ -173,6 +179,11 @@ impl Executor {
         self
     }
 
+    pub(crate) fn with_conversations(mut self) -> Self {
+        self.system.push_str(include_str!("../../../prompts/conversations.md"));
+        self
+    }
+
     pub(crate) fn with_delegation_models(
         mut self,
         models: &[(polaris_core::ProviderProfile, Vec<polaris_core::ModelOption>)],
@@ -283,6 +294,7 @@ impl Executor {
                     ExecutorStep::Read { .. } => Some("polaris_read"),
                     ExecutorStep::Edit { .. } => Some("polaris_edit"),
                     ExecutorStep::Run { .. } => Some("polaris_run"),
+                    ExecutorStep::Conversation { .. } => Some("polaris_conversation"),
                     ExecutorStep::Delegate { .. } => Some("polaris_delegate"),
                     _ => None,
                 };
@@ -356,12 +368,13 @@ impl Executor {
     /// - `None` — no work to do (e.g. Done was reached on a previous step
     ///   and the caller hasn't picked it up yet)
     pub async fn step(&mut self) -> Result<String> {
-        self.step_with_reflection(None).await.map(|(line, _)| line)
+        self.step_with_reflection(None, None).await.map(|(line, _)| line)
     }
 
     pub(crate) async fn step_with_reflection(
         &mut self,
         reflection: Option<&LiveReflection>,
+        conversations: Option<&ConversationAccess<'_>>,
     ) -> Result<(String, Option<Vec<MemoryProposal>>)> {
         let mut compacted_this_step = false;
         if self.context.enabled
@@ -419,7 +432,7 @@ impl Executor {
         if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Run { .. }) {
             self.track_workspace().await?;
         }
-        let (observation, telemetry_line, truncated) = self.apply_step(&step).await?;
+        let (observation, telemetry_line, truncated) = self.apply_step(&step, conversations).await?;
         self.history.push(HistoryEntry {
             step,
             observation,
@@ -477,6 +490,11 @@ impl Executor {
             ExecutorStep::Run { command, intent } => {
                 format!("$ {command}\n{intent}\n\n{}", h.observation)
             }
+            ExecutorStep::Conversation { action, .. } => match action {
+                ConversationAction::Search { .. } => "搜索对话".into(),
+                ConversationAction::Read { task_id, .. } => format!("读取对话 {task_id}"),
+                ConversationAction::Send { task_id, .. } => format!("向对话 {task_id} 投递消息"),
+            },
             ExecutorStep::Report {
                 current_action,
                 completed,
@@ -490,6 +508,7 @@ impl Executor {
         let kind = if matches!(
             h.step,
             ExecutorStep::Read { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Run { .. }
+                | ExecutorStep::Conversation { .. }
         ) {
             polaris_core::ChatKind::Tool
         } else {
@@ -592,7 +611,11 @@ impl Executor {
         messages
     }
 
-    async fn apply_step(&self, step: &ExecutorStep) -> Result<(String, String, bool)> {
+    async fn apply_step(
+        &self,
+        step: &ExecutorStep,
+        conversations: Option<&ConversationAccess<'_>>,
+    ) -> Result<(String, String, bool)> {
         match step {
             ExecutorStep::Delegate { tasks, integration_checks, intent } => {
                 if !self.can_delegate
@@ -687,6 +710,20 @@ impl Executor {
                     line,
                     output.stdout.len() > 8000 || output.stderr.len() > 8000,
                 ))
+            }
+            ExecutorStep::Conversation { action, intent } => {
+                let result = match conversations {
+                    Some(access) => access.execute(action).await.map_err(|error| error.to_string()),
+                    None => Err("当前运行环境不提供对话访问".into()),
+                };
+                let line = serde_json::json!({
+                    "type": "tool",
+                    "tool": "conversation",
+                    "error": result.as_ref().err(),
+                    "intent": intent,
+                });
+                let observation = result.unwrap_or_else(|error| serde_json::json!({"error": error}));
+                Ok((observation.to_string(), line.to_string(), false))
             }
             ExecutorStep::Report {
                 current_action,
@@ -822,7 +859,7 @@ fn find_json_object_end(text: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn truncate(s: &str, n: usize) -> &str {
+pub(crate) fn truncate(s: &str, n: usize) -> &str {
     if s.len() <= n {
         return s;
     }

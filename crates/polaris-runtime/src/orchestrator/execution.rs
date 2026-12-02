@@ -81,7 +81,12 @@ impl RunContext {
                     .as_controller()
                     .with_delegation_models(self.delegation_models().await?);
             }
-            executor
+            executor.with_conversations()
+        };
+        let conversations = crate::conversations::ConversationAccess {
+            store: &self.runner.store,
+            current: self.task,
+            dispatch: self.runner.chat_dispatch.as_deref(),
         };
         let mut telemetry = Telemetry::new(self.task, EventSeq::ZERO);
         let mut revisions = 0_u64;
@@ -117,7 +122,11 @@ impl RunContext {
                 None => None,
             };
             let result = self
-                .wait(async { Ok(executor.step_with_reflection(reflection.as_ref()).await) })
+                .wait(async {
+                    Ok(executor
+                        .step_with_reflection(reflection.as_ref(), Some(&conversations))
+                        .await)
+                })
                 .await?;
             let tokens = executor.take_usage();
             self.charge(tokens, 0).await?;

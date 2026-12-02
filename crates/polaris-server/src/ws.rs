@@ -653,15 +653,7 @@ pub async fn handle_text_connection(
                 {
                     Ok(_) => {
                         let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-                        state.broadcast_global(ServerEvent::ChatChanged { task_id });
-                        if state.store.get_task(task_id).await.is_ok_and(|(task, _)| {
-                            !matches!(task.status, TaskStatus::Pending | TaskStatus::Running)
-                        }) {
-                            let state = state.clone();
-                            tokio::spawn(async move {
-                                handle_followup(&state, task_id).await;
-                            });
-                        }
+                        dispatch_chat(state.clone(), task_id);
                     }
                     Err(error) => send_err(&out_tx, correlation, &error.to_string()),
                 }
@@ -1023,9 +1015,11 @@ async fn task_runner(
     };
 
     let model_updates = state.global_tx.clone();
+    let chat_state = state.clone();
     let orchestrator = Orchestrator::new(state.store.clone(), cfg)
         .with_memory(state.memory.clone())
         .with_execution_sessions(state.pool.execution_sessions.clone())
+        .with_chat_dispatch(move |task_id| dispatch_chat(chat_state.clone(), task_id))
         .with_model_selection(state.models.clone(), settings, primary, move |task_id| {
             let _ = model_updates.send(ServerEvent::TaskModelsChanged { task_id });
         });
@@ -1091,6 +1085,17 @@ async fn retry_task(state: &AppState, task_id: TaskId) -> anyhow::Result<TaskId>
     start_task(state, goal.text, goal.dod, workspace.into(), use_memory).await
 }
 
+pub fn dispatch_chat(state: AppState, task_id: TaskId) {
+    state.broadcast_global(ServerEvent::ChatChanged { task_id });
+    tokio::spawn(async move {
+        if state.store.get_task(task_id).await.is_ok_and(|(task, _)| {
+            !matches!(task.status, TaskStatus::Pending | TaskStatus::Running)
+        }) {
+            handle_followup(&state, task_id).await;
+        }
+    });
+}
+
 async fn handle_followup(state: &AppState, task_id: TaskId) {
     let lock = state.pool.chat_lock(task_id).await;
     let _guard = lock.lock().await;
@@ -1111,8 +1116,8 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
                 .pool
                 .workspace_lock(workspace.clone())
                 .await
-                .try_lock_owned()
-                .map_err(|_| anyhow::anyhow!("该工作目录已有任务运行，请结束后重新发送"))?;
+                .lock_owned()
+                .await;
             let use_memory = state.store.memory_task_enabled(task_id).await?;
             let (runner, plan) = task_runner(state, workspace, use_memory).await?;
             state.store.save_task_model_plan(task_id, &plan).await?;
@@ -1680,6 +1685,169 @@ mod memory_protocol_tests {
                 .as_deref()
                 .is_some_and(|key| key.starts_with("polaris:chat:"))
         }));
+    }
+
+    #[tokio::test]
+    async fn assistant_reads_and_continues_another_conversation_in_the_same_workspace() {
+        use polaris_runtime::llm::{
+            models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse, TokenUsage,
+        };
+        use serde_json::{json, Value};
+        use tokio::time::{sleep, timeout, Duration};
+
+        struct ConversationModel;
+
+        #[async_trait::async_trait]
+        impl ModelProvider for ConversationModel {
+            fn protocols(&self) -> Vec<&str> {
+                vec!["test"]
+            }
+
+            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+                Ok(Arc::new(Self))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl LlmClient for ConversationModel {
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                let goal = &request.messages[0].content;
+                let action = if goal.contains("Find the earlier result") {
+                    let observations: Vec<Value> = request
+                        .messages
+                        .iter()
+                        .filter_map(|m| {
+                            let (_, text) = m.content.split_once("\nobservation: ")?;
+                            serde_json::from_str(text).ok()
+                        })
+                        .collect();
+                    match observations.as_slice() {
+                        [] => {
+                            json!({"step":"conversation","action":"search","query":"violet result","intent":"find earlier result"})
+                        }
+                        [search] => {
+                            assert_eq!(search["conversations"].as_array().unwrap().len(), 1);
+                            json!({"step":"conversation","action":"read","task_id":search["conversations"][0]["task_id"],"intent":"read earlier result"})
+                        }
+                        [_, read] => {
+                            assert!(read["messages"].as_array().unwrap().iter().any(|m| {
+                                m["kind"] == "delivery"
+                                    && m["content"] == "The violet result is 42."
+                            }));
+                            json!({"step":"conversation","action":"send","task_id":read["task_id"],"content":"Please confirm the result.","intent":"ask the earlier assistant"})
+                        }
+                        [_, _, sent] => {
+                            assert_eq!(sent["status"], "queued");
+                            json!({"step":"done","summary":"The violet result is 42. Confirmation requested."})
+                        }
+                        _ => panic!("unexpected conversation action"),
+                    }
+                } else if request
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("Please confirm the result."))
+                {
+                    json!({"step":"done","summary":"Confirmed: 42."})
+                } else {
+                    json!({"step":"done","summary":"The violet result is 42."})
+                };
+                Ok(LlmResponse {
+                    text: action.to_string(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        async fn wait_for_delivery(store: &Store, task: TaskId, text: &str) -> Vec<ChatMessage> {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let messages = store.chat_messages(task).await.unwrap();
+                    if messages
+                        .iter()
+                        .any(|m| m.kind == ChatKind::Delivery && m.content == text)
+                    {
+                        return messages;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        store
+            .put_provider(&ProviderProfile {
+                id: "test".into(),
+                name: "Test".into(),
+                protocol: "test".into(),
+                endpoint: String::new(),
+                default_model: "main".into(),
+            })
+            .await
+            .unwrap();
+        let (global_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            plugins: None,
+            models: Arc::new(polaris_runtime::llm::models::Models::new(
+                store.clone(),
+                vec![Arc::new(ConversationModel)],
+            )),
+            memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
+            store: store.clone(),
+            login: Default::default(),
+            pool: Default::default(),
+            global_tx,
+            token: "test-token".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+
+        let target = start_task(
+            &state,
+            "Compute an earlier result".into(),
+            DefinitionOfDone::default(),
+            workspace.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        wait_for_delivery(&store, target, "The violet result is 42.").await;
+        let workspace_lock = state.pool.workspace_lock(workspace.clone()).await;
+        drop(workspace_lock.lock().await);
+
+        let source = start_task(
+            &state,
+            "Find the earlier result and ask for confirmation".into(),
+            DefinitionOfDone::default(),
+            workspace,
+            false,
+        )
+        .await
+        .unwrap();
+        let source_messages = wait_for_delivery(
+            &store,
+            source,
+            "The violet result is 42. Confirmation requested.",
+        )
+        .await;
+        assert!(source_messages
+            .iter()
+            .filter(|m| m.kind == ChatKind::Tool)
+            .all(|m| { !m.content.contains("The violet result is 42.") }));
+        let target_messages = wait_for_delivery(&store, target, "Confirmed: 42.").await;
+        let sent: Vec<_> = target_messages
+            .iter()
+            .filter(|m| m.kind == ChatKind::Message)
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].content.contains(&source.to_string()));
+        assert_eq!(sent[0].deliveries[0].status, DeliveryStatus::Delivered);
+        assert_eq!(store.list_tasks().await.unwrap().len(), 2);
     }
 
     #[tokio::test]
