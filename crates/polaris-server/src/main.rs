@@ -5,25 +5,28 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use axum::extract::{State, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, State, WebSocketUpgrade};
+use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json};
-use axum::routing::{any, get};
+use axum::routing::{any, get, post};
 use axum::Router;
 use clap::{Parser, Subcommand};
 use fs2::FileExt;
 use polaris_runtime::Store;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::broadcast;
+use subtle::ConstantTimeEq;
+use tokio::sync::{broadcast, mpsc, watch};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use polaris_server::app::AppState;
-use polaris_server::{paths, plugins::Plugins};
+use polaris_server::maintenance::{Maintenance, Phase};
 use polaris_server::runtime_pool::RuntimePool;
-use polaris_server::ws::{dispatch_chat, handle_ws};
+use polaris_server::ws::{handle_ws, restore_queued_work};
+use polaris_server::{paths, plugins::Plugins};
 
 #[derive(Parser, Debug)]
 #[command(name = "polaris-server", about = "Polaris runtime server")]
@@ -45,6 +48,8 @@ struct Args {
     #[arg(long, default_value_t = false)]
     print_endpoint: bool,
 
+    #[arg(long, hide = true)]
+    wait_for_server_lock: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -55,6 +60,15 @@ enum ServerCommand {
     Stop,
     /// Stop the running server, then start a new detached server process.
     Restart,
+    /// Ask the running local server to drain work and start a replacement.
+    #[command(
+        long_about = "Ask the running local server to finish admitted work and replace itself on the same address, port, and data directory. The command returns when the request is accepted. Check the server log and status for the outcome. If spawning fails, the server resumes accepting work and restores deferred requests. A server that does not support update is left running."
+    )]
+    Update {
+        /// Replacement polaris-server executable. Defaults to this executable.
+        #[arg(long)]
+        binary: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,10 +80,29 @@ struct ServerJson {
     server_id: String,
     version: String,
     started_at: String,
+    update: Option<UpdateEndpoint>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+#[derive(Deserialize, Serialize)]
+struct UpdateRequest {
+    binary: PathBuf,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct UpdateEndpoint {
+    port: u16,
+    token: String,
+}
+
+#[derive(Clone)]
+struct UpdateControl {
+    token: String,
+    gate: Arc<Maintenance>,
+    requests: mpsc::UnboundedSender<PathBuf>,
+    memory_stop: watch::Sender<bool>,
+}
+
+fn main() -> Result<()> {
     let args = Args::parse();
 
     let home = args.data_dir.clone().unwrap_or_else(paths::polaris_home);
@@ -80,9 +113,18 @@ async fn main() -> Result<()> {
         Some(ServerCommand::Status) => return status_command(&home),
         Some(ServerCommand::Stop) => return stop_command(&home),
         Some(ServerCommand::Restart) => return restart_command(&home, &args),
+        Some(ServerCommand::Update { binary }) => {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(update_command(&home, binary.as_deref()));
+        }
         None => {}
     }
 
+    let home = home
+        .canonicalize()
+        .context("resolving server data directory")?;
     std::env::set_var("POLARIS_HOME", &home);
     init_tracing();
 
@@ -95,18 +137,34 @@ async fn main() -> Result<()> {
         .write(true)
         .open(&lock_path)
         .with_context(|| format!("opening {}", lock_path.display()))?;
-    if lock_file.try_lock_exclusive().is_err() {
+    if args.wait_for_server_lock {
+        FileExt::lock_exclusive(&lock_file).context("waiting for previous server to exit")?;
+    } else if FileExt::try_lock_exclusive(&lock_file).is_err() {
         anyhow::bail!(
             "another polaris-server is running (lock: {}); shut it down first",
             lock_path.display()
         );
     }
 
+    // The lock outlives the runtime, including its remaining background tasks.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve(args, home))
+}
+
+async fn serve(args: Args, home: PathBuf) -> Result<()> {
     let bind: SocketAddr = args.bind.parse().context("--bind must be host:port")?;
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
     let local = listener.local_addr()?;
+    // Keep the update route off the application listener, including any proxy in front of it.
+    let update_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let update = UpdateEndpoint {
+        port: update_listener.local_addr()?.port(),
+        token: generate_token(),
+    };
     let token = load_or_create_device_token(&home)?;
     let store = Arc::new(
         Store::open(paths::db_path(&home))
@@ -130,10 +188,20 @@ async fn main() -> Result<()> {
     ));
     let memory = polaris_runtime::memory::MemoryService::new(store.clone(), home.clone())
         .with_models(models.clone());
-    let plugins = Arc::new(Plugins::open(
-        home.clone(), local, token.clone(), providers, models.clone(), memory.embeddings.clone(),
-    ).await?);
-    memory.start();
+    let plugins = Arc::new(
+        Plugins::open(
+            home.clone(),
+            local,
+            token.clone(),
+            providers,
+            models.clone(),
+            memory.embeddings.clone(),
+        )
+        .await?,
+    );
+    let (memory_stop, memory_rx) = watch::channel(false);
+    let mut memory_job = memory.start_until(memory_rx);
+    let notify_memory = memory.clone();
     let state = AppState {
         plugins: Some(plugins),
         models,
@@ -153,7 +221,7 @@ async fn main() -> Result<()> {
         let mut last = String::new();
         loop {
             if let Ok(signature) = memory_store.memory_signature().await {
-                let signature = format!("{}:{}", signature, memory.embeddings.status());
+                let signature = format!("{}:{}", signature, notify_memory.embeddings.status());
                 if signature != last {
                     last = signature;
                     let _ = memory_tx.send(polaris_protocol::ServerEvent::MemoryChanged);
@@ -169,16 +237,10 @@ async fn main() -> Result<()> {
         &token,
         &server_id.to_string(),
         &server_version,
+        &update,
     )?;
 
-    match store.tasks_with_pending_chat().await {
-        Ok(tasks) => {
-            for task_id in tasks {
-                dispatch_chat(state.clone(), task_id);
-            }
-        }
-        Err(error) => tracing::warn!("could not resume pending conversations: {error}"),
-    }
+    restore_queued_work(&state).await.context("restoring queued work")?;
 
     if args.print_endpoint {
         println!(
@@ -208,6 +270,27 @@ async fn main() -> Result<()> {
     // any origin, can probe /info before opening the WebSocket. The WS
     // handshake itself is not gated by CORS — token check happens in
     // the Hello frame.
+    let gate = state.pool.maintenance.clone();
+    let (requests, mut requested) = mpsc::unbounded_channel();
+    let control = Router::new()
+        .route("/update", post(request_update))
+        .with_state(UpdateControl {
+            token: update.token,
+            gate: gate.clone(),
+            requests,
+            memory_stop: memory_stop.clone(),
+        });
+    let (control_stop, mut control_stopped) = watch::channel(false);
+    let control_task = tokio::spawn(async move {
+        axum::serve(
+            update_listener,
+            control.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = control_stopped.wait_for(|stop| *stop).await;
+        })
+        .await
+    });
     let app = Router::new()
         .route("/health", get(health))
         .route("/info", get(info_handler))
@@ -216,33 +299,180 @@ async fn main() -> Result<()> {
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http());
 
-    // Graceful shutdown on Ctrl-C / SIGTERM.
-    let shutdown = async {
-        let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await;
-        };
-        #[cfg(unix)]
-        let term = async {
-            let mut s = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("install SIGTERM");
-            s.recv().await;
-        };
-        #[cfg(not(unix))]
-        let term = std::future::pending::<()>();
-        tokio::select! {
-            _ = ctrl_c => info!("Ctrl-C received, shutting down"),
-            _ = term => info!("SIGTERM received, shutting down"),
-        }
-    };
+    let replacement_home = home.clone();
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let update_shutdown = async {
+                while let Some(binary) = requested.recv().await {
+                    info!(binary = %binary.display(), "draining for server update");
+                    let (joined, ()) = tokio::join!(&mut memory_job, gate.idle());
+                    if let Err(error) = joined {
+                        tracing::warn!(%error, "memory maintenance task ended unexpectedly");
+                    }
+                    let mut admission = gate.admission().await;
+                    match canonical_executable(&binary).and_then(|path| {
+                        anyhow::ensure!(
+                            path.as_os_str() == binary.as_os_str(),
+                            "replacement path changed during drain"
+                        );
+                        spawn_server(
+                            &path,
+                            &replacement_home,
+                            &local.to_string(),
+                            args.print_endpoint,
+                            true,
+                        )
+                    }) {
+                        Ok(child) => {
+                            gate.seal(admission);
+                            info!(pid = child.id(), "replacement spawned; shutting down");
+                            return;
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, "server update failed; resuming service");
+                            memory_stop.send_replace(false);
+                            memory_job = memory.start_until(memory_stop.subscribe());
+                            *admission = Phase::Open;
+                            drop(admission);
+                            if let Err(error) = restore_queued_work(&state).await {
+                                tracing::error!(%error, "could not restore queued work");
+                            }
+                        }
+                    }
+                }
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                _ = signal_shutdown() => {},
+                _ = update_shutdown => {},
+            }
+        })
+        .await;
 
-    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown);
-    let result = server.await;
-
+    control_stop.send_replace(true);
+    let control_result = control_task.await;
     let _ = std::fs::remove_file(paths::server_json_path(&home));
-    fs2::FileExt::unlock(&lock_file).ok();
-
     result.context("axum server")?;
+    control_result
+        .context("joining update listener")?
+        .context("update listener")?;
     Ok(())
+}
+
+async fn signal_shutdown() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        let mut s = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM");
+        s.recv().await;
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => info!("Ctrl-C received, shutting down"),
+        _ = term => info!("SIGTERM received, shutting down"),
+    }
+}
+
+async fn request_update(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(control): State<UpdateControl>,
+    headers: HeaderMap,
+    Json(request): Json<UpdateRequest>,
+) -> Result<StatusCode, (StatusCode, &'static str)> {
+    if !peer.ip().is_loopback() {
+        return Err((StatusCode::FORBIDDEN, "updates require a local connection"));
+    }
+    let bearer = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if !bearer.is_some_and(|token| bool::from(token.as_bytes().ct_eq(control.token.as_bytes()))) {
+        return Err((StatusCode::UNAUTHORIZED, "invalid update token"));
+    }
+    if !request.binary.is_absolute()
+        || !canonical_executable(&request.binary)
+            .is_ok_and(|path| path.as_os_str() == request.binary.as_os_str())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "expected a canonical absolute executable path",
+        ));
+    }
+    let mut admission = control.gate.admission().await;
+    if *admission != Phase::Open {
+        return Err((
+            StatusCode::CONFLICT,
+            "a server update is already in progress",
+        ));
+    }
+    *admission = Phase::Draining;
+    if control.requests.send(request.binary).is_err() {
+        *admission = Phase::Open;
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "server is shutting down"));
+    }
+    control.memory_stop.send_replace(true);
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn update_command(home: &Path, binary: Option<&Path>) -> Result<()> {
+    let info = read_server_json(home)?.context("polaris-server is not running")?;
+    let endpoint = info
+        .update
+        .context("the recorded server does not support graceful update")?;
+    validate_token(&endpoint.token).context("invalid local update token")?;
+    let binary = match binary {
+        Some(path) => canonical_executable(path)?,
+        None => canonical_executable(&std::env::current_exe()?)?,
+    };
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let response = client
+        .post(format!("http://127.0.0.1:{}/update", endpoint.port))
+        .bearer_auth(endpoint.token)
+        .json(&UpdateRequest { binary })
+        .send()
+        .await
+        .context("contacting the local server for update")?;
+    let status = response.status();
+    anyhow::ensure!(
+        status == StatusCode::ACCEPTED,
+        "local server did not accept the update (HTTP {status})"
+    );
+    println!("polaris-server: update accepted; check status and the server log for the outcome");
+    Ok(())
+}
+
+fn canonical_executable(path: &Path) -> Result<PathBuf> {
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("resolving {}", path.display()))?;
+    let metadata = canonical.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "{} is not a file", canonical.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            metadata.permissions().mode() & 0o111 != 0,
+            "{} is not executable",
+            canonical.display()
+        );
+    }
+    #[cfg(windows)]
+    anyhow::ensure!(
+        canonical
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+        "{} is not an .exe file",
+        canonical.display()
+    );
+    Ok(canonical)
 }
 
 fn status_command(home: &Path) -> Result<()> {
@@ -308,6 +538,22 @@ fn restart_command(home: &Path, args: &Args) -> Result<()> {
         .unwrap_or_else(|| args.bind.clone());
 
     let exe = std::env::current_exe().context("resolving current executable")?;
+    let child = spawn_server(&exe, home, &bind, args.print_endpoint, false)?;
+    println!(
+        "polaris-server: restart spawned pid {} on {}",
+        child.id(),
+        bind
+    );
+    Ok(())
+}
+
+fn spawn_server(
+    exe: &Path,
+    home: &Path,
+    bind: &str,
+    print_endpoint: bool,
+    wait_for_lock: bool,
+) -> Result<std::process::Child> {
     std::fs::create_dir_all(home.join("logs")).ok();
     let log_file = std::fs::OpenOptions::new()
         .create(true)
@@ -316,9 +562,12 @@ fn restart_command(home: &Path, args: &Args) -> Result<()> {
         .context("opening server log")?;
     let log_file2 = log_file.try_clone().context("cloning server log")?;
     let mut cmd = ProcessCommand::new(exe);
-    cmd.arg("--bind").arg(&bind);
+    cmd.arg("--bind").arg(bind);
     cmd.arg("--data-dir").arg(home);
-    if args.print_endpoint {
+    if wait_for_lock {
+        cmd.arg("--wait-for-server-lock");
+    }
+    if print_endpoint {
         cmd.arg("--print-endpoint");
     }
     #[cfg(unix)]
@@ -329,15 +578,8 @@ fn restart_command(home: &Path, args: &Args) -> Result<()> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_file2));
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("starting server on {bind}"))?;
-    println!(
-        "polaris-server: restart spawned pid {} on {}",
-        child.id(),
-        bind
-    );
-    Ok(())
+    cmd.spawn()
+        .with_context(|| format!("starting {} on {bind}", exe.display()))
 }
 
 fn read_server_json(home: &Path) -> Result<Option<ServerJson>> {
@@ -508,6 +750,7 @@ fn write_server_json(
     token: &str,
     server_id: &str,
     version: &str,
+    update: &UpdateEndpoint,
 ) -> Result<()> {
     let path = paths::server_json_path(home);
     let tmp_path = home.join(format!("server.json.tmp.{}", std::process::id()));
@@ -526,6 +769,7 @@ fn write_server_json(
         "server_id": server_id,
         "version": version,
         "started_at": chrono::Utc::now().to_rfc3339(),
+        "update": update,
     });
     let text = serde_json::to_string_pretty(&json)?;
     write_private_text_file(&tmp_path, &text)?;

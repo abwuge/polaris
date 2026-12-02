@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::app::{AppState, PendingLogin};
+use crate::maintenance::Phase;
 use crate::plugins::PackageUpload;
 use crate::runtime_pool::spawn_task_tailer;
 
@@ -106,7 +107,11 @@ pub async fn handle_text_connection(
     let mut global_pump: Option<JoinHandle<()>> = None;
     let mut package_upload: Option<PackageUpload> = None;
 
-    while let Some(text) = if authed {
+    let mut closing = state.pool.maintenance.closing();
+    while let Some(text) = tokio::select! {
+        biased;
+        _ = closing.wait_for(|closing| *closing) => None,
+        text = async { if authed {
         receiver.recv().await
     } else {
         match tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv()).await {
@@ -121,6 +126,7 @@ pub async fn handle_text_connection(
                 None
             }
         }
+    } } => text,
     } {
         let frame: Frame<Command> = match serde_json::from_str(&text) {
             Ok(f) => f,
@@ -563,46 +569,20 @@ pub async fn handle_text_connection(
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
             command @ (Command::StartTask { .. } | Command::RetryTask { .. }) => {
-                let state2 = state.clone();
-                let out2 = out_tx.clone();
-                tokio::spawn(async move {
-                    let result = match command {
-                        Command::StartTask {
-                            goal,
-                            workspace,
-                            use_memory,
-                        } => {
-                            start_task(
-                                &state2,
-                                goal,
-                                DefinitionOfDone::default(),
-                                workspace,
-                                use_memory,
-                            )
-                            .await
-                        }
-                        Command::RetryTask { task_id } => retry_task(&state2, task_id).await,
-                        _ => unreachable!(),
-                    };
-                    match result {
-                        Ok(task_id) => {
-                            let _ = out2.send((
-                                Some(correlation),
-                                ServerEvent::TaskStarted { task_id },
-                            ));
-                            state2.broadcast_global(ServerEvent::TasksChanged);
-                        }
-                        Err(e) => {
-                            let _ = out2.send((
-                                Some(correlation),
-                                ServerEvent::Err {
-                                    correlation,
-                                    message: format!("{e}"),
-                                },
-                            ));
-                        }
+                let result = match command {
+                    Command::StartTask { goal, workspace, use_memory } => {
+                        start_task(&state, goal, DefinitionOfDone::default(), workspace, use_memory).await
                     }
-                });
+                    Command::RetryTask { task_id } => retry_task(&state, task_id).await,
+                    _ => unreachable!(),
+                };
+                match result {
+                    Ok(task_id) => {
+                        let _ = out_tx.send((Some(correlation), ServerEvent::TaskStarted { task_id }));
+                        state.broadcast_global(ServerEvent::TasksChanged);
+                    }
+                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                }
             }
             Command::StopTask { task_id } => {
                 if let Some(channel) = state.pool.get(task_id).await {
@@ -639,21 +619,23 @@ pub async fn handle_text_connection(
                 broadcast,
                 confirmation,
             } => {
-                match state
-                    .store
-                    .send_user_message(
-                        task_id,
-                        message_id,
-                        content,
-                        recipients,
-                        broadcast,
-                        confirmation.as_deref(),
-                    )
-                    .await
-                {
+                let admission = state.pool.maintenance.admission().await;
+                let queued = *admission == Phase::Draining;
+                let result = match *admission {
+                    Phase::Open => state.store.send_user_message(
+                        task_id, message_id, content, recipients, broadcast, confirmation.as_deref(),
+                    ).await,
+                    Phase::Draining => state.store.queue_user_message(
+                        task_id, message_id, content, recipients, broadcast, confirmation.as_deref(),
+                    ).await,
+                    Phase::Closing => break,
+                };
+                match result {
                     Ok(_) => {
                         let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-                        dispatch_chat(state.clone(), task_id);
+                        if !queued {
+                            dispatch_chat(state.clone(), task_id);
+                        }
                     }
                     Err(error) => send_err(&out_tx, correlation, &error.to_string()),
                 }
@@ -958,6 +940,16 @@ async fn start_task(
     use_memory: bool,
 ) -> anyhow::Result<TaskId> {
     let workspace = std::fs::canonicalize(workspace)?;
+    let admission = state.pool.maintenance.admission().await;
+    match *admission {
+        Phase::Draining => return Ok(state.store.queue_task(
+            goal_text, dod, &workspace.display().to_string(), use_memory,
+        ).await?),
+        Phase::Closing => anyhow::bail!("服务正在切换，请重新连接后重试"),
+        Phase::Open => {}
+    }
+    let activity = state.pool.maintenance.activity();
+    drop(admission);
     let workspace_guard = state
         .pool
         .workspace_lock(workspace.clone())
@@ -978,12 +970,66 @@ async fn start_task(
 
     let state = state.clone();
     tokio::spawn(async move {
+        let _activity = activity;
         let lock = state.pool.chat_lock(task_id).await;
         let _guard = lock.lock().await;
         run_task_round(&state, task_id, orchestrator, workspace_guard, false).await;
     });
 
     Ok(task_id)
+}
+
+/// Resume durable requests at startup, or if a replacement could not launch.
+pub async fn restore_queued_work(state: &AppState) -> anyhow::Result<()> {
+    let admission = state.pool.maintenance.admission().await;
+    if *admission != Phase::Open {
+        return Ok(());
+    }
+    state.store.release_queued_user_messages().await?;
+    let tasks = state.store.queued_tasks().await?;
+    for task in state.store.tasks_with_pending_chat().await? {
+        dispatch_chat(state.clone(), task);
+    }
+    drop(admission);
+    let state = state.clone();
+    tokio::spawn(async move {
+        for task in tasks {
+            run_queued_task(&state, task).await;
+        }
+    });
+    Ok(())
+}
+
+async fn run_queued_task(state: &AppState, task: TaskId) {
+    let admission = state.pool.maintenance.admission().await;
+    if *admission != Phase::Open {
+        return;
+    }
+    let _activity = state.pool.maintenance.activity();
+    drop(admission);
+    if let Err(error) = execute_queued_task(state, task).await {
+        warn!(%task, %error, "could not start queued task");
+        let _ = state.store.finish_task_and_pending_chat(task, TaskStatus::Failed).await;
+        state.broadcast_global(ServerEvent::TasksChanged);
+    }
+}
+
+async fn execute_queued_task(state: &AppState, task: TaskId) -> anyhow::Result<()> {
+    let lock = state.pool.chat_lock(task).await;
+    let _chat = lock.lock().await;
+    let (row, workspace) = state.store.get_task(task).await?;
+    if row.status != TaskStatus::Pending {
+        return Ok(());
+    }
+    let workspace = std::fs::canonicalize(workspace)?;
+    let workspace_guard = state.pool.workspace_lock(workspace.clone()).await.lock_owned().await;
+    let use_memory = state.store.memory_task_enabled(task).await?;
+    let (orchestrator, plan) = task_runner(state, workspace, use_memory).await?;
+    state.store.save_task_model_plan(task, &plan).await?;
+    state.pool.set_cancel(task, orchestrator.cancel_handle()).await;
+    state.store.set_task_status(task, TaskStatus::Running).await?;
+    run_task_round(state, task, orchestrator, workspace_guard, false).await;
+    Ok(())
 }
 
 async fn task_runner(
@@ -1091,7 +1137,12 @@ pub fn dispatch_chat(state: AppState, task_id: TaskId) {
         if state.store.get_task(task_id).await.is_ok_and(|(task, _)| {
             !matches!(task.status, TaskStatus::Pending | TaskStatus::Running)
         }) {
-            handle_followup(&state, task_id).await;
+            let admission = state.pool.maintenance.admission().await;
+            if *admission == Phase::Open {
+                let _activity = state.pool.maintenance.activity();
+                drop(admission);
+                handle_followup(&state, task_id).await;
+            }
         }
     });
 }
@@ -1100,6 +1151,9 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
     let lock = state.pool.chat_lock(task_id).await;
     let _guard = lock.lock().await;
     let result = async {
+        if matches!(state.store.get_task(task_id).await?.0.status, TaskStatus::Running | TaskStatus::Pending) {
+            return Ok(());
+        }
         let (_, workspace) = state.store.get_task(task_id).await?;
         let root = state
             .store
@@ -1251,6 +1305,107 @@ mod memory_protocol_tests {
                 return frame.payload;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn maintenance_keeps_existing_round_and_restores_deferred_requests() {
+        use polaris_runtime::llm::{
+            models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse,
+        };
+        use tokio::{sync::Notify, time::{sleep, timeout, Duration}};
+
+        #[derive(Clone, Default)]
+        struct Model {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for Model {
+            fn protocols(&self) -> Vec<&str> { vec!["test"] }
+            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+                Ok(Arc::new(self.clone()))
+            }
+        }
+        #[async_trait::async_trait]
+        impl LlmClient for Model {
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                let input = request.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+                let summary = if input.contains("deferred question") {
+                    "deferred reply"
+                } else if input.contains("queued goal") {
+                    "queued result"
+                } else {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    "original result"
+                };
+                Ok(LlmResponse { text: serde_json::json!({"step":"done", "summary":summary}).to_string(), usage: Default::default() })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let db = dir.path().join("test.db");
+        let store = Arc::new(Store::open(&db).await.unwrap());
+        store.put_provider(&ProviderProfile {
+            id: "test".into(), name: "Test".into(), protocol: "test".into(),
+            endpoint: String::new(), default_model: "main".into(),
+        }).await.unwrap();
+        let model = Model::default();
+        let make_state = |store: Arc<Store>| AppState {
+            models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![Arc::new(model.clone())])),
+            memory: polaris_runtime::memory::MemoryService::new(store.clone(), workspace.clone()),
+            store, plugins: None, login: Default::default(), pool: Default::default(),
+            global_tx: broadcast::channel(16).0, token: "token".into(),
+            server_id: Uuid::new_v4(), server_version: "test".into(),
+        };
+        let old = make_state(store.clone());
+        let original = start_task(&old, "original goal".into(), Default::default(), workspace.clone(), false).await.unwrap();
+        timeout(Duration::from_secs(3), model.entered.notified()).await.unwrap();
+        *old.pool.maintenance.admission().await = Phase::Draining;
+
+        let (tx, receiver) = mpsc::unbounded_channel();
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let connection = tokio::spawn(handle_text_connection(receiver, out, old.clone(), "maintenance-test"));
+        assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
+            token: "token".into(), client_id: Uuid::new_v4(),
+            client_kind: polaris_protocol::ClientKind::Web, protocol_version: PROTOCOL_VERSION.into(),
+        }).await, ServerEvent::HelloAccepted { .. }));
+        let message_id = Uuid::new_v4();
+        assert!(matches!(roundtrip(&tx, &mut rx, 2, Command::SendMessage {
+            task_id: original, message_id, content: "deferred question".into(),
+            recipients: vec![], broadcast: false, confirmation: None,
+        }).await, ServerEvent::Ok { .. }));
+        let ServerEvent::TaskStarted { task_id: queued } = roundtrip(&tx, &mut rx, 3, Command::StartTask {
+            goal: "queued goal".into(), workspace: workspace.clone(), use_memory: false,
+        }).await else { panic!("expected pending task ID") };
+        assert_eq!(store.get_task(queued).await.unwrap().0.status, TaskStatus::Pending);
+        assert!(!store.chat_messages(original).await.unwrap().iter().any(|m| m.id == message_id));
+        assert!(timeout(Duration::from_millis(30), old.pool.maintenance.idle()).await.is_err());
+        model.release.notify_one();
+        timeout(Duration::from_secs(5), old.pool.maintenance.idle()).await.unwrap();
+        assert_eq!(store.get_task(original).await.unwrap().0.status, TaskStatus::Succeeded);
+        assert!(store.chat_messages(original).await.unwrap().iter().any(|m| m.content == "original result"));
+        old.pool.maintenance.seal(old.pool.maintenance.admission().await);
+        timeout(Duration::from_secs(3), connection).await.unwrap().unwrap();
+        drop(old);
+        drop(store);
+
+        let store = Arc::new(Store::open(&db).await.unwrap());
+        assert_eq!(store.reconcile_orphaned_tasks().await.unwrap(), 0);
+        restore_queued_work(&make_state(store.clone())).await.unwrap();
+        timeout(Duration::from_secs(6), async {
+            loop {
+                let messages = store.chat_messages(original).await.unwrap();
+                if messages.iter().any(|m| m.content == "deferred reply")
+                    && store.get_task(queued).await.unwrap().0.status == TaskStatus::Succeeded
+                {
+                    assert_eq!(messages.iter().filter(|m| m.id == message_id).count(), 1);
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
     }
 
     #[tokio::test]

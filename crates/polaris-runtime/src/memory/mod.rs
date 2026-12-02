@@ -1,8 +1,8 @@
 //! Autonomous, reversible memory. No human approval states exist here.
 mod dreaming;
 pub mod embedding;
-mod reflection;
 mod live_reflection;
+mod reflection;
 mod store;
 use crate::{
     llm::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role},
@@ -10,9 +10,9 @@ use crate::{
 };
 use chrono::Utc;
 use embedding::{cosine, Embeddings};
+pub(crate) use live_reflection::{LiveReflection, LIVE_REFLECTION_OBSERVATIONS};
 use polaris_core::*;
 pub use reflection::MemoryProposal;
-pub(crate) use live_reflection::{LiveReflection, LIVE_REFLECTION_OBSERVATIONS};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -22,6 +22,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::{sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
 pub fn hash(text: &str) -> String {
@@ -126,6 +127,19 @@ impl MemoryService {
     }
     /// One maintenance loop per server. Reflection failure cannot affect task completion.
     pub fn start(self: &Arc<Self>) {
+        drop(self.spawn_maintenance(None));
+    }
+
+    /// Stop on `true` and join after the current iteration and any dream finish.
+    /// Dropping the sender without signalling leaves maintenance running.
+    pub fn start_until(self: &Arc<Self>, stop: watch::Receiver<bool>) -> JoinHandle<()> {
+        self.spawn_maintenance(Some(stop))
+    }
+
+    fn spawn_maintenance(
+        self: &Arc<Self>,
+        mut stop: Option<watch::Receiver<bool>>,
+    ) -> JoinHandle<()> {
         let this = self.clone();
         tokio::spawn(async move {
             let _ = sqlx::query("UPDATE memory_jobs SET status='pending' WHERE status='running'")
@@ -134,8 +148,8 @@ impl MemoryService {
             let _ = sqlx::query("UPDATE memory_dream SET status='failed',message='上次巩固因重启中断' WHERE id=1 AND status='running'")
                 .execute(&this.store.pool).await;
             let mut tick = 0u32;
-            let mut dreaming: Option<tokio::task::JoinHandle<()>> = None;
-            loop {
+            let mut dreaming: Option<JoinHandle<()>> = None;
+            while !stop.as_ref().is_some_and(|stop| *stop.borrow()) {
                 if let Ok(settings) = this.store.load_app_settings().await {
                     if settings.memory.enabled {
                         this.embeddings
@@ -183,9 +197,12 @@ impl MemoryService {
                     }
                 }
                 tick = tick.wrapping_add(1);
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                maintenance_delay(stop.as_mut(), Duration::from_secs(1)).await;
             }
-        });
+            if let Some(dream) = dreaming {
+                let _ = dream.await;
+            }
+        })
     }
     async fn expire(&self) -> crate::store::Result<()> {
         let now = Utc::now();
@@ -395,7 +412,8 @@ impl MemoryService {
                 });
             // Archiving deactivates an item already seen by this role. A lost
             // scope or role entitlement still clears it from the prompt history.
-            if r.status == "archived" && ineligible.is_none() && validity_period(&r, now).is_none() {
+            if r.status == "archived" && ineligible.is_none() && validity_period(&r, now).is_none()
+            {
                 previous_ids.remove(&r.id);
             }
             let excluded = ineligible.or_else(|| valid(&r, now));
@@ -748,9 +766,8 @@ impl LlmClient for MemoryClient {
         if self.service.enabled_for(self.task_id).await {
             // The executor persists actual observations separately. Avoid retaining its
             // redundant action JSON and the auxiliary reflection output as new evidence.
-            let structured = serde_json::from_str::<Value>(
-                reflection::json_response(&response.text),
-            ).ok();
+            let structured =
+                serde_json::from_str::<Value>(reflection::json_response(&response.text)).ok();
             let step = structured.as_ref().and_then(|value| value["step"].as_str());
             if !matches!(step, Some("read" | "edit" | "run")) {
                 let text = match structured {
@@ -760,15 +777,130 @@ impl LlmClient for MemoryClient {
                     }
                     _ => response.text.clone(),
                 };
-                let _ = self.service.store.memory_evidence(
-                    self.task_id,
-                    "agent_statement",
-                    &format!("role={:?}\n{text}", self.role),
-                ).await;
+                let _ = self
+                    .service
+                    .store
+                    .memory_evidence(
+                        self.task_id,
+                        "agent_statement",
+                        &format!("role={:?}\n{text}", self.role),
+                    )
+                    .await;
             }
         }
         Ok(response)
     }
 }
+async fn maintenance_delay(stop: Option<&mut watch::Receiver<bool>>, delay: Duration) {
+    if let Some(stop) = stop {
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            Ok(_) = stop.wait_for(|stopped| *stopped) => {}
+        }
+    } else {
+        tokio::time::sleep(delay).await;
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod maintenance_loop {
+    use super::*;
+
+    #[tokio::test]
+    async fn stop_wakes_the_idle_delay() {
+        let (send, mut stop) = watch::channel(false);
+        let delay = maintenance_delay(Some(&mut stop), Duration::from_secs(60));
+        tokio::pin!(delay);
+        tokio::select! {
+            biased;
+            () = &mut delay => panic!("maintenance woke without a stop signal"),
+            () = std::future::ready(()) => {}
+        }
+        send.send(true).unwrap();
+        drop(send);
+        tokio::time::timeout(Duration::from_secs(2), delay)
+            .await
+            .expect("stop should wake the maintenance delay");
+    }
+
+    #[tokio::test]
+    async fn stop_finishes_in_flight_indexing() {
+        use tokio::io::AsyncWriteExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("test.db")).await.unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut settings = AppSettings::default();
+        settings.memory.enabled = true;
+        settings.memory.maintenance_paused = true;
+        settings.memory.embedding.backend = "remote".into();
+        settings.memory.embedding.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        settings.memory.embedding.model = "test".into();
+        store.save_app_settings(&settings).await.unwrap();
+        let record = json!({
+            "id": "test", "version": 1, "scope": "global", "title": "test",
+            "content": "test content", "status": "active", "confidence": 1.0,
+            "source_ids": [], "inference": false, "scope_reason": "test",
+            "supersedes": [], "roles": [], "locked": false, "created_at": "",
+            "updated_at": "", "paths": [], "related_ids": [],
+        });
+        sqlx::query("INSERT INTO memory_records VALUES('test','global',1,'active',?)")
+            .bind(record.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let mut service = MemoryService::new(store.clone(), tmp.path().into());
+        Arc::get_mut(&mut service).unwrap().embeddings = Embeddings::with_http_client(
+            tmp.path().into(),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+        let (send, stop) = watch::channel(false);
+        let mut loop_task = service.start_until(stop);
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("maintenance should request an embedding")
+            .unwrap();
+
+        send.send(true).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut loop_task)
+                .await
+                .is_err(),
+            "maintenance returned before the embedding response"
+        );
+        let body = r#"{"data":[{"index":0,"embedding":[1.0,0.0]}]}"#;
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), loop_task)
+            .await
+            .expect("maintenance should finish after the embedding response")
+            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM memory_vectors WHERE memory_id='test'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 1, "the in-flight indexing write must commit");
+    }
+
+    #[tokio::test]
+    async fn already_stopped_skips_the_first_iteration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path().join("test.db")).await.unwrap());
+        store
+            .save_app_settings(&AppSettings::default())
+            .await
+            .unwrap();
+        let service = MemoryService::new(store, tmp.path().into());
+        let before = service.embeddings.status();
+        let (_send, stop) = watch::channel(true);
+
+        tokio::time::timeout(Duration::from_secs(2), service.start_until(stop))
+            .await
+            .expect("maintenance should stop before the first iteration")
+            .unwrap();
+        assert_eq!(service.embeddings.status(), before);
+    }
+}

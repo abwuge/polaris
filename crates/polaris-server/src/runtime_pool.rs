@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::maintenance::Maintenance;
+
 use polaris_core::{EventSeq, TaskId};
 use polaris_protocol::{AlertKind, ProgressView, ServerEvent, TaskScopedEvent};
 use polaris_runtime::{CancelHandle, ExecutionSessions, Store};
@@ -45,6 +47,7 @@ pub struct RuntimePool {
     tasks: Mutex<HashMap<TaskId, Arc<TaskChannel>>>,
     chats: Mutex<HashMap<TaskId, Arc<Mutex<()>>>>,
     workspaces: Mutex<HashMap<std::path::PathBuf, Arc<Mutex<()>>>>,
+    pub maintenance: Arc<Maintenance>,
     pub execution_sessions: Arc<ExecutionSessions>,
 }
 

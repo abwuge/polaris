@@ -19,6 +19,11 @@ impl Store {
         for stmt in [
             "CREATE TABLE IF NOT EXISTS chat_messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, task_id TEXT NOT NULL, body TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS chat_task ON chat_messages(task_id,seq)",
+            "CREATE TABLE IF NOT EXISTS queued_user_messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, body TEXT NOT NULL
+            )",
+            "CREATE INDEX IF NOT EXISTS queued_user_messages_task ON queued_user_messages(task_id)",
             "CREATE TABLE IF NOT EXISTS chat_deliveries (message_id TEXT NOT NULL, role TEXT NOT NULL, status TEXT NOT NULL, error TEXT, PRIMARY KEY(message_id,role))",
         ] {
             sqlx::query(stmt).execute(&self.pool).await?;
@@ -27,12 +32,20 @@ impl Store {
     }
 
     pub async fn append_chat(&self, message: ChatMessage) -> Result<ChatMessage> {
+        self.persist_chat(message, false).await
+    }
+
+    async fn persist_chat(&self, message: ChatMessage, deferred: bool) -> Result<ChatMessage> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let existing: Option<String> =
-            sqlx::query_scalar("SELECT body FROM chat_messages WHERE id=?")
-                .bind(message.id.to_string())
-                .fetch_optional(&mut *tx)
-                .await?;
+        let id = message.id.to_string();
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT body FROM chat_messages WHERE id=?
+             UNION ALL SELECT body FROM queued_user_messages WHERE id=?",
+        )
+        .bind(&id)
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?;
         if let Some(body) = existing {
             let prior: ChatMessage = serde_json::from_str(&body)?;
             if prior.task_id != message.task_id
@@ -42,33 +55,93 @@ impl Store {
             {
                 return Err(StoreError::Invalid("消息编号已被其他消息使用".into()));
             }
+            tx.commit().await?;
             return Ok(prior);
         }
         let task_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE id=?")
-            .bind(message.task_id.0.to_string())
+            .bind(message.task_id.to_string())
             .fetch_optional(&mut *tx)
             .await?;
         if task_exists.is_none() {
             return Err(StoreError::NotFound(format!("task {}", message.task_id)));
         }
-        let message = insert_message(&mut tx, message).await?;
-        for d in &message.deliveries {
-            sqlx::query(
-                "INSERT INTO chat_deliveries(message_id,role,status) VALUES(?,?,'pending')",
-            )
-            .bind(message.id.to_string())
-            .bind(serde_json::to_string(&d.role)?)
-            .execute(&mut *tx)
-            .await?;
-        }
+        let message = if deferred {
+            sqlx::query("INSERT INTO queued_user_messages(id,task_id,body) VALUES (?,?,?)")
+                .bind(id)
+                .bind(message.task_id.to_string())
+                .bind(serde_json::to_string(&message)?)
+                .execute(&mut *tx)
+                .await?;
+            message
+        } else {
+            insert_message_with_deliveries(&mut tx, message).await?
+        };
         tx.commit().await?;
-        if !message.deliveries.is_empty() {
+        if !deferred && !message.deliveries.is_empty() {
             let _ = self.chat_ready.send(message.task_id);
         }
         Ok(message)
     }
 
+    /// Promote all queued user messages in FIFO order, assigning live chat sequences.
+    pub async fn release_queued_user_messages(&self) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let bodies: Vec<String> = sqlx::query_scalar(
+            "SELECT q.body FROM queued_user_messages q JOIN tasks t ON t.id=q.task_id
+             ORDER BY q.seq",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut ready = Vec::with_capacity(bodies.len());
+        for body in bodies {
+            let message = serde_json::from_str(&body)?;
+            let message = insert_message_with_deliveries(&mut tx, message).await?;
+            ready.push(message.task_id);
+        }
+        sqlx::query("DELETE FROM queued_user_messages")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        for task in ready {
+            let _ = self.chat_ready.send(task);
+        }
+        Ok(())
+    }
+
     pub async fn send_user_message(
+        &self,
+        task: TaskId,
+        id: Uuid,
+        content: String,
+        recipients: Vec<AgentId>,
+        broadcast: bool,
+        confirmation: Option<&str>,
+    ) -> Result<ChatMessage> {
+        let message = self
+            .prepare_user_message(task, id, content, recipients, broadcast, confirmation)
+            .await?;
+        self.append_chat(message).await
+    }
+
+    /// Save a user message without exposing it to chat or waking the runtime.
+    /// New queued messages have sequence zero until promoted. A retry of an
+    /// already published message returns the existing live message.
+    pub async fn queue_user_message(
+        &self,
+        task: TaskId,
+        id: Uuid,
+        content: String,
+        recipients: Vec<AgentId>,
+        broadcast: bool,
+        confirmation: Option<&str>,
+    ) -> Result<ChatMessage> {
+        let message = self
+            .prepare_user_message(task, id, content, recipients, broadcast, confirmation)
+            .await?;
+        self.persist_chat(message, true).await
+    }
+
+    async fn prepare_user_message(
         &self,
         task: TaskId,
         id: Uuid,
@@ -84,7 +157,7 @@ impl Store {
         let nodes = self.agents(task).await?;
         let root = nodes
             .iter()
-            .find(|n| n.parent_id.is_none() && n.role == polaris_core::AgentRole::Assistant)
+            .find(|n| n.parent_id.is_none() && n.role == AgentRole::Assistant)
             .ok_or_else(|| StoreError::Invalid("任务缺少助理节点".into()))?
             .id;
         let members: Vec<_> = nodes.iter().map(|n| n.id).collect();
@@ -98,7 +171,7 @@ impl Store {
                 error: None,
             })
             .collect();
-        self.append_chat(ChatMessage {
+        Ok(ChatMessage {
             id,
             seq: 0,
             task_id: task,
@@ -110,7 +183,6 @@ impl Store {
             reply_to: None,
             deliveries,
         })
-        .await
     }
 
     pub async fn role_message(
@@ -214,9 +286,9 @@ impl Store {
         .await?;
         ids.into_iter()
             .map(|id| {
-                Uuid::parse_str(&id)
-                    .map(TaskId)
-                    .map_err(|error| StoreError::Invalid(format!("invalid task identifier: {error}")))
+                Uuid::parse_str(&id).map(TaskId).map_err(|error| {
+                    StoreError::Invalid(format!("invalid task identifier: {error}"))
+                })
             })
             .collect()
     }
@@ -433,6 +505,21 @@ impl Store {
             .bind(task.0.to_string()).fetch_one(&self.pool).await?;
         Ok(seq.unwrap_or(0) as u64)
     }
+}
+
+async fn insert_message_with_deliveries(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    message: ChatMessage,
+) -> Result<ChatMessage> {
+    let message = insert_message(tx, message).await?;
+    for d in &message.deliveries {
+        sqlx::query("INSERT INTO chat_deliveries(message_id,role,status) VALUES(?,?,'pending')")
+            .bind(message.id.to_string())
+            .bind(serde_json::to_string(&d.role)?)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(message)
 }
 
 async fn insert_message(
@@ -717,4 +804,159 @@ fn bound_conversation(history: Vec<ChatMessage>) -> Vec<ChatMessage> {
     }
     kept.reverse();
     kept
+}
+
+#[cfg(test)]
+mod maintenance_queue_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn maintenance_queue_chat_is_hidden_until_fifo_promotion_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = Store::open(&path).await.unwrap();
+        let task = store
+            .queue_task("goal".into(), Default::default(), "/work", true)
+            .await
+            .unwrap();
+        store
+            .set_task_status(task, TaskStatus::Running)
+            .await
+            .unwrap();
+        let root = store.agents(task).await.unwrap()[0].id;
+        let first_id = Uuid::new_v4();
+        let second_id = Uuid::new_v4();
+        let accepted = store
+            .send_user_message(task, Uuid::new_v4(), "accepted".into(), vec![], false, None)
+            .await
+            .unwrap();
+        store
+            .finish_delivery(accepted.id, root, None)
+            .await
+            .unwrap();
+        let watermark = store.chat_signature(task).await.unwrap();
+        let mut ready = store.chat_ready.subscribe();
+        let accepted_retry = store
+            .queue_user_message(task, accepted.id, "accepted".into(), vec![], false, None)
+            .await
+            .unwrap();
+        assert_eq!(accepted_retry.seq, accepted.seq);
+        assert!(store
+            .queue_user_message(task, first_id, "first".into(), vec![], true, None)
+            .await
+            .is_err());
+        let first = store
+            .queue_user_message(task, first_id, " first ".into(), vec![], false, None)
+            .await
+            .unwrap();
+        assert_eq!(first.seq, 0);
+        assert_eq!(first.recipients, vec![root]);
+        let retry = store
+            .send_user_message(task, first_id, "first".into(), vec![root], false, None)
+            .await
+            .unwrap();
+        assert_eq!(retry.timestamp, first.timestamp);
+        assert!(store
+            .queue_user_message(task, first_id, "different".into(), vec![], false, None)
+            .await
+            .is_err());
+        store
+            .queue_user_message(task, second_id, "second".into(), vec![], true, Some("YES"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            ready.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        store.pool.close().await;
+
+        let store = Store::open(&path).await.unwrap();
+        assert!(store.pending_chat(task, root).await.unwrap().is_none());
+        assert!(store.tasks_with_pending_chat().await.unwrap().is_empty());
+        assert!(store
+            .chat_since(task, accepted.seq, &[first_id, second_id])
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.chat_signature(task).await.unwrap(), watermark);
+        assert_eq!(store.latest_user_message(task).await.unwrap(), accepted.seq);
+
+        store.release_queued_user_messages().await.unwrap();
+        assert_eq!(store.tasks_with_pending_chat().await.unwrap(), vec![task]);
+        let messages = store.chat_since(task, accepted.seq, &[]).await.unwrap();
+        assert_eq!(
+            messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![first_id, second_id]
+        );
+        assert!(accepted.seq < messages[0].seq && messages[0].seq < messages[1].seq);
+        assert_eq!(
+            store.latest_user_message(task).await.unwrap(),
+            messages[1].seq
+        );
+        assert_eq!(messages[0].timestamp, first.timestamp);
+        assert_eq!(messages[0].deliveries[0].status, DeliveryStatus::Pending);
+        assert_eq!(
+            store.pending_chat(task, root).await.unwrap().unwrap().id,
+            first_id
+        );
+        store.finish_delivery(first_id, root, None).await.unwrap();
+        assert_eq!(
+            store.pending_chat(task, root).await.unwrap().unwrap().id,
+            second_id
+        );
+        let retry = store
+            .queue_user_message(task, first_id, "first".into(), vec![], false, None)
+            .await
+            .unwrap();
+        assert_eq!(retry.seq, messages[0].seq);
+        store.release_queued_user_messages().await.unwrap();
+        assert_eq!(store.chat_messages(task).await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn maintenance_queue_promotion_rolls_back_and_skips_deleted_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store.sqlite")).await.unwrap();
+        let task = store
+            .queue_task("keep".into(), Default::default(), "/work", true)
+            .await
+            .unwrap();
+        let deleted = store
+            .queue_task("delete".into(), Default::default(), "/work", true)
+            .await
+            .unwrap();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        for (task, id, text) in [
+            (task, first, "first"),
+            (deleted, Uuid::new_v4(), "deleted"),
+            (task, second, "second"),
+        ] {
+            store
+                .queue_user_message(task, id, text.into(), vec![], false, None)
+                .await
+                .unwrap();
+        }
+        store
+            .set_task_status(deleted, TaskStatus::Succeeded)
+            .await
+            .unwrap();
+        store.delete_task(deleted).await.unwrap();
+        sqlx::query(&format!("CREATE TRIGGER reject_delivery BEFORE INSERT ON chat_deliveries WHEN NEW.message_id='{second}' BEGIN SELECT RAISE(ABORT, 'test failure'); END"))
+            .execute(&store.pool).await.unwrap();
+        assert!(store.release_queued_user_messages().await.is_err());
+        assert!(store.chat_messages(task).await.unwrap().is_empty());
+        assert!(store.tasks_with_pending_chat().await.unwrap().is_empty());
+        sqlx::query("DROP TRIGGER reject_delivery")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store.release_queued_user_messages().await.unwrap();
+        assert!(store.chat_messages(deleted).await.unwrap().is_empty());
+        let messages = store.chat_messages(task).await.unwrap();
+        assert_eq!(
+            messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![first, second]
+        );
+    }
 }

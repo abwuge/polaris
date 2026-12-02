@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use polaris_core::{
-    Decision, DecisionId, DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId,
-    InterventionLevel, TaskId, TaskState, TaskStatus,
+    AgentId, AgentNode, AgentRole, AgentStatus, Decision, DecisionId, DefinitionOfDone,
+    DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId, InterventionLevel, TaskId, TaskState,
+    TaskStatus,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Pool, Row, Sqlite};
@@ -88,7 +89,7 @@ impl Store {
     /// Reconcile tasks left in `running` status after an unclean server exit.
     pub async fn reconcile_orphaned_tasks(&self) -> Result<usize> {
         let orphaned: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM tasks WHERE status IN ('running', 'pending')")
+            sqlx::query_scalar("SELECT id FROM tasks WHERE status = 'running'")
                 .fetch_all(&self.pool)
                 .await?;
         let count = orphaned.len();
@@ -202,6 +203,71 @@ impl Store {
     }
 
     // ----- Task -------------------------------------------------------------
+
+    /// Persist a task for later execution without starting it.
+    pub async fn queue_task(
+        &self,
+        text: String,
+        dod: DefinitionOfDone,
+        workspace: &str,
+        use_memory: bool,
+    ) -> Result<TaskId> {
+        let id = TaskId::new();
+        let goal = GoalId::new();
+        let root = AgentNode {
+            id: AgentId::new(),
+            task_id: id,
+            parent_id: None,
+            role: AgentRole::Assistant,
+            model_binding: None,
+            title: "助理".into(),
+            instruction: text,
+            dod,
+            status: AgentStatus::Pending,
+            result: String::new(),
+        };
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("INSERT INTO goals(id,text,dod_json,created_at) VALUES (?,?,?,?)")
+            .bind(goal.0.to_string())
+            .bind(&root.instruction)
+            .bind(serde_json::to_string(&root.dod)?)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO tasks(id,goal_id,status,workspace,created_at,updated_at) VALUES (?,?,'pending',?,?,?)")
+            .bind(id.to_string())
+            .bind(goal.0.to_string())
+            .bind(workspace)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO agent_nodes(id,task_id,body) VALUES (?,?,?)")
+            .bind(root.id.to_string())
+            .bind(id.to_string())
+            .bind(serde_json::to_string(&root)?)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO memory_tasks(task_id,enabled) VALUES (?,?)")
+            .bind(id.to_string())
+            .bind(use_memory)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// List queued task IDs in insertion order. This does not claim them.
+    pub async fn queued_tasks(&self) -> Result<Vec<TaskId>> {
+        let ids: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM tasks WHERE status='pending' ORDER BY rowid")
+                .fetch_all(&self.pool)
+                .await?;
+        ids.into_iter()
+            .map(|id| parse_uuid(&id).map(TaskId))
+            .collect()
+    }
 
     pub async fn put_task(&self, task: &TaskState, workspace: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
@@ -632,4 +698,81 @@ fn parse_intervention(s: &str) -> Result<InterventionLevel> {
             )))
         }
     })
+}
+
+#[cfg(test)]
+mod maintenance_queue_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn maintenance_queue_tasks_survive_reopen_and_reconcile_in_fifo_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = Store::open(&path).await.unwrap();
+        let dod = DefinitionOfDone {
+            criteria: vec!["criterion".into()],
+            checks: vec!["true".into()],
+        };
+        let first = store
+            .queue_task("first".into(), dod, "/work", false)
+            .await
+            .unwrap();
+        let second = store
+            .queue_task("second".into(), Default::default(), "/work", true)
+            .await
+            .unwrap();
+        let running = store
+            .queue_task("running".into(), Default::default(), "/work", true)
+            .await
+            .unwrap();
+        store
+            .set_task_status(running, TaskStatus::Running)
+            .await
+            .unwrap();
+        store.pool.close().await;
+
+        let store = Store::open(&path).await.unwrap();
+        assert_eq!(store.reconcile_orphaned_tasks().await.unwrap(), 1);
+        assert_eq!(
+            store.get_task(running).await.unwrap().0.status,
+            TaskStatus::Failed
+        );
+        assert_eq!(store.queued_tasks().await.unwrap(), vec![first, second]);
+        let (task, workspace) = store.get_task(first).await.unwrap();
+        assert_eq!(task.status, TaskStatus::Pending);
+        assert_eq!(workspace, "/work");
+        let goal = store.get_goal(task.goal_id).await.unwrap();
+        assert_eq!(goal.text, "first");
+        assert_eq!(goal.dod.criteria, vec!["criterion"]);
+        assert_eq!(goal.dod.checks, vec!["true"]);
+        let nodes = store.agents(first).await.unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].role, AgentRole::Assistant);
+        assert_eq!(nodes[0].parent_id, None);
+        assert_eq!(nodes[0].status, AgentStatus::Pending);
+        assert_eq!(nodes[0].instruction, goal.text);
+        assert!(!store.memory_task_enabled(first).await.unwrap());
+        assert!(store.memory_task_enabled(second).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn maintenance_queue_task_creation_rolls_back_on_memory_write_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store.sqlite")).await.unwrap();
+        sqlx::query("CREATE TRIGGER reject_memory BEFORE INSERT ON memory_tasks BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store
+            .queue_task("goal".into(), Default::default(), "/work", false)
+            .await
+            .is_err());
+        for table in ["goals", "tasks", "agent_nodes", "memory_tasks"] {
+            let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 0, "unexpected row in {table}");
+        }
+    }
 }
