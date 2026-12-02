@@ -393,8 +393,11 @@ fn request() -> LlmRequest {
     }
 }
 #[tokio::test]
-async fn execution_recall_preserves_the_wire_prefix_when_ranking_changes() {
+async fn execution_recall_preserves_history_when_selection_changes() {
     let (tmp, service, task) = setup().await;
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.memory.max_items = 1;
+    service.store.save_app_settings(&settings).await.unwrap();
     let source = service
         .store
         .memory_evidence(task, "tool_observation", "fixture")
@@ -414,21 +417,37 @@ async fn execution_recall_preserves_the_wire_prefix_when_ranking_changes() {
     let client = service.client(capture.clone(), task, AgentRole::Executor);
     let mut first = request();
     first.prompt_cache_key = Some("execution".into());
-    first.messages[0].content = "violet ".repeat(20);
-    client.complete(first.clone()).await.unwrap();
     first.messages.push(Message {
         role: Role::User,
-        content: "amber ".repeat(20),
+        content: "violet".into(),
     });
+    client.complete(first.clone()).await.unwrap();
+    for _ in 0..3 {
+        first.messages.push(Message {
+            role: Role::User,
+            content: "amber".into(),
+        });
+    }
+    client.complete(first.clone()).await.unwrap();
+    service
+        .store
+        .set_memory_task_enabled(task, false)
+        .await
+        .unwrap();
     client.complete(first).await.unwrap();
     let requests = capture.0.lock().unwrap();
     let before = requests[0].response_input();
     let after = requests[1].response_input();
-    assert_eq!(before.len(), 3);
-    assert!(after.starts_with(&before));
-    let recalled = before[2]["content"].as_str().unwrap();
-    assert!(recalled.contains("amber") && recalled.contains("violet"));
-    assert!(!recalled.contains("全文="));
+    let disabled = requests[2].response_input();
+    assert_eq!(before.len(), 4);
+    assert!(after.starts_with(&before[..before.len() - 1]));
+    assert!(after.starts_with(&disabled));
+    assert_eq!(after.len(), disabled.len() + 1);
+    let previous = before.last().unwrap()["content"].as_str().unwrap();
+    let current = after.last().unwrap()["content"].as_str().unwrap();
+    assert!(previous.contains("violet") && !previous.contains("amber"));
+    assert!(current.contains("amber") && !current.contains("violet"));
+    assert!(!current.contains("全文="));
 }
 
 #[tokio::test]
@@ -576,9 +595,19 @@ async fn remote_embedding_checks_wire_contract_indices_and_dimensions() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        for body in [
-            serde_json::json!({"data":[{"index":1,"embedding":[0.0,2.0]},{"index":0,"embedding":[3.0,0.0]}]}),
-            serde_json::json!({"data":[{"index":0,"embedding":[1.0,0.0]},{"index":1,"embedding":[1.0]}]}),
+        for (input, body) in [
+            (
+                vec!["a", "b"],
+                serde_json::json!({"data":[{"index":1,"embedding":[0.0,2.0]},{"index":0,"embedding":[3.0,0.0]}]}),
+            ),
+            (
+                vec!["c"],
+                serde_json::json!({"data":[{"index":0,"embedding":[3.0,4.0]}],"usage":{"total_tokens":7}}),
+            ),
+            (
+                vec!["a", "b"],
+                serde_json::json!({"data":[{"index":0,"embedding":[1.0,0.0]},{"index":1,"embedding":[1.0]}]}),
+            ),
         ] {
             let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
                 .await
@@ -602,7 +631,10 @@ async fn remote_embedding_checks_wire_contract_indices_and_dimensions() {
                         .unwrap();
                     if raw.len() >= split + 4 + length {
                         assert!(text.starts_with("POST /v1/embeddings"));
-                        assert!(text.contains("\"encoding_format\":\"float\""));
+                        let payload: serde_json::Value =
+                            serde_json::from_slice(&raw[split + 4..split + 4 + length]).unwrap();
+                        assert_eq!(payload["encoding_format"], "float");
+                        assert_eq!(payload["input"], serde_json::json!(input));
                         break;
                     }
                 }
@@ -629,10 +661,23 @@ async fn remote_embedding_checks_wire_contract_indices_and_dimensions() {
         ..Default::default()
     };
     let vectors = embeddings
-        .embed(&s, vec!["a".into(), "b".into()], false)
+        .embed(&s, vec!["a".into(), "b".into()], true)
         .await
         .unwrap();
     assert_eq!(vectors, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+    let mixed = embeddings
+        .embed_billed(&s, vec!["b".into(), "c".into(), "a".into()], true)
+        .await
+        .unwrap();
+    assert_eq!(
+        mixed,
+        (vec![vec![0.0, 1.0], vec![0.6, 0.8], vec![1.0, 0.0]], 7)
+    );
+    let cached = embeddings
+        .embed_billed(&s, vec!["c".into()], true)
+        .await
+        .unwrap();
+    assert_eq!(cached, (vec![vec![0.6, 0.8]], 0));
     let invalid = embeddings
         .embed(&s, vec!["a".into(), "b".into()], false)
         .await;

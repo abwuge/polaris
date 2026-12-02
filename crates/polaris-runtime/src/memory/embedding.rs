@@ -3,6 +3,7 @@ use super::hash;
 use crate::plugin_io::Worker;
 use polaris_core::EmbeddingSettings;
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -15,6 +16,7 @@ struct State {
     key: String,
     status: String,
     dimensions: Option<usize>,
+    query_vectors: VecDeque<(String, Vec<f32>)>,
 }
 
 #[derive(Clone)]
@@ -132,6 +134,19 @@ impl Embeddings {
         texts: Vec<String>,
         query: bool,
     ) -> Result<(Encoded, u32), String> {
+        if query && matches!(settings.backend.as_str(), "local" | "remote") {
+            self.embed_queries(settings, texts).await
+        } else {
+            self.embed_uncached(settings, texts, query).await
+        }
+    }
+
+    async fn embed_uncached(
+        &self,
+        settings: &EmbeddingSettings,
+        texts: Vec<String>,
+        query: bool,
+    ) -> Result<(Encoded, u32), String> {
         match settings.backend.as_str() {
             "remote" => {
                 let key = self.key(settings);
@@ -141,7 +156,7 @@ impl Embeddings {
                         *state = State {
                             key,
                             status: "remote".into(),
-                            dimensions: None,
+                            ..State::default()
                         };
                     }
                 }
@@ -169,6 +184,62 @@ impl Embeddings {
             _ => Err("向量检索已关闭".into()),
         }
     }
+    async fn embed_queries(
+        &self,
+        settings: &EmbeddingSettings,
+        texts: Vec<String>,
+    ) -> Result<(Encoded, u32), String> {
+        const MAX_QUERY_VECTORS: usize = 128;
+
+        let key = self.key(settings);
+        let mut vectors = vec![Vec::new(); texts.len()];
+        let mut missing = Vec::new();
+        let mut requests = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.key != key {
+                *state = State {
+                    key: key.clone(),
+                    status: settings.backend.clone(),
+                    ..State::default()
+                };
+            }
+            for (index, text) in texts.into_iter().enumerate() {
+                let digest = hash(&text);
+                if let Some(position) = state.query_vectors.iter().position(|(id, _)| id == &digest)
+                {
+                    let hit = state.query_vectors.remove(position).unwrap();
+                    vectors[index] = hit.1.clone();
+                    state.query_vectors.push_back(hit);
+                } else {
+                    missing.push((index, digest));
+                    requests.push(text);
+                }
+            }
+        }
+        if requests.is_empty() {
+            return Ok((vectors, 0));
+        }
+
+        let (encoded, tokens) = self.embed_uncached(settings, requests, true).await?;
+        if encoded.len() != missing.len() {
+            return Err("embedding response count does not match input".into());
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.key != key {
+            return Err("embedding backend changed during request".into());
+        }
+        for ((index, digest), vector) in missing.into_iter().zip(encoded) {
+            vectors[index] = vector.clone();
+            state.query_vectors.retain(|(id, _)| id != &digest);
+            if state.query_vectors.len() == MAX_QUERY_VECTORS {
+                state.query_vectors.pop_front();
+            }
+            state.query_vectors.push_back((digest, vector));
+        }
+        Ok((vectors, tokens))
+    }
+
     async fn remote(
         &self,
         s: &EmbeddingSettings,
