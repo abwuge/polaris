@@ -501,13 +501,17 @@ impl LlmClient for ParallelWorkers {
 async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![
-        delegate(vec![
-            subtask("left", "executor", "write left.txt", &check_file("left.txt")),
-            subtask("right", "executor", "write right.txt", &check_file("right.txt")),
-        ]),
-        done(),
+    let mut batch = delegate(vec![
+        subtask("left", "executor", "write left.txt", &check_file("left.txt")),
+        subtask("right", "executor", "write right.txt", &check_file("right.txt")),
     ]);
+    let integration_check = if cfg!(windows) {
+        "fc.exe /b left.txt right.txt"
+    } else {
+        "cmp -s left.txt right.txt"
+    };
+    batch["integration_checks"] = json!([integration_check]);
+    let root = Script::new(vec![batch, done()]);
     let workers = Arc::new(ParallelWorkers {
         barrier: Barrier::new(2),
         calls: Mutex::new(vec![]),
@@ -525,13 +529,17 @@ async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
         Duration::from_secs(8),
         runner.run(
             "create left and right".into(),
-            dod(&[&check_file("left.txt"), &check_file("right.txt")]),
+            dod(&[]),
         ),
     )
     .await
     .unwrap()
     .unwrap();
     assert_eq!(result.status, TaskStatus::Succeeded);
+    let checks = result.qa.unwrap().check_results;
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].command, integration_check);
+    assert_eq!(checks[0].exit_code, 0);
     let nodes = store.agents(result.task_id).await.unwrap();
     let leaves: Vec<_> = nodes
         .iter()
@@ -671,6 +679,42 @@ async fn identical_rejected_delivery_does_not_trigger_another_review() {
     assert_eq!(report.status, TaskStatus::Failed);
     assert_eq!(quality.calls.lock().unwrap().len(), 1);
     assert_eq!(store.list_decisions(report.task_id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn rephrased_delivery_does_not_rerun_an_unchanged_failed_check() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![delegate(vec![subtask(
+        "tests",
+        "executor",
+        "Write tests without changing the missing source file",
+        &check_file("source.txt"),
+    )]), done()]);
+    let worker = Script::new(vec![
+        edit("test.txt", "fixture"),
+        done(),
+        json!({"step":"done","summary":"Same fixture, now described differently"}),
+    ]);
+    let (runner, store) = setup(
+        &work, &db, root.clone(), worker.clone(), root.clone(), Arc::new(Quality),
+    )
+    .await;
+    let report = runner
+        .run("Verify the child reports its blocker".into(), DefinitionOfDone {
+            criteria: vec![],
+            checks: vec![],
+        })
+        .await
+        .unwrap();
+    let decisions = store.list_decisions(report.task_id).await.unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(worker.calls.lock().unwrap().len(), 3);
+    let calls = root.calls.lock().unwrap();
+    assert!(calls[1].messages.iter().any(|message| {
+        message.content.contains("子任务未交付") && message.content.contains("退出码")
+    }));
+    assert!(!work.path().join("test.txt").exists());
 }
 
 struct WaitingWorkers {

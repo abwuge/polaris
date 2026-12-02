@@ -34,6 +34,8 @@ pub type Result<T> = std::result::Result<T, ExecutorError>;
 pub enum ExecutorStep {
     Delegate {
         tasks: Vec<DelegatedTask>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        integration_checks: Vec<String>,
         intent: String,
     },
     Read {
@@ -197,9 +199,9 @@ impl Executor {
         }
     }
 
-    pub fn delegated_tasks(&self) -> Option<Vec<DelegatedTask>> {
+    pub(crate) fn delegation(&self) -> Option<(&[DelegatedTask], &[String])> {
         match &self.history.last()?.step {
-            ExecutorStep::Delegate { tasks, .. } => Some(tasks.clone()),
+            ExecutorStep::Delegate { tasks, integration_checks, .. } => Some((tasks, integration_checks)),
             _ => None,
         }
     }
@@ -408,7 +410,7 @@ impl Executor {
     pub fn latest_chat(&self) -> Option<(polaris_core::ChatKind, String)> {
         let h = self.history.last()?;
         let content = match &h.step {
-            ExecutorStep::Delegate { tasks, intent } => {
+            ExecutorStep::Delegate { tasks, intent, .. } => {
                 format!("{intent}\n委派 {} 个子任务\n{}", tasks.len(), h.observation)
             }
             ExecutorStep::Read { file, intent } => {
@@ -505,9 +507,10 @@ impl Executor {
 
     async fn apply_step(&self, step: &ExecutorStep) -> Result<(String, String, bool)> {
         match step {
-            ExecutorStep::Delegate { tasks, intent } => {
+            ExecutorStep::Delegate { tasks, integration_checks, intent } => {
                 if !self.can_delegate
                     || tasks.is_empty()
+                    || integration_checks.iter().any(|check| check.trim().is_empty())
                     || tasks.iter().any(|t| {
                         t.title.trim().is_empty()
                             || t.instruction.trim().is_empty()
@@ -1039,6 +1042,7 @@ mod tests {
                         checks: vec![],
                     },
                 }],
+                integration_checks: vec![],
                 intent: "split work".into(),
             },
             observation: "子任务冲突：工作副本：/tmp/polaris-worker-x".into(),

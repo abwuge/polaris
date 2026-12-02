@@ -1,8 +1,12 @@
 //! Command-tree execution and delivery.
+use std::collections::HashSet;
+
 use super::*;
 
 struct RejectedDelivery {
     fingerprint: Option<[u8; 32]>,
+    hard_check_failed: bool,
+    checks: Vec<String>,
     summary: String,
     tool_output: Vec<String>,
     reason: String,
@@ -69,7 +73,9 @@ impl RunContext {
         }
         let mut telemetry = Telemetry::new(self.task, EventSeq::ZERO);
         let mut revisions = 0_u64;
-        let has_explicit_acceptance = !node.dod.criteria.is_empty() || !node.dod.checks.is_empty();
+        let mut dod = node.dod.clone();
+        let mut repair_commands = HashSet::new();
+        let mut ran_new_repair = false;
         let mut rejected: Option<RejectedDelivery> = None;
         loop {
             self.check_budget().await?;
@@ -117,6 +123,19 @@ impl RunContext {
                 if let EventKind::ExecutorExited { reason, .. } = &event.kind {
                     completion = Some(reason.clone());
                 }
+                if rejected
+                    .as_ref()
+                    .is_some_and(|previous| previous.hard_check_failed)
+                {
+                    if let EventKind::ToolCall(call) = &event.kind {
+                        if let Some(command) = &call.command {
+                            // A setup command may repair an ignored dependency without changing the diff.
+                            if call.exit_code == Some(0) && !dod.checks.contains(command) {
+                                ran_new_repair |= repair_commands.insert(command.clone());
+                            }
+                        }
+                    }
+                }
                 self.emit(node.id, event.kind, event.executor_intent)
                     .await?;
             }
@@ -136,7 +155,13 @@ impl RunContext {
                     )
                     .await?;
             }
-            if let Some(tasks) = executor.delegated_tasks() {
+            if let Some((tasks, integration_checks)) = executor.delegation() {
+                let tasks = tasks.to_vec();
+                for check in integration_checks {
+                    if !dod.checks.contains(check) {
+                        dod.checks.push(check.clone());
+                    }
+                }
                 executor.track_workspace().await?;
                 node.status = AgentStatus::Waiting;
                 self.save_node(node).await?;
@@ -148,7 +173,9 @@ impl RunContext {
             if let Some(summary) = completion {
                 let evidence = executor.workspace_evidence().await?;
                 let fingerprint = evidence.as_ref().map(|e| e.fingerprint);
-                let tool_output = if evidence.is_some() || has_explicit_acceptance {
+                let needs_review =
+                    evidence.is_some() || !dod.criteria.is_empty() || !dod.checks.is_empty();
+                let tool_output = if needs_review {
                     self.runner
                         .store
                         .recent_tool_output(self.task, node.id, self.chat_start)
@@ -156,14 +183,19 @@ impl RunContext {
                 } else {
                     Vec::new()
                 };
-                let outcome = if evidence.is_some() || has_explicit_acceptance {
+                let outcome = if needs_review {
+                    if self.runner.store.latest_user_message(self.task).await? != user_seq {
+                        continue;
+                    }
                     if let Some(previous) = &rejected {
-                        if previous.fingerprint == fingerprint
-                            && previous.summary == summary
-                            && previous.tool_output == tool_output
-                            && previous.user_seq == user_seq
-                            && self.runner.store.latest_user_message(self.task).await? == user_seq
-                        {
+                        let unchanged = if previous.hard_check_failed {
+                            previous.checks == dod.checks && !ran_new_repair
+                        } else {
+                            previous.summary == summary
+                                && previous.tool_output == tool_output
+                                && previous.user_seq == user_seq
+                        };
+                        if previous.fingerprint == fingerprint && unchanged {
                             return Err(OrchestratorError::Incomplete(previous.reason.clone()));
                         }
                     }
@@ -208,7 +240,7 @@ impl RunContext {
                                 &workspace,
                                 crate::qa::AcceptanceEvidence {
                                     goal: &node.instruction,
-                                    dod: &node.dod,
+                                    dod: &dod,
                                     proposal: &summary,
                                     workspace_changes: evidence.as_ref().map(|e| e.paths.as_str()),
                                     tool_output: &tool_output,
@@ -236,12 +268,7 @@ impl RunContext {
                         || self
                             .runner
                             .store
-                            .complete_task_after_chat(
-                                self.task,
-                                user_seq,
-                                node.id,
-                                &summary,
-                            )
+                            .complete_task_after_chat(self.task, user_seq, node.id, &summary)
                             .await?
                     {
                         return Ok(summary);
@@ -274,11 +301,14 @@ impl RunContext {
                 revisions += 1;
                 rejected = Some(RejectedDelivery {
                     fingerprint,
+                    hard_check_failed: !outcome.failed_checks.is_empty(),
+                    checks: dod.checks.clone(),
                     summary,
                     tool_output,
                     reason: outcome.reason.clone(),
                     user_seq,
                 });
+                ran_new_repair = false;
                 executor.inject_intervention(outcome.reason);
             }
         }
@@ -307,7 +337,8 @@ impl RunContext {
                 None => None,
             };
             let id = AgentId::new();
-            let checkout = ChildWorkspace::create_async(workspace.to_owned(), source.clone()).await?;
+            let checkout =
+                ChildWorkspace::create_async(workspace.to_owned(), source.clone()).await?;
             let node = AgentNode {
                 id,
                 task_id: self.task,
