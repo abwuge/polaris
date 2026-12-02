@@ -312,12 +312,6 @@ impl Executor {
         let step = loop {
             let response = loop {
                 let mut messages = self.build_messages();
-                if let Some(context) = &self.followup {
-                    messages.push(Message {
-                        role: Role::User,
-                        content: context.clone(),
-                    });
-                }
                 if let Some(intervention) = &self.pending_intervention {
                     messages.push(Message {
                         role: Role::User,
@@ -459,6 +453,12 @@ impl Executor {
             role: Role::User,
             content: s,
         }];
+        if let Some(context) = &self.followup {
+            messages.push(Message {
+                role: Role::User,
+                content: context.clone(),
+            });
+        }
         messages.extend(
             self.history
                 .iter()
@@ -806,7 +806,8 @@ mod tests {
             ),
             response(r#"{"step":"done","summary":"proposal"}"#, 11),
         ]);
-        let mut executor = executor(client.clone(), workspace.path());
+        let mut executor = executor(client.clone(), workspace.path())
+            .with_followup("Continue with the latest request".into());
         executor.model = ModelId::from("gpt-6.2-sol");
         executor.pending_intervention = None;
         executor.step().await.unwrap();
@@ -820,6 +821,7 @@ mod tests {
         assert_eq!(requests[0].prompt_cache_key, requests[1].prompt_cache_key);
         let prefix = requests[0].response_input();
         let next = requests[1].response_input();
+        assert_eq!(prefix[2]["content"], "Continue with the latest request");
         assert!(next.starts_with(&prefix));
         assert!(next[prefix.len()]["content"]
             .as_str()

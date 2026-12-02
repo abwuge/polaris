@@ -393,7 +393,7 @@ fn request() -> LlmRequest {
     }
 }
 #[tokio::test]
-async fn execution_recall_preserves_history_when_selection_changes() {
+async fn execution_recall_preserves_the_prefix_without_reusing_old_memory() {
     let (tmp, service, task) = setup().await;
     let mut settings = service.store.load_app_settings().await.unwrap();
     settings.memory.max_items = 1;
@@ -429,6 +429,11 @@ async fn execution_recall_preserves_history_when_selection_changes() {
         });
     }
     client.complete(first.clone()).await.unwrap();
+    first.messages.push(Message {
+        role: Role::User,
+        content: "amber is still relevant in the next observation".into(),
+    });
+    client.complete(first.clone()).await.unwrap();
     service
         .store
         .set_memory_task_enabled(task, false)
@@ -438,11 +443,15 @@ async fn execution_recall_preserves_history_when_selection_changes() {
     let requests = capture.0.lock().unwrap();
     let before = requests[0].response_input();
     let after = requests[1].response_input();
-    let disabled = requests[2].response_input();
+    let repeated = requests[2].response_input();
+    let disabled = requests[3].response_input();
     assert_eq!(before.len(), 4);
     assert!(after.starts_with(&before[..before.len() - 1]));
-    assert!(after.starts_with(&disabled));
-    assert_eq!(after.len(), disabled.len() + 1);
+    assert!(repeated.starts_with(&after));
+    assert_eq!(repeated.len(), after.len() + 1);
+    let mut expected = repeated.clone();
+    expected.remove(after.len() - 1);
+    assert_eq!(disabled, expected);
     let previous = before.last().unwrap()["content"].as_str().unwrap();
     let current = after.last().unwrap()["content"].as_str().unwrap();
     assert!(previous.contains("violet") && !previous.contains("amber"));
