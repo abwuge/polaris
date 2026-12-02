@@ -102,12 +102,12 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     let record = MemoryRecord {
         id: uuid::Uuid::new_v4().to_string(), version: 0,
-        scope: home.to_string_lossy().into_owned(), kind: "procedure".into(),
+        scope: home.to_string_lossy().into_owned(),
         title: "Rust 验收经验".into(), content: "情境：Rust 项目验收。做法：运行 cargo test。结果：实际测试通过。限制：只通过编译不能代替测试。".into(),
         status: "active".into(), confidence: 0.95, source_ids: vec![source.id],
         inference: false, scope_reason: "本工作区的实际测试结果".into(),
         valid_from: None, valid_until: None, supersedes: vec![], roles: vec![], locked: false,
-        created_at: String::new(), updated_at: String::new(), paths: vec![], related_ids: vec![], parent_id: None,
+        created_at: String::new(), updated_at: String::new(), paths: vec![], related_ids: vec![],
     };
     let record = store
         .memory_commit(record, 0, "user", "本地模型验证夹具")

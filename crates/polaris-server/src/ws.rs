@@ -1701,7 +1701,6 @@ mod memory_protocol_tests {
             id: Uuid::new_v4().to_string(),
             version: 0,
             scope: "global".into(),
-            kind: "preference".into(),
             title: "用户偏好".into(),
             content: "保留原始结果".into(),
             status: "active".into(),
@@ -1718,7 +1717,6 @@ mod memory_protocol_tests {
             updated_at: String::new(),
             paths: vec![],
             related_ids: vec![],
-            parent_id: None,
         };
         let save = Command::SaveMemory {
             record: Box::new(r.clone()),

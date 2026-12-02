@@ -136,11 +136,12 @@ impl Store {
                 "memory is protected by the user".into(),
             ));
         }
-        let mut sources: Vec<String> =
+        let existing_sources: Vec<String> =
             sqlx::query_scalar("SELECT source_id FROM memory_sources WHERE memory_id=?")
                 .bind(&record.id)
                 .fetch_all(&mut *tx)
                 .await?;
+        let mut sources = existing_sources.clone();
         sources.extend(record.source_ids.clone());
         sources.sort();
         sources.dedup();
@@ -150,7 +151,9 @@ impl Store {
                     "automatic memory requires evidence".into(),
                 ));
             }
-            for id in &sources {
+            // Split records can share evidence. Suppress new uses without
+            // blocking revisions of other records that already cite it.
+            for id in sources.iter().filter(|id| !existing_sources.contains(id)) {
                 let source=sqlx::query("SELECT e.content_hash,t.workspace FROM memory_evidence e JOIN tasks t ON t.id=e.task_id WHERE e.id=?").bind(id).fetch_optional(&mut *tx).await?;
                 let Some(source) = source else {
                     return Err(StoreError::Invalid("source is missing".into()));
@@ -190,26 +193,6 @@ impl Store {
             .as_ref()
             .map(|r| r.created_at.clone())
             .unwrap_or_else(|| record.updated_at.clone());
-        if let Some(parent) = &record.parent_id {
-            let mut ancestor = Some(parent.clone());
-            let mut seen = std::collections::HashSet::from([record.id.clone()]);
-            while let Some(id) = ancestor {
-                if !seen.insert(id.clone()) {
-                    return Err(StoreError::Invalid("parent cycle".into()));
-                }
-                let b: Option<String> =
-                    sqlx::query_scalar("SELECT body FROM memory_records WHERE id=?")
-                        .bind(&id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                let p: MemoryRecord =
-                    serde_json::from_str(&b.ok_or_else(|| StoreError::NotFound(id))?)?;
-                if p.scope != record.scope {
-                    return Err(StoreError::Invalid("parent has different scope".into()));
-                }
-                ancestor = p.parent_id;
-            }
-        }
         for id in record.related_ids.iter().chain(record.supersedes.iter()) {
             let b: Option<String> =
                 sqlx::query_scalar("SELECT body FROM memory_records WHERE id=?")
@@ -248,18 +231,10 @@ impl Store {
                 }
             }
         }
-        sqlx::query("DELETE FROM memory_links WHERE (parent_id=? AND kind IN ('related','supersedes')) OR (child_id=? AND kind='child')")
-            .bind(&record.id)
+        sqlx::query("DELETE FROM memory_links WHERE parent_id=?")
             .bind(&record.id)
             .execute(&mut *tx)
             .await?;
-        if let Some(parent) = &record.parent_id {
-            sqlx::query("INSERT INTO memory_links VALUES(?,?,'child')")
-                .bind(parent)
-                .bind(&record.id)
-                .execute(&mut *tx)
-                .await?;
-        }
         for (kind, ids) in [
             ("related", &record.related_ids),
             ("supersedes", &record.supersedes),
@@ -629,15 +604,6 @@ fn validate(r: &MemoryRecord) -> Result<()> {
         || !r.confidence.is_finite()
         || !(0.0..=1.0).contains(&r.confidence)
         || !["active", "tentative", "conflict", "archived", "deleted"].contains(&r.status.as_str())
-        || ![
-            "episode",
-            "fact",
-            "preference",
-            "procedure",
-            "project_state",
-            "identity",
-        ]
-        .contains(&r.kind.as_str())
     {
         return Err(StoreError::Invalid("invalid memory record".into()));
     }

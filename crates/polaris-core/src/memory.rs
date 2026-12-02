@@ -82,8 +82,6 @@ pub struct MemoryRecord {
     pub version: u32,
     /// global or the canonical workspace path.
     pub scope: String,
-    /// episode, fact, preference, procedure, project_state, identity
-    pub kind: String,
     pub title: String,
     pub content: String,
     /// active, tentative, conflict, archived, deleted
@@ -99,10 +97,9 @@ pub struct MemoryRecord {
     pub locked: bool,
     pub created_at: String,
     pub updated_at: String,
-    /// All aliases address this same ID. Children also bind to IDs.
+    /// All aliases address this same ID.
     pub paths: Vec<MemoryPath>,
     pub related_ids: Vec<String>,
-    pub parent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

@@ -32,15 +32,6 @@ const memoryStatuses: Record<string, string> = {
   deleted: "已删除",
 };
 
-const memoryKinds: Record<string, string> = {
-  episode: "情景",
-  fact: "事实",
-  preference: "偏好",
-  procedure: "程序经验",
-  project_state: "项目状态",
-  identity: "身份约定",
-};
-
 const jobStatuses: Record<string, string> = {
   pending: "排队中",
   running: "处理中",
@@ -63,10 +54,6 @@ export function deviationLabel(level: string): string {
 
 export function memoryStatusLabel(status: string): string {
   return memoryStatuses[status] ?? status;
-}
-
-export function memoryKindLabel(kind: string): string {
-  return memoryKinds[kind] ?? kind;
 }
 
 export function jobStatusLabel(status: string): string {
@@ -112,4 +99,4 @@ export function roleLabel(role: string): string {
   );
 }
 
-export { memoryStatuses, memoryKinds };
+export { memoryStatuses };

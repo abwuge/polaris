@@ -341,25 +341,12 @@ impl MemoryService {
             let recent = chrono::DateTime::parse_from_rfc3339(&r.updated_at)
                 .ok()
                 .is_some_and(|d| now.signed_duration_since(d).num_days() < 7);
-            let kind = match role {
-                AgentRole::Executor => {
-                    ["fact", "procedure", "project_state"].contains(&r.kind.as_str())
-                }
-                AgentRole::QualityGate => {
-                    ["procedure", "identity", "project_state"].contains(&r.kind.as_str())
-                }
-                AgentRole::Assistant => {
-                    ["preference", "identity", "project_state"].contains(&r.kind.as_str())
-                }
-                AgentRole::TechDirector => ["fact", "procedure"].contains(&r.kind.as_str()),
-            };
             let score = (lex * 1.4
                 + semantic.max(0.0) * 0.6
                 + fixed
-                + if recent { 0.08 } else { 0.0 }
-                + if kind { 0.08 } else { 0.0 })
+                + if recent { 0.08 } else { 0.0 })
                 * (0.4 + r.confidence * 0.6);
-            let reason=format!("全文={lex:.2}, 语义={semantic:.2}, 入口={fixed:.2}, 近期={recent}, 角色适用={kind}");
+            let reason=format!("全文={lex:.2}, 语义={semantic:.2}, 入口={fixed:.2}, 近期={recent}");
             candidates.push((r, score, reason));
         }
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
@@ -371,7 +358,7 @@ impl MemoryService {
             .collect();
         let mut linked = std::collections::HashSet::new();
         for seed in seeds {
-            let edges = sqlx::query("SELECT parent_id,child_id FROM memory_links WHERE kind IN ('related','child') AND (parent_id=? OR child_id=?)")
+            let edges = sqlx::query("SELECT parent_id,child_id FROM memory_links WHERE kind='related' AND (parent_id=? OR child_id=?)")
                 .bind(&seed).bind(&seed).fetch_all(&self.store.pool).await?;
             for edge in edges {
                 linked.insert(edge.get::<String, _>("parent_id"));

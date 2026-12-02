@@ -41,7 +41,6 @@ fn record(scope: &str, source: String) -> MemoryRecord {
         id: Uuid::new_v4().to_string(),
         version: 0,
         scope: scope.into(),
-        kind: "procedure".into(),
         title: "rust memory recall 经验".into(),
         content: "情境：验证 Rust；做法：先 cargo check；结果：发现编译问题；限制：不替代验收。"
             .into(),
@@ -63,7 +62,6 @@ fn record(scope: &str, source: String) -> MemoryRecord {
             priority: 90,
         }],
         related_ids: vec![],
-        parent_id: None,
     }
 }
 
@@ -196,14 +194,13 @@ async fn versions_aliases_tombstones_and_restore_are_atomic() {
         .await
         .is_err());
     let mut child = record(tmp.path().to_str().unwrap(), e.id.clone());
-    child.parent_id = Some(r.id.clone());
+    child.related_ids = vec![r.id.clone()];
     child.title = "佐证事件".into();
     child.content = "保留原始案例".into();
-    child.kind = "episode".into();
     child.paths.clear();
     let child = m
         .store
-        .memory_commit(child, 0, "agent", "alias children bind ID")
+        .memory_commit(child, 0, "agent", "related memory binds ID")
         .await
         .unwrap()
         .after;
@@ -253,7 +250,7 @@ async fn versions_aliases_tombstones_and_restore_are_atomic() {
             .await
             .unwrap()
             .iter()
-            .filter(|n| n.parent_id.as_deref() == Some(&r.id))
+            .filter(|n| n.related_ids.contains(&r.id))
             .count(),
         1
     );
@@ -345,7 +342,6 @@ impl LlmClient for Reflect {
             .unwrap();
         let change = MemoryProposal {
             action: "create".into(),
-            kind: "procedure".into(),
             title: "rust memory recall 经验".into(),
             content:
                 "情境：Rust 验证；做法：cargo check；结果：已实际通过；限制：当前任务仍需实际验收。"
@@ -356,8 +352,13 @@ impl LlmClient for Reflect {
             reason: "从实际执行证据提炼".into(),
             ..Default::default()
         };
+        let independent = MemoryProposal {
+            title: "使用独立临时目录".into(),
+            content: "在临时目录运行检查，避免污染工作区。".into(),
+            ..change.clone()
+        };
         Ok(LlmResponse {
-            text: serde_json::json!({"changes":[change]}).to_string(),
+            text: serde_json::json!({"changes":[change, independent]}).to_string(),
             usage: TokenUsage {
                 input_tokens: 50,
                 output_tokens: 50,
@@ -448,7 +449,18 @@ async fn autonomous_learning_cross_task_correction_changes_next_prompt() {
     let capture = Arc::new(Capture(Mutex::new(vec![])));
     let client = m.client(capture.clone(), t2, AgentRole::Executor);
     client.complete(request()).await.unwrap();
-    let mut r = m.store.memory_records(None).await.unwrap().pop().unwrap();
+    let records = m.store.memory_records(None).await.unwrap();
+    assert_eq!(records.len(), 2);
+    let independent = records
+        .iter()
+        .find(|r| r.title == "使用独立临时目录")
+        .unwrap();
+    let mut r = records
+        .iter()
+        .find(|r| r.title == "rust memory recall 经验")
+        .unwrap()
+        .clone();
+    assert_eq!(r.source_ids, independent.source_ids);
     assert!(capture.0.lock().unwrap()[0].messages[1]
         .content
         .contains("cargo check"));
@@ -460,6 +472,9 @@ async fn autonomous_learning_cross_task_correction_changes_next_prompt() {
         .await
         .unwrap()
         .after;
+    let unchanged = m.store.memory_record(&independent.id).await.unwrap();
+    assert_eq!(unchanged.version, independent.version);
+    assert_eq!(unchanged.content, independent.content);
     client.complete(request()).await.unwrap();
     {
         let requests = capture.0.lock().unwrap();
@@ -486,6 +501,21 @@ async fn autonomous_learning_cross_task_correction_changes_next_prompt() {
     let snapshot = m.snapshot(None, Some(&r.id)).await.unwrap();
     assert_eq!(snapshot.revisions.len(), 2);
     assert_eq!(snapshot.usages.len(), 2);
+
+    let version = r.version;
+    r.status = "deleted".into();
+    m.store
+        .memory_commit(r, version, "user", "删除一条记忆")
+        .await
+        .unwrap();
+    let mut independent = unchanged;
+    independent.content = "在独立的临时工作区运行检查。".into();
+    let version = independent.version;
+    assert!(m
+        .store
+        .memory_commit(independent, version, "agent", "细化独立记忆")
+        .await
+        .is_ok());
 }
 #[tokio::test]
 async fn restart_recovers_queue_and_auto_archives_are_reversible() {
@@ -669,10 +699,10 @@ async fn locks_conflicts_and_superseding_do_not_leak_old_facts() {
         .await
         .is_err());
     let mut a = locked.clone();
-    a.parent_id = Some(locked.id);
+    a.related_ids = vec![locked.id.clone()];
     assert!(m
         .store
-        .memory_commit(a, locked.version, "user", "cycle")
+        .memory_commit(a, locked.version, "user", "self relation")
         .await
         .is_err());
 }

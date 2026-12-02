@@ -6,16 +6,12 @@ export type MemoryRecord = { id: string, version: number,
 /**
  * global or the canonical workspace path.
  */
-scope: string,
-/**
- * episode, fact, preference, procedure, project_state, identity
- */
-kind: string, title: string, content: string,
+scope: string, title: string, content: string,
 /**
  * active, tentative, conflict, archived, deleted
  */
 status: string, confidence: number, source_ids: Array<string>, inference: boolean, scope_reason: string, valid_from: string | null, valid_until: string | null, supersedes: Array<string>, roles: Array<AgentRole>, locked: boolean, created_at: string, updated_at: string,
 /**
- * All aliases address this same ID. Children also bind to IDs.
+ * All aliases address this same ID.
  */
-paths: Array<MemoryPath>, related_ids: Array<string>, parent_id: string | null, };
+paths: Array<MemoryPath>, related_ids: Array<string>, };

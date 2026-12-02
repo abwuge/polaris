@@ -32,7 +32,6 @@
   import type { SettingsTab } from "./lib/session.svelte";
   import {
     memoryStatuses as statuses,
-    memoryKinds as kinds,
     jobStatusLabel,
   } from "./lib/i18n";
   import { formatDateTime, shortPath, formatTokens } from "./lib/format";
@@ -55,7 +54,6 @@
 
   let tab = $state<"library" | "changes" | "recall" | "jobs">("library");
   let search = $state("");
-  let kindFilter = $state<string>("all");
   let showArchived = $state(false);
   let selectedId = $state("");
   let draft = $state<MemoryRecord | null>(null);
@@ -69,9 +67,6 @@
   const records = $derived(
     (snapshot?.records ?? []).filter((r) => {
       if (!showArchived && ["archived", "deleted"].includes(r.status)) {
-        return false;
-      }
-      if (kindFilter !== "all" && r.kind !== kindFilter) {
         return false;
       }
       if (!search.trim()) return true;
@@ -101,7 +96,6 @@
       id: crypto.randomUUID(),
       version: 0,
       scope: settings?.default_workspace || "global",
-      kind: "fact",
       title: "",
       content: "",
       status: "active",
@@ -118,7 +112,6 @@
       updated_at: "",
       paths: [],
       related_ids: [],
-      parent_id: null,
     };
     paths = "[]";
     relations = "";
@@ -337,27 +330,6 @@
               />
             </div>
 
-            <div class="kind-filters">
-              <button
-                type="button"
-                class="filter-chip"
-                class:active={kindFilter === "all"}
-                onclick={() => (kindFilter = "all")}
-              >
-                全部
-              </button>
-              {#each Object.entries(kinds) as [k, label]}
-                <button
-                  type="button"
-                  class="filter-chip"
-                  class:active={kindFilter === k}
-                  onclick={() => (kindFilter = k)}
-                >
-                  {label}
-                </button>
-              {/each}
-            </div>
-
             <label class="switch-row compact-switch">
               <input type="checkbox" bind:checked={showArchived} />
               <span>包含归档与删除</span>
@@ -381,7 +353,6 @@
                   {/if}
                 </div>
                 <div class="mem-card-tags">
-                  <span class="pill sm-pill">{kinds[r.kind] ?? r.kind}</span>
                   <span class={`pill sm-pill ${statusTone(r.status)}`}>
                     {statuses[r.status] ?? r.status}
                   </span>
@@ -442,19 +413,11 @@
                   id="mem-content"
                   rows="9"
                   bind:value={draft.content}
-                  placeholder="记录事实、偏好、项目约定或程序经验…"
+                  placeholder="记录一条可独立使用的事实或经验，保留适用条件…"
                 ></textarea>
               </div>
 
               <div class="field-grid">
-                <div class="field">
-                  <label class="field-label" for="mem-kind">类型</label>
-                  <select id="mem-kind" bind:value={draft.kind}>
-                    {#each Object.entries(kinds) as [v, label]}
-                      <option value={v}>{label}</option>
-                    {/each}
-                  </select>
-                </div>
                 <div class="field">
                   <label class="field-label" for="mem-scope">适用范围</label>
                   <input
@@ -544,18 +507,6 @@
                         placeholder="2026-12-01T00:00:00Z"
                       />
                     </div>
-                  </div>
-                  <div class="field">
-                    <label class="field-label" for="mem-parent">父记忆 ID</label>
-                    <input
-                      id="mem-parent"
-                      class="mono-field"
-                      value={draft.parent_id || ""}
-                      oninput={(e) => {
-                        if (draft)
-                          draft.parent_id = e.currentTarget.value || null;
-                      }}
-                    />
                   </div>
                   <div class="field">
                     <label class="field-label" for="mem-relations">
@@ -1141,27 +1092,6 @@
     flex-direction: column;
     gap: 10px;
     flex-shrink: 0;
-  }
-
-  .kind-filters {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-  }
-
-  .filter-chip {
-    padding: 3px 8px;
-    font-size: 11.5px;
-    border-radius: var(--radius-pill);
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-muted);
-  }
-
-  .filter-chip.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
   }
 
   .compact-switch {
