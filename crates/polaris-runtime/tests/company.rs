@@ -26,11 +26,15 @@ fn edit(file: &str, text: &str) -> Value {
 fn done() -> Value {
     json!({"step":"done","summary":"assigned changes made and checked"})
 }
-const CHECK_RESULT_CONTENT: &str = if cfg!(windows) {
-    "findstr /x done result.txt"
-} else {
-    "test \"$(cat result.txt)\" = done"
-};
+fn check_result_content(workspace: &std::path::Path) -> &'static str {
+    std::fs::write(workspace.join("expected-result.txt"), "done").unwrap();
+    if cfg!(windows) {
+        "fc.exe /b result.txt expected-result.txt"
+    } else {
+        "cmp -s result.txt expected-result.txt"
+    }
+}
+
 const SUCCESS_COMMAND: &str = if cfg!(windows) { "exit /b 0" } else { "true" };
 
 fn check_file(file: &str) -> String {
@@ -427,6 +431,7 @@ async fn task_changes_leave_the_users_git_state_untouched() {
 async fn simple_task_is_done_by_assistant_without_creating_workers() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
+    let check_result = check_result_content(work.path());
     let root = Script::new(vec![edit("result.txt", "done"), done()]);
     let unused = Script::new(vec![]);
     let (runner, store) = setup(
@@ -441,7 +446,7 @@ async fn simple_task_is_done_by_assistant_without_creating_workers() {
     let report = runner
         .run(
             "write done".into(),
-            dod(&[CHECK_RESULT_CONTENT]),
+            dod(&[check_result]),
         )
         .await
         .unwrap();
@@ -547,6 +552,7 @@ async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
 async fn technical_children_create_their_own_workers_and_return_to_parent() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
+    let check_result = check_result_content(work.path());
     let root = Script::new(vec![
         delegate(vec![subtask(
             "subsystem",
@@ -561,7 +567,7 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
             "implementation",
             "executor",
             "write done",
-            CHECK_RESULT_CONTENT,
+            check_result,
         )]),
         done(),
     ]);
@@ -577,7 +583,7 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
     let result = runner
         .run(
             "implement subsystem".into(),
-            dod(&[CHECK_RESULT_CONTENT]),
+            dod(&[check_result]),
         )
         .await
         .unwrap();
@@ -605,6 +611,7 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
 async fn failed_hard_check_sends_evidence_directly_to_executor() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
+    let check_result = check_result_content(work.path());
     let root = Script::new(vec![
         edit("result.txt", "wrong"),
         done(),
@@ -623,7 +630,7 @@ async fn failed_hard_check_sends_evidence_directly_to_executor() {
     let result = runner
         .run(
             "write done".into(),
-            dod(&[CHECK_RESULT_CONTENT]),
+            dod(&[check_result]),
         )
         .await
         .unwrap();
