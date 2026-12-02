@@ -168,6 +168,10 @@ pub struct MemoryJob {
     pub attempts: u32,
     pub message: String,
     pub tokens_used: u32,
+    pub input_tokens: Option<u32>,
+    pub output_tokens: Option<u32>,
+    pub cached_input_tokens: Option<u32>,
+    pub unconfirmed_tokens: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

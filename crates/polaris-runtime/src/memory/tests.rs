@@ -150,6 +150,47 @@ async fn reflection_defaults_have_no_fabricated_token_limits_or_character_trunca
     );
 }
 #[tokio::test]
+async fn reflection_reads_only_unprocessed_evidence_and_reports_usage() {
+    let (_tmp, m, task) = setup().await;
+    #[derive(Default)]
+    struct ReflectionCapture(Mutex<Vec<LlmRequest>>);
+
+    #[async_trait::async_trait]
+    impl LlmClient for ReflectionCapture {
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            self.0.lock().unwrap().push(request);
+            Ok(LlmResponse {
+                text: r#"{"changes":[]}"#.into(),
+                usage: TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                    cached_input_tokens: Some(0),
+                    ..Default::default()
+                },
+            })
+        }
+    }
+
+    let client = Arc::new(ReflectionCapture::default());
+    for evidence in ["first observation", "follow-up observation"] {
+        m.store.memory_evidence(task, "tool_observation", evidence).await.unwrap();
+        m.store.memory_enqueue(task).await.unwrap();
+        assert!(m.process_next_job(Some((client.clone(), ModelId::from("mock")))).await.unwrap());
+    }
+    let job = m.snapshot(None, None).await.unwrap().jobs.remove(0);
+    assert_eq!(job.input_tokens, Some(100));
+    assert_eq!(job.output_tokens, Some(10));
+    assert_eq!(job.cached_input_tokens, Some(0));
+    assert_eq!(job.unconfirmed_tokens, 0);
+    let captured = client.0.lock().unwrap();
+    let first: serde_json::Value = serde_json::from_str(&captured[0].messages[0].content).unwrap();
+    let second: serde_json::Value = serde_json::from_str(&captured[1].messages[0].content).unwrap();
+    assert_eq!(first["evidence"][0]["content"], "first observation");
+    assert_eq!(second["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(second["evidence"][0]["content"], "follow-up observation");
+}
+
+#[tokio::test]
 async fn versions_aliases_tombstones_and_restore_are_atomic() {
     let (tmp, m, t) = setup().await;
     let e = m
@@ -970,6 +1011,9 @@ async fn failed_reflection_preserves_budget_reservation_across_restart() {
     let snap = m.snapshot(None, None).await.unwrap();
     assert_eq!(snap.jobs[0].status, "pending");
     assert!(snap.jobs[0].tokens_used > 0);
+    assert_eq!(snap.jobs[0].input_tokens, None);
+    assert_eq!(snap.jobs[0].cached_input_tokens, None);
+    assert_eq!(snap.jobs[0].unconfirmed_tokens, snap.jobs[0].tokens_used);
     let spent: i64 = sqlx::query_scalar("SELECT tokens FROM memory_budget")
         .fetch_one(&m.store.pool)
         .await

@@ -10,6 +10,9 @@ use sqlx::Row;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use uuid::Uuid;
 
+const EVIDENCE_BATCH_SIZE: i64 = 32;
+const EVIDENCE_EXCERPT_CHARS: usize = 2000;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemoryProposal {
@@ -36,6 +39,32 @@ Return ONLY JSON {"changes":[...]}, at most 8 changes. Return an empty list when
 Each change: action (create/update/archive), memory_id (empty for create), expected_version (0 for create, exactly current version otherwise), title, content, status (active/tentative/conflict/archived), confidence (0..1), source_ids (actual evidence IDs), inference (boolean), global (boolean), scope_reason, valid_until (RFC3339 or null), supersedes (IDs merged or replaced), related_ids (IDs), roles (executor/quality_gate/assistant/tech_director, empty=all), reason.
 Write each memory as one independently reusable fact or judgment. Give it a specific title and include enough context, conditions, and evidence to understand it on its own. Split points that can be recalled, corrected, or become stale independently. Keep the steps and observed outcome that support a single procedure together. Do not write topic headings, category records, or multi-topic summaries.
 Update a record only when the same fact or judgment changes. Store a separately useful point in its own record and use related_ids when the link helps recall. Merge only duplicate records about the same point, preserving all their source IDs. If reorganizing an existing broad record, preserve every still-useful point in separate records before removing it from the original. When the change cap prevents a complete split, leave the original intact. Preserve scope unless a generalized preference/procedure is demonstrably useful across projects; explain that inference in scope_reason. Never move project facts to global. User corrections outweigh old preferences/agent conjecture. Resolve contradictions using source kind, scope and time; when unresolved use conflict and explain both sides. Unproven claims/inferences use tentative and low confidence. Overdue records may be archived; forgetting must be reversible. User locks/deletions/edits must be respected. Existing historical sources may support an update together with new evidence. Don't manufacture source IDs or facts. Never store credentials."#;
+
+#[derive(Deserialize)]
+struct ReflectionOutput {
+    changes: Vec<MemoryProposal>,
+}
+
+#[derive(Serialize)]
+struct ReflectionBatch {
+    #[serde(skip)]
+    through: i64,
+    #[serde(skip)]
+    more: bool,
+    #[serde(rename = "task_status")]
+    status: TaskStatus,
+    #[serde(rename = "workspace")]
+    project: String,
+    goal: Goal,
+    evidence: Vec<MemoryEvidence>,
+    existing: Vec<MemoryRecord>,
+}
+
+impl ReflectionBatch {
+    fn input(&self) -> Result<String> {
+        Ok(serde_json::to_string(self)?)
+    }
+}
 
 pub(super) fn reflection_candidates(
     goal: &Goal,
@@ -124,10 +153,15 @@ impl MemoryService {
         tx.commit().await?;
         let result = self.reflect(&id, task_id, &settings.memory, client).await;
         match result {
-            Ok(_) => {
-                sqlx::query(
-                    "UPDATE memory_jobs SET status='completed',message='已自动处理' WHERE id=?",
-                )
+            Ok(more) => {
+                let (status, message) = if more {
+                    ("pending", "继续处理新增证据")
+                } else {
+                    ("completed", "已自动处理")
+                };
+                sqlx::query("UPDATE memory_jobs SET status=?,message=?,next_run=0 WHERE id=?")
+                .bind(status)
+                .bind(message)
                 .bind(&id)
                 .execute(&self.store.pool)
                 .await?;
@@ -179,19 +213,13 @@ impl MemoryService {
         task_id: TaskId,
         settings: &MemorySettings,
         client: Option<(Arc<dyn LlmClient>, ModelId)>,
-    ) -> Result<u32> {
+    ) -> Result<bool> {
         if !self.store.memory_task_enabled(task_id).await? {
-            return Ok(0);
+            return Ok(false);
         }
-        let (task, workspace) = self.store.get_task(task_id).await?;
-        let goal = self.store.get_goal(task.goal_id).await?;
-        let evidence = self.store.memory_task_evidence(task_id).await?;
-        let project = scope(&workspace);
-        let records = self.store.memory_records(Some(&project)).await?;
-        let existing = reflection_candidates(&goal, &evidence, records);
-        let versions: HashMap<_, _> = existing.iter().map(|r| (r.id.clone(), r.version)).collect();
-        let data = serde_json::json!({"task_id":task_id,"task_status":task.status,"workspace":project,"goal":goal,"evidence":evidence,"existing":existing});
-        let user = serde_json::to_string(&data)?;
+        let Some(batch) = self.reflection_batch(task_id).await? else {
+            return Ok(false);
+        };
         let (client, model) = match client {
             Some(c) => c,
             None => {
@@ -203,15 +231,58 @@ impl MemoryService {
                 (role.client, role.model)
             }
         };
-        let (answer, tokens) = self
-            .memory_completion(Some(job_id), settings, (client, model), PROMPT, user, None)
+        let (answer, _) = self
+            .memory_completion(Some(job_id), settings, (client, model), PROMPT, batch.input()?, None)
             .await?;
-        #[derive(Deserialize)]
-        struct Output {
-            changes: Vec<MemoryProposal>,
+        let output: ReflectionOutput = serde_json::from_str(json_response(&answer))?;
+        self.apply_reflection(task_id, &batch, output.changes).await?;
+        Ok(batch.more)
+    }
+
+    async fn reflection_batch(&self, task_id: TaskId) -> Result<Option<ReflectionBatch>> {
+        let mut rows = self
+            .store
+            .memory_reflection_evidence(task_id, EVIDENCE_BATCH_SIZE + 1)
+            .await?;
+        let more = rows.len() > EVIDENCE_BATCH_SIZE as usize;
+        rows.truncate(EVIDENCE_BATCH_SIZE as usize);
+        let Some(through) = rows.last().map(|(row, _)| *row) else {
+            return Ok(None);
+        };
+        let (task, workspace) = self.store.get_task(task_id).await?;
+        let goal = self.store.get_goal(task.goal_id).await?;
+        let mut evidence: Vec<_> = rows.into_iter().map(|(_, evidence)| evidence).collect();
+        let project = scope(&workspace);
+        let records = self.store.memory_records(Some(&project)).await?;
+        let mut existing = reflection_candidates(&goal, &evidence, records);
+        existing.truncate(8);
+        for entry in &mut evidence {
+            if entry.content.chars().count() > EVIDENCE_EXCERPT_CHARS {
+                entry.content = context_excerpt(&entry.content, EVIDENCE_EXCERPT_CHARS);
+                entry.truncated = true;
+            }
         }
-        let output: Output = serde_json::from_str(json_response(&answer))?;
-        if output.changes.len() > 8 {
+        for record in &mut existing {
+            record.content = context_excerpt(&record.content, EVIDENCE_EXCERPT_CHARS);
+        }
+        Ok(Some(ReflectionBatch {
+            through,
+            more,
+            status: task.status,
+            project,
+            goal,
+            evidence,
+            existing,
+        }))
+    }
+
+    async fn apply_reflection(
+        &self,
+        task_id: TaskId,
+        batch: &ReflectionBatch,
+        changes: Vec<MemoryProposal>,
+    ) -> Result<()> {
+        if changes.len() > 8 {
             return Err(StoreError::Invalid("too many reflection changes".into()));
         }
         let current = self.store.load_app_settings().await?.memory;
@@ -223,7 +294,8 @@ impl MemoryService {
                 "memory maintenance paused during reflection".into(),
             ));
         }
-        let latest = self.store.memory_records(Some(&project)).await?;
+        let versions: HashMap<_, _> = batch.existing.iter().map(|r| (&r.id, r.version)).collect();
+        let latest = self.store.memory_records(Some(&batch.project)).await?;
         if latest
             .iter()
             .any(|r| versions.get(&r.id).is_some_and(|v| *v != r.version))
@@ -232,19 +304,35 @@ impl MemoryService {
                 "memory changed during reflection; recompute".into(),
             ));
         }
-        for proposal in output.changes {
-            // Do not let the model choose a newer version it did not read.
-            if proposal.action != "create"
-                && versions.get(&proposal.memory_id) != Some(&proposal.expected_version)
+        let new_sources: std::collections::HashSet<_> =
+            batch.evidence.iter().map(|entry| &entry.id).collect();
+        let known_sources: std::collections::HashSet<_> =
+            batch.existing.iter().flat_map(|record| &record.source_ids).collect();
+        for proposal in &changes {
+            if !proposal.source_ids.iter().any(|id| new_sources.contains(id))
+                || !proposal.source_ids.iter().all(|id| {
+                    new_sources.contains(id) || known_sources.contains(id)
+                })
+                || (proposal.action != "create"
+                    && versions.get(&proposal.memory_id) != Some(&proposal.expected_version))
             {
-                return Err(StoreError::Invalid(
-                    "proposal source version mismatch".into(),
-                ));
+                return Err(StoreError::Invalid("proposal source or version mismatch".into()));
             }
-            self.apply_proposal(&workspace, proposal).await?;
         }
-        Ok(tokens)
+        for proposal in changes {
+            self.apply_proposal(&batch.project, proposal).await?;
+        }
+        sqlx::query(
+            "INSERT INTO memory_reflection_progress VALUES(?,?)
+             ON CONFLICT(task_id) DO UPDATE SET through_row=MAX(through_row,excluded.through_row)",
+        )
+        .bind(task_id.to_string())
+        .bind(batch.through)
+        .execute(&self.store.pool)
+        .await?;
+        Ok(())
     }
+
     pub(super) async fn memory_completion(
         &self,
         job_id: Option<&str>,
@@ -283,18 +371,26 @@ impl MemoryService {
         // provider, and a process crash must not erase the independent budget.
         sqlx::query("INSERT INTO memory_budget VALUES(?,?) ON CONFLICT(day) DO UPDATE SET tokens=tokens+excluded.tokens")
             .bind(&day).bind(usage_estimate).execute(&mut *budget_tx).await?;
-        if let Some(id) = job_id {
+        let request_seq = if let Some(id) = job_id {
+            let seq = sqlx::query("INSERT INTO memory_reflection_requests(job_id,reserved_tokens) VALUES(?,?)")
+                .bind(id)
+                .bind(usage_estimate)
+                .execute(&mut *budget_tx)
+                .await?
+                .last_insert_rowid();
             sqlx::query("UPDATE memory_jobs SET tokens_used=tokens_used+? WHERE id=?")
                 .bind(usage_estimate)
                 .bind(id)
                 .execute(&mut *budget_tx)
                 .await?;
+            Some(seq)
         } else {
             sqlx::query("UPDATE memory_dream SET tokens_used=tokens_used+? WHERE id=1")
                 .bind(usage_estimate)
                 .execute(&mut *budget_tx)
                 .await?;
-        }
+            None
+        };
         budget_tx.commit().await?;
         let response = tokio::time::timeout(
             Duration::from_secs(settings.reflection_timeout_secs),
@@ -328,7 +424,14 @@ impl MemoryService {
             .bind(&day)
             .execute(&mut *budget_tx)
             .await?;
-        if let Some(id) = job_id {
+        if let Some((id, seq)) = job_id.zip(request_seq) {
+            sqlx::query("UPDATE memory_reflection_requests SET input_tokens=?,output_tokens=?,cached_tokens=? WHERE seq=?")
+                .bind((reported > 0).then_some(response.usage.input_tokens))
+                .bind((reported > 0).then_some(response.usage.output_tokens))
+                .bind(response.usage.cached_input_tokens)
+                .bind(seq)
+                .execute(&mut *budget_tx)
+                .await?;
             sqlx::query("UPDATE memory_jobs SET tokens_used=tokens_used+? WHERE id=?")
                 .bind(delta)
                 .bind(id)

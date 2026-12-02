@@ -888,9 +888,17 @@
                   </span>
                   <strong class="mono">{job.task_id ? `任务 ${job.task_id.slice(0, 8)}` : "记忆巩固"}</strong>
                   <span class="muted tabular">尝试 {job.attempts} 次</span>
-                  <span class="muted tabular">
-                    {formatTokens(job.tokens_used)} tokens
-                  </span>
+                  {#if job.input_tokens !== null}
+                    <span class="muted tabular">输入 {formatTokens(job.input_tokens)} · 输出 {formatTokens(job.output_tokens ?? 0)}</span>
+                    {#if job.cached_input_tokens !== null}
+                      <span class="muted tabular">缓存命中 {formatTokens(job.cached_input_tokens)}</span>
+                    {/if}
+                  {:else if !job.unconfirmed_tokens}
+                    <span class="muted tabular">{formatTokens(job.tokens_used)} tokens</span>
+                  {/if}
+                  {#if job.unconfirmed_tokens}
+                    <span class="muted tabular">未确认预留 {formatTokens(job.unconfirmed_tokens)}</span>
+                  {/if}
                 </div>
                 {#if job.status === "failed"}
                   <button

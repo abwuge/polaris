@@ -44,7 +44,7 @@ function respond(command: Command, seq: number): ServerEvent {
     case 'get_task_chat': return { type: 'task_chat', task_id: command.task_id, messages: [] };
     case 'get_memories': return { type: 'memory_snapshot', snapshot: {
       records: [], revisions: [], changes: [], usages: [], evidence: [], index_status: 'disabled',
-      jobs: [{ id: 'layout-job', task_id: tasks[0].id, status: 'failed', attempts: 1, message: 'Fixture job failed', tokens_used: 0 }],
+      jobs: [{ id: 'layout-job', task_id: tasks[0].id, status: 'failed', attempts: 1, message: 'Fixture job failed', tokens_used: 0, input_tokens: null, output_tokens: null, cached_input_tokens: null, unconfirmed_tokens: 0 }],
     } };
     case 'subscribe_task':
     case 'unsubscribe_task': return { type: 'ok', correlation: seq };

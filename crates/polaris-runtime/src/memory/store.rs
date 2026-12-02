@@ -22,6 +22,9 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_blocked_sources(content_hash TEXT PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS memory_budget(day TEXT PRIMARY KEY,tokens INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_jobs(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', tokens_used INTEGER NOT NULL DEFAULT 0, next_run INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS memory_reflection_progress(task_id TEXT PRIMARY KEY, through_row INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS memory_reflection_requests(seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL, reserved_tokens INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER)",
+            "CREATE INDEX IF NOT EXISTS memory_reflection_requests_job ON memory_reflection_requests(job_id)",
             "CREATE TABLE IF NOT EXISTS memory_dream(id INTEGER PRIMARY KEY CHECK(id=1),status TEXT NOT NULL,attempts INTEGER NOT NULL,message TEXT NOT NULL,tokens_used INTEGER NOT NULL,next_run INTEGER NOT NULL,anchor_id TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_dream_clusters(signature TEXT PRIMARY KEY,checked_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_dream_reviews(memory_id TEXT PRIMARY KEY,version INTEGER NOT NULL,checked_at INTEGER NOT NULL)",
@@ -470,33 +473,40 @@ impl Store {
             .await?;
         Ok(e)
     }
-    pub async fn memory_task_evidence(&self, task: TaskId) -> Result<Vec<MemoryEvidence>> {
+    pub(super) async fn memory_reflection_evidence(
+        &self,
+        task: TaskId,
+        limit: i64,
+    ) -> Result<Vec<(i64, MemoryEvidence)>> {
         let rows = sqlx::query(
-            "SELECT body FROM memory_evidence WHERE task_id=? ORDER BY rowid DESC LIMIT 100",
+            "SELECT rowid,body FROM memory_evidence WHERE task_id=?
+             AND rowid>COALESCE((SELECT through_row FROM memory_reflection_progress WHERE task_id=?),0)
+             ORDER BY rowid LIMIT ?",
         )
         .bind(task.to_string())
+        .bind(task.to_string())
+        .bind(limit)
         .fetch_all(&self.pool)
         .await?;
-        rows.iter()
-            .map(|r| Ok(serde_json::from_str(r.get::<&str, _>("body"))?))
+        rows.into_iter()
+            .map(|r| Ok((r.get("rowid"), serde_json::from_str(r.get::<&str, _>("body"))?)))
             .collect()
     }
+
     pub async fn memory_enqueue(&self, task: TaskId) -> Result<()> {
         if !self.memory_task_enabled(task).await? {
             return Ok(());
         }
-        let sources = self.memory_task_evidence(task).await?;
-        if sources.is_empty() {
-            return Ok(());
-        }
-        let mut ids: Vec<_> = sources.iter().map(|e| e.id.clone()).collect();
-        ids.sort();
-        let id = hash(&format!("{task}:{}", ids.join(":")));
-        sqlx::query("INSERT OR IGNORE INTO memory_jobs(id,task_id,status) VALUES(?,?,'pending')")
-            .bind(id)
-            .bind(task.to_string())
-            .execute(&self.pool)
-            .await?;
+        let task = task.to_string();
+        sqlx::query(
+            "INSERT OR IGNORE INTO memory_jobs(id,task_id,status)
+             SELECT e.task_id||':'||MAX(e.rowid),e.task_id,'pending'
+             FROM memory_evidence e LEFT JOIN memory_reflection_progress p ON p.task_id=e.task_id
+             WHERE e.task_id=? AND e.rowid>COALESCE(p.through_row,0) GROUP BY e.task_id",
+        )
+        .bind(task)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
     pub async fn memory_save_usage(&self, usage: &MemoryUsage) -> Result<()> {
@@ -592,7 +602,16 @@ impl Store {
         } else {
             vec![]
         };
-        let mut jobs = sqlx::query("SELECT * FROM memory_jobs ORDER BY rowid DESC LIMIT 50")
+        let mut jobs = sqlx::query(
+            "SELECT j.*,
+                SUM(r.input_tokens) AS input_tokens,
+                SUM(r.output_tokens) AS output_tokens,
+                SUM(r.cached_tokens) AS cached_tokens,
+                COALESCE(SUM(CASE WHEN r.input_tokens IS NULL THEN r.reserved_tokens END),0) AS unconfirmed_tokens
+             FROM (SELECT rowid,* FROM memory_jobs ORDER BY rowid DESC LIMIT 50) j
+             LEFT JOIN memory_reflection_requests r ON j.id=r.job_id
+             GROUP BY j.rowid ORDER BY j.rowid DESC",
+        )
             .fetch_all(&self.pool)
             .await?
             .iter()
@@ -607,6 +626,10 @@ impl Store {
                     attempts: r.get::<i64, _>("attempts") as u32,
                     message: r.get("message"),
                     tokens_used: r.get::<i64, _>("tokens_used") as u32,
+                    input_tokens: r.get::<Option<i64>, _>("input_tokens").map(|n| n as u32),
+                    output_tokens: r.get::<Option<i64>, _>("output_tokens").map(|n| n as u32),
+                    cached_input_tokens: r.get::<Option<i64>, _>("cached_tokens").map(|n| n as u32),
+                    unconfirmed_tokens: r.get::<i64, _>("unconfirmed_tokens") as u32,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -619,6 +642,10 @@ impl Store {
                 attempts: dream.get::<i64, _>("attempts") as u32,
                 message: dream.get("message"),
                 tokens_used: dream.get::<i64, _>("tokens_used") as u32,
+                input_tokens: None,
+                output_tokens: None,
+                cached_input_tokens: None,
+                unconfirmed_tokens: 0,
             });
         }
         Ok(MemorySnapshot {
