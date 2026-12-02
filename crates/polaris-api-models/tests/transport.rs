@@ -452,6 +452,43 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
 }
 
 #[tokio::test]
+async fn idle_websocket_answers_ping_and_retains_continuation() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as Frame;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = executor_client(listener.local_addr().unwrap());
+    let (pong_received, pong) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        ws_request(&mut ws).await;
+        ws_complete(&mut ws, "resp_initial").await;
+        ws.send(Frame::Ping(vec![1])).await.unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap(), Frame::Pong(vec![1]));
+        pong_received.send(()).unwrap();
+        let next = ws_request(&mut ws).await;
+        assert_eq!(next["previous_response_id"], "resp_initial");
+        assert_eq!(next["input"], json!([{"role":"user","content":"follow-up"}]));
+        ws_complete(&mut ws, "resp_followup").await;
+    });
+
+    let mut request = request();
+    request.prompt_cache_key = Some("test-idle".into());
+    client.complete(request.clone()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), pong)
+        .await
+        .unwrap()
+        .unwrap();
+    request.messages.push(Message {
+        role: Role::User,
+        content: "follow-up".into(),
+    });
+    client.complete(request).await.unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
 async fn rejected_upgrade_uses_http_for_the_rest_of_the_execution() {
     use tokio::io::{AsyncBufReadExt, BufReader};
 

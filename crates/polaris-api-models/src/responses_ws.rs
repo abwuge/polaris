@@ -3,7 +3,12 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    net::TcpStream,
+    sync::oneshot,
+    task::JoinHandle,
+    time::{interval_at, timeout, Instant},
+};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{
@@ -20,12 +25,54 @@ use crate::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 pub struct Session {
-    connection: Option<Connection>,
+    connection: Option<IdleConnection>,
     http_only: bool,
+}
+
+struct IdleConnection {
+    resume: oneshot::Sender<()>,
+    task: JoinHandle<Option<Connection>>,
+}
+
+impl IdleConnection {
+    fn new(mut connection: Connection) -> Self {
+        let (resume, mut resumed) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut keepalive =
+                interval_at(Instant::now() + KEEPALIVE_INTERVAL, KEEPALIVE_INTERVAL);
+            loop {
+                tokio::select! {
+                    result = &mut resumed => return result.ok().map(|()| connection),
+                    _ = keepalive.tick() => {
+                        if !matches!(timeout(CONNECT_TIMEOUT, connection.socket.send(Message::Ping(vec![]))).await, Ok(Ok(()))) {
+                            return None;
+                        }
+                    }
+                    frame = connection.socket.next() => match frame {
+                        Some(Ok(Message::Ping(_))) => {
+                            // Tungstenite queues the pong on read.
+                            if !matches!(timeout(CONNECT_TIMEOUT, connection.socket.flush()).await, Ok(Ok(()))) {
+                                return None;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                        Some(Ok(_)) => {}
+                    },
+                }
+            }
+        });
+        Self { resume, task }
+    }
+
+    async fn take(self) -> Option<Connection> {
+        self.resume.send(()).ok()?;
+        self.task.await.ok()?
+    }
 }
 
 struct Connection {
@@ -70,10 +117,11 @@ impl Session {
             let parameters = responses::parameters(&request);
             let input = request.response_input();
             // Cancellation while sending or receiving drops this socket.
-            let mut existing = self
-                .connection
-                .take()
-                .filter(|connection| connection.identity == identity);
+            let mut existing = match self.connection.take() {
+                Some(connection) => connection.take().await,
+                None => None,
+            }
+            .filter(|connection| connection.identity == identity);
 
             for _ in 0..2 {
                 let mut connection = match existing.take() {
@@ -91,11 +139,13 @@ impl Session {
                             parameters,
                             input,
                         });
-                        self.connection = Some(connection);
+                        self.connection = Some(IdleConnection::new(connection));
                         return Ok(response);
                     }
                     Err(ExchangeError::Reconnect) => {
-                        tracing::debug!("responses websocket reopening after transport interruption");
+                        tracing::debug!(
+                            "responses websocket reopening after transport interruption"
+                        );
                         continue;
                     }
                     Err(ExchangeError::Inference(error)) => return Err(error),
@@ -224,6 +274,15 @@ impl Connection {
             let event: Value = match frame {
                 Message::Text(text) => serde_json::from_str(&text),
                 Message::Binary(bytes) => serde_json::from_slice(&bytes),
+                Message::Ping(_) => {
+                    if !matches!(
+                        timeout(CONNECT_TIMEOUT, self.socket.flush()).await,
+                        Ok(Ok(()))
+                    ) {
+                        return Err(disconnected(output_started));
+                    }
+                    continue;
+                }
                 Message::Close(_) => return Err(disconnected(output_started)),
                 _ => continue,
             }
@@ -251,11 +310,18 @@ impl Connection {
                 if response.usage.cached_input_tokens == Some(0) {
                     let previous_items = self.previous.as_ref().map_or(0, |p| p.input.len());
                     let shared_items = self.previous.as_ref().map_or(0, |p| {
-                        p.input.iter().zip(input).take_while(|(a, b)| a == b).count()
+                        p.input
+                            .iter()
+                            .zip(input)
+                            .take_while(|(a, b)| a == b)
+                            .count()
                     });
                     let sent_items = continuation.map_or(input.len(), |(_, suffix)| suffix.len());
                     tracing::info!(
-                        request_shape, previous_items, shared_items, sent_items,
+                        request_shape,
+                        previous_items,
+                        shared_items,
+                        sent_items,
                         input_tokens = response.usage.input_tokens,
                         "responses websocket cache miss"
                     );
