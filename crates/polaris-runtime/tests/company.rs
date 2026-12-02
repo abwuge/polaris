@@ -859,7 +859,7 @@ async fn user_guidance_arriving_during_acceptance_is_applied_before_delivery() {
 }
 
 #[tokio::test]
-async fn chat_replies_while_a_shell_command_is_still_running() {
+async fn assistant_handles_messages_received_during_a_command_in_its_execution() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     let root = Script::new(vec![
@@ -904,29 +904,35 @@ async fn chat_replies_while_a_shell_command_is_still_running() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !store
-            .chat_messages(id)
-            .await
-            .unwrap()
-            .iter()
-            .any(|entry| entry.reply_to == Some(message.id))
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("chat must reply before the command is released");
-
     std::fs::write(work.path().join("resume"), "").unwrap();
     assert_eq!(
         background.await.unwrap().unwrap().status,
         TaskStatus::Succeeded
     );
+    let messages = store.chat_messages(id).await.unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .find(|entry| entry.id == message.id)
+            .unwrap()
+            .deliveries[0]
+            .status,
+        DeliveryStatus::Delivered
+    );
+    assert!(!messages
+        .iter()
+        .any(|entry| entry.reply_to == Some(message.id)));
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|entry| entry.kind == ChatKind::Delivery)
+            .count(),
+        1
+    );
     let calls = root.calls.lock().unwrap();
-    assert!(calls.last().unwrap().messages.iter().any(|message| {
-        message
-            .content
-            .contains("Continue with the verified inputs")
-    }));
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1]
+        .messages
+        .iter()
+        .any(|entry| entry.content.contains("Continue with the verified inputs")));
 }

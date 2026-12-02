@@ -104,19 +104,6 @@ impl RunContext {
                 tokens,
             )
             .await?;
-            if let Some((kind, text)) = executor.latest_chat() {
-                self.runner
-                    .store
-                    .role_message(
-                        self.task,
-                        node.id,
-                        node.parent_id.into_iter().collect(),
-                        kind,
-                        text,
-                        None,
-                    )
-                    .await?;
-            }
             if self.memory_enabled().await {
                 if let Some((text, truncated)) = executor.latest_evidence() {
                     self.runner
@@ -131,6 +118,22 @@ impl RunContext {
                     completion = Some(reason.clone());
                 }
                 self.emit(node.id, event.kind, event.executor_intent)
+                    .await?;
+            }
+            if let Some((kind, text)) = executor
+                .latest_chat()
+                .filter(|_| node.id != self.root || completion.is_none())
+            {
+                self.runner
+                    .store
+                    .role_message(
+                        self.task,
+                        node.id,
+                        node.parent_id.into_iter().collect(),
+                        kind,
+                        text,
+                        None,
+                    )
                     .await?;
             }
             if let Some(tasks) = executor.delegated_tasks() {

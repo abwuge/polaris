@@ -340,11 +340,41 @@ impl Store {
     ) -> Result<bool> {
         let content = self.memory_scrub(summary).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let result=sqlx::query("UPDATE tasks SET status='succeeded',updated_at=? WHERE id=? AND status='running' AND NOT EXISTS(SELECT 1 FROM chat_messages WHERE task_id=? AND seq>? AND json_extract(body,'$.sender.type')='user') AND NOT EXISTS(SELECT 1 FROM chat_deliveries d JOIN chat_messages m ON m.id=d.message_id WHERE m.task_id=? AND d.status='pending')")
-            .bind(Utc::now().to_rfc3339()).bind(task.0.to_string()).bind(task.0.to_string()).bind(reviewed_user_seq as i64).bind(task.0.to_string()).execute(&mut *tx).await?;
+        let recipient = serde_json::to_string(&role)?;
+        let result = sqlx::query(
+            "UPDATE tasks SET status='succeeded',updated_at=?
+             WHERE id=? AND status='running'
+               AND NOT EXISTS(
+                   SELECT 1 FROM chat_messages WHERE task_id=? AND seq>?
+                     AND json_extract(body,'$.sender.type')='user'
+               )
+               AND NOT EXISTS(
+                   SELECT 1 FROM chat_deliveries d JOIN chat_messages m ON m.id=d.message_id
+                   WHERE m.task_id=? AND d.status='pending' AND d.role!=?
+               )",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(task.0.to_string())
+        .bind(task.0.to_string())
+        .bind(reviewed_user_seq as i64)
+        .bind(task.0.to_string())
+        .bind(&recipient)
+        .execute(&mut *tx)
+        .await?;
         if result.rows_affected() == 0 {
             return Ok(false);
         }
+        sqlx::query(
+            "UPDATE chat_deliveries SET status='delivered',error=NULL
+             WHERE role=? AND status='pending' AND message_id IN (
+                 SELECT id FROM chat_messages WHERE task_id=? AND seq<=?
+             )",
+        )
+        .bind(&recipient)
+        .bind(task.0.to_string())
+        .bind(reviewed_user_seq as i64)
+        .execute(&mut *tx)
+        .await?;
         insert_message(
             &mut tx,
             ChatMessage {

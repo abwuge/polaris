@@ -231,6 +231,7 @@ impl Orchestrator {
         let run = Arc::new(RunContext {
             runner: self.clone(),
             task: id,
+            root: root.id,
             goal,
             root_followup,
             started: Instant::now(),
@@ -313,6 +314,7 @@ impl Orchestrator {
 struct RunContext {
     runner: Orchestrator,
     task: TaskId,
+    root: AgentId,
     goal: Goal,
     root_followup: Option<(String, String)>,
     started: Instant,
@@ -620,6 +622,9 @@ impl RunContext {
     async fn process_chat(&self) -> Result<()> {
         let _guard = self.chat_lock.lock().await;
         for node in self.runner.store.agents(self.task).await? {
+            if node.id == self.root {
+                continue;
+            }
             while self
                 .runner
                 .store

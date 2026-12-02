@@ -332,11 +332,6 @@ async fn completion_is_atomic_with_delivery_and_latest_user_revision() {
         .await
         .unwrap();
     let reviewed = store.latest_user_message(t.task).await.unwrap();
-    assert!(!store
-        .complete_task_after_chat(t.task, reviewed, t.root, "done")
-        .await
-        .unwrap());
-    store.finish_delivery(first.id, t.root, None).await.unwrap();
     let late = store
         .send_user_message(
             t.task,
@@ -348,11 +343,25 @@ async fn completion_is_atomic_with_delivery_and_latest_user_revision() {
         )
         .await
         .unwrap();
-    store.finish_delivery(late.id, t.left, None).await.unwrap();
     assert!(!store
         .complete_task_after_chat(t.task, reviewed, t.root, "done")
         .await
         .unwrap());
+    let latest = store.latest_user_message(t.task).await.unwrap();
+    assert!(!store
+        .complete_task_after_chat(t.task, latest, t.root, "done")
+        .await
+        .unwrap());
+    assert_eq!(
+        store
+            .pending_chat(t.task, t.root)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        first.id
+    );
+    store.finish_delivery(late.id, t.left, None).await.unwrap();
     assert!(store
         .complete_task_after_chat(
             t.task,
@@ -363,6 +372,15 @@ async fn completion_is_atomic_with_delivery_and_latest_user_revision() {
         .await
         .unwrap());
     let messages = store.chat_messages(t.task).await.unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .find(|message| message.id == first.id)
+            .unwrap()
+            .deliveries[0]
+            .status,
+        DeliveryStatus::Delivered
+    );
     assert_eq!(
         messages
             .iter()

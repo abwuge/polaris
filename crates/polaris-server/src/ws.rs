@@ -1408,7 +1408,11 @@ mod memory_protocol_tests {
                     if system.contains("independent acceptance review") {
                         r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#.into()
                     } else if system.contains("task role speaking directly with the user") {
-                        r#"{"reply":"Received","handoffs":[]}"#.into()
+                        panic!("assistant follow-ups must use the execution model");
+                    } else if request.messages.iter().any(|message| {
+                        message.content.contains(r#"Latest requests, in order: ["What was written?"]"#)
+                    }) {
+                        r#"{"step":"done","summary":"The file contains third."}"#.into()
                     } else {
                         let goal = request
                             .messages
@@ -1604,6 +1608,43 @@ mod memory_protocol_tests {
                 ));
             }
         }
+        let question_id = Uuid::new_v4();
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                10,
+                Command::SendMessage {
+                    task_id,
+                    message_id: question_id,
+                    content: "What was written?".into(),
+                    recipients: vec![],
+                    broadcast: false,
+                    confirmation: None,
+                },
+            )
+            .await,
+            ServerEvent::Ok { .. }
+        ));
+        let messages = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let messages = store.chat_messages(task_id).await.unwrap();
+                if messages.last().is_some_and(|message| {
+                    message.kind == ChatKind::Delivery && message.content == "The file contains third."
+                }) {
+                    break messages;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            messages.iter().filter(|message| message.content == "The file contains third.").count(),
+            1
+        );
+        let question = messages.iter().find(|message| message.id == question_id).unwrap();
+        assert_eq!(question.deliveries[0].status, DeliveryStatus::Delivered);
         assert_eq!(store.list_tasks().await.unwrap().len(), 1);
         drop(tx);
         handle.await.unwrap();
@@ -1618,7 +1659,7 @@ mod memory_protocol_tests {
                     .is_some_and(|key| key.starts_with("polaris:execution:"))
             })
             .collect();
-        assert_eq!(execution.len(), 6);
+        assert_eq!(execution.len(), 7);
         let original = execution[0].response_input();
         let prefix = &original[..2];
         for request in &execution {
@@ -1632,21 +1673,12 @@ mod memory_protocol_tests {
             .content
             .contains("Latest requests, in order: [\"Write third\"]")));
 
-        let chat: Vec<_> = requests
-            .iter()
-            .filter(|request| {
-                request
-                    .prompt_cache_key
-                    .as_deref()
-                    .is_some_and(|key| key.starts_with("polaris:chat:"))
-            })
-            .collect();
-        assert_eq!(chat.len(), 2);
-        assert_eq!(chat[0].prompt_cache_key, chat[1].prompt_cache_key);
-        let before = chat[0].response_input();
-        let after = chat[1].response_input();
-        assert!(after.starts_with(&before[..before.len() - 1]));
-        assert_ne!(before.last(), after.last());
+        assert!(!requests.iter().any(|request| {
+            request
+                .prompt_cache_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("polaris:chat:"))
+        }));
     }
 
     #[tokio::test]
