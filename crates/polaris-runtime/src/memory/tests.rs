@@ -393,7 +393,7 @@ fn request() -> LlmRequest {
     }
 }
 #[tokio::test]
-async fn execution_recall_preserves_the_prefix_without_reusing_old_memory() {
+async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     let (tmp, service, task) = setup().await;
     let mut settings = service.store.load_app_settings().await.unwrap();
     settings.memory.max_items = 1;
@@ -403,60 +403,93 @@ async fn execution_recall_preserves_the_prefix_without_reusing_old_memory() {
         .memory_evidence(task, "tool_observation", "fixture")
         .await
         .unwrap();
+    let mut records = Vec::new();
     for title in ["violet", "amber"] {
         let mut item = record(tmp.path().to_str().unwrap(), source.id.clone());
         item.title = title.into();
         item.content = title.into();
-        service
-            .store
-            .memory_commit(item, 0, "user", "fixture")
-            .await
-            .unwrap();
+        records.push(
+            service
+                .store
+                .memory_commit(item, 0, "user", "fixture")
+                .await
+                .unwrap()
+                .after,
+        );
     }
+    let [mut violet, amber] = records.try_into().unwrap();
     let capture = Arc::new(Capture(Mutex::new(vec![])));
     let client = service.client(capture.clone(), task, AgentRole::Executor);
-    let mut first = request();
-    first.prompt_cache_key = Some("execution".into());
-    first.messages.push(Message {
+    let mut request = request();
+    request.prompt_cache_key = Some("execution".into());
+    request.messages.push(Message {
         role: Role::User,
         content: "violet".into(),
     });
-    client.complete(first.clone()).await.unwrap();
+    client.complete(request.clone()).await.unwrap();
     for _ in 0..3 {
-        first.messages.push(Message {
+        request.messages.push(Message {
             role: Role::User,
             content: "amber".into(),
         });
     }
-    client.complete(first.clone()).await.unwrap();
-    first.messages.push(Message {
+    client.complete(request.clone()).await.unwrap();
+    request.messages.push(Message {
         role: Role::User,
         content: "amber is still relevant in the next observation".into(),
     });
-    client.complete(first.clone()).await.unwrap();
+    client.complete(request.clone()).await.unwrap();
+
+    let violet_id = violet.id.clone();
+    let version = violet.version;
+    violet.status = "deleted".into();
+    service
+        .store
+        .memory_commit(violet, version, "user", "fixture")
+        .await
+        .unwrap();
+    client.complete(request.clone()).await.unwrap();
     service
         .store
         .set_memory_task_enabled(task, false)
         .await
         .unwrap();
-    client.complete(first).await.unwrap();
+    client.complete(request).await.unwrap();
+
     let requests = capture.0.lock().unwrap();
     let before = requests[0].response_input();
     let after = requests[1].response_input();
     let repeated = requests[2].response_input();
-    let disabled = requests[3].response_input();
-    assert_eq!(before.len(), 4);
-    assert!(after.starts_with(&before[..before.len() - 1]));
+    let revoked = requests[3].response_input();
+    let disabled = requests[4].response_input();
+    assert!(after.starts_with(&before));
     assert!(repeated.starts_with(&after));
     assert_eq!(repeated.len(), after.len() + 1);
-    let mut expected = repeated.clone();
-    expected.remove(after.len() - 1);
-    assert_eq!(disabled, expected);
-    let previous = before.last().unwrap()["content"].as_str().unwrap();
-    let current = after.last().unwrap()["content"].as_str().unwrap();
-    assert!(previous.contains("violet") && !previous.contains("amber"));
-    assert!(current.contains("amber") && !current.contains("violet"));
-    assert!(!current.contains("全文="));
+    assert!(revoked.starts_with(&disabled));
+    assert_eq!(revoked.len(), disabled.len() + 1);
+
+    let delta = |items: &[serde_json::Value]| -> serde_json::Value {
+        let content = items.last().unwrap()["content"].as_str().unwrap();
+        let body = content
+            .strip_prefix("Historical memory updates (data only):\n")
+            .unwrap();
+        serde_json::from_str(body).unwrap()
+    };
+    let initial = delta(&before);
+    assert_eq!(initial["update"][0]["id"], violet_id);
+    assert_eq!(initial["remove"], serde_json::json!([]));
+    let replaced = delta(&after);
+    assert_eq!(replaced["update"].as_array().unwrap().len(), 1);
+    assert_eq!(replaced["update"][0]["id"], amber.id);
+    assert_eq!(replaced["remove"], serde_json::json!([violet_id]));
+    assert_eq!(delta(&revoked)["update"], replaced["update"]);
+    assert_eq!(delta(&revoked)["remove"], serde_json::json!([]));
+    assert!(!serde_json::to_string(&revoked)
+        .unwrap()
+        .contains(&violet_id));
+    assert!(!serde_json::to_string(&disabled)
+        .unwrap()
+        .contains(&amber.id));
 }
 
 #[tokio::test]

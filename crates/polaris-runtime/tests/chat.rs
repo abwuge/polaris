@@ -176,6 +176,48 @@ async fn addressed_chat_is_durable_idempotent_and_distinguishes_workers_with_sam
     assert!(calls[2].messages.is_empty());
 }
 #[tokio::test]
+async fn new_user_guidance_appends_to_an_execution_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("db")).await.unwrap());
+    let t = team(&store).await;
+    let model = capture(json!({"reply": "received", "handoffs": []}));
+    let scoped = scoped_client(model.clone(), store.clone(), t.task, t.left);
+    let mut current = request();
+    current.prompt_cache_key = Some("execution".into());
+    current.messages.push(Message {
+        role: Role::User,
+        content: "goal".into(),
+    });
+
+    for instruction in ["first correction", "second correction"] {
+        store
+            .send_user_message(
+                t.task,
+                Uuid::new_v4(),
+                instruction.into(),
+                vec![t.left],
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        scoped.complete(current.clone()).await.unwrap();
+        current.messages.push(Message {
+            role: Role::User,
+            content: "tool observation".into(),
+        });
+    }
+
+    let calls = model.requests.lock().unwrap();
+    let previous = calls[0].response_input();
+    let latest = calls[1].response_input();
+    assert!(latest.starts_with(&previous));
+    let appended = latest.last().unwrap()["content"].as_str().unwrap();
+    assert!(appended.contains("second correction"));
+    assert!(!appended.contains("first correction"));
+}
+
+#[tokio::test]
 async fn broadcast_requires_confirmation_and_cannot_address_other_task_members() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("db")).await.unwrap();
