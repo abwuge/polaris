@@ -4,7 +4,7 @@
     RefreshCw,
     Plus,
     Search,
-    Lock,
+    X,
     Archive,
     RotateCcw,
     Trash2,
@@ -29,6 +29,7 @@
     MemorySnapshot,
     MemoryRecord,
   } from "./lib/protocol/generated";
+  import MemoryGraph from "./components/MemoryGraph.svelte";
   import type { SettingsTab } from "./lib/session.svelte";
   import {
     memoryStatuses as statuses,
@@ -64,17 +65,16 @@
   let busy = $state(false);
   let feedbackNote = $state("");
 
-  const records = $derived(
-    (snapshot?.records ?? []).filter((r) => {
-      if (!showArchived && ["archived", "deleted"].includes(r.status)) {
-        return false;
-      }
-      if (!search.trim()) return true;
-      return `${r.title} ${r.content} ${r.scope}`
-        .toLowerCase()
-        .includes(search.trim().toLowerCase());
-    }),
-  );
+  const records = $derived((snapshot?.records ?? []).filter((record) =>
+    showArchived || !["archived", "deleted"].includes(record.status)
+  ));
+  const matches = $derived.by(() => {
+    const query = search.trim().toLowerCase();
+    if (!query) return null;
+    return new Set(records.filter(({ title, content, scope }) =>
+      `${title} ${content} ${scope}`.toLowerCase().includes(query)
+    ).map(({ id }) => id));
+  });
 
   const current = $derived(snapshot?.records.find((r) => r.id === selectedId));
   const failedJobs = $derived(
@@ -318,8 +318,8 @@
     </div>
 
     {#if tab === "library"}
-      <div class="library-split">
-        <aside class="lib-list-pane">
+      <div class="library-split" class:has-draft={draft !== null}>
+        <aside class="lib-graph-pane">
           <div class="lib-controls">
             <div class="search-box">
               <span class="search-icon"><Search size={13} /></span>
@@ -336,46 +336,17 @@
             </label>
           </div>
 
-          <div class="lib-items">
-            {#each records as r (r.id)}
-              <button
-                type="button"
-                class="mem-card"
-                class:selected={selectedId === r.id}
-                onclick={() => pick(r)}
-              >
-                <div class="mem-card-top">
-                  <strong class="mem-card-title">{r.title || "（无标题）"}</strong>
-                  {#if r.locked}
-                    <span class="lock-icon" title="已锁定">
-                      <Lock size={12} />
-                    </span>
-                  {/if}
-                </div>
-                <div class="mem-card-tags">
-                  <span class={`pill sm-pill ${statusTone(r.status)}`}>
-                    {statuses[r.status] ?? r.status}
-                  </span>
-                  <span class="muted tabular">v{r.version}</span>
-                </div>
-                <div class="mem-card-scope" title={r.scope}>
-                  {shortPath(r.scope)}
-                </div>
-              </button>
-            {:else}
-              <div class="lib-empty">
-                <p>暂无符合条件的记忆</p>
-                <button type="button" class="sm" onclick={create}>
-                  <Plus size={13} />
-                  新增记忆
-                </button>
-              </div>
-            {/each}
-          </div>
+          <MemoryGraph {records} {matches} {selectedId} onSelect={pick} />
         </aside>
 
-        <section class="lib-editor-pane">
-          {#if draft}
+        {#if draft}
+          <section class="lib-editor-pane" aria-label="记忆详情">
+            <div class="inspector-bar">
+              <strong>记忆详情</strong>
+              <button type="button" class="sm" aria-label="关闭记忆详情" title="关闭记忆详情" onclick={() => { draft = null; selectedId = ""; }}>
+                <X size={15} />
+              </button>
+            </div>
             <div class="editor-scroll">
               {#if current && current.version !== draft.version}
                 <div class="version-banner">
@@ -664,20 +635,8 @@
                 <span>{busy ? "正在保存…" : "保存记忆"}</span>
               </button>
             </footer>
-          {:else}
-            <div class="editor-empty">
-              <BookOpen size={24} />
-              <h3>选择一条记忆查看或编辑</h3>
-              <p class="muted">
-                所有自动沉淀的长期记忆都支持随时修订、锁定、归档与版本回退。
-              </p>
-              <button type="button" class="sm" onclick={create}>
-                <Plus size={13} />
-                新建一条记忆
-              </button>
-            </div>
-          {/if}
-        </section>
+          </section>
+        {/if}
       </div>
     {:else if tab === "changes"}
       <div class="mem-scroll-tab">
@@ -1071,17 +1030,20 @@
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: 330px minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
     overflow: hidden;
   }
 
-  .lib-list-pane {
+  .library-split.has-draft {
+    grid-template-columns: minmax(0, 1fr) clamp(330px, 39%, 540px);
+  }
+
+  .lib-graph-pane {
     display: flex;
     flex-direction: column;
     min-height: 0;
     overflow: hidden;
-    border-right: 1px solid var(--border-subtle);
     background: var(--bg-rail);
   }
 
@@ -1089,76 +1051,17 @@
     padding: 12px;
     border-bottom: 1px solid var(--border-subtle);
     display: flex;
-    flex-direction: column;
+    flex-wrap: wrap;
+    align-items: center;
     gap: 10px;
     flex-shrink: 0;
   }
 
+  .lib-controls .search-box { flex: 1 1 180px; max-width: 365px; }
+
   .compact-switch {
     font-size: 12px;
     color: var(--text-secondary);
-  }
-
-  .lib-items {
-    flex: 1;
-    overflow-y: auto;
-    padding: 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .mem-card {
-    width: 100%;
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 6px;
-    padding: 11px 12px;
-    border-radius: var(--radius-md);
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    text-align: left;
-    white-space: normal;
-  }
-
-  .mem-card:hover {
-    border-color: var(--border);
-    background: var(--bg-surface-2);
-  }
-
-  .mem-card.selected {
-    border-color: var(--accent-border);
-    background: color-mix(in srgb, var(--accent) 8%, var(--bg-surface));
-  }
-
-  .mem-card-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-  }
-
-  .mem-card-title {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text-primary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .lock-icon {
-    color: var(--status-warn);
-    display: flex;
-    flex-shrink: 0;
-  }
-
-  .mem-card-tags {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    flex-wrap: wrap;
   }
 
   .sm-pill {
@@ -1166,33 +1069,23 @@
     padding: 1px 7px;
   }
 
-  .mem-card-scope {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--text-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .lib-empty {
-    padding: 36px 16px;
-    text-align: center;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 10px;
-    color: var(--text-muted);
-    font-size: 13px;
-  }
-
-  /* Editor Pane */
   .lib-editor-pane {
     display: flex;
     flex-direction: column;
     min-height: 0;
     overflow: hidden;
+    border-left: 1px solid var(--border-subtle);
     background: var(--bg-canvas);
+  }
+
+  .inspector-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    font-size: 13px;
   }
 
   .editor-scroll {
@@ -1325,23 +1218,6 @@
     border-top: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     flex-shrink: 0;
-  }
-
-  .editor-empty {
-    margin: auto;
-    text-align: center;
-    padding: 36px 24px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 10px;
-    color: var(--text-muted);
-    max-width: 360px;
-  }
-
-  .editor-empty h3 {
-    color: var(--text-primary);
-    font-size: 15px;
   }
 
   /* Other Tabs (Changes / Recall / Jobs) */
@@ -1480,13 +1356,13 @@
   }
 
   @media (max-width: 960px) {
-    .library-split {
+    .library-split.has-draft {
       grid-template-columns: minmax(0, 1fr);
-      grid-template-rows: minmax(0, min(40%, 300px)) minmax(0, 1fr);
+      grid-template-rows: minmax(0, min(42%, 320px)) minmax(0, 1fr);
     }
-    .lib-list-pane {
-      border-right: 0;
-      border-bottom: 1px solid var(--border-subtle);
+    .lib-editor-pane {
+      border-left: 0;
+      border-top: 1px solid var(--border-subtle);
     }
     .diff-grid {
       grid-template-columns: 1fr;
