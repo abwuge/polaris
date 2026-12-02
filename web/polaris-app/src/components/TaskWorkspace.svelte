@@ -4,7 +4,6 @@
     Clock,
     Cpu,
     Footprints,
-    Ellipsis,
     Users,
     Activity,
   } from "@lucide/svelte";
@@ -16,6 +15,7 @@
   import RoleTree from "./RoleTree.svelte";
   import ActivityFeed from "./ActivityFeed.svelte";
   import ChatThread from "./ChatThread.svelte";
+  import TaskMemoryToggle from "./TaskMemoryToggle.svelte";
 
   let { session }: { session: Session } = $props();
 
@@ -168,18 +168,9 @@
         <Activity size={14} /> 运行详情
       </button>
 
-      {#if session.settings?.memory.enabled}
-        <details class="task-options">
-          <summary aria-label="任务选项" title="任务选项"><Ellipsis size={16} /></summary>
-          <label>
-            <input type="checkbox" checked={!session.taskMemory}
-              onchange={(event) => void session.setTaskMemory(
-                session.selected!,
-                !event.currentTarget.checked,
-              )} />
-            本次不使用长期记忆
-          </label>
-        </details>
+      {#if session.settings?.memory.enabled && session.taskMemory !== null}
+        <TaskMemoryToggle enabled={session.taskMemory} disabled={!session.connected}
+          ontoggle={(enabled) => session.setTaskMemory(session.selected!, enabled)} />
       {/if}
 
       {#if session.status === "running"}
@@ -367,46 +358,6 @@
     align-items: center;
     gap: 10px;
     flex-shrink: 0;
-  }
-
-  .task-options {
-    position: relative;
-  }
-
-  .task-options summary {
-    display: grid;
-    place-items: center;
-    width: 30px;
-    height: 30px;
-    cursor: pointer;
-    color: var(--text-secondary);
-    border-radius: var(--radius-sm);
-  }
-
-  .task-options summary::-webkit-details-marker {
-    display: none;
-  }
-
-  .task-options label {
-    position: absolute;
-    top: calc(100% + 4px);
-    right: 0;
-    z-index: 2;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px;
-    white-space: nowrap;
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    box-shadow: var(--shadow-sm);
-    font-size: 13px;
-  }
-
-  .task-options input {
-    width: auto;
-    margin: 0;
   }
 
   .ws-split {

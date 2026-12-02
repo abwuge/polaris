@@ -72,7 +72,7 @@ export class Session {
     wall_clock_secs: 0,
     pct_used: 0,
   });
-  taskMemory = $state(true);
+  taskMemory = $state<boolean | null>(null);
   memory = $state<MemorySnapshot | null>(null);
   pendingLogin = $state<PendingAccountLogin | null>(null);
   client: PolarisClient | null = null;
@@ -244,6 +244,7 @@ export class Session {
   }
   clearTask(): void {
     this.selected = null;
+    this.taskMemory = null;
     this.#chatRefresh = null;
     this.status = "";
     this.goal = "";

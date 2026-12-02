@@ -3,13 +3,13 @@
   import {
     Play,
     ArrowUpRight,
-    SlidersHorizontal,
     Sparkles,
     AlertTriangle,
     WifiOff,
     LoaderCircle,
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
+  import TaskMemoryToggle from "./TaskMemoryToggle.svelte";
   import TaskModelMenu from "./TaskModelMenu.svelte";
   import WorkspacePicker from "./WorkspacePicker.svelte";
   import TaskWorkspace from "./TaskWorkspace.svelte";
@@ -20,7 +20,6 @@
   let workspace = $state("");
   let workspaceProfile = $state("");
   let useMemory = $state(true);
-  let showOptions = $state(false);
   let changingModel = $state(false);
   let busy = $state(false);
 
@@ -47,7 +46,6 @@
     if (ok) {
       goal = "";
       useMemory = true;
-      showOptions = false;
     }
     busy = false;
   }
@@ -156,16 +154,6 @@
           ></textarea>
         </div>
 
-        {#if showOptions && session.settings?.memory.enabled}
-          <div class="composer-options">
-            <label class="memory-option">
-              <input type="checkbox" checked={!useMemory}
-                onchange={(event) => { useMemory = !event.currentTarget.checked; }} />
-              本次不使用长期记忆
-            </label>
-          </div>
-        {/if}
-
         <div class="composer-footer">
           <div class="composer-meta">
             {#if session.primaryProvider?.profile.default_model}
@@ -176,12 +164,8 @@
               workspace = path;
             }} />
             {#if session.settings?.memory.enabled}
-              <button type="button" class="composer-more ghost" aria-expanded={showOptions}
-                onclick={() => { showOptions = !showOptions; }}>
-                <SlidersHorizontal size={13} />
-                <span>更多选项</span>
-                {#if !useMemory}<span aria-label="已设置选项">·</span>{/if}
-              </button>
+              <TaskMemoryToggle enabled={useMemory} disabled={busy}
+                ontoggle={(enabled) => { useMemory = enabled; }} />
             {/if}
           </div>
 
@@ -322,29 +306,6 @@
     line-height: 1.65;
     min-height: 112px;
     resize: none;
-  }
-
-  .composer-more {
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-
-  .memory-option {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-    font-size: 13px;
-  }
-
-  .memory-option input {
-    width: auto;
-    margin: 0;
-  }
-
-  .composer-options {
-    padding: 14px 16px;
-    border-top: 1px solid var(--border-subtle);
-    background: color-mix(in srgb, var(--bg-surface-2) 55%, transparent);
   }
 
   .composer-footer {
