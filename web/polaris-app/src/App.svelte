@@ -66,7 +66,7 @@
     menuAnchor = undefined;
   }
 
-  function chooseTaskAction(task: TaskRow): void {
+  async function chooseTaskAction(task: TaskRow): Promise<void> {
     closeTaskMenu(true);
     if (activeTask(task)) {
       void session.perform(
@@ -76,6 +76,7 @@
     } else {
       deleteError = "";
       deleting = task;
+      await tick();
       deleteDialog.showModal();
     }
   }

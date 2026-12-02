@@ -665,6 +665,49 @@ async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
     assert!(!work.path().join(".git").exists());
 }
 #[tokio::test]
+async fn missing_sibling_fix_blocks_parent_acceptance() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let mut batch = delegate(vec![subtask(
+        "left",
+        "executor",
+        "write left.txt",
+        &check_file("left.txt"),
+    )]);
+    let sibling_file = std::path::Path::new("fix").join("right.txt");
+    let integration_check = check_file(sibling_file.to_str().unwrap());
+    batch["integration_checks"] = json!([integration_check]);
+    let (runner, store) = setup(
+        &work,
+        &db,
+        Script::new(vec![batch, done(), done()]),
+        Script::new(vec![edit("left.txt", "done"), done()]),
+        Script::new(vec![]),
+        Arc::new(Quality),
+    )
+    .await;
+
+    let result = runner
+        .run("create left.txt and verify the sibling fix".into(), dod(&[]))
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, TaskStatus::Failed);
+    let checks = result.qa.unwrap().check_results;
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].command, integration_check);
+    assert_ne!(checks[0].exit_code, 0);
+    let nodes = store.agents(result.task_id).await.unwrap();
+    let worker = nodes.iter().find(|n| n.role == AgentRole::Executor).unwrap();
+    assert_eq!(worker.status, AgentStatus::Succeeded);
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("left.txt")).unwrap(),
+        "done"
+    );
+    assert!(!work.path().join(sibling_file).exists());
+}
+
+#[tokio::test]
 async fn technical_children_create_their_own_workers_and_return_to_parent() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();

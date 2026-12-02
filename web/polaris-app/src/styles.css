@@ -1110,6 +1110,13 @@ dialog.modal::backdrop {
     display: flex;
   }
 
+  .toast-stack {
+    position: static;
+    z-index: auto;
+    flex-shrink: 0;
+    margin: 8px 18px 0 auto;
+  }
+
   .sidebar {
     position: fixed;
     top: 0;
@@ -1139,8 +1146,7 @@ dialog.modal::backdrop {
     grid-template-columns: 1fr;
   }
   .toast-stack {
-    left: 12px;
-    right: 12px;
+    margin-inline: 12px;
     max-width: none;
   }
 }

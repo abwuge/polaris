@@ -47,7 +47,8 @@ function respond(command: Command, seq: number): ServerEvent {
       jobs: [{ id: 'layout-job', task_id: tasks[0].id, status: 'failed', attempts: 1, message: 'Fixture job failed', tokens_used: 0, input_tokens: null, output_tokens: null, cached_input_tokens: null, unconfirmed_tokens: 0 }],
     } };
     case 'subscribe_task':
-    case 'unsubscribe_task': return { type: 'ok', correlation: seq };
+    case 'unsubscribe_task':
+    case 'stop_task': return { type: 'ok', correlation: seq };
     default: return { type: 'err', correlation: seq, message: `Unexpected fixture request: ${command.type}` };
   }
 }

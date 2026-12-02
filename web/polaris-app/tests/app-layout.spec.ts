@@ -69,5 +69,67 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 740 
       for (const control of await nav.getByRole('button').all()) await expectUnobstructed(control);
       await expectNoHorizontalOverflow(page);
     });
+
+    if (mobile) {
+      test('completed task actions restore focus after Escape and remove cancellation', async ({ page }) => {
+        await showSidebar(page, mobile);
+        const trigger = page.getByRole('button', { name: '对话操作：Previous layout task 1', exact: true });
+        const menu = page.getByRole('menu', { name: '对话操作' });
+        const remove = menu.getByRole('menuitem', { name: '移除对话' });
+        await expectUnobstructed(trigger);
+        await trigger.click();
+        await expectUnobstructed(remove);
+        await expect(remove).toBeFocused();
+        await page.keyboard.press('Escape');
+        await expect(menu).toBeHidden();
+        await expect(trigger).toBeFocused();
+
+        await page.keyboard.press('Enter');
+        await expect(remove).toBeFocused();
+        await page.keyboard.press('Enter');
+        const dialog = page.getByRole('dialog');
+        const cancel = dialog.getByRole('button', { name: '取消' });
+        const confirm = dialog.getByRole('button', { name: '移除对话' });
+        await expect(dialog.getByText('Previous layout task 1', { exact: true })).toBeVisible();
+        await expectUnobstructed(cancel, { scroll: false });
+        await expectUnobstructed(confirm, { scroll: false });
+        await expect(confirm).toBeEnabled();
+        await expect(cancel).toBeFocused();
+        await page.keyboard.press('Enter');
+        await expect(dialog).toBeHidden();
+        await expect(trigger).toBeFocused();
+      });
+
+      test('a stop notice leaves mobile topbar controls and dismissal reachable', async ({ page }) => {
+        await showSidebar(page, mobile);
+        const row = page.getByRole('listitem').filter({ hasText: runningTask });
+        await row.locator('.task-item').click();
+        await expectSidebarClosed(page, mobile);
+        await showSidebar(page, mobile);
+        await row.getByRole('button', { name: `对话操作：${runningTask}` }).click();
+        await page.getByRole('menuitem', { name: '停止任务' }).click();
+        const notice = page.getByRole('status').filter({ hasText: '已请求停止任务' });
+        await expect(notice).toBeVisible();
+        const backdrop = page.locator('.sidebar-backdrop');
+        await backdrop.click({ position: { x: viewport.width - 20, y: viewport.height - 20 } });
+        await expectSidebarClosed(page, mobile);
+
+        const topbar = page.locator('.mobile-topbar');
+        const newTask = topbar.getByRole('button', { name: '新任务' });
+        const openSidebar = topbar.getByRole('button', { name: '打开侧边栏' });
+        await expectUnobstructed(newTask, { scroll: false });
+        await expectUnobstructed(openSidebar, { scroll: false });
+        await newTask.click();
+        await expect(page.getByRole('textbox', { name: '任务目标' })).toBeVisible();
+        await showSidebar(page, mobile);
+        await backdrop.click({ position: { x: viewport.width - 20, y: viewport.height - 20 } });
+        await expectSidebarClosed(page, mobile);
+        await expect(notice).toBeVisible();
+        const dismiss = notice.getByRole('button', { name: '关闭提示' });
+        await expectUnobstructed(dismiss, { scroll: false });
+        await dismiss.click();
+        await expect(notice).toBeHidden();
+      });
+    }
   });
 }
