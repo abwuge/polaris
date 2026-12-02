@@ -413,6 +413,7 @@
       padding: 12px 14px;
     }
     .ws-header-actions {
+      flex-wrap: wrap;
       justify-content: space-between;
     }
   }

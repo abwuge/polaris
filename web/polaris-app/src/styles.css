@@ -844,10 +844,8 @@ details.disclosure > .disclosure-body {
   display: flex;
 }
 
-.search-box input {
-  padding: 6px 10px 6px 31px;
-  font-size: 12.5px;
-  border-radius: var(--radius-sm);
+.search-box > input:not([type="checkbox"]):not([type="range"]) {
+  padding-left: 31px;
 }
 
 .sidebar-tasks {

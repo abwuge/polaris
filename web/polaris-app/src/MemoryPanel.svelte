@@ -1361,6 +1361,12 @@
     border-radius: var(--radius-lg);
   }
 
+  @media (max-width: 600px) {
+    .mem-subbar .segmented {
+      flex-wrap: wrap;
+    }
+  }
+
   @media (max-width: 960px) {
     .library-split.has-draft {
       grid-template-columns: minmax(0, 1fr);

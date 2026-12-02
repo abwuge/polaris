@@ -1,0 +1,72 @@
+import type { Page } from '@playwright/test';
+import type { AppSettings, Command, Frame, ServerEvent, TaskRow } from '../src/lib/protocol/generated';
+
+const roles = { profile_id: '', model_override: '' };
+const settings: AppSettings = {
+  executor: roles, quality_gate: roles, tech_director: roles,
+  primary_provider: 'layout-provider', model_preference: '', default_workspace: '/workspace/layout',
+  task_budget: { max_steps: null, max_tokens: null, max_wall_clock_secs: null },
+  default_max_revisions: null,
+  context: { enabled: true, trigger_bytes: null, keep_recent_steps: 6 },
+  memory: {
+    enabled: true, maintenance_paused: false, reflection: roles, max_items: 10,
+    recall_max_chars: null, reflection_max_tokens: null, reflection_daily_tokens: null,
+    reflection_timeout_secs: 60,
+    embedding: { backend: 'disabled', local_model_dir: '', provider_id: '', endpoint: '', model: '' },
+  },
+};
+
+export const runningTask = '检查前端布局 / Check frontend layout';
+const tasks: TaskRow[] = Array.from({ length: 5 }, (_, index) => ({
+  id: `layout-task-${index}`, status: index ? 'succeeded' : 'running',
+  goal_text: index ? `Previous layout task ${index}` : runningTask,
+  workspace: '/workspace/layout',
+}));
+
+function respond(command: Command, seq: number): ServerEvent {
+  switch (command.type) {
+    case 'hello': return { type: 'hello_accepted', server_version: 'fixture', server_id: 'layout' };
+    case 'list_tasks': return { type: 'task_list', tasks };
+    case 'get_settings': return { type: 'settings', settings };
+    case 'list_plugins': return { type: 'plugin_list', plugins: [] };
+    case 'list_providers': return {
+      type: 'provider_list', pending_login: null, protocols: ['openai_responses'], providers: [{
+        profile: { id: 'layout-provider', name: 'Layout test provider', protocol: 'openai_responses', endpoint: 'https://provider.invalid/v1', default_model: 'layout-model' },
+        ready: true, has_key: true, account: null,
+      }],
+    };
+    case 'list_provider_models': return { type: 'provider_models', provider_id: command.provider_id, models: [] };
+    case 'get_task_snapshot': return {
+      type: 'task_snapshot', task_id: command.task_id, recent_events: [], models: [], agents: [], messages: [],
+      use_memory: true, decisions: [], status: 'running', goal_text: runningTask,
+      progress: { steps: 3, tokens_used: 420, wall_clock_secs: 38, pct_used: 0 },
+    };
+    case 'get_task_chat': return { type: 'task_chat', task_id: command.task_id, messages: [] };
+    case 'get_memories': return { type: 'memory_snapshot', snapshot: {
+      records: [], revisions: [], changes: [], usages: [], evidence: [], index_status: 'disabled',
+      jobs: [{ id: 'layout-job', task_id: tasks[0].id, status: 'failed', attempts: 1, message: 'Fixture job failed', tokens_used: 0 }],
+    } };
+    case 'subscribe_task':
+    case 'unsubscribe_task': return { type: 'ok', correlation: seq };
+    default: return { type: 'err', correlation: seq, message: `Unexpected fixture request: ${command.type}` };
+  }
+}
+
+export async function openFixtureApp(page: Page) {
+  const ws = 'ws://layout-fixture.invalid/ws';
+  await page.routeWebSocket(ws, (socket) => {
+    socket.onMessage((message) => {
+      const request = JSON.parse(String(message)) as Frame<Command>;
+      const response: Frame<ServerEvent> = {
+        seq: request.seq, correlation: request.seq, payload: respond(request.payload, request.seq),
+      };
+      socket.send(JSON.stringify(response));
+    });
+  });
+  await page.addInitScript((address) => {
+    localStorage.setItem('polaris.profiles', JSON.stringify([{
+      id: 'layout', label: 'Layout fixture', url: address, ws: address, token: 'fixture', transport: 'websocket',
+    }]));
+  }, ws);
+  await page.goto('/');
+}

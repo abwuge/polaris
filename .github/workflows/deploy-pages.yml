@@ -13,7 +13,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  web-layout:
+    uses: ./.github/workflows/test-web-layout.yml
+
   deploy-cloudflare:
+    needs: web-layout
     runs-on: ubuntu-latest
     steps:
       - name: checkout
