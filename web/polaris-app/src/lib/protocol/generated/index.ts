@@ -11,6 +11,8 @@ export * from "./BudgetUsage";
 export * from "./ChatDelivery";
 export * from "./ChatKind";
 export * from "./ChatMessage";
+export * from "./ChatQuote";
+export * from "./ChatQuoteSource";
 export * from "./ChatSender";
 export * from "./ClientKind";
 export * from "./Command";

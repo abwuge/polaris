@@ -16,6 +16,7 @@
     AlertCircle,
     Info,
     Copy,
+    Reply,
     Megaphone,
     RotateCcw,
   } from "@lucide/svelte";
@@ -23,6 +24,8 @@
     AgentId,
     AgentNode,
     ChatMessage,
+    ChatQuote,
+    ChatQuoteSource,
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { memberLabel } from "../lib/chat";
@@ -68,6 +71,8 @@
   const taskRoles = $derived(session.agents.map((n) => n.id));
 
   let draft = $state("");
+  let draftQuote = $state<ChatQuote | null>(null);
+  let composer: HTMLTextAreaElement;
   let recipients = $state<AgentId[]>([]);
   let broadcast = $state(false);
   let busy = $state(false);
@@ -77,6 +82,7 @@
     content: string;
     recipients: AgentId[];
     broadcast: boolean;
+    quote: ChatQuote | null;
   } | null>(null);
   let resending = $state("");
   let resendAttempts = $state<Record<string, { id: string; sent: boolean }>>({});
@@ -158,6 +164,7 @@
       failed &&
       failed.content === trimmed &&
       failed.broadcast === broadcast &&
+      JSON.stringify(failed.quote) === JSON.stringify(draftQuote) &&
       JSON.stringify(failed.recipients) === JSON.stringify(targets)
         ? failed
         : {
@@ -165,6 +172,7 @@
             content: trimmed,
             recipients: [...targets],
             broadcast,
+            quote: draftQuote,
           };
     busy = true;
     error = "";
@@ -177,8 +185,10 @@
         recipients: message.recipients,
         broadcast: message.broadcast,
         confirmation: confirmed ? "YES" : null,
+        ...(message.quote ? { quote: message.quote } : {}),
       });
       draft = "";
+      draftQuote = null;
       failed = null;
       follow = true;
       void session.refreshTaskChat(session.selected!);
@@ -208,6 +218,7 @@
         recipients: [recipient],
         broadcast: false,
         confirmation: null,
+        ...(message.quote ? { quote: message.quote } : {}),
       });
       resendAttempts[key] = { id, sent: true };
       follow = true;
@@ -217,6 +228,23 @@
     } finally {
       resending = "";
     }
+  }
+
+  function quoteMessage(button: HTMLButtonElement, source: ChatQuoteSource, text: string): void {
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed && selection.rangeCount === 1) {
+      const range = selection.getRangeAt(0);
+      const content = button.closest("article")?.querySelectorAll("[data-quote-content]");
+      const selected = selection.toString();
+      if (selected.trim() && Array.from(content ?? []).some((element) =>
+        element.contains(range.startContainer) && element.contains(range.endContainer),
+      )) {
+        text = selected;
+      }
+    }
+    draftQuote = { source, text };
+    selection?.removeAllRanges();
+    composer?.focus();
   }
 
   async function copyText(id: string, text: string): Promise<void> {
@@ -242,7 +270,7 @@
   );
 </script>
 
-{#snippet copyAction(id: string, text: string)}
+{#snippet messageActions(id: string, text: string, source: ChatQuoteSource)}
   <div class="msg-actions">
     <button type="button" class="sm ghost" onclick={() => void copyText(id, text)}>
       {#if copiedId === id}
@@ -251,7 +279,20 @@
         <Copy size={12} /> 复制
       {/if}
     </button>
+    <button
+      type="button"
+      class="sm ghost"
+      disabled={busy}
+      onmousedown={(event) => event.preventDefault()}
+      onclick={(event) => quoteMessage(event.currentTarget, source, text)}
+    >
+      <Reply size={12} /> 回复
+    </button>
   </div>
+{/snippet}
+
+{#snippet quotePreview(quote: ChatQuote)}
+  <blockquote class="message-quote">{quote.text}</blockquote>
 {/snippet}
 
 <section class="chat-studio" aria-label={title}>
@@ -362,8 +403,8 @@
       {#if initialMessage}
         <article class="msg from-user">
           <div class="msg-header"><strong class="msg-sender">你</strong></div>
-          <div class="msg-bubble"><p class="msg-text">{initialMessage}</p></div>
-          {@render copyAction("initial", initialMessage)}
+          <div class="msg-bubble"><p class="msg-text" data-quote-content>{initialMessage}</p></div>
+          {@render messageActions("initial", initialMessage, { type: "goal" })}
         </article>
       {/if}
 
@@ -399,14 +440,14 @@
               <summary class="tool-card-head">
                 <span class="tool-card-left">
                   <Terminal size={13} />
-                  <span class="tool-card-title">
+                  <span class="tool-card-title" data-quote-content>
                     {message.content.split("\n")[0] || "工具输出"}
                   </span>
                 </span>
                 <span class="tool-card-chevron"><ChevronDown size={14} /></span>
               </summary>
               <div class="tool-card-body">
-                <pre>{message.content}</pre>
+                <pre data-quote-content>{message.content}</pre>
               </div>
             </details>
           {:else}
@@ -418,15 +459,20 @@
                   {/each}
                 </div>
               {/if}
-              {#if isUser}
-                <p class="msg-text">{message.content}</p>
-              {:else}
-                <Markdown text={message.content} />
+              {#if message.quote}
+                {@render quotePreview(message.quote)}
               {/if}
+              <div data-quote-content>
+                {#if isUser}
+                  <p class="msg-text">{message.content}</p>
+                {:else}
+                  <Markdown text={message.content} />
+                {/if}
+              </div>
             </div>
           {/if}
 
-          {@render copyAction(message.id, message.content)}
+          {@render messageActions(message.id, message.content, { type: "message", message_id: message.id })}
 
           {#if message.deliveries.length > 0}
             <div class="msg-deliveries">
@@ -484,8 +530,8 @@
       {#if result}
         <article class="msg">
           <div class="msg-header"><strong class="msg-sender">助理</strong></div>
-          <div class="msg-bubble"><Markdown text={result} /></div>
-          {@render copyAction("result", result)}
+          <div class="msg-bubble" data-quote-content><Markdown text={result} /></div>
+          {@render messageActions("result", result, { type: "result" })}
         </article>
       {/if}
 
@@ -523,6 +569,7 @@
       {#if failed}
         <article class="msg from-user">
           <div class="msg-bubble failed-bubble">
+            {#if failed.quote}{@render quotePreview(failed.quote)}{/if}
             <p class="msg-text">{failed.content}</p>
           </div>
           <div class="msg-deliveries">
@@ -584,10 +631,19 @@
       </div>
     {/if}
 
+    {#if draftQuote}
+      <div class="draft-quote" aria-label="待发送的引用">
+        {@render quotePreview(draftQuote)}
+        <button type="button" class="sm ghost" aria-label="移除引用" disabled={busy} onclick={() => draftQuote = null}>
+          <X size={14} />
+        </button>
+      </div>
+    {/if}
     <div class="composer-box">
       <textarea
         aria-label="聊天消息"
         rows="2"
+        bind:this={composer}
         bind:value={draft}
         placeholder={role
           ? `给 ${roleName(role)} 发送${failedTask ? "消息" : "补充指令或提问"}…`
@@ -682,6 +738,25 @@
 </dialog>
 
 <style>
+  .draft-quote {
+    display: flex;
+    align-items: start;
+    gap: 0.5rem;
+    min-width: 0;
+  }
+  .draft-quote .message-quote { flex: 1; }
+  .message-quote {
+    margin: 0 0 0.35rem;
+    border-inline-start: 2px solid currentColor;
+    padding-inline-start: 0.6rem;
+    max-height: 8em;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    font-size: 0.9em;
+    opacity: 0.8;
+  }
+
   .composer-bar > .row-gap { margin-inline-start: auto; }
 
   .chat-studio {

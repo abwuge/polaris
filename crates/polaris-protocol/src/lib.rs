@@ -67,6 +67,8 @@ pub enum Command {
         confirmation: Option<String>,
         #[ts(optional)]
         private: Option<bool>,
+        #[ts(optional)]
+        quote: Option<polaris_core::ChatQuote>,
     },
 
     // ---- Subscription ----

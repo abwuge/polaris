@@ -22,6 +22,20 @@ pub enum ChatKind {
     Handoff,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChatQuoteSource {
+    Message { message_id: Uuid },
+    Goal,
+    Result,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ChatQuote {
+    pub source: ChatQuoteSource,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ChatMessage {
     pub id: Uuid,
@@ -33,6 +47,7 @@ pub struct ChatMessage {
     pub kind: ChatKind,
     pub content: String,
     pub reply_to: Option<Uuid>,
+    pub quote: Option<ChatQuote>,
     #[serde(default)]
     pub private: bool,
     pub deliveries: Vec<ChatDelivery>,

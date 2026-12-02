@@ -89,6 +89,7 @@ impl ConversationAccess<'_> {
                             broadcast: false,
                             confirmation: None,
                             private: recipient.is_some(),
+                            quote: None,
                         },
                         false,
                     )

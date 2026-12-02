@@ -2,7 +2,8 @@
 import type { AgentId } from "./AgentId";
 import type { ChatDelivery } from "./ChatDelivery";
 import type { ChatKind } from "./ChatKind";
+import type { ChatQuote } from "./ChatQuote";
 import type { ChatSender } from "./ChatSender";
 import type { TaskId } from "./TaskId";
 
-export type ChatMessage = { id: string, seq: number, task_id: TaskId, timestamp: string, sender: ChatSender, recipients: Array<AgentId>, kind: ChatKind, content: string, reply_to: string | null, private: boolean, deliveries: Array<ChatDelivery>, };
+export type ChatMessage = { id: string, seq: number, task_id: TaskId, timestamp: string, sender: ChatSender, recipients: Array<AgentId>, kind: ChatKind, content: string, reply_to: string | null, quote: ChatQuote | null, private: boolean, deliveries: Array<ChatDelivery>, };

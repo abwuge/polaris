@@ -22,8 +22,8 @@ const tool = 'Internal tool output';
 test('group shows replies to group messages while the assistant delegates', async ({ page }) => {
   const sent: Extract<Command, { type: 'send_message' }>[] = [];
   const messages: ChatMessage[] = [];
-  const add = (message: Omit<ChatMessage, 'seq' | 'task_id' | 'timestamp' | 'deliveries'>) => {
-    messages.push({ ...message, seq: messages.length + 1, task_id: taskId,
+  const add = (message: Omit<ChatMessage, 'seq' | 'task_id' | 'timestamp' | 'deliveries' | 'quote'> & { quote?: ChatMessage['quote'] }) => {
+    messages.push({ quote: null, ...message, seq: messages.length + 1, task_id: taskId,
       timestamp: '2026-12-03T00:00:00Z', deliveries: [] });
   };
   add({ id: 'report', sender: { type: 'role', role: assistant }, recipients: [],
@@ -43,7 +43,8 @@ test('group shows replies to group messages while the assistant delegates', asyn
     if (command.type === 'send_message') {
       sent.push(command);
       add({ id: command.message_id, sender: { type: 'user' }, recipients: command.recipients,
-        kind: 'message', content: command.content, reply_to: null, private: command.private ?? false });
+        kind: 'message', content: command.content, reply_to: null, private: command.private ?? false,
+        quote: command.quote ?? null });
       add({ id: `reply-${command.message_id}`, sender: { type: 'role', role: assistant }, recipients: [],
         kind: 'reply', content: command.content === publicPrompt ? delegatedReply : privateReply,
         reply_to: command.message_id, private: false });
@@ -58,20 +59,54 @@ test('group shows replies to group messages while the assistant delegates', asyn
     await page.getByRole('textbox', { name: '聊天消息' }).fill(content);
     await page.getByRole('button', { name: '发送', exact: true }).click();
   };
+  const draftQuote = page.locator('[aria-label="待发送的引用"]');
+  const goalRow = group.locator('article.msg').filter({ hasText: runningTask });
+  await goalRow.getByRole('button', { name: '回复', exact: true }).click();
+  await expect(draftQuote.locator('blockquote')).toHaveText(runningTask);
+  await draftQuote.getByRole('button', { name: '移除引用' }).click();
+  await expect(draftQuote).toHaveCount(0);
+  await goalRow.getByRole('button', { name: '回复', exact: true }).click();
   await send(publicPrompt);
+  expect(sent[0].quote).toEqual({ source: { type: 'goal' }, text: runningTask });
+  await expect(group.locator('article.msg').filter({ hasText: publicPrompt }).locator('blockquote'))
+    .toHaveText(runningTask);
   await expect(group.getByText(publicPrompt, { exact: true })).toBeVisible();
   await expect(group.getByText(delegatedReply, { exact: true })).toBeVisible();
 
   await page.getByRole('button', { name: '成员', exact: true }).click();
   await page.getByRole('button', { name: /测试助理/ }).first().click();
+  const toolRow = page.locator('article.is-tool');
+  await toolRow.locator('summary').click();
+  await toolRow.locator('pre').evaluate((element) => {
+    const text = element.firstChild!;
+    const range = document.createRange();
+    range.setStart(text, 9);
+    range.setEnd(text, 13);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+  });
+  await toolRow.getByRole('button', { name: '回复', exact: true }).click();
+  await expect(draftQuote.locator('blockquote')).toHaveText('tool');
   await send(privatePrompt);
+  expect(sent[1].quote).toEqual({ source: { type: 'message', message_id: 'tool' }, text: 'tool' });
+  await expect(page.locator('article.msg').filter({ hasText: privatePrompt }).locator('blockquote'))
+    .toHaveText('tool');
   await expect(page.getByText(privateReply, { exact: true })).toBeVisible();
   expect(sent.map(({ recipients, private: isPrivate }) => [recipients, isPrivate ?? false]))
     .toEqual([[[assistant], false], [[assistant], true]]);
 
   await page.getByRole('button', { name: '返回群聊' }).click();
   await expect(group.getByText(delegatedReply, { exact: true })).toBeVisible();
-  for (const content of [privatePrompt, privateReply, report, tool]) {
+  for (const content of [privatePrompt, privateReply, report, tool, 'tool']) {
     await expect(group.getByText(content, { exact: true })).toHaveCount(0);
   }
+
+  await page.reload();
+  await page.getByRole('listitem').filter({ hasText: runningTask }).locator('.task-item').click();
+  await expect(group.locator('article.msg').filter({ hasText: publicPrompt }).locator('blockquote'))
+    .toHaveText(runningTask);
+  await page.getByRole('button', { name: '成员', exact: true }).click();
+  await page.getByRole('button', { name: /测试助理/ }).first().click();
+  await expect(page.locator('article.msg').filter({ hasText: privatePrompt }).locator('blockquote'))
+    .toHaveText('tool');
 });

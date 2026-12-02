@@ -626,6 +626,7 @@ pub async fn handle_text_connection(
                 broadcast,
                 confirmation,
                 private,
+                quote,
             } => {
                 let admission = state.pool.maintenance.admission().await;
                 let queued = *admission == Phase::Draining;
@@ -639,6 +640,7 @@ pub async fn handle_text_connection(
                             broadcast,
                             confirmation: confirmation.as_deref(),
                             private: private.unwrap_or(false),
+                            quote,
                         },
                         queued,
                     ).await,
@@ -1466,7 +1468,7 @@ mod memory_protocol_tests {
         let message_id = Uuid::new_v4();
         assert!(matches!(roundtrip(&tx, &mut rx, 2, Command::SendMessage {
             task_id: original, message_id, content: "deferred question".into(),
-            recipients: vec![], broadcast: false, confirmation: None, private: None,
+            recipients: vec![], broadcast: false, confirmation: None, private: None, quote: None,
         }).await, ServerEvent::Ok { .. }));
         let queued_command = Command::StartTask {
             request_id: uuid::Uuid::new_v4(),
@@ -1487,7 +1489,7 @@ mod memory_protocol_tests {
         };
         let late_chat = Command::SendMessage {
             task_id: original, message_id: cutover_message, content: "cutover question".into(),
-            recipients: vec![], broadcast: false, confirmation: None, private: None,
+            recipients: vec![], broadcast: false, confirmation: None, private: None, quote: None,
         };
         old.pool.maintenance.seal(old.pool.maintenance.admission().await);
         for (seq, command) in [(4, late_task.clone()), (5, late_chat.clone())] {
@@ -1958,6 +1960,7 @@ mod memory_protocol_tests {
                             broadcast: false,
                             confirmation: None,
                             private: None,
+                            quote: None,
                         },
                     )
                     .await,
@@ -2031,24 +2034,53 @@ mod memory_protocol_tests {
                 ));
             }
         }
+        let source = store
+            .chat_messages(task_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|message| message.kind == ChatKind::Delivery && message.content == "wrote third")
+            .unwrap();
         let question_id = Uuid::new_v4();
+        let quote = ChatQuote {
+            source: ChatQuoteSource::Message {
+                message_id: source.id,
+            },
+            text: "third".into(),
+        };
+        let question = |quote| Command::SendMessage {
+            task_id,
+            message_id: question_id,
+            content: "What was written?".into(),
+            recipients: vec![],
+            broadcast: false,
+            confirmation: None,
+            private: None,
+            quote: Some(quote),
+        };
+        let invalid = ChatQuote {
+            source: ChatQuoteSource::Message {
+                message_id: Uuid::new_v4(),
+            },
+            ..quote.clone()
+        };
         assert!(matches!(
-            roundtrip(
-                &tx,
-                &mut rx,
-                10,
-                Command::SendMessage {
-                    task_id,
-                    message_id: question_id,
-                    content: "What was written?".into(),
-                    recipients: vec![],
-                    broadcast: false,
-                    confirmation: None,
-                    private: None,
-                },
-            )
-            .await,
-            ServerEvent::Ok { .. }
+            roundtrip(&tx, &mut rx, 10, question(invalid)).await,
+            ServerEvent::Err { .. }
+        ));
+        for seq in [11, 12] {
+            assert!(matches!(
+                roundtrip(&tx, &mut rx, seq, question(quote.clone())).await,
+                ServerEvent::Ok { .. }
+            ));
+        }
+        let edited = ChatQuote {
+            text: source.content,
+            ..quote.clone()
+        };
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 13, question(edited)).await,
+            ServerEvent::Err { .. }
         ));
         let messages = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
@@ -2068,6 +2100,10 @@ mod memory_protocol_tests {
             1
         );
         let question = messages.iter().find(|message| message.id == question_id).unwrap();
+        assert_eq!(question.quote.as_ref(), Some(&quote));
+        assert_eq!(question.reply_to, None);
+        assert_eq!(question.recipients.len(), 1);
+        assert_eq!(messages.iter().filter(|message| message.id == question_id).count(), 1);
         assert_eq!(question.deliveries[0].status, DeliveryStatus::Delivered);
         assert_eq!(store.list_tasks().await.unwrap().len(), 1);
         drop(tx);
@@ -2096,6 +2132,19 @@ mod memory_protocol_tests {
         assert!(execution[4].messages.iter().any(|message| message
             .content
             .contains("Latest requests, in order: [\"Write third\"]")));
+
+        let addressed_quote = serde_json::to_value(&quote).unwrap();
+        assert!(execution.last().unwrap().messages.iter().any(|message| {
+            message
+                .content
+                .split_once("Messages addressed to your role:\n")
+                .and_then(|(_, record)| serde_json::from_str::<Vec<serde_json::Value>>(record).ok())
+                .is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry["id"] == question_id.to_string() && entry["quote"] == addressed_quote
+                    })
+                })
+        }));
 
         assert!(!requests.iter().any(|request| {
             request
