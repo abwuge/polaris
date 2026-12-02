@@ -74,6 +74,9 @@
     recipients: AgentId[];
     broadcast: boolean;
   } | null>(null);
+  let resending = $state("");
+  let resendAttempts = $state<Record<string, { id: string; sent: boolean }>>({});
+  let resendError = $state<{ key: string; message: string } | null>(null);
   let showBrief = $state(false);
   let copiedId = $state("");
 
@@ -138,7 +141,7 @@
   }
 
   async function submit(confirmed = false): Promise<void> {
-    if (!draft.trim() || busy) return;
+    if (!draft.trim() || busy || resending) return;
     if (broadcast && !confirmed) {
       confirmation = "";
       dialog.showModal();
@@ -180,6 +183,35 @@
       failed = message;
     } finally {
       busy = false;
+    }
+  }
+
+  async function resend(message: ChatMessage, recipient: AgentId): Promise<void> {
+    const taskId = session.selected;
+    const key = `${message.id}:${recipient}`;
+    if (!taskId || !session.connected || busy || resending || resendAttempts[key]?.sent) return;
+
+    const id = resendAttempts[key]?.id ?? crypto.randomUUID();
+    resendAttempts[key] = { id, sent: false };
+    resending = key;
+    resendError = null;
+    try {
+      await session.request({
+        type: "send_message",
+        task_id: taskId,
+        message_id: id,
+        content: message.content,
+        recipients: [recipient],
+        broadcast: false,
+        confirmation: null,
+      });
+      resendAttempts[key] = { id, sent: true };
+      follow = true;
+      void session.refreshTaskChat(taskId);
+    } catch (e) {
+      resendError = { key, message: e instanceof Error ? e.message : String(e) };
+    } finally {
+      resending = "";
     }
   }
 
@@ -395,6 +427,7 @@
           {#if message.deliveries.length > 0}
             <div class="msg-deliveries">
               {#each message.deliveries as d}
+                {@const key = `${message.id}:${d.role}`}
                 <span
                   class="delivery-chip"
                   class:delivered={d.status === "delivered"}
@@ -418,7 +451,26 @@
                       · {d.error || "回复失败"}
                     {/if}
                   </span>
+                  {#if isUser && d.status === "failed" && (!role || role === d.role)}
+                    {#if resendAttempts[key]?.sent}
+                      <span class="resend-status" role="status">已重发</span>
+                    {:else}
+                      <button
+                        type="button"
+                        class="sm ghost resend-message"
+                        aria-label={`重发给${roleName(d.role)}`}
+                        disabled={!session.connected || busy || !!resending}
+                        onclick={() => void resend(message, d.role)}
+                      >
+                        <RotateCcw size={11} />
+                        {resending === key ? "重发中…" : "重发"}
+                      </button>
+                    {/if}
+                  {/if}
                 </span>
+                {#if resendError?.key === key}
+                  <span class="delivery-chip failed" role="alert">重发失败 · {resendError.message}</span>
+                {/if}
               {/each}
             </div>
           {/if}
@@ -552,7 +604,7 @@
           <span class="kbd-hint">⌘↵</span>
           <button
             class="primary sm"
-            disabled={!session.connected || !draft.trim() || busy}
+            disabled={!session.connected || !draft.trim() || busy || !!resending}
             type="submit"
           >
             <Send size={13} />
@@ -1019,6 +1071,11 @@
 
   .delivery-chip.failed {
     color: var(--status-danger);
+  }
+
+  .resend-message,
+  .resend-status {
+    white-space: nowrap;
   }
 
   /* Empty State */
