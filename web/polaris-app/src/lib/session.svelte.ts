@@ -19,7 +19,7 @@ import type {
   TaskRow,
 } from "./protocol/generated";
 
-type WorkCommand = Extract<Command, { type: "start_task" | "retry_task" | "send_message" }>;
+type WorkCommand = Extract<Command, { type: "start_task" | "retry_task" | "resume_task" | "send_message" }>;
 type UnconfirmedWork = {
   command: WorkCommand;
   resolve: (event: ServerEvent) => void;
@@ -79,6 +79,7 @@ export class Session {
     wall_clock_secs: 0,
     pct_used: 0,
   });
+  taskCanResume = $state(false);
   taskMemory = $state<boolean | null>(null);
   memory = $state<MemorySnapshot | null>(null);
   pendingLogin = $state<PendingAccountLogin | null>(null);
@@ -244,7 +245,7 @@ export class Session {
   }
 
   async request(command: Command): Promise<ServerEvent> {
-    if (command.type === "start_task" || command.type === "retry_task" || command.type === "send_message") {
+    if (command.type === "start_task" || command.type === "retry_task" || command.type === "resume_task" || command.type === "send_message") {
       if (!this.client && !this.#resuming) throw new Error("请先连接 Polaris");
       return new Promise((resolve, reject) => {
         const work = { command, resolve, reject };
@@ -309,6 +310,7 @@ export class Session {
   clearTask(): void {
     this.selected = null;
     this.taskMemory = null;
+    this.taskCanResume = false;
     this.#chatRefresh = null;
     this.status = "";
     this.goal = "";
@@ -495,6 +497,7 @@ export class Session {
           this.goal = event.goal_text;
           this.progress = event.progress;
           this.taskMemory = event.use_memory;
+          this.taskCanResume = event.can_resume;
         }
         break;
       case "task_event":
@@ -526,7 +529,11 @@ export class Session {
         );
         if (this.selected === event.task_id) {
           this.status = event.status;
-          if (event.status !== "running") void this.refreshTaskChat(event.task_id);
+          if (event.status === "failed") this.send({ type: "get_task_snapshot", task_id: event.task_id });
+          else {
+            this.taskCanResume = false;
+            if (event.status !== "running") void this.refreshTaskChat(event.task_id);
+          }
         }
         break;
       case "task_progress":

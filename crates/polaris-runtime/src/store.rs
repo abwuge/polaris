@@ -299,6 +299,32 @@ impl Store {
         Ok(task_id)
     }
 
+    /// Record a resume request and reopen its existing task in one transaction.
+    pub async fn resume_submitted_task(&self, request: TaskId, signature: &str, task: TaskId) -> Result<bool> {
+        let digest = format!("{:x}", Sha256::digest(signature.as_bytes()));
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if Self::lookup_submission(&mut *tx, request, &digest).await?.is_some() {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let updated = sqlx::query("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'failed'")
+            .bind(Utc::now().to_rfc3339())
+            .bind(task.to_string())
+            .execute(&mut *tx)
+            .await?;
+        if updated.rows_affected() != 1 {
+            return Err(StoreError::Invalid("只能继续失败的任务".into()));
+        }
+        sqlx::query("INSERT INTO task_submissions(request_id,signature,task_id) VALUES (?,?,?)")
+            .bind(request.to_string())
+            .bind(digest)
+            .bind(task.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn insert_task(
         conn: &mut SqliteConnection,
         id: TaskId,

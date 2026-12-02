@@ -81,7 +81,7 @@ pub struct Orchestrator {
     execution_sessions: Arc<ExecutionSessions>,
     chat_dispatch: Option<Arc<crate::conversations::ChatDispatch>>,
 }
-/// A bounded set of completed assistant sessions available for immediate follow-ups.
+/// Bounded assistant sessions for follow-ups and explicit failure recovery.
 #[derive(Default)]
 pub struct ExecutionSessions(Mutex<VecDeque<RetainedExecutor>>);
 
@@ -89,6 +89,39 @@ struct RetainedExecutor {
     task: TaskId,
     binding: RoleClient,
     executor: Executor,
+    failure: Option<FailureBoundary>,
+}
+
+struct FailureBoundary {
+    event_start: EventSeq,
+    chat_start: u64,
+    usage: BudgetUsage,
+    workspace_fingerprint: [u8; 32],
+}
+
+pub struct FailureCheckpoint {
+    executor: Executor,
+    boundary: FailureBoundary,
+}
+
+impl RetainedExecutor {
+    async fn workspace_matches(&self, workspace: &std::path::Path) -> std::io::Result<bool> {
+        let Some(boundary) = &self.failure else { return Ok(false); };
+        if self.executor.workspace() != workspace {
+            return Ok(false);
+        }
+        Ok(self.executor.workspace_evidence().await?.is_some_and(|evidence| {
+            evidence.fingerprint == boundary.workspace_fingerprint
+        }))
+    }
+
+    fn matches(&self, binding: &RoleClient) -> bool {
+        self.binding.model == binding.model
+            && (Arc::ptr_eq(&self.binding.client, &binding.client)
+                || binding.client.execution_identity().is_some_and(|identity| {
+                    self.binding.client.execution_identity() == Some(identity)
+                }))
+    }
 }
 
 impl ExecutionSessions {
@@ -98,19 +131,23 @@ impl ExecutionSessions {
 
     async fn take(&self, task: TaskId, binding: &RoleClient) -> Option<Executor> {
         let mut sessions = self.0.lock().await;
-        let position = sessions.iter().position(|entry| entry.task == task)?;
+        let position = sessions.iter().position(|entry| entry.task == task && entry.failure.is_none())?;
         let entry = sessions.remove(position)?;
-        let same_client = Arc::ptr_eq(&entry.binding.client, &binding.client)
-            || binding.client.execution_identity().is_some_and(|identity| {
-                entry.binding.client.execution_identity() == Some(identity)
-            });
-        (same_client && entry.binding.model == binding.model).then_some(entry.executor)
+        entry.matches(binding).then_some(entry.executor)
     }
 
-    async fn retain(&self, task: TaskId, binding: RoleClient, executor: Executor) {
+    pub async fn can_resume(&self, task: TaskId, workspace: &std::path::Path) -> bool {
+        let sessions = self.0.lock().await;
+        match sessions.iter().find(|entry| entry.task == task && entry.failure.is_some()) {
+            Some(entry) => entry.workspace_matches(workspace).await.unwrap_or(false),
+            None => false,
+        }
+    }
+
+    async fn retain(&self, task: TaskId, binding: RoleClient, executor: Executor, failure: Option<FailureBoundary>) {
         let mut sessions = self.0.lock().await;
         sessions.retain(|entry| entry.task != task);
-        sessions.push_front(RetainedExecutor { task, binding, executor });
+        sessions.push_front(RetainedExecutor { task, binding, executor, failure });
         sessions.truncate(8);
     }
 }
@@ -242,14 +279,36 @@ impl Orchestrator {
         self.run_prepared(id).await
     }
     pub async fn run_prepared(&self, id: TaskId) -> Result<RunReport> {
-        self.run_round(id, false).await
+        self.run_round(id, false, None).await
     }
 
     pub async fn run_followup(&self, id: TaskId) -> Result<RunReport> {
-        self.run_round(id, true).await
+        self.run_round(id, true, None).await
     }
 
-    async fn run_round(&self, id: TaskId, followup: bool) -> Result<RunReport> {
+    /// Claim an actual executor while the caller holds the task and workspace locks.
+    pub async fn claim_failure_checkpoint(&self, id: TaskId) -> Result<FailureCheckpoint> {
+        let unavailable = || RoleError::new("没有可继续的执行记录，请从头重试");
+        let mut sessions = self.execution_sessions.0.lock().await;
+        let position = sessions.iter().position(|entry| entry.task == id && entry.failure.is_some())
+            .ok_or_else(unavailable)?;
+        let entry = &sessions[position];
+        if !entry.matches(&self.config.assistant) || entry.executor.workspace() != self.config.workspace {
+            return Err(RoleError::new("执行模型或工作目录已更改，请从头重试").into());
+        }
+        if !entry.workspace_matches(&self.config.workspace).await? {
+            sessions.remove(position);
+            return Err(RoleError::new("工作目录内容已更改，请从头重试").into());
+        }
+        let entry = sessions.remove(position).expect("claimed session");
+        Ok(FailureCheckpoint { executor: entry.executor, boundary: entry.failure.expect("failed session") })
+    }
+
+    pub async fn run_resumed(&self, id: TaskId, checkpoint: FailureCheckpoint) -> Result<RunReport> {
+        self.run_round(id, false, Some(checkpoint)).await
+    }
+
+    async fn run_round(&self, id: TaskId, followup: bool, checkpoint: Option<FailureCheckpoint>) -> Result<RunReport> {
         let (task, _) = self.store.get_task(id).await?;
         let mut goal = self.store.get_goal(task.goal_id).await?;
         let mut root = self
@@ -274,8 +333,14 @@ impl Orchestrator {
         } else {
             None
         };
-        let event_start = self.store.last_event_seq(id).await?;
-        let chat_start = self.store.chat_signature(id).await?.0 as u64;
+        let latest_event = self.store.last_event_seq(id).await?;
+        let (event_start, chat_start, usage, executor) = match checkpoint {
+            Some(FailureCheckpoint { executor, boundary }) => (
+                boundary.event_start, boundary.chat_start, boundary.usage, Some(executor),
+            ),
+            None => (latest_event, self.store.chat_signature(id).await?.0 as u64, BudgetUsage::default(), None),
+        };
+        let record_goal = !followup && executor.is_none();
         let run = Arc::new(RunContext {
             runner: self.clone(),
             task: id,
@@ -283,8 +348,9 @@ impl Orchestrator {
             goal,
             root_followup,
             started: Instant::now(),
-            usage: Mutex::new(BudgetUsage::default()),
-            events: Mutex::new(Telemetry::new(id, event_start)),
+            prior_wall_clock_secs: usage.wall_clock_secs,
+            usage: Mutex::new(usage),
+            events: Mutex::new(Telemetry::new(id, latest_event)),
             event_start,
             chat_start,
             chat_lock: Mutex::new(()),
@@ -294,7 +360,7 @@ impl Orchestrator {
             delegation_models: OnceCell::new(),
             last_qa: Mutex::new(None),
         });
-        if !followup && run.memory_enabled().await {
+        if record_goal && run.memory_enabled().await {
             self.store
                 .memory_evidence(
                     id,
@@ -305,7 +371,7 @@ impl Orchestrator {
         }
         let mut chat_ready = self.store.chat_ready.subscribe();
         let result = tokio::select! {
-            result = run.node(root, self.config.workspace.clone()) => result,
+            result = run.node_with_executor(root, self.config.workspace.clone(), executor) => result,
             error = run.listen_for_chat(&mut chat_ready) => Err(error),
         };
         let status = match &result {
@@ -367,6 +433,7 @@ struct RunContext {
     goal: Goal,
     root_followup: Option<(String, String)>,
     started: Instant,
+    prior_wall_clock_secs: u64,
     usage: Mutex<BudgetUsage>,
     events: Mutex<Telemetry>,
     event_start: EventSeq,
@@ -518,7 +585,7 @@ impl RunContext {
             return Err(OrchestratorError::Cancelled);
         }
         let mut usage = self.usage.lock().await;
-        usage.wall_clock_secs = self.started.elapsed().as_secs();
+        usage.wall_clock_secs = self.prior_wall_clock_secs.saturating_add(self.started.elapsed().as_secs());
         if usage.exhausted(&self.runner.config.budget) {
             return Err(OrchestratorError::BudgetExhausted);
         }
@@ -528,7 +595,7 @@ impl RunContext {
         let mut usage = self.usage.lock().await;
         usage.tokens_used += tokens.total() as u64;
         usage.steps += steps;
-        usage.wall_clock_secs = self.started.elapsed().as_secs();
+        usage.wall_clock_secs = self.prior_wall_clock_secs.saturating_add(self.started.elapsed().as_secs());
         self.runner
             .store
             .put_progress(

@@ -21,7 +21,7 @@
 
   let activeChannel = $state("all");
   let panel = $state<"team" | "activity" | null>(null);
-  let retrying = $state(false);
+  let retrying = $state<"retry_task" | "resume_task" | null>(null);
   let retryError = $state("");
 
   const assistant = $derived(
@@ -125,17 +125,17 @@
     panel = null;
   }
 
-  async function retryTask(): Promise<void> {
+  async function recoverTask(type: "retry_task" | "resume_task"): Promise<void> {
     const taskId = session.selected;
     if (!taskId || !session.ready || retrying) return;
-    retrying = true;
+    retrying = type;
     retryError = "";
     try {
-      await session.request({ type: "retry_task", request_id: crypto.randomUUID(), task_id: taskId });
+      await session.request({ type, request_id: crypto.randomUUID(), task_id: taskId });
     } catch (error) {
       retryError = connectionDetailLabel(error instanceof Error ? error.message : String(error));
     } finally {
-      retrying = false;
+      retrying = null;
     }
   }
 </script>
@@ -273,7 +273,9 @@
             failure={assistant?.result || ""}
             {retrying}
             {retryError}
-            onretry={retryTask}
+            canResume={session.taskCanResume}
+            onresume={() => recoverTask("resume_task")}
+            onretry={() => recoverTask("retry_task")}
             messages={activeMessages}
           />
         {/key}

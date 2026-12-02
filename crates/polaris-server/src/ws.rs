@@ -490,7 +490,7 @@ pub async fn handle_text_connection(
                 }
             }
             Command::GetTaskSnapshot { task_id } => {
-                match build_snapshot(&state.store, task_id).await {
+                match build_snapshot(&state, task_id).await {
                     Ok(ev) => {
                         let _ = out_tx.send((Some(correlation), ev));
                     }
@@ -568,7 +568,7 @@ pub async fn handle_text_connection(
                 }
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
-            command @ (Command::StartTask { .. } | Command::RetryTask { .. }) => {
+            command @ (Command::StartTask { .. } | Command::RetryTask { .. } | Command::ResumeTask { .. }) => {
                 let signature = serde_json::to_string(&command).expect("serializable task request");
                 let result = match command {
                     Command::StartTask { request_id, goal, workspace, use_memory } => {
@@ -576,6 +576,9 @@ pub async fn handle_text_connection(
                     }
                     Command::RetryTask { request_id, task_id } => {
                         retry_task(&state, (TaskId(request_id), &signature), task_id).await
+                    }
+                    Command::ResumeTask { request_id, task_id } => {
+                        resume_task(&state, (TaskId(request_id), &signature), task_id).await
                     }
                     _ => unreachable!(),
                 };
@@ -887,8 +890,17 @@ async fn build_provider_list(state: &AppState) -> anyhow::Result<Vec<ProviderLis
     Ok(result)
 }
 
-async fn build_snapshot(store: &Store, task_id: TaskId) -> anyhow::Result<ServerEvent> {
-    let (task, _) = store.get_task(task_id).await?;
+async fn build_snapshot(state: &AppState, task_id: TaskId) -> anyhow::Result<ServerEvent> {
+    let store = &state.store;
+    let (task, workspace) = store.get_task(task_id).await?;
+    let can_resume = if task.status == TaskStatus::Failed {
+        match std::fs::canonicalize(workspace) {
+            Ok(workspace) => state.pool.execution_sessions.can_resume(task_id, &workspace).await,
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
     let goal = store.get_goal(task.goal_id).await?;
     let recent_events = store.recent_events(task_id, 500).await?;
     let decisions = store.list_decisions(task_id).await?;
@@ -931,6 +943,7 @@ async fn build_snapshot(store: &Store, task_id: TaskId) -> anyhow::Result<Server
         .unwrap_or_default();
     Ok(ServerEvent::TaskSnapshot {
         task_id,
+        can_resume,
         recent_events,
         models,
         agents: store.agents(task_id).await?,
@@ -996,7 +1009,7 @@ async fn start_task(
         let _activity = activity;
         let lock = state.pool.chat_lock(task_id).await;
         let _guard = lock.lock().await;
-        run_task_round(&state, task_id, orchestrator, workspace_guard, false).await;
+        run_task_round(&state, task_id, orchestrator, workspace_guard, TaskRound::Prepared).await;
     });
 
     Ok(task_id)
@@ -1055,7 +1068,7 @@ async fn execute_queued_task(state: &AppState, task: TaskId) -> anyhow::Result<(
     state.store.save_task_model_plan(task, &plan).await?;
     state.pool.set_cancel(task, orchestrator.cancel_handle()).await;
     state.store.set_task_status(task, TaskStatus::Running).await?;
-    run_task_round(state, task, orchestrator, workspace_guard, false).await;
+    run_task_round(state, task, orchestrator, workspace_guard, TaskRound::Prepared).await;
     Ok(())
 }
 
@@ -1099,12 +1112,18 @@ async fn task_runner(
     Ok((orchestrator, initial))
 }
 
+enum TaskRound {
+    Prepared,
+    Followup,
+    Resume(Box<polaris_runtime::orchestrator::FailureCheckpoint>),
+}
+
 async fn run_task_round(
     state: &AppState,
     task: TaskId,
     orchestrator: Orchestrator,
     workspace_guard: tokio::sync::OwnedMutexGuard<()>,
-    followup: bool,
+    round: TaskRound,
 ) {
     let channel = state.pool.ensure(task).await;
     channel.send(TaskScopedEvent::Status(TaskStatus::Running));
@@ -1122,10 +1141,10 @@ async fn run_task_round(
         state.global_tx.clone(),
         settled,
     );
-    let result = if followup {
-        orchestrator.run_followup(task).await
-    } else {
-        orchestrator.run_prepared(task).await
+    let result = match round {
+        TaskRound::Prepared => orchestrator.run_prepared(task).await,
+        TaskRound::Followup => orchestrator.run_followup(task).await,
+        TaskRound::Resume(checkpoint) => orchestrator.run_resumed(task, *checkpoint).await,
     };
     match result {
         Ok(report) => info!(?report.status, "task finished {}", report.task_id),
@@ -1148,6 +1167,42 @@ async fn run_task_round(
     state.broadcast_global(ServerEvent::TasksChanged);
     let _ = settle.send(());
     let _ = tailer.await;
+}
+
+async fn resume_task(state: &AppState, request: (TaskId, &str), task: TaskId) -> anyhow::Result<TaskId> {
+    // Serialize admission and replay checks before trying the task and workspace locks.
+    // Unlike new submissions, a live checkpoint cannot be queued across cutover.
+    let admission = state.pool.maintenance.admission().await;
+    if *admission == Phase::Closing {
+        return Err(Cutover.into());
+    }
+    if let Some(task) = state.store.submitted_task(request.0, request.1).await? {
+        return Ok(task);
+    }
+    anyhow::ensure!(*admission == Phase::Open, "服务正在更新，暂时无法继续执行");
+    let chat_guard = state.pool.chat_lock(task).await.try_lock_owned()
+        .map_err(|_| anyhow::anyhow!("任务仍在结束或回复，请稍后继续"))?;
+    let (row, workspace) = state.store.get_task(task).await?;
+    anyhow::ensure!(row.status == TaskStatus::Failed, "只能继续失败的任务");
+    let workspace = std::fs::canonicalize(workspace)?;
+    let workspace_guard = state.pool.workspace_lock(workspace.clone()).await.try_lock_owned()
+        .map_err(|_| anyhow::anyhow!("工作目录正在使用，请稍后继续"))?;
+    let use_memory = state.store.memory_task_enabled(task).await?;
+    let (runner, _) = task_runner(state, workspace, use_memory).await?;
+    let checkpoint = runner.claim_failure_checkpoint(task).await?;
+    if !state.store.resume_submitted_task(request.0, request.1, task).await? {
+        return Ok(task);
+    }
+    state.pool.set_cancel(task, runner.cancel_handle()).await;
+    let activity = state.pool.maintenance.activity();
+    drop(admission);
+    let state = state.clone();
+    tokio::spawn(async move {
+        let _activity = activity;
+        let _chat = chat_guard;
+        run_task_round(&state, task, runner, workspace_guard, TaskRound::Resume(Box::new(checkpoint))).await;
+    });
+    Ok(task)
 }
 
 async fn retry_task(state: &AppState, request: (TaskId, &str), task_id: TaskId) -> anyhow::Result<TaskId> {
@@ -1214,7 +1269,7 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
                 .store
                 .set_task_status(task_id, TaskStatus::Running)
                 .await?;
-            run_task_round(state, task_id, runner, workspace_guard, true).await;
+            run_task_round(state, task_id, runner, workspace_guard, TaskRound::Followup).await;
         }
         respond_closed_chat(state, task_id).await
     }
@@ -1630,6 +1685,116 @@ mod memory_protocol_tests {
             store.get_task(original.id).await.unwrap().0.status,
             TaskStatus::Failed
         );
+        drop(tx);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_continues_failed_executor_and_reviews_its_original_changes() {
+        use tokio::time::{timeout, Duration};
+        use polaris_runtime::llm::{models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse};
+
+        #[derive(Clone, Default)]
+        struct ScriptedModel(Arc<std::sync::Mutex<Vec<LlmRequest>>>);
+
+        #[async_trait::async_trait]
+        impl ModelProvider for ScriptedModel {
+            fn protocols(&self) -> Vec<&str> { vec!["test"] }
+
+            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+                Ok(Arc::new(self.clone()))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl LlmClient for ScriptedModel {
+            fn execution_identity(&self) -> Option<u64> { Some(1) }
+
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                let mut requests = self.0.lock().unwrap();
+                requests.push(request);
+                let text = match requests.len() {
+                    1 => r#"{"step":"edit","file":"out.txt","contents":"checkpoint contents","intent":"checkpoint-first-edit"}"#,
+                    2 => return Err(LlmError::Provider("temporary interruption".into())),
+                    3 => r#"{"step":"done","summary":"checkpoint completed"}"#,
+                    4 => r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#,
+                    n => panic!("unexpected model request {n}"),
+                };
+                Ok(LlmResponse { text: text.into(), usage: Default::default() })
+            }
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let workspace = work.path().canonicalize().unwrap();
+        let store = Arc::new(Store::open(data.path().join("test.db")).await.unwrap());
+        store.put_provider(&ProviderProfile {
+            id: "test".into(), name: "Test".into(), protocol: "test".into(),
+            endpoint: String::new(), default_model: "main".into(),
+        }).await.unwrap();
+        let model = ScriptedModel::default();
+        let (global_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            plugins: None,
+            models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![Arc::new(model.clone())])),
+            memory: polaris_runtime::memory::MemoryService::new(store.clone(), data.path().into()),
+            store: store.clone(),
+            login: Arc::new(tokio::sync::Mutex::new(None)),
+            pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            global_tx,
+            token: "test-token".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+        let (tx, receiver) = mpsc::unbounded_channel();
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(handle_text_connection(receiver, out, state.clone(), "resume-test"));
+        assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
+            token: "test-token".into(), client_id: Uuid::new_v4(),
+            client_kind: polaris_protocol::ClientKind::Web, protocol_version: PROTOCOL_VERSION.into(),
+        }).await, ServerEvent::HelloAccepted { .. }));
+        let ServerEvent::TaskStarted { task_id } = roundtrip(&tx, &mut rx, 2, Command::StartTask {
+            request_id: Uuid::new_v4(), goal: "Write the file and finish".into(), workspace: workspace.clone(), use_memory: false,
+        }).await else { panic!("expected an admitted task"); };
+        timeout(Duration::from_secs(5), state.pool.maintenance.idle()).await.unwrap();
+        assert!(matches!(roundtrip(&tx, &mut rx, 3, Command::GetTaskSnapshot { task_id }).await,
+            ServerEvent::TaskSnapshot { status: TaskStatus::Failed, can_resume: true, .. }));
+        assert_eq!(std::fs::read_to_string(workspace.join("out.txt")).unwrap(), "checkpoint contents");
+
+        let output = workspace.join("out.txt");
+        std::fs::write(&output, "edited after failure").unwrap();
+        assert!(matches!(roundtrip(&tx, &mut rx, 30, Command::GetTaskSnapshot { task_id }).await,
+            ServerEvent::TaskSnapshot { status: TaskStatus::Failed, can_resume: false, .. }));
+        std::fs::write(&output, "checkpoint contents").unwrap();
+        assert!(matches!(roundtrip(&tx, &mut rx, 31, Command::GetTaskSnapshot { task_id }).await,
+            ServerEvent::TaskSnapshot { status: TaskStatus::Failed, can_resume: true, .. }));
+
+        let command = Command::ResumeTask { request_id: Uuid::new_v4(), task_id };
+        let lock = state.pool.workspace_lock(workspace.clone()).await.lock_owned().await;
+        assert!(matches!(roundtrip(&tx, &mut rx, 4, command.clone()).await,
+            ServerEvent::Err { message, .. } if message.contains("工作目录正在使用")));
+        drop(lock);
+        for seq in [5, 6] {
+            assert!(matches!(roundtrip(&tx, &mut rx, seq, command.clone()).await,
+                ServerEvent::TaskStarted { task_id: resumed } if resumed == task_id));
+        }
+        timeout(Duration::from_secs(5), state.pool.maintenance.idle()).await.unwrap();
+        assert!(matches!(roundtrip(&tx, &mut rx, 7, command).await,
+            ServerEvent::TaskStarted { task_id: resumed } if resumed == task_id));
+        assert!(matches!(roundtrip(&tx, &mut rx, 8, Command::GetTaskSnapshot { task_id }).await,
+            ServerEvent::TaskSnapshot { status: TaskStatus::Succeeded, can_resume: false, .. }));
+        assert_eq!(store.list_tasks().await.unwrap().len(), 1);
+        assert_eq!(store.chat_messages(task_id).await.unwrap().iter()
+            .filter(|m| m.content == "checkpoint completed").count(), 1);
+        assert_eq!(store.get_progress(task_id).await.unwrap().unwrap().0, 2);
+        {
+            let requests = model.0.lock().unwrap();
+            assert_eq!(requests.len(), 4);
+            assert_eq!(requests[0].prompt_cache_key, requests[2].prompt_cache_key);
+            assert!(requests[2].messages.iter().any(|m| m.content.contains("checkpoint-first-edit")));
+            assert!(requests[3].system.as_deref().unwrap().contains("independent acceptance review"));
+            assert!(requests[3].messages.iter().any(|m| m.content.contains("checkpoint-first-edit")));
+        }
         drop(tx);
         handle.await.unwrap();
     }

@@ -15,13 +15,22 @@ struct RejectedDelivery {
 impl RunContext {
     pub(super) fn node<'a>(
         self: &'a Arc<Self>,
+        node: AgentNode,
+        workspace: PathBuf,
+    ) -> BoxFuture<'a, Result<String>> {
+        self.node_with_executor(node, workspace, None)
+    }
+
+    pub(super) fn node_with_executor<'a>(
+        self: &'a Arc<Self>,
         mut node: AgentNode,
         workspace: PathBuf,
+        checkpoint: Option<Executor>,
     ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             node.status = AgentStatus::Running;
             self.save_node(&node).await?;
-            let result = self.node_inner(&mut node, workspace).await;
+            let result = self.node_inner(&mut node, workspace, checkpoint).await;
             match &result {
                 Ok(summary) => {
                     node.status = AgentStatus::Succeeded;
@@ -43,6 +52,7 @@ impl RunContext {
         self: &Arc<Self>,
         node: &mut AgentNode,
         workspace: PathBuf,
+        checkpoint: Option<Executor>,
     ) -> Result<String> {
         let binding = self.node_binding(node).await?;
         let followup = self
@@ -56,7 +66,9 @@ impl RunContext {
         } else {
             None
         };
-        let mut executor = if let Some(mut executor) = retained {
+        let mut executor = if let Some(executor) = checkpoint {
+            executor
+        } else if let Some(mut executor) = retained {
             executor.resume(self.runner.config.context.clone());
             executor
         } else {
@@ -94,6 +106,7 @@ impl RunContext {
         let mut repair_commands = HashSet::new();
         let mut ran_new_repair = false;
         let mut rejected: Option<RejectedDelivery> = None;
+        let mut delegated = false;
         loop {
             self.check_budget().await?;
             self.process_chat().await?;
@@ -135,6 +148,20 @@ impl RunContext {
                     let message = crate::memory::scrub(&error.to_string());
                     self.role_event(node, &binding.model, RoleStatus::Failed, message, tokens)
                         .await?;
+                    // Only checkpoint failures before the next action, on a direct initial round.
+                    if node.id == self.root && followup.is_none() && !delegated && rejected.is_none()
+                        && matches!(error, crate::executor::ExecutorError::Llm(crate::llm::LlmError::Provider(_)))
+                    {
+                        if let Ok(Some(evidence)) = executor.workspace_evidence().await {
+                            let boundary = FailureBoundary {
+                                event_start: self.event_start,
+                                chat_start: self.chat_start,
+                                usage: *self.usage.lock().await,
+                                workspace_fingerprint: evidence.fingerprint,
+                            };
+                            self.runner.execution_sessions.retain(self.task, binding, executor, Some(boundary)).await;
+                        }
+                    }
                     return Err(RoleError::new(error.to_string()).into());
                 }
             };
@@ -200,6 +227,7 @@ impl RunContext {
                     .await?;
             }
             if let Some((tasks, integration_checks)) = executor.delegation() {
+                delegated = true;
                 let tasks = tasks.to_vec();
                 for check in integration_checks {
                     if !dod.checks.contains(check) {
@@ -326,7 +354,7 @@ impl RunContext {
                             .await?
                     {
                         if node.id == self.root {
-                            self.runner.execution_sessions.retain(self.task, binding, executor).await;
+                            self.runner.execution_sessions.retain(self.task, binding, executor, None).await;
                         }
                         return Ok(summary);
                     }
