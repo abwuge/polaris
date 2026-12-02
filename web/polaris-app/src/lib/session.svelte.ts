@@ -101,7 +101,15 @@ export class Session {
     this.profiles = readProfiles();
     if (this.profiles[0]) await this.connect(this.profiles[0]);
   }
-  async connect(profile: ConnectionProfile): Promise<boolean> {
+  #scheduleReconnect(profile: ConnectionProfile, generation: number, resume: { task: string | null }): void {
+    if (this.#reconnectAttempts >= 5) return;
+    const delay = Math.min(8000, 1000 * 2 ** this.#reconnectAttempts++);
+    this.#reconnectTimer = window.setTimeout(() => {
+      if (generation === this.#generation) void this.connect(profile, resume);
+    }, delay);
+  }
+  async connect(profile: ConnectionProfile, resume?: { task: string | null }): Promise<boolean> {
+    if (!resume) this.#reconnectAttempts = 0;
     const generation = ++this.#generation;
     window.clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = 0;
@@ -135,16 +143,12 @@ export class Session {
           if (generation === this.#generation) this.handle(event);
         },
         onClose: () => {
-          if (generation === this.#generation) {
-            this.client = null;
-            this.connection = "failed";
-            this.error = "连接已断开，请在设置中重新连接。";
-            if (profile.id === "desktop-local" && this.#reconnectAttempts < 5) {
-              const delay = Math.min(8000, 1000 * 2 ** this.#reconnectAttempts++);
-              this.#reconnectTimer = window.setTimeout(() => {
-                if (generation === this.#generation) void this.connect(profile);
-              }, delay);
-            }
+          if (generation !== this.#generation || !this.client) return;
+          this.client = null;
+          this.connection = "failed";
+          this.error = "连接已断开，请在设置中重新连接。";
+          if (profile.transport === "websocket") {
+            this.#scheduleReconnect(profile, generation, { task: this.selected });
           }
         },
       });
@@ -163,11 +167,17 @@ export class Session {
         { type: "get_settings" },
       ] as Command[])
         this.send(command);
+      if (resume?.task) {
+        const view = this.view;
+        this.openTask(resume.task);
+        this.view = view;
+      }
       return true;
     } catch (error) {
       if (generation === this.#generation) {
         this.connection = "failed";
         this.fail(error);
+        if (resume) this.#scheduleReconnect(profile, generation, resume);
       }
       return false;
     }

@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test';
+import type { Page, WebSocketRoute } from '@playwright/test';
 import type { AppSettings, Command, Frame, ServerEvent, TaskRow } from '../src/lib/protocol/generated';
 
 const roles = { profile_id: '', model_override: '' };
@@ -53,11 +53,18 @@ function respond(command: Command, seq: number): ServerEvent {
   }
 }
 
-export async function openFixtureApp(page: Page) {
+export async function openFixtureApp(page: Page, hooks?: {
+  connect?: (socket: WebSocketRoute, attempt: number) => boolean | void;
+  command?: (command: Command, attempt: number) => void;
+}) {
   const ws = 'ws://layout-fixture.invalid/ws';
+  let connections = 0;
   await page.routeWebSocket(ws, (socket) => {
+    const attempt = ++connections;
+    if (hooks?.connect?.(socket, attempt) === false) return;
     socket.onMessage((message) => {
       const request = JSON.parse(String(message)) as Frame<Command>;
+      hooks?.command?.(request.payload, attempt);
       const response: Frame<ServerEvent> = {
         seq: request.seq, correlation: request.seq, payload: respond(request.payload, request.seq),
       };
