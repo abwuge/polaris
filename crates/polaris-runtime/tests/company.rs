@@ -26,6 +26,21 @@ fn edit(file: &str, text: &str) -> Value {
 fn done() -> Value {
     json!({"step":"done","summary":"assigned changes made and checked"})
 }
+const CHECK_RESULT_CONTENT: &str = if cfg!(windows) {
+    "findstr /x done result.txt"
+} else {
+    "test \"$(cat result.txt)\" = done"
+};
+const SUCCESS_COMMAND: &str = if cfg!(windows) { "exit /b 0" } else { "true" };
+
+fn check_file(file: &str) -> String {
+    if cfg!(windows) {
+        format!("if not exist {file} exit /b 1")
+    } else {
+        format!("test -f {file}")
+    }
+}
+
 fn subtask(title: &str, role: &str, instruction: &str, check: &str) -> Value {
     json!({"title":title,"role":role,"instruction":instruction,"dod":{"criteria":[instruction],"checks":[check]}})
 }
@@ -426,7 +441,7 @@ async fn simple_task_is_done_by_assistant_without_creating_workers() {
     let report = runner
         .run(
             "write done".into(),
-            dod(&["test \"$(cat result.txt)\" = done"]),
+            dod(&[CHECK_RESULT_CONTENT]),
         )
         .await
         .unwrap();
@@ -483,8 +498,8 @@ async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
     let db = tempfile::tempdir().unwrap();
     let root = Script::new(vec![
         delegate(vec![
-            subtask("left", "executor", "write left.txt", "test -f left.txt"),
-            subtask("right", "executor", "write right.txt", "test -f right.txt"),
+            subtask("left", "executor", "write left.txt", &check_file("left.txt")),
+            subtask("right", "executor", "write right.txt", &check_file("right.txt")),
         ]),
         done(),
     ]);
@@ -505,7 +520,7 @@ async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
         Duration::from_secs(8),
         runner.run(
             "create left and right".into(),
-            dod(&["test -f left.txt && test -f right.txt"]),
+            dod(&[&check_file("left.txt"), &check_file("right.txt")]),
         ),
     )
     .await
@@ -537,7 +552,7 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
             "subsystem",
             "tech_director",
             "implement subsystem",
-            "test -f result.txt",
+            &check_file("result.txt"),
         )]),
         done(),
     ]);
@@ -546,7 +561,7 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
             "implementation",
             "executor",
             "write done",
-            "test \"$(cat result.txt)\" = done",
+            CHECK_RESULT_CONTENT,
         )]),
         done(),
     ]);
@@ -562,7 +577,7 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
     let result = runner
         .run(
             "implement subsystem".into(),
-            dod(&["test \"$(cat result.txt)\" = done"]),
+            dod(&[CHECK_RESULT_CONTENT]),
         )
         .await
         .unwrap();
@@ -608,7 +623,7 @@ async fn failed_hard_check_sends_evidence_directly_to_executor() {
     let result = runner
         .run(
             "write done".into(),
-            dod(&["test \"$(cat result.txt)\" = done"]),
+            dod(&[CHECK_RESULT_CONTENT]),
         )
         .await
         .unwrap();
@@ -667,8 +682,8 @@ async fn cancelling_parent_cancels_active_descendants_without_touching_git() {
     let db = tempfile::tempdir().unwrap();
     let entered = Arc::new(Barrier::new(3));
     let root = Script::new(vec![delegate(vec![
-        subtask("one", "executor", "one", "true"),
-        subtask("two", "executor", "two", "true"),
+        subtask("one", "executor", "one", SUCCESS_COMMAND),
+        subtask("two", "executor", "two", SUCCESS_COMMAND),
     ])]);
     let (runner, store) = setup(
         &work,
@@ -712,7 +727,7 @@ async fn workers_cannot_create_children() {
             "worker",
             "executor",
             "write done",
-            "test -f result.txt",
+            &check_file("result.txt"),
         )]),
         edit("result.txt", "done"),
         done(),
@@ -721,7 +736,7 @@ async fn workers_cannot_create_children() {
         "forbidden",
         "executor",
         "work",
-        "true",
+        SUCCESS_COMMAND,
     )])]);
     let (runner, store) = setup(
         &work,
@@ -733,7 +748,7 @@ async fn workers_cannot_create_children() {
     )
     .await;
     let report = runner
-        .run("write done".into(), dod(&["test -f result.txt"]))
+        .run("write done".into(), dod(&[&check_file("result.txt")]))
         .await
         .unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
@@ -762,7 +777,7 @@ async fn autonomous_memory_retains_real_checks_and_runs_after_task() {
     let memory = polaris_runtime::memory::MemoryService::new(store.clone(), db.path().into());
     let result = runner
         .with_memory(memory.clone())
-        .run("write done".into(), dod(&["test -f result.txt"]))
+        .run("write done".into(), dod(&[&check_file("result.txt")]))
         .await
         .unwrap();
     let evidence = store.memory_task_evidence(result.task_id).await.unwrap();
@@ -814,7 +829,7 @@ async fn user_guidance_arriving_during_acceptance_is_applied_before_delivery() {
     )
     .await;
     let id = runner
-        .prepare("write result".into(), dod(&["test -f result.txt"]))
+        .prepare("write result".into(), dod(&[&check_file("result.txt")]))
         .await
         .unwrap();
     let assistant = store.agents(id).await.unwrap()[0].id;
@@ -862,10 +877,27 @@ async fn user_guidance_arriving_during_acceptance_is_applied_before_delivery() {
 async fn assistant_handles_messages_received_during_a_command_in_its_execution() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
+    let wait_for_resume = if cfg!(windows) {
+        std::fs::write(
+            work.path().join("wait-for-resume.cmd"),
+            concat!(
+                "@echo off\r\n",
+                "type nul > started\r\n",
+                ":wait\r\n",
+                "if exist resume exit /b 0\r\n",
+                "ping -n 2 127.0.0.1 > nul\r\n",
+                "goto wait\r\n",
+            ),
+        )
+        .unwrap();
+        "wait-for-resume.cmd"
+    } else {
+        "touch started; while [ ! -f resume ]; do sleep 0.05; done"
+    };
     let root = Script::new(vec![
         json!({
             "step": "run",
-            "command": "touch started; while [ ! -f resume ]; do sleep 0.05; done",
+            "command": wait_for_resume,
             "intent": "wait until the test releases the command"
         }),
         done(),

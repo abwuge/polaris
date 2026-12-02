@@ -362,8 +362,10 @@ impl MemoryService {
                     for row in rows {
                         let bytes: Vec<u8> = row.get("vector");
                         let stored: Vec<f32> = bytes
-                            .chunks_exact(4)
-                            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|bytes| f32::from_le_bytes(*bytes))
                             .collect();
                         if let Some(sim) = vectors
                             .iter()

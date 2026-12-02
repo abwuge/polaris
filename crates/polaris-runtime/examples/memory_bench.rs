@@ -216,8 +216,10 @@ async fn main() -> anyhow::Result<()> {
             for r in rows {
                 let b: Vec<u8> = r.get("vector");
                 let vec: Vec<f32> = b
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| f32::from_le_bytes(*bytes))
                     .collect();
                 best = best.max(cosine(&query[0], &vec).unwrap());
             }

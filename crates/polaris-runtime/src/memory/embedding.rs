@@ -10,6 +10,7 @@ use std::{
 };
 
 type Encoded = Vec<Vec<f32>>;
+type LocalPlugin = (Arc<Worker>, String);
 
 #[derive(Default)]
 struct State {
@@ -23,7 +24,7 @@ struct State {
 pub struct Embeddings {
     home: PathBuf,
     state: Arc<Mutex<State>>,
-    local: Arc<RwLock<Option<(Arc<Worker>, String)>>>,
+    local: Arc<RwLock<Option<LocalPlugin>>>,
     http: reqwest::Client,
 }
 
@@ -47,7 +48,7 @@ impl Embeddings {
         }
     }
 
-    pub fn set_local_plugin(&self, plugin: Option<(Arc<Worker>, String)>) {
+    pub fn set_local_plugin(&self, plugin: Option<LocalPlugin>) {
         *self.local.write().unwrap() = plugin;
         *self.state.lock().unwrap() = State::default();
     }

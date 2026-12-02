@@ -351,20 +351,20 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
     let client = executor_client(listener.local_addr().unwrap());
     let worker = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_hdr_async(
-            socket,
-            |request: &Request, mut response: Response| {
-                assert_eq!(request.uri().path(), "/v1/responses");
-                assert_eq!(request.headers()["authorization"], "Bearer fixture-key");
-                assert_eq!(request.headers()["session_id"], "test-scope");
-                response
-                    .headers_mut()
-                    .insert("x-codex-turn-state", "fixture-state".parse().unwrap());
-                Ok(response)
-            },
-        )
-        .await
-        .unwrap();
+        // Tungstenite defines the handshake callback error as a full HTTP response.
+        #[allow(clippy::result_large_err)]
+        let handshake = |request: &Request, mut response: Response| {
+            assert_eq!(request.uri().path(), "/v1/responses");
+            assert_eq!(request.headers()["authorization"], "Bearer fixture-key");
+            assert_eq!(request.headers()["session_id"], "test-scope");
+            response
+                .headers_mut()
+                .insert("x-codex-turn-state", "fixture-state".parse().unwrap());
+            Ok(response)
+        };
+        let mut ws = tokio_tungstenite::accept_hdr_async(socket, handshake)
+            .await
+            .unwrap();
         let first = ws_request(&mut ws).await;
         assert_eq!(first["type"], "response.create");
         assert_eq!(first["store"], false);
