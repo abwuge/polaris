@@ -1,8 +1,8 @@
 //! Acceptance checks and an evidence-based quality report.
 
 use crate::command;
-use crate::llm::{LlmClient, ModelId, TokenUsage};
-use crate::roles::{ask, RoleError, RoleResult};
+use crate::llm::{LlmClient, Message, ModelId, Role, TokenUsage};
+use crate::roles::{ask_messages, RoleError, RoleResult};
 use polaris_core::{DefinitionOfDone, TaskId};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
@@ -44,6 +44,10 @@ pub struct AcceptanceEvidence<'a> {
 pub struct QualityGate {
     client: Arc<dyn LlmClient>,
     model: ModelId,
+    cache_key: String,
+    history: Vec<Message>,
+    last_event: polaris_core::EventSeq,
+    last_tool_output: Vec<String>,
     memory: Option<Arc<crate::memory::MemoryService>>,
     chat: Option<(
         Arc<crate::Store>,
@@ -57,6 +61,10 @@ impl QualityGate {
         Self {
             client,
             model,
+            cache_key: format!("polaris:quality:{}", uuid::Uuid::new_v4()),
+            history: Vec::new(),
+            last_event: polaris_core::EventSeq::ZERO,
+            last_tool_output: Vec::new(),
             memory: None,
             chat: None,
         }
@@ -77,7 +85,7 @@ impl QualityGate {
         self
     }
     pub async fn evaluate(
-        &self,
+        &mut self,
         task_id: TaskId,
         workspace: &Path,
         evidence: AcceptanceEvidence<'_>,
@@ -150,14 +158,47 @@ impl QualityGate {
                 TokenUsage::default(),
             ));
         }
-        let (parsed, usage): (ParsedOutcome, _) = ask(
+        let new_events: Vec<_> = evidence
+            .events
+            .iter()
+            .filter(|event| event.seq > self.last_event)
+            .collect();
+        let overlap = (0..=self.last_tool_output.len().min(evidence.tool_output.len()))
+            .rev()
+            .find(|&count| self.last_tool_output[self.last_tool_output.len() - count..]
+                == evidence.tool_output[..count])
+            .unwrap_or(0);
+        let mut update = serde_json::json!({
+            "dod": dod,
+            "executor_summary": evidence.proposal,
+            "workspace_evidence": evidence.workspace_changes,
+            "new_execution_events": new_events,
+            "new_tool_output_excerpts": &evidence.tool_output[overlap..],
+            "check_results": check_results,
+        });
+        if self.history.is_empty() {
+            update["goal"] = evidence.goal.into();
+        }
+        self.history.push(Message {
+            role: Role::User,
+            content: update.to_string(),
+        });
+        let (parsed, usage): (ParsedOutcome, _) = ask_messages(
             self.client.as_ref(),
             &self.model,
             include_str!("../../../prompts/qa.md"),
-            serde_json::json!({"goal": evidence.goal, "dod": dod, "executor_summary": evidence.proposal,
-                "workspace_evidence": evidence.workspace_changes, "execution_events": evidence.events, "recent_tool_output_excerpts": evidence.tool_output, "check_results": check_results}),
+            Some(self.cache_key.clone()),
+            self.history.clone(),
         )
         .await?;
+        self.history.push(Message {
+            role: Role::Assistant,
+            content: serde_json::to_string(&parsed).expect("review outcome is serializable"),
+        });
+        if let Some(event) = evidence.events.last() {
+            self.last_event = event.seq;
+        }
+        self.last_tool_output = evidence.tool_output.to_vec();
         Ok((
             QaOutcome {
                 passed: parsed.passed,
@@ -175,7 +216,7 @@ impl QualityGate {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct ParsedOutcome {
     #[serde(default)]
     criteria: Vec<String>,
@@ -215,6 +256,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_reuses_its_prefix_and_appends_changed_evidence() {
+        #[derive(Default)]
+        struct Revisions(std::sync::Mutex<Vec<LlmRequest>>);
+
+        #[async_trait::async_trait]
+        impl LlmClient for Revisions {
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                self.0.lock().unwrap().push(request);
+                Ok(LlmResponse {
+                    text: r#"{"passed":false,"reason":"Verify the latest delta"}"#.into(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        let client = Arc::new(Revisions::default());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut gate = QualityGate::new(client.clone(), ModelId::new("review"));
+        let task = TaskId::new();
+        let dod = DefinitionOfDone { criteria: vec![], checks: vec![] };
+        for evidence in [vec![String::from("old")], vec!["old".into(), "new".into()]] {
+            gate.evaluate(task, workspace.path(), AcceptanceEvidence {
+                goal: "Fix layout",
+                dod: &dod,
+                proposal: evidence.last().unwrap(),
+                workspace_changes: None,
+                tool_output: &evidence,
+                events: &[],
+            }).await.unwrap();
+        }
+        let requests = client.0.lock().unwrap();
+        let next_input = requests[1].response_input();
+        assert!(next_input.starts_with(&requests[0].response_input()));
+        assert_eq!(requests[0].prompt_cache_key, requests[1].prompt_cache_key);
+        let update: serde_json::Value =
+            serde_json::from_str(&requests[1].messages.last().unwrap().content).unwrap();
+        assert_eq!(update["new_tool_output_excerpts"], serde_json::json!(["new"]));
+        assert!(update.get("goal").is_none());
+    }
+
+    #[tokio::test]
     async fn acceptance_runs_only_explicit_checks() {
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -222,7 +304,7 @@ mod tests {
             r#"{"packageManager":"pnpm@10.0.0","scripts":{"test":"vitest run"}}"#,
         )
         .unwrap();
-        let gate = QualityGate::new(Arc::new(Review), ModelId::new("review"));
+        let mut gate = QualityGate::new(Arc::new(Review), ModelId::new("review"));
         for exit_code in [1, 0] {
             let explicit = DefinitionOfDone {
                 criteria: vec![],

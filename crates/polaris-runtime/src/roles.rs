@@ -2,7 +2,7 @@
 
 use serde::de::DeserializeOwned;
 
-use crate::llm::{LlmClient, LlmRequest, LlmResponse, Message, ModelId, Role, TokenUsage};
+use crate::llm::{LlmClient, LlmRequest, LlmResponse, Message, ModelId, TokenUsage};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
@@ -21,25 +21,6 @@ impl RoleError {
 }
 
 pub type RoleResult<T> = Result<(T, TokenUsage), RoleError>;
-
-pub(crate) async fn ask<T: DeserializeOwned>(
-    client: &dyn LlmClient,
-    model: &ModelId,
-    system: &str,
-    payload: serde_json::Value,
-) -> RoleResult<T> {
-    ask_messages(
-        client,
-        model,
-        system,
-        None,
-        vec![Message {
-            role: Role::User,
-            content: payload.to_string(),
-        }],
-    )
-    .await
-}
 
 pub(crate) async fn ask_messages<T: DeserializeOwned>(
     client: &dyn LlmClient,

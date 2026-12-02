@@ -77,6 +77,7 @@ impl RunContext {
         let mut repair_commands = HashSet::new();
         let mut ran_new_repair = false;
         let mut rejected: Option<RejectedDelivery> = None;
+        let mut reviewer = None;
         loop {
             self.check_budget().await?;
             self.process_chat().await?;
@@ -206,15 +207,19 @@ impl RunContext {
                     }
                     let quality = self.quality_node().await?;
                     let binding = self.binding(quality.role).await?;
-                    let mut qa = QualityGate::new(
-                        self.runner
-                            .scoped_client(self.task, &quality, binding.client),
-                        binding.model.clone(),
-                    )
-                    .with_chat(self.runner.store.clone(), quality.id, node.id);
-                    if let Some(memory) = &self.runner.memory {
-                        qa = qa.with_memory(memory.clone());
-                    }
+                    let qa = reviewer.get_or_insert_with(|| {
+                        let client = binding.client.execution_session()
+                            .unwrap_or_else(|| binding.client.clone());
+                        let mut qa = QualityGate::new(
+                            self.runner.scoped_client(self.task, &quality, client),
+                            binding.model.clone(),
+                        )
+                        .with_chat(self.runner.store.clone(), quality.id, node.id);
+                        if let Some(memory) = &self.runner.memory {
+                            qa = qa.with_memory(memory.clone());
+                        }
+                        qa
+                    });
                     let mut execution_events: Vec<_> = self
                         .runner
                         .store
