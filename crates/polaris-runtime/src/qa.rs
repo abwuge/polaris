@@ -5,7 +5,7 @@ use crate::llm::{LlmClient, Message, ModelId, Role, TokenUsage};
 use crate::roles::{ask_messages, RoleError, RoleResult};
 use polaris_core::{AgentId, DefinitionOfDone, EventSeq, TaskId};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc};
 use tokio::sync::Mutex;
 
 const REVIEW_HISTORY_BYTES: usize = 384_000;
@@ -61,6 +61,7 @@ struct ReviewHistory {
     subject: Option<AgentId>,
     last_event: Option<EventSeq>,
     last_tool_output: Vec<String>,
+    evidence_ids: HashSet<String>,
 }
 
 impl QualityGate {
@@ -164,7 +165,26 @@ impl QualityGate {
         }
         // Checks can run concurrently. Only model requests share the review timeline.
         let mut history = self.history.lock().await;
-        if history.bytes >= REVIEW_HISTORY_BYTES {
+        let checks: Vec<_> = check_results.iter().map(|check| {
+            let mut value = serde_json::to_value(check).expect("check result is serializable");
+            let payload = value.to_string();
+            let id = format!("check:{}", crate::memory::hash(&payload));
+            value["evidence_id"] = id.clone().into();
+            (id, value, payload.len())
+        }).collect();
+        let outputs: Vec<_> = evidence.tool_output.iter().map(|output| {
+            let id = format!("output:{}", crate::memory::hash(output));
+            (id.clone(), serde_json::json!({"evidence_id": id, "excerpt": output}), output.len())
+        }).collect();
+        let repeated_bytes: usize = checks.iter().chain(&outputs)
+            .filter(|(id, _, _)| history.evidence_ids.contains(id))
+            .map(|(_, _, bytes)| bytes)
+            .sum();
+        // Start a new timeline when another subject seldom uses the previous evidence.
+        // Reusing a large transcript still has a cached-input cost.
+        if history.bytes >= REVIEW_HISTORY_BYTES
+            || (history.subject != evidence.subject && repeated_bytes.saturating_mul(4) < history.bytes)
+        {
             *history = ReviewHistory::default();
         }
         let new_subject = history.messages.is_empty() || history.subject != evidence.subject;
@@ -180,6 +200,13 @@ impl QualityGate {
             .find(|&count| previous_output[previous_output.len() - count..]
                 == evidence.tool_output[..count])
             .unwrap_or(0);
+        let encode = |(id, value, _): &(String, serde_json::Value, usize)| {
+            if history.evidence_ids.contains(id) {
+                serde_json::json!({"evidence_id": id})
+            } else {
+                value.clone()
+            }
+        };
         let mut update = serde_json::json!({
             "review_subject": evidence.subject,
             "new_review_subject": new_subject,
@@ -187,8 +214,8 @@ impl QualityGate {
             "executor_summary": evidence.proposal,
             "workspace_evidence": evidence.workspace_changes,
             "new_execution_events": new_events,
-            "new_tool_output_excerpts": &evidence.tool_output[overlap..],
-            "check_results": check_results,
+            "new_tool_output_excerpts": outputs[overlap..].iter().map(encode).collect::<Vec<_>>(),
+            "check_results": checks.iter().map(encode).collect::<Vec<_>>(),
         });
         if new_subject {
             update["goal"] = evidence.goal.into();
@@ -216,6 +243,7 @@ impl QualityGate {
         history.subject = evidence.subject;
         history.last_event = evidence.events.last().map(|event| event.seq).or(last_event);
         history.last_tool_output = evidence.tool_output.to_vec();
+        history.evidence_ids.extend(checks.into_iter().chain(outputs).map(|(id, _, _)| id));
         Ok((
             QaOutcome {
                 passed: parsed.passed,
@@ -295,10 +323,11 @@ mod tests {
         let dod = DefinitionOfDone { criteria: vec![], checks: vec![] };
         let first = AgentId::new();
         let second = AgentId::new();
+        let shared = "common check output and observations. ".repeat(120);
         for (subject, goal, evidence) in [
-            (first, "Fix layout", vec![String::from("old")]),
-            (first, "Fix layout", vec!["old".into(), "new".into()]),
-            (second, "Verify integration", vec!["new".into(), "integrated".into()]),
+            (first, "Fix layout", vec![shared.clone()]),
+            (first, "Fix layout", vec![shared.clone(), "new".into()]),
+            (second, "Verify integration", vec![shared, "integrated".into()]),
         ] {
             gate.evaluate(task, workspace.path(), AcceptanceEvidence {
                 subject: Some(subject),
@@ -316,7 +345,8 @@ mod tests {
         assert_eq!(requests[0].prompt_cache_key, requests[1].prompt_cache_key);
         let update: serde_json::Value =
             serde_json::from_str(&requests[1].messages.last().unwrap().content).unwrap();
-        assert_eq!(update["new_tool_output_excerpts"], serde_json::json!(["new"]));
+        assert_eq!(update["new_tool_output_excerpts"][0]["excerpt"], "new");
+        assert_eq!(update["new_tool_output_excerpts"].as_array().unwrap().len(), 1);
         assert!(update.get("goal").is_none());
 
         assert!(requests[2].response_input().starts_with(&next_input));
@@ -324,7 +354,13 @@ mod tests {
             serde_json::from_str(&requests[2].messages.last().unwrap().content).unwrap();
         assert_eq!(independent["new_review_subject"], true);
         assert_eq!(independent["goal"], "Verify integration");
-        assert_eq!(independent["new_tool_output_excerpts"], serde_json::json!(["new", "integrated"]));
+        let original: serde_json::Value =
+            serde_json::from_str(&requests[0].messages[0].content).unwrap();
+        assert_eq!(
+            independent["new_tool_output_excerpts"][0],
+            serde_json::json!({"evidence_id": original["new_tool_output_excerpts"][0]["evidence_id"]})
+        );
+        assert_eq!(independent["new_tool_output_excerpts"][1]["excerpt"], "integrated");
     }
 
     #[tokio::test]

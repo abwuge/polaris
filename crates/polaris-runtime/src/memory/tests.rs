@@ -117,7 +117,7 @@ struct DefaultReflection;
 impl LlmClient for DefaultReflection {
     async fn complete(&self, request: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
         assert!(request.max_tokens.is_none());
-        assert!(request.messages[0].content.contains("长证据尾部"));
+        assert!(request.messages[1].content.contains("长证据尾部"));
         Ok(LlmResponse {
             text: r#"{"changes":[]}"#.into(),
             usage: TokenUsage {
@@ -150,13 +150,21 @@ async fn reflection_defaults_have_no_fabricated_token_limits_or_character_trunca
     );
 }
 #[tokio::test]
-async fn reflection_reads_only_unprocessed_evidence_and_reports_usage() {
+async fn reflection_reuses_evidence_until_the_memory_snapshot_changes() {
     let (workspace, m, task) = setup().await;
-    #[derive(Default)]
-    struct ReflectionCapture(Mutex<Vec<LlmRequest>>);
+    #[derive(Clone, Default)]
+    struct ReflectionCapture(Arc<Mutex<Vec<LlmRequest>>>);
 
     #[async_trait::async_trait]
     impl LlmClient for ReflectionCapture {
+        fn execution_identity(&self) -> Option<u64> {
+            Some(1)
+        }
+
+        fn execution_session(&self) -> Option<Arc<dyn LlmClient>> {
+            Some(Arc::new(self.clone()))
+        }
+
         async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
             self.0.lock().unwrap().push(request);
             Ok(LlmResponse {
@@ -187,11 +195,27 @@ async fn reflection_reads_only_unprocessed_evidence_and_reports_usage() {
     assert_eq!(job.output_tokens, Some(10));
     assert_eq!(job.cached_input_tokens, Some(0));
     assert_eq!(job.unconfirmed_tokens, 0);
+    let mut edited = existing.clone();
+    edited.content = "The user replaced the original record.".into();
+    m.store.memory_commit(edited, existing.version, "user", "fixture replacement").await.unwrap();
+    m.store.memory_evidence(task, "tool_observation", "observation after edit").await.unwrap();
+    m.store.memory_enqueue(task).await.unwrap();
+    assert!(m.process_next_job(Some((client.clone(), ModelId::from("mock")))).await.unwrap());
+
     let captured = client.0.lock().unwrap();
-    let first: serde_json::Value = serde_json::from_str(&captured[0].messages[0].content).unwrap();
-    let second: serde_json::Value = serde_json::from_str(&captured[1].messages[0].content).unwrap();
+    let first_input = captured[0].response_input();
+    let second_input = captured[1].response_input();
+    assert_eq!(captured[0].prompt_cache_key, captured[1].prompt_cache_key);
+    assert!(captured[0].prompt_cache_key.is_some());
+    assert!(second_input.starts_with(&first_input));
+    assert_eq!(captured[2].messages.len(), 2);
+    assert!(!captured[2].messages[0].content.contains(&existing.content));
+    assert!(!captured[2].messages[1].content.contains("first observation"));
+    let common: serde_json::Value = serde_json::from_str(&captured[0].messages[0].content).unwrap();
+    let first: serde_json::Value = serde_json::from_str(&captured[0].messages[1].content).unwrap();
+    let second: serde_json::Value = serde_json::from_str(&captured[1].messages.last().unwrap().content).unwrap();
     assert_eq!(first["evidence"][0]["content"], "first observation");
-    assert_eq!(first["existing"][0]["content"], existing.content);
+    assert_eq!(common["existing"][0]["content"], existing.content);
     assert_eq!(second["evidence"].as_array().unwrap().len(), 1);
     assert_eq!(second["evidence"][0]["content"], "follow-up observation");
 }
@@ -378,7 +402,7 @@ struct Reflect;
 #[async_trait::async_trait]
 impl LlmClient for Reflect {
     async fn complete(&self, req: LlmRequest) -> Result<LlmResponse, LlmError> {
-        let data: serde_json::Value = serde_json::from_str(&req.messages[0].content).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&req.messages[1].content).unwrap();
         let source = data["evidence"]
             .as_array()
             .unwrap()

@@ -4,7 +4,7 @@ use super::{
     MemoryService,
 };
 use crate::{
-    llm::{LlmClient, ModelId},
+    llm::{LlmClient, LlmRequest, Message, ModelId, Role},
     store::{Result, StoreError},
 };
 use chrono::Utc;
@@ -414,9 +414,21 @@ impl MemoryService {
                 (role.client, role.model)
             }
         };
-        let user = serde_json::to_string(&entries)?;
+        let (client, model) = model;
+        let request = LlmRequest {
+            context_items: vec![],
+            prompt_cache_key: None,
+            model,
+            system: Some(PROMPT.into()),
+            messages: vec![Message {
+                role: Role::User,
+                content: serde_json::to_string(&entries)?,
+            }],
+            temperature: None,
+            max_tokens: Some(OUTPUT_CAP),
+        };
         let (answer, _) = self
-            .memory_completion(None, settings, model, PROMPT, user, Some(OUTPUT_CAP))
+            .memory_completion(None, settings, client, request)
             .await?;
         let decision: Decision = serde_json::from_str(json_response(&answer))?;
         let find = |id: &str| {

@@ -61,6 +61,7 @@ pub struct MemoryService {
     pub store: Arc<Store>,
     pub embeddings: Embeddings,
     models: Arc<crate::llm::models::Models>,
+    reflection_session: Arc<tokio::sync::Mutex<Option<reflection::ReflectionSession>>>,
 }
 impl MemoryService {
     pub fn new(store: Arc<Store>, home: PathBuf) -> Arc<Self> {
@@ -68,6 +69,7 @@ impl MemoryService {
             models: Arc::new(crate::llm::models::Models::new(store.clone(), Vec::new())),
             store,
             embeddings: Embeddings::new(home),
+            reflection_session: Default::default(),
         })
     }
     pub fn with_models(mut self: Arc<Self>, models: Arc<crate::llm::models::Models>) -> Arc<Self> {
