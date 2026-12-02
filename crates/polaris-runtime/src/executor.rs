@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{self, ExecOutput};
 use crate::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role, TokenUsage};
+use crate::memory::{LiveReflection, MemoryProposal, LIVE_REFLECTION_OBSERVATIONS};
 
 const EXECUTOR_SYSTEM: &str = include_str!("../../../prompts/executor.md");
 
@@ -82,6 +83,7 @@ pub struct Executor {
     /// History of (step, observation) pairs given back to the LLM.
     history: Vec<HistoryEntry>,
     between_steps: Vec<(usize, Message)>,
+    reflected_through_step: usize,
     /// Latest correction / reminder injected from the Supervisor.
     pending_intervention: Option<String>,
     goal_text: String,
@@ -103,6 +105,7 @@ struct HistoryEntry {
     observation: String,
     truncated: bool,
     delegation_announced: bool,
+    evidence_id: Option<String>,
 }
 
 impl HistoryEntry {
@@ -135,6 +138,7 @@ impl Executor {
             baseline: None,
             history: Vec::new(),
             between_steps: Vec::new(),
+            reflected_through_step: 0,
             pending_intervention: None,
             goal_text,
             followup: None,
@@ -352,6 +356,13 @@ impl Executor {
     /// - `None` — no work to do (e.g. Done was reached on a previous step
     ///   and the caller hasn't picked it up yet)
     pub async fn step(&mut self) -> Result<String> {
+        self.step_with_reflection(None).await.map(|(line, _)| line)
+    }
+
+    pub(crate) async fn step_with_reflection(
+        &mut self,
+        reflection: Option<&LiveReflection>,
+    ) -> Result<(String, Option<Vec<MemoryProposal>>)> {
         let mut compacted_this_step = false;
         if self.context.enabled
             && self.context.trigger_bytes.is_some_and(|threshold| {
@@ -365,8 +376,12 @@ impl Executor {
                 "## Supervisor intervention (act on this NOW)\n{intervention}"
             ));
         }
+        let reflection = reflection.filter(|checkpoint| checkpoint.follows(self.archived_steps));
+        if let Some(checkpoint) = reflection {
+            self.append_context(checkpoint.instruction());
+        }
         let mut retried_format = false;
-        let step = loop {
+        let (step, changes) = loop {
             let response = loop {
                 let messages = self.build_messages();
                 match self.client.complete(self.request(messages)).await {
@@ -385,7 +400,12 @@ impl Executor {
             };
             self.pending_usage.add(response.usage);
             match parse_step(&response.text) {
-                Ok(step) => break step,
+                Ok(step) => {
+                    let changes = reflection
+                        .filter(|checkpoint| checkpoint.follows(self.archived_steps))
+                        .and_then(|checkpoint| checkpoint.result(&response.text));
+                    break (step, changes);
+                }
                 Err(error) if !retried_format => {
                     retried_format = true;
                     self.append_context(format!(
@@ -405,8 +425,9 @@ impl Executor {
             observation,
             truncated,
             delegation_announced: false,
+            evidence_id: None,
         });
-        Ok(telemetry_line)
+        Ok((telemetry_line, changes))
     }
 
     fn request(&self, messages: Vec<Message>) -> LlmRequest {
@@ -477,6 +498,29 @@ impl Executor {
         Some((kind, content))
     }
 
+    pub(crate) fn set_latest_evidence_id(&mut self, id: String) {
+        if let Some(entry) = self.history.last_mut() {
+            entry.evidence_id = Some(id);
+        }
+    }
+
+    pub(crate) fn reflection_observations(&mut self) -> Option<Vec<(usize, String)>> {
+        let mut seen = std::collections::HashSet::new();
+        let observations: Vec<_> = self.history.iter().enumerate()
+            .filter_map(|(index, entry)| {
+                let step = self.archived_steps + index + 1;
+                let id = entry.evidence_id.as_ref()?;
+                (step > self.reflected_through_step && seen.insert(id)).then(|| (step, id.clone()))
+            })
+            .take(LIVE_REFLECTION_OBSERVATIONS)
+            .collect();
+        if observations.len() < LIVE_REFLECTION_OBSERVATIONS {
+            return None;
+        }
+        self.reflected_through_step = observations.last().unwrap().0;
+        Some(observations)
+    }
+
     pub fn latest_evidence(&self) -> Option<(String, bool)> {
         let h = self.history.last()?;
         if !matches!(
@@ -486,7 +530,10 @@ impl Executor {
             return None;
         }
         Some((
-            serde_json::json!({"step": h.step, "observation": h.observation}).to_string(),
+            serde_json::json!({
+                "step": serde_json::from_str::<serde_json::Value>(&h.action_json()).unwrap_or_default(),
+                "observation": h.observation,
+            }).to_string(),
             h.truncated,
         ))
     }
@@ -961,6 +1008,7 @@ mod tests {
                 observation: format!("{}末尾关键证据{i}", "结果".repeat(1000)),
                 truncated: false,
                 delegation_announced: false,
+            evidence_id: None,
             });
         }
         executor.inject_intervention("保留用户补充".into());
@@ -1091,6 +1139,7 @@ mod tests {
             observation: "子任务冲突：工作副本：/tmp/polaris-worker-x".into(),
             truncated: false,
             delegation_announced: false,
+            evidence_id: None,
         };
         ex.step().await.unwrap();
         let compactions = remote.compactions.lock().unwrap();

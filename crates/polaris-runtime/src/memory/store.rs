@@ -24,6 +24,8 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_jobs(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', tokens_used INTEGER NOT NULL DEFAULT 0, next_run INTEGER NOT NULL DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS memory_reflection_progress(task_id TEXT PRIMARY KEY, through_row INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_reflection_requests(seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL, reserved_tokens INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER)",
+            "CREATE TABLE IF NOT EXISTS memory_live_reflections(job_id TEXT PRIMARY KEY REFERENCES memory_jobs(id) ON DELETE CASCADE, body TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS memory_reflection_consumed(source_id TEXT PRIMARY KEY, task_id TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS memory_reflection_requests_job ON memory_reflection_requests(job_id)",
             "CREATE TABLE IF NOT EXISTS memory_dream(id INTEGER PRIMARY KEY CHECK(id=1),status TEXT NOT NULL,attempts INTEGER NOT NULL,message TEXT NOT NULL,tokens_used INTEGER NOT NULL,next_run INTEGER NOT NULL,anchor_id TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_dream_clusters(signature TEXT PRIMARY KEY,checked_at INTEGER NOT NULL)",
@@ -491,6 +493,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT rowid,body FROM memory_evidence WHERE task_id=?
              AND rowid>COALESCE((SELECT through_row FROM memory_reflection_progress WHERE task_id=?),0)
+             AND NOT EXISTS(SELECT 1 FROM memory_reflection_consumed c WHERE c.source_id=memory_evidence.id)
              ORDER BY rowid LIMIT ?",
         )
         .bind(task.to_string())
@@ -512,7 +515,9 @@ impl Store {
             "INSERT OR IGNORE INTO memory_jobs(id,task_id,status)
              SELECT e.task_id||':'||MAX(e.rowid),e.task_id,'pending'
              FROM memory_evidence e LEFT JOIN memory_reflection_progress p ON p.task_id=e.task_id
-             WHERE e.task_id=? AND e.rowid>COALESCE(p.through_row,0) GROUP BY e.task_id",
+             WHERE e.task_id=? AND e.rowid>COALESCE(p.through_row,0)
+             AND NOT EXISTS(SELECT 1 FROM memory_reflection_consumed c WHERE c.source_id=e.id)
+             GROUP BY e.task_id",
         )
         .bind(task)
         .execute(&self.pool)

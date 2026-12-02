@@ -118,6 +118,90 @@ async fn assistant_followup_extends_the_previous_request() {
     assert!(calls[1].messages.iter().any(|item| item.content.contains("Explain the next change")));
 }
 
+#[tokio::test]
+async fn live_reflection_reuses_execution_prefix_and_applies_during_work() {
+    struct LiveModel {
+        calls: Mutex<Vec<LlmRequest>>,
+        queued: Notify,
+        finish: Notify,
+    }
+
+    #[async_trait]
+    impl LlmClient for LiveModel {
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            let index = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(request.clone());
+                calls.len() - 1
+            };
+            let output = match index {
+                0..=7 => json!({"step":"read","file":format!("observation-{index}"),"intent":"verify fixture"}),
+                8 => {
+                    let instruction = &request.messages.last().unwrap().content;
+                    let checkpoint = instruction.split_whitespace().nth(2).unwrap().trim_end_matches('.');
+                    let sources: Value = serde_json::from_str(
+                        instruction.rsplit_once("Observations: ").unwrap().1,
+                    ).unwrap();
+                    assert_eq!(sources.as_array().unwrap().len(), 8);
+                    assert!(!instruction.contains("fixture evidence"));
+                    json!({"step":"report","current_action":"working","completed":[],"self_assessment":"continue",
+                        "memory_reflection":{"checkpoint":checkpoint,"changes":[{
+                            "action":"create","title":"Fixture evidence has limits","content":"Check the fixture files before claiming a result.",
+                            "confidence":0.95,"source_ids":[sources[0]["source_id"]],"reason":"verified tool observation"
+                        }]}})
+                }
+                9 => {
+                    self.queued.notify_one();
+                    self.finish.notified().await;
+                    done()
+                }
+                _ => panic!("reflection unexpectedly required another execution call"),
+            };
+            Ok(response(output))
+        }
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    for index in 0..8 {
+        std::fs::write(workspace.path().join(format!("observation-{index}")),
+            format!("fixture evidence {index}")).unwrap();
+    }
+    let client = Arc::new(LiveModel {
+        calls: Mutex::new(vec![]),
+        queued: Notify::new(),
+        finish: Notify::new(),
+    });
+    let (runner, store) = setup(&workspace, &db, client.clone(), client.clone(),
+        client.clone(), Arc::new(Quality)).await;
+    let mut settings = store.load_app_settings().await.unwrap();
+    settings.memory.enabled = true;
+    settings.memory.embedding.backend = "disabled".into();
+    store.save_app_settings(&settings).await.unwrap();
+    let memory = polaris_runtime::memory::MemoryService::new(store.clone(), db.path().into());
+    let runner = runner.with_memory(memory.clone());
+    let task = runner.prepare("Inspect the fixture".into(), DefinitionOfDone {
+        criteria: vec![],
+        checks: vec![],
+    }).await.unwrap();
+    let running = tokio::spawn(async move { runner.run_prepared(task).await });
+    tokio::time::timeout(Duration::from_secs(5), client.queued.notified()).await.unwrap();
+    assert_eq!(store.get_task(task).await.unwrap().0.status, TaskStatus::Running);
+    assert!(memory.process_next_job(None).await.unwrap());
+    let snapshot = memory.snapshot(None, None).await.unwrap();
+    assert!(snapshot.records.iter().any(|item| item.title == "Fixture evidence has limits"));
+    assert_eq!(snapshot.jobs[0].status, "completed");
+    assert_eq!(snapshot.jobs[0].message, "已随执行步骤反思");
+    assert_eq!(snapshot.jobs[0].tokens_used, 0);
+    client.finish.notify_one();
+    assert_eq!(running.await.unwrap().unwrap().status, TaskStatus::Succeeded);
+
+    let requests = client.calls.lock().unwrap();
+    assert_eq!(requests.len(), 10);
+    assert!(requests[8].response_input().starts_with(&requests[7].response_input()));
+    assert!(requests[9].response_input().starts_with(&requests[8].response_input()));
+}
+
 struct Quality;
 #[async_trait]
 impl LlmClient for Quality {

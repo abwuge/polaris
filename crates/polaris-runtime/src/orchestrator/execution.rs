@@ -102,11 +102,27 @@ impl RunContext {
                 TokenUsage::default(),
             )
             .await?;
-            let result = self.wait(async { Ok(executor.step().await) }).await?;
+            let reflection = match &self.runner.memory {
+                Some(memory) => {
+                    if let Some(observations) = executor.reflection_observations() {
+                        memory.prepare_live_reflection(self.task, node, observations).await
+                            .unwrap_or_else(|error| {
+                                tracing::warn!(%error, "could not prepare live reflection");
+                                None
+                            })
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            let result = self
+                .wait(async { Ok(executor.step_with_reflection(reflection.as_ref()).await) })
+                .await?;
             let tokens = executor.take_usage();
             self.charge(tokens, 0).await?;
-            let line = match result {
-                Ok(line) => line,
+            let (line, changes) = match result {
+                Ok(step) => step,
                 Err(error) => {
                     let message = crate::memory::scrub(&error.to_string());
                     self.role_event(node, &binding.model, RoleStatus::Failed, message, tokens)
@@ -125,10 +141,17 @@ impl RunContext {
             .await?;
             if self.memory_enabled().await {
                 if let Some((text, truncated)) = executor.latest_evidence() {
-                    self.runner
-                        .store
+                    let evidence = self.runner.store
                         .memory_evidence_bounded(self.task, "tool_observation", &text, truncated)
                         .await?;
+                    executor.set_latest_evidence_id(evidence.id);
+                }
+                if let (Some(memory), Some(checkpoint), Some(changes)) =
+                    (&self.runner.memory, reflection, changes)
+                {
+                    if let Err(error) = memory.queue_live_reflection(self.task, checkpoint, changes).await {
+                        tracing::warn!(%error, "could not queue live reflection");
+                    }
                 }
             }
             let mut completion = None;

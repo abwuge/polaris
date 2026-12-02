@@ -137,8 +137,17 @@ impl MemoryService {
         // Recover transient failures automatically, with hourly backoff and a daily budget.
         sqlx::query("UPDATE memory_jobs SET status='pending',attempts=0 WHERE status='failed' AND next_run<=?").bind(Utc::now().timestamp()).execute(&self.store.pool).await?;
         let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row=sqlx::query("SELECT id,task_id,attempts FROM memory_jobs WHERE status='pending' AND next_run<=? ORDER BY rowid LIMIT 1")
-            .bind(Utc::now().timestamp()).fetch_optional(&mut *tx).await?;
+        let row = sqlx::query(
+            "SELECT j.id,j.task_id,j.attempts,l.body AS live_result
+             FROM memory_jobs j LEFT JOIN memory_live_reflections l ON l.job_id=j.id
+             WHERE j.status='pending' AND j.next_run<=?
+             AND NOT EXISTS(SELECT 1 FROM memory_jobs running
+                            WHERE running.task_id=j.task_id AND running.status='running')
+             ORDER BY j.rowid LIMIT 1",
+        )
+        .bind(Utc::now().timestamp())
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(row) = row else { return Ok(false) };
         let id: String = row.get("id");
         let task_id = TaskId(
@@ -151,6 +160,25 @@ impl MemoryService {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        if let Some(body) = row.get::<Option<String>, _>("live_result") {
+            let result = match serde_json::from_str(&body) {
+                Ok(result) => self.apply_live_reflection(task_id, result).await,
+                Err(error) => Err(error.into()),
+            };
+            let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query("DELETE FROM memory_live_reflections WHERE job_id=?")
+                .bind(&id).execute(&mut *tx).await?;
+            if result.is_ok() {
+                sqlx::query(
+                    "UPDATE memory_jobs SET status='completed',message='已随执行步骤反思' WHERE id=?",
+                )
+                .bind(&id).execute(&mut *tx).await?;
+                tx.commit().await?;
+                return Ok(true);
+            }
+            tx.commit().await?;
+            // The observations remain eligible for the normal bounded queue.
+        }
         let result = self.reflect(&id, task_id, &settings.memory, client).await;
         match result {
             Ok(more) => {

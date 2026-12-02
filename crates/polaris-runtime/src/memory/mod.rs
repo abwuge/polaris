@@ -2,6 +2,7 @@
 mod dreaming;
 pub mod embedding;
 mod reflection;
+mod live_reflection;
 mod store;
 use crate::{
     llm::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role},
@@ -11,6 +12,7 @@ use chrono::Utc;
 use embedding::{cosine, Embeddings};
 use polaris_core::*;
 pub use reflection::MemoryProposal;
+pub(crate) use live_reflection::{LiveReflection, LIVE_REFLECTION_OBSERVATIONS};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -744,15 +746,26 @@ impl LlmClient for MemoryClient {
             .embedding_tokens
             .saturating_add(embedding_tokens);
         if self.service.enabled_for(self.task_id).await {
-            let _ = self
-                .service
-                .store
-                .memory_evidence(
+            // The executor persists actual observations separately. Avoid retaining its
+            // redundant action JSON and the auxiliary reflection output as new evidence.
+            let structured = serde_json::from_str::<Value>(
+                reflection::json_response(&response.text),
+            ).ok();
+            let step = structured.as_ref().and_then(|value| value["step"].as_str());
+            if !matches!(step, Some("read" | "edit" | "run")) {
+                let text = match structured {
+                    Some(Value::Object(mut fields)) if fields.contains_key("memory_reflection") => {
+                        fields.remove("memory_reflection");
+                        Value::Object(fields).to_string()
+                    }
+                    _ => response.text.clone(),
+                };
+                let _ = self.service.store.memory_evidence(
                     self.task_id,
                     "agent_statement",
-                    &format!("role={:?}\n{}", self.role, response.text),
-                )
-                .await;
+                    &format!("role={:?}\n{text}", self.role),
+                ).await;
+            }
         }
         Ok(response)
     }

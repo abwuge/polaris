@@ -893,7 +893,7 @@
                     {#if job.cached_input_tokens !== null}
                       <span class="muted tabular">缓存命中 {formatTokens(job.cached_input_tokens)}</span>
                     {/if}
-                  {:else if !job.unconfirmed_tokens}
+                  {:else if job.tokens_used && !job.unconfirmed_tokens}
                     <span class="muted tabular">{formatTokens(job.tokens_used)} tokens</span>
                   {/if}
                   {#if job.unconfirmed_tokens}
