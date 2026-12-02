@@ -46,9 +46,12 @@ impl RunContext {
             .as_ref()
             .filter(|_| node.parent_id.is_none());
         let goal = followup.map_or(&node.instruction, |(original, _)| original);
+        let client = binding
+            .client
+            .execution_session()
+            .unwrap_or_else(|| binding.client.clone());
         let mut executor = Executor::new(
-            self.runner
-                .scoped_client(self.task, node, binding.client.clone()),
+            self.runner.scoped_client(self.task, node, client),
             binding.model.clone(),
             workspace.clone(),
             goal.clone(),

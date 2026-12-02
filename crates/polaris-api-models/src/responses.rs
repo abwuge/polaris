@@ -8,17 +8,8 @@ pub async fn complete(
     token: Option<&str>,
     request: LlmRequest,
 ) -> Result<LlmResponse, LlmError> {
-    let input = request.response_input();
-    let mut body = json!({"model":request.model.0,"input":input,"store":false,"stream":true});
-    if let Some(cache_key) = request.prompt_cache_key {
-        body["prompt_cache_key"] = cache_key.into();
-    }
-    if let Some(max) = request.max_tokens {
-        body["max_output_tokens"] = max.into();
-    }
-    if let Some(temperature) = request.temperature {
-        body["temperature"] = temperature.into();
-    }
+    let mut body = parameters(&request);
+    body["input"] = request.response_input().into();
     let mut outbound = http
         .post(format!("{}/responses", endpoint.trim_end_matches('/')))
         .json(&body);
@@ -56,6 +47,20 @@ pub async fn complete(
     result.line("")?;
     result.finish()
 }
+pub(crate) fn parameters(request: &LlmRequest) -> Value {
+    let mut body = json!({"model":request.model.0,"store":false,"stream":true});
+    if let Some(cache_key) = &request.prompt_cache_key {
+        body["prompt_cache_key"] = cache_key.clone().into();
+    }
+    if let Some(max) = request.max_tokens {
+        body["max_output_tokens"] = max.into();
+    }
+    if let Some(temperature) = request.temperature {
+        body["temperature"] = temperature.into();
+    }
+    body
+}
+
 fn provider_error(error: reqwest::Error) -> LlmError {
     LlmError::Provider(error.without_url().to_string())
 }
@@ -77,7 +82,7 @@ fn response_error(error: &Value) -> LlmError {
     LlmError::Provider(subscription_error(error).unwrap_or_else(|| "模型响应失败，请重试".into()))
 }
 #[derive(Default)]
-struct ResponseStream {
+pub(crate) struct ResponseStream {
     data: String,
     text: String,
     usage: TokenUsage,
@@ -95,23 +100,7 @@ impl ResponseStream {
             }
             let event: Value =
                 serde_json::from_str(&data).map_err(|e| LlmError::Parse(e.to_string()))?;
-            match event["type"].as_str() {
-                Some("response.output_text.delta") => self.text.push_str(
-                    event["delta"]
-                        .as_str()
-                        .ok_or_else(|| LlmError::Parse("text delta 缺失".into()))?,
-                ),
-                Some("response.completed") => {
-                    self.completed = true;
-                    self.usage = super::responses_usage(&event["response"]["usage"]);
-                }
-                Some("response.failed") => return Err(response_error(&event["response"]["error"])),
-                Some("error") => return Err(response_error(&event)),
-                Some("response.incomplete") => {
-                    return Err(LlmError::Parse("模型生成未完成，请重试".into()))
-                }
-                _ => {}
-            }
+            self.event(&event)?;
         } else if let Some(data) = line.strip_prefix("data:") {
             if !self.data.is_empty() {
                 self.data.push('\n');
@@ -120,7 +109,28 @@ impl ResponseStream {
         }
         Ok(())
     }
-    fn finish(self) -> Result<LlmResponse, LlmError> {
+    pub(crate) fn event(&mut self, event: &Value) -> Result<(), LlmError> {
+        match event["type"].as_str() {
+            Some("response.output_text.delta") => self.text.push_str(
+                event["delta"]
+                    .as_str()
+                    .ok_or_else(|| LlmError::Parse("text delta 缺失".into()))?,
+            ),
+            Some("response.completed") => {
+                self.completed = true;
+                self.usage = super::responses_usage(&event["response"]["usage"]);
+            }
+            Some("response.failed") => return Err(response_error(&event["response"]["error"])),
+            Some("error") => return Err(response_error(event.get("error").unwrap_or(event))),
+            Some("response.incomplete") => {
+                return Err(LlmError::Parse("模型生成未完成，请重试".into()))
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<LlmResponse, LlmError> {
         if !self.completed {
             return Err(LlmError::Parse("模型响应流中断，请重试".into()));
         }

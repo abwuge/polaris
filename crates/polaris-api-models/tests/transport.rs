@@ -178,8 +178,8 @@ async fn exchange(
     socket: &mut tokio::net::TcpStream,
     path: &str,
     content_type: &str,
-    status: &str,
     body: &str,
+    keep_alive: bool,
 ) -> serde_json::Value {
     let mut request = Vec::new();
     let boundary;
@@ -210,9 +210,15 @@ async fn exchange(
         request.extend_from_slice(&bytes[..n]);
     }
     let value = serde_json::from_slice(&request[boundary..boundary + length]).unwrap();
-    let response = format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+    let connection = if keep_alive { "keep-alive" } else { "close" };
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n{body}",
+        body.len(),
+    );
     socket.write_all(response.as_bytes()).await.unwrap();
-    socket.shutdown().await.unwrap();
+    if !keep_alive {
+        socket.shutdown().await.unwrap();
+    }
     value
 }
 
@@ -233,11 +239,10 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
             &mut socket,
             "/v1/responses/compact",
             "application/json",
-            "200 OK",
             &body,
+            true,
         )
         .await;
-        let (mut socket, _) = listener.accept().await.unwrap();
         let body = format!(
             "data: {}\n\ndata: {}\n\n",
             json!({"type":"response.output_text.delta","delta":"continued"}),
@@ -247,36 +252,33 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
             &mut socket,
             "/v1/responses",
             "text/event-stream",
-            "200 OK",
             &body,
+            false,
         )
         .await;
         (compact, continuation)
     });
-    let client = GenaiClient::from_profile_with_key(
-        &ProviderProfile {
-            id: "test".into(),
-            name: "test".into(),
-            protocol: "openai".into(),
-            endpoint: format!("http://{address}/v1"),
-            default_model: "gpt-6-luna".into(),
-        },
-        "fixture-key".into(),
-    )
-    .unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let endpoint = format!("http://{address}/v1");
     let mut input = request();
     input.system = Some("trusted instructions".into());
     input.context_items = vec![
         json!({"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"}),
         json!({"type":"function_call_output","call_id":"call_1","output":"observed"}),
     ];
-    let compacted = client.compact(input).await.unwrap();
+    let compacted =
+        polaris_api_models::remote_compaction::compact(&http, &endpoint, "fixture-key", input)
+            .await
+            .unwrap();
     assert_eq!(compacted.output, expected.as_array().unwrap().clone());
     assert_eq!(compacted.usage.total(), 52);
     let mut next = request();
     next.system = Some("current trusted instructions".into());
     next.context_items = compacted.output;
-    let response = client.complete(next).await.unwrap();
+    let response =
+        polaris_api_models::responses::complete(&http, &endpoint, Some("fixture-key"), next)
+            .await
+            .unwrap();
     assert_eq!(response.text, "continued");
     let (compact, next) = worker.await.unwrap();
     assert_eq!(compact["instructions"], "trusted instructions");
@@ -286,4 +288,239 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
     assert_eq!(actual[0]["content"], "current trusted instructions");
     assert_eq!(&actual[1..4], expected.as_array().unwrap().as_slice());
     assert_eq!(actual[4]["content"], "Return JSON");
+}
+
+type TestSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+async fn ws_request(socket: &mut TestSocket) -> serde_json::Value {
+    use futures_util::StreamExt;
+
+    let message = socket.next().await.unwrap().unwrap();
+    serde_json::from_str(message.to_text().unwrap()).unwrap()
+}
+
+async fn ws_event(socket: &mut TestSocket, event: serde_json::Value) {
+    use futures_util::SinkExt;
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            event.to_string(),
+        ))
+        .await
+        .unwrap();
+}
+
+async fn ws_complete(socket: &mut TestSocket, id: &str) {
+    ws_event(
+        socket,
+        json!({"type":"response.output_text.delta","delta":"ok"}),
+    )
+    .await;
+    ws_event(
+        socket,
+        json!({
+            "type":"response.completed",
+            "response":{"id":id,"usage":{"input_tokens":20,"output_tokens":1,
+                "input_tokens_details":{"cached_tokens":12}}}
+        }),
+    )
+    .await;
+}
+
+fn executor_client(address: std::net::SocketAddr) -> std::sync::Arc<dyn LlmClient> {
+    GenaiClient::from_profile_with_key(
+        &ProviderProfile {
+            id: "test".into(),
+            name: "test".into(),
+            protocol: "openai".into(),
+            endpoint: format!("http://{address}/v1"),
+            default_model: "gpt-6-luna".into(),
+        },
+        "fixture-key".into(),
+    )
+    .unwrap()
+    .execution_session()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_eviction() {
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = executor_client(listener.local_addr().unwrap());
+    let worker = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_hdr_async(
+            socket,
+            |request: &Request, mut response: Response| {
+                assert_eq!(request.uri().path(), "/v1/responses");
+                assert_eq!(request.headers()["authorization"], "Bearer fixture-key");
+                assert_eq!(request.headers()["session_id"], "test-scope");
+                response
+                    .headers_mut()
+                    .insert("x-codex-turn-state", "fixture-state".parse().unwrap());
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap();
+        let first = ws_request(&mut ws).await;
+        assert_eq!(first["type"], "response.create");
+        assert_eq!(first["store"], false);
+        assert_eq!(
+            first["client_metadata"]["x-codex-turn-state"],
+            "fixture-state"
+        );
+        assert_eq!(
+            first["input"],
+            json!([{"role":"user","content":"Return JSON"}])
+        );
+        assert!(first.get("previous_response_id").is_none());
+        ws_complete(&mut ws, "resp_first").await;
+
+        let delta = ws_request(&mut ws).await;
+        assert_eq!(delta["previous_response_id"], "resp_first");
+        assert_eq!(
+            delta["input"],
+            json!([{"role":"user","content":"tool output"}])
+        );
+        ws_complete(&mut ws, "resp_second").await;
+
+        let changed = ws_request(&mut ws).await;
+        assert!(changed.get("previous_response_id").is_none());
+        assert_eq!(changed["input"][0]["content"], "corrected goal");
+        assert_eq!(changed["input"].as_array().unwrap().len(), 2);
+        ws_complete(&mut ws, "resp_fresh").await;
+
+        let evicted = ws_request(&mut ws).await;
+        assert_eq!(evicted["previous_response_id"], "resp_fresh");
+        ws_event(
+            &mut ws,
+            json!({"type":"error","error":{"code":"previous_response_not_found"}}),
+        )
+        .await;
+
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let rebuilt = ws_request(&mut ws).await;
+        assert!(rebuilt.get("previous_response_id").is_none());
+        assert!(rebuilt["client_metadata"].is_null());
+        assert_eq!(
+            rebuilt["input"],
+            json!([
+                {"role":"user","content":"corrected goal"},
+                {"role":"user","content":"tool output"},
+                {"role":"user","content":"another step"}
+            ])
+        );
+        ws_complete(&mut ws, "resp_rebuilt").await;
+        ws.close(None).await.unwrap();
+
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let reconnected = ws_request(&mut ws).await;
+        assert!(reconnected.get("previous_response_id").is_none());
+        assert_eq!(reconnected["input"].as_array().unwrap().len(), 4);
+        assert_eq!(reconnected["input"][3]["content"], "after disconnect");
+        ws_complete(&mut ws, "resp_reconnected").await;
+    });
+
+    let mut request = request();
+    request.prompt_cache_key = Some("test-scope".into());
+    let response = client.complete(request.clone()).await.unwrap();
+    assert_eq!(response.text, "ok");
+    assert_eq!(response.usage.cached_input_tokens, Some(12));
+    request.messages.push(Message {
+        role: Role::User,
+        content: "tool output".into(),
+    });
+    client.complete(request.clone()).await.unwrap();
+    request.messages[0].content = "corrected goal".into();
+    client.complete(request.clone()).await.unwrap();
+    request.messages.push(Message {
+        role: Role::User,
+        content: "another step".into(),
+    });
+    client.complete(request.clone()).await.unwrap();
+    request.messages.push(Message {
+        role: Role::User,
+        content: "after disconnect".into(),
+    });
+    client.complete(request).await.unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_upgrade_uses_http_for_the_rest_of_the_execution() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut session = polaris_api_models::responses_ws::Session::default();
+    let worker = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        {
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /v1/responses "));
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            }
+        }
+        socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+        let response = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"http\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n";
+        let (mut socket, _) = listener.accept().await.unwrap();
+        for keep_alive in [true, false] {
+            let body = exchange(
+                &mut socket,
+                "/v1/responses",
+                "text/event-stream",
+                response,
+                keep_alive,
+            )
+            .await;
+            assert!(body.get("previous_response_id").is_none());
+            assert_eq!(body["input"][0]["content"], "Return JSON");
+        }
+    });
+    let mut request = request();
+    request.prompt_cache_key = Some("http-fallback".into());
+    for _ in 0..2 {
+        let response = session
+            .complete(&http, &endpoint, Some("fixture-key"), request.clone())
+            .await
+            .unwrap();
+        assert_eq!(response.text, "http");
+    }
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_disconnect_after_output_does_not_repeat_inference() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = executor_client(listener.local_addr().unwrap());
+    let worker = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        ws_request(&mut ws).await;
+        ws_event(
+            &mut ws,
+            json!({"type":"response.output_text.delta","delta":"partial"}),
+        )
+        .await;
+        ws.close(None).await.unwrap();
+    });
+    let mut request = request();
+    request.prompt_cache_key = Some("partial-output".into());
+    let error = client.complete(request).await.unwrap_err().to_string();
+    assert!(error.contains("在生成期间中断"));
+    worker.await.unwrap();
 }

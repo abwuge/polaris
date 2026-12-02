@@ -195,10 +195,14 @@ impl TokenUsage {
     }
 }
 
-/// Provider-agnostic chat interface. Single method on purpose: every role
-/// either gets a text response or an error, no per-provider extras leak in.
+/// Provider-agnostic model interface. Providers can keep transport state for
+/// the lifetime of one executor without exposing it to the runtime.
 #[async_trait]
 pub trait LlmClient: Send + Sync {
+    fn execution_session(&self) -> Option<std::sync::Arc<dyn LlmClient>> {
+        None
+    }
+
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError>;
     async fn compact(&self, _request: LlmRequest) -> Result<CompactResponse, LlmError> {
         Err(LlmError::Provider("GPT 远程压缩需要 Responses 接口；请在模型设置中选择 OpenAI Responses，并确认网关支持 /responses/compact".into()))

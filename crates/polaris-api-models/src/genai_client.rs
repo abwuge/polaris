@@ -24,6 +24,7 @@ pub struct GenaiClient {
     inner: Client,
     protocol: String,
     http: reqwest::Client,
+    responses_session: Option<tokio::sync::Mutex<super::responses_ws::Session>>,
 }
 
 impl GenaiClient {
@@ -83,6 +84,7 @@ impl GenaiClient {
             inner: client,
             protocol: profile.protocol.clone(),
             http: super::http_client(),
+            responses_session: None,
         })
     }
 }
@@ -102,6 +104,17 @@ pub(crate) fn adapter_for(p: &str) -> Result<AdapterKind, LlmError> {
 
 #[async_trait]
 impl LlmClient for GenaiClient {
+    fn execution_session(&self) -> Option<std::sync::Arc<dyn LlmClient>> {
+        (self.protocol == "openai").then(|| {
+            std::sync::Arc::new(Self {
+                inner: self.inner.clone(),
+                protocol: self.protocol.clone(),
+                http: self.http.clone(),
+                responses_session: Some(Default::default()),
+            }) as std::sync::Arc<dyn LlmClient>
+        })
+    }
+
     async fn compact(&self, request: LlmRequest) -> Result<super::CompactResponse, LlmError> {
         if self.protocol != "openai" {
             return Err(LlmError::Provider(
@@ -135,13 +148,17 @@ impl LlmClient for GenaiClient {
                 ))
                 .await
                 .map_err(provider_error)?;
-            return super::responses::complete(
-                &self.http,
-                target.endpoint.base_url(),
-                target.auth.single_key_value().ok().as_deref(),
-                request,
-            )
-            .await;
+            let endpoint = target.endpoint.base_url();
+            let token = target.auth.single_key_value().ok();
+            if let Some(session) = &self.responses_session {
+                return session
+                    .lock()
+                    .await
+                    .complete(&self.http, endpoint, token.as_deref(), request)
+                    .await;
+            }
+            return super::responses::complete(&self.http, endpoint, token.as_deref(), request)
+                .await;
         }
         if !request.context_items.is_empty() {
             return Err(LlmError::Provider(
