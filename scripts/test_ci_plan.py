@@ -14,32 +14,33 @@ PLUGINS = {
     "webrtc": {"plugins/webrtc", "crates/core", "crates/sdk", "crates/protocol"},
 }
 PROTOCOL = {"crates/core", "crates/protocol"}
+DESKTOP = {"crates/polaris-ui"}
 
 
 class PlanTests(unittest.TestCase):
     def test_plugin_change(self):
-        self.assertEqual(select({"plugins/embedding/src/lib.rs"}, PLUGINS, PROTOCOL),
-                         (False, False, False, {"embedding"}))
+        self.assertEqual(select({"plugins/embedding/src/lib.rs"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (False, False, False, False, {"embedding"}))
 
     def test_shared_dependency(self):
-        self.assertEqual(select({"crates/sdk/src/lib.rs"}, PLUGINS, PROTOCOL),
-                         (True, False, False, set(PLUGINS)))
-        self.assertEqual(select({"crates/responses/src/lib.rs"}, PLUGINS, PROTOCOL),
-                         (True, False, False, {"chatgpt"}))
+        self.assertEqual(select({"crates/sdk/src/lib.rs"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (True, False, False, False, set(PLUGINS)))
+        self.assertEqual(select({"crates/responses/src/lib.rs"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (True, False, False, False, {"chatgpt"}))
 
     def test_protocol_and_frontend(self):
-        self.assertEqual(select({"crates/protocol/src/lib.rs"}, PLUGINS, PROTOCOL),
-                         (True, True, True, {"webrtc"}))
-        self.assertEqual(select({"web/polaris-app/src/App.svelte"}, PLUGINS, PROTOCOL),
-                         (False, True, False, set()))
-        self.assertEqual(select({"web/polaris-app/package-lock.json"}, PLUGINS, PROTOCOL),
-                         (False, True, False, set()))
+        self.assertEqual(select({"crates/protocol/src/lib.rs"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (True, False, True, True, {"webrtc"}))
+        self.assertEqual(select({"web/polaris-app/src/App.svelte"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (False, False, True, False, set()))
+        self.assertEqual(select({"web/polaris-app/package-lock.json"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (False, False, True, False, set()))
 
     def test_core_only_and_docs(self):
-        self.assertEqual(select({"crates/runtime/src/command.rs"}, PLUGINS, PROTOCOL),
-                         (True, False, False, set()))
-        self.assertEqual(select({"README.md", "docs/ci.md"}, PLUGINS, PROTOCOL),
-                         (False, False, False, set()))
+        self.assertEqual(select({"crates/runtime/src/command.rs"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (True, False, False, False, set()))
+        self.assertEqual(select({"README.md", "docs/ci.md"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (False, False, False, False, set()))
 
     def test_non_build_paths_do_not_select_modules(self):
         paths = {"README.md", "AGENTS.md", "LICENSE", "docs/ci.md",
@@ -47,11 +48,11 @@ class PlanTests(unittest.TestCase):
                  ".codex/state.json", ".claude/settings.json", ".gitignore",
                  "web/polaris-app/.gitignore"}
         self.assertTrue(all(non_build_path(path) for path in paths))
-        self.assertEqual(select(paths, PLUGINS, PROTOCOL),
-                         (False, False, False, set()))
+        self.assertEqual(select(paths, PLUGINS, PROTOCOL, DESKTOP),
+                         (False, False, False, False, set()))
         self.assertEqual(select(paths | {"plugins/embedding/src/lib.rs"},
-                                PLUGINS, PROTOCOL),
-                         (False, False, False, {"embedding"}))
+                                PLUGINS, PROTOCOL, DESKTOP),
+                         (False, False, False, False, {"embedding"}))
         self.assertFalse(non_build_path("crates/runtime/src/README.md"))
         self.assertFalse(non_build_path("docs-other/readme.md"))
         self.assertFalse(non_build_path(".github/workflows/build-binaries.yml"))
@@ -99,7 +100,7 @@ class PlanTests(unittest.TestCase):
         for changes in (None, {"Cargo.toml"}, {"rust-toolchain.toml"},
                         {"plugins/deleted/src/lib.rs"}, {".github/workflows/ci.yml"},
                         {"scripts/ci_plan.py"}, {"unknown"}):
-            self.assertEqual(select(changes, PLUGINS, PROTOCOL), (True, True, True, set(PLUGINS)))
+            self.assertEqual(select(changes, PLUGINS, PROTOCOL, DESKTOP), (True, True, True, True, set(PLUGINS)))
 
     def test_baseline_rejects_non_ancestor_and_current_head(self):
         created = dt.datetime.now(dt.timezone.utc).isoformat()
@@ -121,42 +122,61 @@ class PlanTests(unittest.TestCase):
             self.assertIsNone(changed_paths("unrelated", "head"))
 
     def test_release_and_manual_never_skip(self):
-        tag = make_plan(PLUGINS, PROTOCOL, set(), "push", "refs/tags/v1", False, False)
-        self.assertTrue(tag["package"] and tag["core"] and tag["web"])
+        tag = make_plan(PLUGINS, PROTOCOL, DESKTOP, set(), "push", "refs/tags/v1", False, False)
+        self.assertTrue(tag["package"] and tag["core"] and tag["desktop"] and tag["web"])
         self.assertFalse(tag["deploy"])
         self.assertEqual(len(tag["plugin_matrix"]["include"]), 9)
         for event in ("pull_request", "workflow_dispatch"):
-            plan = make_plan(PLUGINS, PROTOCOL, set(), event, "refs/heads/main", False, False)
-            self.assertTrue(plan["core"] and plan["web"])
+            plan = make_plan(PLUGINS, PROTOCOL, DESKTOP, set(), event, "refs/heads/main", False, False)
+            self.assertTrue(plan["core"] and plan["desktop"] and plan["web"])
             self.assertEqual(set(plan["plugins"]), set(PLUGINS))
 
     def test_main_deploy_only_when_web_affected(self):
-        plan = make_plan(PLUGINS, PROTOCOL, {"plugins/embedding/Cargo.lock"}, "push",
+        plan = make_plan(PLUGINS, PROTOCOL, DESKTOP, {"plugins/embedding/Cargo.lock"}, "push",
                          "refs/heads/main", False, False)
-        self.assertFalse(plan["core"] or plan["web"] or plan["package"] or plan["deploy"])
+        self.assertFalse(plan["core"] or plan["desktop"] or plan["web"] or plan["package"] or plan["deploy"])
         self.assertEqual(len(plan["plugin_matrix"]["include"]), 3)
-        plan = make_plan(PLUGINS, PROTOCOL, {"web/polaris-app/src/App.svelte"}, "push",
+        plan = make_plan(PLUGINS, PROTOCOL, DESKTOP, {"web/polaris-app/src/App.svelte"}, "push",
                          "refs/heads/main", False, False)
         self.assertTrue(plan["deploy"])
         self.assertFalse(plan["package"] or plan["protocol"])
 
+    def test_desktop_isolation(self):
+        desktop = make_plan(PLUGINS, PROTOCOL, DESKTOP, {"crates/polaris-ui/src/main.rs"}, "push",
+                            "refs/heads/main", False, False)
+        self.assertTrue(desktop["desktop"])
+        self.assertFalse(desktop["core"] or desktop["web"] or desktop["protocol"]
+                         or desktop["deploy"] or desktop["has_plugins"])
+        core = make_plan(PLUGINS, PROTOCOL, DESKTOP, {"crates/runtime/src/command.rs"}, "push",
+                         "refs/heads/main", False, False)
+        self.assertTrue(core["core"])
+        self.assertFalse(core["desktop"] or core["web"])
+        dependent = make_plan(PLUGINS, PROTOCOL, DESKTOP | {"crates/runtime"},
+                              {"crates/runtime/src/command.rs"}, "push",
+                              "refs/heads/main", False, False)
+        self.assertTrue(dependent["core"] and dependent["desktop"])
+        web = make_plan(PLUGINS, PROTOCOL, DESKTOP, {"web/polaris-app/src/App.svelte"}, "push",
+                        "refs/heads/main", False, False)
+        self.assertTrue(web["web"] and web["deploy"])
+        self.assertFalse(web["desktop"] or web["core"])
+
     def test_exact_lock_and_generator_inputs(self):
-        self.assertEqual(select({"Cargo.lock"}, PLUGINS, PROTOCOL),
-                         (True, True, True, set()))
-        self.assertEqual(select({"crates/polaris-web/web/index.html"}, PLUGINS, PROTOCOL),
-                         (True, True, False, set()))
-        self.assertEqual(select({"web/polaris-app/src/lib/protocol/generated/Event.ts"}, PLUGINS, PROTOCOL),
-                         (False, True, True, set()))
-        self.assertEqual(select({"scripts/plugin-packager/package-lock.json"}, PLUGINS, PROTOCOL),
-                         (False, False, False, set(PLUGINS)))
-        self.assertEqual(select({"web/polaris-app/package-lock.json", "crates/protocol/src/lib.rs"}, PLUGINS, PROTOCOL),
-                         (True, True, True, {"webrtc"}))
+        self.assertEqual(select({"Cargo.lock"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (True, True, True, True, set()))
+        self.assertEqual(select({"crates/polaris-web/web/index.html"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (False, True, True, False, set()))
+        self.assertEqual(select({"web/polaris-app/src/lib/protocol/generated/Event.ts"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (False, False, True, True, set()))
+        self.assertEqual(select({"scripts/plugin-packager/package-lock.json"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (False, False, False, False, set(PLUGINS)))
+        self.assertEqual(select({"web/polaris-app/package-lock.json", "crates/protocol/src/lib.rs"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (True, False, True, True, {"webrtc"}))
 
     def test_full_plans_verify_protocol_even_when_diff_empty(self):
         for event, ref in [("pull_request", "refs/pull/1/merge"),
                            ("workflow_dispatch", "refs/heads/main"),
                            ("push", "refs/tags/v1")]:
-            self.assertTrue(make_plan(PLUGINS, PROTOCOL, set(), event, ref, False, False)["protocol"])
+            self.assertTrue(make_plan(PLUGINS, PROTOCOL, DESKTOP, set(), event, ref, False, False)["protocol"])
 
 
 if __name__ == "__main__":

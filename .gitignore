@@ -25,7 +25,9 @@ __pycache__/
 *.db-shm
 
 .env
-.env.local
+.env.*
+!.env.example
+!.env.sample
 
-# wasm-pack output (rebuilt by `make web` / `wasm-pack build`)
-crates/polaris-web/web/pkg/
+# Generated frontend bundle, rebuilt by scripts/build-web.sh.
+/crates/polaris-web/web/

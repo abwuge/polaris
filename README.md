@@ -32,9 +32,9 @@ open -n target/release/Polaris.app
 
 ## CI 与发布
 
-仅修改文档、许可证正文、Git ignore 规则或本地代理目录的推送不启动 CI。仅改变 Cargo/npm 清单或 npm 锁文件的项目自身 license 元数据时，不触发编译测试；其他依赖、配置或代码改动照常验证。普通 main 提交只验证自最近一次成功 CI 以来受影响的模块，失败或被取消的改动不会被跳过。共享 Rust 依赖变更会触发其所有依赖插件；没有可靠基线、每个 UTC 周的首次提交、PR 或手动运行执行全量门禁。各平台分别执行测试与严格 Clippy，插件各自使用独立 Cargo workspace 和缓存。
+仅修改文档、许可证正文、Git ignore 规则或本地代理目录的推送不启动 CI。仅改变 Cargo/npm 清单或 npm 锁文件的项目自身 license 元数据时，不触发编译测试；其他依赖、配置或代码改动照常验证。普通 main 提交只验证自最近一次成功 CI 以来受影响的模块，失败或被取消的改动不会被跳过。共享 Rust 依赖变更会触发其所有依赖插件；没有可靠基线、每个 UTC 周的首次 CI、PR 或手动运行执行全量门禁。核心服务、桌面壳和插件分别执行三平台测试与严格 Clippy，并使用独立缓存；只修改核心服务时不安装 Linux 桌面依赖、不构建桌面壳。桌面壳构建只使用本次生成的 Web bundle，不提交编译产物。
 
-发布 `v*` 标签或在 Actions 中手动运行 **Polaris CI**（勾选 release_packages）时，额外生成三平台核心及全部插件发布包；普通提交不再反复编译 Release。前端只进行一次类型检查、布局测试和静态构建；协议生成校验仅在生成器、生成文件或其 Rust 依赖变更时（或全量验证时）运行。已验证的 bundle 供 Pages 和发布构建复用。验证与 Release 使用分离缓存，插件打包工具拥有独立的 npm 锁文件；只从 main 保存缓存，避免短期分支和标签反复占用缓存。Pages 仅在 main 的 Web 相关内容变动或手动指定部署时发布。
+发布 `v*` 标签或在 Actions 中手动运行 **Polaris CI**（勾选 release_packages）时，额外生成三平台核心及全部插件发布包；普通提交不再反复编译 Release。前端相关变更进行一次类型检查、布局测试和静态构建；仅桌面壳变更时只构建 bundle；协议生成校验仅在生成器、生成文件或其 Rust 依赖变更时（或全量验证时）运行。生成的 bundle 供桌面壳、Pages 和发布构建复用。验证与 Release 使用分离缓存，插件打包工具拥有独立的 npm 锁文件；只从 main 保存缓存，避免短期分支和标签反复占用缓存。Pages 仅在 main 的 Web 相关内容变动或手动指定部署时发布。
 
 ## 插件
 
@@ -55,6 +55,7 @@ open -n target/release/Polaris.app
 本开发阶段仅支持当前协议与数据格式。升级至协议 0.37 / 插件 RPC 2 时，请同时更新服务端与客户端，卸载旧版插件目录后重新安装当前 ZIP，重置不符合当前结构的设置，并在安全位置备份不符合当前格式的旧凭据文件后重新授权/填写 API 密钥。不要删除任务或记忆数据库。不可读取的凭据存储会使脱敏失败关闭，直到旧凭据文件移出凭据目录或被重新配置。
 
 ```sh
+./scripts/build-web.sh
 cargo test --workspace --locked
 python3 scripts/check-plugin-boundaries.py
 for manifest in plugins/*/Cargo.toml; do

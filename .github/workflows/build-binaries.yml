@@ -60,6 +60,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       core: ${{ steps.plan.outputs.core }}
+      desktop: ${{ steps.plan.outputs.desktop }}
       web: ${{ steps.plan.outputs.web }}
       protocol: ${{ steps.plan.outputs.protocol }}
       has_plugins: ${{ steps.plan.outputs.has_plugins }}
@@ -71,6 +72,14 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
+      - name: reject tracked local files and build outputs
+        shell: bash
+        run: |
+          tracked_ignored="$(git ls-files --cached --ignored --exclude-per-directory=.gitignore)"
+          if [[ -n "$tracked_ignored" ]]; then
+            printf 'Tracked ignored paths:\n%s\n' "$tracked_ignored"
+            exit 1
+          fi
       - name: test CI selection
         run: python3 -m unittest discover -s scripts -p test_ci_plan.py
       - name: select affected modules
@@ -111,9 +120,6 @@ jobs:
           key: core-validation-v1
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: install Linux desktop dependencies
-        if: runner.os == 'Linux'
-        run: bash scripts/install-ci-linux-deps.sh
       - name: test workspace
         shell: bash
         run: |
@@ -122,9 +128,9 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then
             export RUST_TEST_THREADS=1
           fi
-          cargo test --workspace --locked
+          cargo test --workspace --exclude polaris-ui --locked
       - name: lint workspace
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --exclude polaris-ui --all-targets --locked -- -D warnings
       - name: verify core without plugin source
         if: runner.os == 'Linux'
         shell: bash
@@ -134,6 +140,45 @@ jobs:
           trap 'mv "$moved/plugins" plugins; rmdir "$moved"' EXIT
           mv plugins "$moved/plugins"
           cargo check --locked -p polaris-server
+
+  desktop:
+    name: desktop ${{ matrix.platform }}
+    needs: [plan, web]
+    if: needs.plan.outputs.desktop == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-latest
+          - platform: macos
+            os: macos-latest
+          - platform: windows
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: cache desktop dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-validation-v1
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: bash scripts/install-ci-linux-deps.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-web-bundle
+          path: crates/polaris-web/web
+      - name: test desktop shell
+        run: cargo test -p polaris-ui --locked
+      - name: lint desktop shell
+        run: cargo clippy -p polaris-ui --all-targets --locked -- -D warnings
 
   plugins:
     name: plugin ${{ matrix.plugin }} / ${{ matrix.platform }}
@@ -229,7 +274,7 @@ jobs:
   web:
     name: frontend verification and bundle
     needs: plan
-    if: needs.plan.outputs.web == 'true'
+    if: needs.plan.outputs.web == 'true' || needs.plan.outputs.desktop == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -256,15 +301,18 @@ jobs:
       - name: install frontend dependencies
         run: npm ci --prefix web/polaris-app
       - name: check frontend types
+        if: needs.plan.outputs.web == 'true'
         run: npm --prefix web/polaris-app run check
       - name: install browser
+        if: needs.plan.outputs.web == 'true'
         run: npm --prefix web/polaris-app exec -- playwright install --with-deps --only-shell chromium
       - name: frontend layout tests
+        if: needs.plan.outputs.web == 'true'
         run: npm --prefix web/polaris-app test
       - name: build verified web bundle
         run: bash scripts/build-web.sh --prepared
       - name: upload shared web bundle
-        if: needs.plan.outputs.package == 'true' || needs.plan.outputs.deploy == 'true'
+        if: needs.plan.outputs.desktop == 'true' || needs.plan.outputs.package == 'true' || needs.plan.outputs.deploy == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: verified-web-bundle
@@ -275,7 +323,7 @@ jobs:
 
   package_core:
     name: package core ${{ matrix.platform }}
-    needs: [plan, core, web]
+    needs: [plan, core, desktop, web]
     if: needs.plan.outputs.package == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -304,9 +352,6 @@ jobs:
       - name: install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: bash scripts/install-ci-linux-deps.sh
-      - name: remove committed web bundle before restoring verified artifact
-        shell: bash
-        run: rm -rf crates/polaris-web/web
       - uses: actions/download-artifact@v4
         with:
           name: verified-web-bundle
@@ -383,7 +428,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [plan, core, plugins, msrv, web, package_core, package_plugins, deploy]
+    needs: [plan, core, desktop, plugins, msrv, web, package_core, package_plugins, deploy]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -399,9 +444,10 @@ jobs:
           outputs = needs["plan"]["outputs"]
           expected = {
               "core": outputs["core"] == "true",
+              "desktop": outputs["desktop"] == "true",
               "msrv": outputs["core"] == "true",
               "plugins": outputs["has_plugins"] == "true",
-              "web": outputs["web"] == "true",
+              "web": outputs["web"] == "true" or outputs["desktop"] == "true",
               "package_core": outputs["package"] == "true",
               "package_plugins": outputs["package"] == "true" and outputs["has_plugins"] == "true",
               "deploy": outputs["deploy"] == "true",

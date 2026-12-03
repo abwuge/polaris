@@ -75,7 +75,8 @@ def discover():
 
     plugins = {name: closure(ROOT / "plugins" / name) for name in plugin_ids}
     protocol_deps = closure(ROOT / "crates/polaris-protocol")
-    return plugins, protocol_deps
+    desktop_deps = closure(ROOT / "crates/polaris-ui")
+    return plugins, protocol_deps, desktop_deps
 
 
 def under(path, root):
@@ -138,7 +139,7 @@ def validation_paths(base, head, changes):
     return relevant
 
 
-def select(changes, plugins, protocol_deps):
+def select(changes, plugins, protocol_deps, desktop_deps):
     """Unknown inputs invalidate every gate; only explicit non-build paths are ignored.
 
     The protocol generator and each plugin resolve against different Cargo locks.
@@ -146,25 +147,31 @@ def select(changes, plugins, protocol_deps):
     """
     all_plugins = set(plugins)
     if changes is None:
-        return True, True, True, all_plugins
-    core, web, protocol, selected = False, False, False, set()
+        return True, True, True, True, all_plugins
+    core, desktop, web, protocol, selected = False, False, False, False, set()
     for path in changes:
         if non_build_path(path):
             continue
         if path == "Cargo.lock":
             # Independent plugin workspaces use their own --locked resolution.
-            core = web = protocol = True
+            core = desktop = web = protocol = True
+        elif under(path, "crates/polaris-ui"):
+            desktop = True
+        elif under(path, "crates/polaris-web"):
+            # Legacy tracked output removal requires a fresh verified bundle.
+            desktop = web = True
         elif under(path, "crates"):
             core = True
+            desktop |= any(under(path, dep) for dep in desktop_deps)
             protocol |= any(under(path, dep) for dep in protocol_deps)
-            web |= protocol or under(path, "crates/polaris-web")
+            web |= protocol
             selected |= {name for name, deps in plugins.items()
                          if any(under(path, dep) for dep in deps)}
         elif under(path, "plugins"):
             affected = {name for name, deps in plugins.items()
                         if any(under(path, dep) for dep in deps)}
             if not affected:  # deleted, renamed or unrecognized plugin
-                return True, True, True, all_plugins
+                return True, True, True, True, all_plugins
             selected |= affected
         elif under(path, "web"):
             web = True
@@ -177,8 +184,8 @@ def select(changes, plugins, protocol_deps):
         elif path in {"scripts/build-plugins.sh", "scripts/package-plugins.mjs"} or under(path, "scripts/plugin-packager"):
             selected |= all_plugins
         else:
-            return True, True, True, all_plugins
-    return core, web, protocol, selected
+            return True, True, True, True, all_plugins
+    return core, desktop, web, protocol, selected
 
 
 def baseline(head):
@@ -216,18 +223,18 @@ def changed_paths(base, head):
         return None
 
 
-def make_plan(plugins, protocol_deps, changes, event, ref, package_requested, deploy_requested):
+def make_plan(plugins, protocol_deps, desktop_deps, changes, event, ref, package_requested, deploy_requested):
     main = ref == "refs/heads/main"
     package = ref.startswith("refs/tags/v") or (event == "workflow_dispatch" and package_requested)
     # PRs, releases and manual validations always run the full gate.
     if event != "push" or not main or package:
         changes = None
-    core, web, protocol, selected = select(changes, plugins, protocol_deps)
+    core, desktop, web, protocol, selected = select(changes, plugins, protocol_deps, desktop_deps)
     deploy = main and ((event == "push" and web)
                        or (event == "workflow_dispatch" and deploy_requested))
     matrix = {"include": [dict(platform, plugin=name)
                           for name in sorted(selected) for platform in PLATFORMS]}
-    return {"core": core, "web": web, "protocol": protocol, "has_plugins": bool(selected),
+    return {"core": core, "desktop": desktop, "web": web, "protocol": protocol, "has_plugins": bool(selected),
             "plugin_matrix": matrix, "package": package, "deploy": deploy,
             "plugins": sorted(selected)}
 
@@ -249,10 +256,10 @@ def main():
     # A metadata-only main push requires neither Cargo metadata nor plugin discovery.
     if (args.event == "push" and args.ref == "refs/heads/main" and relevant == set()
             and not args.package and os.environ.get("PACKAGE_REQUESTED") != "true"):
-        plugins, protocol_deps = {}, set()
+        plugins, protocol_deps, desktop_deps = {}, set(), set()
     else:
-        plugins, protocol_deps = discover()
-    plan = make_plan(plugins, protocol_deps, relevant, args.event, args.ref,
+        plugins, protocol_deps, desktop_deps = discover()
+    plan = make_plan(plugins, protocol_deps, desktop_deps, relevant, args.event, args.ref,
                      args.package or os.environ.get("PACKAGE_REQUESTED") == "true",
                      args.deploy or os.environ.get("DEPLOY_REQUESTED") == "true")
     print(json.dumps({"baseline": base, "changed_paths": sorted(changes) if changes is not None else None,
