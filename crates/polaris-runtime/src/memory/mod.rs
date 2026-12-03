@@ -434,22 +434,25 @@ impl MemoryService {
             let match_text = format!("{} {}", r.title, r.content).to_lowercase();
             let (lex, source) = terms
                 .iter()
-                .map(|(source, words)| (lexical_score(words, &match_text), *source))
+                .map(|(source, words)| {
+                    let weight = if source.contains("近期") { 1.15 } else { 1.0 };
+                    (lexical_score(words, &match_text) * weight, *source)
+                })
                 .max_by(|a, b| a.0.total_cmp(&b.0))
                 .unwrap_or((0.0, "查询"));
-            let fixed = r
-                .paths
-                .iter()
-                .filter(|p| {
-                    p.priority >= 80
-                        || (!p.disclosure.is_empty()
-                            && terms.iter().any(|(_, words)| {
-                                lexical_score(words, &p.disclosure.to_lowercase()) > 0.2
-                            }))
-                })
-                .map(|p| (p.priority.clamp(0, 100) as f32) / 100.0)
-                .fold(0.0f32, f32::max);
             let semantic = similarities.get(&r.id).copied().unwrap_or(0.0);
+            // Entrance priority is a tie-breaker, not permission to consume
+            // the recall budget on every turn. A strong path with no query
+            // match stays a low-score anchor.
+            let fixed = r.paths.iter().map(|p| {
+                let priority = p.priority.clamp(0, 100) as f32 / 100.0;
+                let matched = !p.disclosure.is_empty() && terms.iter().any(|(_, words)| {
+                    lexical_score(words, &p.disclosure.to_lowercase()) > 0.2
+                });
+                if matched { priority * 0.35 }
+                else if p.priority >= 80 { priority * 0.08 }
+                else { 0.0 }
+            }).fold(0.0f32, f32::max);
             let recent = chrono::DateTime::parse_from_rfc3339(&r.updated_at)
                 .ok()
                 .is_some_and(|d| now.signed_duration_since(d).num_days() < 7);
@@ -470,6 +473,12 @@ impl MemoryService {
                 });
                 continue;
             }
+            // Unsupported generic anchors must not crowd out useful context.
+            // They are not association seeds either; actual links from a
+            // relevant record can still make them useful.
+            let score = if lex == 0.0 && semantic < 0.20 && fixed <= 0.08 {
+                score.min(0.09)
+            } else { score };
             candidates.push((r, score, reason));
         }
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));

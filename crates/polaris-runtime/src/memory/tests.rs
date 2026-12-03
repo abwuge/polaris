@@ -1780,3 +1780,26 @@ async fn ordinary_execution_captures_natural_correction_without_extra_model_call
         assert!(!wire.contains("leak private") && !wire.contains("false rule"));
     }
 }
+
+#[tokio::test]
+async fn unrelated_high_priority_entrances_cannot_displace_current_evidence() {
+    let (workspace, service, task) = setup().await;
+    let source = service.store.memory_evidence(task, "user_statement", "fixture").await.unwrap();
+    for n in 0..12 {
+        let mut memory = record(workspace.path().to_str().unwrap(), source.id.clone());
+        memory.title = format!("unrelated anchor {n}");
+        memory.content = "historical cafeteria schedule".into();
+        memory.paths[0].disclosure = "cafeteria".into();
+        memory.paths[0].priority = 100;
+        service.store.memory_commit(memory, 0, "user", "fixture").await.unwrap();
+    }
+    let mut memory = record(workspace.path().to_str().unwrap(), source.id);
+    memory.title = "signing authorization".into();
+    memory.content = "Wait for signing authorization before deployment.".into();
+    memory.paths.clear();
+    let stored = service.store.memory_commit(memory, 0, "user", "fixture").await.unwrap().after;
+    let usage = service.compose(task, AgentRole::Executor,
+        "signing authorization blocked deployment current request").await.unwrap();
+    assert_eq!(usage.packet.items.first().unwrap().memory_id, stored.id);
+    assert!(usage.packet.items.len() < 8, "unrelated anchors filled the budget");
+}
