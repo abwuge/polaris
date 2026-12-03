@@ -174,7 +174,8 @@ impl RunContext {
         let mut ran_new_repair = false;
         let mut rejected: Option<RejectedDelivery> = None;
         let mut proposal = None;
-        let mut acceptance_checks = Vec::new();
+        let mut acceptance_checks: Vec<crate::qa::CheckResult> = Vec::new();
+        let mut checked_revision = None;
         let is_root = node.id == self.root;
         let review_saved_work = is_root && self.review_saved_work;
         let mut project_peers = is_root.then(crate::project_peers::ProjectPeers::default);
@@ -188,7 +189,6 @@ impl RunContext {
                 let (completion, user_seq) = if let Some((summary, user_seq)) = proposal.take() {
                     (Some(summary), user_seq)
                 } else {
-                    acceptance_checks.clear();
                     let user_seq = self.request_revision(node).await?;
                     self.role_event(
                         node,
@@ -228,6 +228,17 @@ impl RunContext {
                             if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
                                 self.charge(executor.take_usage(), 0).await?;
                                 return Err(OrchestratorError::Cancelled);
+                            }
+                            // Even a shell command that looks read-only can change
+                            // ignored dependencies or external state. Invalidate
+                            // cached check results on every potentially mutating action.
+                            if matches!(step, crate::executor::ExecutorStep::Run { .. }
+                                | crate::executor::ExecutorStep::Edit { .. }
+                                | crate::executor::ExecutorStep::Delegate { .. }
+                                | crate::executor::ExecutorStep::Conversation { .. })
+                            {
+                                acceptance_checks.clear();
+                                checked_revision = None;
                             }
                             let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. });
                             let action = executor.execute_step(step, changes, Some(&conversations));
@@ -369,6 +380,12 @@ impl RunContext {
                         continue;
                     }
                     proposal = Some((summary.clone(), user_seq));
+                    // Keep a baseline even for an initially read-only child
+                    // with local checks, so concurrent source edits invalidate
+                    // a retained successful result.
+                    if !dod.checks.is_empty() {
+                        executor.track_workspace().await?;
+                    }
                     let evidence = executor.workspace_evidence().await?;
                     let fingerprint = evidence.as_ref().map(|e| e.fingerprint);
                     let changes = evidence.as_ref().map(|e| e.paths.as_str());
@@ -405,6 +422,13 @@ impl RunContext {
                             }
 
                         }
+                        let revision = (fingerprint, user_seq, dod.checks.clone());
+                        if checked_revision.as_ref() != Some(&revision)
+                            || acceptance_checks.iter().any(|check| check.exit_code != 0)
+                        {
+                            acceptance_checks.clear();
+                        }
+                        checked_revision = Some(revision);
                         self.check_request_admission()?;
                         let quality = self.quality_node().await?;
                         let binding = self.binding(quality.role).await?;

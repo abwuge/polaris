@@ -1725,3 +1725,44 @@ async fn silent_child_wakes_parent_once_without_periodic_model_polling() {
     assert_eq!(calls.len(),3);
     assert!(calls[1].messages.iter().any(|m|m.content.contains("quiet_children")&&m.content.contains("quiet_seconds")));
 }
+
+#[tokio::test]
+async fn successful_checks_are_not_rerun_for_new_read_only_review_evidence() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(work.path()).status().unwrap().success());
+    let command=if cfg!(windows) {"echo x>>.git\\check-counter"} else {"printf x >> .git/check-counter"};
+    let root=Script::new(vec![
+        edit("result.txt","done"), done(),
+        json!({"step":"read","file":"result.txt","intent":"Show the reviewer the actual contents"}),
+        done(),
+    ]);
+    let quality=Script::new(vec![
+        json!({"passed":false,"reason":"Read the actual result so the review can verify it."}),
+        json!({"passed":true,"reason":"File contents and passing check verified."}),
+    ]);
+    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let result=run_checked_fixture(&runner,&store,"Write result.txt".into(),dod(&[command])).await.unwrap();
+    assert_eq!(result.status,TaskStatus::Succeeded);
+    assert_eq!(quality.calls.lock().unwrap().len(),2);
+    assert_eq!(std::fs::read_to_string(work.path().join(".git/check-counter")).unwrap().trim(),"x",
+        "a semantic review of new read-only evidence must reuse the already successful check");
+}
+
+#[tokio::test]
+async fn successful_checks_are_invalidated_after_a_real_edit() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(work.path()).status().unwrap().success());
+    let command=if cfg!(windows) {"echo x>>.git\\check-counter"} else {"printf x >> .git/check-counter"};
+    let root=Script::new(vec![edit("result.txt","draft"),done(),edit("result.txt","done"),done()]);
+    let quality=Script::new(vec![
+        json!({"passed":false,"reason":"Replace the draft."}),
+        json!({"passed":true,"reason":"Final content verified."}),
+    ]);
+    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality).await;
+    let result=run_checked_fixture(&runner,&store,"Write the final result".into(),dod(&[command])).await.unwrap();
+    assert_eq!(result.status,TaskStatus::Succeeded);
+    let marker=std::fs::read_to_string(work.path().join(".git/check-counter")).unwrap();
+    assert_eq!(marker.matches('x').count(),2,"a changed workspace must not reuse an earlier passing check");
+}
