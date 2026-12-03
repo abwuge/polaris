@@ -1,5 +1,8 @@
 # Polaris
 
+> [!CAUTION]
+> 本项目为许愿式编程（vibe coding）产物，尚未经过充分的人工审核。
+
 Polaris 由助理接收目标，按任务需要直接执行或生成技术负责人和执行者。成员组成可伸缩的指挥树，独立质检在旁路监管执行。验收依据实际代码差异和检查结果，跨任务经验由自主记忆系统维护。
 
 ## 开始使用
@@ -68,3 +71,9 @@ npm run --prefix web/polaris-app check
 - [静态网页发布](docs/cloudflare-pages.md)
 
 上下文压缩默认开启，入口为设置 → 上下文。触发依据、保留内容与运行限制见 [上下文管理](docs/context-management.md)。
+
+## 许可证
+
+Polaris 主项目、插件 SDK 及本仓库内的自有插件均采用 [GNU Affero General Public License v3.0 only (AGPL-3.0-only)](LICENSE)。第三方依赖仍适用其各自的许可证。
+
+本仓库暂不接受外部 Pull Request。
