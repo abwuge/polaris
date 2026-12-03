@@ -123,6 +123,9 @@ pub enum ExecutorStep {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelegatedTask {
+    /// Reassign an existing finished direct child instead of creating a duplicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_agent: Option<polaris_core::AgentId>,
     pub title: String,
     pub instruction: String,
     pub role: DelegatedRole,
@@ -737,10 +740,8 @@ impl Executor {
         let mut s = String::new();
         s.push_str("## Goal\n");
         s.push_str(&self.goal_text);
-        s.push_str("\n\n## Definition of Done\n");
-        if self.dod.is_empty() {
-            s.push_str("(none specified)\n");
-        } else {
+        if !self.dod.is_empty() {
+            s.push_str("\n\n## Delegated verification\n");
             for (i, c) in self.dod.iter().enumerate() {
                 s.push_str(&format!("{}. {c}\n", i + 1));
             }
@@ -1575,6 +1576,7 @@ mod tests {
         ex.history[0] = HistoryEntry {
             step: ExecutorStep::Delegate {
                 tasks: vec![DelegatedTask {
+                    resume_agent: None,
                     model: None,
                     title: "worker".into(),
                     instruction: "do work".into(),

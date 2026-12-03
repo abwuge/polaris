@@ -11,6 +11,27 @@ struct RejectedDelivery {
     reason: String,
     user_seq: u64,
 }
+struct DelegationReservations<'a> {
+    active: &'a std::sync::Mutex<HashSet<AgentId>>,
+    ids: Vec<AgentId>,
+}
+impl DelegationReservations<'_> {
+    fn reserve(&mut self, id: AgentId) -> bool {
+        if !self.active.lock().unwrap().insert(id) {
+            return false;
+        }
+        self.ids.push(id);
+        true
+    }
+}
+impl Drop for DelegationReservations<'_> {
+    fn drop(&mut self) {
+        let mut active = self.active.lock().unwrap();
+        for id in &self.ids {
+            active.remove(id);
+        }
+    }
+}
 fn check_tail(text: &str) -> String {
     let mut start = text.len().saturating_sub(4000);
     while !text.is_char_boundary(start) {
@@ -712,6 +733,7 @@ impl RunContext {
         let source = Snapshot::capture_async(workspace.to_owned()).await?;
         let mut children = tokio::task::JoinSet::new();
         let mut observations = Vec::new();
+        let mut reservations = DelegationReservations { active: &self.delegated_in_flight, ids: Vec::new() };
         for task in tasks {
             if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
                 break;
@@ -720,6 +742,18 @@ impl RunContext {
                 observations.push(format!("{}：服务更新，子任务尚未启动。", task.title));
                 continue;
             }
+            let previous = if let Some(id) = task.resume_agent {
+                match self.runner.store.agent(self.task, id).await {
+                    Ok(node) if node.parent_id == Some(parent.id)
+                        && node.role == AgentRole::from(task.role)
+                        && matches!(node.status, AgentStatus::Succeeded | AgentStatus::Failed | AgentStatus::Cancelled)
+                        && !self.delegated_in_flight.lock().unwrap().contains(&id) => Some(node),
+                    _ => {
+                        observations.push(format!("{}：不能继续该角色；必须是当前父角色已结束并完成合并处理的直接子角色。", task.title));
+                        continue;
+                    }
+                }
+            } else { None };
             let model_binding = match task.model {
                 Some(model) => match self.delegated_binding(task.role.into(), &model).await? {
                     Some(binding) => Some(binding),
@@ -731,9 +765,25 @@ impl RunContext {
                         continue;
                     }
                 },
-                None => None,
+                None => previous.as_ref().and_then(|node| node.model_binding.clone()),
             };
-            let id = AgentId::new();
+            let id = previous.as_ref().map_or_else(AgentId::new, |node| node.id);
+            if !reservations.reserve(id) {
+                observations.push(format!("{}：角色已有未合并的委派。", task.title));
+                continue;
+            }
+            let instruction = if let Some(previous) = &previous {
+                let (_, activity) = self.runner.store.retry_context(self.task, id).await?;
+                let recent = activity.iter().rev().take(6).rev().map(|message| {
+                    message.content.chars().take(1000).collect::<String>()
+                }).collect::<Vec<_>>().join("\n");
+                format!(
+                    "Continue your previous assignment using the current parent workspace. Prior instruction (historical): {}\nPrior outcome: {}\nRecent activity (historical, verify against current files): {}\nNew assignment: {}",
+                    previous.instruction.chars().take(3000).collect::<String>(),
+                    previous.result.chars().take(3000).collect::<String>(),
+                    recent, task.instruction,
+                )
+            } else { task.instruction };
             let checkout =
                 ChildWorkspace::create_async(workspace.to_owned(), source.clone()).await?;
             let node = AgentNode {
@@ -743,7 +793,7 @@ impl RunContext {
                 role: task.role.into(),
                 model_binding,
                 title: task.title,
-                instruction: task.instruction,
+                instruction,
                 verification: Some(task.dod),
                 status: AgentStatus::Pending,
                 result: String::new(),

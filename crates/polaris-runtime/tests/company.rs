@@ -1567,3 +1567,39 @@ async fn paraphrasing_without_new_evidence_cannot_loop_semantic_review() {
     assert_eq!(quality.calls.lock().unwrap().len(), 1);
     assert_eq!(store.list_decisions(report.task_id).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn finished_child_can_be_reassigned_with_same_identity_and_previous_work() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        delegate(vec![subtask("first pass", "executor", "write first.txt", &check_file("first.txt"))]),
+    ]);
+    let worker = Arc::new(RepairingWorker {
+        script: Script::new(vec![
+            edit("first.txt","first completed"), done(),
+            json!({"step":"read","file":"first.txt","intent":"verify previous work"}),
+            edit("second.txt","second completed"), done(),
+        ]),
+        entered: Notify::new(), resume: Notify::new(),
+    });
+    let (runner, store) = setup(&work, &db, root.clone(), worker.clone(), Script::new(vec![]), Arc::new(Quality)).await;
+    let task = runner.prepare("Complete both passes".into()).await.unwrap();
+    let run = tokio::spawn(async move { runner.run_prepared(task).await });
+    tokio::time::timeout(Duration::from_secs(5), worker.entered.notified()).await.unwrap();
+    let id = store.agents(task).await.unwrap().iter().find(|n| n.role == AgentRole::Executor).unwrap().id;
+    let mut next = subtask("second pass","executor","read first.txt and write second.txt",&check_file("second.txt"));
+    next["resume_agent"] = json!(id);
+    root.actions.lock().unwrap().extend([delegate(vec![next]), done()]);
+    worker.resume.notify_one();
+    let report = tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    let nodes = store.agents(task).await.unwrap();
+    assert_eq!(nodes.iter().filter(|node| node.role == AgentRole::Executor).count(), 1);
+    assert_eq!(nodes.iter().find(|node|node.role == AgentRole::Executor).unwrap().id,id);
+    assert_eq!(std::fs::read_to_string(work.path().join("first.txt")).unwrap(),"first completed");
+    assert_eq!(std::fs::read_to_string(work.path().join("second.txt")).unwrap(),"second completed");
+    let calls = worker.script.calls.lock().unwrap();
+    assert!(calls[2].messages[0].content.contains("Prior outcome:"));
+    assert!(calls[3].messages.iter().any(|m| m.content.contains("first completed")));
+}
