@@ -1,4 +1,5 @@
 /target
+/dist/
 /plugins/*/target/
 /scripts/plugin-packager/node_modules/
 **/*.rs.bk
@@ -7,7 +8,14 @@ Cargo.lock.bak
 .DS_Store
 .idea/
 .vscode/
+
+# Local development-agent state is not project source.
+/.agent/
+/.codex/
+/.claude/
 *.swp
+__pycache__/
+*.py[cod]
 
 .mindfs/
 .polaris/
