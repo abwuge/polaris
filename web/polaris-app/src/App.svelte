@@ -496,17 +496,17 @@
 {#if taskMenu}
   <div class="task-context-menu" role="menu" aria-label="对话操作"
     style:left={`${taskMenu.x}px`} style:top={`${taskMenu.y}px`}>
-    <button type="button" role="menuitem" bind:this={menuAction}
-      onclick={() => taskMenu && copyTaskLink(taskMenu.task)}>
-      <Link size={14} /> 复制对话链接
-    </button>
-    <button type="button" class="danger" role="menuitem"
+    <button type="button" class="danger" role="menuitem" bind:this={menuAction}
       onclick={() => taskMenu && chooseTaskAction(taskMenu.task)}>
       {#if activeTask(taskMenu.task)}
         <Square size={14} /> 停止任务
       {:else}
         <Trash2 size={14} /> 移除对话
       {/if}
+    </button>
+    <button type="button" role="menuitem"
+      onclick={() => taskMenu && copyTaskLink(taskMenu.task)}>
+      <Link size={14} /> 复制对话链接
     </button>
   </div>
 {/if}
