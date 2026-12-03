@@ -184,6 +184,7 @@ impl RunContext {
             review_saved_work: node.id == self.root && self.review_saved_work,
         });
         let is_root = node.id == self.root;
+        let mut project_peers = is_root.then(crate::project_peers::ProjectPeers::default);
         let mut workspace_hash = if is_root { checkpoint::fingerprint(&workspace).await? } else { None };
         let mut saved_changes = inherited_changes.clone();
         macro_rules! journal {
@@ -236,6 +237,13 @@ impl RunContext {
                     };
                     self.check_request_admission()?;
                     let decision = self.wait(Some(stop), async {
+                        if let Some(peers) = &mut project_peers {
+                            match peers.snapshot(&self.runner.store, self.task).await {
+                                Ok(snapshot) => executor.update_project_peers(snapshot),
+                                Err(error) => tracing::warn!(%error, "could not read project peers"),
+                            }
+                            self.check_request_admission()?;
+                        }
                         Ok(executor.decide_step(reflection.as_ref()).await)
                     }).await;
                     let mut effect = false;

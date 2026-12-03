@@ -437,7 +437,7 @@
       {#each messages as message (message.id)}
         {@const isUser = message.sender.type === "user"}
         {@const senderRole =
-          message.sender.type === "role" ? roleType(message.sender.role) : "user"}
+          message.sender.type === "role" ? roleType(message.sender.role) : message.sender.type}
         <article
           class="msg"
           id={`chat-message-${message.id}`}
@@ -451,7 +451,13 @@
               <span class="msg-dot" data-role={senderRole}></span>
             {/if}
             <strong class="msg-sender">
-              {message.sender.type === "user" ? "你" : roleName(message.sender.role)}
+              {#if message.sender.type === "conversation"}
+                <span title={message.sender.role.task_id}>
+                  来自对话 {message.sender.role.task_id.slice(0, 8)}
+                </span>
+              {:else}
+                {message.sender.type === "user" ? "你" : roleName(message.sender.role)}
+              {/if}
             </strong>
             {#if message.kind === "handoff"}
               <span class="kind-tag handoff">工作指令</span>

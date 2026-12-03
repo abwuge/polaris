@@ -25,5 +25,6 @@ mod context;
 
 pub mod chat;
 mod conversations;
+mod project_peers;
 
 mod todo;

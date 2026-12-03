@@ -98,19 +98,7 @@ impl ConversationAccess<'_> {
                 let content = self.store.memory_scrub(content.trim()).await;
                 let message = self
                     .store
-                    .submit_user_message(
-                        crate::chat::UserMessage {
-                            task: *task_id,
-                            id: uuid::Uuid::new_v4(),
-                            content: format!("[Polaris · 来自对话 {}]\n{content}", self.current),
-                            recipients: recipient.iter().copied().collect(),
-                            broadcast: false,
-                            confirmation: None,
-                            private: recipient.is_some(),
-                            quote: None,
-                            images: Vec::new(),
-                        },
-                    )
+                    .submit_conversation_message(self.current, *task_id, *recipient, content)
                     .await?;
                 dispatch(*task_id);
                 Ok(json!({
@@ -138,7 +126,11 @@ impl Store {
              WHERE t.id!=?1 AND (
                  ?2='' OR instr(lower(g.text), lower(?2))>0 OR instr(lower(t.workspace), lower(?2))>0
                  OR EXISTS (SELECT 1 FROM chat_messages m WHERE m.task_id=t.id
-                            AND instr(lower(json_extract(m.body, '$.content')), lower(?2))>0)
+                            AND instr(lower(json_extract(m.body, '$.content')), lower(?2))>0
+                            AND coalesce(json_extract(m.body, '$.private'), 0)=0
+                            AND NOT EXISTS (SELECT 1 FROM chat_messages parent
+                                WHERE parent.task_id=m.task_id AND parent.id=json_extract(m.body, '$.reply_to')
+                                    AND json_extract(parent.body, '$.private')=1))
              )
              ORDER BY t.updated_at DESC, t.id DESC LIMIT ?3 OFFSET ?4",
         )
@@ -182,6 +174,10 @@ impl Store {
              ))
              FROM chat_messages m WHERE m.task_id=?3 AND m.seq>=?2
                  AND (?5 OR json_extract(m.body, '$.kind')!='tool')
+                 AND coalesce(json_extract(m.body, '$.private'), 0)=0
+                 AND NOT EXISTS (SELECT 1 FROM chat_messages parent
+                     WHERE parent.task_id=m.task_id AND parent.id=json_extract(m.body, '$.reply_to')
+                         AND json_extract(parent.body, '$.private')=1)
              ORDER BY 1 LIMIT ?4",
         )
         .bind(state.goal_id.0.to_string())

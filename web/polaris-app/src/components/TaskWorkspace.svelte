@@ -96,11 +96,11 @@
 
   const groupMessages = $derived.by(() => {
     const groupPosts = new Set(session.messages.filter((message) =>
-      message.sender.type === "user" && message.kind === "message" && !message.private,
+      message.kind === "message" && !message.private,
     ).map((message) => message.id));
     return session.messages.filter((message) => {
       if (!isInteraction(message)) return false;
-      if (message.sender.type === "user") return groupPosts.has(message.id);
+      if (message.kind === "message") return groupPosts.has(message.id);
       return message.reply_to === null || groupPosts.has(message.reply_to);
     });
   });

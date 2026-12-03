@@ -1082,15 +1082,6 @@ async fn start_task(
     anyhow::ensure!(*admission == Phase::Open, "Polaris 正在更新，请在更新完成后启动任务");
     let workspace = std::fs::canonicalize(workspace)?;
     let workspace_text = workspace.display().to_string();
-    let workspace_guard = state.pool.workspace_lock(workspace.clone()).await.try_lock_owned().ok();
-    let Some(workspace_guard) = workspace_guard else {
-        let task = state.store.create_submitted_task(
-            request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Pending, images, selected.as_ref(),
-        ).await?;
-        let state = state.clone();
-        tokio::spawn(async move { run_queued_task(&state, task).await });
-        return Ok(task);
-    };
     let (orchestrator, initial) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
     let task_id = state.store.create_submitted_task(
         request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Running, images, Some(&initial),
@@ -1104,7 +1095,7 @@ async fn start_task(
         let _activity = activity;
         let lock = state.pool.chat_lock(task_id).await;
         let _guard = lock.lock().await;
-        run_task_round(&state, task_id, orchestrator, workspace_guard, TaskRound::Prepared).await;
+        run_task_round(&state, task_id, orchestrator, TaskRound::Prepared).await;
     });
 
     Ok(task_id)
@@ -1121,12 +1112,10 @@ pub async fn restore_queued_work(state: &AppState) -> anyhow::Result<()> {
         dispatch_chat(state.clone(), task);
     }
     drop(admission);
-    let state = state.clone();
-    tokio::spawn(async move {
-        for task in tasks {
-            run_queued_task(&state, task).await;
-        }
-    });
+    for task in tasks {
+        let state = state.clone();
+        tokio::spawn(async move { run_queued_task(&state, task).await });
+    }
     Ok(())
 }
 
@@ -1150,7 +1139,6 @@ async fn execute_queued_task(state: &AppState, task: TaskId) -> anyhow::Result<(
         return Ok(());
     }
     let workspace = std::fs::canonicalize(workspace)?;
-    let workspace_guard = state.pool.workspace_lock(workspace.clone()).await.lock_owned().await;
     let admission = state.pool.maintenance.admission().await;
     if *admission != Phase::Open {
         return Ok(());
@@ -1171,7 +1159,7 @@ async fn execute_queued_task(state: &AppState, task: TaskId) -> anyhow::Result<(
     };
     state.pool.set_cancel(task, orchestrator.cancel_handle()).await;
     state.store.set_task_status(task, TaskStatus::Running).await?;
-    run_task_round(state, task, orchestrator, workspace_guard, round).await;
+    run_task_round(state, task, orchestrator, round).await;
     Ok(())
 }
 
@@ -1245,7 +1233,6 @@ async fn run_task_round(
     state: &AppState,
     task: TaskId,
     orchestrator: Orchestrator,
-    workspace_guard: tokio::sync::OwnedMutexGuard<()>,
     round: TaskRound,
 ) {
     let channel = state.pool.ensure(task).await;
@@ -1288,7 +1275,6 @@ async fn run_task_round(
             }
         }
     }
-    drop(workspace_guard);
     state.broadcast_global(ServerEvent::TasksChanged);
     let _ = settle.send(());
     let _ = tailer.await;
@@ -1303,7 +1289,7 @@ async fn retry_task(state: &AppState, request: (TaskId, &str), task: TaskId) -> 
 }
 
 async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, resume: bool) -> anyhow::Result<TaskId> {
-    // Serialize admission and replay checks before trying the task and workspace locks.
+    // Serialize admission and replay checks before trying the task lock.
     let admission = state.pool.maintenance.admission().await;
     if *admission == Phase::Closing {
         return Err(Cutover.into());
@@ -1325,8 +1311,6 @@ async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, r
         "上次操作的结果无法确认，不能继续或重试此任务。请先检查工作目录。"
     );
     let workspace = std::fs::canonicalize(workspace)?;
-    let workspace_guard = state.pool.workspace_lock(workspace.clone()).await.try_lock_owned()
-        .map_err(|_| anyhow::anyhow!("工作目录正在使用，请稍后继续"))?;
     let use_memory = state.store.memory_task_enabled(task).await?;
     let selected = state.store.task_model_plan(task).await?;
     let (runner, _) = task_runner(state, workspace, use_memory, selected.as_ref(), checkpoint.is_some()).await?;
@@ -1347,7 +1331,7 @@ async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, r
     tokio::spawn(async move {
         let _activity = activity;
         let _chat = chat_guard;
-        run_task_round(&state, task, runner, workspace_guard, round).await;
+        run_task_round(&state, task, runner, round).await;
     });
     Ok(task)
 }
@@ -1389,12 +1373,6 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
             .ok_or_else(|| anyhow::anyhow!("任务缺少助理节点"))?;
         if state.store.pending_chat(task_id, root.id).await?.is_some() {
             let workspace = std::fs::canonicalize(workspace)?;
-            let workspace_guard = state
-                .pool
-                .workspace_lock(workspace.clone())
-                .await
-                .lock_owned()
-                .await;
             let use_memory = state.store.memory_task_enabled(task_id).await?;
             let selected = state.store.task_model_plan(task_id).await?;
             let (runner, plan) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
@@ -1405,7 +1383,7 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
                 .store
                 .set_task_status(task_id, TaskStatus::Running)
                 .await?;
-            run_task_round(state, task_id, runner, workspace_guard, TaskRound::Followup).await;
+            run_task_round(state, task_id, runner, TaskRound::Followup).await;
         }
         respond_closed_chat(state, task_id).await
     }
@@ -1550,14 +1528,17 @@ mod memory_protocol_tests {
         let todo = ProjectTodo { id: Uuid::new_v4(), workspace: workspace.clone(), title: "Follow-up".into(), description: "Verify later".into(), source: Some(TodoSource { task_id, message_id: Some(message_id) }), closed: false };
         for create in [true, false] {
             let store = Arc::new(Store::open(&db).await.unwrap());
+            store.put_provider(&ProviderProfile {
+                id: "test".into(), name: "Test".into(), protocol: "test".into(),
+                endpoint: String::new(), default_model: "main".into(),
+            }).await.unwrap();
             let state = AppState {
-                models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![])),
+                models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![Arc::new(ConversationModel::default())])),
                 memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
                 store: store.clone(), plugins: None, login: Default::default(), pool: Default::default(),
                 global_tx: broadcast::channel(16).0, token: "token".into(),
                 server_id: Uuid::new_v4(), server_version: "test".into(),
             };
-            let _workspace_guard = state.pool.workspace_lock(workspace.clone().into()).await.lock_owned().await;
             let (tx, receiver) = mpsc::unbounded_channel();
             let (out, mut rx) = mpsc::unbounded_channel();
             let connection = tokio::spawn(handle_text_connection(receiver, out, state, "todo-test"));
@@ -1588,7 +1569,7 @@ mod memory_protocol_tests {
                 assert_ne!(started, task_id);
                 assert!(matches!(roundtrip(&tx, &mut rx, 7, command).await,
                     ServerEvent::TaskStarted { task_id } if task_id == started));
-                assert_eq!(store.get_task(started).await.unwrap().0.status, TaskStatus::Pending);
+                assert_ne!(store.get_task(started).await.unwrap().0.status, TaskStatus::Pending);
                 assert_eq!(store.list_tasks().await.unwrap().len(), 2);
                 assert_eq!(store.project_todo(todo.id).await.unwrap(), todo);
             }
@@ -2515,9 +2496,9 @@ mod memory_protocol_tests {
             ServerEvent::TaskSnapshot { status: TaskStatus::Failed, can_resume: true, .. }));
 
         let command = Command::RetryTask { request_id: Uuid::new_v4(), task_id };
-        let lock = state.pool.workspace_lock(workspace.clone()).await.lock_owned().await;
+        let lock = state.pool.chat_lock(task_id).await.lock_owned().await;
         assert!(matches!(roundtrip(&tx, &mut rx, 4, command.clone()).await,
-            ServerEvent::Err { message, .. } if message.contains("工作目录正在使用")));
+            ServerEvent::Err { message, .. } if message.contains("任务仍在结束或回复")));
         drop(lock);
         for seq in [5, 6] {
             assert!(matches!(roundtrip(&tx, &mut rx, seq, command.clone()).await,
@@ -2952,77 +2933,145 @@ mod memory_protocol_tests {
         }));
     }
 
-    #[tokio::test]
-    async fn assistant_reads_and_continues_another_conversation_in_the_same_workspace() {
-        use polaris_runtime::llm::{
-            models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse, TokenUsage,
-        };
-        use serde_json::{json, Value};
-        use tokio::time::{sleep, timeout, Duration};
+    use polaris_runtime::llm::{
+        models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse, TokenUsage,
+    };
+    use serde_json::{json, Value};
+    use tokio::time::{sleep, timeout, Duration};
 
-        struct ConversationModel;
+    #[derive(Clone, Default)]
+    struct ConversationModel {
+        owner_turn: Arc<std::sync::atomic::AtomicUsize>,
+        verifier_turn: Arc<std::sync::atomic::AtomicUsize>,
+        requested: Arc<tokio::sync::Notify>,
+        ready: Arc<tokio::sync::Notify>,
+    }
 
-        #[async_trait::async_trait]
-        impl ModelProvider for ConversationModel {
-            fn protocols(&self) -> Vec<&str> {
-                vec!["test"]
-            }
-
-            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
-                Ok(Arc::new(Self))
-            }
+    #[async_trait::async_trait]
+    impl ModelProvider for ConversationModel {
+        fn protocols(&self) -> Vec<&str> {
+            vec!["test"]
         }
 
-        #[async_trait::async_trait]
-        impl LlmClient for ConversationModel {
-            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-                let goal = &request.messages[0].content;
-                let action = if goal.contains("Find the earlier result") {
-                    let observations: Vec<Value> = request
-                        .messages
-                        .iter()
-                        .filter_map(|m| {
-                            let (_, text) = m.content.split_once("\nobservation: ")?;
-                            serde_json::from_str(text).ok()
-                        })
-                        .collect();
-                    match observations.as_slice() {
-                        [] => {
-                            json!({"step":"conversation","action":"search","query":"violet result","intent":"find earlier result"})
-                        }
-                        [search] => {
-                            assert_eq!(search["conversations"].as_array().unwrap().len(), 1);
-                            json!({"step":"conversation","action":"read","task_id":search["conversations"][0]["task_id"],"intent":"read earlier result"})
-                        }
-                        [_, read] => {
-                            assert!(read["messages"].as_array().unwrap().iter().any(|m| {
-                                m["kind"] == "delivery"
-                                    && m["content"] == "The violet result is 42."
-                            }));
-                            json!({"step":"conversation","action":"send","task_id":read["task_id"],"content":"Please confirm the result.","intent":"ask the earlier assistant"})
-                        }
-                        [_, _, sent] => {
-                            assert_eq!(sent["status"], "queued");
-                            json!({"step":"done","summary":"The violet result is 42. Confirmation requested."})
-                        }
-                        _ => panic!("unexpected conversation action"),
-                    }
-                } else if request
+        async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for ConversationModel {
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            let goal = &request.messages[0].content;
+            let action = if goal.contains("Own shared configuration") || goal.contains("Verify shared configuration") {
+                self.coordinate(&request).await
+            } else if goal.contains("Find the earlier result") {
+                let observations: Vec<Value> = request
                     .messages
                     .iter()
-                    .any(|m| m.content.contains("Please confirm the result."))
-                {
-                    json!({"step":"done","summary":"Confirmed: 42."})
-                } else {
-                    json!({"step":"done","summary":"The violet result is 42."})
-                };
-                Ok(LlmResponse {
-                    text: action.to_string(),
-                    usage: TokenUsage::default(),
-                })
+                    .filter_map(|m| {
+                        let (_, text) = m.content.split_once("\nobservation: ")?;
+                        serde_json::from_str(text).ok()
+                    })
+                    .collect();
+                match observations.as_slice() {
+                    [] => {
+                        json!({"step":"conversation","action":"search","query":"violet result","intent":"find earlier result"})
+                    }
+                    [search] => {
+                        assert_eq!(search["conversations"].as_array().unwrap().len(), 1);
+                        json!({"step":"conversation","action":"read","task_id":search["conversations"][0]["task_id"],"intent":"read earlier result"})
+                    }
+                    [_, read] => {
+                        assert!(read["messages"].as_array().unwrap().iter().any(|m| {
+                            m["kind"] == "delivery"
+                                && m["content"] == "The violet result is 42."
+                        }));
+                        json!({"step":"conversation","action":"send","task_id":read["task_id"],"content":"Please confirm the result.","intent":"ask the earlier assistant"})
+                    }
+                    [_, _, sent] => {
+                        assert_eq!(sent["status"], "queued");
+                        json!({"step":"done","summary":"The violet result is 42. Confirmation requested."})
+                    }
+                    _ => panic!("unexpected conversation action"),
+                }
+            } else if request
+                .messages
+                .iter()
+                .any(|m| m.content.contains("Please confirm the result."))
+            {
+                json!({"step":"done","summary":"Confirmed: 42."})
+            } else {
+                json!({"step":"done","summary":"The violet result is 42."})
+            };
+            Ok(LlmResponse {
+                text: action.to_string(),
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    impl ConversationModel {
+        async fn coordinate(&self, request: &LlmRequest) -> Value {
+            use std::sync::atomic::Ordering::Relaxed;
+            let owner = request.messages[0].content.contains("Own shared configuration");
+            let counter = if owner { &self.owner_turn } else { &self.verifier_turn };
+            let turn = counter.fetch_add(1, Relaxed);
+            let peer = |expected: &str| {
+                let snapshot: Value = request.messages.iter().rev().find_map(|m| {
+                    let (heading, json) = m.content.split_once('\n')?;
+                    if !heading.starts_with("Project peer snapshot") { return None; }
+                    serde_json::from_str(json).ok()
+                }).expect("missing proactive peer snapshot");
+                assert_eq!(snapshot.as_array().unwrap().len(), 1);
+                assert_eq!(snapshot[0]["status"], "running");
+                assert_eq!(snapshot[0]["same_workspace"], true);
+                assert_eq!(snapshot[0]["goal"], expected);
+                snapshot[0]["task_id"].clone()
+            };
+            let addressed = |content: &str, source: &Value| {
+                assert!(request.messages.iter().filter_map(|m| {
+                    let json = m.content.strip_prefix("Messages addressed to your role:\n")?;
+                    serde_json::from_str::<Vec<Value>>(json).ok()
+                }).flatten().any(|m| m["content"] == content && m["sender"]["type"] == "conversation"
+                    && m["sender"]["role"]["task_id"] == *source), "missing addressed peer message: {content}");
+            };
+            let waiting = || json!({"step":"report","current_action":"Coordinate shared configuration","completed":[],"self_assessment":"Waiting for handoff"});
+            match (owner, turn) {
+                (true, 0) => {
+                    timeout(Duration::from_secs(4), self.requested.notified()).await.unwrap();
+                    waiting()
+                }
+                (false, 0) => json!({"step":"conversation","action":"send","task_id":peer("Own shared configuration"),"content":"You own the configuration. I will verify when you confirm it is ready.","intent":"agree ownership and handoff"}),
+                (true, 1) => {
+                    let verifier = peer("Verify shared configuration");
+                    addressed("You own the configuration. I will verify when you confirm it is ready.", &verifier);
+                    json!({"step":"conversation","action":"send","task_id":verifier,"content":"Configuration is ready. Please take over verification now.","intent":"hand off verification"})
+                }
+                (false, 1) => {
+                    self.requested.notify_one();
+                    timeout(Duration::from_secs(4), self.ready.notified()).await.unwrap();
+                    waiting()
+                }
+                (true, 2) => {
+                    self.ready.notify_one();
+                    json!({"step":"done","summary":"I owned configuration; verification handed off."})
+                }
+                (false, 2) => {
+                    let owner = request.messages.iter().find_map(|m| {
+                        let (_, json) = m.content.split_once("\nobservation: ")?;
+                        let sent: Value = serde_json::from_str(json).ok()?;
+                        (sent["status"] == "queued").then(|| sent["task_id"].clone())
+                    }).expect("missing sent coordination");
+                    addressed("Configuration is ready. Please take over verification now.", &owner);
+                    json!({"step":"done","summary":"I took over verification after the owner confirmed readiness."})
+                }
+                _ => panic!("unexpected coordination step {owner}/{turn}"),
             }
         }
+    }
 
+    #[tokio::test]
+    async fn assistant_reads_and_continues_another_conversation_in_the_same_workspace() {
         async fn wait_for_delivery(store: &Store, task: TaskId, text: &str) -> Vec<ChatMessage> {
             timeout(Duration::from_secs(5), async {
                 loop {
@@ -3060,7 +3109,7 @@ mod memory_protocol_tests {
             plugins: None,
             models: Arc::new(polaris_runtime::llm::models::Models::new(
                 store.clone(),
-                vec![Arc::new(ConversationModel)],
+                vec![Arc::new(ConversationModel::default())],
             )),
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
             store: store.clone(),
@@ -3085,8 +3134,7 @@ mod memory_protocol_tests {
         .await
         .unwrap();
         wait_for_delivery(&store, target, "The violet result is 42.").await;
-        let workspace_lock = state.pool.workspace_lock(workspace.clone()).await;
-        drop(workspace_lock.lock().await);
+        timeout(Duration::from_secs(5), state.pool.maintenance.idle()).await.unwrap();
 
         let source = start_task(
             &state,
@@ -3116,9 +3164,22 @@ mod memory_protocol_tests {
             .filter(|m| m.kind == ChatKind::Message)
             .collect();
         assert_eq!(sent.len(), 1);
-        assert!(sent[0].content.contains(&source.to_string()));
+        assert_eq!(sent[0].sender, polaris_core::ChatSender::Conversation { task_id: source });
         assert_eq!(sent[0].deliveries[0].status, DeliveryStatus::Delivered);
         assert_eq!(store.list_tasks().await.unwrap().len(), 2);
+
+        let workspace = dir.path().join("workspace").canonicalize().unwrap();
+        let start = |goal: &str| start_task(&state, (TaskId::new(), "parallel"),
+            goal.to_owned(), DefinitionOfDone::default(), workspace.clone(), false,
+            InitialImages::Pasted(&[]), None);
+        let owner = start("Own shared configuration").await.unwrap();
+        let verifier = start("Verify shared configuration").await.unwrap();
+        let owner_messages = wait_for_delivery(&store, owner, "I owned configuration; verification handed off.").await;
+        let verifier_messages = wait_for_delivery(&store, verifier, "I took over verification after the owner confirmed readiness.").await;
+        assert!(owner_messages.iter().any(|m| m.sender == ChatSender::Conversation { task_id: verifier }
+            && m.content == "You own the configuration. I will verify when you confirm it is ready."));
+        assert!(verifier_messages.iter().any(|m| m.sender == ChatSender::Conversation { task_id: owner }
+            && m.content == "Configuration is ready. Please take over verification now."));
     }
 
     #[tokio::test]

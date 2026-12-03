@@ -11,6 +11,7 @@ use crate::{AgentId, TaskId};
 pub enum ChatSender {
     User,
     Role(AgentId),
+    Conversation { task_id: TaskId },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
