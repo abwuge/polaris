@@ -14,10 +14,23 @@ use tracing_subscriber::EnvFilter;
 use wry::http::{header, Request, Response, StatusCode};
 use wry::WebViewBuilder;
 
+#[cfg(any(target_os = "macos", test))]
+mod conversation_link;
+#[cfg(target_os = "macos")]
+mod macos_document;
+#[cfg(target_os = "macos")]
+mod macos_open_urls;
+
 static WEB_ASSETS: include_dir::Dir<'_> =
     include_dir::include_dir!("$CARGO_MANIFEST_DIR/../polaris-web/web");
 
 enum DesktopEvent {
+    #[cfg(target_os = "macos")]
+    ConversationReady(u64),
+    #[cfg(target_os = "macos")]
+    ConversationDocumentCommitted,
+    #[cfg(target_os = "macos")]
+    ConversationDelivered { generation: u64, sequence: u64 },
     #[cfg(target_os = "macos")]
     PickWorkspace(String),
     #[cfg(target_os = "macos")]
@@ -37,7 +50,10 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
-    install_edit_menu();
+    {
+        macos_open_urls::install();
+        install_edit_menu();
+    }
     #[cfg(target_os = "macos")]
     let event_proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
@@ -73,6 +89,13 @@ fn main() -> Result<()> {
                 let _ = ipc_proxy.send_event(DesktopEvent::PickWorkspace(workspace));
                 return;
             }
+            #[cfg(target_os = "macos")]
+            if let Ok(ConversationReady { ready: true }) = serde_json::from_str(request.body()) {
+                let _ = ipc_proxy.send_event(DesktopEvent::ConversationReady(
+                    macos_document::current().generation,
+                ));
+                return;
+            }
             if let Ok(url) = serde_json::from_str::<String>(request.body()) {
                 if is_external_http_url(&url) {
                     let _ = open_browser(&url);
@@ -81,6 +104,17 @@ fn main() -> Result<()> {
         })
         .with_url("polaris://app/index.html")
         .with_devtools(cfg!(debug_assertions));
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let proxy = event_proxy.clone();
+        builder.with_on_page_load_handler(move |event, _| {
+            // On macOS, Wry's Started callback is WebKit's didCommitNavigation.
+            if matches!(event, wry::PageLoadEvent::Started) {
+                macos_document::commit();
+                let _ = proxy.send_event(DesktopEvent::ConversationDocumentCommitted);
+            }
+        })
+    };
 
     #[cfg(any(
         target_os = "windows",
@@ -103,10 +137,41 @@ fn main() -> Result<()> {
         builder.build_gtk(vbox).context("creating gtk webview")?
     };
 
+    #[cfg(target_os = "macos")]
+    let mut conversations = {
+        macos_document::install(&webview);
+        ConversationDelivery::default()
+    };
     event_loop.run(move |event, _, control_flow| {
         let _keep_alive = (&window, &webview);
         *control_flow = ControlFlow::Wait;
         match event {
+            #[cfg(target_os = "macos")]
+            Event::Opened { urls } => {
+                if let Some(uuid) = urls.iter().rev().find_map(|url| conversation_link::parse(url.as_str())) {
+                    window.set_minimized(false);
+                    window.set_visible(true);
+                    window.set_focus();
+                    conversations.sequence += 1;
+                    conversations.pending = Some(uuid);
+                    conversations.flush(&webview, &event_proxy);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::ConversationReady(generation)) => {
+                if generation == macos_document::current().generation {
+                    conversations.ready_generation = Some(generation);
+                    conversations.flush(&webview, &event_proxy);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::ConversationDocumentCommitted) => {
+                conversations.flush(&webview, &event_proxy);
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::ConversationDelivered { generation, sequence }) => {
+                conversations.confirm(macos_document::current(), generation, sequence);
+            }
             #[cfg(target_os = "macos")]
             Event::UserEvent(DesktopEvent::PickWorkspace(current)) => {
                 pick_workspace(&window, &current, event_proxy.clone());
@@ -134,6 +199,100 @@ fn main() -> Result<()> {
             _ => {}
         }
     });
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConversationReady {
+    #[serde(rename = "conversationReady")]
+    ready: bool,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct ConversationDelivery {
+    ready_generation: Option<u64>,
+    sequence: u64,
+    pending: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl ConversationDelivery {
+    fn is_ready(&self, document: macos_document::Document) -> bool {
+        document.committed && self.ready_generation == Some(document.generation)
+    }
+
+    fn confirm(&mut self, document: macos_document::Document, generation: u64, sequence: u64) {
+        if self.is_ready(document) && document.generation == generation && self.sequence == sequence
+        {
+            self.pending = None;
+        }
+    }
+
+    fn flush(&self, webview: &wry::WebView, proxy: &tao::event_loop::EventLoopProxy<DesktopEvent>) {
+        let document = macos_document::current();
+        let Some(uuid) = self.pending.as_ref().filter(|_| self.is_ready(document)) else {
+            return;
+        };
+        let sequence = self.sequence;
+        let detail = serde_json::to_string(uuid).expect("serialize conversation UUID");
+        // Evaluation is asynchronous and can land in a new document. Keep the
+        // UUID pending until a ready document confirms it dispatched the event.
+        let script =
+            format!("window.__POLARIS_DELIVER_CONVERSATION__?.({sequence}, {detail}) ?? false");
+        let proxy = proxy.clone();
+        if let Err(error) = webview.evaluate_script_with_callback(&script, move |result| {
+            if result == "true" {
+                let _ = proxy.send_event(DesktopEvent::ConversationDelivered {
+                    generation: document.generation,
+                    sequence,
+                });
+            }
+        }) {
+            tracing::warn!(%error, "could not evaluate desktop conversation delivery");
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", test))]
+mod conversation_delivery_tests {
+    use super::{macos_document::Document, ConversationDelivery};
+
+    #[test]
+    fn reload_keeps_delivery_pending_until_the_replacement_document_confirms() {
+        let mut delivery = ConversationDelivery {
+            ready_generation: Some(1),
+            sequence: 2,
+            pending: Some("550e8400-e29b-41d4-a716-446655440000".into()),
+        };
+        let outgoing = Document {
+            generation: 1,
+            committed: true,
+        };
+        let loading = Document {
+            generation: 2,
+            committed: false,
+        };
+        let replacement = Document {
+            committed: true,
+            ..loading
+        };
+        assert!(delivery.is_ready(outgoing));
+        assert!(!delivery.is_ready(loading));
+        delivery.confirm(loading, 1, 2);
+        assert!(delivery.pending.is_some());
+        assert!(!delivery.is_ready(replacement));
+
+        delivery.ready_generation = Some(2);
+        assert!(!delivery.is_ready(loading));
+        assert!(delivery.is_ready(replacement));
+        delivery.confirm(replacement, 1, 2);
+        delivery.confirm(replacement, 2, 1);
+        assert!(delivery.pending.is_some());
+        delivery.confirm(replacement, 2, 2);
+        assert!(delivery.pending.is_none());
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -177,8 +336,24 @@ fn desktop_profile_script(server: &ServerJson) -> String {
         "ws": format!("ws://{}:{}/ws", server.host, server.port),
         "transport": "websocket",
     });
-    let workspace_hook = if cfg!(target_os = "macos") {
+    let macos_hooks = if cfg!(target_os = "macos") {
         r#"
+            let conversationReady = false;
+            let deliveredConversation = 0;
+            window.__POLARIS_CONVERSATION_READY__ = () => {
+                conversationReady = true;
+                window.ipc.postMessage(JSON.stringify({conversationReady:true}));
+            };
+            window.addEventListener('pagehide', () => { conversationReady = false; });
+            window.__POLARIS_DELIVER_CONVERSATION__ = (sequence, uuid) => {
+                if (!conversationReady) return false;
+                if (sequence > deliveredConversation) {
+                    deliveredConversation = sequence;
+                    window.dispatchEvent(new CustomEvent('polaris-conversation', {detail: uuid}));
+                }
+                return true;
+            };
+
             let pendingPick = null;
             window.__POLARIS_PICK_WORKSPACE__ = workspace => {
                 if (pendingPick) return pendingPick;
@@ -200,7 +375,7 @@ fn desktop_profile_script(server: &ServerJson) -> String {
             if (window.location.protocol !== 'polaris:') return;
             window.__POLARIS_BOOTSTRAP__ = {profile};
             window.__POLARIS_OPEN_EXTERNAL__ = url => window.ipc.postMessage(JSON.stringify(url));
-            {workspace_hook}
+            {macos_hooks}
         }})();"#
     )
 }

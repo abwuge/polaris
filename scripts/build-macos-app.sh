@@ -44,6 +44,19 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
   <string>0.1.0</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleURLName</key>
+      <string>top.hxwu.polaris.conversation</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>polaris</string>
+      </array>
+    </dict>
+  </array>
   <key>CFBundleVersion</key>
   <string>0.1.0</string>
   <key>LSMinimumSystemVersion</key>

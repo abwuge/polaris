@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import { conversationEvent, conversationFromHash, conversationId, conversationUrl, copyConversationUrl } from "./lib/conversation-link";
   import polarisIcon from "../../../assets/branding/polaris-icon.svg";
   import {
     ListTodo,
@@ -16,6 +17,7 @@
     CheckCircle2,
     ChevronRight,
     Ellipsis,
+    Link,
     Square,
     Trash2,
   } from "@lucide/svelte";
@@ -30,6 +32,8 @@
   const session = new Session();
   const theme = new Theme();
 
+  let pendingConversation = $state<string | null>(null);
+  let routedConversation = false;
   let taskQuery = $state("");
   let mobileNavOpen = $state(false);
   let taskMenu = $state<{ task: TaskRow; x: number; y: number } | null>(null);
@@ -54,7 +58,7 @@
     taskMenu = {
       task,
       x: Math.max(8, Math.min(x, window.innerWidth - 184)),
-      y: Math.max(8, Math.min(y, window.innerHeight - 54)),
+      y: Math.max(8, Math.min(y, window.innerHeight - 92)),
     };
     await tick();
     menuAction?.focus();
@@ -64,6 +68,15 @@
     taskMenu = null;
     if (restoreFocus) menuAnchor?.focus();
     menuAnchor = undefined;
+  }
+
+  async function copyTaskLink(task: TaskRow): Promise<void> {
+    closeTaskMenu(true);
+    await session.perform(async () => {
+      const url = conversationUrl(task.id, window.location, Boolean(window.__POLARIS_BOOTSTRAP__));
+      if (!url) throw new Error("无法复制对话链接");
+      await copyConversationUrl(url);
+    }, "已复制对话链接");
   }
 
   async function chooseTaskAction(task: TaskRow): Promise<void> {
@@ -118,8 +131,50 @@
     return () => window.clearTimeout(timer);
   });
 
+  $effect(() => {
+    const id = pendingConversation;
+    if (id && session.connected) {
+      pendingConversation = null;
+      untrack(() => session.openTask(id));
+    }
+  });
+
+  function readConversationRoute(): void {
+    if (window.__POLARIS_BOOTSTRAP__) return;
+    const id = conversationFromHash(window.location.hash);
+    if (id) {
+      routedConversation = true;
+      pendingConversation = id;
+      mobileNavOpen = false;
+    } else if (routedConversation) {
+      routedConversation = false;
+      pendingConversation = null;
+      session.newTask();
+    }
+  }
+
+  function recordConversationRoute(id: string): void {
+    if (window.__POLARIS_BOOTSTRAP__) return;
+    const url = conversationUrl(id, window.location, false);
+    if (!url) return;
+    if (window.location.href !== url) window.history.pushState(null, "", url);
+    routedConversation = true;
+  }
+
   onMount(() => {
     const stopTheme = theme.listen();
+    const openLinkedConversation = (event: Event) => {
+      const id = conversationId((event as CustomEvent<unknown>).detail);
+      if (!id) return;
+      recordConversationRoute(id);
+      pendingConversation = id;
+      mobileNavOpen = false;
+    };
+    window.addEventListener(conversationEvent, openLinkedConversation);
+    window.addEventListener("hashchange", readConversationRoute);
+    window.addEventListener("popstate", readConversationRoute);
+    readConversationRoute();
+    window.__POLARIS_CONVERSATION_READY__?.();
     void session.init();
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -131,7 +186,7 @@
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
         e.preventDefault();
-        session.newTask();
+        openNewTask();
       }
     };
     const onContextMenu = (event: MouseEvent) => {
@@ -151,6 +206,9 @@
     document.addEventListener("pointerdown", closeOutsideMenu);
     return () => {
       stopTheme();
+      window.removeEventListener(conversationEvent, openLinkedConversation);
+      window.removeEventListener("hashchange", readConversationRoute);
+      window.removeEventListener("popstate", readConversationRoute);
       window.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("contextmenu", onContextMenu);
       document.removeEventListener("pointerdown", closeOutsideMenu);
@@ -167,12 +225,23 @@
   }
 
   function openNewTask(): void {
+    pendingConversation = null;
+    if (routedConversation) {
+      routedConversation = false;
+      window.history.pushState(null, "", window.location.pathname + window.location.search);
+    }
     session.newTask();
     mobileNavOpen = false;
   }
 
   function selectTask(id: string): void {
-    session.openTask(id);
+    recordConversationRoute(id);
+    if (session.connected) {
+      pendingConversation = null;
+      session.openTask(id);
+    } else {
+      pendingConversation = conversationId(id);
+    }
     mobileNavOpen = false;
   }
 
@@ -427,7 +496,11 @@
 {#if taskMenu}
   <div class="task-context-menu" role="menu" aria-label="对话操作"
     style:left={`${taskMenu.x}px`} style:top={`${taskMenu.y}px`}>
-    <button type="button" class="danger" role="menuitem" bind:this={menuAction}
+    <button type="button" role="menuitem" bind:this={menuAction}
+      onclick={() => taskMenu && copyTaskLink(taskMenu.task)}>
+      <Link size={14} /> 复制对话链接
+    </button>
+    <button type="button" class="danger" role="menuitem"
       onclick={() => taskMenu && chooseTaskAction(taskMenu.task)}>
       {#if activeTask(taskMenu.task)}
         <Square size={14} /> 停止任务

@@ -1,0 +1,37 @@
+import { expect, test } from '@playwright/test';
+import { openFixtureApp } from './app-fixture';
+
+test('copies a conversation link and opens its task after browser reload', async ({ page, context }) => {
+  const id = '550e8400-e29b-41d4-a716-446655440000';
+  const title = 'Linked conversation';
+  const snapshots: string[] = [];
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'list_tasks') {
+        return { type: 'task_list', tasks: [{
+          id, title, goal_text: title, status: 'succeeded', workspace: '/workspace/layout',
+        }] };
+      }
+      if (command.type === 'get_task_snapshot') {
+        snapshots.push(command.task_id);
+        return {
+          type: 'task_snapshot', task_id: command.task_id, title, goal_text: title,
+          status: 'succeeded', agents: [], messages: [], recent_events: [], models: [],
+          use_memory: false, decisions: [],
+          progress: { steps: 0, tokens_used: 0, wall_clock_secs: 0, pct_used: 0 },
+        };
+      }
+    },
+  });
+
+  await page.getByRole('button', { name: '对话操作：' + title }).click();
+  await page.getByRole('menuitem', { name: '复制对话链接' }).click();
+  const link = await page.evaluate(() => navigator.clipboard.readText());
+  expect(link).toBe(new URL('/#conversation/' + id, page.url()).href);
+  await page.goto(link);
+  await expect(page.getByRole('heading', { name: title })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole('heading', { name: title })).toBeVisible();
+  expect(snapshots).toEqual([id, id]);
+});

@@ -2,6 +2,7 @@
   import ImagePreviews from "./ImagePreviews.svelte";
   import { ClipboardImages } from "../lib/clipboard-images.svelte";
   import Markdown from "./Markdown.svelte";
+  import { conversationTextParts, followConversationLink } from "../lib/conversation-link";
   import { tick } from "svelte";
   import {
     Send,
@@ -476,7 +477,7 @@
               {/if}
               <div data-quote-content>
                 {#if isUser}
-                  {#if message.content}<p class="msg-text">{message.content}</p>{/if}
+                  {#if message.content}<p class="msg-text">{#each conversationTextParts(message.content, window.location) as part}{#if part.href}<a href={part.href} onclick={(event) => followConversationLink(event, part.href!)}>{part.text}</a>{:else}{part.text}{/if}{/each}</p>{/if}
                   <ImagePreviews images={message.images ?? []} />
                 {:else}
                   <Markdown text={message.content} />
