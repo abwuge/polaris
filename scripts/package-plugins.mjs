@@ -10,11 +10,10 @@ const { zipSync } = require("fflate");
 const ts = require("typescript");
 const ids = process.argv.slice(2);
 const extension = process.platform === "win32" ? ".exe" : "";
-const target = join(root, "target");
-const output = join(target, "plugins");
+const output = join(root, "target", "plugins");
 mkdirSync(output, { recursive: true });
 
-function binary(name) {
+function binary(target, name) {
   return [readFileSync(join(target, "release", name + extension)), {
     os: 3, attrs: (0o100755 << 16) >>> 0,
   }];
@@ -30,6 +29,7 @@ function validateName(name) {
 for (const id of ids) {
   validateName(id);
   const source = join(root, "plugins", id);
+  const target = join(source, "target");
   const manifestBytes = readFileSync(join(source, "plugin.json"));
   const manifest = JSON.parse(manifestBytes.toString("utf8"));
   const spec = JSON.parse(readFileSync(join(source, "package-spec.json"), "utf8"));
@@ -48,7 +48,7 @@ for (const id of ids) {
   if (build.status !== 0) throw new Error("Plugin build failed: " + id);
   const files = {
     "plugin.json": manifestBytes,
-    ["worker" + extension]: binary(worker),
+    ["worker" + extension]: binary(target, worker),
   };
   if (spec.client !== null) {
     const path = resolve(source, spec.client);
@@ -62,7 +62,7 @@ for (const id of ids) {
   }
   for (const name of extra) {
     if (name === "worker") throw new Error("Reserved binary name");
-    files[name + extension] = binary(name);
+    files[name + extension] = binary(target, name);
   }
   const archive = zipSync(files, { level: 3 });
   if (archive.byteLength > 128 * 1024 * 1024) throw new Error("Plugin archive exceeds 128 MB");

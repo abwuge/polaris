@@ -1,4 +1,4 @@
-name: build binaries
+name: Polaris CI
 
 on:
   push:
@@ -6,21 +6,226 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_packages:
+        description: Build all platform and plugin release archives
+        type: boolean
+        default: true
+      deploy_pages:
+        description: Deploy the verified web bundle (main only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: binaries-${{ github.ref }}
-  cancel-in-progress: true
+  group: polaris-ci-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && 'manual' || 'auto' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep assertions and overflow checks; avoid full debug-symbol linking in CI.
+  CARGO_PROFILE_DEV_DEBUG: "1"
+  CARGO_PROFILE_TEST_DEBUG: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
-  build:
-    name: build ${{ matrix.platform }}
+  plan:
+    name: plan affected modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      core: ${{ steps.plan.outputs.core }}
+      web: ${{ steps.plan.outputs.web }}
+      has_plugins: ${{ steps.plan.outputs.has_plugins }}
+      plugin_matrix: ${{ steps.plan.outputs.plugin_matrix }}
+      package: ${{ steps.plan.outputs.package }}
+      deploy: ${{ steps.plan.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: test CI selection
+        run: python3 -m unittest discover -s scripts -p test_ci_plan.py
+      - name: verify plugin dependency boundaries
+        run: python3 scripts/check-plugin-boundaries.py
+      - name: select affected modules
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_REQUESTED: ${{ inputs.release_packages }}
+          DEPLOY_REQUESTED: ${{ inputs.deploy_pages }}
+        run: python3 scripts/ci_plan.py
+
+  core:
+    name: core ${{ matrix.platform }}
+    needs: plan
+    if: needs.plan.outputs.core == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-latest
+          - platform: macos
+            os: macos-latest
+          - platform: windows
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: cache core dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: core-validation-v1
+          cache-on-failure: true
+      - name: install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: bash scripts/install-ci-linux-deps.sh
+      - name: test workspace
+        shell: bash
+        run: |
+          # Each concurrency test still runs concurrent agents. Only prevent
+          # unrelated test processes from competing for Windows CI resources.
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export RUST_TEST_THREADS=1
+          fi
+          cargo test --workspace --locked
+      - name: lint workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: verify core without plugin source
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          moved="$(mktemp -d)"
+          trap 'mv "$moved/plugins" plugins; rmdir "$moved"' EXIT
+          mv plugins "$moved/plugins"
+          cargo check --locked -p polaris-server
+
+  plugins:
+    name: plugin ${{ matrix.plugin }} / ${{ matrix.platform }}
+    needs: plan
+    if: needs.plan.outputs.has_plugins == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.plugin_matrix) }}
+    env:
+      PLUGIN_ID: ${{ matrix.plugin }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: cache independent plugin dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/${{ matrix.plugin }} -> target
+          key: ${{ matrix.plugin }}-${{ needs.plan.outputs.package == 'true' && 'release' || 'validation' }}-v1
+          cache-on-failure: true
+      - name: test independent plugin
+        shell: bash
+        run: cargo test --manifest-path "plugins/$PLUGIN_ID/Cargo.toml" --locked --all-features
+      - name: lint independent plugin
+        shell: bash
+        run: cargo clippy --manifest-path "plugins/$PLUGIN_ID/Cargo.toml" --locked --all-targets --all-features -- -D warnings
+      - uses: actions/setup-node@v4
+        if: needs.plan.outputs.package == 'true'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/polaris-app/package-lock.json
+      - name: package independent plugin
+        if: needs.plan.outputs.package == 'true'
+        shell: bash
+        run: |
+          bash scripts/build-plugins.sh "$PLUGIN_ID"
+          mkdir -p dist
+          cp "target/plugins/$PLUGIN_ID.zip" "dist/$PLUGIN_ID-$PLATFORM.zip"
+      - name: upload plugin package
+        if: needs.plan.outputs.package == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-plugin-${{ matrix.plugin }}-${{ matrix.platform }}
+          path: dist/${{ matrix.plugin }}-${{ matrix.platform }}.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  msrv:
+    name: runtime Rust 1.88 compatibility
+    needs: plan
+    if: needs.plan.outputs.core == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-v1
+          cache-on-failure: true
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
+      - run: cargo check --locked -p polaris-runtime -p polaris-protocol
+
+  web:
+    name: frontend verification and bundle
+    needs: plan
+    if: needs.plan.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: web-protocol-v1
+          cache-on-failure: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/polaris-app/package-lock.json
+      - name: verify generated protocol
+        run: |
+          cargo run --locked -p polaris-protocol --bin generate-ts
+          git diff --exit-code -- web/polaris-app/src/lib/protocol/generated
+          test -z "$(git ls-files --others --exclude-standard -- web/polaris-app/src/lib/protocol/generated)"
+      - name: install frontend dependencies
+        run: npm ci --prefix web/polaris-app
+      - name: check frontend types
+        run: npm --prefix web/polaris-app run check
+      - name: install browser
+        run: npm --prefix web/polaris-app exec -- playwright install --with-deps chromium
+      - name: frontend layout tests
+        run: npm --prefix web/polaris-app test
+      - name: build verified web bundle
+        run: bash scripts/build-web.sh --prepared
+      - name: upload shared web bundle
+        if: needs.plan.outputs.package == 'true' || needs.plan.outputs.deploy == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-web-bundle
+          path: crates/polaris-web/web/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  package_core:
+    name: package core ${{ matrix.platform }}
+    needs: [plan, core, web]
+    if: needs.plan.outputs.package == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -34,105 +239,42 @@ jobs:
           - platform: windows
             os: windows-latest
             archive: polaris-windows-x86_64.zip
-
     steps:
-      - name: checkout
-        uses: actions/checkout@v4
-
-      - name: install rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: install node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: cache cargo
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cache release dependencies
         uses: Swatinem/rust-cache@v2
-
-      - name: install linux dependencies
+        with:
+          key: core-release-v1
+          cache-on-failure: true
+      - name: install Linux desktop dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libdbus-1-dev \
-            libfontconfig1-dev \
-            libwebkit2gtk-4.1-dev \
-            libwayland-dev \
-            libx11-dev \
-            libx11-xcb-dev \
-            libxcb1-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libxcursor-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            xinput \
-            pkg-config
-
-      - name: verify generated protocol
+        run: bash scripts/install-ci-linux-deps.sh
+      - name: remove committed web bundle before restoring verified artifact
         shell: bash
-        run: |
-          cargo run --locked -p polaris-protocol --bin generate-ts
-          git diff --exit-code -- web/polaris-app/src/lib/protocol/generated
-          test -z "$(git ls-files --others --exclude-standard -- web/polaris-app/src/lib/protocol/generated)"
-
-      - name: test workspace
-        run: cargo test --workspace --locked
-
-      - name: lint workspace
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: verify plugin dependency boundaries
-        shell: bash
-        run: python3 scripts/check-plugin-boundaries.py
-
-      - name: test independent plugins
-        shell: bash
-        run: |
-          set -euo pipefail
-          for manifest in plugins/*/Cargo.toml; do
-            cargo test --manifest-path "$manifest" --target-dir target --locked --all-features
-            cargo clippy --manifest-path "$manifest" --target-dir target --locked --all-targets --all-features -- -D warnings
-          done
-
-      - name: build web client
-        shell: bash
-        run: bash scripts/build-web.sh
-
+        run: rm -rf crates/polaris-web/web
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-web-bundle
+          path: crates/polaris-web/web
       - name: build release binaries
         run: cargo build --release --locked --bin polaris-ui --bin polaris-server
-
-      - name: verify core without plugin source
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          moved="$(mktemp -d)"
-          trap 'mv "$moved/plugins" plugins; rmdir "$moved"' EXIT
-          mv plugins "$moved/plugins"
-          cargo check --locked -p polaris-server
-
       - name: verify packaged runtime starts
         run: target/release/polaris-server --help
-
       - name: package unix binaries
         if: runner.os != 'Windows'
+        shell: bash
         run: |
           set -euo pipefail
           bundle_dir="dist/polaris-${{ matrix.platform }}"
           mkdir -p "$bundle_dir"
-          cp target/release/polaris-ui "$bundle_dir/"
-          cp target/release/polaris-server "$bundle_dir/"
+          cp target/release/polaris-ui target/release/polaris-server "$bundle_dir/"
           cat > "$bundle_dir/README.txt" <<'EOF'
           Polaris release binaries
-
           polaris-ui starts the desktop app and launches polaris-server automatically when both binaries are in the same directory.
-          polaris-server runs the local runtime API without optional plugin dependencies.
           Optional plugins are installed separately from their ZIP packages.
           EOF
           tar -czf "dist/${{ matrix.archive }}" -C dist "polaris-${{ matrix.platform }}"
-
       - name: package windows binaries
         if: runner.os == 'Windows'
         shell: pwsh
@@ -143,26 +285,11 @@ jobs:
           Copy-Item target/release/polaris-server.exe $bundleDir/
           @"
           Polaris release binaries
-
           polaris-ui.exe starts the desktop app and launches polaris-server.exe automatically when both binaries are in the same directory.
-          polaris-server.exe runs the local runtime API. Optional capabilities are distributed as independent plugin packages.
           Optional plugins are installed separately from their ZIP packages.
           "@ | Set-Content -Path "$bundleDir/README.txt"
           Compress-Archive -Path $bundleDir -DestinationPath "dist/${{ matrix.archive }}" -Force
-
-      - name: build independent plugin packages
-        shell: bash
-        run: bash scripts/build-plugins.sh
-
-      - name: upload plugin packages
-        uses: actions/upload-artifact@v4
-        with:
-          name: polaris-plugins-${{ matrix.platform }}
-          path: target/plugins/*.zip
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: upload artifact
+      - name: upload core package
         uses: actions/upload-artifact@v4
         with:
           name: polaris-${{ matrix.platform }}
@@ -170,32 +297,84 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  msrv:
-    name: runtime Rust 1.88 compatibility
+  deploy:
+    name: deploy verified web bundle
+    needs: [plan, web]
+    if: needs.plan.outputs.deploy == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: polaris-pages-deploy
+      cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88.0
-      - run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
-      - run: cargo check --locked -p polaris-runtime -p polaris-protocol
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-web-bundle
+          path: web-bundle
+      - name: deploy Cloudflare Pages
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ] || [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "missing Cloudflare secrets" >&2
+            exit 1
+          fi
+          npx --yes wrangler pages project create polaris --production-branch main || true
+          npx --yes wrangler pages deploy web-bundle --project-name polaris --branch main
 
-  web-layout:
-    uses: ./.github/workflows/test-web-layout.yml
+  gate:
+    name: CI gate
+    if: always()
+    needs: [plan, core, plugins, msrv, web, package_core, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: enforce every planned check
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          needs = json.loads(os.environ["RESULTS"])
+          if needs["plan"]["result"] != "success":
+              raise SystemExit("CI planning failed")
+          outputs = needs["plan"]["outputs"]
+          expected = {
+              "core": outputs["core"] == "true",
+              "msrv": outputs["core"] == "true",
+              "plugins": outputs["has_plugins"] == "true",
+              "web": outputs["web"] == "true",
+              "package_core": outputs["package"] == "true",
+              "deploy": outputs["deploy"] == "true",
+          }
+          failed = []
+          for job, required in expected.items():
+              result = needs[job]["result"]
+              want = "success" if required else "skipped"
+              print(f"{job}: {result} (expected {want})")
+              if result != want:
+                  failed.append(job)
+          if failed:
+              raise SystemExit("CI gate failed: " + ", ".join(failed))
+          PY
 
   release:
     name: attach tag release assets
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [build, web-layout, msrv]
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: gate
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - name: download artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
+          pattern: polaris-*
           path: artifacts
-
-      - name: publish release assets
-        uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/**/*

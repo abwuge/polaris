@@ -6,8 +6,8 @@ published from `crates/polaris-web/web`.
 ## Recommended Deploy
 
 Use GitHub Actions to build once, then upload the finished static directory to
-Cloudflare Pages. The existing `.github/workflows/deploy-pages.yml` workflow
-does this automatically when these GitHub repository secrets are present:
+Cloudflare Pages. The web and deploy jobs in `.github/workflows/build-binaries.yml`
+share one verified artifact and deploy on affected main pushes (or an explicit manual deploy) when these GitHub repository secrets are present:
 
 - `CLOUDFLARE_ACCOUNT_ID`
 - `CLOUDFLARE_API_TOKEN`

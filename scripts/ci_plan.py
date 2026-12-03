@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Plan CI from the last successful main push, never from an unvalidated parent."""
+import argparse
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import subprocess
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+PLATFORMS = (
+    {"platform": "linux", "os": "ubuntu-latest"},
+    {"platform": "macos", "os": "macos-latest"},
+    {"platform": "windows", "os": "windows-latest"},
+)
+
+
+def command(*args):
+    return subprocess.check_output(args, cwd=ROOT, text=True)
+
+
+def metadata(manifest):
+    return json.loads(command("cargo", "metadata", "--locked", "--no-deps",
+                              "--format-version", "1", "--manifest-path", str(manifest)))
+
+
+def discover():
+    """Derive local dependencies from Cargo, including build/dev/optional deps."""
+    roots = sorted((ROOT / "plugins").glob("*/Cargo.toml"))
+    packages = {}
+    plugin_ids = []
+    for manifest in [ROOT / "Cargo.toml", *roots]:
+        for pkg in metadata(manifest)["packages"]:
+            path = pathlib.Path(pkg["manifest_path"]).resolve().parent
+            packages[path] = pkg
+    for manifest in roots:
+        folder = manifest.parent
+        name = folder.name
+        if not re.fullmatch(r"[a-z0-9-]+", name):
+            raise ValueError(f"Invalid plugin ID: {name}")
+        spec = json.loads((folder / "package-spec.json").read_text())
+        desc = json.loads((folder / "plugin.json").read_text())
+        pkg = packages[folder.resolve()]
+        bins = {t["name"]: t for t in pkg["targets"] if "bin" in t["kind"]}
+        requested = [spec["worker"], *spec["extra_binaries"]]
+        features = set(spec["features"])
+        if (desc["id"] != name or desc["version"] != 2
+                or desc["browser_extension"] != (spec["client"] is not None)
+                or not features <= set(pkg["features"])
+                or len(requested) != len(set(requested))
+                or any(b not in bins or not set(bins[b].get("required-features", [])) <= features
+                       for b in requested)):
+            raise ValueError(f"Invalid plugin package contract: {name}")
+        if spec["client"] is not None:
+            client = (folder / spec["client"]).resolve()
+            if not client.is_relative_to(folder.resolve()) or not client.is_file():
+                raise ValueError(f"Invalid plugin client: {name}")
+        plugin_ids.append(name)
+
+    def closure(path):
+        seen = set()
+        todo = [path.resolve()]
+        while todo:
+            item = todo.pop()
+            if item in seen:
+                continue
+            if not item.is_relative_to(ROOT) or item not in packages:
+                raise ValueError(f"Unknown local dependency: {item}")
+            seen.add(item)
+            todo.extend(pathlib.Path(dep["path"]).resolve()
+                        for dep in packages[item]["dependencies"] if dep.get("path"))
+        return {p.relative_to(ROOT).as_posix() for p in seen}
+
+    plugins = {name: closure(ROOT / "plugins" / name) for name in plugin_ids}
+    web_deps = closure(ROOT / "crates/polaris-protocol") | {"crates/polaris-web"}
+    return plugins, web_deps
+
+
+def under(path, root):
+    return path == root or path.startswith(root + "/")
+
+
+def select(changes, plugins, web_deps):
+    """Unknown inputs invalidate every gate; only explicit docs are ignored."""
+    all_plugins = set(plugins)
+    if changes is None:
+        return True, True, all_plugins
+    core, web, selected = False, False, set()
+    for path in changes:
+        if path in {"README.md", "AGENTS.md"} or under(path, "docs"):
+            continue
+        if under(path, "crates"):
+            core = True
+            web |= any(under(path, dep) for dep in web_deps)
+            selected |= {name for name, deps in plugins.items()
+                         if any(under(path, dep) for dep in deps)}
+        elif under(path, "plugins"):
+            affected = {name for name, deps in plugins.items()
+                        if any(under(path, dep) for dep in deps)}
+            if not affected:  # deleted, renamed or unrecognized plugin
+                return True, True, all_plugins
+            selected |= affected
+        elif under(path, "web"):
+            web = True
+            if path in {"web/polaris-app/package.json", "web/polaris-app/package-lock.json"}:
+                selected |= all_plugins
+        elif under(path, "prompts"):
+            core = True
+        elif path in {"scripts/build-web.sh", "scripts/build-web-cloudflare.sh",
+                      "scripts/deploy-web-cloudflare.sh", "wrangler.toml"}:
+            web = True
+        elif path in {"scripts/build-plugins.sh", "scripts/package-plugins.mjs"}:
+            selected |= all_plugins
+        else:
+            return True, True, all_plugins
+    return core, web, selected
+
+
+def baseline(head):
+    """Use a successful push on this history, and require a full check each UTC week."""
+    try:
+        runs = json.loads(command(
+            "gh", "run", "list", "--repo", os.environ["GITHUB_REPOSITORY"],
+            "--workflow", "build-binaries.yml", "--branch", "main",
+            "--event", "push", "--status", "success", "--limit", "30",
+            "--json", "headSha,createdAt"))
+        week = dt.datetime.now(dt.timezone.utc).isocalendar()[:2]
+        for run in runs:
+            sha = run["headSha"]
+            created = dt.datetime.fromisoformat(run["createdAt"].replace("Z", "+00:00"))
+            if (sha != head and created.isocalendar()[:2] == week
+                    and subprocess.run(["git", "merge-base", "--is-ancestor", sha, head],
+                                       cwd=ROOT, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL).returncode == 0):
+                return sha
+    except (KeyError, ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"No trustworthy CI baseline: {type(exc).__name__}")
+    return None
+
+
+def changed_paths(base, head):
+    if base is None:
+        return None
+    try:
+        if subprocess.run(["git", "merge-base", "--is-ancestor", base, head],
+                          cwd=ROOT).returncode != 0:
+            return None
+        return set(filter(None, command("git", "diff", "--no-renames", "--name-only",
+                                        "-z", base, head).split("\0")))
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def make_plan(plugins, web_deps, changes, event, ref, package_requested, deploy_requested):
+    main = ref == "refs/heads/main"
+    package = ref.startswith("refs/tags/v") or (event == "workflow_dispatch" and package_requested)
+    # PRs, releases and manual validations always run the full gate.
+    if event != "push" or not main or package:
+        changes = None
+    core, web, selected = select(changes, plugins, web_deps)
+    deploy = main and ((event == "push" and web)
+                       or (event == "workflow_dispatch" and deploy_requested))
+    matrix = {"include": [dict(platform, plugin=name)
+                          for name in sorted(selected) for platform in PLATFORMS]}
+    return {"core": core, "web": web, "has_plugins": bool(selected),
+            "plugin_matrix": matrix, "package": package, "deploy": deploy,
+            "plugins": sorted(selected)}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base", help="explicit baseline for local verification")
+    parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", "push"))
+    parser.add_argument("--ref", default=os.environ.get("GITHUB_REF", "refs/heads/main"))
+    parser.add_argument("--package", action="store_true")
+    parser.add_argument("--deploy", action="store_true")
+    args = parser.parse_args()
+    plugins, web_deps = discover()
+    head = command("git", "rev-parse", "HEAD").strip()
+    base = args.base
+    if base is None and args.event == "push" and args.ref == "refs/heads/main":
+        base = baseline(head)
+    changes = changed_paths(base, head)
+    plan = make_plan(plugins, web_deps, changes, args.event, args.ref,
+                     args.package or os.environ.get("PACKAGE_REQUESTED") == "true",
+                     args.deploy or os.environ.get("DEPLOY_REQUESTED") == "true")
+    print(json.dumps({"baseline": base, "changed_paths": sorted(changes) if changes is not None else None,
+                      "plan": plan}, indent=2))
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with open(output, "a", encoding="utf-8") as f:
+            for key, value in plan.items():
+                f.write(f"{key}={json.dumps(value, separators=(',', ':'))}\n")
+
+
+if __name__ == "__main__":
+    main()

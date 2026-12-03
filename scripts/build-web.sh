@@ -7,15 +7,19 @@ cd "$(dirname "$0")/.."
 APP_DIR=web/polaris-app
 WEB_DIR=crates/polaris-web/web
 
-echo "=> install frontend dependencies"
-npm ci --prefix "$APP_DIR"
-
-echo "=> generate protocol bindings"
-cargo run -p polaris-protocol --bin generate-ts
-
-echo "=> typecheck frontend"
-npm run --prefix "$APP_DIR" check
-
+# CI has already installed dependencies, verified generated bindings and checked types.
+case "${1:-}" in
+  "")
+    echo "=> install frontend dependencies"
+    npm ci --prefix "$APP_DIR"
+    echo "=> generate protocol bindings"
+    cargo run --locked -p polaris-protocol --bin generate-ts
+    echo "=> typecheck frontend"
+    npm run --prefix "$APP_DIR" check
+    ;;
+  --prepared) ;;
+  *) echo "Unknown option: $1" >&2; exit 2 ;;
+esac
 echo "=> build frontend"
 npm run --prefix "$APP_DIR" build
 
