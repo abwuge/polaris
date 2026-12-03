@@ -559,6 +559,44 @@ async fn natural_project_correction_wins_single_recall_slot_with_original_source
 }
 
 #[tokio::test]
+async fn historical_user_correction_is_recovered_and_reaches_next_project_request() {
+    let (tmp, service, _) = setup().await;
+    let workspace = tmp.path().to_str().unwrap();
+    let origin = service.store.queue_task("本机更新".into(), Default::default(), workspace, true).await.unwrap();
+    let source = Uuid::parse_str("c06f3e45-0046-4121-a58f-175d1ccff388").unwrap();
+    let raw = "我去你妈的，每条对话最后都你妈说不重启，我他妈每条对话都纠正你重启，你他妈记忆呢？";
+    let message = ChatMessage {
+        id: source, seq: 0, task_id: origin, timestamp: chrono::Utc::now(),
+        sender: ChatSender::User, recipients: vec![], kind: ChatKind::Message,
+        content: raw.into(), reply_to: None, quote: None, images: vec![],
+        private: false, deliveries: vec![],
+    };
+    // Emulate the previous server: the public chat was stored, but no memory was captured.
+    service.store.append_chat(message.clone()).await.unwrap();
+    let private = Uuid::new_v4();
+    service.store.append_chat(ChatMessage { id: private, private: true, ..message }).await.unwrap();
+    assert!(service.store.memory_records(Some(workspace)).await.unwrap().is_empty());
+    let other = tempfile::tempdir().unwrap();
+    assert!(!service.store.recover_public_chat_correction(source, other.path().to_str().unwrap()).await.unwrap());
+    assert!(!service.store.recover_public_chat_correction(private, workspace).await.unwrap());
+    assert!(service.store.recover_public_chat_correction(source, workspace).await.unwrap());
+    assert!(!service.store.recover_public_chat_correction(source, workspace).await.unwrap());
+    let record = service.store.memory_record(&format!("chat-correction:{source}")).await.unwrap();
+    assert_eq!(record.content, raw);
+    assert_eq!(record.scope, scope(workspace));
+    for (path, expected) in [(workspace, true), (other.path().to_str().unwrap(), false)] {
+        let target = task(&service, path).await;
+        let capture = Arc::new(Capture(Mutex::new(vec![])));
+        let mut input = request();
+        input.messages[0].content = "新桌面包已构建，决定如何交付和重启".into();
+        service.client(capture.clone(), target, AgentRole::Assistant).complete(input).await.unwrap();
+        let wire = serde_json::to_string(&capture.0.lock().unwrap()[0].response_input()).unwrap();
+        assert_eq!(wire.contains(&source.to_string()), expected);
+        assert_eq!(wire.contains(raw), expected);
+    }
+}
+
+#[tokio::test]
 async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     let (tmp, service, task) = setup().await;
     let mut settings = service.store.load_app_settings().await.unwrap();

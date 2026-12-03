@@ -37,7 +37,17 @@ fn standing_chat_body(content: &str, private: bool) -> Option<&str> {
         let lower = clause.to_ascii_lowercase();
         let zh_future = ["以后", "今后", "往后", "从现在起", "每次", "每回"];
         let en_future = ["from now on", "going forward", "in future", "in the future", "every time"];
-        (zh_future.iter().any(|marker| clause.starts_with(marker))
+        let repeated_directive = ["我已经反复说过", "我已经多次说过", "我反复说过"]
+            .iter().any(|marker| clause.starts_with(marker))
+            && ["要", "必须", "不要"].iter().any(|word| clause.contains(word));
+        // A first-person report of repeatedly correcting the assistant also
+        // describes a standing direction, even without an opening future marker.
+        let repeated_correction = clause.starts_with('我')
+            && ["每条对话都纠正你", "每次都纠正你", "每次都提醒你"]
+                .iter().any(|marker| clause.split_once(marker)
+                    .is_some_and(|(_, direction)| !direction.trim().is_empty()));
+        repeated_directive || repeated_correction
+            || (zh_future.iter().any(|marker| clause.starts_with(marker))
             && ["要", "必须", "不要", "别", "都得", "都先", "默认", "一律"].iter().any(|word| clause.contains(word)))
             || (en_future.iter().any(|marker| lower.starts_with(marker))
                 && ["always ", "never ", "must ", "do not ", "don't ", "make sure "].iter().any(|word| lower.contains(word)))
@@ -54,6 +64,30 @@ struct CorrectionEvidence {
 }
 
 impl Store {
+    /// Reprocess one explicitly selected stored public user message. This is
+    /// not a scan: no other message is reconsidered and no existing record is revived.
+    pub async fn recover_public_chat_correction(&self, id: Uuid, workspace: &str) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT m.body, t.workspace FROM chat_messages m JOIN tasks t ON t.id=m.task_id WHERE m.id=?",
+        ).bind(id.to_string()).fetch_optional(&mut *tx).await?;
+        let Some((body, original_workspace)) = row else { return Ok(false) };
+        let message: ChatMessage = serde_json::from_str(&body)?;
+        if message.id != id || message.private || message.sender != ChatSender::User
+            || message.kind != ChatKind::Message || scope(workspace) != scope(&original_workspace)
+        {
+            return Ok(false);
+        }
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE id=?)")
+            .bind(id.to_string()).fetch_one(&mut *tx).await?;
+        if exists { return Ok(false) }
+        self.ingest_chat_correction(&mut tx, &message).await?;
+        let saved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE id=? AND kind=?)")
+            .bind(id.to_string()).bind(PROJECT_KIND).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
     pub(crate) async fn ingest_chat_correction(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
@@ -222,7 +256,10 @@ fn standing_chat_marker() {
         standing_chat_body("Remember privately for this project: Use this.", true),
         Some("Use this.")
     );
+    let repeated = "我已经反复说过，交付前要重启";
+    assert_eq!(standing_chat_body(repeated, false), Some(repeated));
     for (text, private) in [
+        (repeated, true),
         ("Ordinary project chat.", false),
         ("Please note: Project correction: Use this.", false),
         ("Project correction:\n ", false),
