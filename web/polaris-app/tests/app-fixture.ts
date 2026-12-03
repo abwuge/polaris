@@ -19,6 +19,7 @@ const settings: AppSettings = {
 export const runningTask = '检查前端布局 / Check frontend layout';
 const tasks: TaskRow[] = Array.from({ length: 5 }, (_, index) => ({
   id: `layout-task-${index}`, status: index ? 'succeeded' : 'running',
+  title: null,
   goal_text: index ? `Previous layout task ${index}` : runningTask,
   workspace: '/workspace/layout',
 }));
@@ -37,7 +38,7 @@ function respond(command: Command, seq: number): ServerEvent {
     };
     case 'list_provider_models': return { type: 'provider_models', provider_id: command.provider_id, models: [] };
     case 'get_task_snapshot': return {
-      type: 'task_snapshot', task_id: command.task_id, recent_events: [], models: [], agents: [], messages: [],
+      type: 'task_snapshot', title: null, task_id: command.task_id, recent_events: [], models: [], agents: [], messages: [],
       use_memory: true, decisions: [], status: 'running', goal_text: runningTask,
       progress: { steps: 3, tokens_used: 420, wall_clock_secs: 38, pct_used: 0 },
     };

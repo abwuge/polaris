@@ -74,10 +74,26 @@ pub enum ExecutorStep {
 pub struct DelegatedTask {
     pub title: String,
     pub instruction: String,
-    pub role: polaris_core::AgentRole,
+    pub role: DelegatedRole,
     pub model: Option<String>,
     pub dod: polaris_core::DefinitionOfDone,
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegatedRole {
+    Executor,
+    Technical,
+}
+
+impl From<DelegatedRole> for polaris_core::AgentRole {
+    fn from(role: DelegatedRole) -> Self {
+        match role {
+            DelegatedRole::Executor => Self::Executor,
+            DelegatedRole::Technical => Self::TechDirector,
+        }
+    }
+}
+
 pub struct Executor {
     system: String,
     prompt_cache_key: String,
@@ -94,6 +110,8 @@ pub struct Executor {
     pending_intervention: Option<String>,
     goal_text: String,
     followup: Option<String>,
+    title_requested: bool,
+    task_title: Option<String>,
     dod: Vec<String>,
     /// Token usage accumulated since `take_usage` was last called.
     pending_usage: TokenUsage,
@@ -148,6 +166,8 @@ impl Executor {
             pending_intervention: None,
             goal_text,
             followup: None,
+            title_requested: false,
+            task_title: None,
             dod,
             pending_usage: TokenUsage::default(),
             context: polaris_core::ContextSettings::default(),
@@ -166,6 +186,23 @@ impl Executor {
     pub(crate) fn with_followup(mut self, context: String) -> Self {
         self.followup = Some(context);
         self
+    }
+
+    pub(crate) fn request_task_title(&mut self, followup: bool, current: Option<&str>) {
+        let request = if followup {
+            let current = serde_json::to_string(&current).expect("serialize optional title");
+            format!("Current title (JSON string or null): {current}. If the latest user request changes the subject, suggest a replacement. Omit the field for routine follow-up when the title still fits. If there is no title, suggest one.")
+        } else {
+            "Suggest a title for the user's initial task.".to_owned()
+        };
+        self.append_context(format!(
+            "{request} Include it as the optional top-level JSON string field \"task_title\" alongside your next normal step only. Use the user's language and at most 80 characters of one-line plain text."
+        ));
+        self.title_requested = true;
+    }
+
+    pub(crate) fn take_task_title(&mut self) -> Option<String> {
+        self.task_title.take()
     }
 
     pub(crate) fn resume(&mut self, context: polaris_core::ContextSettings) {
@@ -369,14 +406,14 @@ impl Executor {
     /// - `None` — no work to do (e.g. Done was reached on a previous step
     ///   and the caller hasn't picked it up yet)
     pub async fn step(&mut self) -> Result<String> {
-        self.step_with_reflection(None, None).await.map(|(line, _)| line)
+        let (step, changes) = self.decide_step(None).await?;
+        self.execute_step(step, changes, None).await.map(|(line, _)| line)
     }
 
-    pub(crate) async fn step_with_reflection(
+    pub(crate) async fn decide_step(
         &mut self,
         reflection: Option<&LiveReflection>,
-        conversations: Option<&ConversationAccess<'_>>,
-    ) -> Result<(String, Option<Vec<MemoryProposal>>)> {
+    ) -> Result<(ExecutorStep, Option<Vec<MemoryProposal>>)> {
         let mut compacted_this_step = false;
         if self.context.enabled
             && self.context.trigger_bytes.is_some_and(|threshold| {
@@ -414,7 +451,10 @@ impl Executor {
             };
             self.pending_usage.add(response.usage);
             match parse_step(&response.text) {
-                Ok(step) => {
+                Ok((step, title)) => {
+                    if std::mem::take(&mut self.title_requested) {
+                        self.task_title = title;
+                    }
                     let changes = reflection
                         .filter(|checkpoint| checkpoint.follows(self.archived_steps))
                         .and_then(|checkpoint| checkpoint.result(&response.text));
@@ -430,6 +470,15 @@ impl Executor {
             }
         };
 
+        Ok((step, changes))
+    }
+
+    pub(crate) async fn execute_step(
+        &mut self,
+        step: ExecutorStep,
+        changes: Option<Vec<MemoryProposal>>,
+        conversations: Option<&ConversationAccess<'_>>,
+    ) -> Result<(String, Option<Vec<MemoryProposal>>)> {
         if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Run { .. }) {
             self.track_workspace().await?;
         }
@@ -628,11 +677,6 @@ impl Executor {
                     || tasks.iter().any(|t| {
                         t.title.trim().is_empty()
                             || t.instruction.trim().is_empty()
-                            || !matches!(
-                                t.role,
-                                polaris_core::AgentRole::Executor
-                                    | polaris_core::AgentRole::TechDirector
-                            )
                     })
                 {
                     return Err(ExecutorError::Parse("invalid delegation; only controllers create execution or technical children".into(), String::new()));
@@ -674,6 +718,7 @@ impl Executor {
                     Ok(s) => s.lines().count() as i64,
                     Err(_) => 0,
                 };
+                tracing::trace!(target: "polaris::executor::dispatch", action = "edit", "dispatching executor action");
                 tokio::fs::write(&path, contents).await?;
                 let new_lines = contents.lines().count() as i64;
                 let lines_changed = (new_lines - prev_lines).unsigned_abs() as u32;
@@ -812,25 +857,48 @@ fn resolve_workspace_path(workspace: &std::path::Path, file: &str) -> std::io::R
     Ok(full)
 }
 
-fn parse_step(text: &str) -> std::result::Result<ExecutorStep, String> {
-    if let Ok(s) = serde_json::from_str::<ExecutorStep>(text.trim()) {
-        return Ok(s);
+fn parse_step(text: &str) -> std::result::Result<(ExecutorStep, Option<String>), String> {
+    fn decode(json: &str) -> serde_json::Result<(ExecutorStep, Option<String>)> {
+        let step = serde_json::from_str::<ExecutorStep>(json)?;
+        let title = serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .and_then(|value| normalize_task_title(value.get("task_title")?.as_str()?));
+        Ok((step, title))
     }
-    let mut last_err = "no JSON".to_string();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            if let Some(end) = find_json_object_end(text, i) {
-                match serde_json::from_str::<ExecutorStep>(&text[i..=end]) {
-                    Ok(step) => return Ok(step),
-                    Err(e) => last_err = e.to_string(),
-                }
+
+    let text = text.trim();
+    // A complete object has one schema error; nested fields are not actions.
+    if text.starts_with('{') && find_json_object_end(text, 0) == Some(text.len() - 1) {
+        return decode(text).map_err(|error| error.to_string());
+    }
+    let mut first_error = None;
+    let mut cursor = 0;
+    while let Some(i) = text[cursor..].find('{').map(|offset| cursor + offset) {
+        if let Some(end) = find_json_object_end(text, i) {
+            match decode(&text[i..=end]) {
+                Ok(step) => return Ok(step),
+                Err(error) => { first_error.get_or_insert_with(|| error.to_string()); }
             }
+            cursor = end + 1;
+        } else {
+            break;
         }
-        i += 1;
     }
-    Err(last_err)
+    Err(first_error.unwrap_or_else(|| "no JSON".into()))
+}
+
+fn normalize_task_title(title: &str) -> Option<String> {
+    if title.chars().any(|c| {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '<' | '>' | '`')
+    }) {
+        return None;
+    }
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 80 {
+        return None;
+    }
+    let redacted = crate::memory::scrub(title);
+    (redacted.chars().count() <= 80).then_some(redacted)
 }
 
 fn find_json_object_end(text: &str, start: usize) -> Option<usize> {
@@ -1168,7 +1236,7 @@ mod tests {
                     model: None,
                     title: "worker".into(),
                     instruction: "do work".into(),
-                    role: polaris_core::AgentRole::Executor,
+                    role: DelegatedRole::Executor,
                     dod: polaris_core::DefinitionOfDone {
                         criteria: vec![],
                         checks: vec![],
@@ -1191,15 +1259,76 @@ mod tests {
             .contains("子任务冲突"));
     }
 
+    #[tokio::test]
+    async fn followup_title_instructions_append_after_the_full_cached_prefix() {
+        let workspace = tempfile::tempdir().unwrap();
+        let client = Scripted::new(vec![
+            response(r#"{"step":"done","summary":"initial","task_title":"Initial title"}"#, 11),
+            response(r#"{"step":"done","summary":"later","task_title":"Next title"}"#, 11),
+        ]);
+        let mut executor = Executor::new(
+            client.clone(),
+            ModelId::from("test"),
+            workspace.path().into(),
+            "Original request".into(),
+            Vec::new(),
+        );
+        executor.request_task_title(false, None);
+        executor.step().await.unwrap();
+        assert_eq!(executor.take_task_title().as_deref(), Some("Initial title"));
+        executor.resume(polaris_core::ContextSettings::default());
+        executor.request_task_title(true, Some("Initial title"));
+        executor.step().await.unwrap();
+        assert_eq!(executor.take_task_title().as_deref(), Some("Next title"));
+
+        let requests = client.requests.lock().unwrap();
+        let prefix = requests[0].response_input();
+        let next = requests[1].response_input();
+        assert_eq!(requests[0].prompt_cache_key, requests[1].prompt_cache_key);
+        assert!(next.starts_with(&prefix));
+        assert!(next.last().unwrap()["content"].as_str().unwrap().contains("Initial title"));
+        assert!(requests[1].messages[0].content.contains("## Goal\nOriginal request"));
+    }
+
+    #[test]
+    fn optional_task_title_accepts_plain_localized_text_without_affecting_action() {
+        for (title, expected) in [
+            (serde_json::json!("  修改输出文件  "), Some("修改输出文件")),
+            (serde_json::Value::Null, None),
+            (serde_json::json!(42), None),
+            (serde_json::json!("   "), None),
+            (serde_json::json!("line\nline"), None),
+            (serde_json::json!("<b>markup</b>"), None),
+            (serde_json::json!("x".repeat(81)), None),
+        ] {
+            let json = serde_json::json!({"step":"done", "summary":"ok", "task_title":title});
+            let (step, title) = parse_step(&format!("```json\n{json}\n```")).unwrap();
+            assert!(matches!(step, ExecutorStep::Done { .. }));
+            assert_eq!(title.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn technical_delegation_uses_controller_role_names() {
+        let payload = r#"{"step":"delegate","tasks":[{"title":"Design","role":"technical","instruction":"Plan the subsystem","dod":{"criteria":[],"checks":[]}}],"integration_checks":[],"intent":"plan"}"#;
+        let (ExecutorStep::Delegate { tasks, .. }, _) = parse_step(payload).unwrap() else {
+            panic!("expected delegation");
+        };
+        assert_eq!(polaris_core::AgentRole::from(tasks[0].role), polaris_core::AgentRole::TechDirector);
+        let bad = payload.replace("technical", "quality_gate");
+        let err = parse_step(&format!("```json\n{bad}\n```")).unwrap_err();
+        assert!(err.contains("quality_gate") && err.contains("technical"), "{err}");
+    }
+
     #[test]
     fn parse_step_handles_pure_json() {
-        let s = parse_step(r#"{"step":"done","summary":"ok"}"#).unwrap();
+        let (s, _) = parse_step(r#"{"step":"done","summary":"ok"}"#).unwrap();
         assert!(matches!(s, ExecutorStep::Done { .. }));
     }
 
     #[test]
     fn parse_step_ignores_braces_in_surrounding_prose() {
-        let s = parse_step(
+        let (s, _) = parse_step(
             r#"I'll inspect {config} next: {"step":"read","file":"a.rs","intent":"check {a}"} (done with {b})"#,
         )
         .unwrap();
@@ -1244,7 +1373,7 @@ mod tests {
 
     #[test]
     fn parse_step_extracts_from_prose() {
-        let s = parse_step(
+        let (s, _) = parse_step(
             "Sure, here is the next step:\n```json\n{\"step\":\"done\",\"summary\":\"ok\"}\n```\nThanks!",
         )
         .unwrap();

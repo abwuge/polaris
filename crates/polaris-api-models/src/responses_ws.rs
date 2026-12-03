@@ -16,7 +16,7 @@ use tokio_tungstenite::{
 
 use crate::{
     responses::{self, ResponseStream},
-    LlmError, LlmRequest, LlmResponse,
+    LlmError, LlmRequest, LlmResponse, TransientKind,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -335,9 +335,9 @@ impl Connection {
 
 fn disconnected(output_started: bool) -> ExchangeError {
     if output_started {
-        ExchangeError::Inference(LlmError::Parse(
-            "模型 WebSocket 在生成期间中断，请重试".into(),
-        ))
+        // Output stays inside exchange until completion. The caller can repeat
+        // the logical input, but this attempt's socket and replay state are gone.
+        ExchangeError::Inference(LlmError::transient(TransientKind::InterruptedStream))
     } else {
         ExchangeError::Reconnect
     }

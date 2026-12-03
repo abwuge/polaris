@@ -12,6 +12,18 @@ struct RejectedDelivery {
     reason: String,
     user_seq: u64,
 }
+pub(super) struct ExecutionRound {
+    revisions: u64,
+    dod: DefinitionOfDone,
+    repair_commands: HashSet<String>,
+    ran_new_repair: bool,
+    rejected: Option<RejectedDelivery>,
+    delegated: bool,
+    proposal: Option<(String, u64)>,
+    acceptance_checks: Vec<crate::qa::CheckResult>,
+    review_saved_work: bool,
+}
+
 impl RunContext {
     pub(super) fn node<'a>(
         self: &'a Arc<Self>,
@@ -25,7 +37,7 @@ impl RunContext {
         self: &'a Arc<Self>,
         mut node: AgentNode,
         workspace: PathBuf,
-        checkpoint: Option<Executor>,
+        checkpoint: Option<(Executor, ExecutionRound)>,
     ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             node.status = AgentStatus::Running;
@@ -52,7 +64,7 @@ impl RunContext {
         self: &Arc<Self>,
         node: &mut AgentNode,
         workspace: PathBuf,
-        checkpoint: Option<Executor>,
+        checkpoint: Option<(Executor, ExecutionRound)>,
     ) -> Result<String> {
         let binding = self.node_binding(node).await?;
         let followup = self
@@ -66,6 +78,8 @@ impl RunContext {
         } else {
             None
         };
+        let request_title = node.id == self.root && checkpoint.is_none();
+        let (checkpoint, round) = checkpoint.unzip();
         let mut executor = if let Some(executor) = checkpoint {
             executor
         } else if let Some(mut executor) = retained {
@@ -83,7 +97,10 @@ impl RunContext {
                 goal.clone(),
                 node.dod.criteria.clone(),
             )
-            .with_context(self.runner.config.context.clone(), binding.client.clone())
+            .with_context(
+                self.runner.config.context.clone(),
+                crate::llm::retry::scoped(binding.client.clone(), self.task, node.id),
+            )
             .with_agent(node.id);
             if let Some((_, context)) = followup {
                 executor = executor.with_followup(context.clone());
@@ -95,308 +112,385 @@ impl RunContext {
             }
             executor.with_conversations()
         };
+        let mut title = if node.id == self.root {
+            self.runner.store.task_title(self.task).await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read task title");
+                None
+            })
+        } else {
+            None
+        };
+        if request_title && (followup.is_some() || title.is_none()) {
+            executor.request_task_title(followup.is_some(), title.as_deref());
+        }
         let conversations = crate::conversations::ConversationAccess {
             store: &self.runner.store,
             current: self.task,
             dispatch: self.runner.chat_dispatch.as_deref(),
         };
         let mut telemetry = Telemetry::new(self.task, EventSeq::ZERO);
-        let mut revisions = 0_u64;
-        let mut dod = node.dod.clone();
-        let mut repair_commands = HashSet::new();
-        let mut ran_new_repair = false;
-        let mut rejected: Option<RejectedDelivery> = None;
-        let mut delegated = false;
-        loop {
-            self.check_budget().await?;
-            self.process_chat().await?;
-            let user_seq = self.runner.store.latest_user_message(self.task).await?;
-            self.role_event(
-                node,
-                &binding.model,
-                RoleStatus::Running,
-                "执行下一步".into(),
-                TokenUsage::default(),
-            )
-            .await?;
-            let reflection = match &self.runner.memory {
-                Some(memory) => {
-                    if let Some(observations) = executor.reflection_observations() {
-                        memory.prepare_live_reflection(self.task, node, observations).await
-                            .unwrap_or_else(|error| {
-                                tracing::warn!(%error, "could not prepare live reflection");
+        let ExecutionRound {
+            mut revisions, mut dod, mut repair_commands, mut ran_new_repair,
+            mut rejected, mut delegated, mut proposal, mut acceptance_checks, review_saved_work,
+        } = round.unwrap_or_else(|| ExecutionRound {
+            revisions: 0, dod: node.dod.clone(), repair_commands: HashSet::new(),
+            ran_new_repair: false, rejected: None, delegated: false, proposal: None,
+            acceptance_checks: Vec::new(),
+            review_saved_work: node.id == self.root && self.review_saved_work,
+        });
+        let mut checkpoint_failure = false;
+        let result = async {
+            loop {
+                self.check_budget().await?;
+                self.process_chat().await?;
+                let (completion, user_seq) = if let Some((summary, user_seq)) = proposal.take() {
+                    (Some(summary), user_seq)
+                } else {
+                    acceptance_checks.clear();
+                    let user_seq = self.runner.store.latest_user_message(self.task).await?;
+                    self.role_event(
+                        node,
+                        &binding.model,
+                        RoleStatus::Running,
+                        "执行下一步".into(),
+                        TokenUsage::default(),
+                    )
+                    .await?;
+                    let reflection = match &self.runner.memory {
+                        Some(memory) => {
+                            if let Some(observations) = executor.reflection_observations() {
+                                memory.prepare_live_reflection(self.task, node, observations).await
+                                    .unwrap_or_else(|error| {
+                                        tracing::warn!(%error, "could not prepare live reflection");
+                                        None
+                                    })
+                            } else {
                                 None
-                            })
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            };
-            let result = self
-                .wait(async {
-                    Ok(executor
-                        .step_with_reflection(reflection.as_ref(), Some(&conversations))
-                        .await)
-                })
-                .await?;
-            let tokens = executor.take_usage();
-            self.charge(tokens, 0).await?;
-            let (line, changes) = match result {
-                Ok(step) => step,
-                Err(error) => {
-                    let message = crate::memory::scrub(&error.to_string());
-                    self.role_event(node, &binding.model, RoleStatus::Failed, message, tokens)
-                        .await?;
-                    // Only checkpoint failures before the next action, on a direct initial round.
-                    if node.id == self.root && followup.is_none() && !delegated && rejected.is_none()
-                        && matches!(error, crate::executor::ExecutorError::Llm(crate::llm::LlmError::Provider(_)))
-                    {
-                        if let Ok(Some(evidence)) = executor.workspace_evidence().await {
-                            let boundary = FailureBoundary {
-                                event_start: self.event_start,
-                                chat_start: self.chat_start,
-                                usage: *self.usage.lock().await,
-                                workspace_fingerprint: evidence.fingerprint,
-                            };
-                            self.runner.execution_sessions.retain(self.task, binding, executor, Some(boundary)).await;
+                            }
                         }
-                    }
-                    return Err(RoleError::new(error.to_string()).into());
-                }
-            };
-            self.charge(TokenUsage::default(), 1).await?;
-            self.role_event(
-                node,
-                &binding.model,
-                RoleStatus::Completed,
-                "执行步骤完成".into(),
-                tokens,
-            )
-            .await?;
-            if self.memory_enabled().await {
-                if let Some((text, truncated)) = executor.latest_evidence() {
-                    let evidence = self.runner.store
-                        .memory_evidence_bounded(self.task, "tool_observation", &text, truncated)
-                        .await?;
-                    executor.set_latest_evidence_id(evidence.id);
-                }
-                if let (Some(memory), Some(checkpoint), Some(changes)) =
-                    (&self.runner.memory, reflection, changes)
-                {
-                    if let Err(error) = memory.queue_live_reflection(self.task, checkpoint, changes).await {
-                        tracing::warn!(%error, "could not queue live reflection");
-                    }
-                }
-            }
-            let mut completion = None;
-            for event in telemetry.ingest_line(&line)?.events {
-                if let EventKind::ExecutorExited { reason, .. } = &event.kind {
-                    completion = Some(reason.clone());
-                }
-                if rejected
-                    .as_ref()
-                    .is_some_and(|previous| previous.hard_check_failed)
-                {
-                    if let EventKind::ToolCall(call) = &event.kind {
-                        if let Some(command) = &call.command {
-                            // A setup command may repair an ignored dependency without changing the diff.
-                            if call.exit_code == Some(0) && !dod.checks.contains(command) {
-                                ran_new_repair |= repair_commands.insert(command.clone());
+                        None => None,
+                    };
+                    let decision = self.wait(async {
+                        Ok(executor.decide_step(reflection.as_ref()).await)
+                    }).await;
+                    let result = match decision {
+                        Ok(Ok((step, changes))) => {
+                            if self.runner.cancel.load(Ordering::SeqCst) {
+                                self.charge(executor.take_usage(), 0).await?;
+                                return Err(OrchestratorError::Cancelled);
+                            }
+                            let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. });
+                            let action = executor.execute_step(step, changes, Some(&conversations));
+                            if interruptible {
+                                match self.wait(async { Ok(action.await) }).await {
+                                    Ok(result) => result,
+                                    Err(error) => {
+                                        self.charge(executor.take_usage(), 0).await?;
+                                        return Err(error);
+                                    }
+                                }
+                            } else {
+                                action.await
+                            }
+                        }
+                        Ok(Err(error)) => Err(error),
+                        Err(error) => {
+                            self.charge(executor.take_usage(), 0).await?;
+                            return Err(error);
+                        }
+                    };
+                    let tokens = executor.take_usage();
+                    self.charge(tokens, 0).await?;
+                    let (line, changes) = match result {
+                        Ok(step) => step,
+                        Err(error) => {
+                            let message = crate::memory::scrub(&error.to_string());
+                            self.role_event(node, &binding.model, RoleStatus::Failed, message, tokens)
+                                .await?;
+                            // Only checkpoint failures before the next action, on a direct initial round.
+                            checkpoint_failure = node.id == self.root && followup.is_none() && !delegated && rejected.is_none()
+                                && matches!(error, crate::executor::ExecutorError::Llm(
+                                    crate::llm::LlmError::Provider(_) | crate::llm::LlmError::Transient { .. }
+                                ) | crate::executor::ExecutorError::Parse(..));
+                            return Err(RoleError::new(error.to_string()).into());
+                        }
+                    };
+                    if let Some(candidate) = executor.take_task_title() {
+                        if title.as_ref() != Some(&candidate) {
+                            match self.emit(node.id, EventKind::TaskTitleChanged { title: candidate.clone() }, None).await {
+                                Ok(_) => title = Some(candidate),
+                                Err(error) => tracing::warn!(%error, "could not save task title"),
                             }
                         }
                     }
-                }
-                self.emit(node.id, event.kind, event.executor_intent)
-                    .await?;
-            }
-            if let Some((kind, text)) = executor
-                .latest_chat()
-                .filter(|_| node.id != self.root || completion.is_none())
-            {
-                self.runner
-                    .store
-                    .role_message(
-                        self.task,
-                        node.id,
-                        node.parent_id.into_iter().collect(),
-                        kind,
-                        text,
-                        None,
+                    self.charge(TokenUsage::default(), 1).await?;
+                    self.role_event(
+                        node,
+                        &binding.model,
+                        RoleStatus::Completed,
+                        "执行步骤完成".into(),
+                        tokens,
                     )
                     .await?;
-            }
-            if let Some((tasks, integration_checks)) = executor.delegation() {
-                delegated = true;
-                let tasks = tasks.to_vec();
-                for check in integration_checks {
-                    if !dod.checks.contains(check) {
-                        dod.checks.push(check.clone());
-                    }
-                }
-                executor.track_workspace().await?;
-                node.status = AgentStatus::Waiting;
-                self.save_node(node).await?;
-                let result = if node.id == self.root {
-                    self.delegate_with_chat(node, &workspace, tasks, &mut executor, user_seq)
-                        .await?
-                } else {
-                    self.delegate(node, &workspace, tasks).await?
-                };
-                node.status = AgentStatus::Running;
-                self.save_node(node).await?;
-                executor.finish_delegation(result);
-            }
-            if let Some(summary) = completion {
-                let evidence = executor.workspace_evidence().await?;
-                let fingerprint = evidence.as_ref().map(|e| e.fingerprint);
-                let needs_review =
-                    evidence.is_some() || !dod.criteria.is_empty() || !dod.checks.is_empty();
-                let tool_output = if needs_review {
-                    self.runner
-                        .store
-                        .recent_tool_output(self.task, node.id, self.chat_start)
-                        .await?
-                } else {
-                    Vec::new()
-                };
-                let outcome = if needs_review {
-                    if self.runner.store.latest_user_message(self.task).await? != user_seq {
-                        continue;
-                    }
-                    if let Some(previous) = &rejected {
-                        let unchanged = if previous.hard_check_failed {
-                            previous.checks == dod.checks && !ran_new_repair
-                        } else {
-                            previous.summary == summary
-                                && previous.tool_output == tool_output
-                                && previous.user_seq == user_seq
-                        };
-                        if previous.fingerprint == fingerprint && unchanged {
-                            return Err(OrchestratorError::Incomplete(previous.reason.clone()));
+                    if self.memory_enabled().await {
+                        if let Some((text, truncated)) = executor.latest_evidence() {
+                            let evidence = self.runner.store
+                                .memory_evidence_bounded(self.task, "tool_observation", &text, truncated)
+                                .await?;
+                            executor.set_latest_evidence_id(evidence.id);
+                        }
+                        if let (Some(memory), Some(checkpoint), Some(changes)) =
+                            (&self.runner.memory, reflection, changes)
+                        {
+                            if let Err(error) = memory.queue_live_reflection(self.task, checkpoint, changes).await {
+                                tracing::warn!(%error, "could not queue live reflection");
+                            }
                         }
                     }
-                    let quality = self.quality_node().await?;
-                    let binding = self.binding(quality.role).await?;
-                    let qa = self.reviewer.get_or_init(|| async {
-                        let client = binding.client.execution_session()
-                            .unwrap_or_else(|| binding.client.clone());
-                        let mut qa = QualityGate::new(
-                            self.runner.scoped_client(self.task, &quality, client),
-                            binding.model.clone(),
-                        )
-                        .with_chat(self.runner.store.clone(), quality.id);
-                        if let Some(memory) = &self.runner.memory {
-                            qa = qa.with_memory(memory.clone());
+                    let mut completion = None;
+                    for event in telemetry.ingest_line(&line)?.events {
+                        if let EventKind::ExecutorExited { reason, .. } = &event.kind {
+                            completion = Some(reason.clone());
                         }
-                        qa
-                    }).await;
-                    let mut execution_events: Vec<_> = self
-                        .runner
-                        .store
-                        .events_after(self.task, self.event_start)
-                        .await?
-                        .into_iter()
-                        .filter(|e| {
-                            e.agent_id == Some(node.id)
-                                && !matches!(
-                                    e.kind,
-                                    EventKind::RoleActivity { .. }
-                                        | EventKind::AgentChanged { .. }
-                                        | EventKind::ExecutorExited { .. }
-                                )
-                        })
-                        .collect();
-                    if execution_events.len() > 80 {
-                        let start = execution_events.len() - 80;
-                        execution_events.drain(..start);
+                        if rejected
+                            .as_ref()
+                            .is_some_and(|previous| previous.hard_check_failed)
+                        {
+                            if let EventKind::ToolCall(call) = &event.kind {
+                                if let Some(command) = &call.command {
+                                    // A setup command may repair an ignored dependency without changing the diff.
+                                    if call.exit_code == Some(0) && !dod.checks.contains(command) {
+                                        ran_new_repair |= repair_commands.insert(command.clone());
+                                    }
+                                }
+                            }
+                        }
+                        self.emit(node.id, event.kind, event.executor_intent)
+                            .await?;
                     }
-                    let outcome = self
-                        .call(
-                            &quality,
-                            &binding.model,
-                            "运行验收命令并检查实际变更",
-                            qa.evaluate(
+                    if let Some((kind, text)) = executor
+                        .latest_chat()
+                        .filter(|_| node.id != self.root || completion.is_none())
+                    {
+                        self.runner
+                            .store
+                            .role_message(
                                 self.task,
-                                &workspace,
-                                crate::qa::AcceptanceEvidence {
-                                    subject: Some(node.id),
-                                    goal: &node.instruction,
-                                    dod: &dod,
-                                    proposal: &summary,
-                                    workspace_changes: evidence.as_ref().map(|e| e.paths.as_str()),
-                                    tool_output: &tool_output,
-                                    events: &execution_events,
-                                },
-                            ),
-                        )
-                        .await?;
-                    Some(outcome)
-                } else {
-                    None
-                };
-                if self.runner.store.latest_user_message(self.task).await? != user_seq {
-                    continue;
-                }
-                if node.parent_id.is_none() {
-                    *self.last_qa.lock().await = outcome.clone();
-                }
-                if outcome.as_ref().is_none_or(|outcome| outcome.passed) {
-                    self.process_chat().await?;
-                    if self.runner.store.latest_user_message(self.task).await? != user_seq {
-                        continue;
+                                node.id,
+                                node.parent_id.into_iter().collect(),
+                                kind,
+                                text,
+                                None,
+                            )
+                            .await?;
                     }
-                    if node.parent_id.is_some()
-                        || self
+                    if let Some((tasks, integration_checks)) = executor.delegation() {
+                        delegated = true;
+                        let tasks = tasks.to_vec();
+                        for check in integration_checks {
+                            if !dod.checks.contains(check) {
+                                dod.checks.push(check.clone());
+                            }
+                        }
+                        executor.track_workspace().await?;
+                        node.status = AgentStatus::Waiting;
+                        self.save_node(node).await?;
+                        let result = if node.id == self.root {
+                            self.delegate_with_chat(node, &workspace, tasks, &mut executor, user_seq)
+                                .await?
+                        } else {
+                            self.delegate(node, &workspace, tasks).await?
+                        };
+                        node.status = AgentStatus::Running;
+                        self.save_node(node).await?;
+                        executor.finish_delegation(result);
+                    }
+                    (completion, user_seq)
+                };
+                if let Some(summary) = completion {
+                    proposal = Some((summary.clone(), user_seq));
+                    let evidence = executor.workspace_evidence().await?;
+                    let fingerprint = evidence.as_ref().map(|e| e.fingerprint);
+                    // Without a baseline, prior writes cannot be ruled out by an empty diff.
+                    let needs_review = review_saved_work || evidence.is_some()
+                        || !dod.criteria.is_empty() || !dod.checks.is_empty();
+                    let tool_output = if needs_review {
+                        self.runner
+                            .store
+                            .recent_tool_output(self.task, node.id, if review_saved_work { 0 } else { self.chat_start })
+                            .await?
+                    } else {
+                        Vec::new()
+                    };
+                    let outcome = if needs_review {
+                        if self.runner.store.latest_user_message(self.task).await? != user_seq {
+                            proposal = None;
+                            continue;
+                        }
+                        if let Some(previous) = &rejected {
+                            let unchanged = if previous.hard_check_failed {
+                                previous.checks == dod.checks && !ran_new_repair
+                            } else {
+                                previous.summary == summary
+                                    && previous.tool_output == tool_output
+                                    && previous.user_seq == user_seq
+                            };
+                            if previous.fingerprint == fingerprint && unchanged {
+                                return Err(OrchestratorError::Incomplete(previous.reason.clone()));
+                            }
+                        }
+                        let quality = self.quality_node().await?;
+                        let binding = self.binding(quality.role).await?;
+                        let qa = self.reviewer.get_or_init(|| async {
+                            let client = binding.client.execution_session()
+                                .unwrap_or_else(|| binding.client.clone());
+                            let mut qa = QualityGate::new(
+                                self.runner.scoped_client(self.task, &quality, client),
+                                binding.model.clone(),
+                            )
+                            .with_chat(self.runner.store.clone(), quality.id);
+                            if let Some(memory) = &self.runner.memory {
+                                qa = qa.with_memory(memory.clone());
+                            }
+                            qa
+                        }).await;
+                        let mut execution_events: Vec<_> = self
                             .runner
                             .store
-                            .complete_task_after_chat(self.task, user_seq, node.id, &summary)
+                            .events_after(self.task, self.event_start)
                             .await?
-                    {
-                        if node.id == self.root {
-                            self.runner.execution_sessions.retain(self.task, binding, executor, None).await;
+                            .into_iter()
+                            .filter(|e| {
+                                e.agent_id == Some(node.id)
+                                    && !matches!(
+                                        e.kind,
+                                        EventKind::RoleActivity { .. }
+                                            | EventKind::AgentChanged { .. }
+                                            | EventKind::ExecutorExited { .. }
+                                    )
+                            })
+                            .collect();
+                        if execution_events.len() > 80 {
+                            let start = execution_events.len() - 80;
+                            execution_events.drain(..start);
                         }
-                        return Ok(summary);
+                        let outcome = self
+                            .call(
+                                &quality,
+                                &binding.model,
+                                "运行验收命令并检查实际变更",
+                                qa.evaluate_with_checks(
+                                    self.task,
+                                    &workspace,
+                                    crate::qa::AcceptanceEvidence {
+                                        subject: Some(node.id),
+                                        goal: &node.instruction,
+                                        dod: &dod,
+                                        proposal: &summary,
+                                        workspace_changes: evidence.as_ref().map(|e| e.paths.as_str()),
+                                        tool_output: &tool_output,
+                                        events: &execution_events,
+                                    },
+                                    &mut acceptance_checks,
+                                ),
+                            )
+                            .await?;
+                        Some(outcome)
+                    } else {
+                        None
+                    };
+                    proposal = None;
+                    if self.runner.store.latest_user_message(self.task).await? != user_seq {
+                        continue;
                     }
-                    continue;
+                    if node.parent_id.is_none() {
+                        *self.last_qa.lock().await = outcome.clone();
+                    }
+                    if outcome.as_ref().is_none_or(|outcome| outcome.passed) {
+                        proposal = Some((summary.clone(), user_seq));
+                        self.process_chat().await?;
+                        if self.runner.cancel.load(Ordering::SeqCst) {
+                            return Err(OrchestratorError::Cancelled);
+                        }
+                        proposal = None;
+                        if self.runner.store.latest_user_message(self.task).await? != user_seq {
+                            continue;
+                        }
+                        if node.parent_id.is_some()
+                            || self
+                                .runner
+                                .store
+                                .complete_task_after_chat(self.task, user_seq, node.id, &summary)
+                                .await?
+                        {
+                            return Ok(summary);
+                        }
+                        continue;
+                    }
+                    let outcome = outcome.unwrap();
+                    self.runner
+                        .store
+                        .put_decision(&Decision {
+                            id: DecisionId::new(),
+                            task_id: self.task,
+                            agent_id: node.id,
+                            applies_at: self.runner.store.last_event_seq(self.task).await?,
+                            deviation: DeviationLevel::Moderate,
+                            level: InterventionLevel::Correct,
+                            rationale: outcome.reason.clone(),
+                            instruction: None,
+                            confidence: 1.0,
+                        })
+                        .await?;
+                    if self
+                        .runner
+                        .config
+                        .max_revisions
+                        .is_some_and(|max| revisions >= max)
+                    {
+                        return Err(OrchestratorError::Incomplete(outcome.reason));
+                    }
+                    revisions += 1;
+                    rejected = Some(RejectedDelivery {
+                        fingerprint,
+                        hard_check_failed: !outcome.failed_checks.is_empty(),
+                        checks: dod.checks.clone(),
+                        summary,
+                        tool_output,
+                        reason: outcome.reason.clone(),
+                        user_seq,
+                    });
+                    ran_new_repair = false;
+                    executor.inject_intervention(outcome.reason);
                 }
-                let outcome = outcome.unwrap();
-                self.runner
-                    .store
-                    .put_decision(&Decision {
-                        id: DecisionId::new(),
-                        task_id: self.task,
-                        agent_id: node.id,
-                        applies_at: self.runner.store.last_event_seq(self.task).await?,
-                        deviation: DeviationLevel::Moderate,
-                        level: InterventionLevel::Correct,
-                        rationale: outcome.reason.clone(),
-                        instruction: None,
-                        confidence: 1.0,
-                    })
-                    .await?;
-                if self
-                    .runner
-                    .config
-                    .max_revisions
-                    .is_some_and(|max| revisions >= max)
-                {
-                    return Err(OrchestratorError::Incomplete(outcome.reason));
+            }
+        }.await;
+        if node.id == self.root {
+            let stopped = matches!(result, Err(OrchestratorError::Cancelled));
+            if result.is_ok() {
+                self.runner.execution_sessions.retain(self.task, binding, executor, None).await;
+            } else if stopped || checkpoint_failure {
+                if stopped {
+                    // Capture a comparison point even when the task has only read files.
+                    let _ = executor.track_workspace().await;
                 }
-                revisions += 1;
-                rejected = Some(RejectedDelivery {
-                    fingerprint,
-                    hard_check_failed: !outcome.failed_checks.is_empty(),
-                    checks: dod.checks.clone(),
-                    summary,
-                    tool_output,
-                    reason: outcome.reason.clone(),
-                    user_seq,
-                });
-                ran_new_repair = false;
-                executor.inject_intervention(outcome.reason);
+                if let Ok(evidence) = executor.workspace_evidence().await {
+                    if stopped || evidence.is_some() {
+                        let boundary = FailureBoundary {
+                            event_start: self.event_start,
+                            chat_start: self.chat_start,
+                            usage: *self.usage.lock().await,
+                            workspace_fingerprint: evidence.map(|evidence| evidence.fingerprint),
+                            round: ExecutionRound {
+                                revisions, dod, repair_commands, ran_new_repair, rejected, delegated, proposal, acceptance_checks, review_saved_work,
+                            },
+                        };
+                        self.runner.execution_sessions.retain(self.task, binding, executor, Some(boundary)).await;
+                    }
+                }
             }
         }
+        result
     }
     async fn delegate_with_chat(
         self: &Arc<Self>,
@@ -529,7 +623,7 @@ impl RunContext {
         let mut observations = Vec::new();
         for task in tasks {
             let model_binding = match task.model {
-                Some(model) => match self.delegated_binding(task.role, &model).await? {
+                Some(model) => match self.delegated_binding(task.role.into(), &model).await? {
                     Some(binding) => Some(binding),
                     None => {
                         observations.push(format!(
@@ -548,7 +642,7 @@ impl RunContext {
                 id,
                 task_id: self.task,
                 parent_id: Some(parent.id),
-                role: task.role,
+                role: task.role.into(),
                 model_binding,
                 title: task.title,
                 instruction: task.instruction,

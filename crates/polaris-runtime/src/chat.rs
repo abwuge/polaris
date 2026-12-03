@@ -371,6 +371,18 @@ impl Store {
             .transpose()
     }
 
+    pub(crate) async fn retry_context(
+        &self,
+        task: TaskId,
+        role: AgentId,
+    ) -> Result<Vec<ChatMessage>> {
+        let mut history = self.role_chat(task, role).await?;
+        for message in &mut history {
+            message.images.clear();
+        }
+        Ok(bound_conversation(history))
+    }
+
     pub(crate) async fn followup_context(
         &self,
         task: TaskId,

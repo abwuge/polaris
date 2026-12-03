@@ -1,4 +1,4 @@
-use super::{LlmError, LlmRequest, LlmResponse, TokenUsage};
+use super::{transport_error, LlmError, LlmRequest, LlmResponse, TokenUsage, TransientKind};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
@@ -17,12 +17,13 @@ pub async fn complete(
     if let Some(token) = token {
         outbound = outbound.bearer_auth(token);
     }
-    let response = outbound.send().await.map_err(provider_error)?;
+    let response = outbound.send().await.map_err(transport_error::reqwest)?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.map_err(provider_error)?;
-        if status.is_client_error() && super::context_length_error(&body) {
-            return Err(LlmError::ContextLength);
+        let retry_after = transport_error::retry_after(response.headers());
+        let body = response.text().await.unwrap_or_default();
+        if let Some(error) = transport_error::http(status.as_u16(), &body, retry_after) {
+            return Err(error);
         }
         let error = serde_json::from_str::<Value>(&body).unwrap_or_default();
         return Err(LlmError::Provider(
@@ -41,7 +42,7 @@ pub async fn complete(
     let mut buffer = Vec::new();
     let mut result = ResponseStream::default();
     while let Some(bytes) = stream.next().await {
-        buffer.extend_from_slice(&bytes.map_err(provider_error)?);
+        buffer.extend_from_slice(&bytes.map_err(transport_error::reqwest)?);
         while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
             let line = String::from_utf8(buffer.drain(..=end).collect())
                 .map_err(|e| LlmError::Parse(e.to_string()))?;
@@ -69,9 +70,6 @@ pub(crate) fn parameters(request: &LlmRequest) -> Value {
     body
 }
 
-fn provider_error(error: reqwest::Error) -> LlmError {
-    LlmError::Provider(error.without_url().to_string())
-}
 fn subscription_error(error: &Value) -> Option<String> {
     Some(match error["code"].as_str()? {
         "subscription_sharing_usage_limit_exceeded" => {
@@ -86,6 +84,9 @@ fn subscription_error(error: &Value) -> Option<String> {
 fn response_error(error: &Value) -> LlmError {
     if super::context_length_error(&error.to_string()) {
         return LlmError::ContextLength;
+    }
+    if let Some(error) = transport_error::event(error) {
+        return error;
     }
     LlmError::Provider(subscription_error(error).unwrap_or_else(|| {
         let detail = error.to_string().to_ascii_lowercase();
@@ -147,7 +148,7 @@ impl ResponseStream {
 
     pub(crate) fn finish(self) -> Result<LlmResponse, LlmError> {
         if !self.completed {
-            return Err(LlmError::Parse("模型响应流中断，请重试".into()));
+            return Err(LlmError::transient(TransientKind::InterruptedStream));
         }
         if self.text.trim().is_empty() {
             return Err(LlmError::Parse("模型未返回文本".into()));
@@ -165,6 +166,42 @@ mod tests {
         stream.line(&format!("data: {data}"))?;
         stream.line("")
     }
+    #[tokio::test]
+    async fn loopback_interrupted_responses_discard_partial_output() {
+        use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("POST /v1/responses "));
+            let mut content_length = None;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" { break; }
+                if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = Some(length.trim().parse::<usize>().unwrap());
+                }
+            }
+            socket.read_exact(&mut vec![0; content_length.unwrap()]).await.unwrap();
+            let partial = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial action\"}\n\n";
+            // The socket closes before the promised body and terminal event arrive.
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial}", partial.len() + 100).as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let http = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        let result = complete(&http, &endpoint, None, LlmRequest {
+            model: "gpt-test".into(), system: None, messages: vec![],
+            temperature: None, max_tokens: None, context_items: vec![], prompt_cache_key: None,
+        }).await;
+        server.await.unwrap();
+        assert!(matches!(result, Err(LlmError::Transient { kind: TransientKind::InterruptedStream, .. })), "{result:?}");
+    }
+
     #[test]
     fn interrupted_and_late_failure_are_not_success() {
         let mut stream = ResponseStream::default();

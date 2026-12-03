@@ -27,7 +27,7 @@ test('clipboard images preview, remove and send without text in either composer'
       return { type: 'task_started', task_id: taskId };
     }
     if (command.type === 'get_task_snapshot') {
-      return { type: 'task_snapshot', task_id: command.task_id, recent_events: [], models: [], agents: [],
+      return { type: 'task_snapshot', title: null, task_id: command.task_id, recent_events: [], models: [], agents: [],
         messages, use_memory: true, decisions: [], can_resume: false, status: 'running', goal_text: '',
         initial_images: initial?.images ?? [], progress: { steps: 0, tokens_used: 0, wall_clock_secs: 0, pct_used: 0 } };
     }

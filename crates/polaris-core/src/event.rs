@@ -62,6 +62,9 @@ pub struct Event {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
+    TaskTitleChanged {
+        title: String,
+    },
     AgentChanged {
         node: super::AgentNode,
     },

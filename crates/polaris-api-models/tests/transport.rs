@@ -1,6 +1,6 @@
 use polaris_core::ProviderProfile;
 use polaris_api_models::genai_client::GenaiClient;
-use polaris_runtime::llm::{LlmClient, LlmRequest, Message, ModelId, Role};
+use polaris_runtime::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role, TransientKind};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -180,16 +180,18 @@ async fn disconnected_stream_without_completion_is_rejected() {
 
 #[tokio::test]
 async fn http_failures_explain_recovery_without_exposing_response_bodies() {
-    for (status, expected) in [
-        ("401 Unauthorized", "请检查密钥"),
-        ("429 Too Many Requests", "用量或速率限制"),
-    ] {
-        let (client, worker) = fixture_response(None, status).await;
-        let error = client.complete(request()).await.unwrap_err().to_string();
-        assert!(error.contains(expected), "{error}");
-        assert!(!error.contains("test-secret-in-response"));
-        worker.await.unwrap();
-    }
+    let (client, worker) = fixture_response(None, "401 Unauthorized").await;
+    let error = client.complete(request()).await.unwrap_err();
+    assert!(matches!(error, LlmError::Provider(_)));
+    assert!(error.to_string().contains("请检查密钥"));
+    assert!(!error.to_string().contains("test-secret-in-response"));
+    worker.await.unwrap();
+
+    let (client, worker) = fixture_response(None, "429 Too Many Requests").await;
+    let error = client.complete(request()).await.unwrap_err();
+    assert!(matches!(error, LlmError::Transient { kind: TransientKind::Http(429), .. }));
+    assert!(!error.to_string().contains("test-secret-in-response"));
+    worker.await.unwrap();
 }
 
 async fn exchange(
@@ -574,7 +576,7 @@ async fn rejected_upgrade_uses_http_for_the_rest_of_the_execution() {
 }
 
 #[tokio::test]
-async fn websocket_disconnect_after_output_does_not_repeat_inference() {
+async fn websocket_disconnect_after_output_surfaces_typed_failure_to_caller() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = executor_client(listener.local_addr().unwrap());
     let worker = tokio::spawn(async move {
@@ -590,8 +592,9 @@ async fn websocket_disconnect_after_output_does_not_repeat_inference() {
     });
     let mut request = request();
     request.prompt_cache_key = Some("partial-output".into());
-    let error = client.complete(request).await.unwrap_err().to_string();
-    assert!(error.contains("在生成期间中断"));
+    assert!(matches!(client.complete(request).await, Err(LlmError::Transient {
+        kind: TransientKind::InterruptedStream, ..
+    })));
     worker.await.unwrap();
 }
 

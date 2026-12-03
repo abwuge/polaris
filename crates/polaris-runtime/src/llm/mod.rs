@@ -6,6 +6,7 @@
 //! can be swapped to mocks, local models, or rule-based stubs.
 
 pub mod models;
+pub(crate) mod retry;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -16,10 +17,35 @@ pub enum LlmError {
         "模型上下文已满，无法继续压缩；请缩短目标或最近的工具结果，或在设置中选择更大上下文的模型"
     )]
     ContextLength,
+    #[error("模型服务暂时不可用（{kind}）")]
+    Transient {
+        kind: TransientKind,
+        retry_after: Option<std::time::Duration>,
+    },
     #[error("{0}")]
     Provider(String),
     #[error("{0}")]
     Parse(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum TransientKind {
+    #[error("连接中断")]
+    Connection,
+    #[error("请求超时")]
+    Timeout,
+    #[error("响应流中断")]
+    InterruptedStream,
+    #[error("HTTP {0}")]
+    Http(u16),
+    #[error("上游服务繁忙")]
+    Upstream,
+}
+
+impl LlmError {
+    pub fn transient(kind: TransientKind) -> Self {
+        Self::Transient { kind, retry_after: None }
+    }
 }
 
 pub fn context_length_error(body: &str) -> bool {

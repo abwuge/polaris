@@ -871,6 +871,7 @@ async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
         };
         rows.push(TaskRow {
             id: t.id,
+            title: store.task_title(t.id).await?,
             goal_text,
             status: t.status,
             workspace: ws,
@@ -901,7 +902,9 @@ async fn build_provider_list(state: &AppState) -> anyhow::Result<Vec<ProviderLis
 async fn build_snapshot(state: &AppState, task_id: TaskId) -> anyhow::Result<ServerEvent> {
     let store = &state.store;
     let (task, workspace) = store.get_task(task_id).await?;
-    let can_resume = if task.status == TaskStatus::Failed {
+    let can_resume = if task.status == TaskStatus::Aborted {
+        true
+    } else if task.status == TaskStatus::Failed {
         match std::fs::canonicalize(workspace) {
             Ok(workspace) => state.pool.execution_sessions.can_resume(task_id, &workspace).await,
             Err(_) => false,
@@ -910,7 +913,13 @@ async fn build_snapshot(state: &AppState, task_id: TaskId) -> anyhow::Result<Ser
         false
     };
     let goal = store.get_goal(task.goal_id).await?;
+    let stored_title = store.task_title(task_id).await?;
     let recent_events = store.recent_events(task_id, 500).await?;
+    // The subscription starts after these events, so include any title saved during the snapshot.
+    let title = recent_events.iter().rev().find_map(|event| match &event.kind {
+        polaris_core::EventKind::TaskTitleChanged { title } => Some(title.clone()),
+        _ => None,
+    }).or(stored_title);
     let decisions = store.list_decisions(task_id).await?;
     let progress = store
         .get_progress(task_id)
@@ -951,6 +960,7 @@ async fn build_snapshot(state: &AppState, task_id: TaskId) -> anyhow::Result<Ser
         .unwrap_or_default();
     Ok(ServerEvent::TaskSnapshot {
         task_id,
+        title,
         can_resume,
         recent_events,
         models,
@@ -1125,6 +1135,8 @@ async fn task_runner(
 enum TaskRound {
     Prepared,
     Followup,
+    Retry,
+    Continue,
     Resume(Box<polaris_runtime::orchestrator::FailureCheckpoint>),
 }
 
@@ -1154,6 +1166,8 @@ async fn run_task_round(
     let result = match round {
         TaskRound::Prepared => orchestrator.run_prepared(task).await,
         TaskRound::Followup => orchestrator.run_followup(task).await,
+        TaskRound::Retry => orchestrator.run_retry(task).await,
+        TaskRound::Continue => orchestrator.run_continued(task).await,
         TaskRound::Resume(checkpoint) => orchestrator.run_resumed(task, *checkpoint).await,
     };
     match result {
@@ -1180,6 +1194,14 @@ async fn run_task_round(
 }
 
 async fn resume_task(state: &AppState, request: (TaskId, &str), task: TaskId) -> anyhow::Result<TaskId> {
+    recover_task(state, request, task, true).await
+}
+
+async fn retry_task(state: &AppState, request: (TaskId, &str), task: TaskId) -> anyhow::Result<TaskId> {
+    recover_task(state, request, task, false).await
+}
+
+async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, resume: bool) -> anyhow::Result<TaskId> {
     // Serialize admission and replay checks before trying the task and workspace locks.
     // Unlike new submissions, a live checkpoint cannot be queued across cutover.
     let admission = state.pool.maintenance.admission().await;
@@ -1193,13 +1215,21 @@ async fn resume_task(state: &AppState, request: (TaskId, &str), task: TaskId) ->
     let chat_guard = state.pool.chat_lock(task).await.try_lock_owned()
         .map_err(|_| anyhow::anyhow!("任务仍在结束或回复，请稍后继续"))?;
     let (row, workspace) = state.store.get_task(task).await?;
-    anyhow::ensure!(row.status == TaskStatus::Failed, "只能继续失败的任务");
+    anyhow::ensure!(
+        row.status == TaskStatus::Failed || (resume && row.status == TaskStatus::Aborted),
+        if resume { "只能继续已停止或失败的任务" } else { "只能重试失败的任务" }
+    );
     let workspace = std::fs::canonicalize(workspace)?;
     let workspace_guard = state.pool.workspace_lock(workspace.clone()).await.try_lock_owned()
         .map_err(|_| anyhow::anyhow!("工作目录正在使用，请稍后继续"))?;
     let use_memory = state.store.memory_task_enabled(task).await?;
     let (runner, _) = task_runner(state, workspace, use_memory).await?;
-    let checkpoint = runner.claim_failure_checkpoint(task).await?;
+    let round = match runner.claim_failure_checkpoint(task).await? {
+        Some(checkpoint) => TaskRound::Resume(Box::new(checkpoint)),
+        None if row.status == TaskStatus::Aborted => TaskRound::Continue,
+        None if !resume => TaskRound::Retry,
+        None => anyhow::bail!("没有可直接恢复的检查点，请重试失败任务"),
+    };
     if !state.store.resume_submitted_task(request.0, request.1, task).await? {
         return Ok(task);
     }
@@ -1210,23 +1240,9 @@ async fn resume_task(state: &AppState, request: (TaskId, &str), task: TaskId) ->
     tokio::spawn(async move {
         let _activity = activity;
         let _chat = chat_guard;
-        run_task_round(&state, task, runner, workspace_guard, TaskRound::Resume(Box::new(checkpoint))).await;
+        run_task_round(&state, task, runner, workspace_guard, round).await;
     });
     Ok(task)
-}
-
-async fn retry_task(state: &AppState, request: (TaskId, &str), task_id: TaskId) -> anyhow::Result<TaskId> {
-    if *state.pool.maintenance.admission().await == Phase::Closing {
-        return Err(Cutover.into());
-    }
-    if let Some(task) = state.store.submitted_task(request.0, request.1).await? {
-        return Ok(task);
-    }
-    let (task, workspace) = state.store.get_task(task_id).await?;
-    anyhow::ensure!(task.status == TaskStatus::Failed, "只能重试失败的任务");
-    let goal = state.store.get_goal(task.goal_id).await?;
-    let use_memory = state.store.memory_task_enabled(task_id).await?;
-    start_task(state, request, goal.text, goal.dod, workspace.into(), use_memory, InitialImages::Inherited(&state.store.initial_images(task_id).await?)).await
 }
 
 pub fn dispatch_chat(state: AppState, task_id: TaskId) {
@@ -1572,12 +1588,22 @@ mod memory_protocol_tests {
     }
 
     #[tokio::test]
-    async fn retry_starts_a_new_run_with_the_original_task_inputs() {
+    async fn retry_without_checkpoint_keeps_task_and_passes_saved_history() {
+        recovery_without_checkpoint_passes_saved_history(false).await;
+    }
+
+    #[tokio::test]
+    async fn resume_stopped_task_without_checkpoint_passes_saved_history() {
+        recovery_without_checkpoint_passes_saved_history(true).await;
+    }
+
+    async fn recovery_without_checkpoint_passes_saved_history(stopped: bool) {
         use polaris_runtime::llm::{
             models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse,
         };
 
-        struct OfflineModel;
+        #[derive(Clone, Default)]
+        struct OfflineModel(Arc<std::sync::Mutex<Vec<LlmRequest>>>);
 
         #[async_trait::async_trait]
         impl ModelProvider for OfflineModel {
@@ -1586,13 +1612,14 @@ mod memory_protocol_tests {
             }
 
             async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
-                Ok(Arc::new(Self))
+                Ok(Arc::new(self.clone()))
             }
         }
 
         #[async_trait::async_trait]
         impl LlmClient for OfflineModel {
-            async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                self.0.lock().unwrap().push(request);
                 Err(LlmError::Provider("offline test model".into()))
             }
         }
@@ -1611,11 +1638,12 @@ mod memory_protocol_tests {
             .await
             .unwrap();
         let (global_tx, _) = broadcast::channel(16);
+        let model = OfflineModel::default();
         let state = AppState {
             plugins: None,
             models: Arc::new(polaris_runtime::llm::models::Models::new(
                 store.clone(),
-                vec![Arc::new(OfflineModel)],
+                vec![Arc::new(model.clone())],
             )),
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
             store: store.clone(),
@@ -1649,9 +1677,23 @@ mod memory_protocol_tests {
             .await
             .unwrap();
 
+        let root = polaris_core::AgentId::new();
+        store.put_agent(&polaris_core::AgentNode {
+            id: root, task_id: original.id, parent_id: None, model_binding: None,
+            role: polaris_core::AgentRole::Assistant, title: "Assistant".into(),
+            instruction: goal.text.clone(), dod: goal.dod.clone(),
+            status: polaris_core::AgentStatus::Failed, result: "Model request failed".into(),
+        }).await.unwrap();
+        store.append_chat(polaris_core::ChatMessage {
+            id: Uuid::new_v4(), seq: 0, task_id: original.id, timestamp: chrono::Utc::now(),
+            sender: polaris_core::ChatSender::User, recipients: vec![root],
+            kind: polaris_core::ChatKind::Message, content: "Prior follow-up to resume".into(),
+            reply_to: None, quote: None, private: true, images: vec![], deliveries: vec![],
+        }).await.unwrap();
+
         let (tx, receiver) = mpsc::unbounded_channel();
         let (out, mut rx) = mpsc::unbounded_channel();
-        let handle = tokio::spawn(handle_text_connection(receiver, out, state, "retry-test"));
+        let handle = tokio::spawn(handle_text_connection(receiver, out, state.clone(), "retry-test"));
         assert!(matches!(
             roundtrip(
                 &tx,
@@ -1667,17 +1709,19 @@ mod memory_protocol_tests {
             .await,
             ServerEvent::HelloAccepted { .. }
         ));
-        let retry_command = Command::RetryTask {
-            request_id: uuid::Uuid::new_v4(),
-            task_id: original.id,
+        let request_id = Uuid::new_v4();
+        let retry_command = if stopped {
+            Command::ResumeTask { request_id, task_id: original.id }
+        } else {
+            Command::RetryTask { request_id, task_id: original.id }
         };
         assert!(
             matches!(roundtrip(&tx, &mut rx, 2, retry_command.clone()).await,
-            ServerEvent::Err { message, .. } if message == "只能重试失败的任务")
+            ServerEvent::Err { message, .. } if message == if stopped { "只能继续已停止或失败的任务" } else { "只能重试失败的任务" })
         );
         assert_eq!(store.list_tasks().await.unwrap().len(), 1);
         store
-            .set_task_status(original.id, TaskStatus::Failed)
+            .set_task_status(original.id, if stopped { TaskStatus::Aborted } else { TaskStatus::Failed })
             .await
             .unwrap();
 
@@ -1685,12 +1729,12 @@ mod memory_protocol_tests {
             task_id: retry_id, ..
         } = roundtrip(&tx, &mut rx, 3, retry_command.clone()).await
         else {
-            panic!("expected a new run");
+            panic!("expected retry of the existing task");
         };
-        assert_ne!(retry_id, original.id);
+        assert_eq!(retry_id, original.id);
         assert!(matches!(roundtrip(&tx, &mut rx, 4, retry_command).await,
             ServerEvent::TaskStarted { task_id } if task_id == retry_id));
-        assert_eq!(store.list_tasks().await.unwrap().len(), 2);
+        assert_eq!(store.list_tasks().await.unwrap().len(), 1);
         let (retry, retry_workspace) = store.get_task(retry_id).await.unwrap();
         let retry_goal = store.get_goal(retry.goal_id).await.unwrap();
         assert_eq!(retry_workspace, workspace.to_str().unwrap());
@@ -1698,18 +1742,183 @@ mod memory_protocol_tests {
         assert_eq!(retry_goal.dod.criteria, goal.dod.criteria);
         assert_eq!(retry_goal.dod.checks, goal.dod.checks);
         assert!(!store.memory_task_enabled(retry_id).await.unwrap());
-        assert_eq!(
-            store.get_task(original.id).await.unwrap().0.status,
-            TaskStatus::Failed
-        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), state.pool.maintenance.idle()).await.unwrap();
+        let requests = model.0.lock().unwrap().clone();
+        assert!(!requests.is_empty());
+        let action = if stopped { "Continue" } else { "Retry" };
+        assert!(requests[0].messages.iter().any(|m| m.content.contains(&format!("{action} the latest unfinished request"))));
+        assert!(requests[0].messages.iter().any(|m| m.content.contains("Prior follow-up to resume")));
+        assert!(requests[0].messages.iter().any(|m| m.content.contains("Original question")));
+        assert!(store.chat_messages(original.id).await.unwrap().iter().any(|m| m.content == "Prior follow-up to resume"));
         drop(tx);
         handle.await.unwrap();
     }
 
     #[tokio::test]
-    async fn resume_continues_failed_executor_and_reviews_its_original_changes() {
+    async fn stop_task_resumes_model_and_acceptance_without_replaying_steps() {
+        use polaris_runtime::llm::{models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::time::{timeout, Duration};
+
+        #[derive(Clone)]
+        struct ScriptedModel {
+            calls: Arc<AtomicUsize>,
+            requests: mpsc::UnboundedSender<LlmRequest>,
+        }
+
+        #[async_trait::async_trait]
+        impl ModelProvider for ScriptedModel {
+            fn protocols(&self) -> Vec<&str> { vec!["test"] }
+
+            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+                Ok(Arc::new(self.clone()))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl LlmClient for ScriptedModel {
+            fn execution_identity(&self) -> Option<u64> { Some(2) }
+
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.requests.send(request).unwrap();
+                let text = match call {
+                    0 if cfg!(windows) => r#"{"step":"run","command":"echo x>>out.txt","intent":"one-time append"}"#,
+                    0 => r#"{"step":"run","command":"printf x >> out.txt","intent":"one-time append"}"#,
+                    1 | 3 => return std::future::pending().await,
+                    2 => r#"{"step":"done","summary":"stopped task delivered"}"#,
+                    4 => r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#,
+                    n => panic!("unexpected model request {n}"),
+                };
+                Ok(LlmResponse { text: text.into(), usage: Default::default() })
+            }
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let workspace = work.path().canonicalize().unwrap();
+        let store = Arc::new(Store::open(data.path().join("test.db")).await.unwrap());
+        store.put_provider(&ProviderProfile {
+            id: "test".into(), name: "Test".into(), protocol: "test".into(),
+            endpoint: String::new(), default_model: "main".into(),
+        }).await.unwrap();
+        let (requests, mut observed) = mpsc::unbounded_channel();
+        let model = ScriptedModel { calls: Default::default(), requests };
+        let (global_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            plugins: None,
+            models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![Arc::new(model.clone())])),
+            memory: polaris_runtime::memory::MemoryService::new(store.clone(), data.path().into()),
+            store: store.clone(),
+            login: Arc::new(tokio::sync::Mutex::new(None)),
+            pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            global_tx,
+            token: "test-token".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+        let (tx, receiver) = mpsc::unbounded_channel();
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(handle_text_connection(receiver, out, state.clone(), "stop-resume-test"));
+        assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
+            token: "test-token".into(), client_id: Uuid::new_v4(),
+            client_kind: polaris_protocol::ClientKind::Web, protocol_version: PROTOCOL_VERSION.into(),
+        }).await, ServerEvent::HelloAccepted { .. }));
+        let acceptance_check = if cfg!(windows) {
+            "findstr /x x out.txt >nul && echo c>>check-count.txt"
+        } else {
+            "test \"$(cat out.txt)\" = x && printf c >> check-count.txt"
+        };
+        let task_id = start_task(
+            &state,
+            (TaskId(Uuid::new_v4()), "stop-recovery-test"),
+            "Write the file and finish".into(),
+            DefinitionOfDone {
+                criteria: vec!["The output contains exactly one x".into()],
+                checks: vec![acceptance_check.into()],
+            },
+            workspace.clone(),
+            false,
+            InitialImages::Pasted(&[]),
+        ).await.unwrap();
+
+        let deadline = Duration::from_secs(5);
+        let first_assistant = timeout(deadline, observed.recv()).await.unwrap().unwrap();
+        let stalled_assistant = timeout(deadline, observed.recv()).await.unwrap().unwrap();
+        assert_eq!(stalled_assistant.prompt_cache_key, first_assistant.prompt_cache_key);
+        assert_eq!(std::fs::read_to_string(workspace.join("out.txt")).unwrap().trim(), "x");
+
+        for (stop, snapshot, resume) in [(3, 4, 5), (6, 7, 8)] {
+            assert!(matches!(roundtrip(&tx, &mut rx, stop, Command::StopTask { task_id }).await,
+                ServerEvent::Ok { .. }));
+            timeout(deadline, state.pool.maintenance.idle()).await.unwrap();
+            assert!(matches!(roundtrip(&tx, &mut rx, snapshot, Command::GetTaskSnapshot { task_id }).await,
+                ServerEvent::TaskSnapshot { status: TaskStatus::Aborted, can_resume: true, .. }));
+            let command = Command::ResumeTask { request_id: Uuid::new_v4(), task_id };
+            assert!(matches!(roundtrip(&tx, &mut rx, resume, command).await,
+                ServerEvent::TaskStarted { task_id: resumed } if resumed == task_id));
+            let first_resumed = timeout(deadline, observed.recv()).await.unwrap().unwrap();
+            if stop == 3 {
+                assert_eq!(first_resumed.prompt_cache_key, stalled_assistant.prompt_cache_key);
+                assert!(first_resumed.messages.iter().any(|m| m.content.contains("one-time append")));
+                let stalled_qa = timeout(deadline, observed.recv()).await.unwrap().unwrap();
+                assert!(stalled_qa.system.as_deref().unwrap().contains("independent acceptance review"));
+            } else {
+                assert!(first_resumed.system.as_deref().unwrap().contains("independent acceptance review"));
+                assert!(first_resumed.messages.iter().any(|m| m.content.contains("one-time append")));
+                let review = first_resumed.messages.iter()
+                    .filter_map(|message| serde_json::from_str::<serde_json::Value>(&message.content).ok())
+                    .find(|value| value.get("workspace_evidence").is_some())
+                    .expect("independent review received the current round's evidence");
+                assert!(review["workspace_evidence"].as_str().unwrap().contains("out.txt"));
+                assert!(review["new_execution_events"].to_string().contains("one-time append"));
+                assert_eq!(review["check_results"][0]["exit_code"], 0);
+                assert!(review["check_results"][0]["command"].as_str().unwrap().contains("check-count.txt"));
+            }
+        }
+
+        timeout(deadline, state.pool.maintenance.idle()).await.unwrap();
+        assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Succeeded);
+        assert_eq!(store.list_tasks().await.unwrap().len(), 1);
+        assert_eq!(store.get_progress(task_id).await.unwrap().unwrap().0, 2);
+        assert_eq!(std::fs::read_to_string(workspace.join("out.txt")).unwrap().trim(), "x");
+        assert_eq!(std::fs::read_to_string(workspace.join("check-count.txt")).unwrap().trim(), "c");
+        assert_eq!(model.calls.load(Ordering::SeqCst), 5);
+        drop(tx);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retry_continues_failed_executor_and_reviews_its_original_changes() {
         use tokio::time::{timeout, Duration};
         use polaris_runtime::llm::{models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse};
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::{layer::SubscriberExt, Layer};
+
+        struct EditDispatches {
+            thread: std::thread::ThreadId,
+            count: Arc<AtomicUsize>,
+        }
+        impl<S: tracing::Subscriber> Layer<S> for EditDispatches {
+            fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+                if event.metadata().target() == "polaris::executor::dispatch"
+                    && std::thread::current().id() == self.thread
+                {
+                    self.count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let edit_dispatches = Arc::new(AtomicUsize::new(0));
+        // Only count dispatches from this test's current-thread runtime, even
+        // when another test concurrently executes the same edit callsite.
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry().with(EditDispatches {
+                thread: std::thread::current().id(),
+                count: edit_dispatches.clone(),
+            }),
+        ).unwrap();
 
         #[derive(Clone, Default)]
         struct ScriptedModel(Arc<std::sync::Mutex<Vec<LlmRequest>>>);
@@ -1731,10 +1940,14 @@ mod memory_protocol_tests {
                 let mut requests = self.0.lock().unwrap();
                 requests.push(request);
                 let text = match requests.len() {
-                    1 => r#"{"step":"edit","file":"out.txt","contents":"checkpoint contents","intent":"checkpoint-first-edit"}"#,
-                    2 => return Err(LlmError::Provider("temporary interruption".into())),
-                    3 => r#"{"step":"done","summary":"checkpoint completed"}"#,
-                    4 => r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#,
+                    1 => return Err(LlmError::transient(polaris_runtime::llm::TransientKind::InterruptedStream)),
+                    2 => r#"{"step":"edit","file":"out.txt","contents":"checkpoint contents","intent":"checkpoint-first-edit"}"#,
+                    3 => return Err(LlmError::Transient {
+                        kind: polaris_runtime::llm::TransientKind::Http(429),
+                        retry_after: Some(Duration::from_secs(3600)),
+                    }),
+                    4 => r#"{"step":"done","summary":"checkpoint completed"}"#,
+                    5 => r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#,
                     n => panic!("unexpected model request {n}"),
                 };
                 Ok(LlmResponse { text: text.into(), usage: Default::default() })
@@ -1778,6 +1991,7 @@ mod memory_protocol_tests {
         assert!(matches!(roundtrip(&tx, &mut rx, 3, Command::GetTaskSnapshot { task_id }).await,
             ServerEvent::TaskSnapshot { status: TaskStatus::Failed, can_resume: true, .. }));
         assert_eq!(std::fs::read_to_string(workspace.join("out.txt")).unwrap(), "checkpoint contents");
+        assert_eq!(edit_dispatches.load(Ordering::Relaxed), 1);
 
         let output = workspace.join("out.txt");
         std::fs::write(&output, "edited after failure").unwrap();
@@ -1787,7 +2001,7 @@ mod memory_protocol_tests {
         assert!(matches!(roundtrip(&tx, &mut rx, 31, Command::GetTaskSnapshot { task_id }).await,
             ServerEvent::TaskSnapshot { status: TaskStatus::Failed, can_resume: true, .. }));
 
-        let command = Command::ResumeTask { request_id: Uuid::new_v4(), task_id };
+        let command = Command::RetryTask { request_id: Uuid::new_v4(), task_id };
         let lock = state.pool.workspace_lock(workspace.clone()).await.lock_owned().await;
         assert!(matches!(roundtrip(&tx, &mut rx, 4, command.clone()).await,
             ServerEvent::Err { message, .. } if message.contains("工作目录正在使用")));
@@ -1805,13 +2019,16 @@ mod memory_protocol_tests {
         assert_eq!(store.chat_messages(task_id).await.unwrap().iter()
             .filter(|m| m.content == "checkpoint completed").count(), 1);
         assert_eq!(store.get_progress(task_id).await.unwrap().unwrap().0, 2);
+        assert_eq!(edit_dispatches.load(Ordering::Relaxed), 1);
         {
             let requests = model.0.lock().unwrap();
-            assert_eq!(requests.len(), 4);
-            assert_eq!(requests[0].prompt_cache_key, requests[2].prompt_cache_key);
-            assert!(requests[2].messages.iter().any(|m| m.content.contains("checkpoint-first-edit")));
-            assert!(requests[3].system.as_deref().unwrap().contains("independent acceptance review"));
-            assert!(requests[3].messages.iter().any(|m| m.content.contains("checkpoint-first-edit")));
+            assert_eq!(requests.len(), 5);
+            assert!(requests[0].prompt_cache_key.is_some());
+            assert_eq!(serde_json::to_value(&requests[0]).unwrap(), serde_json::to_value(&requests[1]).unwrap());
+            assert_eq!(requests[0].prompt_cache_key, requests[3].prompt_cache_key);
+            assert_eq!(requests[3].messages.iter().filter(|m| m.content.contains("checkpoint-first-edit")).count(), 1);
+            assert!(requests[4].system.as_deref().unwrap().contains("independent acceptance review"));
+            assert!(requests[4].messages.iter().any(|m| m.content.contains("checkpoint-first-edit")));
         }
         drop(tx);
         handle.await.unwrap();
@@ -1868,10 +2085,16 @@ mod memory_protocol_tests {
                         };
                         match self.0.fetch_add(1, Ordering::SeqCst) {
                         0 => serde_json::json!({
-                            "step":"edit","file":"out.txt","contents":contents,"intent":"write file"
+                            "step":"edit","file":"out.txt","contents":contents,"intent":"write file",
+                            "task_title": match contents {
+                                "first" => serde_json::json!("Write an output file"),
+                                "second" => serde_json::json!("Update the output file"),
+                                _ => serde_json::json!({"invalid": "not a string"}),
+                            }
                         }).to_string(),
                         _ => serde_json::json!({
-                            "step":"done","summary":format!("wrote {contents}")
+                            "step":"done","summary":format!("wrote {contents}"),
+                            "task_title":"Ignore unsolicited titles"
                         }).to_string(),
                     }
                     };
@@ -2049,6 +2272,15 @@ mod memory_protocol_tests {
                 store.get_task(task_id).await.unwrap().0.status,
                 TaskStatus::Succeeded
             );
+            let expected_title = if index == 0 { "Write an output file" } else { "Update the output file" };
+            assert_eq!(store.task_title(task_id).await.unwrap().as_deref(), Some(expected_title));
+            assert!(matches!(roundtrip(&tx, &mut rx, 31, Command::ListTasks).await,
+                ServerEvent::TaskList { tasks } if tasks.len() == 1
+                    && tasks[0].id == task_id && tasks[0].goal_text == "Write out.txt"
+                    && tasks[0].title.as_deref() == Some(expected_title)));
+            assert!(matches!(roundtrip(&tx, &mut rx, 32, Command::GetTaskSnapshot { task_id }).await,
+                ServerEvent::TaskSnapshot { title, goal_text, .. }
+                    if title.as_deref() == Some(expected_title) && goal_text == "Write out.txt"));
             let plan = store.task_model_plan(task_id).await.unwrap().unwrap();
             assert_eq!(plan.quality_gate.model_override, "main");
             if index == 0 {
@@ -2141,7 +2373,8 @@ mod memory_protocol_tests {
         let question = messages.iter().find(|message| message.id == question_id).unwrap();
         assert_eq!(question.images, [image.clone()]);
         assert!(matches!(roundtrip(&tx, &mut rx, 16, Command::GetTaskSnapshot { task_id }).await,
-            ServerEvent::TaskSnapshot { initial_images, .. } if initial_images == [image.clone()]));
+            ServerEvent::TaskSnapshot { initial_images, title, .. }
+                if initial_images == [image.clone()] && title.as_deref() == Some("Update the output file")));
         assert_eq!(question.quote.as_ref(), Some(&quote));
         assert_eq!(question.reply_to, None);
         assert_eq!(question.recipients.len(), 1);
@@ -2175,6 +2408,8 @@ mod memory_protocol_tests {
             assert_eq!(request.prompt_cache_key, execution[0].prompt_cache_key);
             assert!(request.response_input().starts_with(prefix));
         }
+        assert!(execution[0].messages.iter().any(|message| message.content.contains("Suggest a title for the user's initial task")));
+        assert!(execution[2].messages.iter().any(|message| message.content.contains("Current title (JSON string or null): \"Write an output file\"")));
         assert!(execution[2].messages.iter().any(|message| message
             .content
             .contains("Latest requests, in order: [\"Write second\"]")));

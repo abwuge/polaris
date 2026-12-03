@@ -22,7 +22,7 @@ use genai::{ModelIden, ServiceTarget};
 
 use polaris_runtime::settings::{load_api_key, read_credential, write_credential, ProviderProfile};
 
-use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUsage};
+use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUsage, TransientKind};
 
 pub struct GenaiClient {
     inner: Client,
@@ -86,6 +86,11 @@ impl GenaiClient {
 
         let client = Client::builder()
             .with_service_target_resolver(resolver)
+            .with_web_config(genai::WebConfig {
+                connect_timeout: Some(std::time::Duration::from_secs(15)),
+                read_timeout: Some(std::time::Duration::from_secs(300)),
+                ..Default::default()
+            })
             .build();
 
         Ok(Self {
@@ -241,7 +246,7 @@ impl LlmClient for GenaiClient {
             }
         }
         if !ended {
-            return Err(LlmError::Parse("模型响应流中断，请重试".into()));
+            return Err(LlmError::transient(TransientKind::InterruptedStream));
         }
         if text.trim().is_empty() {
             return Err(LlmError::Parse("模型未返回文本，请重试".into()));
@@ -278,36 +283,43 @@ fn visual_provider_error(error: genai::Error, has_images: bool) -> LlmError {
     }
 }
 
+fn classify_genai_error(error: &genai::Error) -> Option<LlmError> {
+    use genai::{webc, Error};
+    use super::transport_error as transport;
+
+    match error {
+        Error::HttpError { status, body, .. } => transport::http(status.as_u16(), body, None),
+        Error::WebAdapterCall { webc_error, .. } | Error::WebModelCall { webc_error, .. } => {
+            match webc_error {
+                webc::Error::ResponseFailedStatus { status, body, headers } => {
+                    transport::http(status.as_u16(), body, transport::retry_after(headers))
+                }
+                webc::Error::Reqwest(error) => transport::network(error),
+                _ => None,
+            }
+        }
+        Error::ChatResponse { body, .. } => {
+            if super::context_length_error(&body.to_string()) {
+                Some(LlmError::ContextLength)
+            } else {
+                transport::event(body.get("error").unwrap_or(body))
+            }
+        }
+        Error::WebStream { error, .. } => {
+            if let Some(inner) = error.downcast_ref::<Error>() {
+                classify_genai_error(inner)
+            } else {
+                error.downcast_ref::<reqwest::Error>().and_then(transport::network)
+            }
+        }
+        _ => None,
+    }
+}
+
 fn provider_error(error: genai::Error) -> LlmError {
     use genai::{webc, Error};
-    let context_full = match &error {
-        Error::HttpError { status, body, .. } => {
-            status.is_client_error() && super::context_length_error(body)
-        }
-        Error::WebAdapterCall {
-            webc_error: webc::Error::ResponseFailedStatus { status, body, .. },
-            ..
-        }
-        | Error::WebModelCall {
-            webc_error: webc::Error::ResponseFailedStatus { status, body, .. },
-            ..
-        } => status.is_client_error() && super::context_length_error(body),
-        Error::ChatResponse { body, .. } => super::context_length_error(&body.to_string()),
-        Error::WebStream { error, .. } => {
-            error
-                .downcast_ref::<Error>()
-                .is_some_and(|inner| match inner {
-                    Error::HttpError { body, .. } => super::context_length_error(body),
-                    Error::ChatResponse { body, .. } => {
-                        super::context_length_error(&body.to_string())
-                    }
-                    _ => false,
-                })
-        }
-        _ => false,
-    };
-    if context_full {
-        return LlmError::ContextLength;
+    if let Some(classified) = classify_genai_error(&error) {
+        return classified;
     }
     let message = match error {
         Error::RequiresApiKey { .. } | Error::NoAuthData { .. } | Error::NoAuthResolver { .. } => {
@@ -527,11 +539,50 @@ mod tests {
                 super::provider_error(genai::Error::HttpError {
                     status,
                     canonical_reason: "failure".into(),
-                    body: "credential value".into()
+                    body: r#"{"error":{"code":"insufficient_quota","message":"credential value"}}"#.into()
                 }),
                 polaris_runtime::llm::LlmError::Provider(_)
             ));
         }
+    }
+
+    #[test]
+    fn genai_classifies_rate_pressure_with_retry_hint_when_available() {
+        use genai::{webc, Error, ModelIden};
+        use polaris_runtime::llm::{LlmError, TransientKind};
+        use reqwest::{header, StatusCode};
+        use std::time::Duration;
+
+        let model = ModelIden::new(AdapterKind::OpenAI, "gpt-test");
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, header::HeaderValue::from_static("7"));
+        let error = super::provider_error(Error::WebModelCall {
+            model_iden: model.clone(),
+            webc_error: webc::Error::ResponseFailedStatus {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                body: r#"{"error":{"code":"rate_limit_exceeded"}}"#.into(),
+                headers: Box::new(headers),
+            },
+        });
+        assert!(matches!(error, LlmError::Transient {
+            kind: TransientKind::Http(429), retry_after: Some(d),
+        } if d == Duration::from_secs(7)));
+
+        let error = super::provider_error(Error::WebStream {
+            model_iden: model.clone(),
+            cause: "unavailable".into(),
+            error: Box::new(Error::HttpError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                canonical_reason: "Service Unavailable".into(),
+                body: String::new(),
+            }),
+        });
+        assert!(matches!(error, LlmError::Transient { kind: TransientKind::Http(503), .. }));
+        let error = super::provider_error(Error::StreamParse {
+            model_iden: model,
+            serde_error: serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
+        });
+        assert!(!matches!(error, LlmError::Transient { .. }));
     }
 
     #[test]

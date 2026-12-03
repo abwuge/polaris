@@ -102,7 +102,7 @@
   const filteredTasks = $derived(
     taskQuery.trim()
       ? session.tasks.filter((t) =>
-          `${t.goal_text} ${t.workspace}`
+          `${t.title ?? ""} ${t.goal_text} ${t.workspace}`
             .toLowerCase()
             .includes(taskQuery.trim().toLowerCase()),
         )
@@ -306,7 +306,7 @@
                 class:failed={task.status === "failed"}
                 class:halted={task.status === "halted"}
               ></span>
-              <span class="task-item-title">{task.goal_text || "图片对话"}</span>
+              <span class="task-item-title">{task.title || task.goal_text || "图片对话"}</span>
             </div>
             <div class="task-item-meta">
               <span>{taskStatusLabel(task.status)}</span>
@@ -315,7 +315,7 @@
           <button
             class="icon-btn task-actions"
             type="button"
-            aria-label={`对话操作：${task.goal_text || "图片对话"}`}
+            aria-label={`对话操作：${task.title || task.goal_text || "图片对话"}`}
             aria-haspopup="menu"
             aria-expanded={taskMenu?.task.id === task.id}
             onclick={(event) => openTaskMenu(task, event)}
@@ -443,7 +443,7 @@
   {#if deleting}
     <form onsubmit={(event) => { event.preventDefault(); void removeConversation(); }}>
       <h2>移除对话</h2>
-      <p class="delete-title">{deleting.goal_text || "图片对话"}</p>
+      <p class="delete-title">{deleting.title || deleting.goal_text || "图片对话"}</p>
       <p class="field-hint">聊天和运行记录将被删除，已经提取的记忆仍可在记忆库中管理。</p>
       {#if deleteError}<p role="alert">{deleteError}</p>{/if}
       <div class="row-gap delete-actions">

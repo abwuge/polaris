@@ -47,8 +47,6 @@
     failure = "",
     retrying,
     retryError,
-    canResume,
-    onresume,
     onretry,
   }: {
     session: Session;
@@ -60,9 +58,7 @@
     result?: string;
     failedTask?: boolean;
     failure?: string;
-    retrying: "retry_task" | "resume_task" | null;
-    canResume: boolean;
-    onresume: () => Promise<void>;
+    retrying: boolean;
     retryError: string;
     onretry: () => Promise<void>;
   } = $props();
@@ -565,13 +561,8 @@
           {/if}
           <div class="row-gap">
             {#if session.ready}
-              {#if canResume}
-                <button type="button" class="sm primary" disabled={!!retrying} onclick={onresume}>
-                  {retrying === "resume_task" ? "正在继续…" : "继续执行"}
-                </button>
-              {/if}
-              <button type="button" class="sm" class:primary={!canResume} disabled={!!retrying} onclick={onretry}>
-                <RotateCcw size={13} /> {retrying === "retry_task" ? "正在重试…" : "从头重试"}
+              <button type="button" class="sm primary" disabled={retrying} onclick={onretry}>
+                <RotateCcw size={13} /> {retrying ? "正在重试…" : "重试失败任务"}
               </button>
             {/if}
             <button type="button" class="sm" disabled={!!retrying}

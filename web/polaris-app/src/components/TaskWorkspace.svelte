@@ -21,7 +21,7 @@
 
   let activeChannel = $state("all");
   let panel = $state<"team" | "activity" | null>(null);
-  let retrying = $state<"retry_task" | "resume_task" | null>(null);
+  let retrying = $state(false);
   let retryError = $state("");
 
   const assistant = $derived(
@@ -125,17 +125,17 @@
     panel = null;
   }
 
-  async function recoverTask(type: "retry_task" | "resume_task"): Promise<void> {
+  async function recoverTask(): Promise<void> {
     const taskId = session.selected;
     if (!taskId || !session.ready || retrying) return;
-    retrying = type;
+    retrying = true;
     retryError = "";
     try {
-      await session.request({ type, request_id: crypto.randomUUID(), task_id: taskId });
+      await session.request({ type: session.status === "aborted" ? "resume_task" : "retry_task", request_id: crypto.randomUUID(), task_id: taskId });
     } catch (error) {
       retryError = connectionDetailLabel(error instanceof Error ? error.message : String(error));
     } finally {
-      retrying = null;
+      retrying = false;
     }
   }
 </script>
@@ -160,8 +160,8 @@
           ></span>
           {taskStatusLabel(session.status)}
         </span>
-        <h2 class="ws-goal" title={session.goal}>
-          {session.goal || "正在载入任务…"}
+        <h2 class="ws-goal" title={session.taskTitle || session.goal}>
+          {session.taskTitle || session.goal || (session.initialImages.length ? "图片对话" : "正在载入任务…")}
         </h2>
       </div>
     </div>
@@ -194,8 +194,15 @@
           <Square size={12} />
           <span>停止任务</span>
         </button>
+      {:else if session.status === "aborted" && session.ready}
+        <button type="button" class="sm" disabled={retrying} onclick={recoverTask}>
+          {retrying ? "正在继续…" : "继续任务"}
+        </button>
       {/if}
     </div>
+    {#if session.status === "aborted" && retryError}
+      <p role="alert">无法继续任务：{retryError}</p>
+    {/if}
   </header>
 
   <div class="ws-split" class:with-panel={panel !== null}>
@@ -274,9 +281,7 @@
             failure={assistant?.result || ""}
             {retrying}
             {retryError}
-            canResume={session.taskCanResume}
-            onresume={() => recoverTask("resume_task")}
-            onretry={() => recoverTask("retry_task")}
+            onretry={recoverTask}
             messages={activeMessages}
           />
         {/key}

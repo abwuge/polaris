@@ -2,6 +2,7 @@ pub mod genai_client;
 pub mod remote_compaction;
 pub mod responses;
 pub mod responses_ws;
+mod transport_error;
 
 use polaris_runtime::llm::models::ModelProvider;
 use polaris_runtime::llm::*;

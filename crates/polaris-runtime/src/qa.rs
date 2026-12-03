@@ -95,13 +95,29 @@ impl QualityGate {
         workspace: &Path,
         evidence: AcceptanceEvidence<'_>,
     ) -> RoleResult<QaOutcome> {
+        self.evaluate_with_checks(task_id, workspace, evidence, &mut Vec::new()).await
+    }
+
+    pub(crate) async fn evaluate_with_checks(
+        &self,
+        task_id: TaskId,
+        workspace: &Path,
+        evidence: AcceptanceEvidence<'_>,
+        check_results: &mut Vec<CheckResult>,
+    ) -> RoleResult<QaOutcome> {
         let dod = evidence.dod;
-        let mut failed_checks = Vec::new();
-        let mut check_results = Vec::new();
-        for cmd in &dod.checks {
+        for cmd in dod.checks.iter().skip(check_results.len()) {
             let out = command::run(workspace, cmd)
                 .await
                 .map_err(|e| RoleError::new(e.to_string()))?;
+            // Record completion before publishing any async telemetry.
+            check_results.push(CheckResult {
+                command: cmd.clone(),
+                exit_code: out.exit_code,
+                stdout: tail(&out.stdout, 4000),
+                stderr: tail(&out.stderr, 4000),
+                truncated: out.stdout.len() > 4000 || out.stderr.len() > 4000,
+            });
             if let Some(memory) = &self.memory {
                 if memory.enabled_for(task_id).await {
                     let _=memory.store.memory_evidence_bounded(task_id,"acceptance_result",&serde_json::json!({"command":cmd,"exit_code":out.exit_code,"stdout":tail(&out.stdout,4000),"stderr":tail(&out.stderr,4000)}).to_string(),out.stdout.len()>4000||out.stderr.len()>4000).await;
@@ -125,21 +141,13 @@ impl QualityGate {
                     .await
                     .map_err(|e| RoleError::new(e.to_string()))?;
             }
-            check_results.push(CheckResult {
-                command: cmd.clone(),
-                exit_code: out.exit_code,
-                stdout: tail(&out.stdout, 4000),
-                stderr: tail(&out.stderr, 4000),
-                truncated: out.stdout.len() > 4000 || out.stderr.len() > 4000,
-            });
-            if out.exit_code != 0 {
-                failed_checks.push(FailedCheck {
-                    command: cmd.clone(),
-                    exit_code: out.exit_code,
-                    tail: tail(&format!("{}\n{}", out.stdout, out.stderr), 4000),
-                });
-            }
         }
+        let failed_checks: Vec<_> = check_results.iter().filter(|check| check.exit_code != 0)
+            .map(|check| FailedCheck {
+                command: check.command.clone(),
+                exit_code: check.exit_code,
+                tail: tail(&format!("{}\n{}", check.stdout, check.stderr), 4000),
+            }).collect();
         if !failed_checks.is_empty() {
             return Ok((
                 QaOutcome {
@@ -158,7 +166,7 @@ impl QualityGate {
                         .join("\n\n"),
                     criteria: dod.criteria.clone(),
                     failed_checks,
-                    check_results,
+                    check_results: check_results.clone(),
                 },
                 TokenUsage::default(),
             ));
@@ -256,7 +264,7 @@ impl QualityGate {
                     dod.criteria.clone()
                 },
                 failed_checks,
-                check_results,
+                check_results: check_results.clone(),
             },
             usage,
         ))

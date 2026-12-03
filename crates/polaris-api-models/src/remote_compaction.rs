@@ -1,5 +1,5 @@
 //! Responses /compact retains the complete opaque output window for continuation.
-use super::{CompactResponse, LlmError, LlmRequest};
+use super::{transport_error, CompactResponse, LlmError, LlmRequest};
 use serde_json::{json, Value};
 
 pub async fn compact(
@@ -23,15 +23,13 @@ pub async fn compact(
         .json(&body)
         .send()
         .await
-        .map_err(|_| LlmError::Provider("远程压缩请求无法连接，请检查模型服务地址".into()))?;
+        .map_err(transport_error::reqwest)?;
     let status = response.status();
-    let raw = response
-        .text()
-        .await
-        .map_err(|_| LlmError::Provider("读取远程压缩响应失败".into()))?;
+    let retry_after = transport_error::retry_after(response.headers());
+    let raw = response.text().await;
     if !status.is_success() {
-        if status.is_client_error() && super::context_length_error(&raw) {
-            return Err(LlmError::ContextLength);
+        if let Some(error) = transport_error::http(status.as_u16(), raw.as_deref().unwrap_or_default(), retry_after) {
+            return Err(error);
         }
         let message = match status.as_u16() {
             401 => "远程压缩认证失败，请检查模型账号或凭据".into(),
@@ -47,6 +45,7 @@ pub async fn compact(
         };
         return Err(LlmError::Provider(message));
     }
+    let raw = raw.map_err(transport_error::reqwest)?;
     let data: Value =
         serde_json::from_str(&raw).map_err(|_| LlmError::Parse("远程压缩接口返回格式错误".into()))?;
     parse(data)

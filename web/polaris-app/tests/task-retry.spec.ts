@@ -1,0 +1,26 @@
+import { expect, test } from '@playwright/test';
+import type { Command } from '../src/lib/protocol/generated';
+import { openFixtureApp, runningTask } from './app-fixture';
+
+for (const canResume of [true, false]) {
+  test(`failed task retries in place with checkpoint availability ${canResume}`, async ({ page }) => {
+    const sent: Command[] = [];
+    await openFixtureApp(page, { command(command) {
+      if (command.type === 'get_task_snapshot') {
+        return { type: 'task_snapshot', title: null, task_id: command.task_id,
+          recent_events: [], models: [], agents: [], messages: [], use_memory: true,
+          decisions: [], can_resume: canResume, status: 'failed', goal_text: runningTask,
+          progress: { steps: 1, tokens_used: 10, wall_clock_secs: 1, pct_used: 0 } };
+      }
+      if (command.type === 'retry_task' || command.type === 'resume_task') {
+        sent.push(command);
+        return { type: 'task_started', task_id: command.task_id };
+      }
+    } });
+    await page.getByRole('listitem').filter({ hasText: runningTask }).locator('.task-item').click();
+    await expect(page.getByRole('button', { name: '从头重试' })).toHaveCount(0);
+    await page.getByRole('button', { name: '重试失败任务' }).click();
+    await expect.poll(() => sent.map(({ type }) => type)).toEqual(['retry_task']);
+    expect(sent[0]).toMatchObject({ task_id: 'layout-task-0' });
+  });
+}

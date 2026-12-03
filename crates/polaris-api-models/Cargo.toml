@@ -10,7 +10,7 @@ polaris-core = { path = "../polaris-core" }
 polaris-runtime = { path = "../polaris-runtime" }
 anyhow.workspace = true
 async-trait.workspace = true
-chrono.workspace = true
+httpdate = "1"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

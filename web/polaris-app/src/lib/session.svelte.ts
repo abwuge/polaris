@@ -69,6 +69,7 @@ export class Session {
   selected = $state<string | null>(null);
   status = $state("");
   goal = $state("");
+  taskTitle = $state<string | null>(null);
   initialImages = $state<ImageAttachment[]>([]);
   events = $state<Event[]>([]);
   agents = $state<AgentNode[]>([]);
@@ -316,6 +317,7 @@ export class Session {
     this.#chatRefresh = null;
     this.status = "";
     this.goal = "";
+    this.taskTitle = null;
     this.initialImages = [];
     this.events = [];
     this.agents = [];
@@ -498,6 +500,7 @@ export class Session {
           this.decisions = event.decisions;
           this.status = event.status;
           this.goal = event.goal_text;
+          this.taskTitle = event.title;
           this.initialImages = event.initial_images ?? [];
           this.progress = event.progress;
           this.taskMemory = event.use_memory;
@@ -507,7 +510,9 @@ export class Session {
       case "task_event":
         if (this.selected === event.task_id && !this.events.some(e => e.seq === event.event.seq)) {
           this.events = [...this.events, event.event].sort((a,b) => a.seq-b.seq).slice(-500);
-          if (event.event.kind.type === 'agent_changed') {
+          if (event.event.kind.type === 'task_title_changed') {
+            this.taskTitle = event.event.kind.title;
+          } else if (event.event.kind.type === 'agent_changed') {
             const node = event.event.kind.node;
             const idx = this.agents.findIndex(n => n.id === node.id);
             if (idx >= 0) {

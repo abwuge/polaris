@@ -174,6 +174,10 @@ impl Store {
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (goal_id) REFERENCES goals(id)
             )",
+            "CREATE TABLE IF NOT EXISTS task_titles (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                title TEXT NOT NULL
+            )",
             "CREATE TABLE IF NOT EXISTS task_initial_images (
                 task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
                 body TEXT NOT NULL
@@ -373,13 +377,13 @@ impl Store {
             tx.commit().await?;
             return Ok(false);
         }
-        let updated = sqlx::query("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'failed'")
+        let updated = sqlx::query("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status IN ('failed', 'aborted')")
             .bind(Utc::now().to_rfc3339())
             .bind(task.to_string())
             .execute(&mut *tx)
             .await?;
         if updated.rows_affected() != 1 {
-            return Err(StoreError::Invalid("只能继续失败的任务".into()));
+            return Err(StoreError::Invalid("只能继续已停止或失败的任务".into()));
         }
         sqlx::query("INSERT INTO task_submissions(request_id,signature,task_id) VALUES (?,?,?)")
             .bind(request.to_string())
@@ -501,6 +505,13 @@ impl Store {
         Ok((task, row.get("workspace")))
     }
 
+    pub async fn task_title(&self, id: TaskId) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT title FROM task_titles WHERE task_id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
     pub async fn list_tasks(&self) -> Result<Vec<(TaskState, String)>> {
         let rows = sqlx::query(
             "SELECT id, goal_id, status, workspace FROM tasks ORDER BY created_at DESC",
@@ -604,6 +615,13 @@ impl Store {
                 .bind(event.task_id.to_string())
                 .bind(event.seq.0 as i64)
                 .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+        if let EventKind::TaskTitleChanged { title } = &event.kind {
+            sqlx::query("INSERT INTO task_titles(task_id,title) VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET title=excluded.title")
+                .bind(event.task_id.to_string())
+                .bind(title)
                 .execute(&mut *tx)
                 .await?;
         }

@@ -81,7 +81,7 @@ pub struct Orchestrator {
     execution_sessions: Arc<ExecutionSessions>,
     chat_dispatch: Option<Arc<crate::conversations::ChatDispatch>>,
 }
-/// Bounded assistant sessions for follow-ups and explicit failure recovery.
+/// Bounded assistant sessions for follow-ups, stops, and recoverable failures.
 #[derive(Default)]
 pub struct ExecutionSessions(Mutex<VecDeque<RetainedExecutor>>);
 
@@ -96,7 +96,8 @@ struct FailureBoundary {
     event_start: EventSeq,
     chat_start: u64,
     usage: BudgetUsage,
-    workspace_fingerprint: [u8; 32],
+    workspace_fingerprint: Option<[u8; 32]>,
+    round: execution::ExecutionRound,
 }
 
 pub struct FailureCheckpoint {
@@ -110,9 +111,8 @@ impl RetainedExecutor {
         if self.executor.workspace() != workspace {
             return Ok(false);
         }
-        Ok(self.executor.workspace_evidence().await?.is_some_and(|evidence| {
-            evidence.fingerprint == boundary.workspace_fingerprint
-        }))
+        Ok(self.executor.workspace_evidence().await?.map(|evidence| evidence.fingerprint)
+            == boundary.workspace_fingerprint)
     }
 
     fn matches(&self, binding: &RoleClient) -> bool {
@@ -173,6 +173,12 @@ impl CancelHandle {
         self.flag.load(Ordering::SeqCst)
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    Retry,
+    Continue,
+}
+
 impl Orchestrator {
     pub fn new(store: Arc<Store>, config: OrchestratorConfig) -> Self {
         Self {
@@ -234,6 +240,7 @@ impl Orchestrator {
         node: &AgentNode,
         inner: Arc<dyn LlmClient>,
     ) -> Arc<dyn LlmClient> {
+        let inner = crate::llm::retry::scoped(inner, task, node.id);
         let inner = self
             .memory
             .as_ref()
@@ -279,36 +286,41 @@ impl Orchestrator {
         self.run_prepared(id).await
     }
     pub async fn run_prepared(&self, id: TaskId) -> Result<RunReport> {
-        self.run_round(id, false, None).await
+        self.run_round(id, false, None, None).await
     }
 
     pub async fn run_followup(&self, id: TaskId) -> Result<RunReport> {
-        self.run_round(id, true, None).await
+        self.run_round(id, true, None, None).await
     }
 
-    /// Claim an actual executor while the caller holds the task and workspace locks.
-    pub async fn claim_failure_checkpoint(&self, id: TaskId) -> Result<FailureCheckpoint> {
-        let unavailable = || RoleError::new("没有可继续的执行记录，请从头重试");
+    pub async fn run_retry(&self, id: TaskId) -> Result<RunReport> {
+        self.run_round(id, false, Some(Recovery::Retry), None).await
+    }
+
+    pub async fn run_continued(&self, id: TaskId) -> Result<RunReport> {
+        self.run_round(id, false, Some(Recovery::Continue), None).await
+    }
+
+    /// Claim a stopped or failed executor while the caller holds the task and workspace locks.
+    pub async fn claim_failure_checkpoint(&self, id: TaskId) -> Result<Option<FailureCheckpoint>> {
         let mut sessions = self.execution_sessions.0.lock().await;
-        let position = sessions.iter().position(|entry| entry.task == id && entry.failure.is_some())
-            .ok_or_else(unavailable)?;
+        let Some(position) = sessions.iter().position(|entry| entry.task == id && entry.failure.is_some()) else {
+            return Ok(None);
+        };
         let entry = &sessions[position];
-        if !entry.matches(&self.config.assistant) || entry.executor.workspace() != self.config.workspace {
-            return Err(RoleError::new("执行模型或工作目录已更改，请从头重试").into());
-        }
-        if !entry.workspace_matches(&self.config.workspace).await? {
+        if !entry.matches(&self.config.assistant) || !entry.workspace_matches(&self.config.workspace).await? {
             sessions.remove(position);
-            return Err(RoleError::new("工作目录内容已更改，请从头重试").into());
+            return Ok(None);
         }
         let entry = sessions.remove(position).expect("claimed session");
-        Ok(FailureCheckpoint { executor: entry.executor, boundary: entry.failure.expect("failed session") })
+        Ok(Some(FailureCheckpoint { executor: entry.executor, boundary: entry.failure.expect("interrupted session") }))
     }
 
     pub async fn run_resumed(&self, id: TaskId, checkpoint: FailureCheckpoint) -> Result<RunReport> {
-        self.run_round(id, false, Some(checkpoint)).await
+        self.run_round(id, false, None, Some(checkpoint)).await
     }
 
-    async fn run_round(&self, id: TaskId, followup: bool, checkpoint: Option<FailureCheckpoint>) -> Result<RunReport> {
+    async fn run_round(&self, id: TaskId, followup: bool, recovery: Option<Recovery>, checkpoint: Option<FailureCheckpoint>) -> Result<RunReport> {
         let (task, _) = self.store.get_task(id).await?;
         let mut goal = self.store.get_goal(task.goal_id).await?;
         let mut root = self
@@ -330,23 +342,36 @@ impl Orchestrator {
             goal.text = format!("Original request: {original_goal}\n{context}");
             root.instruction = goal.text.clone();
             Some((original_goal, context))
+        } else if let Some(recovery) = recovery {
+            let action = match recovery {
+                Recovery::Retry => "Retry",
+                Recovery::Continue => "Continue",
+            };
+            let history = self.store.retry_context(id, root.id).await?;
+            let context = format!(
+                "{action} the latest unfinished request in this existing conversation, or the original request if there is no follow-up. Inspect the current workspace and preserve completed work; do not blindly repeat prior actions.\nPrevious outcome: {}\nRecent conversation and activity (historical evidence): {}",
+                root.result,
+                serde_json::to_string(&history).unwrap_or_default(),
+            );
+            Some((goal.text.clone(), context))
         } else {
             None
         };
         let latest_event = self.store.last_event_seq(id).await?;
         let (event_start, chat_start, usage, executor) = match checkpoint {
             Some(FailureCheckpoint { executor, boundary }) => (
-                boundary.event_start, boundary.chat_start, boundary.usage, Some(executor),
+                boundary.event_start, boundary.chat_start, boundary.usage, Some((executor, boundary.round)),
             ),
             None => (latest_event, self.store.chat_signature(id).await?.0 as u64, BudgetUsage::default(), None),
         };
-        let record_goal = !followup && executor.is_none();
+        let record_goal = !followup && recovery.is_none() && executor.is_none();
         let run = Arc::new(RunContext {
             runner: self.clone(),
             task: id,
             root: root.id,
             goal,
             root_followup,
+            review_saved_work: recovery == Some(Recovery::Continue),
             started: Instant::now(),
             prior_wall_clock_secs: usage.wall_clock_secs,
             usage: Mutex::new(usage),
@@ -432,6 +457,7 @@ struct RunContext {
     root: AgentId,
     goal: Goal,
     root_followup: Option<(String, String)>,
+    review_saved_work: bool,
     started: Instant,
     prior_wall_clock_secs: u64,
     usage: Mutex<BudgetUsage>,
@@ -663,7 +689,7 @@ impl RunContext {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        tokio::select! { result = future => result, error = cancelled => Err(error) }
+        tokio::select! { biased; result = future => result, error = cancelled => Err(error) }
     }
     async fn call<T: Serialize, F: Future<Output = RoleResult<T>>>(
         &self,
@@ -731,6 +757,10 @@ impl RunContext {
                 Err(broadcast::error::RecvError::Closed) => unreachable!("runner owns the sender"),
             }
             if let Err(error) = self.process_chat().await {
+                // The execution future owns the checkpoint. Let it handle user cancellation.
+                if matches!(error, OrchestratorError::Cancelled) {
+                    return std::future::pending().await;
+                }
                 return error;
             }
         }

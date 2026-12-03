@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.27";
+pub const PROTOCOL_VERSION: &str = "0.28";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -175,6 +175,7 @@ pub enum Command {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct TaskRow {
     pub id: TaskId,
+    pub title: Option<String>,
     pub goal_text: String,
     pub status: TaskStatus,
     pub workspace: String,
@@ -310,6 +311,7 @@ pub enum ServerEvent {
     },
     TaskSnapshot {
         task_id: TaskId,
+        title: Option<String>,
         can_resume: bool,
         recent_events: Vec<Event>,
         models: Vec<ModelAssignment>,

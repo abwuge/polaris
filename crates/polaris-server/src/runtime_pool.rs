@@ -149,6 +149,9 @@ pub fn spawn_task_tailer(
                 Ok(evs) => {
                     for ev in evs {
                         last_event = ev.seq;
+                        if matches!(ev.kind, polaris_core::EventKind::TaskTitleChanged { .. }) {
+                            let _ = global_tx.send(ServerEvent::TasksChanged);
+                        }
                         channel.send(TaskScopedEvent::Event(ev));
                     }
                 }
