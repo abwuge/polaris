@@ -59,7 +59,11 @@ async fn run_with_timeout(
     #[cfg(windows)]
     let mut cmd = {
         let mut c = Command::new("cmd");
-        c.args(["/C", command]);
+        // cmd.exe parses the command string itself, not the conventional
+        // Windows argv escaping used by Command::arg. /S strips the outer
+        // quotes and preserves the command's embedded quotes and operators.
+        c.args(["/D", "/S", "/C"])
+            .raw_arg(format!("\"{command}\""));
         c
     };
 
@@ -149,6 +153,27 @@ async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shell_preserves_quoted_arguments_and_operators() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("out.txt");
+        std::fs::write(&file, "edited after failure").unwrap();
+        let check = if cfg!(windows) {
+            r#"findstr /x /c:"edited after failure" out.txt >nul && echo matched>marker.txt"#
+        } else {
+            r#"test "$(cat out.txt)" = 'edited after failure' && printf matched >marker.txt"#
+        };
+        let output = run(dir.path(), check).await.unwrap();
+        assert_eq!(output.exit_code, 0, "{}\n{}", output.stdout, output.stderr);
+        let marker = dir.path().join("marker.txt");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "matched");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::write(&file, "different contents").unwrap();
+        let output = run(dir.path(), check).await.unwrap();
+        assert_ne!(output.exit_code, 0);
+        assert!(!marker.exists());
+    }
 
     #[tokio::test]
     async fn timeout_terminates_stalled_command() {
