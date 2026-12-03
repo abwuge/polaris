@@ -1330,6 +1330,9 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
             models.binding(binding).await?
         };
         while let Some(message) = state.store.pending_chat(task, role).await? {
+            if state.store.mark_chat_processing(message.id, role).await? {
+                state.broadcast_global(ServerEvent::ChatChanged { task_id: task });
+            }
             match tokio::time::timeout(
                 std::time::Duration::from_secs(90),
                 polaris_runtime::chat::respond_pending(

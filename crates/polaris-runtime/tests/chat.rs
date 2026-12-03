@@ -555,3 +555,84 @@ async fn image_only_direct_message_reaches_only_the_addressed_worker() {
         .iter()
         .any(|message| message.images == [image.clone()])));
 }
+
+#[tokio::test]
+async fn chat_is_read_while_model_is_running_and_still_awaits_a_reply() {
+    struct Paused {
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl LlmClient for Paused {
+        async fn complete(&self, _request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            self.started.notify_one();
+            self.resume.notified().await;
+            Ok(LlmResponse {
+                text: json!({"reply":"confirmed","handoffs":[]}).to_string(),
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("db")).await.unwrap());
+    let t = team(&store).await;
+    let message = store
+        .send_user_message(
+            t.task,
+            Uuid::new_v4(),
+            "progress".into(),
+            vec![t.root, t.left],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let before = store.chat_signature(t.task).await.unwrap();
+    let provider = Arc::new(Paused {
+        started: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    let scoped = scoped_client(provider.clone(), store.clone(), t.task, t.root);
+    let completing = tokio::spawn(async move { scoped.complete(request()).await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        provider.started.notified(),
+    )
+    .await
+    .unwrap();
+    let observed = store.chat_messages(t.task).await.unwrap();
+    let deliveries = &observed
+        .iter()
+        .find(|row| row.id == message.id)
+        .unwrap()
+        .deliveries;
+    let status = |role| {
+        deliveries
+            .iter()
+            .find(|delivery| delivery.role == role)
+            .unwrap()
+            .status
+    };
+    assert_eq!(status(t.root), DeliveryStatus::Processing);
+    assert_eq!(status(t.left), DeliveryStatus::Pending);
+    assert_ne!(before, store.chat_signature(t.task).await.unwrap());
+    assert_eq!(
+        store
+            .pending_chat(t.task, t.root)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        message.id
+    );
+    assert_eq!(store.tasks_with_pending_chat().await.unwrap(), vec![t.task]);
+    provider.resume.notify_one();
+    completing.await.unwrap().unwrap();
+    let client: Arc<dyn LlmClient> = capture(json!({"reply":"confirmed","handoffs":[]}));
+    respond_pending(&store, t.task, t.root, &client, &"mock".into())
+        .await
+        .unwrap();
+    assert!(store.pending_chat(t.task, t.root).await.unwrap().is_none());
+    let observed = store.chat_messages(t.task).await.unwrap();
+    assert!(observed.iter().any(|row| row.reply_to == Some(message.id)));
+}

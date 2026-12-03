@@ -135,6 +135,7 @@ pub struct ChatDelivery {
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryStatus {
     Pending,
+    Processing,
     Delivered,
     Failed,
 }

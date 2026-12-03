@@ -498,12 +498,12 @@
                 <span
                   class="delivery-chip"
                   class:delivered={d.status === "delivered"}
-                  class:pending={d.status === "pending"}
+                  class:pending={d.status === "pending" || d.status === "processing"}
                   class:failed={d.status === "failed"}
                 >
                   {#if d.status === "delivered"}
                     <Check size={11} />
-                  {:else if d.status === "pending"}
+                  {:else if d.status === "pending" || d.status === "processing"}
                     <Clock size={11} />
                   {:else}
                     <AlertCircle size={11} />
@@ -512,6 +512,8 @@
                     {roleName(d.role)}
                     {#if d.status === "pending"}
                       · 等待接收
+                    {:else if d.status === "processing"}
+                      · 已读，处理中
                     {:else if d.status === "delivered"}
                       · 已回复
                     {:else}
