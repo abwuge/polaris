@@ -916,12 +916,16 @@ async fn build_provider_list(state: &AppState) -> anyhow::Result<Vec<ProviderLis
 async fn build_snapshot(state: &AppState, task_id: TaskId) -> anyhow::Result<ServerEvent> {
     let store = &state.store;
     let (task, workspace) = store.get_task(task_id).await?;
-    let can_resume = if task.status == TaskStatus::Aborted {
-        true
-    } else if task.status == TaskStatus::Failed {
-        match std::fs::canonicalize(workspace) {
-            Ok(workspace) => state.pool.execution_sessions.can_resume(task_id, &workspace).await,
-            Err(_) => false,
+    let can_resume = if matches!(task.status, TaskStatus::Aborted | TaskStatus::Failed) {
+        match store.execution_checkpoint(task_id).await? {
+            Some((_, true)) => false,
+            None if task.status == TaskStatus::Aborted => true,
+            _ => match std::fs::canonicalize(workspace) {
+                Ok(workspace) => Orchestrator::durable_checkpoint_available(store, task_id, &workspace)
+                    .await.unwrap_or(false) || (store.execution_checkpoint(task_id).await?.is_none()
+                    && state.pool.execution_sessions.can_resume(task_id, &workspace).await),
+                Err(_) => false,
+            },
         }
     } else {
         false
@@ -1055,7 +1059,7 @@ async fn start_task(
         }
         return Ok(task);
     };
-    let (orchestrator, initial) = task_runner(state, workspace, use_memory, selected.as_ref()).await?;
+    let (orchestrator, initial) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
     let task_id = state.store.create_submitted_task(
         request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Running, images, Some(&initial),
     ).await?;
@@ -1124,7 +1128,7 @@ async fn execute_queued_task(state: &AppState, task: TaskId) -> anyhow::Result<(
     drop(admission);
     let use_memory = state.store.memory_task_enabled(task).await?;
     let selected = state.store.task_model_plan(task).await?;
-    let (orchestrator, plan) = task_runner(state, workspace, use_memory, selected.as_ref()).await?;
+    let (orchestrator, plan) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
     state.store.save_task_model_plan(task, &plan).await?;
     state.pool.set_cancel(task, orchestrator.cancel_handle()).await;
     state.store.set_task_status(task, TaskStatus::Running).await?;
@@ -1137,10 +1141,18 @@ async fn task_runner(
     workspace: std::path::PathBuf,
     use_memory: bool,
     selected: Option<&ModelPlan>,
+    recovering_checkpoint: bool,
 ) -> anyhow::Result<(Orchestrator, ModelPlan)> {
     let settings = state.store.load_app_settings().await?;
     let models = &state.models;
-    let selected = selected.filter(|plan| plan.reasoning_effort.is_some());
+    let selected = if recovering_checkpoint {
+        let plan = selected
+            .filter(|plan| !plan.assistant.profile_id.is_empty() && !plan.assistant.model_override.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("检查点缺少原助理模型配置，无法恢复"))?;
+        Some(plan)
+    } else {
+        selected.filter(|plan| plan.reasoning_effort.is_some())
+    };
     let primary = if let Some(plan) = selected {
         let mut profile = models.profile(&plan.assistant.profile_id).await?;
         profile.default_model.clone_from(&plan.assistant.model_override);
@@ -1268,14 +1280,20 @@ async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, r
         row.status == TaskStatus::Failed || (resume && row.status == TaskStatus::Aborted),
         if resume { "只能继续已停止或失败的任务" } else { "只能重试失败的任务" }
     );
+    let checkpoint = state.store.execution_checkpoint(task).await?;
+    anyhow::ensure!(
+        !matches!(checkpoint, Some((_, true))),
+        "上次操作的结果无法确认，不能继续或重试此任务。请先检查工作目录。"
+    );
     let workspace = std::fs::canonicalize(workspace)?;
     let workspace_guard = state.pool.workspace_lock(workspace.clone()).await.try_lock_owned()
         .map_err(|_| anyhow::anyhow!("工作目录正在使用，请稍后继续"))?;
     let use_memory = state.store.memory_task_enabled(task).await?;
     let selected = state.store.task_model_plan(task).await?;
-    let (runner, _) = task_runner(state, workspace, use_memory, selected.as_ref()).await?;
+    let (runner, _) = task_runner(state, workspace, use_memory, selected.as_ref(), checkpoint.is_some()).await?;
     let round = match runner.claim_failure_checkpoint(task).await? {
         Some(checkpoint) => TaskRound::Resume(Box::new(checkpoint)),
+        None if checkpoint.is_some() => anyhow::bail!("保存的检查点无法恢复，未开始新的执行"),
         None if row.status == TaskStatus::Aborted => TaskRound::Continue,
         None if !resume => TaskRound::Retry,
         None => anyhow::bail!("没有可直接恢复的检查点，请重试失败任务"),
@@ -1315,10 +1333,12 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
     let lock = state.pool.chat_lock(task_id).await;
     let _guard = lock.lock().await;
     let result = async {
-        if matches!(state.store.get_task(task_id).await?.0.status, TaskStatus::Running | TaskStatus::Pending) {
+        let (task, workspace) = state.store.get_task(task_id).await?;
+        if matches!(task.status, TaskStatus::Running | TaskStatus::Pending)
+            || state.store.execution_checkpoint(task_id).await?.is_some()
+        {
             return Ok(());
         }
-        let (_, workspace) = state.store.get_task(task_id).await?;
         let root = state
             .store
             .agents(task_id)
@@ -1338,7 +1358,7 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
                 .await;
             let use_memory = state.store.memory_task_enabled(task_id).await?;
             let selected = state.store.task_model_plan(task_id).await?;
-            let (runner, plan) = task_runner(state, workspace, use_memory, selected.as_ref()).await?;
+            let (runner, plan) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
             state.store.save_task_model_plan(task_id, &plan).await?;
             state.store.put_progress(task_id, 0, 0, 0, 0).await?;
             state.pool.set_cancel(task_id, runner.cancel_handle()).await;
@@ -1676,7 +1696,7 @@ mod memory_protocol_tests {
         };
 
         #[derive(Clone, Default)]
-        struct OfflineModel(Arc<std::sync::Mutex<Vec<LlmRequest>>>);
+        struct OfflineModel(Arc<std::sync::Mutex<Vec<LlmRequest>>>, Arc<std::sync::Mutex<Vec<String>>>);
 
         #[async_trait::async_trait]
         impl ModelProvider for OfflineModel {
@@ -1684,7 +1704,8 @@ mod memory_protocol_tests {
                 vec!["test"]
             }
 
-            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+            async fn client(&self, profile: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+                self.1.lock().unwrap().push(profile.id.clone());
                 Ok(Arc::new(self.clone()))
             }
         }
@@ -1710,6 +1731,16 @@ mod memory_protocol_tests {
             })
             .await
             .unwrap();
+        store.put_provider(&ProviderProfile {
+            id: "original".into(),
+            name: "Original".into(),
+            protocol: "test".into(),
+            endpoint: String::new(),
+            default_model: "changed-default".into(),
+        }).await.unwrap();
+        let mut settings = store.load_app_settings().await.unwrap();
+        settings.primary_provider = "test".into();
+        store.save_app_settings(&settings).await.unwrap();
         let (global_tx, _) = broadcast::channel(16);
         let model = OfflineModel::default();
         let state = AppState {
@@ -1757,12 +1788,9 @@ mod memory_protocol_tests {
             instruction: goal.text.clone(), dod: goal.dod.clone(),
             status: polaris_core::AgentStatus::Failed, result: "Model request failed".into(),
         }).await.unwrap();
-        store.append_chat(polaris_core::ChatMessage {
-            id: Uuid::new_v4(), seq: 0, task_id: original.id, timestamp: chrono::Utc::now(),
-            sender: polaris_core::ChatSender::User, recipients: vec![root],
-            kind: polaris_core::ChatKind::Message, content: "Prior follow-up to resume".into(),
-            reply_to: None, quote: None, private: true, images: vec![], deliveries: vec![],
-        }).await.unwrap();
+        store.send_user_message(
+            original.id, Uuid::new_v4(), "Prior follow-up to resume".into(), vec![root], false, None,
+        ).await.unwrap();
 
         let (tx, receiver) = mpsc::unbounded_channel();
         let (out, mut rx) = mpsc::unbounded_channel();
@@ -1793,10 +1821,36 @@ mod memory_protocol_tests {
             ServerEvent::Err { message, .. } if message == if stopped { "只能继续已停止或失败的任务" } else { "只能重试失败的任务" })
         );
         assert_eq!(store.list_tasks().await.unwrap().len(), 1);
-        store
-            .set_task_status(original.id, if stopped { TaskStatus::Aborted } else { TaskStatus::Failed })
-            .await
-            .unwrap();
+        let saved_plan = ModelPlan {
+            assistant: polaris_core::RoleSettings { profile_id: "original".into(), model_override: "original-model".into() },
+            ..Default::default()
+        };
+        store.save_task_model_plan(original.id, &saved_plan).await.unwrap();
+        let saved_plan = store.task_model_plan(original.id).await.unwrap().unwrap();
+        let (_, recovered) = task_runner(&state, workspace.clone(), false, Some(&saved_plan), true).await.unwrap();
+        let (_, ordinary) = task_runner(&state, workspace.clone(), false, Some(&saved_plan), false).await.unwrap();
+        assert_eq!(recovered.assistant, saved_plan.assistant);
+        assert_eq!(recovered.reasoning_effort, None);
+        assert_eq!(ordinary.assistant.model_override, "test");
+        assert_eq!(*model.1.lock().unwrap(), ["original", "test"]);
+
+        let interrupted = if stopped { TaskStatus::Aborted } else { TaskStatus::Failed };
+        for (seq, uncertain) in [(5, false), (6, true)] {
+            store.set_task_status(original.id, TaskStatus::Running).await.unwrap();
+            store.save_execution_checkpoint(original.id, "unrestorable checkpoint", uncertain).await.unwrap();
+            store.set_task_status(original.id, interrupted).await.unwrap();
+            if uncertain {
+                assert!(matches!(build_snapshot(&state, original.id).await.unwrap(),
+                    ServerEvent::TaskSnapshot { can_resume: false, .. }));
+            }
+            handle_followup(&state, original.id).await;
+            assert!(store.pending_chat(original.id, root).await.unwrap().is_some());
+            assert!(matches!(roundtrip(&tx, &mut rx, seq, retry_command.clone()).await,
+                ServerEvent::Err { message, .. } if !uncertain || message.contains("上次操作的结果无法确认")));
+            assert_eq!(store.get_task(original.id).await.unwrap().0.status, interrupted);
+            assert!(model.0.lock().unwrap().is_empty());
+        }
+        store.clear_execution_checkpoint(original.id).await.unwrap();
 
         let ServerEvent::TaskStarted {
             task_id: retry_id, ..
@@ -1971,6 +2025,324 @@ mod memory_protocol_tests {
         assert_eq!(model.calls.load(Ordering::SeqCst), 5);
         drop(tx);
         handle.await.unwrap();
+    }
+
+    mod process_recovery {
+        use super::*;
+        use polaris_runtime::llm::{
+            models::{ModelProvider, Models},
+            LlmClient, LlmError, LlmRequest, LlmResponse,
+        };
+        use std::path::Path;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+        use tokio::time::{timeout, Duration};
+
+        const DEADLINE: Duration = Duration::from_secs(10);
+
+        #[derive(Clone)]
+        struct ScriptedModel {
+            calls: Arc<AtomicUsize>,
+            requests: mpsc::UnboundedSender<LlmRequest>,
+            finish_review: Option<Arc<Notify>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ModelProvider for ScriptedModel {
+            fn protocols(&self) -> Vec<&str> {
+                vec!["test"]
+            }
+
+            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+                Ok(Arc::new(self.clone()))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl LlmClient for ScriptedModel {
+            fn execution_identity(&self) -> Option<u64> {
+                Some(2)
+            }
+
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                let review = request
+                    .system
+                    .as_deref()
+                    .is_some_and(|system| system.contains("independent acceptance review"));
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.requests.send(request).unwrap();
+                let text = if review {
+                    match &self.finish_review {
+                        Some(release) => release.notified().await,
+                        None => return std::future::pending().await,
+                    }
+                    r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#
+                } else if call == 0 {
+                    if cfg!(windows) {
+                        r#"{"step":"run","command":"echo x>>out.txt","intent":"one-time append"}"#
+                    } else {
+                        r#"{"step":"run","command":"printf x >> out.txt","intent":"one-time append"}"#
+                    }
+                } else {
+                    r#"{"step":"done","summary":"recovery fixture delivered"}"#
+                };
+                Ok(LlmResponse {
+                    text: text.into(),
+                    usage: Default::default(),
+                })
+            }
+        }
+
+        fn state(store: Arc<Store>, data: &Path, model: ScriptedModel) -> AppState {
+            let (global_tx, _) = broadcast::channel(16);
+            AppState {
+                plugins: None,
+                models: Arc::new(Models::new(store.clone(), vec![Arc::new(model)])),
+                memory: polaris_runtime::memory::MemoryService::new(store.clone(), data.into()),
+                store,
+                login: Arc::new(tokio::sync::Mutex::new(None)),
+                pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+                global_tx,
+                token: "test-token".into(),
+                server_id: Uuid::new_v4(),
+                server_version: "test".into(),
+            }
+        }
+
+        fn verify_once(workspace: &Path) -> anyhow::Result<()> {
+            for (file, marker) in [("out.txt", "x"), ("check-count.txt", "c")] {
+                // cmd's echo terminates each marker with CRLF; printf writes only the byte.
+                let expected = if cfg!(windows) {
+                    format!("{marker}\r\n")
+                } else {
+                    marker.into()
+                };
+                let contents = std::fs::read_to_string(workspace.join(file))?;
+                anyhow::ensure!(
+                    contents == expected,
+                    "{file}: expected exactly one marker, got {contents:?}"
+                );
+            }
+            Ok(())
+        }
+
+        fn review_evidence(request: &LlmRequest) -> serde_json::Value {
+            assert!(
+                request
+                    .system
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("independent acceptance review"),
+                "expected pending acceptance, not another executor step"
+            );
+            let value = request
+                .messages
+                .iter()
+                .filter_map(|message| serde_json::from_str::<serde_json::Value>(&message.content).ok())
+                .find(|value| value.get("workspace_evidence").is_some())
+                .expect("acceptance must receive the interrupted round's evidence");
+            assert!(value["workspace_evidence"]
+                .as_str()
+                .unwrap()
+                .contains("out.txt"));
+            assert!(value["new_execution_events"]
+                .to_string()
+                .contains("one-time append"));
+            assert_eq!(value["check_results"][0]["exit_code"], 0);
+            assert!(value["check_results"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("check-count.txt"));
+            value
+        }
+
+        #[test]
+        fn process_recovery_fixture_rejects_replayed_command_or_check() {
+            let workspace = tempfile::tempdir().unwrap();
+            let (command, check) = if cfg!(windows) {
+                ("x\r\n", "c\r\n")
+            } else {
+                ("x", "c")
+            };
+            let output = workspace.path().join("out.txt");
+            let checks = workspace.path().join("check-count.txt");
+            std::fs::write(&output, command).unwrap();
+            std::fs::write(&checks, check).unwrap();
+            verify_once(workspace.path()).unwrap();
+
+            std::fs::write(&output, command.repeat(2)).unwrap();
+            assert!(verify_once(workspace.path())
+                .unwrap_err()
+                .to_string()
+                .contains("out.txt: expected exactly one marker"));
+            std::fs::write(&output, command).unwrap();
+            std::fs::write(&checks, check.repeat(2)).unwrap();
+            assert!(verify_once(workspace.path())
+                .unwrap_err()
+                .to_string()
+                .contains("check-count.txt: expected exactly one marker"));
+        }
+
+        #[test]
+        fn process_recovery_resumes_pending_acceptance_without_replaying_steps() {
+            const CHILD: &str = "POLARIS_TEST_RECOVERY_CHILD";
+            let dirs = std::env::var_os(CHILD).is_none().then(|| {
+                (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap())
+            });
+            let data = dirs.as_ref().map(|(dir, _)| dir.path().to_owned())
+                .or_else(|| std::env::var_os(CHILD).map(std::path::PathBuf::from)).unwrap();
+            let workspace = dirs.as_ref().map(|(_, dir)| dir.path().canonicalize().unwrap())
+                .or_else(|| std::env::var_os("POLARIS_TEST_RECOVERY_WORKSPACE").map(std::path::PathBuf::from)).unwrap();
+            let db = data.join("test.db");
+            let ready = data.join("ready.json");
+            let make_runtime = || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+            };
+
+            if dirs.is_none() {
+                make_runtime().block_on(async {
+                let store = Arc::new(Store::open(&db).await.unwrap());
+                store
+                    .put_provider(&ProviderProfile {
+                        id: "test".into(),
+                        name: "Test".into(),
+                        protocol: "test".into(),
+                        endpoint: String::new(),
+                        default_model: "main".into(),
+                    })
+                    .await
+                    .unwrap();
+                let mut settings = store.load_app_settings().await.unwrap();
+                settings.quality_gate = RoleSettings {
+                    profile_id: "test".into(),
+                    model_override: "assigned-reviewer".into(),
+                };
+                store.save_app_settings(&settings).await.unwrap();
+                let (requests, mut observed) = mpsc::unbounded_channel();
+                let server = state(
+                    store.clone(),
+                    &data,
+                    ScriptedModel {
+                        calls: Default::default(),
+                        requests,
+                        finish_review: None,
+                    },
+                );
+                let hard_check = if cfg!(windows) {
+                    "findstr /x x out.txt >nul && echo c>>check-count.txt"
+                } else {
+                    "test \"$(cat out.txt)\" = x && printf c >> check-count.txt"
+                };
+                let task_id = start_task(
+                    &server,
+                    (TaskId(Uuid::new_v4()), "process-recovery-test"),
+                    "Write the file and finish".into(),
+                    DefinitionOfDone {
+                        criteria: vec!["The output contains exactly one x".into()],
+                        checks: vec![hard_check.into()],
+                    },
+                    workspace.clone(),
+                    false,
+                    InitialImages::Pasted(&[]),
+                    None,
+                )
+                .await
+                .unwrap();
+                let pending = timeout(DEADLINE, async {
+                    for _ in 0..2 {
+                        let request = observed.recv().await.unwrap();
+                        assert!(!request
+                            .system
+                            .as_deref()
+                            .unwrap_or_default()
+                            .contains("independent acceptance review"));
+                    }
+                    let review = observed.recv().await.unwrap();
+                    assert_eq!(review.model.0, "assigned-reviewer");
+                    review_evidence(&review)
+                })
+                .await
+                .expect("initial round reached acceptance");
+                assert_eq!(
+                    store.get_task(task_id).await.unwrap().0.status,
+                    TaskStatus::Running
+                );
+                verify_once(&workspace).unwrap();
+                let staging = ready.with_extension("tmp");
+                std::fs::write(&staging, serde_json::to_vec(&(task_id, pending)).unwrap()).unwrap();
+                std::fs::rename(staging, &ready).unwrap();
+                std::future::pending::<()>().await;
+                });
+                return;
+            }
+            struct Child(std::process::Child);
+            impl Drop for Child {
+                fn drop(&mut self) {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+            let mut child = Child(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ws::memory_protocol_tests::process_recovery::process_recovery_resumes_pending_acceptance_without_replaying_steps", "--nocapture"])
+                .env(CHILD, &data).env("POLARIS_TEST_RECOVERY_WORKSPACE", &workspace)
+                .spawn().unwrap());
+            let deadline = std::time::Instant::now() + DEADLINE;
+            let (task_id, pending): (TaskId, serde_json::Value) = loop {
+                if let Ok(bytes) = std::fs::read(&ready) {
+                    break serde_json::from_slice(&bytes).unwrap();
+                }
+                assert!(child.0.try_wait().unwrap().is_none(), "original process exited before writing the recovery fixture");
+                assert!(std::time::Instant::now() < deadline, "original process did not reach acceptance");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            child.0.kill().unwrap();
+            assert!(!child.0.wait().unwrap().success());
+
+            make_runtime().block_on(async {
+                let store = Arc::new(Store::open(&db).await.unwrap());
+                let mut settings = store.load_app_settings().await.unwrap();
+                settings.quality_gate.model_override = "replacement-reviewer".into();
+                store.save_app_settings(&settings).await.unwrap();
+                let (requests, mut observed) = mpsc::unbounded_channel();
+                let release = Arc::new(Notify::new());
+                let server = state(store.clone(), &data, ScriptedModel {
+                    calls: Default::default(), requests, finish_review: Some(release.clone()),
+                });
+                store.reconcile_orphaned_tasks().await.unwrap();
+                restore_queued_work(&server).await.unwrap();
+
+                let (tx, receiver) = mpsc::unbounded_channel();
+                let (out, mut rx) = mpsc::unbounded_channel();
+                let connection = tokio::spawn(handle_text_connection(receiver, out, server.clone(), "recovery-test"));
+                assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
+                    token: "test-token".into(), client_id: Uuid::new_v4(),
+                    client_kind: polaris_protocol::ClientKind::Web, protocol_version: PROTOCOL_VERSION.into(),
+                }).await, ServerEvent::HelloAccepted { .. }));
+                let response = roundtrip(&tx, &mut rx, 2, Command::ResumeTask {
+                    request_id: Uuid::new_v4(), task_id,
+                }).await;
+                assert!(matches!(response, ServerEvent::TaskStarted { task_id: resumed } if resumed == task_id),
+                    "startup must preserve a resumable checkpoint for {task_id}: {response:?}");
+
+                let first = timeout(DEADLINE, observed.recv()).await.unwrap().unwrap();
+                let resumed = review_evidence(&first);
+                assert_eq!(first.model.0, "assigned-reviewer");
+                assert_eq!(resumed["check_results"], pending["check_results"]);
+                assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Running);
+                verify_once(&workspace).unwrap();
+                release.notify_one();
+                timeout(DEADLINE, server.pool.maintenance.idle()).await.unwrap();
+                assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Succeeded);
+                assert_eq!(store.list_tasks().await.unwrap().len(), 1);
+                verify_once(&workspace).unwrap();
+                assert!(matches!(observed.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+                drop(tx);
+                connection.await.unwrap();
+            });
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

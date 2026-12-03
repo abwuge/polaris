@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
+use futures_util::future::BoxFuture;
 use polaris_core::*;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex, OnceCell};
@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::executor::{DelegatedTask, Executor};
 
+mod checkpoint;
 mod execution;
 use crate::llm::models::{ModelPlan, Models};
 use crate::llm::{LlmClient, ModelId, TokenUsage};
@@ -33,6 +34,8 @@ pub enum OrchestratorError {
     Telemetry(#[from] crate::telemetry::TelemetryError),
     #[error(transparent)]
     Role(#[from] RoleError),
+    #[error("execution checkpoint: {0}")]
+    Checkpoint(String),
     #[error("task cancelled")]
     Cancelled,
     #[error("task budget exhausted")]
@@ -94,11 +97,13 @@ struct RetainedExecutor {
     failure: Option<FailureBoundary>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct FailureBoundary {
     event_start: EventSeq,
     chat_start: u64,
     usage: BudgetUsage,
     workspace_fingerprint: Option<[u8; 32]>,
+    quality: Option<AgentId>,
     round: execution::ExecutionRound,
 }
 
@@ -358,6 +363,9 @@ impl Orchestrator {
 
     /// Claim a stopped or failed executor while the caller holds the task and workspace locks.
     pub async fn claim_failure_checkpoint(&self, id: TaskId) -> Result<Option<FailureCheckpoint>> {
+        if let Some(saved) = checkpoint::load(&self.store, id).await? {
+            return self.restore_checkpoint(id, saved).await.map(Some);
+        }
         let mut sessions = self.execution_sessions.0.lock().await;
         let Some(position) = sessions.iter().position(|entry| entry.task == id && entry.failure.is_some()) else {
             return Ok(None);
@@ -413,13 +421,19 @@ impl Orchestrator {
             None
         };
         let latest_event = self.store.last_event_seq(id).await?;
-        let (event_start, chat_start, usage, executor) = match checkpoint {
+        let (event_start, chat_start, usage, quality, executor) = match checkpoint {
             Some(FailureCheckpoint { executor, boundary }) => (
-                boundary.event_start, boundary.chat_start, boundary.usage, Some((executor, boundary.round)),
+                boundary.event_start, boundary.chat_start, boundary.usage, boundary.quality, Some((executor, boundary.round)),
             ),
-            None => (latest_event, self.store.chat_signature(id).await?.0 as u64, BudgetUsage::default(), None),
+            None => (latest_event, self.store.chat_signature(id).await?.0 as u64, BudgetUsage::default(), None, None),
         };
         let record_goal = !followup && recovery.is_none() && executor.is_none();
+        let resuming = executor.is_some();
+        let qa_node = if let Some(quality) = quality {
+            self.store.agents(id).await?.into_iter().find(|agent| agent.id == quality)
+        } else {
+            None
+        };
         let run = Arc::new(RunContext {
             runner: self.clone(),
             task: id,
@@ -434,7 +448,8 @@ impl Orchestrator {
             event_start,
             chat_start,
             chat_lock: Mutex::new(()),
-            qa_node: Mutex::new(None),
+            qa_node: Mutex::new(qa_node),
+            resuming,
             reviewer: OnceCell::new(),
             role_clients: Mutex::new(HashMap::new()),
             delegation_models: OnceCell::new(),
@@ -498,6 +513,7 @@ impl Orchestrator {
             Err(
                 e @ (OrchestratorError::Store(_)
                 | OrchestratorError::Workspace(_)
+                | OrchestratorError::Checkpoint(_)
                 | OrchestratorError::Telemetry(_)
                 | OrchestratorError::Role(_)),
             ) => Err(e),
@@ -521,6 +537,7 @@ struct RunContext {
     chat_start: u64,
     chat_lock: Mutex<()>,
     qa_node: Mutex<Option<AgentNode>>,
+    resuming: bool,
     reviewer: OnceCell<crate::qa::QualityGate>,
     role_clients: Mutex<HashMap<AgentRole, RoleClient>>,
     delegation_models: OnceCell<DelegationModels>,
@@ -550,6 +567,14 @@ impl RunContext {
             AgentRole::QualityGate => ("quality_gate", &mut plan.quality_gate),
             AgentRole::Assistant => ("assistant", &mut plan.assistant),
         };
+        if self.resuming && !slot.profile_id.is_empty() {
+            let binding = self.wait(None, async {
+                selection.models.binding(slot).await
+                    .map_err(|e| RoleError::new(e.to_string()).into())
+            }).await?;
+            clients.insert(role, binding.clone());
+            return Ok(binding);
+        }
         let workspace = self.runner.config.workspace.to_string_lossy();
         let use_memory = self.memory_enabled().await;
         let selected = self

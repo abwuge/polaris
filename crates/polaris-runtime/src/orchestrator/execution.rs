@@ -3,6 +3,7 @@ use std::collections::HashSet;
 
 use super::*;
 
+#[derive(Clone, Serialize, Deserialize)]
 struct RejectedDelivery {
     fingerprint: Option<[u8; 32]>,
     hard_check_failed: bool,
@@ -12,6 +13,7 @@ struct RejectedDelivery {
     reason: String,
     user_seq: u64,
 }
+#[derive(Serialize, Deserialize)]
 pub(super) struct ExecutionRound {
     revisions: u64,
     dod: DefinitionOfDone,
@@ -20,8 +22,35 @@ pub(super) struct ExecutionRound {
     rejected: Option<RejectedDelivery>,
     delegated: bool,
     proposal: Option<(String, u64)>,
+    #[serde(deserialize_with = "deserialize_checks")]
     acceptance_checks: Vec<crate::qa::CheckResult>,
+    saved_changes: Option<String>,
     review_saved_work: bool,
+}
+
+fn deserialize_checks<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<crate::qa::CheckResult>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(remote = "crate::qa::CheckResult")]
+    struct CheckResult {
+        command: String,
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+        truncated: bool,
+    }
+    #[derive(Deserialize)]
+    struct Entry(#[serde(with = "CheckResult")] crate::qa::CheckResult);
+    Ok(Vec::<Entry>::deserialize(deserializer)?.into_iter().map(|entry| entry.0).collect())
+}
+
+fn check_tail(text: &str) -> String {
+    let mut start = text.len().saturating_sub(4000);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
 }
 
 impl RunContext {
@@ -140,12 +169,29 @@ impl RunContext {
         let ExecutionRound {
             mut revisions, mut dod, mut repair_commands, mut ran_new_repair,
             mut rejected, mut delegated, mut proposal, mut acceptance_checks, review_saved_work,
+            saved_changes: inherited_changes,
         } = round.unwrap_or_else(|| ExecutionRound {
             revisions: 0, dod: node.dod.clone(), repair_commands: HashSet::new(),
             ran_new_repair: false, rejected: None, delegated: false, proposal: None,
             acceptance_checks: Vec::new(),
+            saved_changes: None,
             review_saved_work: node.id == self.root && self.review_saved_work,
         });
+        let is_root = node.id == self.root;
+        let mut workspace_hash = if is_root { checkpoint::fingerprint(&workspace).await? } else { None };
+        let mut saved_changes = inherited_changes.clone();
+        macro_rules! journal {
+            ($uncertain:expr) => {
+                if is_root {
+                    self.journal(&executor, ExecutionRound {
+                        revisions, dod: dod.clone(), repair_commands: repair_commands.clone(),
+                        ran_new_repair, rejected: rejected.clone(), delegated,
+                        proposal: proposal.clone(), acceptance_checks: acceptance_checks.clone(),
+                        review_saved_work, saved_changes: saved_changes.clone(),
+                    }, workspace_hash, $uncertain).await?;
+                }
+            };
+        }
         let mut checkpoint_failure = false;
         let result = async {
             loop {
@@ -153,6 +199,7 @@ impl RunContext {
                 if node.id == self.root {
                     self.process_chat().await?;
                 }
+                journal!(false);
                 let (completion, user_seq) = if let Some((summary, user_seq)) = proposal.take() {
                     (Some(summary), user_seq)
                 } else {
@@ -183,12 +230,17 @@ impl RunContext {
                     let decision = self.wait(Some(stop), async {
                         Ok(executor.decide_step(reflection.as_ref()).await)
                     }).await;
+                    let mut effect = false;
                     let result = match decision {
                         Ok(Ok((step, changes))) => {
                             if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
                                 self.charge(executor.take_usage(), 0).await?;
                                 return Err(OrchestratorError::Cancelled);
                             }
+                            use crate::executor::ExecutorStep;
+                            effect = matches!(step, ExecutorStep::Run { .. } | ExecutorStep::Edit { .. }
+                                | ExecutorStep::Delegate { .. } | ExecutorStep::Conversation { .. });
+                            if effect { journal!(true); }
                             let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. });
                             let action = executor.execute_step(step, changes, Some(&conversations));
                             if interruptible {
@@ -315,14 +367,27 @@ impl RunContext {
                         self.save_node(node).await?;
                         executor.finish_delegation(result);
                     }
+                    if is_root && effect {
+                        workspace_hash = checkpoint::fingerprint(&workspace).await?;
+                        let current = executor.workspace_evidence().await?;
+                        saved_changes = match (inherited_changes.as_deref(), current.as_ref()) {
+                            (Some(prior), Some(current)) => Some(format!("{prior}\nSubsequent changes:\n{}", current.paths)),
+                            (None, Some(current)) => Some(current.paths.clone()),
+                            (Some(prior), None) => Some(prior.to_owned()),
+                            (None, None) => None,
+                        };
+                    }
+                    proposal = completion.as_ref().map(|summary| (summary.clone(), user_seq));
+                    journal!(false);
                     (completion, user_seq)
                 };
                 if let Some(summary) = completion {
                     proposal = Some((summary.clone(), user_seq));
                     let evidence = executor.workspace_evidence().await?;
-                    let fingerprint = evidence.as_ref().map(|e| e.fingerprint);
+                    let fingerprint = if is_root { workspace_hash } else { evidence.as_ref().map(|e| e.fingerprint) };
+                    let changes = if is_root { saved_changes.as_deref() } else { evidence.as_ref().map(|e| e.paths.as_str()) };
                     // Without a baseline, prior writes cannot be ruled out by an empty diff.
-                    let needs_review = review_saved_work || evidence.is_some()
+                    let needs_review = review_saved_work || changes.is_some()
                         || !dod.criteria.is_empty() || !dod.checks.is_empty();
                     let tool_output = if needs_review {
                         self.runner
@@ -384,6 +449,33 @@ impl RunContext {
                             let start = execution_events.len() - 80;
                             execution_events.drain(..start);
                         }
+                        // Pre-fill the root review with durable check results. The reviewer
+                        // executes only the missing suffix for non-root reviews.
+                        if is_root {
+                            journal!(false);
+                            for cmd in dod.checks.iter().skip(acceptance_checks.len()) {
+                                journal!(true);
+                                let out = self.wait(Some(stop), async {
+                                    crate::command::run(&workspace, cmd).await
+                                        .map_err(|error| RoleError::new(error.to_string()).into())
+                                }).await?;
+                                let result = crate::qa::CheckResult {
+                                    command: cmd.clone(), exit_code: out.exit_code,
+                                    stdout: check_tail(&out.stdout), stderr: check_tail(&out.stderr),
+                                    truncated: out.stdout.len() > 4000 || out.stderr.len() > 4000,
+                                };
+                                workspace_hash = checkpoint::fingerprint(&workspace).await?;
+                                acceptance_checks.push(result.clone());
+                                journal!(false);
+                                if self.memory_enabled().await {
+                                    let _ = self.runner.store.memory_evidence_bounded(self.task, "acceptance_result",
+                                        &serde_json::to_string(&result).expect("check result is serializable"), result.truncated).await;
+                                }
+                                self.runner.store.role_message(self.task, quality.id, vec![node.id],
+                                    ChatKind::Tool, format!("$ {cmd}\n退出码：{}\n\n{}\n{}",
+                                        result.exit_code, result.stdout, result.stderr), None).await?;
+                            }
+                        }
                         let outcome = self
                             .call(
                                 &quality,
@@ -398,7 +490,7 @@ impl RunContext {
                                         goal: &node.instruction,
                                         dod: &dod,
                                         proposal: &summary,
-                                        workspace_changes: evidence.as_ref().map(|e| e.paths.as_str()),
+                                        workspace_changes: changes,
                                         tool_output: &tool_output,
                                         events: &execution_events,
                                     },
@@ -494,8 +586,9 @@ impl RunContext {
                             chat_start: self.chat_start,
                             usage: *self.usage.lock().await,
                             workspace_fingerprint: evidence.map(|evidence| evidence.fingerprint),
+                            quality: self.qa_node.lock().await.as_ref().map(|node| node.id),
                             round: ExecutionRound {
-                                revisions, dod, repair_commands, ran_new_repair, rejected, delegated, proposal, acceptance_checks, review_saved_work,
+                                saved_changes, revisions, dod, repair_commands, ran_new_repair, rejected, delegated, proposal, acceptance_checks, review_saved_work,
                             },
                         };
                         self.runner.execution_sessions.retain(self.task, binding, executor, Some(boundary)).await;
@@ -635,7 +728,7 @@ impl RunContext {
     ) -> Result<String> {
         let stop = self.runner.active_roles.token(parent.id).expect("delegating role is active");
         let source = Snapshot::capture_async(workspace.to_owned()).await?;
-        let mut children = FuturesUnordered::new();
+        let mut children = tokio::task::JoinSet::new();
         let mut observations = Vec::new();
         for task in tasks {
             if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
@@ -681,15 +774,17 @@ impl RunContext {
                     None,
                 )
                 .await?;
-            children.push(async move {
-                let result = self.node(node.clone(), checkout.path().to_owned()).await;
+            // Schedule descendants separately rather than polling the full tree on one stack.
+            let context = Arc::clone(self);
+            children.spawn(async move {
+                let result = context.node(node.clone(), checkout.path().to_owned()).await;
                 (node, checkout, result)
             });
         }
         // Keep each checkout until all workers are quiescent, then integrate serially.
         let mut finished = Vec::new();
-        while let Some(child) = children.next().await {
-            finished.push(child);
+        while let Some(child) = children.join_next().await {
+            finished.push(child.map_err(|error| RoleError::new(format!("child execution failed: {error}")))?);
         }
         for (mut node, mut checkout, result) in finished {
             let result = match result {
