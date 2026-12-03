@@ -23,6 +23,7 @@ pub struct UserMessage<'a> {
     pub confirmation: Option<&'a str>,
     pub private: bool,
     pub quote: Option<ChatQuote>,
+    pub images: Vec<ImageAttachment>,
 }
 
 impl Store {
@@ -65,6 +66,7 @@ impl Store {
                 || prior.sender != message.sender
                 || prior.private != message.private
                 || prior.quote != message.quote
+                || prior.images != message.images
             {
                 return Err(StoreError::Invalid("消息编号已被其他消息使用".into()));
             }
@@ -143,6 +145,7 @@ impl Store {
                 confirmation,
                 private: false,
                 quote: None,
+                images: Vec::new(),
             },
             false,
         )
@@ -171,6 +174,7 @@ impl Store {
                 confirmation,
                 private: false,
                 quote: None,
+                images: Vec::new(),
             },
             true,
         )
@@ -191,13 +195,15 @@ impl Store {
             confirmation,
             private,
             quote,
+            images,
         } = message;
         if private && (broadcast || recipients.len() != 1) {
             return Err(StoreError::Invalid("私聊需要指定一位成员".into()));
         }
         let content = content.trim().to_owned();
-        if content.is_empty() || content.len() > 64_000 {
-            return Err(StoreError::Invalid("消息不能为空且需小于 64 KB".into()));
+        validate_images(&images).map_err(|error| StoreError::Invalid(error.into()))?;
+        if (content.is_empty() && images.is_empty()) || content.len() > 64_000 {
+            return Err(StoreError::Invalid("请填写消息或粘贴图片；消息文字不能超过 64 KB".into()));
         }
         let nodes = self.agents(task).await?;
         let root = nodes
@@ -227,6 +233,7 @@ impl Store {
             content,
             reply_to: None,
             quote,
+            images,
             private,
             deliveries,
         };
@@ -254,6 +261,7 @@ impl Store {
             content,
             reply_to,
             quote: None,
+            images: Vec::new(),
             private: false,
             deliveries: vec![],
         })
@@ -413,6 +421,7 @@ impl Store {
             content: self.memory_scrub(&reply.reply).await,
             reply_to: Some(original),
             quote: None,
+            images: Vec::new(),
             private: false,
             deliveries: vec![],
         }];
@@ -429,6 +438,7 @@ impl Store {
                     content: self.memory_scrub(&handoff.content).await,
                     reply_to: Some(original),
                     quote: None,
+                    images: Vec::new(),
                     private: false,
                     deliveries: vec![],
                 });
@@ -547,6 +557,7 @@ impl Store {
                 content,
                 reply_to: None,
                 quote: None,
+                images: Vec::new(),
                 private: false,
                 deliveries: vec![],
             },
@@ -623,7 +634,7 @@ struct ChatClient {
 #[derive(Default)]
 struct GuidanceHistory {
     prompt: crate::llm::PromptHistory,
-    messages: Vec<String>,
+    messages: Vec<(String, Option<String>)>,
 }
 
 #[async_trait]
@@ -632,15 +643,42 @@ impl LlmClient for ChatClient {
         &self,
         mut request: LlmRequest,
     ) -> std::result::Result<LlmResponse, LlmError> {
+        // The initial prompt belongs to the root assistant, not delegated roles.
+        let initial: Option<String> = sqlx::query_scalar(
+            "SELECT i.body FROM task_initial_images i JOIN agent_nodes a ON a.task_id=i.task_id
+             WHERE i.task_id=? AND a.id=? AND json_extract(a.body,'$.parent_id') IS NULL
+                 AND json_extract(a.body,'$.role')='assistant'",
+        )
+        .bind(self.task.to_string())
+        .bind(self.role.to_string())
+        .fetch_optional(&self.store.pool)
+        .await
+        .map_err(|error| LlmError::Provider(error.to_string()))?;
+        if let Some(initial) = initial {
+            let images = serde_json::from_str(&initial)
+                .map_err(|error| LlmError::Parse(error.to_string()))?;
+            if let Some(first) = request
+                .messages
+                .first_mut()
+                .filter(|message| message.role == Role::User)
+            {
+                first.images = images;
+            } else {
+                request.messages.insert(
+                    0,
+                    Message { role: Role::User, content: String::new(), images },
+                );
+            }
+        }
         // Read only addressed instructions, without tool output or mutable delivery metadata.
-        let guidance: Vec<String> = sqlx::query_scalar(
+        let guidance: Vec<(String, Option<String>)> = sqlx::query_as(
             "SELECT json_object(
                 'id', json_extract(body, '$.id'),
                 'sender', json_extract(body, '$.sender'),
                 'kind', json_extract(body, '$.kind'),
                 'content', json_extract(body, '$.content'),
                 'reply_to', json_extract(body, '$.reply_to'),
-                'quote', json_extract(body, '$.quote'))
+                'quote', json_extract(body, '$.quote')), json_extract(body, '$.images')
              FROM chat_messages
              WHERE task_id=? AND (
                  ((json_extract(body, '$.sender.type')='user' OR json_extract(body, '$.kind')='handoff')
@@ -663,26 +701,44 @@ impl LlmClient for ChatClient {
             if history.prompt.needs_reset(&request) || !guidance.starts_with(&history.messages) {
                 *history = GuidanceHistory::default();
             }
-            let new_guidance = &guidance[history.messages.len()..];
-            if !new_guidance.is_empty() {
-                history.prompt.record(
-                    &request,
-                    format!(
-                        "Messages addressed to your role:\n[{}]",
-                        new_guidance.join(",")
-                    ),
-                );
+            for message in guidance_messages(&guidance[history.messages.len()..])? {
+                history.prompt.record_images(&request, message.content, message.images);
             }
             history.messages = guidance;
             history.prompt.apply(&mut request);
-        } else if !guidance.is_empty() {
-            request.messages.push(Message {
-                role: Role::User,
-                content: format!("Messages addressed to your role:\n[{}]", guidance.join(",")),
-            });
+        } else {
+            request.messages.extend(guidance_messages(&guidance)?);
         }
         self.inner.complete(request).await
     }
+}
+
+fn guidance_messages(
+    guidance: &[(String, Option<String>)],
+) -> std::result::Result<Vec<Message>, LlmError> {
+    let mut messages = Vec::new();
+    let mut text = Vec::new();
+    let item = |entries: &[&str], images| Message {
+        role: Role::User,
+        content: format!("Messages addressed to your role:\n[{}]", entries.join(",")),
+        images,
+    };
+    for (entry, images) in guidance {
+        if let Some(images) = images {
+            if !text.is_empty() {
+                messages.push(item(&text, Vec::new()));
+                text.clear();
+            }
+            messages.push(item(&[entry], serde_json::from_str(images)
+                .map_err(|error| LlmError::Parse(error.to_string()))?));
+        } else {
+            text.push(entry.as_str());
+        }
+    }
+    if !text.is_empty() {
+        messages.push(item(&text, Vec::new()));
+    }
+    Ok(messages)
 }
 
 #[derive(Deserialize)]
@@ -718,12 +774,15 @@ pub async fn respond_pending(
         .get_goal(state.goal_id)
         .await
         .map_err(|e| crate::roles::RoleError::new(e.to_string()))?;
-    let history = bound_conversation(
+    let mut history = bound_conversation(
         store
             .role_chat(task, role)
             .await
             .map_err(|e| crate::roles::RoleError::new(e.to_string()))?,
     );
+    if !message.images.is_empty() && !history.iter().any(|entry| entry.id == message.id) {
+        history.insert(0, message.clone());
+    }
     let nodes = store
         .agents(task)
         .await
@@ -734,6 +793,7 @@ pub async fn respond_pending(
         .ok_or_else(|| crate::roles::RoleError::new("unknown agent"))?;
     let mut messages = vec![Message {
         role: Role::User,
+        images: Vec::new(),
         content: serde_json::json!({"role_id":role,"goal":goal}).to_string(),
     }];
     let mut delivery_states = Vec::new();
@@ -743,6 +803,7 @@ pub async fn respond_pending(
         }
         messages.push(Message {
             role: Role::User,
+            images: entry.images,
             content: serde_json::json!({
                 "id":entry.id,
                 "timestamp":entry.timestamp,
@@ -758,6 +819,7 @@ pub async fn respond_pending(
     }
     messages.push(Message {
         role: Role::User,
+        images: Vec::new(),
         content: serde_json::json!({
             "agent":node,
             "team":nodes,
@@ -1000,6 +1062,7 @@ mod tests {
             confirmation: None,
             private,
             quote: Some(quote.clone()),
+            images: Vec::new(),
         };
         assert!(store
             .submit_user_message(send(worker, false), false)

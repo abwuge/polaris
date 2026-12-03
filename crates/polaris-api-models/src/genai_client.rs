@@ -15,7 +15,7 @@ static EXECUTION_IDENTITIES: LazyLock<RandomState> = LazyLock::new(RandomState::
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use genai::adapter::AdapterKind;
-use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent};
+use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, MessageContent};
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::Client;
 use genai::{ModelIden, ServiceTarget};
@@ -179,6 +179,12 @@ impl LlmClient for GenaiClient {
                 "加密压缩上下文需要 Responses 协议".into(),
             ));
         }
+        let has_images = request.has_images();
+        if has_images && !matches!(self.protocol.as_str(), "openai_cc" | "anthropic" | "gemini" | "ollama" | "xai") {
+            return Err(LlmError::Provider(
+                "此 API 连接方式不支持图片输入；请改用支持视觉的模型连接或移除图片".into(),
+            ));
+        }
         let messages: Vec<ChatMessage> =
             request.messages.into_iter().map(message_to_genai).collect();
 
@@ -200,13 +206,13 @@ impl LlmClient for GenaiClient {
             .inner
             .exec_chat_stream(model, chat_req, Some(&options))
             .await
-            .map_err(provider_error)?;
+            .map_err(|error| visual_provider_error(error, has_images))?;
         let mut stream = response.stream;
         let mut text = String::new();
         let mut usage = TokenUsage::default();
         let mut ended = false;
         while let Some(event) = stream.next().await {
-            match event.map_err(provider_error)? {
+            match event.map_err(|error| visual_provider_error(error, has_images))? {
                 ChatStreamEvent::Chunk(chunk) => text.push_str(&chunk.content),
                 ChatStreamEvent::End(end) => {
                     if !matches!(
@@ -247,8 +253,28 @@ impl LlmClient for GenaiClient {
 
 fn message_to_genai(m: Message) -> ChatMessage {
     match m.role {
+        Role::User if !m.images.is_empty() => {
+            let mut parts = Vec::new();
+            if !m.content.is_empty() {
+                parts.push(ContentPart::from_text(m.content));
+            }
+            parts.extend(m.images.into_iter().map(|image| {
+                ContentPart::from_binary_base64(image.mime.as_str(), image.data, None)
+            }));
+            ChatMessage::user(MessageContent::from_parts(parts))
+        }
         Role::User => ChatMessage::user(m.content),
         Role::Assistant => ChatMessage::assistant(m.content),
+    }
+}
+
+fn visual_provider_error(error: genai::Error, has_images: bool) -> LlmError {
+    let error = provider_error(error);
+    match error {
+        LlmError::Provider(detail) if has_images => LlmError::Provider(format!(
+            "{detail}；请确认当前模型及连接支持图片输入，或移除图片后重试"
+        )),
+        error => error,
     }
 }
 

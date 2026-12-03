@@ -1,3 +1,4 @@
+import type { ImageAttachment } from "./protocol/generated";
 import { restoreTransportPlugins } from "./protocol/wire";
 import type { PendingAccountLogin, PluginInfo } from "./protocol/generated";
 import { ConnectionLost, PolarisClient } from "./protocol/client";
@@ -68,6 +69,7 @@ export class Session {
   selected = $state<string | null>(null);
   status = $state("");
   goal = $state("");
+  initialImages = $state<ImageAttachment[]>([]);
   events = $state<Event[]>([]);
   agents = $state<AgentNode[]>([]);
   taskModels = $state<ModelAssignment[]>([]);
@@ -314,6 +316,7 @@ export class Session {
     this.#chatRefresh = null;
     this.status = "";
     this.goal = "";
+    this.initialImages = [];
     this.events = [];
     this.agents = [];
     this.taskModels = [];
@@ -495,6 +498,7 @@ export class Session {
           this.decisions = event.decisions;
           this.status = event.status;
           this.goal = event.goal_text;
+          this.initialImages = event.initial_images ?? [];
           this.progress = event.progress;
           this.taskMemory = event.use_memory;
           this.taskCanResume = event.can_resume;

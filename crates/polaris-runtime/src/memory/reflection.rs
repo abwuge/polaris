@@ -85,12 +85,14 @@ impl ReflectionBatch {
         let mut messages = vec![
             Message {
                 role: Role::User,
+                images: Vec::new(),
                 content: serde_json::to_string(&serde_json::json!({
                     "goal": self.goal, "workspace": self.project, "existing": self.existing,
                 }))?,
             },
             Message {
                 role: Role::User,
+                images: Vec::new(),
                 content: serde_json::to_string(&serde_json::json!({
                     "task_status": self.status, "evidence": self.evidence,
                 }))?,
@@ -100,6 +102,7 @@ impl ReflectionBatch {
             // Keep the original evidence boundary eligible for a cache hit.
             messages.push(Message {
                 role: Role::User,
+                images: Vec::new(),
                 content: "For the evidence batch immediately above, verify every cited source ID and exact record version against the supplied snapshot. Each change needs an ID from current evidence. Omit any proposal that cannot be supported.".into(),
             });
         }

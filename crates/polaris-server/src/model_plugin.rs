@@ -82,7 +82,16 @@ impl Client {
 #[async_trait]
 impl LlmClient for Client {
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        self.request("complete", request).await
+        if request.has_images() {
+            self.request("complete_visual", request).await.map_err(|error| match error {
+                LlmError::Provider(detail) => LlmError::Provider(format!(
+                    "{detail}；请更新模型插件并确认模型支持图片输入，或移除图片后重试"
+                )),
+                error => error,
+            })
+        } else {
+            self.request("complete", request).await
+        }
     }
 
     async fn compact(&self, request: LlmRequest) -> Result<CompactResponse, LlmError> {

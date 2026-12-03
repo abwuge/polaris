@@ -1,4 +1,6 @@
 <script lang="ts">
+  import ImagePreviews from "./ImagePreviews.svelte";
+  import { ClipboardImages } from "../lib/clipboard-images.svelte";
   import Markdown from "./Markdown.svelte";
   import { tick } from "svelte";
   import {
@@ -26,6 +28,7 @@
     ChatMessage,
     ChatQuote,
     ChatQuoteSource,
+    ImageAttachment,
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { memberLabel } from "../lib/chat";
@@ -38,6 +41,7 @@
     title,
     role = null,
     initialMessage = "",
+    initialImages = [],
     result = "",
     failedTask = false,
     failure = "",
@@ -52,6 +56,7 @@
     title: string;
     role?: AgentId | null;
     initialMessage?: string;
+    initialImages?: ImageAttachment[];
     result?: string;
     failedTask?: boolean;
     failure?: string;
@@ -71,6 +76,7 @@
   const taskRoles = $derived(session.agents.map((n) => n.id));
 
   let draft = $state("");
+  const clipboard = new ClipboardImages();
   let draftQuote = $state<ChatQuote | null>(null);
   let composer: HTMLTextAreaElement;
   let recipients = $state<AgentId[]>([]);
@@ -83,6 +89,7 @@
     recipients: AgentId[];
     broadcast: boolean;
     quote: ChatQuote | null;
+    images: ImageAttachment[];
   } | null>(null);
   let resending = $state("");
   let resendAttempts = $state<Record<string, { id: string; sent: boolean }>>({});
@@ -120,6 +127,7 @@
 
   $effect(() => {
     initialMessage;
+    initialImages;
     messages.length;
     result;
     failedTask;
@@ -151,7 +159,7 @@
   }
 
   async function submit(confirmed = false): Promise<void> {
-    if (!draft.trim() || busy || resending) return;
+    if ((!draft.trim() && !clipboard.images.length) || clipboard.reading || busy || resending) return;
     if (broadcast && !confirmed) {
       confirmation = "";
       dialog.showModal();
@@ -164,6 +172,7 @@
       failed &&
       failed.content === trimmed &&
       failed.broadcast === broadcast &&
+      JSON.stringify(failed.images) === JSON.stringify(clipboard.images) &&
       JSON.stringify(failed.quote) === JSON.stringify(draftQuote) &&
       JSON.stringify(failed.recipients) === JSON.stringify(targets)
         ? failed
@@ -173,6 +182,7 @@
             recipients: [...targets],
             broadcast,
             quote: draftQuote,
+            images: [...clipboard.images],
           };
     busy = true;
     error = "";
@@ -186,8 +196,10 @@
         broadcast: message.broadcast,
         confirmation: confirmed ? "YES" : null,
         ...(message.quote ? { quote: message.quote } : {}),
+        ...(message.images?.length ? { images: message.images } : {}),
       });
       draft = "";
+      clipboard.clear();
       draftQuote = null;
       failed = null;
       follow = true;
@@ -219,6 +231,7 @@
         broadcast: false,
         confirmation: null,
         ...(message.quote ? { quote: message.quote } : {}),
+        ...(message.images?.length ? { images: message.images } : {}),
       });
       resendAttempts[key] = { id, sent: true };
       follow = true;
@@ -400,11 +413,14 @@
           viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 90;
       }}
     >
-      {#if initialMessage}
+      {#if initialMessage || initialImages.length}
         <article class="msg from-user">
           <div class="msg-header"><strong class="msg-sender">你</strong></div>
-          <div class="msg-bubble"><p class="msg-text" data-quote-content>{initialMessage}</p></div>
-          {@render messageActions("initial", initialMessage, { type: "goal" })}
+          <div class="msg-bubble">
+            {#if initialMessage}<p class="msg-text" data-quote-content>{initialMessage}</p>{/if}
+            <ImagePreviews images={initialImages} />
+          </div>
+          {#if initialMessage}{@render messageActions("initial", initialMessage, { type: "goal" })}{/if}
         </article>
       {/if}
 
@@ -464,7 +480,8 @@
               {/if}
               <div data-quote-content>
                 {#if isUser}
-                  <p class="msg-text">{message.content}</p>
+                  {#if message.content}<p class="msg-text">{message.content}</p>{/if}
+                  <ImagePreviews images={message.images ?? []} />
                 {:else}
                   <Markdown text={message.content} />
                 {/if}
@@ -570,7 +587,8 @@
         <article class="msg from-user">
           <div class="msg-bubble failed-bubble">
             {#if failed.quote}{@render quotePreview(failed.quote)}{/if}
-            <p class="msg-text">{failed.content}</p>
+            {#if failed.content}<p class="msg-text">{failed.content}</p>{/if}
+            <ImagePreviews images={failed.images} />
           </div>
           <div class="msg-deliveries">
             <span class="delivery-chip failed">
@@ -639,12 +657,15 @@
         </button>
       </div>
     {/if}
+    <ImagePreviews images={clipboard.images} remove={(index) => clipboard.remove(index)} disabled={busy} />
+    {#if clipboard.error}<div role="alert">{clipboard.error}</div>{/if}
     <div class="composer-box">
       <textarea
         aria-label="聊天消息"
         rows="2"
         bind:this={composer}
         bind:value={draft}
+        onpaste={(event) => void clipboard.paste(event, busy)}
         placeholder={role
           ? `给 ${roleName(role)} 发送${failedTask ? "消息" : "补充指令或提问"}…`
           : failedTask ? "询问本次任务…" : "发送消息调整方向；未选择 @ 对象时默认发给助理…"}
@@ -670,7 +691,7 @@
           <span class="kbd-hint">⌘↵</span>
           <button
             class="primary sm"
-            disabled={!session.connected || !draft.trim() || busy || !!resending}
+            disabled={!session.connected || (!draft.trim() && !clipboard.images.length) || clipboard.reading || busy || !!resending}
             type="submit"
           >
             <Send size={13} />

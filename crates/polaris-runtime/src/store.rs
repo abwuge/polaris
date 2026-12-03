@@ -11,13 +11,48 @@ use chrono::{DateTime, Utc};
 use polaris_core::{
     AgentId, AgentNode, AgentRole, AgentStatus, Decision, DecisionId, DefinitionOfDone,
     DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId, InterventionLevel, TaskId, TaskState,
-    TaskStatus,
+    TaskStatus, ImageAttachment, validate_images,
 };
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Pool, Row, Sqlite, SqliteConnection};
 use tokio::sync::broadcast;
 use uuid::Uuid;
+
+/// Images supplied by a new request are part of its identity. A restart instead
+/// inherits immutable images from the source task identified by the retry command.
+#[derive(Clone, Copy)]
+pub enum InitialImages<'a> {
+    Pasted(&'a [ImageAttachment]),
+    Inherited(&'a [ImageAttachment]),
+}
+
+impl<'a> InitialImages<'a> {
+    fn digest(self, signature: &str) -> String {
+        match self {
+            Self::Pasted(images) if !images.is_empty() => {
+                let mut hash = Sha256::new();
+                hash.update((signature.len() as u64).to_be_bytes());
+                hash.update(signature.as_bytes());
+                for image in images {
+                    let mime = image.mime.as_str();
+                    hash.update((mime.len() as u64).to_be_bytes());
+                    hash.update(mime.as_bytes());
+                    hash.update((image.data.len() as u64).to_be_bytes());
+                    hash.update(image.data.as_bytes());
+                }
+                format!("{:x}", hash.finalize())
+            }
+            _ => format!("{:x}", Sha256::digest(signature.as_bytes())),
+        }
+    }
+
+    fn attachments(self) -> &'a [ImageAttachment] {
+        match self {
+            Self::Pasted(images) | Self::Inherited(images) => images,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -139,6 +174,10 @@ impl Store {
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (goal_id) REFERENCES goals(id)
             )",
+            "CREATE TABLE IF NOT EXISTS task_initial_images (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                body TEXT NOT NULL
+            )",
             "CREATE TABLE IF NOT EXISTS task_submissions (
                 request_id TEXT NOT NULL PRIMARY KEY,
                 signature TEXT NOT NULL,
@@ -236,7 +275,16 @@ impl Store {
 
     /// Look up the accepted task for a submission without creating a task.
     pub async fn submitted_task(&self, id: TaskId, signature: &str) -> Result<Option<TaskId>> {
-        let digest = format!("{:x}", Sha256::digest(signature.as_bytes()));
+        self.submitted_task_with_images(id, signature, InitialImages::Pasted(&[])).await
+    }
+
+    pub async fn submitted_task_with_images(
+        &self,
+        id: TaskId,
+        signature: &str,
+        images: InitialImages<'_>,
+    ) -> Result<Option<TaskId>> {
+        let digest = images.digest(signature);
         Self::lookup_submission(&self.pool, id, &digest).await
     }
 
@@ -274,8 +322,11 @@ impl Store {
         workspace: &str,
         use_memory: bool,
         status: TaskStatus,
+        images: InitialImages<'_>,
     ) -> Result<TaskId> {
-        let digest = format!("{:x}", Sha256::digest(signature.as_bytes()));
+        validate_images(images.attachments()).map_err(|error| StoreError::Invalid(error.into()))?;
+        let digest = images.digest(signature);
+        let images = images.attachments();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(task_id) = Self::lookup_submission(&mut *tx, id, &digest).await? {
             tx.commit().await?;
@@ -295,8 +346,23 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         Self::insert_task(&mut tx, task_id, text, dod, workspace, use_memory, status).await?;
+        if !images.is_empty() {
+            sqlx::query("INSERT INTO task_initial_images(task_id,body) VALUES (?,?)")
+                .bind(task_id.to_string())
+                .bind(serde_json::to_string(images)?)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(task_id)
+    }
+
+    pub async fn initial_images(&self, task: TaskId) -> Result<Vec<ImageAttachment>> {
+        let body: Option<String> = sqlx::query_scalar("SELECT body FROM task_initial_images WHERE task_id=?")
+            .bind(task.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(body.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default())
     }
 
     /// Record a resume request and reopen its existing task in one transaction.
@@ -844,6 +910,7 @@ mod maintenance_queue_tests {
                     "/work",
                     false,
                     TaskStatus::Pending,
+                    InitialImages::Pasted(&[]),
                 )
                 .await
         };
@@ -898,6 +965,7 @@ mod maintenance_queue_tests {
                 "/work",
                 true,
                 TaskStatus::Running,
+                InitialImages::Pasted(&[]),
             )
         };
         let (first, second) = tokio::join!(submit(), submit());
@@ -927,6 +995,7 @@ mod maintenance_queue_tests {
                     "/work",
                     false,
                     TaskStatus::Pending,
+                    InitialImages::Pasted(&[]),
                 )
                 .await
                 .is_err()

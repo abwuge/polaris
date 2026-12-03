@@ -75,13 +75,30 @@ pub struct LlmRequest {
 }
 
 impl LlmRequest {
+    pub fn has_images(&self) -> bool {
+        self.messages.iter().any(|message| !message.images.is_empty())
+    }
+
     pub fn response_input(&self) -> Vec<serde_json::Value> {
         let mut input = Vec::new();
         if let Some(system) = &self.system {
             input.push(serde_json::json!({"role":"developer", "content":system}));
         }
         input.extend(self.context_items.iter().cloned());
-        input.extend(self.messages.iter().map(|m| serde_json::json!({"role":match m.role { Role::User=>"user", Role::Assistant=>"assistant" }, "content":m.content})));
+        input.extend(self.messages.iter().map(|message| {
+            let role = match message.role { Role::User => "user", Role::Assistant => "assistant" };
+            if message.images.is_empty() {
+                return serde_json::json!({"role":role, "content":message.content});
+            }
+            let mut parts = Vec::new();
+            if !message.content.is_empty() {
+                parts.push(serde_json::json!({"type":"input_text", "text":message.content}));
+            }
+            parts.extend(message.images.iter().map(|image| {
+                serde_json::json!({"type":"input_image", "image_url":image.data_url(), "detail":"auto"})
+            }));
+            serde_json::json!({"role":role, "content":parts})
+        }));
         input
     }
 }
@@ -107,11 +124,16 @@ impl PromptHistory {
     }
 
     pub(crate) fn record(&mut self, request: &LlmRequest, content: String) {
+        self.record_images(request, content, Vec::new());
+    }
+
+    pub(crate) fn record_images(&mut self, request: &LlmRequest, content: String, images: Vec<polaris_core::ImageAttachment>) {
         self.entries.push((
             request.messages.len(),
             Message {
                 role: Role::User,
                 content,
+                images,
             },
         ));
     }
@@ -154,6 +176,8 @@ pub struct CompactResponse {
 pub struct Message {
     pub role: Role,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<polaris_core::ImageAttachment>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

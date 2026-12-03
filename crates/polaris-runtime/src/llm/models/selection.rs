@@ -226,6 +226,7 @@ impl Models {
             system: Some(SYSTEM.to_owned()),
             messages: vec![Message {
                 role: Role::User,
+                images: Vec::new(),
                 content: input.to_string(),
             }],
             temperature: None,

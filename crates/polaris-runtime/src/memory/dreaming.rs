@@ -422,6 +422,7 @@ impl MemoryService {
             system: Some(PROMPT.into()),
             messages: vec![Message {
                 role: Role::User,
+                images: Vec::new(),
                 content: serde_json::to_string(&entries)?,
             }],
             temperature: None,

@@ -8,6 +8,7 @@ pub async fn complete(
     token: Option<&str>,
     request: LlmRequest,
 ) -> Result<LlmResponse, LlmError> {
+    let has_images = request.has_images();
     let mut body = parameters(&request);
     body["input"] = request.response_input().into();
     let mut outbound = http
@@ -26,7 +27,14 @@ pub async fn complete(
         let error = serde_json::from_str::<Value>(&body).unwrap_or_default();
         return Err(LlmError::Provider(
             subscription_error(&error["error"])
-                .unwrap_or_else(|| super::http_error(status.as_u16())),
+                .unwrap_or_else(|| {
+                    let detail = super::http_error(status.as_u16());
+                    if has_images && (status.as_u16() == 400 || status.as_u16() == 422) {
+                        format!("{detail}；请确认当前模型及连接支持图片输入，或移除图片后重试")
+                    } else {
+                        detail
+                    }
+                }),
         ));
     }
     let mut stream = response.bytes_stream();
@@ -79,7 +87,14 @@ fn response_error(error: &Value) -> LlmError {
     if super::context_length_error(&error.to_string()) {
         return LlmError::ContextLength;
     }
-    LlmError::Provider(subscription_error(error).unwrap_or_else(|| "模型响应失败，请重试".into()))
+    LlmError::Provider(subscription_error(error).unwrap_or_else(|| {
+        let detail = error.to_string().to_ascii_lowercase();
+        if detail.contains("image") || detail.contains("vision") {
+            "模型拒绝了图片输入；请选用支持视觉的模型或移除图片后重试".into()
+        } else {
+            "模型响应失败，请重试".into()
+        }
+    }))
 }
 #[derive(Default)]
 pub(crate) struct ResponseStream {

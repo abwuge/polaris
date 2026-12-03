@@ -245,7 +245,7 @@ impl Executor {
     fn append_context(&mut self, content: String) {
         self.between_steps.push((
             self.archived_steps + self.history.len(),
-            Message { role: Role::User, content },
+            Message { role: Role::User, content, images: Vec::new() },
         ));
     }
 
@@ -315,6 +315,7 @@ impl Executor {
                     system: Some(self.system.clone()),
                     messages: vec![Message {
                         role: Role::User,
+                        images: Vec::new(),
                         content: format!(
                             "Current goal: {}\nAcceptance criteria: {}",
                             self.goal_text,
@@ -579,11 +580,13 @@ impl Executor {
         }
         let mut messages = vec![Message {
             role: Role::User,
+            images: Vec::new(),
             content: s,
         }];
         if let Some(context) = &self.followup {
             messages.push(Message {
                 role: Role::User,
+                images: Vec::new(),
                 content: context.clone(),
             });
         }
@@ -600,6 +603,7 @@ impl Executor {
             };
             messages.push(Message {
                 role: Role::User,
+                images: Vec::new(),
                 content: format!(
                     "step {step}: {}\nobservation{}: {observation}",
                     entry.action_json(),

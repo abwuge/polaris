@@ -12,7 +12,7 @@ use polaris_protocol::{
     Command, Frame, ModelAssignment, PendingAccountLogin, ProgressView, ProviderListItem,
     ServerEvent, TaskRow, TaskScopedEvent, PROTOCOL_VERSION,
 };
-use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
+use polaris_runtime::{store::InitialImages, Orchestrator, OrchestratorConfig, Store};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -568,11 +568,15 @@ pub async fn handle_text_connection(
                 }
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
-            command @ (Command::StartTask { .. } | Command::RetryTask { .. } | Command::ResumeTask { .. }) => {
+            mut command @ (Command::StartTask { .. } | Command::RetryTask { .. } | Command::ResumeTask { .. }) => {
+                let images = match &mut command {
+                    Command::StartTask { images, .. } => images.take(),
+                    _ => None,
+                };
                 let signature = serde_json::to_string(&command).expect("serializable task request");
                 let result = match command {
-                    Command::StartTask { request_id, goal, workspace, use_memory } => {
-                        start_task(&state, (TaskId(request_id), &signature), goal, DefinitionOfDone::default(), workspace, use_memory).await
+                    Command::StartTask { request_id, goal, workspace, use_memory, .. } => {
+                        start_task(&state, (TaskId(request_id), &signature), goal, DefinitionOfDone::default(), workspace, use_memory, InitialImages::Pasted(images.as_deref().unwrap_or_default())).await
                     }
                     Command::RetryTask { request_id, task_id } => {
                         retry_task(&state, (TaskId(request_id), &signature), task_id).await
@@ -627,6 +631,7 @@ pub async fn handle_text_connection(
                 confirmation,
                 private,
                 quote,
+                images,
             } => {
                 let admission = state.pool.maintenance.admission().await;
                 let queued = *admission == Phase::Draining;
@@ -641,6 +646,7 @@ pub async fn handle_text_connection(
                             confirmation: confirmation.as_deref(),
                             private: private.unwrap_or(false),
                             quote,
+                            images: images.unwrap_or_default(),
                         },
                         queued,
                     ).await,
@@ -954,6 +960,7 @@ async fn build_snapshot(state: &AppState, task_id: TaskId) -> anyhow::Result<Ser
         decisions,
         status: task.status,
         goal_text: goal.text,
+        initial_images: store.initial_images(task_id).await?,
         progress,
     })
 }
@@ -969,12 +976,13 @@ async fn start_task(
     dod: DefinitionOfDone,
     workspace: std::path::PathBuf,
     use_memory: bool,
+    images: InitialImages<'_>,
 ) -> anyhow::Result<TaskId> {
     let admission = state.pool.maintenance.admission().await;
     if *admission == Phase::Closing {
         return Err(Cutover.into());
     }
-    if let Some(task) = state.store.submitted_task(request_id, signature).await? {
+    if let Some(task) = state.store.submitted_task_with_images(request_id, signature, images).await? {
         return Ok(task);
     }
     let workspace = std::fs::canonicalize(workspace)?;
@@ -986,7 +994,7 @@ async fn start_task(
     };
     let Some(workspace_guard) = workspace_guard else {
         let task = state.store.create_submitted_task(
-            request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Pending,
+            request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Pending, images,
         ).await?;
         if *admission == Phase::Open {
             let state = state.clone();
@@ -996,7 +1004,7 @@ async fn start_task(
     };
     let (orchestrator, initial) = task_runner(state, workspace, use_memory).await?;
     let task_id = state.store.create_submitted_task(
-        request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Running,
+        request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Running, images,
     ).await?;
     if let Err(error) = state.store.save_task_model_plan(task_id, &initial).await {
         let _ = state.store.finish_task_and_pending_chat(task_id, TaskStatus::Failed).await;
@@ -1218,7 +1226,7 @@ async fn retry_task(state: &AppState, request: (TaskId, &str), task_id: TaskId) 
     anyhow::ensure!(task.status == TaskStatus::Failed, "只能重试失败的任务");
     let goal = state.store.get_goal(task.goal_id).await?;
     let use_memory = state.store.memory_task_enabled(task_id).await?;
-    start_task(state, request, goal.text, goal.dod, workspace.into(), use_memory).await
+    start_task(state, request, goal.text, goal.dod, workspace.into(), use_memory, InitialImages::Inherited(&state.store.initial_images(task_id).await?)).await
 }
 
 pub fn dispatch_chat(state: AppState, task_id: TaskId) {
@@ -1454,7 +1462,7 @@ mod memory_protocol_tests {
             server_id: Uuid::new_v4(), server_version: "test".into(),
         };
         let old = make_state(store.clone());
-        let original = start_task(&old, (TaskId::new(), "original"), "original goal".into(), Default::default(), workspace.clone(), false).await.unwrap();
+        let original = start_task(&old, (TaskId::new(), "original"), "original goal".into(), Default::default(), workspace.clone(), false, InitialImages::Pasted(&[])).await.unwrap();
         timeout(Duration::from_secs(3), model.entered.notified()).await.unwrap();
         *old.pool.maintenance.admission().await = Phase::Draining;
 
@@ -1467,10 +1475,12 @@ mod memory_protocol_tests {
         }).await, ServerEvent::HelloAccepted { .. }));
         let message_id = Uuid::new_v4();
         assert!(matches!(roundtrip(&tx, &mut rx, 2, Command::SendMessage {
+            images: None,
             task_id: original, message_id, content: "deferred question".into(),
             recipients: vec![], broadcast: false, confirmation: None, private: None, quote: None,
         }).await, ServerEvent::Ok { .. }));
         let queued_command = Command::StartTask {
+            images: None,
             request_id: uuid::Uuid::new_v4(),
             goal: "queued goal".into(), workspace: workspace.clone(), use_memory: false,
         };
@@ -1485,9 +1495,11 @@ mod memory_protocol_tests {
         let cutover_id = Uuid::new_v4();
         let cutover_message = Uuid::new_v4();
         let late_task = Command::StartTask {
+            images: None,
             request_id: cutover_id, goal: "cutover goal".into(), workspace: workspace.clone(), use_memory: false,
         };
         let late_chat = Command::SendMessage {
+            images: None,
             task_id: original, message_id: cutover_message, content: "cutover question".into(),
             recipients: vec![], broadcast: false, confirmation: None, private: None, quote: None,
         };
@@ -1756,6 +1768,7 @@ mod memory_protocol_tests {
             client_kind: polaris_protocol::ClientKind::Web, protocol_version: PROTOCOL_VERSION.into(),
         }).await, ServerEvent::HelloAccepted { .. }));
         let ServerEvent::TaskStarted { task_id } = roundtrip(&tx, &mut rx, 2, Command::StartTask {
+            images: None,
             request_id: Uuid::new_v4(), goal: "Write the file and finish".into(), workspace: workspace.clone(), use_memory: false,
         }).await else { panic!("expected an admitted task"); };
         timeout(Duration::from_secs(5), state.pool.maintenance.idle()).await.unwrap();
@@ -1871,6 +1884,10 @@ mod memory_protocol_tests {
             }
         }
 
+        let image = polaris_core::ImageAttachment {
+            mime: polaris_core::ImageMime::Png,
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into(),
+        };
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().canonicalize().unwrap();
         let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
@@ -1929,21 +1946,33 @@ mod memory_protocol_tests {
             ServerEvent::HelloAccepted { .. }
         ));
 
-        let ServerEvent::TaskStarted { task_id, .. } = roundtrip(
-            &tx,
-            &mut rx,
-            2,
-            Command::StartTask {
-                request_id: uuid::Uuid::new_v4(),
-                goal: "Write out.txt".into(),
-                workspace: workspace.clone(),
-                use_memory: false,
-            },
-        )
-        .await
+        let request_id = Uuid::new_v4();
+        let start = |images| Command::StartTask {
+            images,
+            request_id,
+            goal: "Write out.txt".into(),
+            workspace: workspace.clone(),
+            use_memory: false,
+        };
+        let submitted = start(Some(vec![image.clone()]));
+        let ServerEvent::TaskStarted { task_id } = roundtrip(&tx, &mut rx, 2, submitted.clone()).await
         else {
             panic!("expected the task to start");
         };
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 17, submitted).await,
+            ServerEvent::TaskStarted { task_id: replayed } if replayed == task_id
+        ));
+        let changed_image = polaris_core::ImageAttachment {
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC".into(),
+            ..image.clone()
+        };
+        polaris_core::validate_images(std::slice::from_ref(&changed_image)).unwrap();
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 18, start(Some(vec![changed_image]))).await,
+            ServerEvent::Err { message, .. } if message.contains("此请求 ID 已用于不同的提交")
+        ));
+        assert_eq!(store.initial_images(task_id).await.unwrap(), [image.clone()]);
 
         for (index, contents) in ["first", "second", "third"].into_iter().enumerate() {
             if index > 0 {
@@ -1953,6 +1982,7 @@ mod memory_protocol_tests {
                         &mut rx,
                         index as u64 + 3,
                         Command::SendMessage {
+                            images: None,
                             task_id,
                             message_id: Uuid::new_v4(),
                             content: format!("Write {contents}"),
@@ -2048,7 +2078,8 @@ mod memory_protocol_tests {
             },
             text: "third".into(),
         };
-        let question = |quote| Command::SendMessage {
+        let question = |quote, images| Command::SendMessage {
+            images,
             task_id,
             message_id: question_id,
             content: "What was written?".into(),
@@ -2065,12 +2096,17 @@ mod memory_protocol_tests {
             ..quote.clone()
         };
         assert!(matches!(
-            roundtrip(&tx, &mut rx, 10, question(invalid)).await,
+            roundtrip(&tx, &mut rx, 10, question(invalid, None)).await,
+            ServerEvent::Err { .. }
+        ));
+        let invalid_image = polaris_core::ImageAttachment { data: "aHR0cHM6Ly9leGFtcGxlLmNvbQ==".into(), ..image.clone() };
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 15, question(quote.clone(), Some(vec![invalid_image]))).await,
             ServerEvent::Err { .. }
         ));
         for seq in [11, 12] {
             assert!(matches!(
-                roundtrip(&tx, &mut rx, seq, question(quote.clone())).await,
+                roundtrip(&tx, &mut rx, seq, question(quote.clone(), Some(vec![image.clone()]))).await,
                 ServerEvent::Ok { .. }
             ));
         }
@@ -2079,7 +2115,7 @@ mod memory_protocol_tests {
             ..quote.clone()
         };
         assert!(matches!(
-            roundtrip(&tx, &mut rx, 13, question(edited)).await,
+            roundtrip(&tx, &mut rx, 13, question(edited, None)).await,
             ServerEvent::Err { .. }
         ));
         let messages = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -2100,6 +2136,9 @@ mod memory_protocol_tests {
             1
         );
         let question = messages.iter().find(|message| message.id == question_id).unwrap();
+        assert_eq!(question.images, [image.clone()]);
+        assert!(matches!(roundtrip(&tx, &mut rx, 16, Command::GetTaskSnapshot { task_id }).await,
+            ServerEvent::TaskSnapshot { initial_images, .. } if initial_images == [image.clone()]));
         assert_eq!(question.quote.as_ref(), Some(&quote));
         assert_eq!(question.reply_to, None);
         assert_eq!(question.recipients.len(), 1);
@@ -2120,6 +2159,13 @@ mod memory_protocol_tests {
             })
             .collect();
         assert_eq!(execution.len(), 7);
+        assert!(execution[0].response_input().iter().any(|item| item["content"][1]["type"] == "input_image"));
+        assert!(execution.last().unwrap().messages.iter().any(|message| {
+            message.content.contains("What was written?") && message.images == [image.clone()]
+        }));
+        assert!(requests.iter().filter(|request| request.system.as_deref().unwrap_or_default()
+            .contains("independent acceptance review")).all(|request| !request.has_images()));
+
         let original = execution[0].response_input();
         let prefix = &original[..2];
         for request in &execution {
@@ -2281,6 +2327,7 @@ mod memory_protocol_tests {
             DefinitionOfDone::default(),
             workspace.clone(),
             false,
+            InitialImages::Pasted(&[]),
         )
         .await
         .unwrap();
@@ -2295,6 +2342,7 @@ mod memory_protocol_tests {
             DefinitionOfDone::default(),
             workspace,
             false,
+            InitialImages::Pasted(&[]),
         )
         .await
         .unwrap();

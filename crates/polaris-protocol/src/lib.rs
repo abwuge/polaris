@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.25";
+pub const PROTOCOL_VERSION: &str = "0.26";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +43,9 @@ pub enum Command {
         goal: String,
         workspace: PathBuf,
         use_memory: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        images: Option<Vec<polaris_core::ImageAttachment>>,
     },
     RetryTask {
         request_id: Uuid,
@@ -69,6 +72,9 @@ pub enum Command {
         private: Option<bool>,
         #[ts(optional)]
         quote: Option<polaris_core::ChatQuote>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        images: Option<Vec<polaris_core::ImageAttachment>>,
     },
 
     // ---- Subscription ----
@@ -313,6 +319,7 @@ pub enum ServerEvent {
         decisions: Vec<Decision>,
         status: TaskStatus,
         goal_text: String,
+        initial_images: Vec<polaris_core::ImageAttachment>,
         progress: ProgressView,
     },
     TaskStarted {

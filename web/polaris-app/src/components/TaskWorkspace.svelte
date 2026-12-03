@@ -268,6 +268,7 @@
             role={selectedAgent}
             title={activeTitle}
             initialMessage={activeChannel === "all" ? session.goal : ""}
+            initialImages={activeChannel === "all" ? session.initialImages : []}
             result={activeChannel === "all" && !session.messages.some(message => message.kind === "delivery") && !deliveredMessage ? result : ""}
             failedTask={session.status === "failed"}
             failure={assistant?.result || ""}

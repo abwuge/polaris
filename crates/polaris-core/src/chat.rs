@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -36,6 +37,73 @@ pub struct ChatQuote {
     pub text: String,
 }
 
+pub const MAX_IMAGE_COUNT: usize = 4;
+pub const MAX_IMAGE_ENCODED_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageMime {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl ImageMime {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+        }
+    }
+
+    fn format(&self) -> image::ImageFormat {
+        match self {
+            Self::Png => image::ImageFormat::Png,
+            Self::Jpeg => image::ImageFormat::Jpeg,
+            Self::Webp => image::ImageFormat::WebP,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ImageAttachment {
+    pub mime: ImageMime,
+    pub data: String,
+}
+
+impl ImageAttachment {
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.mime.as_str(), self.data)
+    }
+}
+
+pub fn validate_images(images: &[ImageAttachment]) -> Result<(), &'static str> {
+    if images.len() > MAX_IMAGE_COUNT {
+        return Err("每条消息最多可附加 4 张图片");
+    }
+    if images.iter().map(|image| image.data.len()).sum::<usize>() > MAX_IMAGE_ENCODED_BYTES {
+        return Err("图片编码后合计不能超过 2 MiB；请缩小图片或移除部分图片");
+    }
+    for image in images {
+        let invalid = "图片无效或尺寸过大；请重新粘贴不超过 4096 × 4096 的 PNG、JPEG 或 WebP 图片";
+        let bytes = STANDARD.decode(&image.data).map_err(|_| invalid)?;
+        let format = image.mime.format();
+        if image::guess_format(&bytes).ok() != Some(format) {
+            return Err(invalid);
+        }
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        reader.decode().map_err(|_| invalid)?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ChatMessage {
     pub id: Uuid,
@@ -50,6 +118,9 @@ pub struct ChatMessage {
     pub quote: Option<ChatQuote>,
     #[serde(default)]
     pub private: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub images: Vec<ImageAttachment>,
     pub deliveries: Vec<ChatDelivery>,
 }
 
@@ -97,4 +168,36 @@ pub fn message_recipients(
         unique.push(root);
     }
     Ok(unique)
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn attachment_limits_apply_before_decoding() {
+        let valid = ImageAttachment {
+            mime: ImageMime::Png,
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into(),
+        };
+        assert!(validate_images(std::slice::from_ref(&valid)).is_ok());
+        assert!(validate_images(&vec![valid.clone(); MAX_IMAGE_COUNT + 1]).is_err());
+        let large = ImageAttachment {
+            data: "a".repeat(MAX_IMAGE_ENCODED_BYTES / 2 + 4),
+            ..valid.clone()
+        };
+        assert!(validate_images(&[large.clone(), large])
+            .unwrap_err()
+            .contains("2 MiB"));
+        assert!(validate_images(&[ImageAttachment {
+            mime: ImageMime::Jpeg,
+            ..valid.clone()
+        }])
+        .is_err());
+        assert!(validate_images(&[ImageAttachment {
+            data: valid.data[..60].into(),
+            ..valid
+        }])
+        .is_err());
+    }
 }

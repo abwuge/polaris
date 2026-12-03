@@ -457,6 +457,7 @@ fn request() -> LlmRequest {
         system: Some("current user goal has priority".into()),
         messages: vec![Message {
             role: Role::User,
+            images: Vec::new(),
             content: "rust memory recall".into(),
         }],
         temperature: None,
@@ -495,18 +496,21 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     request.prompt_cache_key = Some("execution".into());
     request.messages.push(Message {
         role: Role::User,
+        images: Vec::new(),
         content: "violet".into(),
     });
     client.complete(request.clone()).await.unwrap();
     for _ in 0..3 {
         request.messages.push(Message {
             role: Role::User,
+            images: Vec::new(),
             content: "amber".into(),
         });
     }
     client.complete(request.clone()).await.unwrap();
     request.messages.push(Message {
         role: Role::User,
+        images: Vec::new(),
         content: "amber is still relevant in the next observation".into(),
     });
     client.complete(request.clone()).await.unwrap();
@@ -524,6 +528,7 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     for _ in 0..3 {
         request.messages.push(Message {
             role: Role::User,
+            images: Vec::new(),
             content: "violet".into(),
         });
     }
@@ -540,6 +545,7 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
         .after;
     request.messages.push(Message {
         role: Role::User,
+        images: Vec::new(),
         content: "Continue after archiving violet".into(),
     });
     client.complete(request.clone()).await.unwrap();
@@ -1143,6 +1149,7 @@ async fn recall_uses_the_latest_role_local_observation_after_a_long_goal() {
     request.messages[0].content = "generic goal ".repeat(200);
     request.messages.push(Message {
         role: Role::User,
+        images: Vec::new(),
         content: format!(
             "step 9: run profiler\nobservation: {} profiling overhead",
             "neutral ".repeat(180)

@@ -90,6 +90,7 @@ impl ConversationAccess<'_> {
                             confirmation: None,
                             private: recipient.is_some(),
                             quote: None,
+                            images: Vec::new(),
                         },
                         false,
                     )

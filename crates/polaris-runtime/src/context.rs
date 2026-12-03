@@ -19,6 +19,7 @@ pub(crate) fn summarize<'a>(
                 system: Some(SUMMARY_SYSTEM.into()),
                 messages: vec![Message {
                     role: Role::User,
+                    images: Vec::new(),
                     content: text.into(),
                 }],
                 temperature: None,

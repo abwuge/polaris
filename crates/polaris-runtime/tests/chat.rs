@@ -187,6 +187,7 @@ async fn new_user_guidance_appends_to_an_execution_prompt() {
     current.prompt_cache_key = Some("execution".into());
     current.messages.push(Message {
         role: Role::User,
+        images: Vec::new(),
         content: "goal".into(),
     });
 
@@ -205,6 +206,7 @@ async fn new_user_guidance_appends_to_an_execution_prompt() {
         scoped.complete(current.clone()).await.unwrap();
         current.messages.push(Message {
             role: Role::User,
+            images: Vec::new(),
             content: "tool observation".into(),
         });
     }
@@ -488,4 +490,68 @@ async fn removing_a_closed_conversation_deletes_only_its_task_data() {
     assert!(reopened.agents(removed.task).await.unwrap().is_empty());
     assert!(reopened.get_progress(removed.task).await.unwrap().is_none());
     assert_eq!(reopened.chat_messages(kept.task).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn image_only_direct_message_reaches_only_the_addressed_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let store = Store::open(&path).await.unwrap();
+    let t = team(&store).await;
+    let image = ImageAttachment {
+        mime: ImageMime::Png,
+        data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into(),
+    };
+    let id = Uuid::new_v4();
+    store
+        .submit_user_message(
+            polaris_runtime::chat::UserMessage {
+                task: t.task,
+                id,
+                content: String::new(),
+                recipients: vec![t.left],
+                broadcast: false,
+                confirmation: None,
+                private: true,
+                quote: None,
+                images: vec![image.clone()],
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(store.chat_messages(t.task).await.unwrap().is_empty());
+    drop(store);
+
+    let store = Arc::new(Store::open(&path).await.unwrap());
+    store.release_queued_user_messages().await.unwrap();
+    assert_eq!(
+        store
+            .pending_chat(t.task, t.left)
+            .await
+            .unwrap()
+            .unwrap()
+            .images,
+        [image.clone()]
+    );
+    let captured = capture(json!({ "reply": "seen", "handoffs": [] }));
+    for role in [t.right, t.root, t.quality, t.left] {
+        scoped_client(captured.clone(), store.clone(), t.task, role)
+            .complete(request())
+            .await
+            .unwrap();
+    }
+    let client: Arc<dyn LlmClient> = captured.clone();
+    assert!(
+        respond_pending(&store, t.task, t.left, &client, &"mock".into())
+            .await
+            .unwrap()
+            .0
+    );
+    let requests = captured.requests.lock().unwrap();
+    assert!(requests[..3].iter().all(|request| !request.has_images()));
+    assert!(requests[3..].iter().all(|request| request
+        .messages
+        .iter()
+        .any(|message| message.images == [image.clone()])));
 }

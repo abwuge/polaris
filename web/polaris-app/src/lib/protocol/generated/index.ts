@@ -31,6 +31,8 @@ export * from "./EventSeq";
 export * from "./Frame";
 export * from "./Goal";
 export * from "./GoalId";
+export * from "./ImageAttachment";
+export * from "./ImageMime";
 export * from "./InterventionLevel";
 export * from "./MemoryChange";
 export * from "./MemoryEvidence";

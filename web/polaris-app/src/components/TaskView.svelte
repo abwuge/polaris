@@ -9,6 +9,8 @@
     LoaderCircle,
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
+  import ImagePreviews from "./ImagePreviews.svelte";
+  import { ClipboardImages } from "../lib/clipboard-images.svelte";
   import TaskMemoryToggle from "./TaskMemoryToggle.svelte";
   import TaskModelMenu from "./TaskModelMenu.svelte";
   import WorkspacePicker from "./WorkspacePicker.svelte";
@@ -17,6 +19,7 @@
   let { session }: { session: Session } = $props();
 
   let goal = $state("");
+  const clipboard = new ClipboardImages();
   let workspace = $state("");
   let workspaceProfile = $state("");
   let useMemory = $state(true);
@@ -29,7 +32,7 @@
   );
 
   const canStart = $derived(
-    session.ready && Boolean(goal.trim()) && Boolean(resolvedWorkspace) && !busy && !changingModel,
+    session.ready && Boolean(goal.trim() || clipboard.images.length) && !clipboard.reading && Boolean(resolvedWorkspace) && !busy && !changingModel,
   );
 
   async function start(): Promise<void> {
@@ -42,10 +45,12 @@
         goal: goal.trim(),
         workspace: resolvedWorkspace,
         use_memory: useMemory,
+        ...(clipboard.images.length ? { images: [...clipboard.images] } : {}),
       }),
     );
     if (ok) {
       goal = "";
+      clipboard.clear();
       useMemory = true;
     }
     busy = false;
@@ -145,6 +150,7 @@
             aria-label="任务目标"
             rows="4"
             bind:value={goal}
+            onpaste={(event) => void clipboard.paste(event, busy)}
             placeholder="你想完成什么？"
             onkeydown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -153,6 +159,8 @@
               }
             }}
           ></textarea>
+          <ImagePreviews images={clipboard.images} remove={(index) => clipboard.remove(index)} disabled={busy} />
+          {#if clipboard.error}<div role="alert">{clipboard.error}</div>{/if}
         </div>
 
         <div class="composer-footer">

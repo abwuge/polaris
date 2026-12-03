@@ -222,6 +222,7 @@ impl QualityGate {
         }
         let submission = Message {
             role: Role::User,
+            images: Vec::new(),
             content: update.to_string(),
         };
         let mut messages = history.messages.clone();
@@ -236,6 +237,7 @@ impl QualityGate {
         .await?;
         let verdict = Message {
             role: Role::Assistant,
+            images: Vec::new(),
             content: serde_json::to_string(&parsed).expect("review outcome is serializable"),
         };
         history.bytes += submission.content.len() + verdict.content.len();

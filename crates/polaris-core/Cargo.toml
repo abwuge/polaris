@@ -13,3 +13,5 @@ thiserror.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 ts-rs.workspace = true
+base64 = "0.22"
+image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg", "webp"] }

@@ -7,12 +7,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 async fn fixture(
     terminal: Option<&str>,
 ) -> (GenaiClient, tokio::task::JoinHandle<serde_json::Value>) {
-    fixture_response(terminal, "200 OK").await
+    fixture_for_protocol(terminal, "200 OK", "openai").await
 }
 
 async fn fixture_response(
     terminal: Option<&str>,
     status: &str,
+) -> (GenaiClient, tokio::task::JoinHandle<serde_json::Value>) {
+    fixture_for_protocol(terminal, status, "openai").await
+}
+
+async fn fixture_for_protocol(
+    terminal: Option<&str>,
+    status: &str,
+    protocol: &str,
 ) -> (GenaiClient, tokio::task::JoinHandle<serde_json::Value>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -37,10 +45,17 @@ async fn fixture_response(
             }})
         ));
     }
+    if protocol == "openai_cc" && status == "200 OK" {
+        body = format!("data: {}\n\ndata: [DONE]\n\n", json!({
+            "id":"test", "object":"chat.completion.chunk", "created":0, "model":"gpt-6-luna",
+            "choices":[{"index":0,"delta":{"content":"Seen"},"finish_reason":"stop"}],
+        }));
+    }
     if status != "200 OK" {
         body = r#"{"error":{"message":"test-secret-in-response"}}"#.into();
     }
     let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    let path = if protocol == "openai_cc" { "/v1/chat/completions" } else { "/v1/responses" };
     let worker = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -56,7 +71,7 @@ async fn fixture_response(
             }
         }
         let headers = String::from_utf8_lossy(&request[..boundary]);
-        assert!(headers.starts_with("POST /v1/responses "));
+        assert!(headers.starts_with(&format!("POST {path} ")), "unexpected request line");
         let size: usize = headers
             .lines()
             .find_map(|line| {
@@ -80,7 +95,7 @@ async fn fixture_response(
         &ProviderProfile {
             id: "test".into(),
             name: "test".into(),
-            protocol: "openai".into(),
+            protocol: protocol.into(),
             endpoint: format!("http://{address}/v1/"),
             default_model: "gpt-6-luna".into(),
         },
@@ -98,6 +113,7 @@ fn request() -> LlmRequest {
         system: None,
         messages: vec![Message {
             role: Role::User,
+            images: Vec::new(),
             content: "Return JSON".into(),
         }],
         temperature: None,
@@ -127,10 +143,12 @@ async fn responses_preserve_append_only_message_boundaries() {
     let (client, worker) = fixture(Some("completed")).await;
     request.messages.push(Message {
         role: Role::User,
+        images: Vec::new(),
         content: "Step observation".into(),
     });
     request.messages.push(Message {
         role: Role::User,
+        images: Vec::new(),
         content: "Current recalled context".into(),
     });
     client.complete(request).await.unwrap();
@@ -444,6 +462,7 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
     assert_eq!(response.usage.cached_input_tokens, Some(12));
     request.messages.push(Message {
         role: Role::User,
+        images: Vec::new(),
         content: "tool output".into(),
     });
     client.complete(request.clone()).await.unwrap();
@@ -451,11 +470,13 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
     client.complete(request.clone()).await.unwrap();
     request.messages.push(Message {
         role: Role::User,
+        images: Vec::new(),
         content: "another step".into(),
     });
     client.complete(request.clone()).await.unwrap();
     request.messages.push(Message {
         role: Role::User,
+        images: Vec::new(),
         content: "after disconnect".into(),
     });
     client.complete(request).await.unwrap();
@@ -493,6 +514,7 @@ async fn idle_websocket_answers_ping_and_retains_continuation() {
         .unwrap();
     request.messages.push(Message {
         role: Role::User,
+        images: Vec::new(),
         content: "follow-up".into(),
     });
     client.complete(request).await.unwrap();
@@ -570,5 +592,46 @@ async fn websocket_disconnect_after_output_does_not_repeat_inference() {
     request.prompt_cache_key = Some("partial-output".into());
     let error = client.complete(request).await.unwrap_err().to_string();
     assert!(error.contains("在生成期间中断"));
+    worker.await.unwrap();
+}
+
+fn image_only_request() -> LlmRequest {
+    let mut request = request();
+    request.messages[0].content.clear();
+    request.messages[0].images = vec![polaris_core::ImageAttachment {
+        mime: polaris_core::ImageMime::Png,
+        data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into(),
+    }];
+    request
+}
+
+#[tokio::test]
+async fn raster_images_reach_responses_and_compatible_transports() {
+    let request = image_only_request();
+    let url = request.messages[0].images[0].data_url();
+    let (client, worker) = fixture(Some("completed")).await;
+    client.complete(request.clone()).await.unwrap();
+    assert_eq!(worker.await.unwrap()["input"][0]["content"], json!([
+        {"type":"input_image", "image_url":url, "detail":"auto"}
+    ]));
+
+    let (client, worker) = fixture_for_protocol(None, "200 OK", "openai_cc").await;
+    assert_eq!(client.complete(request).await.unwrap().text, "Seen");
+    assert_eq!(worker.await.unwrap()["messages"][0]["content"], json!([
+        {"type":"image_url", "image_url":{"url":url}}
+    ]));
+}
+
+#[tokio::test]
+async fn unsupported_images_return_an_actionable_error() {
+    let (client, worker) = fixture_for_protocol(None, "200 OK", "deepseek").await;
+    assert!(client.complete(image_only_request()).await.unwrap_err().to_string().contains("移除图片"));
+    assert!(!worker.is_finished());
+    worker.abort();
+
+    let (client, worker) = fixture_response(None, "400 Bad Request").await;
+    let error = client.complete(image_only_request()).await.unwrap_err().to_string();
+    assert!(error.contains("支持图片输入"));
+    assert!(!error.contains("test-secret-in-response"));
     worker.await.unwrap();
 }

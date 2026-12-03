@@ -59,7 +59,7 @@ async fn main() -> Result<()> {
                         .context("login attempt not found")?;
                     json!(attempt.finish.await?)
                 }
-                "complete" | "compact" => {
+                "complete" | "complete_visual" | "compact" => {
                     let (profile, request): (ProviderProfile, LlmRequest) =
                         serde_json::from_value(data)?;
                     let client = provider.client(&profile).await?;
