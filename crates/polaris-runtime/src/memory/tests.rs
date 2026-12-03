@@ -466,6 +466,50 @@ fn request() -> LlmRequest {
     }
 }
 #[tokio::test]
+async fn standing_project_correction_reaches_only_authorized_later_requests() {
+    let (tmp, service, _) = setup().await;
+    let workspace = tmp.path().to_str().unwrap();
+    let origin = service.store.queue_task("origin".into(), Default::default(), workspace, true).await.unwrap();
+    let root = service.store.agents(origin).await.unwrap().remove(0);
+    let member = AgentId(Uuid::new_v4());
+    service.store.put_agent(&AgentNode { id: member, role: AgentRole::Executor, parent_id: Some(root.id), ..root.clone() }).await.unwrap();
+    let authorized = Uuid::new_v4();
+    for (id, text, recipient, private) in [
+        (authorized, "项目纠正：rust memory recall requires cobalt verification", root.id, false),
+        (Uuid::new_v4(), "rust memory recall ordinary zircon", root.id, false),
+        (Uuid::new_v4(), "请私下记住本项目规则：rust memory recall secret topaz", member, true),
+        (Uuid::new_v4(), "请私下记住本项目规则：rust memory recall authorized jade", root.id, true),
+    ] {
+        service.store.submit_user_message(crate::chat::UserMessage {
+            task: origin, id, content: text.into(), recipients: vec![recipient],
+            broadcast: false, confirmation: None, private, quote: None, images: vec![],
+        }, false).await.unwrap();
+    }
+    let (state, _) = service.store.get_task(origin).await.unwrap();
+    let goal = service.store.get_goal(state.goal_id).await.unwrap();
+    let records = service.store.memory_records(Some(workspace)).await.unwrap();
+    assert!(records.iter().any(|record| record.content.contains("authorized jade")));
+    let candidates = reflection::reflection_candidates(&goal, &[], records);
+    assert!(candidates.iter().all(|record| !record.content.contains("authorized jade")));
+    let other = tempfile::tempdir().unwrap();
+    let local = task(&service, workspace).await;
+    let foreign = task(&service, other.path().to_str().unwrap()).await;
+    for (target, role, expected, private) in [
+        (local, AgentRole::Assistant, true, true),
+        (local, AgentRole::Executor, true, false),
+        (foreign, AgentRole::Assistant, false, false),
+    ] {
+        let capture = Arc::new(Capture(Mutex::new(vec![])));
+        service.client(capture.clone(), target, role).complete(request()).await.unwrap();
+        let wire = serde_json::to_string(&capture.0.lock().unwrap()[0].response_input()).unwrap();
+        assert_eq!(wire.contains("cobalt verification"), expected, "{wire}");
+        assert_eq!(wire.contains(&authorized.to_string()), expected, "{wire}");
+        assert_eq!(wire.contains("authorized jade"), private, "{wire}");
+        assert!(!wire.contains("ordinary zircon") && !wire.contains("secret topaz"), "{wire}");
+    }
+}
+
+#[tokio::test]
 async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     let (tmp, service, task) = setup().await;
     let mut settings = service.store.load_app_settings().await.unwrap();

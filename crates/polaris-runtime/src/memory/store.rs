@@ -5,8 +5,13 @@ use crate::{
 };
 use chrono::Utc;
 use polaris_core::*;
-use sqlx::Row;
+use sqlx::{Executor, Row, Sqlite, Transaction};
 use uuid::Uuid;
+
+#[path = "corrections.rs"]
+mod corrections;
+pub(super) use corrections::CHAT_CORRECTION_PREFIX;
+use corrections::{PRIVATE_KIND, PROJECT_KIND};
 
 impl Store {
     pub(crate) async fn initialize_memory_schema(&self) -> Result<()> {
@@ -68,8 +73,14 @@ impl Store {
             .await?;
         let dreaming: Option<String> = sqlx::query_scalar(
             "SELECT status||attempts||tokens_used||message FROM memory_dream WHERE id=1",
-        ).fetch_optional(&self.pool).await?;
-        Ok(format!("{c}:{u}:{vectors}:{failures}:{}:{}", j.join(":"), dreaming.unwrap_or_default()))
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(format!(
+            "{c}:{u}:{vectors}:{failures}:{}:{}",
+            j.join(":"),
+            dreaming.unwrap_or_default()
+        ))
     }
     pub async fn memory_task_enabled(&self, id: TaskId) -> Result<bool> {
         Ok(
@@ -127,7 +138,8 @@ impl Store {
         actor: &str,
         reason: &str,
     ) -> Result<MemoryChange> {
-        self.memory_commit_checked(record, expected, actor, reason, &[]).await
+        self.memory_commit_checked(record, expected, actor, reason, &[])
+            .await
     }
 
     pub(super) async fn memory_commit_checked(
@@ -138,6 +150,11 @@ impl Store {
         reason: &str,
         inputs: &[(String, u32)],
     ) -> Result<MemoryChange> {
+        if record.id.starts_with(CHAT_CORRECTION_PREFIX) && (expected == 0 || actor != "user") {
+            return Err(StoreError::Invalid(
+                "chat corrections are user-protected".into(),
+            ));
+        }
         validate(&record)?;
         record.content = self.memory_scrub(&record.content).await;
         record.title = self.memory_scrub(&record.title).await;
@@ -158,9 +175,26 @@ impl Store {
                 }
             }
         }
+        record.scope = if record.scope == "global" {
+            "global".into()
+        } else {
+            scope(&record.scope)
+        };
+        let change = Self::write_memory_change(&mut tx, record, expected, actor, reason).await?;
+        tx.commit().await?;
+        Ok(change)
+    }
+
+    async fn write_memory_change(
+        tx: &mut Transaction<'_, Sqlite>,
+        mut record: MemoryRecord,
+        expected: u32,
+        actor: &str,
+        reason: String,
+    ) -> Result<MemoryChange> {
         let old: Option<String> = sqlx::query_scalar("SELECT body FROM memory_records WHERE id=?")
             .bind(&record.id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
         let before: Option<MemoryRecord> = old.map(|s| serde_json::from_str(&s)).transpose()?;
         if before.as_ref().map(|r| r.version).unwrap_or(0) != expected {
@@ -180,22 +214,38 @@ impl Store {
         let existing_sources: Vec<String> =
             sqlx::query_scalar("SELECT source_id FROM memory_sources WHERE memory_id=?")
                 .bind(&record.id)
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut **tx)
                 .await?;
         let mut sources = existing_sources.clone();
         sources.extend(record.source_ids.clone());
         sources.sort();
         sources.dedup();
-        if actor != "user" {
-            if record.source_ids.is_empty() {
+        if actor != "user" && record.source_ids.is_empty() {
+            return Err(StoreError::Invalid(
+                "automatic memory requires evidence".into(),
+            ));
+        }
+        for id in sources.iter().filter(|id| !existing_sources.contains(id)) {
+            let correction_source: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE id=? AND kind IN (?,?))",
+            )
+            .bind(id)
+            .bind(PROJECT_KIND)
+            .bind(PRIVATE_KIND)
+            .fetch_one(&mut **tx)
+            .await?;
+            if correction_source
+                && (actor != "user"
+                    || record.id.strip_prefix(CHAT_CORRECTION_PREFIX) != Some(id.as_str()))
+            {
                 return Err(StoreError::Invalid(
-                    "automatic memory requires evidence".into(),
+                    "chat correction evidence belongs to its original record".into(),
                 ));
             }
             // Split records can share evidence. Suppress new uses without
             // blocking revisions of other records that already cite it.
-            for id in sources.iter().filter(|id| !existing_sources.contains(id)) {
-                let source=sqlx::query("SELECT e.content_hash,t.workspace FROM memory_evidence e JOIN tasks t ON t.id=e.task_id WHERE e.id=?").bind(id).fetch_optional(&mut *tx).await?;
+            if actor != "user" {
+                let source=sqlx::query("SELECT e.content_hash,t.workspace FROM memory_evidence e JOIN tasks t ON t.id=e.task_id WHERE e.id=?").bind(id).fetch_optional(&mut **tx).await?;
                 let Some(source) = source else {
                     return Err(StoreError::Invalid("source is missing".into()));
                 };
@@ -207,7 +257,7 @@ impl Store {
                 let blocked: Option<i64> =
                     sqlx::query_scalar("SELECT 1 FROM memory_blocked_sources WHERE content_hash=?")
                         .bind(&source_key)
-                        .fetch_optional(&mut *tx)
+                        .fetch_optional(&mut **tx)
                         .await?;
                 if blocked.is_some() {
                     return Err(StoreError::Invalid("source was user-deleted".into()));
@@ -218,16 +268,11 @@ impl Store {
             sqlx::query("INSERT OR IGNORE INTO memory_sources VALUES(?,?)")
                 .bind(&record.id)
                 .bind(id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
         // Records/context carry a bounded source summary; the complete source chain is independent.
         record.source_ids = sources.iter().rev().take(64).cloned().collect();
-        record.scope = if record.scope == "global" {
-            "global".into()
-        } else {
-            scope(&record.scope)
-        };
         record.version = expected + 1;
         record.updated_at = Utc::now().to_rfc3339();
         record.created_at = before
@@ -238,7 +283,7 @@ impl Store {
             let b: Option<String> =
                 sqlx::query_scalar("SELECT body FROM memory_records WHERE id=?")
                     .bind(id)
-                    .fetch_optional(&mut *tx)
+                    .fetch_optional(&mut **tx)
                     .await?;
             let p: MemoryRecord =
                 serde_json::from_str(&b.ok_or_else(|| StoreError::NotFound(id.clone()))?)?;
@@ -247,16 +292,16 @@ impl Store {
             }
         }
         sqlx::query("INSERT INTO memory_records VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,version=excluded.version,status=excluded.status,body=excluded.body")
-            .bind(&record.id).bind(&record.scope).bind(record.version).bind(&record.status).bind(serde_json::to_string(&record)?).execute(&mut *tx).await?;
+            .bind(&record.id).bind(&record.scope).bind(record.version).bind(&record.status).bind(serde_json::to_string(&record)?).execute(&mut **tx).await?;
         sqlx::query("DELETE FROM memory_paths WHERE memory_id=?")
             .bind(&record.id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         for p in &record.paths {
             sqlx::query("INSERT INTO memory_paths VALUES(?,?)")
                 .bind(&p.uri)
                 .bind(&record.id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
         // Source suppression persists across automatic retries and repeated task observations.
@@ -265,16 +310,16 @@ impl Store {
                 || before.as_ref().is_some_and(|r| r.status == "deleted"))
         {
             for id in &sources {
-                if let Some(source)=sqlx::query("SELECT e.content_hash,t.workspace FROM memory_evidence e JOIN tasks t ON t.id=e.task_id WHERE e.id=?").bind(id).fetch_optional(&mut *tx).await? {
+                if let Some(source)=sqlx::query("SELECT e.content_hash,t.workspace FROM memory_evidence e JOIN tasks t ON t.id=e.task_id WHERE e.id=?").bind(id).fetch_optional(&mut **tx).await? {
                     let source_key=hash(&format!("{}:{}",scope(source.get::<&str,_>("workspace")),source.get::<&str,_>("content_hash")));
-                    if record.status=="deleted" {sqlx::query("INSERT OR IGNORE INTO memory_blocked_sources VALUES(?)").bind(source_key).execute(&mut *tx).await?;}
-                    else {sqlx::query("DELETE FROM memory_blocked_sources WHERE content_hash=?").bind(source_key).execute(&mut *tx).await?;}
+                    if record.status=="deleted" {sqlx::query("INSERT OR IGNORE INTO memory_blocked_sources VALUES(?)").bind(source_key).execute(&mut **tx).await?;}
+                    else {sqlx::query("DELETE FROM memory_blocked_sources WHERE content_hash=?").bind(source_key).execute(&mut **tx).await?;}
                 }
             }
         }
         sqlx::query("DELETE FROM memory_links WHERE parent_id=?")
             .bind(&record.id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         for (kind, ids) in [
             ("related", &record.related_ids),
@@ -285,7 +330,7 @@ impl Store {
                     .bind(&record.id)
                     .bind(id)
                     .bind(kind)
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
             }
         }
@@ -314,27 +359,26 @@ impl Store {
             .bind(&record.id)
             .bind(record.version)
             .bind(serde_json::to_string(&revision)?)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query("INSERT INTO memory_changes(id,body) VALUES(?,?)")
             .bind(&change.id)
             .bind(serde_json::to_string(&change)?)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         if invalidate {
             sqlx::query("DELETE FROM memory_vectors WHERE memory_id=?")
                 .bind(&record.id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             sqlx::query("DELETE FROM memory_index_failures WHERE memory_id=?")
                 .bind(&record.id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
         sqlx::query("DELETE FROM memory_working_sets")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        tx.commit().await?;
         Ok(change)
     }
     pub async fn memory_undo(&self, change_id: &str, expected: u32) -> Result<MemoryChange> {
@@ -375,30 +419,19 @@ impl Store {
             .await
     }
     pub async fn memory_scrub(&self, input: &str) -> String {
-        let mut out = scrub(input);
-        let secrets = self.cached_secrets().await;
-        for secret in secrets {
-            if !secret.is_empty() {
-                out = out.replace(&secret, "[REDACTED]");
-            }
-        }
-        out
+        scrub_with_secrets(input, &self.cached_secrets(&self.pool).await)
     }
 
-    async fn cached_secrets(&self) -> Vec<String> {
+    async fn cached_secrets<'e>(&self, db: impl Executor<'e, Database = Sqlite>) -> Vec<String> {
         const TTL: std::time::Duration = std::time::Duration::from_secs(5);
         if let Ok(cache) = self.secret_cache.lock() {
-            if cache
-                .loaded_at
-                .is_some_and(|at| at.elapsed() < TTL)
-            {
+            if cache.loaded_at.is_some_and(|at| at.elapsed() < TTL) {
                 return cache.values.clone();
             }
         }
-        let provider_ids: Vec<String> = self
-            .list_providers()
+        let provider_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM providers")
+            .fetch_all(db)
             .await
-            .map(|list| list.into_iter().map(|p| p.id).collect())
             .unwrap_or_default();
         let dir = self.credentials_dir.clone();
         let loaded = tokio::task::spawn_blocking(move || {
@@ -453,6 +486,11 @@ impl Store {
         content: &str,
         previously_truncated: bool,
     ) -> Result<MemoryEvidence> {
+        if [PROJECT_KIND, PRIVATE_KIND].contains(&kind) {
+            return Err(StoreError::Invalid(
+                "chat correction evidence is reserved".into(),
+            ));
+        }
         let clean = self.memory_scrub(content).await;
         let digest = hash(&clean);
         let id = hash(&format!("{task}:{kind}:{digest}"));
@@ -482,7 +520,10 @@ impl Store {
         .bind(task.to_string())
         .fetch_all(&self.pool)
         .await?;
-        bodies.into_iter().map(|body| Ok(serde_json::from_str(&body)?)).collect()
+        bodies
+            .into_iter()
+            .map(|body| Ok(serde_json::from_str(&body)?))
+            .collect()
     }
 
     pub(super) async fn memory_reflection_evidence(
@@ -493,16 +534,24 @@ impl Store {
         let rows = sqlx::query(
             "SELECT rowid,body FROM memory_evidence WHERE task_id=?
              AND rowid>COALESCE((SELECT through_row FROM memory_reflection_progress WHERE task_id=?),0)
+             AND kind NOT IN (?,?)
              AND NOT EXISTS(SELECT 1 FROM memory_reflection_consumed c WHERE c.source_id=memory_evidence.id)
              ORDER BY rowid LIMIT ?",
         )
         .bind(task.to_string())
         .bind(task.to_string())
+        .bind(PROJECT_KIND)
+        .bind(PRIVATE_KIND)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|r| Ok((r.get("rowid"), serde_json::from_str(r.get::<&str, _>("body"))?)))
+            .map(|r| {
+                Ok((
+                    r.get("rowid"),
+                    serde_json::from_str(r.get::<&str, _>("body"))?,
+                ))
+            })
             .collect()
     }
 
@@ -516,10 +565,13 @@ impl Store {
              SELECT e.task_id||':'||MAX(e.rowid),e.task_id,'pending'
              FROM memory_evidence e LEFT JOIN memory_reflection_progress p ON p.task_id=e.task_id
              WHERE e.task_id=? AND e.rowid>COALESCE(p.through_row,0)
+             AND e.kind NOT IN (?,?)
              AND NOT EXISTS(SELECT 1 FROM memory_reflection_consumed c WHERE c.source_id=e.id)
              GROUP BY e.task_id",
         )
         .bind(task)
+        .bind(PROJECT_KIND)
+        .bind(PRIVATE_KIND)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -649,19 +701,24 @@ impl Store {
             })
             .collect::<Result<Vec<_>>>()?;
         if let Some(dream) = sqlx::query("SELECT * FROM memory_dream WHERE id=1")
-            .fetch_optional(&self.pool).await? {
-            jobs.insert(0, MemoryJob {
-                id: "dreaming".into(),
-                task_id: None,
-                status: dream.get("status"),
-                attempts: dream.get::<i64, _>("attempts") as u32,
-                message: dream.get("message"),
-                tokens_used: dream.get::<i64, _>("tokens_used") as u32,
-                input_tokens: None,
-                output_tokens: None,
-                cached_input_tokens: None,
-                unconfirmed_tokens: 0,
-            });
+            .fetch_optional(&self.pool)
+            .await?
+        {
+            jobs.insert(
+                0,
+                MemoryJob {
+                    id: "dreaming".into(),
+                    task_id: None,
+                    status: dream.get("status"),
+                    attempts: dream.get::<i64, _>("attempts") as u32,
+                    message: dream.get("message"),
+                    tokens_used: dream.get::<i64, _>("tokens_used") as u32,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cached_input_tokens: None,
+                    unconfirmed_tokens: 0,
+                },
+            );
         }
         Ok(MemorySnapshot {
             records,
@@ -683,6 +740,16 @@ impl Store {
         })
     }
 }
+fn scrub_with_secrets(input: &str, secrets: &[String]) -> String {
+    let mut out = scrub(input);
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret, "[REDACTED]");
+        }
+    }
+    out
+}
+
 fn validate(r: &MemoryRecord) -> Result<()> {
     if r.id.is_empty()
         || r.id.len() > 128

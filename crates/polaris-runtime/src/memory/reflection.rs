@@ -141,7 +141,7 @@ pub(super) fn reflection_candidates(
         evidence.iter().map(|entry| &entry.id).collect();
     let mut ranked: Vec<_> = records
         .into_iter()
-        .filter(|r| r.status != "deleted")
+        .filter(|r| r.status != "deleted" && !r.id.starts_with(super::store::CHAT_CORRECTION_PREFIX))
         .map(|record| {
             let text = format!("{} {}", record.title, record.content).to_lowercase();
             let relevance = terms

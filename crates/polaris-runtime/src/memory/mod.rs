@@ -246,7 +246,7 @@ impl MemoryService {
             return Ok(false);
         }
         let key = self.embeddings.key(settings);
-        let row=sqlx::query("SELECT r.body FROM memory_records r WHERE r.status IN ('active','tentative','conflict') AND NOT EXISTS(SELECT 1 FROM memory_vectors v WHERE v.memory_id=r.id AND v.model_key=?) AND NOT EXISTS(SELECT 1 FROM memory_index_failures f WHERE f.memory_id=r.id AND f.model_key=? AND f.next_run>?) LIMIT 1")
+        let row=sqlx::query("SELECT r.body FROM memory_records r WHERE r.status IN ('active','tentative','conflict') AND NOT EXISTS(SELECT 1 FROM memory_sources s JOIN memory_evidence e ON e.id=s.source_id WHERE s.memory_id=r.id AND e.kind='assistant_private_chat_correction') AND NOT EXISTS(SELECT 1 FROM memory_vectors v WHERE v.memory_id=r.id AND v.model_key=?) AND NOT EXISTS(SELECT 1 FROM memory_index_failures f WHERE f.memory_id=r.id AND f.model_key=? AND f.next_run>?) LIMIT 1")
             .bind(&key).bind(&key).bind(Utc::now().timestamp()).fetch_optional(&self.store.pool).await?;
         let Some(row) = row else { return Ok(false) };
         let record: MemoryRecord = serde_json::from_str(row.get::<&str, _>("body"))?;
@@ -336,10 +336,15 @@ impl MemoryService {
             return Ok((usage, true));
         }
         let records = self.store.memory_records(Some(&project)).await?;
+        let correction_scopes = self.store.memory_chat_correction_scopes(&project).await?;
+        let correction_allowed = |id: &str| {
+            correction_scopes.get(id).is_some_and(|private| !private || role == AgentRole::Assistant)
+        };
         let now = Utc::now();
         let active_ids: std::collections::HashSet<_> = records
             .iter()
-            .filter(|r| valid(r, now).is_none())
+            .filter(|r| valid(r, now).is_none()
+                && (!r.id.starts_with(store::CHAT_CORRECTION_PREFIX) || correction_allowed(&r.id)))
             .flat_map(|r| r.supersedes.iter().cloned())
             .collect();
         let contract = if include_goal {
@@ -404,6 +409,9 @@ impl MemoryService {
             .bind(task.to_string()).bind(serde_json::to_value(role)?.as_str().unwrap_or_default()).fetch_all(&self.store.pool).await?.into_iter().collect();
         let mut candidates = Vec::new();
         for r in records {
+            if r.id.starts_with(store::CHAT_CORRECTION_PREFIX) && !correction_allowed(&r.id) {
+                continue;
+            }
             let ineligible = inapplicable
                 .contains(&r.id)
                 .then_some("用户标记本任务此角色不适用".into())
@@ -459,6 +467,13 @@ impl MemoryService {
             } else {
                 format!("全文={lex:.2}, 语义={semantic:.2}, 入口={fixed:.2}, 近期={recent}")
             };
+            if correction_allowed(&r.id) && lex == 0.0 && semantic < 0.35 {
+                usage.excluded.push(MemoryExclusion {
+                    memory_id: r.id,
+                    reason: "相关性不足".into(),
+                });
+                continue;
+            }
             candidates.push((r, score, reason));
         }
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
@@ -474,12 +489,16 @@ impl MemoryService {
                 });
             }
         }
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+        candidates.sort_by(|a, b| {
+            correction_allowed(&b.0.id).cmp(&correction_allowed(&a.0.id))
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
         for (r, score, reason) in candidates {
-            if usage.packet.items.len() >= settings.max_items.min(32) as usize || score < 0.1 {
+            if score < 0.1 || usage.packet.items.len() >= settings.max_items.min(32) as usize {
                 usage.excluded.push(MemoryExclusion {
                     memory_id: r.id,
-                    reason: "相关性不足或条数预算".into(),
+                    reason: if score < 0.1 { "相关性不足" } else { "召回条数上限" }.into(),
                 });
                 continue;
             }
@@ -504,7 +523,7 @@ impl MemoryService {
                 // candidate instead of treating characters as model tokens.
                 let original: Vec<char> = item.content.chars().collect();
                 item.content.clear();
-                if serde_json::to_string(&item)?.chars().count() >= remaining {
+                if correction_allowed(&item.memory_id) || serde_json::to_string(&item)?.chars().count() >= remaining {
                     usage.excluded.push(MemoryExclusion {
                         memory_id: item.memory_id,
                         reason: "召回材料长度限制".into(),
