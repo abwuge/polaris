@@ -282,14 +282,14 @@
                         {#if p.account}
                           <span
                             class="pill sm-pill"
-                            class:success={p.account.plan_enabled}
+                            class:success={p.account.authorized}
                             class:warn={p.account.signed_in &&
-                              !p.account.plan_enabled}
+                              !p.account.authorized}
                           >
-                            {p.account.plan_enabled
-                              ? "订阅已授权"
+                            {p.account.authorized
+                              ? "已授权"
                               : p.account.signed_in
-                                ? "订阅未授权"
+                                ? "未授权"
                                 : "已退出"}
                           </span>
                         {:else if p.has_key}

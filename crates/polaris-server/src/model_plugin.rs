@@ -15,10 +15,12 @@ use uuid::Uuid;
 pub struct AccountPlugin {
     pub worker: Arc<Worker>,
     pub protocols: [String; 1],
+    pub cost_description: String,
 }
 
 #[async_trait]
 impl ModelProvider for AccountPlugin {
+    fn cost_description(&self, _profile: &ProviderProfile) -> String { self.cost_description.clone() }
     fn available(&self) -> bool { self.worker.is_alive() }
     fn protocols(&self) -> Vec<&str> {
         vec![&self.protocols[0]]

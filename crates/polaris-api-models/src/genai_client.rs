@@ -119,7 +119,7 @@ pub(crate) fn adapter_for(p: &str) -> Result<AdapterKind, LlmError> {
 
 #[async_trait]
 impl LlmClient for GenaiClient {
-    fn uses_remote_compaction(&self, model: &polaris_plugin_sdk::llm::ModelId) -> bool { model.is_gpt() }
+    fn uses_remote_compaction(&self, model: &polaris_plugin_sdk::llm::ModelId) -> bool { model.0.rsplit('/').next().unwrap_or(&model.0).to_ascii_lowercase().starts_with("gpt-") }
     fn execution_identity(&self) -> Option<u64> {
         (self.protocol == "openai").then_some(self.execution_identity)
     }
@@ -411,11 +411,11 @@ impl polaris_plugin_sdk::llm::models::ModelProvider for ApiProvider {
         write_credential(&self.credentials, &profile.id, key).map_err(anyhow::Error::msg)
     }
 
-    fn cost_description(&self, profile: &ProviderProfile) -> &'static str {
+    fn cost_description(&self, profile: &ProviderProfile) -> String {
         if profile.protocol == "ollama" {
-            "local inference; no remote token charge"
+            "local inference; no remote token charge".into()
         } else {
-            "API; price depends on the configured gateway"
+            "API; price depends on the configured gateway".into()
         }
     }
 

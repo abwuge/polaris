@@ -1,8 +1,7 @@
 //! Settings types: providers, role bindings and execution limits.
 //!
 //! These are pure serde structs so the wire protocol crate (`polaris-protocol`)
-//! can use them directly. Storage and private credential files live in
-//! `polaris-runtime`.
+//! can use them directly. Storage lives in the runtime; the credential contract is in the plugin SDK.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -20,7 +19,7 @@ pub struct ProviderAccount {
     pub email: String,
     pub client_id: String,
     pub signed_in: bool,
-    pub plan_enabled: bool,
+    pub authorized: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]

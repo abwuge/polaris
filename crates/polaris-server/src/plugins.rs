@@ -346,7 +346,7 @@ impl Plugins {
         for entry in entries.values() {
             let Some(worker) = &entry.worker else { continue; };
             if let Some(account) = &entry.manifest.account {
-                providers.push(Arc::new(AccountPlugin { worker: worker.clone(), protocols: [account.protocol.clone()] }));
+                providers.push(Arc::new(AccountPlugin { worker: worker.clone(), protocols: [account.protocol.clone()], cost_description: account.cost_description.clone() }));
             }
             if let Some(space) = &entry.manifest.embedding_space {
                 embeddings.insert(entry.manifest.id.clone(), Arc::new(WorkerEmbedding { worker: worker.clone(), space: format!("{}:{}", space, polaris_runtime::util::hash(&serde_json::to_string(&entry.settings.config).unwrap())) }) as Arc<dyn EmbeddingProvider>);
@@ -435,8 +435,10 @@ fn read_manifest(path: &Path) -> Result<PluginManifest> {
     validate_config(&manifest, &default_config(&manifest))?;
     if let Some(account) = &manifest.account {
         anyhow::ensure!(valid_id(&account.protocol), "账号接入协议无效");
-        let url = url::Url::parse(&account.usage_url)?;
-        anyhow::ensure!(url.scheme() == "https", "用量页面必须使用 HTTPS");
+        if let Some(usage_url) = &account.usage_url {
+            let url = url::Url::parse(usage_url)?;
+            anyhow::ensure!(url.scheme() == "https", "用量页面必须使用 HTTPS");
+        }
     }
     Ok(manifest)
 }
@@ -471,7 +473,7 @@ mod tests {
             manifest["embedding_space"] = json!("test-space");
         } else {
             manifest["account"] = json!({"protocol":id,"name":id,"login":"Login",
-                "pending":"Pending","usage_url":"https://example.com"});
+                "pending":"Pending","usage_url":"https://example.com","cost_description":"test quota"});
         }
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file(MANIFEST, options).unwrap();
@@ -541,6 +543,7 @@ mod tests {
             endpoint: String::new(), default_model: "model".into(),
         };
         let provider = models.provider(&profile.protocol).unwrap();
+        assert_eq!(provider.cost_description(&profile), "test quota");
         let client = provider.client(&profile).await.unwrap();
         assert_eq!(client.execution_identity(), Some(42));
         let first = client.execution_session().unwrap();

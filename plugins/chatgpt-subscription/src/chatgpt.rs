@@ -38,7 +38,7 @@ impl Registration {
             email: self.email.clone(),
             client_id: self.client_id.clone(),
             signed_in: self.access_token.is_some(),
-            plan_enabled: self.access_token.is_some()
+            authorized: self.access_token.is_some()
                 && self.scopes.iter().any(|s| s == PLAN_SCOPE),
         }
     }
@@ -251,9 +251,9 @@ impl ChatGptAuth {
             let result = self.exchange(&attempt, &params).await;
             let message = if result
                 .as_ref()
-                .is_ok_and(|(_, account)| account.plan_enabled)
+                .is_ok_and(|(_, account)| account.authorized)
             {
-                "ChatGPT 订阅已授权，可以返回 Polaris。"
+                "ChatGPT 已授权，可以返回 Polaris。"
             } else if result.is_ok() {
                 "已登录，尚未授权使用订阅。请返回 Polaris 授权或配置 API。"
             } else {
@@ -377,7 +377,7 @@ impl ChatGptAuth {
         self.load(&mut records)?;
         let records = records.as_mut().unwrap();
         let registration = records.get_mut(id).context("请登录 ChatGPT")?;
-        if !registration.account().plan_enabled {
+        if !registration.account().authorized {
             bail!("请授权 Polaris 使用 ChatGPT 订阅");
         }
         if registration.expires_at <= Utc::now().timestamp() + 60 {
@@ -423,7 +423,7 @@ impl ChatGptAuth {
             self.save(records)?;
         }
         let registration = &records[id];
-        if !registration.account().plan_enabled {
+        if !registration.account().authorized {
             bail!("ChatGPT 订阅权限已变更，请重新授权");
         }
         registration.access_token.clone().context("请登录 ChatGPT")
@@ -577,7 +577,7 @@ impl ModelProvider for ChatGptProvider {
 
     async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {
         let account = self.0.account(&profile.id).await?
-            .filter(|account| account.plan_enabled)
+            .filter(|account| account.authorized)
             .context("请登录 ChatGPT 并授权使用订阅")?;
         Ok(Arc::new(super::chatgpt_client::ChatGptClient::new(
             self.0.clone(),
@@ -586,16 +586,12 @@ impl ModelProvider for ChatGptProvider {
         )))
     }
 
-    fn cost_description(&self, _profile: &ProviderProfile) -> &'static str {
-        "subscription quota"
-    }
-
     async fn ready(&self, profile: &ProviderProfile) -> Result<bool> {
         Ok(self
             .0
             .account(&profile.id)
             .await?
-            .is_some_and(|a| a.plan_enabled))
+            .is_some_and(|a| a.authorized))
     }
 
     async fn account(&self, id: &str) -> Result<Option<ProviderAccount>> {
@@ -612,7 +608,7 @@ impl ModelProvider for ChatGptProvider {
         let auth = self.0.clone();
         let finish = Box::pin(async move {
             let (id, account) = auth.finish(attempt).await?;
-            let models = if account.plan_enabled {
+            let models = if account.authorized {
                 auth.models(&id).await.ok()
             } else {
                 Some(Vec::new())

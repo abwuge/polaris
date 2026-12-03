@@ -88,7 +88,7 @@ struct Candidate {
     connection: String,
     connection_id: String,
     model: String,
-    cost: &'static str,
+    cost: String,
     notes: Option<ModelNotes>,
 }
 
@@ -201,7 +201,7 @@ impl Models {
                         model: model.clone(),
                         cost: self
                             .provider(&profile.protocol)
-                            .map_or("unknown", |p| p.cost_description(profile)),
+                            .map_or_else(|_| "unknown".into(), |p| p.cost_description(profile)),
                         notes,
                     },
                 )

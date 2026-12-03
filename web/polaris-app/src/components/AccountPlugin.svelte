@@ -81,9 +81,9 @@
         disabled={session.pendingLogin !== null}
         onclick={() => session.login(item!.profile.protocol, item!.profile.id)}
       >
-        {item.account?.plan_enabled
+        {item.account?.authorized
           ? "重新授权"
-          : "登录并授权订阅"}
+          : "登录并授权"}
       </button>
       {#if item.account?.signed_in}
         <button
@@ -95,15 +95,17 @@
           退出账号
         </button>
       {/if}
+      {#if ui.usage_url}
       <button
         type="button"
         class="sm ghost"
         onclick={() =>
-          openExternal(ui!.usage_url)}
+          openExternal(ui!.usage_url!)}
       >
         用量与额度
         <ExternalLink size={13} />
       </button>
+      {/if}
     </div>
   </div>
 

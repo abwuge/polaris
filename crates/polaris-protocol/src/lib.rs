@@ -205,7 +205,8 @@ pub struct AccountPluginUi {
     pub name: String,
     pub login: String,
     pub pending: String,
-    pub usage_url: String,
+    pub usage_url: Option<String>,
+    pub cost_description: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

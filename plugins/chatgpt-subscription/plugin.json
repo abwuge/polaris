@@ -9,7 +9,8 @@
     "name": "ChatGPT",
     "login": "Continue with ChatGPT",
     "pending": "等待在浏览器中完成 ChatGPT 授权",
-    "usage_url": "https://chatgpt.com/settings/usage"
+    "usage_url": "https://chatgpt.com/settings/usage",
+    "cost_description": "subscription quota"
   },
   "settings": [],
   "browser_extension": false

@@ -72,14 +72,6 @@ impl ModelId {
         Self(s.into())
     }
 
-    pub fn is_gpt(&self) -> bool {
-        self.0
-            .rsplit('/')
-            .next()
-            .unwrap_or(&self.0)
-            .to_ascii_lowercase()
-            .starts_with("gpt-")
-    }
 }
 
 impl From<&str> for ModelId {

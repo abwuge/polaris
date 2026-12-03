@@ -35,8 +35,8 @@ pub trait ModelProvider: Send + Sync {
     fn set_api_key(&self, _profile: &ProviderProfile, _key: &str) -> Result<()> {
         anyhow::bail!("此连接方式不使用 API Key")
     }
-    fn cost_description(&self, _profile: &ProviderProfile) -> &'static str {
-        "unknown"
+    fn cost_description(&self, _profile: &ProviderProfile) -> String {
+        "unknown".into()
     }
     async fn account(&self, _id: &str) -> Result<Option<ProviderAccount>> {
         Ok(None)
