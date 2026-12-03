@@ -368,13 +368,13 @@ impl Store {
             tx.commit().await?;
             return Ok(false);
         }
-        let updated = sqlx::query("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status IN ('failed', 'aborted')")
+        let updated = sqlx::query("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status IN ('failed', 'aborted', 'halted')")
             .bind(Utc::now().to_rfc3339())
             .bind(task.to_string())
             .execute(&mut *tx)
             .await?;
         if updated.rows_affected() != 1 {
-            return Err(StoreError::Invalid("只能继续已停止或失败的任务".into()));
+            return Err(StoreError::Invalid("只能继续已暂停、停止或失败的任务".into()));
         }
         sqlx::query("INSERT INTO task_submissions(request_id,signature,task_id) VALUES (?,?,?)")
             .bind(request.to_string())

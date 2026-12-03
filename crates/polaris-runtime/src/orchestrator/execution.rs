@@ -349,6 +349,9 @@ impl RunContext {
                     (completion, user_seq)
                 };
                 if let Some(summary) = completion {
+                    if executor.last_step_blocked() {
+                        return Err(OrchestratorError::Blocked(summary));
+                    }
                     if executor.last_step_is_reply() {
                         if let Some(prior_status) = self.previous_status.filter(|_| is_root) {
                             self.process_chat().await?;
@@ -684,6 +687,11 @@ impl RunContext {
                 WaitingAction::Reply(reply) => Some(reply),
                 WaitingAction::Step(ExecutorStep::Done { summary } | ExecutorStep::Reply { summary }) => {
                     Some(crate::chat::ChatReply::text(summary))
+                }
+                WaitingAction::Step(ExecutorStep::Blocked { reason }) => {
+                    // The other children still own work: explain the blocker
+                    // without terminating their independent execution.
+                    Some(crate::chat::ChatReply::text(reason))
                 }
                 WaitingAction::Step(step) => {
                     self.execute_waiting_step(parent, executor, step, checks, &conversations, &stop).await?;

@@ -952,7 +952,7 @@ async fn build_provider_list(state: &AppState) -> anyhow::Result<Vec<ProviderLis
 async fn build_snapshot(state: &AppState, task_id: TaskId) -> anyhow::Result<ServerEvent> {
     let store = &state.store;
     let (task, workspace) = store.get_task(task_id).await?;
-    let can_resume = matches!(task.status, TaskStatus::Aborted | TaskStatus::Failed)
+    let can_resume = matches!(task.status, TaskStatus::Aborted | TaskStatus::Failed | TaskStatus::Halted)
         && std::path::Path::new(&workspace).is_dir();
     let goal = store.get_goal(task.goal_id).await?;
     let stored_title = store.task_title(task_id).await?;
@@ -1283,8 +1283,8 @@ async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, r
         .map_err(|_| anyhow::anyhow!("任务仍在结束或回复，请稍后继续"))?;
     let (row, workspace) = state.store.get_task(task).await?;
     anyhow::ensure!(
-        row.status == TaskStatus::Failed || (resume && row.status == TaskStatus::Aborted),
-        if resume { "只能继续已停止或失败的任务" } else { "只能重试失败的任务" }
+        row.status == TaskStatus::Failed || (resume && matches!(row.status, TaskStatus::Aborted | TaskStatus::Halted)),
+        if resume { "只能继续已暂停、停止或失败的任务" } else { "只能重试失败的任务" }
     );
     let workspace = std::fs::canonicalize(workspace)?;
     let use_memory = state.store.memory_task_enabled(task).await?;
@@ -1875,7 +1875,7 @@ mod memory_protocol_tests {
         };
         assert!(
             matches!(roundtrip(&tx, &mut rx, 2, retry_command.clone()).await,
-            ServerEvent::Err { message, .. } if message == if stopped { "只能继续已停止或失败的任务" } else { "只能重试失败的任务" })
+            ServerEvent::Err { message, .. } if message == if stopped { "只能继续已暂停、停止或失败的任务" } else { "只能重试失败的任务" })
         );
         assert_eq!(store.list_tasks().await.unwrap().len(), 1);
         let saved_plan = ModelPlan {

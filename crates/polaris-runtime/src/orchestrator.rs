@@ -39,6 +39,8 @@ pub enum OrchestratorError {
     PausedForUpdate,
     #[error("task budget exhausted")]
     BudgetExhausted,
+    #[error("任务暂停：{0}")]
+    Blocked(String),
     #[error("node could not complete: {0}")]
     Incomplete(String),
 }
@@ -419,7 +421,7 @@ impl Orchestrator {
             Ok(_) => TaskStatus::Succeeded,
             Err(OrchestratorError::Cancelled) => TaskStatus::Aborted,
             Err(OrchestratorError::PausedForUpdate) => TaskStatus::Pending,
-            Err(OrchestratorError::BudgetExhausted) => TaskStatus::Halted,
+            Err(OrchestratorError::BudgetExhausted | OrchestratorError::Blocked(_)) => TaskStatus::Halted,
             Err(_) => TaskStatus::Failed,
         };
         match status {

@@ -1657,3 +1657,30 @@ async fn terminal_child_failure_wakes_parent_while_unaffected_sibling_runs() {
     assert_eq!(sibling.script.calls.lock().unwrap().len(), 2);
     assert!(store.chat_messages(task).await.unwrap().iter().all(|m| m.sender != ChatSender::User));
 }
+
+#[tokio::test]
+async fn concrete_external_blocker_pauses_instead_of_repeating_and_can_continue() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        edit("prepared.txt","completed prerequisite"),
+        json!({"step":"blocked","reason":"External authorization was denied; resume after it is available."}),
+        json!({"step":"read","file":"prepared.txt","intent":"preserve completed prerequisite"}),
+        edit("final.txt","done"),done(),
+    ]);
+    let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),Arc::new(Quality)).await;
+    let task=runner.prepare("Prepare the work and complete delivery".into()).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status,TaskStatus::Halted);
+    assert_eq!(root.calls.lock().unwrap().len(),2);
+    assert!(!work.path().join("final.txt").exists());
+    let node=store.agents(task).await.unwrap().into_iter().find(|n|n.role==AgentRole::Assistant).unwrap();
+    assert!(node.result.contains("External authorization"));
+    assert!(!store.chat_messages(task).await.unwrap().iter().any(|m|m.kind==ChatKind::Delivery));
+    assert!(store.resume_submitted_task(TaskId::new(),"resume blocker",task).await.unwrap());
+    assert_eq!(runner.run_continued(task).await.unwrap().status,TaskStatus::Succeeded);
+    assert_eq!(std::fs::read_to_string(work.path().join("prepared.txt")).unwrap(),"completed prerequisite");
+    assert_eq!(std::fs::read_to_string(work.path().join("final.txt")).unwrap(),"done");
+    let calls=root.calls.lock().unwrap();
+    assert_eq!(calls.len(),5);
+    assert!(calls[2].messages.iter().any(|m|m.content.contains("External authorization")));
+}

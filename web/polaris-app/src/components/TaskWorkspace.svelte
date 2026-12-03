@@ -159,7 +159,7 @@
     retrying = true;
     retryError = "";
     try {
-      await session.request({ type: session.status === "aborted" ? "resume_task" : "retry_task", request_id: crypto.randomUUID(), task_id: taskId });
+      await session.request({ type: session.status === "failed" ? "retry_task" : "resume_task", request_id: crypto.randomUUID(), task_id: taskId });
     } catch (error) {
       retryError = connectionDetailLabel(error instanceof Error ? error.message : String(error));
     } finally {
@@ -229,13 +229,13 @@
           <Square size={12} />
           <span>停止任务</span>
         </button>
-      {:else if session.status === "aborted" && session.ready}
+      {:else if (session.status === "aborted" || session.status === "halted") && session.ready}
         <button type="button" class="sm" disabled={retrying} onclick={recoverTask}>
           {retrying ? "正在继续…" : "继续任务"}
         </button>
       {/if}
     </div>
-    {#if session.status === "aborted" && retryError}
+    {#if (session.status === "aborted" || session.status === "halted") && retryError}
       <p role="alert">无法继续任务：{retryError}</p>
     {/if}
   </header>

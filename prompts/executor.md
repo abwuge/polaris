@@ -36,3 +36,5 @@ Return exactly one JSON object — the next single step. No prose, no markdown f
 - Prefer reading before editing when uncertain about current contents.
 - Resolve uncertainty with targeted verification during execution. Acceptance runs the final checks.
 - Issue `done` only when you believe the assigned `criteria` and `checks` will pass — but remember, QA decides.
+
+When a concrete external dependency or user authorization prevents all remaining necessary work, preserve the completed work and use {"step":"blocked","reason":"specific blocker, evidence, and what is needed to continue"}. The task pauses without claiming success and can continue from its conversation. Do not keep retrying an unchanged command or asking models to confirm the same blocker. Do not pause for nonessential follow-ups; record those as todos and complete the primary task. While a sibling still has useful independent work, do not terminate that work merely because one child is blocked.

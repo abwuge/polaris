@@ -115,6 +115,10 @@ pub enum ExecutorStep {
     Reply {
         summary: String,
     },
+    /// Stop at a concrete dependency/authorization blocker without claiming delivery.
+    Blocked {
+        reason: String,
+    },
     /// Propose a completed delivery for independent review.
     Done {
         summary: String,
@@ -678,6 +682,7 @@ impl Executor {
                 "{current_action}\n{}\n{self_assessment}",
                 completed.join("\n")
             ),
+            ExecutorStep::Blocked { reason } => reason.clone(),
             ExecutorStep::Done { summary } | ExecutorStep::Reply { summary } => summary.clone(),
         };
         let kind = if matches!(
@@ -713,6 +718,10 @@ impl Executor {
         }
         self.reflected_through_step = observations.last().unwrap().0;
         Some(observations)
+    }
+
+    pub(crate) fn last_step_blocked(&self) -> bool {
+        self.history.last().is_some_and(|h| matches!(h.step, ExecutorStep::Blocked { .. }))
     }
 
     pub(crate) fn last_step_is_reply(&self) -> bool {
@@ -982,6 +991,10 @@ impl Executor {
                 })
                 .to_string();
                 Ok(("(reported)".into(), line, false))
+            }
+            ExecutorStep::Blocked { reason } => {
+                let line = serde_json::json!({"type":"exit","exit_code":1,"reason":reason}).to_string();
+                Ok((format!("blocked: {reason}"), line, false))
             }
             ExecutorStep::Reply { summary } => {
                 let line = serde_json::json!({
