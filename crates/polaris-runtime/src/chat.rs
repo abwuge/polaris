@@ -868,6 +868,17 @@ impl ChatReply {
     pub(crate) fn text(reply: String) -> Self {
         Self { reply, handoffs: Vec::new(), stop_children: Vec::new() }
     }
+    fn valid_for(&self, node: &AgentNode, nodes: &[AgentNode]) -> bool {
+        !self.reply.trim().is_empty() && self.handoffs.iter().all(|handoff| {
+            !handoff.content.trim().is_empty() && !handoff.recipients.is_empty()
+                && handoff.recipients.iter().all(|id| nodes.iter().any(|n| {
+                    n.id == *id && (Some(n.id) == node.parent_id
+                        || n.parent_id == Some(node.id)
+                        || (node.role == AgentRole::QualityGate && n.role == AgentRole::Assistant))
+                }))
+        })
+    }
+
     fn apply_stops(&mut self, mut stop: impl FnMut(AgentId) -> bool) {
         let mut seen = std::collections::HashSet::new();
         for id in self.stop_children.drain(..).filter(|id| seen.insert(*id)) {
@@ -1005,21 +1016,7 @@ pub(crate) async fn finish_chat_response(
     let outcome: std::result::Result<(), String> = match result {
         Ok((mut reply, tokens)) => {
             usage = tokens;
-            if reply.reply.trim().is_empty()
-                || reply.handoffs.iter().any(|h| {
-                    h.content.trim().is_empty()
-                        || h.recipients.is_empty()
-                        || h.recipients.iter().any(|id| {
-                            !nodes.iter().any(|n| {
-                                n.id == *id
-                                    && (Some(n.id) == node.parent_id
-                                        || n.parent_id == Some(role)
-                                        || (node.role == polaris_core::AgentRole::QualityGate
-                                            && n.role == polaris_core::AgentRole::Assistant))
-                            })
-                        })
-                })
-            {
+            if !reply.valid_for(node, nodes) {
                 Err("角色回复或转交对象无效".into())
             } else {
                 reply.apply_stops(stop);
@@ -1042,6 +1039,27 @@ pub(crate) async fn finish_chat_response(
     }
     // Chat failure is visible on the message, without ending the coding task.
     Ok((true, usage))
+}
+
+/// Supervision is a role event, not a synthetic user message or delivery.
+pub(crate) async fn publish_supervision_reply(
+    store: &Store,
+    node: &AgentNode,
+    nodes: &[AgentNode],
+    mut reply: ChatReply,
+    stop: impl FnMut(AgentId) -> bool,
+) -> Result<()> {
+    if !reply.valid_for(node, nodes) {
+        return Err(StoreError::Invalid("监督回复或转交对象无效".into()));
+    }
+    reply.apply_stops(stop);
+    store.role_message(node.task_id, node.id, node.parent_id.into_iter().collect(),
+        ChatKind::Reply, reply.reply, None).await?;
+    for handoff in reply.handoffs {
+        store.role_message(node.task_id, node.id, handoff.recipients, ChatKind::Handoff,
+            handoff.content, None).await?;
+    }
+    Ok(())
 }
 
 async fn validate_user_quote(

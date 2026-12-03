@@ -1603,3 +1603,49 @@ async fn finished_child_can_be_reassigned_with_same_identity_and_previous_work()
     assert!(calls[2].messages[0].content.contains("Prior outcome:"));
     assert!(calls[3].messages.iter().any(|m| m.content.contains("first completed")));
 }
+
+#[tokio::test]
+async fn terminal_child_failure_wakes_parent_while_unaffected_sibling_runs() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        delegate(vec![
+            subtask("failed child", "executor", "write repaired.txt", &check_file("repaired.txt")),
+            subtask("independent sibling", "technical", "write sibling.txt", &check_file("sibling.txt")),
+        ]),
+        edit("repaired.txt", "repaired by parent"),
+        json!({"reply":"Recovered the missing work without restarting the sibling.","handoffs":[]}),
+        done(),
+    ]);
+    let failed = Script::new(vec![done(), done()]);
+    let sibling = Arc::new(RepairingWorker {
+        script: Script::new(vec![edit("sibling.txt", "independent work"), done()]),
+        entered: Notify::new(),
+        resume: Notify::new(),
+    });
+    let (runner, store) = setup(&work, &db, root.clone(), failed, sibling.clone(), Arc::new(Quality)).await;
+    let task = runner.prepare("Write both required files".into()).await.unwrap();
+    let run = tokio::spawn(async move { runner.run_prepared(task).await });
+    tokio::time::timeout(Duration::from_secs(5), sibling.entered.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let messages = store.chat_messages(task).await.unwrap();
+            if messages.iter().any(|m| m.content.contains("Recovered the missing work")) { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("parent must react without a user message or waiting for the sibling");
+    assert!(!run.is_finished());
+    assert_eq!(std::fs::read_to_string(work.path().join("repaired.txt")).unwrap(), "repaired by parent");
+    assert!(!work.path().join("sibling.txt").exists());
+    sibling.resume.notify_one();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap().status, TaskStatus::Succeeded);
+    assert_eq!(std::fs::read_to_string(work.path().join("sibling.txt")).unwrap(), "independent work");
+    {
+        let calls = root.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls[1].messages.iter().any(|m| m.content.contains("supervise_during_delegation")
+            && m.content.contains("failed child") && m.content.contains("退出码")));
+    }
+    assert_eq!(sibling.script.calls.lock().unwrap().len(), 2);
+    assert!(store.chat_messages(task).await.unwrap().iter().all(|m| m.sender != ChatSender::User));
+}

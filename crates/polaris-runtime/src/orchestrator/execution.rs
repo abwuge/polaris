@@ -23,6 +23,10 @@ impl DelegationReservations<'_> {
         self.ids.push(id);
         true
     }
+    fn release(&mut self, id: AgentId) {
+        self.ids.retain(|other| *other != id);
+        self.active.lock().unwrap().remove(&id);
+    }
 }
 impl Drop for DelegationReservations<'_> {
     fn drop(&mut self) {
@@ -32,6 +36,11 @@ impl Drop for DelegationReservations<'_> {
         }
     }
 }
+enum WaitingTrigger {
+    User(ChatMessage),
+    ChildFailed { id: AgentId, title: String, result: String },
+}
+
 fn check_tail(text: &str) -> String {
     let mut start = text.len().saturating_sub(4000);
     while !text.is_char_boundary(start) {
@@ -560,7 +569,8 @@ impl RunContext {
         checks: &mut Vec<String>,
     ) -> Result<String> {
         let mut ready = self.runner.store.chat_ready.subscribe();
-        let delegation = self.delegate(parent, workspace, tasks);
+        let (notice_tx, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        let delegation = self.delegate(parent, workspace, tasks, Some(notice_tx));
         tokio::pin!(delegation);
         loop {
             if self.runner.updating.load(Ordering::SeqCst) {
@@ -588,11 +598,13 @@ impl RunContext {
                     }
                 }
             };
-            let message = tokio::select! {
+            let trigger = tokio::select! {
+                biased;
                 result = &mut delegation => return result,
-                message = pending => message?,
+                message = pending => WaitingTrigger::User(message?),
+                Some(notice) = notices.recv() => notice,
             };
-            let reply = self.work_during_delegation(parent, executor, &message, checks);
+            let reply = self.work_during_delegation(parent, executor, &trigger, checks);
             tokio::pin!(reply);
             tokio::select! {
                 result = &mut delegation => {
@@ -615,7 +627,7 @@ impl RunContext {
         self: &Arc<Self>,
         parent: &AgentNode,
         executor: &mut Executor,
-        message: &ChatMessage,
+        trigger: &WaitingTrigger,
         checks: &mut Vec<String>,
     ) -> Result<()> {
         use crate::executor::{ExecutorStep, WaitingAction};
@@ -634,12 +646,21 @@ impl RunContext {
                 "result": child.result.chars().take(1000).collect::<String>(),
             })
         }).collect();
-        executor.begin_waiting_request(serde_json::json!({
-            "type": "reply_during_delegation",
-            "user_message": { "id": message.id, "content": message.content },
-            "children": statuses,
-            "instruction": "Handle this addressed request using ordinary actions, then send a linked reply. Do not end the parent task while children are running."
-        }));
+        let (context, label) = match trigger {
+            WaitingTrigger::User(message) => (serde_json::json!({
+                "type": "reply_during_delegation",
+                "user_message": { "id": message.id, "content": message.content },
+                "children": statuses,
+                "instruction": "Handle this addressed request using ordinary actions, then send a linked reply. Do not end the parent task while children are running."
+            }), "委派期间处理用户请求"),
+            WaitingTrigger::ChildFailed { id, title, result } => (serde_json::json!({
+                "type": "supervise_during_delegation",
+                "failed_child": {"id":id,"title":title,"result":result},
+                "children": statuses,
+                "instruction": "A direct child failed while siblings are still working. Inspect evidence, repair or reassign only if useful, and preserve independent work. Reply with the supervision decision when done. This event is not a new user request."
+            }), "委派期间处理子任务失败"),
+        };
+        executor.begin_waiting_request(context);
         let conversations = crate::conversations::ConversationAccess {
             store: &self.runner.store, current: self.task,
             dispatch: self.runner.chat_dispatch.as_deref(),
@@ -647,7 +668,7 @@ impl RunContext {
         loop {
             self.check_budget().await?;
             self.check_request_admission()?;
-            self.role_event(parent, &model, RoleStatus::Running, "委派期间处理用户请求".into(), TokenUsage::default()).await?;
+            self.role_event(parent, &model, RoleStatus::Running, label.into(), TokenUsage::default()).await?;
             let decision = self.wait(Some(&stop), async {
                 executor.decide_during_delegation().await.map_err(OrchestratorError::Role)
             }).await;
@@ -659,75 +680,95 @@ impl RunContext {
             self.charge(usage, 1).await?;
             let (action, _) = decision?;
             self.role_event(parent, &model, RoleStatus::Completed, "委派期间执行步骤".into(), usage).await?;
-            let step = match action {
-                WaitingAction::Reply(reply) => {
-                    let active: Vec<_> = self.runner.store.agents(self.task).await?
-                        .into_iter().filter(|node| node.parent_id == Some(parent.id) || Some(node.id) == parent.parent_id)
-                        .collect();
-                    crate::chat::finish_chat_response(
-                        &self.runner.store, message, parent, &active, true,
-                        Ok((reply, TokenUsage::default())),
-                        |id| self.runner.active_roles.stop(id, Some(parent.id)),
-                    ).await?;
-                    return Ok(());
-                }
+            let reply = match action {
+                WaitingAction::Reply(reply) => Some(reply),
                 WaitingAction::Step(ExecutorStep::Done { summary } | ExecutorStep::Reply { summary }) => {
-                    let active: Vec<_> = self.runner.store.agents(self.task).await?
-                        .into_iter().filter(|node| node.parent_id == Some(parent.id) || Some(node.id) == parent.parent_id)
-                        .collect();
-                    crate::chat::finish_chat_response(
-                        &self.runner.store, message, parent, &active, true,
-                        Ok((crate::chat::ChatReply::text(summary), TokenUsage::default())),
-                        |id| self.runner.active_roles.stop(id, Some(parent.id)),
-                    ).await?;
-                    return Ok(());
+                    Some(crate::chat::ChatReply::text(summary))
                 }
-                WaitingAction::Step(step) => step,
+                WaitingAction::Step(step) => {
+                    self.execute_waiting_step(parent, executor, step, checks, &conversations, &stop).await?;
+                    None
+                }
             };
-            let interruptible = matches!(step, ExecutorStep::Run { .. });
-            let action = executor.execute_step(step, None, Some(&conversations));
-            let result = if interruptible {
-                self.wait(Some(&stop), async { Ok(action.await) }).await?
-            } else {
-                action.await
-            };
-            let (line, _) = result.map_err(|error| RoleError::new(error.to_string()))?;
-            let mut telemetry = Telemetry::new(self.task, EventSeq::ZERO);
-            for event in telemetry.ingest_line(&line)?.events {
-                self.emit(parent.id, event.kind, event.executor_intent).await?;
-            }
-            if self.memory_enabled().await {
-                if let Some((text, truncated)) = executor.latest_evidence() {
-                    let evidence = self.runner.store.memory_evidence_bounded(
-                        self.task, "tool_observation", &text, truncated,
-                    ).await?;
-                    executor.set_latest_evidence_id(evidence.id);
+            if let Some(reply) = reply {
+                let active: Vec<_> = self.runner.store.agents(self.task).await?
+                    .into_iter().filter(|node| node.parent_id == Some(parent.id) || Some(node.id) == parent.parent_id)
+                    .collect();
+                match trigger {
+                    WaitingTrigger::User(message) => {
+                        crate::chat::finish_chat_response(
+                            &self.runner.store, message, parent, &active, true,
+                            Ok((reply, TokenUsage::default())),
+                            |id| self.runner.active_roles.stop(id, Some(parent.id)),
+                        ).await?;
+                    }
+                    WaitingTrigger::ChildFailed { .. } => {
+                        crate::chat::publish_supervision_reply(
+                            &self.runner.store, parent, &active, reply,
+                            |id| self.runner.active_roles.stop(id, Some(parent.id)),
+                        ).await?;
+                    }
                 }
-            }
-            if let Some((kind, text)) = executor.latest_chat() {
-                self.runner.store.role_message(
-                    self.task, parent.id, parent.parent_id.into_iter().collect(), kind, text, None,
-                ).await?;
-            }
-            if let Some((tasks, integration_checks)) = executor.delegation() {
-                let tasks = tasks.to_vec();
-                for check in integration_checks {
-                    if !checks.contains(check) { checks.push(check.clone()); }
-                }
-                executor.track_workspace().await?;
-                let step = executor.begin_delegation();
-                // The outer batch remains live. A genuinely independent new
-                // batch may run without discarding its parent executor.
-                let result = self.delegate(parent, &executor.workspace(), tasks).await?;
-                executor.finish_delegation(step, result);
+                return Ok(());
             }
         }
+    }
+
+    async fn execute_waiting_step(
+        self: &Arc<Self>,
+        parent: &AgentNode,
+        executor: &mut Executor,
+        step: crate::executor::ExecutorStep,
+        checks: &mut Vec<String>,
+        conversations: &crate::conversations::ConversationAccess<'_>,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        use crate::executor::ExecutorStep;
+        let interruptible = matches!(step, ExecutorStep::Run { .. });
+        let action = executor.execute_step(step, None, Some(conversations));
+        let result = if interruptible {
+            self.wait(Some(stop), async { Ok(action.await) }).await?
+        } else {
+            action.await
+        };
+        let (line, _) = result.map_err(|error| RoleError::new(error.to_string()))?;
+        let mut telemetry = Telemetry::new(self.task, EventSeq::ZERO);
+        for event in telemetry.ingest_line(&line)?.events {
+            self.emit(parent.id, event.kind, event.executor_intent).await?;
+        }
+        if self.memory_enabled().await {
+            if let Some((text, truncated)) = executor.latest_evidence() {
+                let evidence = self.runner.store.memory_evidence_bounded(
+                    self.task, "tool_observation", &text, truncated,
+                ).await?;
+                executor.set_latest_evidence_id(evidence.id);
+            }
+        }
+        if let Some((kind, text)) = executor.latest_chat() {
+            self.runner.store.role_message(
+                self.task, parent.id, parent.parent_id.into_iter().collect(), kind, text, None,
+            ).await?;
+        }
+        if let Some((tasks, integration_checks)) = executor.delegation() {
+            let tasks = tasks.to_vec();
+            for check in integration_checks {
+                if !checks.contains(check) { checks.push(check.clone()); }
+            }
+            executor.track_workspace().await?;
+            let step = executor.begin_delegation();
+            // The outer batch remains live. A genuinely independent new
+            // batch may run without discarding its parent executor.
+            let result = self.delegate(parent, &executor.workspace(), tasks, None).await?;
+            executor.finish_delegation(step, result);
+        }
+        Ok(())
     }
     async fn delegate(
         self: &Arc<Self>,
         parent: &AgentNode,
         workspace: &std::path::Path,
         tasks: Vec<DelegatedTask>,
+        notices: Option<tokio::sync::mpsc::UnboundedSender<WaitingTrigger>>,
     ) -> Result<String> {
         let stop = self.runner.active_roles.token(parent.id).expect("delegating role is active");
         let source = Snapshot::capture_async(workspace.to_owned()).await?;
@@ -823,14 +864,38 @@ impl RunContext {
         // Keep each checkout until all workers are quiescent, then integrate serially.
         let mut finished = Vec::new();
         while let Some(child) = children.join_next().await {
-            finished.push(child.map_err(|error| RoleError::new(format!("child execution failed: {error}")))?);
+            let (mut node, mut checkout, result) = child.map_err(|error| RoleError::new(format!("child execution failed: {error}")))?;
+            // Only an unexpected terminal failure wakes the parent. Routine
+            // progress and successful children do not spend another model call.
+            if matches!(&result, Err(error) if !matches!(error,
+                OrchestratorError::Cancelled | OrchestratorError::PausedForUpdate | OrchestratorError::BudgetExhausted))
+            {
+                let reason = result.unwrap_err();
+                node.status = self.runner.store.agent(self.task, node.id).await?.status;
+                node.result = format!("子任务未交付：{}\n{}",
+                    crate::memory::scrub(&reason.to_string()), checkout.recover_async().await).trim().to_owned();
+                self.save_node(&node).await?;
+                observations.push(format!("{} [{}]: {}", node.title, node.id, node.result));
+                reservations.release(node.id);
+                if !children.is_empty() && !self.runner.updating.load(Ordering::SeqCst) {
+                    if let Some(notices) = &notices {
+                        let _ = notices.send(WaitingTrigger::ChildFailed {
+                            id: node.id, title: node.title, result: node.result.chars().take(4000).collect(),
+                        });
+                    }
+                }
+            } else {
+                finished.push((node, checkout, result));
+            }
         }
         for (mut node, mut checkout, result) in finished {
+            let mut merge_failed = false;
             let result = match result {
                 Ok(summary) if !stop.is_cancelled() && !self.runner.cancel.load(Ordering::SeqCst) => {
                     match checkout.integrate_async(workspace.to_owned()).await {
                         Ok(()) => format!("{summary}\n子任务已合并"),
                         Err(error) => {
+                            merge_failed = true;
                             let recovery = checkout.recover_async().await;
                             format!("{summary}\n未合并：{error}\n{recovery}")
                         }
@@ -843,7 +908,9 @@ impl RunContext {
                     checkout.recover_async().await,
                 ),
             };
-            node.status = self.runner.store.agent(self.task, node.id).await?.status;
+            node.status = if merge_failed { AgentStatus::Failed } else {
+                self.runner.store.agent(self.task, node.id).await?.status
+            };
             node.result = result.trim().to_owned();
             self.save_node(&node).await?;
             observations.push(format!("{} [{}]: {}", node.title, node.id, node.result));
