@@ -507,8 +507,7 @@ fn encode(
         out.extend(
             model
                 .embed(batch, Some(4))
-                .map_err(|e| e.to_string())?
-                .into_iter(),
+                .map_err(|e| e.to_string())?,
         );
     }
     Ok(out)
