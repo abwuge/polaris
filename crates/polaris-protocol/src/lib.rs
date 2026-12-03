@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.30";
+pub const PROTOCOL_VERSION: &str = "0.31";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +83,11 @@ pub enum Command {
         #[ts(optional)]
         images: Option<Vec<polaris_core::ImageAttachment>>,
     },
+
+    ListProjectTodos { workspace: String },
+    CreateProjectTodo { todo: polaris_core::ProjectTodo },
+    UpdateProjectTodo { id: Uuid, title: String, description: String, closed: bool },
+    StartProjectTodo { id: Uuid, request_id: Uuid },
 
     // ---- Subscription ----
     SubscribeTask {
@@ -291,6 +296,8 @@ pub enum ServerEvent {
     PluginWeb {
         source: String,
     },
+    ProjectTodos { todos: Vec<polaris_core::ProjectTodo> },
+    ProjectTodoSaved { todo: polaris_core::ProjectTodo },
     TaskList {
         tasks: Vec<TaskRow>,
     },

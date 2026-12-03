@@ -207,6 +207,44 @@ pub async fn handle_text_connection(
             Command::Ping => {
                 let _ = out_tx.send((Some(correlation), ServerEvent::Pong));
             }
+            Command::ListProjectTodos { workspace } => {
+                match state.store.project_todos(&workspace).await {
+                    Ok(todos) => { let _ = out_tx.send((Some(correlation), ServerEvent::ProjectTodos { todos })); }
+                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                }
+            }
+            Command::CreateProjectTodo { todo } => {
+                match state.store.create_project_todo(todo).await {
+                    Ok(todo) => { let _ = out_tx.send((Some(correlation), ServerEvent::ProjectTodoSaved { todo })); }
+                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                }
+            }
+            Command::UpdateProjectTodo { id, title, description, closed } => {
+                match state.store.update_project_todo(id, title, description, closed).await {
+                    Ok(todo) => { let _ = out_tx.send((Some(correlation), ServerEvent::ProjectTodoSaved { todo })); }
+                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                }
+            }
+            Command::StartProjectTodo { id, request_id } => {
+                let result = async {
+                    let signature = format!("start-project-todo:{id}");
+                    if let Some(task) = state.store.submitted_task(TaskId(request_id), &signature).await? {
+                        return Ok(task);
+                    }
+                    let todo = state.store.project_todo(id).await?;
+                    anyhow::ensure!(!todo.closed, "请先重新打开待办");
+                    let goal = if todo.description.is_empty() { todo.title } else { format!("{}\n\n{}", todo.title, todo.description) };
+                    start_task(&state, (TaskId(request_id), &signature), goal, DefinitionOfDone::default(), todo.workspace.into(), true, InitialImages::Pasted(&[]), None).await
+                }.await;
+                match result {
+                    Ok(task_id) => {
+                        let _ = out_tx.send((Some(correlation), ServerEvent::TaskStarted { task_id }));
+                        state.broadcast_global(ServerEvent::TasksChanged);
+                    }
+                    Err(error) if error.is::<Cutover>() => break,
+                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                }
+            }
             Command::ListTasks => match build_task_list(&state.store).await {
                 Ok(tasks) => {
                     let _ = out_tx.send((Some(correlation), ServerEvent::TaskList { tasks }));
@@ -1492,6 +1530,68 @@ mod memory_protocol_tests {
             if frame.correlation == Some(seq) {
                 return frame.payload;
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn project_todo_protocol_keeps_source_after_reopen_without_starting_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap().display().to_string();
+        let db = dir.path().join("store.db");
+        let store = Store::open(&db).await.unwrap();
+        let task_id = store.queue_task("Source".into(), Default::default(), &workspace, false).await.unwrap();
+        let message_id = Uuid::new_v4();
+        store.send_user_message(task_id, message_id, "Record this follow-up".into(), vec![], false, None).await.unwrap();
+        drop(store);
+        let todo = ProjectTodo { id: Uuid::new_v4(), workspace: workspace.clone(), title: "Follow-up".into(), description: "Verify later".into(), source: Some(TodoSource { task_id, message_id: Some(message_id) }), closed: false };
+        for create in [true, false] {
+            let store = Arc::new(Store::open(&db).await.unwrap());
+            let state = AppState {
+                models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![])),
+                memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
+                store: store.clone(), plugins: None, login: Default::default(), pool: Default::default(),
+                global_tx: broadcast::channel(16).0, token: "token".into(),
+                server_id: Uuid::new_v4(), server_version: "test".into(),
+            };
+            if !create {
+                *state.pool.maintenance.admission().await = Phase::Draining;
+            }
+            let (tx, receiver) = mpsc::unbounded_channel();
+            let (out, mut rx) = mpsc::unbounded_channel();
+            let connection = tokio::spawn(handle_text_connection(receiver, out, state, "todo-test"));
+            assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
+                token: "token".into(), client_id: Uuid::new_v4(),
+                client_kind: polaris_protocol::ClientKind::Web, protocol_version: PROTOCOL_VERSION.into(),
+            }).await, ServerEvent::HelloAccepted { .. }));
+            if create {
+                for seq in [2, 3] {
+                    assert!(matches!(roundtrip(&tx, &mut rx, seq, Command::CreateProjectTodo { todo: todo.clone() }).await,
+                        ServerEvent::ProjectTodoSaved { todo: saved } if saved == todo));
+                }
+            }
+            assert!(matches!(roundtrip(&tx, &mut rx, 4, Command::ListProjectTodos { workspace: workspace.clone() }).await,
+                ServerEvent::ProjectTodos { todos } if todos == vec![todo.clone()]));
+            assert!(matches!(roundtrip(&tx, &mut rx, 5, Command::GetTaskSnapshot { task_id }).await,
+                ServerEvent::TaskSnapshot { messages, .. } if messages.iter().any(|message| message.id == message_id)));
+            assert_eq!(store.list_tasks().await.unwrap().len(), 1);
+            assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Pending);
+            if !create {
+                let request_id = Uuid::new_v4();
+                let command = Command::StartProjectTodo { id: todo.id, request_id };
+                let ServerEvent::TaskStarted { task_id: started } =
+                    roundtrip(&tx, &mut rx, 6, command.clone()).await
+                else {
+                    panic!("explicit start did not create a task");
+                };
+                assert_ne!(started, task_id);
+                assert!(matches!(roundtrip(&tx, &mut rx, 7, command).await,
+                    ServerEvent::TaskStarted { task_id } if task_id == started));
+                assert_eq!(store.get_task(started).await.unwrap().0.status, TaskStatus::Pending);
+                assert_eq!(store.list_tasks().await.unwrap().len(), 2);
+                assert_eq!(store.project_todo(todo.id).await.unwrap(), todo);
+            }
+            drop(tx);
+            connection.await.unwrap();
         }
     }
 

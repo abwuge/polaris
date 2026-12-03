@@ -64,6 +64,19 @@
     onretry: () => Promise<void>;
   } = $props();
 
+  $effect(() => {
+    const id = session.sourceMessage;
+    if (!id || !messages.some((message) => message.id === id)) return;
+    void tick().then(() => {
+      if (session.sourceMessage !== id) return;
+      const target = document.getElementById(`chat-message-${id}`);
+      if (!target) return;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "center" });
+      session.sourceMessage = null;
+    });
+  });
+
   const agentNode = $derived<AgentNode | null>(
     role ? (session.agents.find((n) => n.id === role) ?? null) : null,
   );
@@ -427,6 +440,8 @@
           message.sender.type === "role" ? roleType(message.sender.role) : "user"}
         <article
           class="msg"
+          id={`chat-message-${message.id}`}
+          tabindex="-1"
           class:from-user={isUser}
           class:is-tool={message.kind === "tool"}
           class:is-handoff={message.kind === "handoff"}

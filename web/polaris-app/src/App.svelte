@@ -25,6 +25,7 @@
   import type { TaskRow } from "./lib/protocol/generated";
   import { Theme, type ThemeMode } from "./lib/theme.svelte";
   import { taskStatusLabel } from "./lib/i18n";
+  import ProjectTodos from "./components/ProjectTodos.svelte";
   import TaskView from "./components/TaskView.svelte";
   import SettingsView from "./components/SettingsView.svelte";
   import MemoryPanel from "./MemoryPanel.svelte";
@@ -234,11 +235,11 @@
     mobileNavOpen = false;
   }
 
-  function selectTask(id: string): void {
+  function selectTask(id: string, message: string | null = null): void {
     recordConversationRoute(id);
     if (session.connected) {
       pendingConversation = null;
-      session.openTask(id);
+      session.openTask(id, message);
     } else {
       pendingConversation = conversationId(id);
     }
@@ -327,6 +328,7 @@
             <span class="nav-badge">{runningCount}</span>
           {/if}
         </button>
+        <button class:active={session.view === "todos"} onclick={() => { session.view = "todos"; mobileNavOpen = false; }}>待办</button>
         <button class:active={session.view === "memory"} onclick={openMemory}>
           <BrainCircuit size={14} />
           <span>记忆</span>
@@ -477,6 +479,8 @@
 
     {#if session.view === "settings"}
       <SettingsView {session} {theme} />
+    {:else if session.view === "todos"}
+      <ProjectTodos {session} onOpen={selectTask} />
     {:else if session.view === "memory"}
       <MemoryPanel
         snapshot={session.memory}

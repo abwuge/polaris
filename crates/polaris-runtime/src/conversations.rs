@@ -31,6 +31,13 @@ pub enum ConversationAction {
         #[serde(default)]
         include_activity: bool,
     },
+    RecordTodo {
+        id: uuid::Uuid,
+        title: String,
+        description: String,
+        #[serde(default)]
+        message_id: Option<uuid::Uuid>,
+    },
     Send {
         task_id: TaskId,
         recipient: Option<AgentId>,
@@ -62,6 +69,17 @@ impl ConversationAccess<'_> {
                 self.store
                     .read_conversation(*task_id, *cursor, *include_activity)
                     .await
+            }
+            ConversationAction::RecordTodo { id, title, description, message_id } => {
+                let (_, workspace) = self.store.get_task(self.current).await?;
+                let todo = self.store.create_project_todo(polaris_core::ProjectTodo {
+                    id: *id, workspace,
+                    title: self.store.memory_scrub(title).await,
+                    description: self.store.memory_scrub(description).await,
+                    source: Some(polaris_core::TodoSource { task_id: self.current, message_id: *message_id }),
+                    closed: false,
+                }).await?;
+                Ok(json!({"status": "recorded", "todo": todo}))
             }
             ConversationAction::Send {
                 task_id,

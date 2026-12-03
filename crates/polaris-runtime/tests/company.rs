@@ -1395,3 +1395,24 @@ async fn assistant_handles_messages_received_during_a_command_in_its_execution()
         .iter()
         .any(|entry| entry.content.contains("Continue with the verified inputs")));
 }
+
+#[tokio::test]
+async fn recording_nonblocking_todo_keeps_running_and_does_not_waive_checks() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let todo = serde_json::json!({
+        "step": "conversation", "action": "record_todo",
+        "id": uuid::Uuid::new_v4(), "title": "Optional follow-up",
+        "description": "Handle after delivery", "message_id": null,
+        "intent": "Record a non-blocking improvement"
+    });
+    let root = Script::new(vec![todo, edit("result.txt", "done"), done(), done()]);
+    let (runner, store) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), Arc::new(Quality)).await;
+    let report = runner.run("write done".into(), dod(&[&check_file("required.txt")])).await.unwrap();
+    assert_ne!(report.status, TaskStatus::Succeeded);
+    assert_eq!(std::fs::read_to_string(work.path().join("result.txt")).unwrap(), "done");
+    let items = store.project_todos(work.path().to_str().unwrap()).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].source.as_ref().unwrap().task_id, report.task_id);
+    assert_eq!(store.list_tasks().await.unwrap().len(), 1);
+}

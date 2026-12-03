@@ -112,6 +112,7 @@ impl Store {
         store.initialize_chat_schema().await?;
         store.initialize_settings_schema().await?;
         store.initialize_memory_schema().await?;
+        store.initialize_todo_schema().await?;
         Ok(store)
     }
 

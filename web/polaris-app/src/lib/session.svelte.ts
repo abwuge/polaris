@@ -20,7 +20,7 @@ import type {
   TaskRow,
 } from "./protocol/generated";
 
-type WorkCommand = Extract<Command, { type: "start_task" | "retry_task" | "resume_task" | "send_message" }>;
+type WorkCommand = Extract<Command, { type: "start_task" | "start_project_todo" | "retry_task" | "resume_task" | "send_message" }>;
 type UnconfirmedWork = {
   command: WorkCommand;
   resolve: (event: ServerEvent) => void;
@@ -39,7 +39,7 @@ function catalogKey(provider: ProviderListItem): string {
   return JSON.stringify([protocol, endpoint, provider.has_key]);
 }
 
-export type View = "tasks" | "memory" | "settings";
+export type View = "tasks" | "todos" | "memory" | "settings";
 export type SettingsTab =
   | "models"
   | "execution"
@@ -67,6 +67,7 @@ export class Session {
   settingsError = $state("");
   tasks = $state<TaskRow[]>([]);
   selected = $state<string | null>(null);
+  sourceMessage = $state<string | null>(null);
   status = $state("");
   goal = $state("");
   taskTitle = $state<string | null>(null);
@@ -248,7 +249,7 @@ export class Session {
   }
 
   async request(command: Command): Promise<ServerEvent> {
-    if (command.type === "start_task" || command.type === "retry_task" || command.type === "resume_task" || command.type === "send_message") {
+    if (command.type === "start_task" || command.type === "start_project_todo" || command.type === "retry_task" || command.type === "resume_task" || command.type === "send_message") {
       if (!this.client && !this.#resuming) throw new Error("请先连接 Polaris");
       return new Promise((resolve, reject) => {
         const work = { command, resolve, reject };
@@ -342,8 +343,9 @@ export class Session {
     this.clearTask();
     this.view = "tasks";
   }
-  openTask(id: string): void {
+  openTask(id: string, message: string | null = null): void {
     this.view = "tasks";
+    this.sourceMessage = message;
     if (this.selected === id) return;
     if (this.selected)
       this.send({ type: "unsubscribe_task", task_id: this.selected });

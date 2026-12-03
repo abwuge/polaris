@@ -88,6 +88,10 @@
         (message.reply_to !== null || message.id === deliveredMessage?.id));
   }
 
+  $effect(() => {
+    if (session.sourceMessage) activeChannel = "all";
+  });
+
   const chatSession = $derived(selectedAgent ? session.forMemberChat() : session);
 
   const groupMessages = $derived.by(() => {

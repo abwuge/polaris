@@ -665,6 +665,7 @@ impl Executor {
             }
             ExecutorStep::Conversation { action, .. } => match action {
                 ConversationAction::Search { .. } => "搜索对话".into(),
+                ConversationAction::RecordTodo { .. } => format!("登记待办\n{}", h.observation),
                 ConversationAction::Read { task_id, .. } => format!("读取对话 {task_id}"),
                 ConversationAction::Send { task_id, .. } => format!("向对话 {task_id} 投递消息"),
             },
