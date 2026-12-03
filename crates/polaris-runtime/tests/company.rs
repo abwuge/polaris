@@ -1766,3 +1766,27 @@ async fn successful_checks_are_invalidated_after_a_real_edit() {
     let marker=std::fs::read_to_string(work.path().join(".git/check-counter")).unwrap();
     assert_eq!(marker.matches('x').count(),2,"a changed workspace must not reuse an earlier passing check");
 }
+
+#[tokio::test]
+async fn stopping_parent_preserves_unmerged_worker_changes_and_recovery_path() {
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    let root=Script::new(vec![delegate(vec![subtask("partial work","executor","write partial.txt",SUCCESS_COMMAND)])]);
+    let worker=Arc::new(RepairingWorker {
+        script:Script::new(vec![edit("partial.txt","valuable unmerged work"),done()]),
+        entered:Notify::new(),resume:Notify::new(),
+    });
+    let (runner,store)=setup(&work,&db,root,worker.clone(),Script::new(vec![]),Arc::new(Quality)).await;
+    let task=runner.prepare("Write partial work".into()).await.unwrap();
+    let cancel=runner.cancel_handle();
+    let run=tokio::spawn(async move {runner.run_prepared(task).await});
+    tokio::time::timeout(Duration::from_secs(5),worker.entered.notified()).await.unwrap();
+    cancel.cancel();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap().status,TaskStatus::Aborted);
+    let child=store.agents(task).await.unwrap().into_iter().find(|n|n.role==AgentRole::Executor).unwrap();
+    assert_eq!(child.status,AgentStatus::Cancelled);
+    let recovery=std::path::Path::new(child.result.split_once("工作副本：").unwrap().1.trim());
+    assert_eq!(std::fs::read_to_string(recovery.join("partial.txt")).unwrap(),"valuable unmerged work");
+    assert!(!work.path().join("partial.txt").exists());
+    std::fs::remove_dir_all(recovery).unwrap();
+}

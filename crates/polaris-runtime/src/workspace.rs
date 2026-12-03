@@ -220,6 +220,13 @@ impl ChildWorkspace {
         &self.path
     }
 
+    /// Once the worker's recovery path has been durably published, dropping
+    /// its future must not delete unmerged work. Normal merge/recovery still
+    /// removes the copy explicitly when it is no longer needed.
+    pub(crate) fn retain_if_interrupted(&mut self) {
+        self.retained = true;
+    }
+
     pub(crate) async fn integrate_async(&mut self, parent: PathBuf) -> io::Result<()> {
         let path = self.path.clone();
         let baseline = self.baseline.clone();

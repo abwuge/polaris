@@ -61,6 +61,7 @@ impl RunContext {
             let previous_node = node.clone();
             node.status = AgentStatus::Running;
             self.save_node(&node).await?;
+            let recovery_path = workspace.display().to_string();
             let result = self.node_inner(&mut node, workspace, &role.stop).await;
             let cancelled = {
                 let mut roles = role.roles.0.lock().unwrap();
@@ -73,8 +74,15 @@ impl RunContext {
                     node = previous_node;
                 }
                 Ok(summary) => {
-                    node.status = AgentStatus::Succeeded;
-                    node.result = summary.clone();
+                    // A child has proposed a valid result, but has not yet
+                    // delivered to the parent until its checkout merges.
+                    if node.parent_id.is_some() {
+                        node.status = AgentStatus::Waiting;
+                        node.result = format!("{summary}\n待合并；工作副本：{recovery_path}");
+                    } else {
+                        node.status = AgentStatus::Succeeded;
+                        node.result = summary.clone();
+                    }
                 }
                 Err(OrchestratorError::PausedForUpdate) if node.id == self.root => {
                     node.status = AgentStatus::Pending;
@@ -88,6 +96,9 @@ impl RunContext {
                 Err(e) => {
                     node.status = AgentStatus::Failed;
                     node.result = crate::memory::scrub(&e.to_string());
+                    if node.parent_id.is_some() {
+                        node.result.push_str(&format!("\n工作副本：{recovery_path}"));
+                    }
                 }
             }
             self.save_node(&node).await?;
@@ -901,7 +912,7 @@ impl RunContext {
                     recent, task.instruction,
                 )
             } else { task.instruction };
-            let checkout =
+            let mut checkout =
                 ChildWorkspace::create_async(workspace.to_owned(), source.clone()).await?;
             let node = AgentNode {
                 id,
@@ -913,9 +924,10 @@ impl RunContext {
                 instruction,
                 verification: Some(task.dod),
                 status: AgentStatus::Pending,
-                result: String::new(),
+                result: format!("工作副本：{}", checkout.path().display()),
             };
             self.save_node(&node).await?;
+            checkout.retain_if_interrupted();
             if previous.is_some() {
                 self.runner.store.restore_role_deliveries(self.task, node.id).await?;
             }
@@ -965,11 +977,16 @@ impl RunContext {
             }
         }
         for (mut node, mut checkout, result) in finished {
+            let mut merged = false;
             let mut merge_failed = false;
+            let worker_succeeded = result.is_ok();
             let result = match result {
                 Ok(summary) if !stop.is_cancelled() && !self.runner.cancel.load(Ordering::SeqCst) => {
                     match checkout.integrate_async(workspace.to_owned()).await {
-                        Ok(()) => format!("{summary}\n子任务已合并"),
+                        Ok(()) => {
+                            merged = true;
+                            format!("{summary}\n子任务已合并")
+                        },
                         Err(error) => {
                             merge_failed = true;
                             let recovery = checkout.recover_async().await;
@@ -984,9 +1001,10 @@ impl RunContext {
                     checkout.recover_async().await,
                 ),
             };
-            node.status = if merge_failed { AgentStatus::Failed } else {
-                self.runner.store.agent(self.task, node.id).await?.status
-            };
+            node.status = if merged { AgentStatus::Succeeded }
+                else if merge_failed { AgentStatus::Failed }
+                else if worker_succeeded { AgentStatus::Cancelled }
+                else { self.runner.store.agent(self.task, node.id).await?.status };
             node.result = result.trim().to_owned();
             self.save_node(&node).await?;
             observations.push(format!("{} [{}]: {}", node.title, node.id, node.result));
