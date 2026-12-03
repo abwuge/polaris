@@ -495,10 +495,14 @@ impl MemoryService {
                 .then_with(|| a.0.id.cmp(&b.0.id))
         });
         for (r, score, reason) in candidates {
-            if score < 0.1 || usage.packet.items.len() >= settings.max_items.min(32) as usize {
+            // Direct corrections already passed their own relevance check. Do not
+            // apply the generic score floor again: short corrections have little
+            // overlap with long task prompts even when their terms are relevant.
+            let weak = score < 0.1 && !correction_allowed(&r.id);
+            if weak || usage.packet.items.len() >= settings.max_items.min(32) as usize {
                 usage.excluded.push(MemoryExclusion {
                     memory_id: r.id,
-                    reason: if score < 0.1 { "相关性不足" } else { "召回条数上限" }.into(),
+                    reason: if weak { "相关性不足" } else { "召回条数上限" }.into(),
                 });
                 continue;
             }

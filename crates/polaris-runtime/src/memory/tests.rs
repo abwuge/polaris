@@ -510,6 +510,55 @@ async fn standing_project_correction_reaches_only_authorized_later_requests() {
 }
 
 #[tokio::test]
+async fn natural_project_correction_wins_single_recall_slot_with_original_source() {
+    let (tmp, service, _) = setup().await;
+    let workspace = tmp.path().to_str().unwrap();
+    let origin = service.store.queue_task("交付反馈".into(), Default::default(), workspace, true).await.unwrap();
+    let root = service.store.agents(origin).await.unwrap().remove(0);
+    let correction = "这不是交付。以后安装完都要平滑重启，再确认新版本已经运行。";
+    let source = Uuid::new_v4();
+    for (id, content, private) in [
+        (source, correction, false),
+        (Uuid::new_v4(), "这次先打包，不用重启。", false),
+        (Uuid::new_v4(), "以后都必须平滑重启，私聊测试青玉。", true),
+        (Uuid::new_v4(), "示例原话：‘以后必须平滑重启，引用测试绿松石。’", false),
+    ] {
+        service.store.submit_user_message(crate::chat::UserMessage {
+            task: origin, id, content: content.into(), recipients: vec![root.id],
+            broadcast: false, confirmation: None, private, quote: None, images: vec![],
+        }).await.unwrap();
+    }
+    let direct = service.store.memory_record(&format!("chat-correction:{source}")).await.unwrap();
+    assert_eq!(direct.content, correction);
+    assert_eq!(direct.source_ids, [source.to_string()]);
+    assert_eq!(service.store.memory_records(Some(workspace)).await.unwrap().len(), 1);
+    let evidence = service.store.memory_evidence(origin, "agent_statement", "rust memory recall").await.unwrap();
+    let mut competitor = record(workspace, evidence.id);
+    competitor.content = "rust memory recall 平滑重启 交付验收".into();
+    let competitor_id = competitor.id.clone();
+    service.store.memory_commit(competitor, 0, "user", "fixture").await.unwrap();
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.memory.max_items = 1;
+    service.store.save_app_settings(&settings).await.unwrap();
+    let foreign = tempfile::tempdir().unwrap();
+    for (path, relevant, expected) in [(workspace, true, true), (workspace, false, false),
+        (foreign.path().to_str().unwrap(), true, false)] {
+        let target = task(&service, path).await;
+        let capture = Arc::new(Capture(Mutex::new(vec![])));
+        let mut input = request();
+        let unrelated = (0..85).map(|n| format!(" term{n}")).collect::<String>();
+        input.messages[0].content = if relevant { format!("平滑重启 {unrelated}") } else { unrelated };
+        service.client(capture.clone(), target, AgentRole::Assistant).complete(input).await.unwrap();
+        let wire = serde_json::to_string(&capture.0.lock().unwrap()[0].response_input()).unwrap();
+        assert_eq!(wire.contains(&source.to_string()), expected, "{wire}");
+        if expected {
+            assert!(wire.contains(correction));
+            assert!(!wire.contains(&competitor_id));
+        }
+    }
+}
+
+#[tokio::test]
 async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     let (tmp, service, task) = setup().await;
     let mut settings = service.store.load_app_settings().await.unwrap();

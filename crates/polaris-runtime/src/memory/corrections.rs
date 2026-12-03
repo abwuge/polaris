@@ -13,18 +13,35 @@ const PROJECT_HEADER: &str = "Project correction:";
 const PRIVATE_HEADER: &str = "Remember privately for this project:";
 
 fn standing_chat_body(content: &str, private: bool) -> Option<&str> {
-    let body = if private {
-        content.strip_prefix(PRIVATE_HEADER).or_else(|| content.strip_prefix("请私下记住本项目规则："))?
-    } else if let Some(body) = content.strip_prefix("项目纠正：") {
-        body
+    let content = content.trim();
+    let marked = if private {
+        content.strip_prefix(PRIVATE_HEADER).or_else(|| content.strip_prefix("请私下记住本项目规则："))
     } else {
-        let (header, body) = content.split_at_checked(PROJECT_HEADER.len())?;
-        header
-            .eq_ignore_ascii_case(PROJECT_HEADER)
-            .then_some(body)?
+        content.strip_prefix("项目纠正：").or_else(|| {
+            let (header, body) = content.split_at_checked(PROJECT_HEADER.len())?;
+            header.eq_ignore_ascii_case(PROJECT_HEADER).then_some(body)
+        })
     };
-    let body = body.trim();
-    (!body.is_empty()).then_some(body)
+    if let Some(body) = marked {
+        let body = body.trim();
+        return (!body.is_empty()).then_some(body);
+    }
+    // Do not infer consent to reuse private messages from a future-tense request.
+    if private || content.chars().count() > 1000 || content.contains("```") {
+        return None;
+    }
+    // Match a standing directive, not a mere mention of future work or a
+    // quotation. Keep the complete user statement as the record's source.
+    content.split(['。', '！', '？', '!', '?', '\n']).any(|clause| {
+        let clause = clause.trim().trim_start_matches("请").trim_start_matches("记住：").trim();
+        let lower = clause.to_ascii_lowercase();
+        let zh_future = ["以后", "今后", "往后", "从现在起", "每次", "每回"];
+        let en_future = ["from now on", "going forward", "in future", "in the future", "every time"];
+        (zh_future.iter().any(|marker| clause.starts_with(marker))
+            && ["要", "必须", "不要", "别", "都得", "都先", "默认", "一律"].iter().any(|word| clause.contains(word)))
+            || (en_future.iter().any(|marker| lower.starts_with(marker))
+                && ["always ", "never ", "must ", "do not ", "don't ", "make sure "].iter().any(|word| lower.contains(word)))
+    }).then_some(content)
 }
 
 // Keep the authorization scope with the source, independently of record edits
