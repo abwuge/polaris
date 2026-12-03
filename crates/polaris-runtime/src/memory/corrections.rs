@@ -64,30 +64,6 @@ struct CorrectionEvidence {
 }
 
 impl Store {
-    /// Reprocess one explicitly selected stored public user message. This is
-    /// not a scan: no other message is reconsidered and no existing record is revived.
-    pub async fn recover_public_chat_correction(&self, id: Uuid, workspace: &str) -> Result<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT m.body, t.workspace FROM chat_messages m JOIN tasks t ON t.id=m.task_id WHERE m.id=?",
-        ).bind(id.to_string()).fetch_optional(&mut *tx).await?;
-        let Some((body, original_workspace)) = row else { return Ok(false) };
-        let message: ChatMessage = serde_json::from_str(&body)?;
-        if message.id != id || message.private || message.sender != ChatSender::User
-            || message.kind != ChatKind::Message || scope(workspace) != scope(&original_workspace)
-        {
-            return Ok(false);
-        }
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE id=?)")
-            .bind(id.to_string()).fetch_one(&mut *tx).await?;
-        if exists { return Ok(false) }
-        self.ingest_chat_correction(&mut tx, &message).await?;
-        let saved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE id=? AND kind=?)")
-            .bind(id.to_string()).bind(PROJECT_KIND).fetch_one(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(saved)
-    }
-
     pub(crate) async fn ingest_chat_correction(
         &self,
         tx: &mut Transaction<'_, Sqlite>,

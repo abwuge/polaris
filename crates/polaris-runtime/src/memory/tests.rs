@@ -555,40 +555,30 @@ async fn natural_project_correction_wins_single_recall_slot_with_original_source
 }
 
 #[tokio::test]
-async fn historical_user_correction_is_recovered_and_reaches_next_project_request() {
+async fn repeated_user_correction_reaches_next_project_request() {
     let (tmp, service, _) = setup().await;
     let workspace = tmp.path().to_str().unwrap();
-    let origin = service.store.queue_task("本机更新".into(), workspace, true).await.unwrap();
-    let source = Uuid::parse_str("c06f3e45-0046-4121-a58f-175d1ccff388").unwrap();
-    let raw = "我去你妈的，每条对话最后都你妈说不重启，我他妈每条对话都纠正你重启，你他妈记忆呢？";
-    let message = ChatMessage {
-        id: source, seq: 0, task_id: origin, timestamp: chrono::Utc::now(),
-        sender: ChatSender::User, recipients: vec![], kind: ChatKind::Message,
-        content: raw.into(), reply_to: None, quote: None, images: vec![],
-        private: false, deliveries: vec![],
-    };
-    // Emulate the previous server: the public chat was stored, but no memory was captured.
-    service.store.append_chat(message.clone()).await.unwrap();
-    let private = Uuid::new_v4();
-    service.store.append_chat(ChatMessage { id: private, private: true, ..message }).await.unwrap();
-    assert!(service.store.memory_records(Some(workspace)).await.unwrap().is_empty());
-    let other = tempfile::tempdir().unwrap();
-    assert!(!service.store.recover_public_chat_correction(source, other.path().to_str().unwrap()).await.unwrap());
-    assert!(!service.store.recover_public_chat_correction(private, workspace).await.unwrap());
-    assert!(service.store.recover_public_chat_correction(source, workspace).await.unwrap());
-    assert!(!service.store.recover_public_chat_correction(source, workspace).await.unwrap());
+    let origin = service.store.queue_task("交付测试".into(), workspace, true).await.unwrap();
+    let root = service.store.agents(origin).await.unwrap().remove(0);
+    let source = Uuid::new_v4();
+    let correction = "我每次都提醒你先平滑重启，再检查服务是否正常运行。";
+    service.store.submit_user_message(crate::chat::UserMessage {
+        task: origin, id: source, content: correction.into(), recipients: vec![root.id],
+        broadcast: false, confirmation: None, private: false, quote: None, images: vec![],
+    }).await.unwrap();
     let record = service.store.memory_record(&format!("chat-correction:{source}")).await.unwrap();
-    assert_eq!(record.content, raw);
+    assert_eq!(record.content, correction);
     assert_eq!(record.scope, scope(workspace));
+    let other = tempfile::tempdir().unwrap();
     for (path, expected) in [(workspace, true), (other.path().to_str().unwrap(), false)] {
         let target = task(&service, path).await;
         let capture = Arc::new(Capture(Mutex::new(vec![])));
         let mut input = request();
-        input.messages[0].content = "新桌面包已构建，决定如何交付和重启".into();
+        input.messages[0].content = "新版本已部署，决定如何交付和平滑重启服务".into();
         service.client(capture.clone(), target, AgentRole::Assistant).complete(input).await.unwrap();
         let wire = serde_json::to_string(&capture.0.lock().unwrap()[0].response_input()).unwrap();
         assert_eq!(wire.contains(&source.to_string()), expected);
-        assert_eq!(wire.contains(raw), expected);
+        assert_eq!(wire.contains(correction), expected);
     }
 }
 
