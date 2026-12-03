@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::time::{Instant, sleep_until, timeout_at};
+use tokio::time::{sleep_until, timeout_at, Instant};
 
 const RECOVERY_WINDOW: Duration = Duration::from_secs(30 * 60);
 const BACKOFF_CAP: Duration = Duration::from_secs(60);
@@ -54,12 +54,17 @@ impl LlmClient for Client {
 }
 
 async fn retry<T, F: Future<Output = Result<T, LlmError>>>(
-    window: Duration,
+    recovery_window: Duration,
     scope: Option<(TaskId, AgentId)>,
     mut attempt: impl FnMut() -> F,
 ) -> Result<T, LlmError> {
+    // The transport sets its attempt deadline. The recovery window starts
+    // after the initial failure and covers both backoff and in-flight retries.
     let mut result = attempt().await;
-    let deadline = Instant::now() + window;
+    if !matches!(result, Err(LlmError::Transient { .. })) {
+        return result;
+    }
+    let deadline = Instant::now() + recovery_window;
     let random = RandomState::new();
     let mut backoff = Duration::from_secs(1);
     let mut retries = 0_u32;
@@ -117,31 +122,60 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn deadline_cancels_in_flight_retry_and_returns_last_failure() {
+    async fn initial_attempt_timeout_recovers_once() {
+        let mut calls = 0;
+        let timeout = Duration::from_secs(300);
+        let start = Instant::now();
+        let result = retry(RECOVERY_WINDOW, None, || {
+            calls += 1;
+            let call = calls;
+            async move {
+                if call == 1 {
+                    sleep_until(start + timeout).await;
+                    Err(LlmError::transient(TransientKind::Timeout))
+                } else {
+                    Ok("completed response")
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), "completed response");
+        assert_eq!(calls, 2);
+        assert!(start.elapsed() >= timeout + Duration::from_millis(500));
+        assert!(start.elapsed() <= timeout + Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_window_starts_after_initial_timeout_and_cancels_in_flight_retry() {
         let start = Instant::now();
         let window = Duration::from_secs(5);
+        let attempt_timeout = Duration::from_secs(10);
         let mut calls = 0;
         let result = retry(window, None, || {
             calls += 1;
             let call = calls;
             async move {
                 if call == 1 {
+                    sleep_until(start + attempt_timeout).await;
                     return Err(LlmError::Transient {
-                        kind: TransientKind::Http(503),
+                        kind: TransientKind::Timeout,
                         retry_after: Some(Duration::from_secs(2)),
                     });
                 }
-                assert!(Instant::now() >= start + Duration::from_secs(2));
+                assert_eq!(
+                    Instant::now(),
+                    start + attempt_timeout + Duration::from_secs(2)
+                );
                 std::future::pending::<Result<(), LlmError>>().await
             }
         })
         .await;
         assert_eq!(calls, 2);
-        assert_eq!(Instant::now(), start + window);
+        assert_eq!(Instant::now(), start + attempt_timeout + window);
         assert!(matches!(
             result,
             Err(LlmError::Transient {
-                kind: TransientKind::Http(503),
+                kind: TransientKind::Timeout,
                 ..
             })
         ));

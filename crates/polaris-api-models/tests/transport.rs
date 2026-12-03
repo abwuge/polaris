@@ -583,6 +583,139 @@ async fn rejected_upgrade_uses_http_for_the_rest_of_the_execution() {
     worker.await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn websocket_attempt_times_out_despite_output_and_can_replay_the_same_request() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio::time::{advance, resume, timeout, Instant};
+    use tokio_tungstenite::{accept_async, tungstenite::Message as Frame};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = executor_client(listener.local_addr().unwrap());
+    let mut request = request();
+    request.prompt_cache_key = Some("attempt-deadline".into());
+
+    // Drive the clock manually while synchronizing with real socket I/O.
+    let clock_guard = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let start = Instant::now();
+    let first = tokio::spawn({
+        let client = client.clone();
+        let request = request.clone();
+        async move { client.complete(request).await }
+    });
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut ws = accept_async(socket).await.unwrap();
+    let first_body = ws_request(&mut ws).await;
+    ws_event(
+        &mut ws,
+        json!({"type":"response.output_text.delta","delta":"{\"action\":\"run\"}"}),
+    )
+    .await;
+    for tick in 1..=4 {
+        advance(Duration::from_secs(60)).await;
+        ws_event(&mut ws, json!({"type":"response.in_progress"})).await;
+        ws.send(Frame::Ping(vec![tick])).await.unwrap();
+        // Pong confirms the client read past the preceding application event.
+        assert_eq!(ws.next().await.unwrap().unwrap(), Frame::Pong(vec![tick]));
+        assert!(!first.is_finished());
+    }
+    // The last frame arrives at 240s, so an idle timeout would fire much later.
+    clock_guard.abort();
+    let result = first.await.unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(LlmError::Transient {
+                kind: TransientKind::Timeout,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(start.elapsed() >= Duration::from_secs(300));
+    assert!(start.elapsed() < Duration::from_secs(301));
+
+    resume();
+    timeout(Duration::from_secs(2), async {
+        assert!(!matches!(ws.next().await, Some(Ok(_))));
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(socket).await.unwrap();
+            assert_eq!(ws_request(&mut ws).await, first_body);
+            ws_complete(&mut ws, "resp_recovered").await;
+        };
+        let (response, ()) = tokio::join!(client.complete(request), server);
+        assert_eq!(response.unwrap().text, "ok");
+    })
+    .await
+    .expect("socket must close and recovery must complete");
+}
+
+#[tokio::test]
+async fn cancelling_websocket_continuation_drops_socket_and_parent() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use tokio_tungstenite::{accept_async, tungstenite::Message as Frame};
+
+    timeout(Duration::from_secs(5), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = executor_client(listener.local_addr().unwrap());
+        let mut request = request();
+        request.prompt_cache_key = Some("cancel-continuation".into());
+
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(socket).await.unwrap();
+            ws_request(&mut ws).await;
+            ws_complete(&mut ws, "resp_parent").await;
+            ws
+        };
+        let (response, mut ws) = tokio::join!(client.complete(request.clone()), server);
+        assert!(response.is_ok());
+
+        request.messages.push(Message {
+            role: Role::User,
+            content: "next step".into(),
+            images: vec![],
+        });
+        let attempt = tokio::spawn({
+            let client = client.clone();
+            let request = request.clone();
+            async move { client.complete(request).await }
+        });
+        let delta = ws_request(&mut ws).await;
+        assert_eq!(delta["previous_response_id"], "resp_parent");
+        ws_event(
+            &mut ws,
+            json!({"type":"response.output_text.delta","delta":"partial"}),
+        )
+        .await;
+        ws.send(Frame::Ping(vec![1])).await.unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap(), Frame::Pong(vec![1]));
+        attempt.abort();
+        assert!(attempt.await.unwrap_err().is_cancelled());
+        assert!(!matches!(ws.next().await, Some(Ok(_))));
+
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(socket).await.unwrap();
+            let rebuilt = ws_request(&mut ws).await;
+            assert!(rebuilt.get("previous_response_id").is_none());
+            assert_eq!(rebuilt["input"], json!(request.response_input()));
+            ws_complete(&mut ws, "resp_rebuilt").await;
+        };
+        let (response, ()) = tokio::join!(client.complete(request.clone()), server);
+        assert_eq!(response.unwrap().text, "ok");
+    })
+    .await
+    .expect("cancellation must release the session and close the socket");
+}
+
 #[tokio::test]
 async fn websocket_disconnect_after_output_surfaces_typed_failure_to_caller() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -3,7 +3,12 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::{net::TcpStream, sync::oneshot, task::JoinHandle, time::timeout};
+use tokio::{
+    net::TcpStream,
+    sync::oneshot,
+    task::JoinHandle,
+    time::{timeout, timeout_at, Instant},
+};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{
@@ -20,7 +25,8 @@ use crate::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const IO_TIMEOUT: Duration = Duration::from_secs(300);
+// Time to finish a WS response, independent of the runtime retry window.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 pub struct Session {
@@ -104,17 +110,19 @@ impl Session {
             .filter(|_| !self.http_only)
             .and_then(|key| ConnectionIdentity::new(endpoint, token, key))
         {
+            let deadline = Instant::now() + ATTEMPT_TIMEOUT;
             let mut parameters = responses::parameters(&request);
             parameters["include"] = json!(["reasoning.encrypted_content"]);
             let logical_input = request.response_input();
-            // Cancellation while sending or receiving drops this socket.
+            // Only a completed response can put the socket and replay history back.
+            let previous = self.replay.take();
             let mut existing = match self.connection.take() {
-                Some(connection) => connection.take().await,
+                Some(connection) => timeout_at(deadline, connection.take())
+                    .await
+                    .map_err(|_| attempt_timed_out())?,
                 None => None,
             }
             .filter(|connection| connection.identity == identity);
-
-            let previous = self.replay.take();
             let (mut input, appended_at) = previous
                 .filter(|previous| {
                     previous.identity == identity && previous.parameters == parameters
@@ -133,13 +141,19 @@ impl Session {
             for _ in 0..2 {
                 let mut connection = match existing.take() {
                     Some(connection) => connection,
-                    None => match Connection::open(&identity).await {
+                    None => match timeout_at(deadline, Connection::open(&identity))
+                        .await
+                        .map_err(|_| attempt_timed_out())?
+                    {
                         Some(connection) => connection,
                         None => break,
                     },
                 };
 
-                match connection.exchange(&parameters, &input, appended_at).await {
+                match connection
+                    .exchange(deadline, &parameters, &input, appended_at)
+                    .await
+                {
                     Ok((response, id, output)) => {
                         connection.previous_id = id;
                         input.extend(output);
@@ -160,6 +174,9 @@ impl Session {
                     }
                     Err(ExchangeError::Inference(error)) => return Err(error),
                 }
+            }
+            if Instant::now() >= deadline {
+                return Err(attempt_timed_out());
             }
             self.http_only = true;
         }
@@ -230,6 +247,7 @@ impl Connection {
 
     async fn exchange(
         &mut self,
+        deadline: Instant,
         parameters: &Value,
         input: &[Value],
         appended_at: Option<usize>,
@@ -255,20 +273,27 @@ impl Connection {
             body["client_metadata"] = json!({"x-codex-turn-state": turn_state});
         }
 
-        timeout(
-            IO_TIMEOUT,
-            self.socket.send(Message::Text(body.to_string())),
-        )
-        .await
-        .map_err(|_| ExchangeError::Reconnect)?
-        .map_err(|_| ExchangeError::Reconnect)?;
+        let frame = Message::Text(body.to_string());
+        if Instant::now() >= deadline {
+            return Err(ExchangeError::Inference(attempt_timed_out()));
+        }
+        timeout_at(deadline, self.socket.send(frame))
+            .await
+            .map_err(|_| ExchangeError::Inference(attempt_timed_out()))?
+            .map_err(|_| ExchangeError::Reconnect)?;
 
         let mut stream = ResponseStream::default();
         let mut output = Vec::new();
         let mut output_started = false;
         loop {
-            let frame = match timeout(IO_TIMEOUT, self.socket.next()).await {
+            let frame = timeout_at(deadline, self.socket.next()).await;
+            // Buffered frames can still be ready at the deadline.
+            if Instant::now() >= deadline {
+                return Err(ExchangeError::Inference(attempt_timed_out()));
+            }
+            let frame = match frame {
                 Ok(Some(Ok(frame))) => frame,
+                Err(_) => return Err(ExchangeError::Inference(attempt_timed_out())),
                 _ => return Err(disconnected(output_started)),
             };
             let mut event: Value = match frame {
@@ -276,9 +301,16 @@ impl Connection {
                 Message::Binary(bytes) => serde_json::from_slice(&bytes),
                 Message::Ping(_) => {
                     if !matches!(
-                        timeout(CONNECT_TIMEOUT, self.socket.flush()).await,
+                        timeout_at(
+                            deadline.min(Instant::now() + CONNECT_TIMEOUT),
+                            self.socket.flush()
+                        )
+                        .await,
                         Ok(Ok(()))
                     ) {
+                        if Instant::now() >= deadline {
+                            return Err(ExchangeError::Inference(attempt_timed_out()));
+                        }
                         return Err(disconnected(output_started));
                     }
                     continue;
@@ -331,6 +363,10 @@ impl Connection {
             }
         }
     }
+}
+
+fn attempt_timed_out() -> LlmError {
+    LlmError::transient(TransientKind::Timeout)
 }
 
 fn disconnected(output_started: bool) -> ExchangeError {
