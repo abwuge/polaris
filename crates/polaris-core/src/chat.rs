@@ -117,7 +117,6 @@ pub struct ChatMessage {
     pub content: String,
     pub reply_to: Option<Uuid>,
     pub quote: Option<ChatQuote>,
-    #[serde(default)]
     pub private: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]

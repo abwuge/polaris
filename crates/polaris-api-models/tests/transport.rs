@@ -293,7 +293,7 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
         json!({"type":"function_call_output","call_id":"call_1","output":"observed"}),
     ];
     let compacted =
-        polaris_api_models::remote_compaction::compact(&http, &endpoint, "fixture-key", input)
+        polaris_responses::remote_compaction::compact(&http, &endpoint, "fixture-key", input, None)
             .await
             .unwrap();
     assert_eq!(compacted.output, expected.as_array().unwrap().clone());
@@ -302,7 +302,7 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
     next.system = Some("current trusted instructions".into());
     next.context_items = compacted.output;
     let response =
-        polaris_api_models::responses::complete(&http, &endpoint, Some("fixture-key"), next)
+        polaris_responses::responses::complete(&http, &endpoint, Some("fixture-key"), next, None)
             .await
             .unwrap();
     assert_eq!(response.text, "continued");
@@ -538,7 +538,7 @@ async fn rejected_upgrade_uses_http_for_the_rest_of_the_execution() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let mut session = polaris_api_models::responses_ws::Session::default();
+    let mut session = polaris_responses::responses_ws::Session::default();
     let worker = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         {
@@ -575,7 +575,7 @@ async fn rejected_upgrade_uses_http_for_the_rest_of_the_execution() {
     request.prompt_cache_key = Some("http-fallback".into());
     for _ in 0..2 {
         let response = session
-            .complete(&http, &endpoint, Some("fixture-key"), request.clone())
+            .complete(&http, &endpoint, Some("fixture-key"), request.clone(), None)
             .await
             .unwrap();
         assert_eq!(response.text, "http");

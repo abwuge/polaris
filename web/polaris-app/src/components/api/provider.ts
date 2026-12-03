@@ -8,5 +8,4 @@ export default {
   protocols: apiProtocols,
   Setup,
   Editor,
-  embeddingCredentials: true,
 } satisfies ProviderPlugin;

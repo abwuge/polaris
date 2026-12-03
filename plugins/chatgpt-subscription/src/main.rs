@@ -5,8 +5,8 @@ use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Context, Result};
 use polaris_core::ProviderProfile;
-use polaris_runtime::{
-    llm::{models::ModelProvider, *},
+use polaris_plugin_sdk::{
+    llm::{models::{ModelBinding, ModelProvider}, *},
     plugin_io,
 };
 use serde_json::json;
@@ -15,14 +15,16 @@ use uuid::Uuid;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let home = std::env::var_os("POLARIS_HOME").context("missing POLARIS_HOME")?;
+    let home = std::env::var_os("POLARIS_CREDENTIALS_DIR").context("missing POLARIS_CREDENTIALS_DIR")?;
     let provider = Arc::new(chatgpt::ChatGptProvider(chatgpt::ChatGptAuth::new(
         home.into(),
     )));
     let attempts = Arc::new(Mutex::new(HashMap::new()));
+    let sessions = Arc::new(Mutex::new(HashMap::<Uuid, (String, Arc<dyn LlmClient>)>::new()));
     plugin_io::serve(move |method, data| {
         let provider = provider.clone();
         let attempts = attempts.clone();
+        let sessions = sessions.clone();
         async move {
             Ok(match method.as_str() {
                 "describe" => json!([plugin_io::VERSION, "chatgpt-subscription"]),
@@ -33,16 +35,15 @@ async fn main() -> Result<()> {
                         .await?
                 ),
                 "models" => json!(provider.models(&serde_json::from_value(data)?).await?),
-                "sign_out" => json!(
-                    provider
-                        .sign_out(&serde_json::from_value::<String>(data)?)
-                        .await?
-                ),
-                "forget" => json!(
-                    provider
-                        .forget(&serde_json::from_value::<String>(data)?)
-                        .await?
-                ),
+                "sign_out" | "forget" => {
+                    let id: String = serde_json::from_value(data)?;
+                    sessions.lock().await.retain(|_, (profile, _)| profile != &id);
+                    if method == "sign_out" {
+                        json!(provider.sign_out(&id).await?)
+                    } else {
+                        json!(provider.forget(&id).await?)
+                    }
+                }
                 "begin_login" => {
                     let attempt = provider.begin(serde_json::from_value(data)?).await?;
                     let id = Uuid::new_v4();
@@ -59,10 +60,38 @@ async fn main() -> Result<()> {
                         .context("login attempt not found")?;
                     json!(attempt.finish.await?)
                 }
-                "complete" | "complete_visual" | "compact" => {
-                    let (profile, request): (ProviderProfile, LlmRequest) =
-                        serde_json::from_value(data)?;
+                "model_binding" => {
+                    let profile: ProviderProfile = serde_json::from_value(data)?;
                     let client = provider.client(&profile).await?;
+                    json!(ModelBinding { identity: client.execution_identity(), sessions: client.execution_session().is_some(), remote_compaction: client.uses_remote_compaction(&ModelId::new(profile.default_model.clone())) })
+                }
+                "open_session" => {
+                    let (id, profile, identity): (Uuid, ProviderProfile, Option<u64>) = serde_json::from_value(data)?;
+                    let client = provider.client(&profile).await?;
+                    anyhow::ensure!(client.execution_identity() == identity, "model binding changed");
+                    let session = client.execution_session().context("model does not support sessions")?;
+                    let mut active = sessions.lock().await;
+                    anyhow::ensure!(!active.contains_key(&id), "duplicate model session");
+                    active.insert(id, (profile.id, session));
+                    json!(null)
+                }
+                "close_session" => {
+                    let id: Uuid = serde_json::from_value(data)?;
+                    sessions.lock().await.remove(&id);
+                    json!(null)
+                }
+                "complete" | "compact" => {
+                    let (profile, session, request): (ProviderProfile, Option<Uuid>, LlmRequest) =
+                        serde_json::from_value(data)?;
+                    let client = match session {
+                        Some(id) => {
+                            let active = sessions.lock().await;
+                            let (owner, client) = active.get(&id).context("model session is closed")?;
+                            anyhow::ensure!(owner == &profile.id, "model session belongs to another account");
+                            client.clone()
+                        }
+                        None => provider.client(&profile).await?,
+                    };
                     if method == "compact" {
                         json!(client.compact(request).await)
                     } else {

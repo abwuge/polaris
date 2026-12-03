@@ -829,7 +829,7 @@ impl RunContext {
                     node,
                     model,
                     RoleStatus::Failed,
-                    crate::memory::scrub(&e.to_string()),
+                    crate::util::scrub(&e.to_string()),
                     tokens,
                 )
                 .await?;

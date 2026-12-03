@@ -1,7 +1,8 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { join, resolve, relative, isAbsolute } from "node:path";
+import { spawnSync } from "node:child_process";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const require = createRequire(new URL("../web/polaris-app/package.json", import.meta.url));
@@ -9,33 +10,59 @@ const { zipSync } = require("fflate");
 const ts = require("typescript");
 const ids = process.argv.slice(2);
 const extension = process.platform === "win32" ? ".exe" : "";
-
 const target = join(root, "target");
 const output = join(target, "plugins");
 mkdirSync(output, { recursive: true });
 
 function binary(name) {
   return [readFileSync(join(target, "release", name + extension)), {
-    os: 3,
-    attrs: (0o100755 << 16) >>> 0,
+    os: 3, attrs: (0o100755 << 16) >>> 0,
   }];
 }
 
+function validateName(name) {
+  if (typeof name !== "string" || !/^[a-z0-9-]+$/.test(name)) {
+    throw new Error("Invalid plugin or binary name");
+  }
+  return name;
+}
+
 for (const id of ids) {
-  if (!/^[a-z0-9-]+$/.test(id)) throw new Error("Invalid plugin name");
+  validateName(id);
   const source = join(root, "plugins", id);
-  const manifest = readFileSync(join(source, "plugin.json"));
+  const manifestBytes = readFileSync(join(source, "plugin.json"));
+  const manifest = JSON.parse(manifestBytes.toString("utf8"));
+  const spec = JSON.parse(readFileSync(join(source, "package-spec.json"), "utf8"));
+  const worker = validateName(spec.worker);
+  const extra = spec.extra_binaries.map(validateName);
+  if (manifest.id !== id || manifest.version !== 2 || manifest.browser_extension !== (spec.client !== null)) {
+    throw new Error("Plugin manifest and package spec disagree");
+  }
+  const args = [
+    "build", "--release", "--locked", "--manifest-path", join(source, "Cargo.toml"),
+    "--target-dir", target,
+    ...[worker, ...extra].flatMap((name) => ["--bin", name]),
+  ];
+  if (spec.features.length) args.push("--features", spec.features.join(","));
+  const build = spawnSync("cargo", args, { cwd: root, stdio: "inherit" });
+  if (build.status !== 0) throw new Error("Plugin build failed: " + id);
   const files = {
-    "plugin.json": manifest,
-    ["worker" + extension]: binary("polaris-" + id),
+    "plugin.json": manifestBytes,
+    ["worker" + extension]: binary(worker),
   };
-  if (JSON.parse(manifest.toString("utf8")).kind === "transport") {
-    const code = readFileSync(join(source, "web", "transport.ts"), "utf8");
+  if (spec.client !== null) {
+    const path = resolve(source, spec.client);
+    const rel = relative(source, path);
+    if (rel.startsWith("..") || isAbsolute(rel)) throw new Error("Client module outside plugin");
+    const code = readFileSync(path, "utf8");
     const { outputText } = ts.transpileModule(code, {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
     });
-    files["transport.js"] = Buffer.from(outputText, "utf8");
-    files["polaris-p2p" + extension] = binary("polaris-p2p");
+    files["client.js"] = Buffer.from(outputText, "utf8");
+  }
+  for (const name of extra) {
+    if (name === "worker") throw new Error("Reserved binary name");
+    files[name + extension] = binary(name);
   }
   const archive = zipSync(files, { level: 3 });
   if (archive.byteLength > 128 * 1024 * 1024) throw new Error("Plugin archive exceeds 128 MB");

@@ -68,6 +68,15 @@ Observations: {}"#,
     }
 }
 
+impl crate::executor::StepExtension for LiveReflection {
+    fn follows(&self, archived_steps: usize) -> bool { self.follows(archived_steps) }
+    fn instruction(&self) -> String { self.instruction() }
+    fn result(&self, response: &str) -> Option<serde_json::Value> {
+        serde_json::to_value(self.result(response)?).ok()
+    }
+}
+
+
 impl MemoryService {
     pub(crate) async fn prepare_live_reflection(
         &self,
@@ -107,8 +116,9 @@ impl MemoryService {
         &self,
         task: TaskId,
         reflection: LiveReflection,
-        changes: Vec<MemoryProposal>,
+        changes: serde_json::Value,
     ) -> Result<()> {
+        let changes = serde_json::from_value(changes)?;
         let result = LiveResult {
             sources: reflection
                 .observations

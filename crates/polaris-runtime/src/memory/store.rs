@@ -1,11 +1,11 @@
-use super::{hash, scope, scrub};
+use super::{hash, scope};
 use crate::{
     store::{Result, StoreError},
     Store,
 };
 use chrono::Utc;
 use polaris_core::*;
-use sqlx::{Executor, Row, Sqlite, Transaction};
+use sqlx::{Row, Sqlite, Transaction};
 use uuid::Uuid;
 
 #[path = "corrections.rs"]
@@ -156,14 +156,14 @@ impl Store {
             ));
         }
         validate(&record)?;
-        record.content = self.memory_scrub(&record.content).await;
-        record.title = self.memory_scrub(&record.title).await;
-        record.scope_reason = self.memory_scrub(&record.scope_reason).await;
+        record.content = self.redact(&record.content).await;
+        record.title = self.redact(&record.title).await;
+        record.scope_reason = self.redact(&record.scope_reason).await;
         for path in &mut record.paths {
-            path.disclosure = self.memory_scrub(&path.disclosure).await;
-            path.uri = self.memory_scrub(&path.uri).await;
+            path.disclosure = self.redact(&path.disclosure).await;
+            path.uri = self.redact(&path.uri).await;
         }
-        let reason = self.memory_scrub(reason).await;
+        let reason = self.redact(reason).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if !inputs.is_empty() {
             super::dreaming::validate_inputs(&mut tx, inputs).await?;
@@ -418,58 +418,6 @@ impl Store {
         self.memory_commit(r.record, expected, "user", "恢复历史版本")
             .await
     }
-    pub async fn memory_scrub(&self, input: &str) -> String {
-        scrub_with_secrets(input, &self.cached_secrets(&self.pool).await)
-    }
-
-    async fn cached_secrets<'e>(&self, db: impl Executor<'e, Database = Sqlite>) -> Vec<String> {
-        const TTL: std::time::Duration = std::time::Duration::from_secs(5);
-        if let Ok(cache) = self.secret_cache.lock() {
-            if cache.loaded_at.is_some_and(|at| at.elapsed() < TTL) {
-                return cache.values.clone();
-            }
-        }
-        let provider_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM providers")
-            .fetch_all(db)
-            .await
-            .unwrap_or_default();
-        let dir = self.credentials_dir.clone();
-        let loaded = tokio::task::spawn_blocking(move || {
-            let mut values = Vec::new();
-            for id in provider_ids {
-                if let Ok(Some(key)) = crate::settings::read_credential(&dir, &id) {
-                    let trimmed = key.trim();
-                    if !trimmed.is_empty() {
-                        values.push(trimmed.to_owned());
-                    }
-                }
-            }
-            if let Ok(Some(raw)) = crate::settings::read_credential(&dir, "chatgpt-accounts") {
-                if let Ok(map) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(obj) = map.as_object() {
-                        for entry in obj.values() {
-                            for field in ["access_token", "refresh_token", "id_token"] {
-                                if let Some(tok) = entry.get(field).and_then(|v| v.as_str()) {
-                                    let trimmed = tok.trim();
-                                    if !trimmed.is_empty() {
-                                        values.push(trimmed.to_owned());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            values
-        })
-        .await
-        .unwrap_or_default();
-        if let Ok(mut cache) = self.secret_cache.lock() {
-            cache.loaded_at = Some(std::time::Instant::now());
-            cache.values = loaded.clone();
-        }
-        loaded
-    }
     pub async fn memory_evidence(
         &self,
         task: TaskId,
@@ -491,7 +439,7 @@ impl Store {
                 "chat correction evidence is reserved".into(),
             ));
         }
-        let clean = self.memory_scrub(content).await;
+        let clean = self.redact(content).await;
         let digest = hash(&clean);
         let id = hash(&format!("{task}:{kind}:{digest}"));
         let e = MemoryEvidence {
@@ -606,7 +554,7 @@ impl Store {
             ));
         }
         sqlx::query("INSERT INTO memory_feedback VALUES(?,?,?,?) ON CONFLICT(usage_id,memory_id) DO UPDATE SET kind=excluded.kind,note=excluded.note")
-            .bind(usage_id).bind(memory_id).bind(kind).bind(self.memory_scrub(note).await).execute(&self.pool).await?;
+            .bind(usage_id).bind(memory_id).bind(kind).bind(self.redact(note).await).execute(&self.pool).await?;
         if kind == "error" {
             let mut r = self.memory_record(memory_id).await?;
             let v = r.version;
@@ -740,16 +688,6 @@ impl Store {
         })
     }
 }
-fn scrub_with_secrets(input: &str, secrets: &[String]) -> String {
-    let mut out = scrub(input);
-    for secret in secrets {
-        if !secret.is_empty() {
-            out = out.replace(secret, "[REDACTED]");
-        }
-    }
-    out
-}
-
 fn validate(r: &MemoryRecord) -> Result<()> {
     if r.id.is_empty()
         || r.id.len() > 128

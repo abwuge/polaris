@@ -11,6 +11,7 @@ name = "polaris-server"
 path = "src/main.rs"
 
 [dependencies]
+polaris-plugin-sdk = { path = "../polaris-plugin-sdk" }
 async-trait.workspace = true
 tempfile = "3.10"
 url = "2"

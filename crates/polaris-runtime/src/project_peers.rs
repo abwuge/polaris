@@ -80,7 +80,7 @@ impl ProjectPeers {
                 }
             }
             let title = if let Some(title) = title {
-                let title = abbreviate(&store.memory_scrub(&title).await, 80);
+                let title = abbreviate(&store.redact(&title).await, 80);
                 (!title.is_empty()).then_some(title)
             } else {
                 None
@@ -89,7 +89,7 @@ impl ProjectPeers {
                 task_id: TaskId(id),
                 status,
                 same_workspace,
-                goal: abbreviate(&store.memory_scrub(&goal).await, 160),
+                goal: abbreviate(&store.redact(&goal).await, 160),
                 title,
             });
         }

@@ -19,7 +19,20 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportHost {
+    pub host: String,
+    pub token: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginConfiguration {
+    pub settings: std::collections::BTreeMap<String, String>,
+    pub transport: Option<TransportHost>,
+}
+
 const DEAD: &str = "插件进程已退出";
 
 #[derive(Deserialize, Serialize)]
@@ -68,9 +81,12 @@ impl Drop for Cancel<'_> {
 }
 
 impl Worker {
-    pub fn start(executable: &Path, home: &Path) -> Result<Arc<Self>> {
+    pub fn start(executable: &Path, data_dir: &Path, credentials: &Path) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(data_dir)?;
         let mut child = Command::new(executable)
-            .env("POLARIS_HOME", home)
+            .env_remove("POLARIS_HOME")
+            .env("POLARIS_PLUGIN_DATA", data_dir)
+            .env("POLARIS_CREDENTIALS_DIR", credentials)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -129,6 +145,10 @@ impl Worker {
     }
 
     pub async fn call<T: DeserializeOwned>(&self, method: &str, data: impl Serialize) -> Result<T> {
+        self.call_with_timeout(method, data, std::time::Duration::from_secs(360)).await
+    }
+
+    pub async fn call_with_timeout<T: DeserializeOwned>(&self, method: &str, data: impl Serialize, deadline: std::time::Duration) -> Result<T> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
         self.jobs
@@ -146,7 +166,7 @@ impl Worker {
             id,
             received: false,
         };
-        let response = answer.await.context(DEAD)?;
+        let response = tokio::time::timeout(deadline, answer).await.context("插件请求超时")?.context(DEAD)?;
         cancel.received = true;
         Ok(serde_json::from_value(
             response.map_err(anyhow::Error::msg)?,

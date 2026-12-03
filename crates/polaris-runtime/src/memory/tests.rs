@@ -6,7 +6,7 @@ async fn setup() -> (tempfile::TempDir, Arc<MemoryService>, TaskId) {
     let tmp = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(tmp.path().join("test.db")).await.unwrap());
     let mut settings = AppSettings::default();
-    settings.memory.embedding.backend = "disabled".into();
+    settings.memory.embedding.provider = None;
     store.save_app_settings(&settings).await.unwrap();
     let service = MemoryService::new(store, tmp.path().into());
     let task = task(&service, tmp.path().to_str().unwrap()).await;
@@ -887,9 +887,9 @@ fn vector_spaces_and_normalization_are_checked() {
     assert_eq!(cosine(&[1.0], &[1.0, 0.0]), None);
     assert!(embedding::normalize(vec![0.0, 0.0]).is_err());
     assert!(embedding::normalize(vec![f32::NAN]).is_err());
-    let s = EmbeddingSettings { backend: "local".into(), ..EmbeddingSettings::default() };
+    let s = EmbeddingSettings { provider: Some("fixture".into()), ..EmbeddingSettings::default() };
     let mut remote = s.clone();
-    remote.backend = "remote".into();
+    remote.provider = Some("remote".into());
     let embeddings = Embeddings::new(std::env::temp_dir());
     assert_ne!(embeddings.key(&s), embeddings.key(&remote));
 }
@@ -960,10 +960,8 @@ async fn remote_embedding_checks_wire_contract_indices_and_dimensions() {
             .unwrap(),
     );
     let s = EmbeddingSettings {
-        backend: "remote".into(),
-        endpoint: format!("http://{address}/v1"),
-        model: "test".into(),
-        ..Default::default()
+        provider: Some("remote".into()),
+        remote: RemoteEmbeddingSettings { endpoint: format!("http://{address}/v1"), model: "test".into(), ..Default::default() }
     };
     let vectors = embeddings
         .embed(&s, vec!["a".into(), "b".into()], true)
@@ -1223,7 +1221,7 @@ async fn index_failures_back_off_without_blocking_other_records_and_edits_reset_
         .await
         .unwrap();
     let settings = EmbeddingSettings {
-        backend: "remote".into(),
+        provider: Some("remote".into()),
         ..Default::default()
     };
     assert!(!m.index_one(&settings).await.unwrap());
@@ -1663,7 +1661,8 @@ async fn dreaming_discovers_an_indexed_pair_and_marks_both_claims_as_disputed() 
         .await
         .unwrap();
     let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.memory.embedding.backend = "local".into();
+    settings.memory.embedding.provider = Some("fixture".into());
+    service.embeddings.set_providers(std::collections::BTreeMap::from([("fixture".into(), Arc::new(FixtureEmbedding) as Arc<dyn polaris_plugin_sdk::embedding::EmbeddingProvider>)]));
     service.store.save_app_settings(&settings).await.unwrap();
     let key = service.embeddings.key(&settings.memory.embedding);
     let vector: Vec<_> = [1.0_f32, 0.0]
@@ -1802,4 +1801,13 @@ async fn unrelated_high_priority_entrances_cannot_displace_current_evidence() {
         "signing authorization blocked deployment current request").await.unwrap();
     assert_eq!(usage.packet.items.first().unwrap().memory_id, stored.id);
     assert!(usage.packet.items.len() < 8, "unrelated anchors filled the budget");
+}
+
+struct FixtureEmbedding;
+#[async_trait::async_trait]
+impl polaris_plugin_sdk::embedding::EmbeddingProvider for FixtureEmbedding {
+    fn space(&self) -> String { "fixture-space".into() }
+    async fn embed(&self, request: polaris_plugin_sdk::embedding::EmbeddingRequest) -> Result<polaris_plugin_sdk::embedding::EmbeddingBatch, String> {
+        Ok(polaris_plugin_sdk::embedding::EmbeddingBatch { vectors: request.texts.iter().map(|_| vec![1.0, 0.0]).collect(), tokens: 0 })
+    }
 }

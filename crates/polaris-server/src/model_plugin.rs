@@ -1,14 +1,14 @@
+use polaris_plugin_sdk::plugin_io::Worker;
 use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use polaris_core::{ModelOption, ProviderAccount, ProviderProfile};
-use polaris_runtime::{
+use polaris_plugin_sdk::{
     llm::{
         models::{AccountLogin, ModelProvider},
         CompactResponse, LlmClient, LlmError, LlmRequest, LlmResponse,
     },
-    plugin_io::Worker,
 };
 use uuid::Uuid;
 
@@ -19,15 +19,18 @@ pub struct AccountPlugin {
 
 #[async_trait]
 impl ModelProvider for AccountPlugin {
+    fn available(&self) -> bool { self.worker.is_alive() }
     fn protocols(&self) -> Vec<&str> {
         vec![&self.protocols[0]]
     }
 
     async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {
-        anyhow::ensure!(self.ready(profile).await?, "请先在模型与账号中完成授权");
+        let binding: polaris_plugin_sdk::llm::models::ModelBinding = self.worker.call("model_binding", profile).await?;
         Ok(Arc::new(Client {
             worker: self.worker.clone(),
             profile: profile.clone(),
+            binding,
+            session: None,
         }))
     }
 
@@ -61,9 +64,30 @@ impl ModelProvider for AccountPlugin {
     }
 }
 
+struct Session {
+    id: Uuid,
+    opened: tokio::sync::OnceCell<()>,
+}
+
 struct Client {
     worker: Arc<Worker>,
     profile: ProviderProfile,
+    binding: polaris_plugin_sdk::llm::models::ModelBinding,
+    session: Option<Session>,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(session) = &self.session {
+            let id = session.id;
+            let worker = self.worker.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = worker.call_with_timeout::<()>("close_session", id, std::time::Duration::from_secs(5)).await;
+                });
+            }
+        }
+    }
 }
 
 impl Client {
@@ -72,8 +96,16 @@ impl Client {
         method: &str,
         request: LlmRequest,
     ) -> Result<T, LlmError> {
+        let session = if let Some(session) = &self.session {
+            session.opened.get_or_try_init(|| async {
+                self.worker.call::<()>("open_session", (session.id, &self.profile, self.binding.identity)).await
+            }).await.map_err(|e| LlmError::Provider(e.to_string()))?;
+            Some(session.id)
+        } else {
+            None
+        };
         self.worker
-            .call::<Result<T, LlmError>>(method, (&self.profile, request))
+            .call::<Result<T, LlmError>>(method, (&self.profile, session, request))
             .await
             .map_err(|error| LlmError::Provider(error.to_string()))?
     }
@@ -81,19 +113,21 @@ impl Client {
 
 #[async_trait]
 impl LlmClient for Client {
-    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        if request.has_images() {
-            self.request("complete_visual", request).await.map_err(|error| match error {
-                LlmError::Provider(detail) => LlmError::Provider(format!(
-                    "{detail}；请更新模型插件并确认模型支持图片输入，或移除图片后重试"
-                )),
-                error => error,
-            })
-        } else {
-            self.request("complete", request).await
-        }
+    fn uses_remote_compaction(&self, _model: &polaris_plugin_sdk::llm::ModelId) -> bool { self.binding.remote_compaction }
+    fn execution_identity(&self) -> Option<u64> {
+        self.binding.identity
     }
-
+    fn execution_session(&self) -> Option<Arc<dyn LlmClient>> {
+        self.binding.sessions.then(|| Arc::new(Client {
+            worker: self.worker.clone(),
+            profile: self.profile.clone(),
+            binding: self.binding,
+            session: Some(Session { id: Uuid::new_v4(), opened: Default::default() }),
+        }) as Arc<dyn LlmClient>)
+    }
+    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.request("complete", request).await
+    }
     async fn compact(&self, request: LlmRequest) -> Result<CompactResponse, LlmError> {
         self.request("compact", request).await
     }

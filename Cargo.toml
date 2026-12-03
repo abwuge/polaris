@@ -2,18 +2,19 @@
 resolver = "2"
 members = [
     "crates/polaris-core",
+    "crates/polaris-plugin-sdk",
+    "crates/polaris-responses",
     "crates/polaris-protocol",
     "crates/polaris-runtime",
     "crates/polaris-api-models",
     "crates/polaris-server",
     "crates/polaris-client",
-    "plugins/webrtc-remote-connection",
-    "plugins/chatgpt-subscription",
-    "plugins/local-memory-embeddings",
     "crates/polaris-ui",
 ]
 default-members = [
     "crates/polaris-core",
+    "crates/polaris-plugin-sdk",
+    "crates/polaris-responses",
     "crates/polaris-protocol",
     "crates/polaris-runtime",
     "crates/polaris-api-models",
@@ -21,6 +22,8 @@ default-members = [
     "crates/polaris-client",
     "crates/polaris-ui",
 ]
+
+exclude = ["plugins/*"]
 
 [workspace.package]
 version = "0.1.0"

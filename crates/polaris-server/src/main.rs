@@ -220,6 +220,22 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
         server_version: server_version.clone(),
     };
 
+    if let Some(plugins) = state.plugins.clone() {
+        let events = state.global_tx.clone();
+        tokio::spawn(async move {
+            let mut previous = Vec::new();
+            loop {
+                let current = plugins.list().await.into_iter().map(|p| (p.manifest.id, p.enabled, p.error)).collect::<Vec<_>>();
+                if current != previous {
+                    previous = current;
+                    let _ = events.send(polaris_protocol::ServerEvent::PluginsChanged);
+                    let _ = events.send(polaris_protocol::ServerEvent::ProvidersChanged);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+
     let memory_tx = state.global_tx.clone();
     let memory_store = store.clone();
     tokio::spawn(async move {

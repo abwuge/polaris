@@ -1,4 +1,8 @@
 //! Installed packages are independent processes. Only their manifests enter the host.
+use polaris_plugin_sdk::{
+    embedding::{EmbeddingProvider, WorkerEmbedding},
+    plugin_io::{PluginConfiguration, TransportHost, Worker, VERSION},
+};
 use std::{
     collections::BTreeMap,
     fs,
@@ -15,17 +19,15 @@ use polaris_protocol::{PluginInfo, PluginKind, PluginManifest};
 use polaris_runtime::{
     llm::models::{ModelProvider, Models},
     memory::embedding::Embeddings,
-    plugin_io::{Worker, VERSION},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::model_plugin::AccountPlugin;
 
 const MANIFEST: &str = "plugin.json";
 const SETTINGS: &str = "settings.json";
-const WEB: &str = "transport.js";
+const WEB: &str = "client.js";
 pub(crate) const MAX_PACKAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_WEB_BYTES: usize = 256 * 1024;
@@ -38,18 +40,11 @@ fn worker_name() -> &'static str {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Settings {
     enabled: bool,
-    endpoint: String,
-}
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            endpoint: String::new(),
-        }
-    }
+    config: BTreeMap<String, String>,
 }
 
 pub(crate) struct PackageUpload {
@@ -95,6 +90,7 @@ impl PackageUpload {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     manifest: PluginManifest,
     settings: Settings,
@@ -108,6 +104,7 @@ pub struct Plugins {
     endpoint: SocketAddr,
     token: String,
     entries: Mutex<BTreeMap<String, Entry>>,
+    operations: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     base: Vec<Arc<dyn ModelProvider>>,
     models: Arc<Models>,
     embeddings: Embeddings,
@@ -135,6 +132,7 @@ impl Plugins {
             endpoint,
             token,
             entries: Mutex::new(BTreeMap::new()),
+            operations: Default::default(),
             base,
             models,
             embeddings,
@@ -163,21 +161,23 @@ impl Plugins {
         Ok(plugins)
     }
 
+    fn data_path(&self, id: &str) -> PathBuf {
+        self.home.join("plugin-data").join(id)
+    }
+
+    async fn operation(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.operations.lock().await.entry(id.to_owned()).or_default().clone();
+        lock.lock_owned().await
+    }
+
     async fn read_installed(&self, path: &Path, name: &str) -> Result<Entry> {
         let manifest = read_manifest(path)?;
         anyhow::ensure!(manifest.id == name, "插件目录名与声明不匹配");
-        let settings = serde_json::from_slice(&fs::read(path.join(SETTINGS))?)?;
-        let mut entry = Entry {
-            manifest,
-            settings,
-            worker: None,
-            error: None,
-        };
+        let settings: Settings = serde_json::from_slice(&fs::read(self.data_path(name).join(SETTINGS))?)?;
+        validate_config(&manifest, &settings.config)?;
+        let mut entry = Entry { manifest, settings, worker: None, error: None };
         if entry.settings.enabled {
-            match self
-                .start(path, &entry.manifest, &entry.settings.endpoint)
-                .await
-            {
+            match self.start(path, &entry.manifest, &entry.settings.config).await {
                 Ok(worker) => entry.worker = Some(worker),
                 Err(error) => entry.error = Some(error.to_string()),
             }
@@ -186,234 +186,184 @@ impl Plugins {
     }
 
     pub async fn list(&self) -> Vec<PluginInfo> {
-        self.entries
-            .lock()
-            .await
-            .values()
-            .map(|entry| PluginInfo {
-                manifest: entry.manifest.clone(),
-                enabled: entry
-                    .worker
-                    .as_ref()
-                    .is_some_and(|worker| worker.is_alive()),
-                endpoint: entry.settings.endpoint.clone(),
-                error: entry.error.clone().or_else(|| {
-                    entry
-                        .worker
-                        .as_ref()
-                        .is_some_and(|worker| !worker.is_alive())
-                        .then(|| "插件进程已退出".to_owned())
-                }),
-            })
-            .collect()
+        self.entries.lock().await.values().map(|entry| PluginInfo {
+            manifest: entry.manifest.clone(),
+            enabled: entry.worker.as_ref().is_some_and(|worker| worker.is_alive()),
+            config: entry.settings.config.clone(),
+            error: entry.error.clone().or_else(|| entry.worker.as_ref()
+                .is_some_and(|worker| !worker.is_alive()).then(|| "插件进程已退出".to_owned())),
+        }).collect()
     }
 
     pub async fn install(&self, file: fs::File) -> Result<(PluginManifest, Option<String>)> {
-        let staged = tempfile::Builder::new()
-            .prefix(".install-")
-            .tempdir_in(&self.root)?;
+        let staged = tempfile::Builder::new().prefix(".install-").tempdir_in(&self.root)?;
         let path = staged.path().to_owned();
-        let (manifest, source) =
-            tokio::task::spawn_blocking(move || unpack_package(file, &path)).await??;
-        let mut entries = self.entries.lock().await;
-        anyhow::ensure!(!entries.contains_key(&manifest.id), "此插件已经安装");
-        match manifest.kind {
-            PluginKind::Account => {
-                let protocol = &manifest.account.as_ref().unwrap().protocol;
+        let (manifest, source) = tokio::task::spawn_blocking(move || unpack_package(file, &path)).await??;
+        let id = &manifest.id;
+        let _operation = self.operation(id).await;
+        let data = self.data_path(id);
+        let config = match fs::read(data.join(SETTINGS)) {
+            Ok(raw) => serde_json::from_slice::<Settings>(&raw)?.config,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => default_config(&manifest),
+            Err(error) => return Err(error.into()),
+        };
+        validate_config(&manifest, &config)?;
+        let settings = Settings { enabled: true, config };
+        let installed = self.root.join(id);
+        {
+            let mut entries = self.entries.lock().await;
+            anyhow::ensure!(!entries.contains_key(id) && !installed.exists(), "此插件已经安装");
+            if let Some(account) = &manifest.account {
                 anyhow::ensure!(
-                    self.models.provider(protocol).is_err()
-                        && !entries.values().any(|entry| {
-                            entry
-                                .manifest
-                                .account
-                                .as_ref()
-                                .is_some_and(|ui| &ui.protocol == protocol)
-                        }),
+                    self.models.provider(&account.protocol).is_err() &&
+                    !entries.values().any(|e| e.manifest.account.as_ref().is_some_and(|a| a.protocol == account.protocol)),
                     "此账号接入协议已被使用",
                 );
             }
-            PluginKind::Embedding => anyhow::ensure!(
-                entries
-                    .values()
-                    .all(|entry| entry.manifest.kind != PluginKind::Embedding),
-                "请先卸载当前本地向量插件",
-            ),
-            PluginKind::Transport => {}
+            // Reserve identity and capability, then release the shared map before any RPC.
+            fs::rename(staged.path(), &installed)?;
+            entries.insert(id.clone(), Entry {
+                manifest: manifest.clone(), settings: settings.clone(), worker: None,
+                error: Some("安装中".into()),
+            });
         }
-
-        let settings = Settings::default();
-        write_settings(staged.path(), &settings)?;
-        let installed = self.root.join(&manifest.id);
-        anyhow::ensure!(!installed.exists(), "插件目录已存在");
-        fs::rename(staged.path(), &installed)?;
-        let worker = match self.start(&installed, &manifest, "").await {
-            Ok(worker) => worker,
-            Err(error) => {
-                fs::rename(&installed, staged.path()).context("无法撤销失败的插件安装")?;
+        let result = async {
+            let worker = self.start(&installed, &manifest, &settings.config).await?;
+            if let Err(error) = write_settings(&data, &settings) {
+                worker.stop();
                 return Err(error);
             }
-        };
-        let entry = Entry {
-            manifest: manifest.clone(),
-            settings,
-            worker: Some(worker),
-            error: None,
-        };
-        entries.insert(manifest.id.clone(), entry);
-        self.publish(&entries);
-        Ok((manifest, source))
+            Ok::<_, anyhow::Error>(worker)
+        }.await;
+        let mut entries = self.entries.lock().await;
+        match result {
+            Ok(worker) => {
+                entries.insert(id.clone(), Entry { manifest: manifest.clone(), settings, worker: Some(worker), error: None });
+                self.publish(&entries);
+                Ok((manifest, source))
+            }
+            Err(error) => {
+                entries.remove(id);
+                fs::rename(&installed, staged.path()).context("无法撤销失败的插件安装")?;
+                Err(error)
+            }
+        }
     }
 
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
-        let mut entries = self.entries.lock().await;
-        let entry = entries.get_mut(id).context("找不到此插件")?;
-        if enabled
-            && entry
-                .worker
-                .as_ref()
-                .is_some_and(|worker| worker.is_alive())
-        {
+        let _operation = self.operation(id).await;
+        let entry = self.entries.lock().await.get(id).cloned().context("找不到此插件")?;
+        if enabled && entry.worker.as_ref().is_some_and(|w| w.is_alive()) {
             return Ok(());
         }
-        let path = self.root.join(id);
         let worker = if enabled {
-            Some(
-                self.start(&path, &entry.manifest, &entry.settings.endpoint)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let settings = Settings {
-            enabled,
-            endpoint: entry.settings.endpoint.clone(),
-        };
-        write_settings(&path, &settings)?;
-        if let Some(previous) = entry.worker.take() {
-            previous.stop();
+            Some(self.start(&self.root.join(id), &entry.manifest, &entry.settings.config).await?)
+        } else { None };
+        let settings = Settings { enabled, config: entry.settings.config };
+        if let Err(error) = write_settings(&self.data_path(id), &settings) {
+            if let Some(worker) = worker { worker.stop(); }
+            return Err(error);
         }
-        entry.settings = settings;
-        entry.worker = worker;
-        entry.error = None;
-        self.publish(&entries);
+        {
+            let mut entries = self.entries.lock().await;
+            entries.insert(id.to_owned(), Entry { manifest: entry.manifest, settings, worker, error: None });
+            self.publish(&entries);
+        }
+        if let Some(previous) = entry.worker { previous.stop(); }
         Ok(())
     }
 
-    pub async fn configure_endpoint(&self, id: &str, endpoint: String) -> Result<()> {
-        let mut entries = self.entries.lock().await;
-        let entry = entries.get_mut(id).context("找不到此插件")?;
-        anyhow::ensure!(
-            entry.manifest.kind == PluginKind::Transport,
-            "此插件无需配置连接地址"
-        );
-        let path = self.root.join(id);
-        let endpoint = endpoint.trim().to_owned();
-        let settings = Settings {
-            enabled: entry.settings.enabled,
-            endpoint,
-        };
-        if let Some(worker) = &entry.worker {
-            self.configure(worker, &settings.endpoint).await?;
+    pub async fn configure_settings(&self, id: &str, config: BTreeMap<String, String>) -> Result<()> {
+        let _operation = self.operation(id).await;
+        let entry = self.entries.lock().await.get(id).cloned().context("找不到此插件")?;
+        validate_config(&entry.manifest, &config)?;
+        if entry.settings.config == config { return Ok(()); }
+        let settings = Settings { enabled: entry.settings.enabled, config };
+        let active = entry.worker.as_ref().filter(|worker| worker.is_alive());
+        if let Some(worker) = active {
+            self.configure(worker, &entry.manifest, &settings.config).await?;
         }
-        if let Err(error) = write_settings(&path, &settings) {
-            if let Some(worker) = &entry.worker {
-                let _ = self.configure(worker, &entry.settings.endpoint).await;
+        if let Err(error) = write_settings(&self.data_path(id), &settings) {
+            if let Some(worker) = active {
+                let _ = self.configure(worker, &entry.manifest, &entry.settings.config).await;
             }
             return Err(error);
         }
-        entry.settings = settings;
+        let mut entries = self.entries.lock().await;
+        entries.get_mut(id).context("找不到此插件")?.settings = settings;
+        self.publish(&entries);
         Ok(())
     }
 
     pub async fn remove(&self, id: &str) -> Result<()> {
-        let mut entries = self.entries.lock().await;
-        let entry = entries.get_mut(id).context("找不到此插件")?;
+        let _operation = self.operation(id).await;
+        anyhow::ensure!(valid_id(id), "无效插件名称");
         let installed = self.root.join(id);
-        let staged = tempfile::Builder::new()
-            .prefix(".remove-")
-            .tempdir_in(&self.root)?;
+        let staged = tempfile::Builder::new().prefix(".remove-").tempdir_in(&self.root)?;
+        let mut entries = self.entries.lock().await;
+        anyhow::ensure!(entries.contains_key(id) && installed.is_dir(), "找不到此插件");
         fs::rename(&installed, staged.path().join("package"))?;
-        if let Some(worker) = entry.worker.take() {
-            worker.stop();
-        }
-        entries.remove(id);
+        let entry = entries.remove(id).unwrap();
         self.publish(&entries);
+        drop(entries);
+        if let Some(worker) = entry.worker { worker.stop(); }
+        // Data and declared configuration remain in the private plugin-data directory.
         Ok(())
     }
 
     pub async fn web_source(&self, id: &str) -> Result<String> {
+        let _operation = self.operation(id).await;
         let entries = self.entries.lock().await;
         let entry = entries.get(id).context("找不到此插件")?;
-        anyhow::ensure!(
-            entry.manifest.kind == PluginKind::Transport,
-            "此插件没有浏览器组件"
-        );
+        anyhow::ensure!(entry.manifest.browser_extension, "此插件没有浏览器组件");
         let file = self.root.join(id).join(WEB);
-        anyhow::ensure!(
-            fs::metadata(&file)?.len() <= MAX_WEB_BYTES as u64,
-            "浏览器组件过大"
-        );
+        anyhow::ensure!(fs::metadata(&file)?.len() <= MAX_WEB_BYTES as u64, "浏览器组件过大");
         Ok(fs::read_to_string(file)?)
     }
 
     async fn start(
-        &self,
-        path: &Path,
-        manifest: &PluginManifest,
-        endpoint: &str,
+        &self, path: &Path, manifest: &PluginManifest, config: &BTreeMap<String, String>,
     ) -> Result<Arc<Worker>> {
-        let worker = Worker::start(&path.join(worker_name()), &self.home)?;
-        let (version, id): (u32, String) =
-            tokio::time::timeout(Duration::from_secs(5), worker.call("describe", ()))
-                .await
-                .context("插件握手超时")??;
-        anyhow::ensure!(
-            version == VERSION && id == manifest.id,
-            "插件程序与清单不匹配"
-        );
-        if manifest.kind == PluginKind::Transport {
-            self.configure(&worker, endpoint).await?;
+        let worker = Worker::start(&path.join(worker_name()), &self.data_path(&manifest.id), &self.home.join("credentials"))?;
+        let (version, id): (u32, String) = worker.call_with_timeout("describe", (), Duration::from_secs(5)).await.context("插件握手失败")?;
+        anyhow::ensure!(version == VERSION && id == manifest.id, "插件程序与清单不匹配");
+        if manifest.browser_extension || !manifest.settings.is_empty() {
+            self.configure(&worker, manifest, config).await?;
         }
         Ok(worker)
     }
 
-    async fn configure(&self, worker: &Worker, endpoint: &str) -> Result<()> {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            worker.call::<()>(
-                "configure",
-                json!({
-                    "endpoint": endpoint,
-                    "host": format!("ws://{}/ws", self.endpoint),
-                    "token": self.token,
-                }),
-            ),
-        )
-        .await
-        .context("插件配置超时")??;
-        Ok(())
+    async fn configure(&self, worker: &Worker, manifest: &PluginManifest, config: &BTreeMap<String, String>) -> Result<()> {
+        let transport = (manifest.kind == PluginKind::Transport).then(|| TransportHost {
+            host: format!("ws://{}/ws", self.endpoint), token: self.token.clone(),
+        });
+        worker.call_with_timeout::<()>("configure", PluginConfiguration { settings: config.clone(), transport }, Duration::from_secs(5)).await.context("插件配置失败")
     }
 
     fn publish(&self, entries: &BTreeMap<String, Entry>) {
         let mut providers = self.base.clone();
-        let mut local = None;
+        let mut embeddings = BTreeMap::new();
         for entry in entries.values() {
-            let Some(worker) = &entry.worker else {
-                continue;
-            };
+            let Some(worker) = &entry.worker else { continue; };
             if let Some(account) = &entry.manifest.account {
-                providers.push(Arc::new(AccountPlugin {
-                    worker: worker.clone(),
-                    protocols: [account.protocol.clone()],
-                }));
+                providers.push(Arc::new(AccountPlugin { worker: worker.clone(), protocols: [account.protocol.clone()] }));
             }
             if let Some(space) = &entry.manifest.embedding_space {
-                local = Some((worker.clone(), space.clone()));
+                embeddings.insert(entry.manifest.id.clone(), Arc::new(WorkerEmbedding { worker: worker.clone(), space: format!("{}:{}", space, polaris_runtime::util::hash(&serde_json::to_string(&entry.settings.config).unwrap())) }) as Arc<dyn EmbeddingProvider>);
             }
         }
         self.models.set_providers(providers);
-        self.embeddings.set_local_plugin(local);
+        self.embeddings.set_providers(embeddings);
     }
+}
+
+fn default_config(manifest: &PluginManifest) -> BTreeMap<String, String> {
+    manifest.settings.iter().map(|field| (field.id.clone(), field.default.clone())).collect()
+}
+
+fn validate_config(manifest: &PluginManifest, config: &BTreeMap<String, String>) -> Result<()> {
+    anyhow::ensure!(config.len() == manifest.settings.len() && manifest.settings.iter().all(|field| config.get(&field.id).is_some_and(|value| value.len() <= 4096)), "插件设置与清单不匹配");
+    Ok(())
 }
 
 fn unpack_package(file: fs::File, path: &Path) -> Result<(PluginManifest, Option<String>)> {
@@ -428,7 +378,7 @@ fn unpack_package(file: fs::File, path: &Path) -> Result<(PluginManifest, Option
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path.join(worker), fs::Permissions::from_mode(0o700))?;
     }
-    let source = if manifest.kind == PluginKind::Transport {
+    let source = if manifest.browser_extension {
         extract_file(&mut zip, path, WEB, MAX_WEB_BYTES)?;
         Some(fs::read_to_string(path.join(WEB))?)
     } else {
@@ -476,9 +426,13 @@ fn read_manifest(path: &Path) -> Result<PluginManifest> {
     );
     anyhow::ensure!(
         manifest.account.is_some() == (manifest.kind == PluginKind::Account)
-            && manifest.embedding_space.is_some() == (manifest.kind == PluginKind::Embedding),
+            && manifest.embedding_space.is_some() == (manifest.kind == PluginKind::Embedding)
+            && manifest.browser_extension == (manifest.kind == PluginKind::Transport),
         "插件清单与功能类型不匹配"
     );
+    anyhow::ensure!(manifest.kind != PluginKind::Embedding || manifest.id != polaris_runtime::memory::embedding::REMOTE_PROVIDER, "插件 ID 与内置 Provider 冲突");
+    anyhow::ensure!(manifest.settings.len() <= 32 && manifest.settings.iter().all(|field| valid_id(&field.id) && field.default.len() <= 4096), "插件设置定义无效");
+    validate_config(&manifest, &default_config(&manifest))?;
     if let Some(account) = &manifest.account {
         anyhow::ensure!(valid_id(&account.protocol), "账号接入协议无效");
         let url = url::Url::parse(&account.usage_url)?;
@@ -489,10 +443,127 @@ fn read_manifest(path: &Path) -> Result<PluginManifest> {
 
 fn write_settings(path: &Path, settings: &Settings) -> Result<()> {
     use std::io::Write;
+    fs::create_dir_all(path)?;
     let mut staged = tempfile::NamedTempFile::new_in(path)?;
     staged.write_all(&serde_json::to_vec(settings)?)?;
     staged
         .persist(path.join(SETTINGS))
         .map_err(|error| error.error)?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use polaris_core::{EmbeddingSettings, ProviderProfile};
+    use polaris_plugin_sdk::llm::{LlmRequest, ModelId};
+    use serde_json::json;
+
+    fn package(id: &str, kind: &str, version: u32) -> fs::File {
+        let file = tempfile::tempfile().unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let mut manifest = json!({
+            "version": version, "id": id, "name": id, "description": "test",
+            "kind": kind, "settings": [{"id":"path","label":"Path","placeholder":"","default":""}],
+            "browser_extension": false
+        });
+        if kind == "embedding" {
+            manifest["embedding_space"] = json!("test-space");
+        } else {
+            manifest["account"] = json!({"protocol":id,"name":id,"login":"Login",
+                "pending":"Pending","usage_url":"https://example.com"});
+        }
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(MANIFEST, options).unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        zip.start_file(worker_name(), options).unwrap();
+        zip.write_all(include_bytes!("../tests/fixtures/plugin-worker.py")).unwrap();
+        zip.finish().unwrap()
+    }
+
+    async fn setup(home: &Path) -> (Plugins, Embeddings, Arc<Models>) {
+        let store = Arc::new(polaris_runtime::Store::open(home.join("test.db")).await.unwrap());
+        let models = Arc::new(Models::new(store, vec![]));
+        let embeddings = Embeddings::new(home.into());
+        let plugins = Plugins::open(home.into(), "127.0.0.1:9988".parse().unwrap(),
+            "test-token".into(), vec![], models.clone(), embeddings.clone()).await.unwrap();
+        (plugins, embeddings, models)
+    }
+
+    #[tokio::test]
+    async fn independent_embedding_packages_and_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plugins, embeddings, _) = setup(tmp.path()).await;
+        assert!(plugins.install(package("old", "embedding", VERSION - 1)).await.is_err());
+        assert!(!tmp.path().join("plugins/old").exists());
+        plugins.install(package("first", "embedding", VERSION)).await.unwrap();
+        let settings = EmbeddingSettings { provider: Some("first".into()), ..Default::default() };
+        let (vectors, tokens) = embeddings.embed_billed(&settings, vec!["q".into()], true).await.unwrap();
+        assert_eq!(vectors, vec![vec![0.6, 0.8]]);
+        assert_eq!(tokens, 1);
+        let key = embeddings.key(&settings);
+
+        plugins.install(package("second", "embedding", VERSION)).await.unwrap();
+        plugins.set_enabled("second", false).await.unwrap();
+        assert_eq!(embeddings.key(&settings), key);
+        assert_eq!(embeddings.embed_billed(&settings, vec!["q".into()], true).await.unwrap().1, 0);
+        assert!(plugins.configure_settings("first", BTreeMap::new()).await.is_err());
+        plugins.configure_settings("first", BTreeMap::from([("path".into(), "new".into())])).await.unwrap();
+        assert_ne!(embeddings.key(&settings), key);
+        assert_ne!(embeddings.embed_billed(&settings, vec!["q".into()], true).await.unwrap().1, 0);
+        plugins.set_enabled("first", false).await.unwrap();
+        assert!(!embeddings.available(&settings));
+        assert!(embeddings.embed(&settings, vec!["q".into()], true).await.is_err());
+        plugins.set_enabled("first", true).await.unwrap();
+        assert!(embeddings.available(&settings));
+
+        let worker = plugins.entries.lock().await["first"].worker.clone().unwrap();
+        assert!(worker.call::<()>("die", ()).await.is_err());
+        assert!(!embeddings.available(&settings));
+        assert!(plugins.list().await.iter().find(|p| p.manifest.id == "first").unwrap().error.is_some());
+
+        plugins.remove("first").await.unwrap();
+        assert!(!tmp.path().join("plugins/first").exists());
+        assert!(tmp.path().join("plugin-data/first/settings.json").exists());
+        plugins.install(package("first", "embedding", VERSION)).await.unwrap();
+        assert_eq!(plugins.list().await.iter().find(|p| p.manifest.id == "first").unwrap().config["path"], "new");
+        plugins.remove("first").await.unwrap();
+        plugins.remove("second").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn account_proxy_preserves_isolated_execution_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plugins, _, models) = setup(tmp.path()).await;
+        plugins.install(package("account-test", "account", VERSION)).await.unwrap();
+        let profile = ProviderProfile {
+            id: "test-profile".into(), name: "Test".into(), protocol: "account-test".into(),
+            endpoint: String::new(), default_model: "model".into(),
+        };
+        let provider = models.provider(&profile.protocol).unwrap();
+        let client = provider.client(&profile).await.unwrap();
+        assert_eq!(client.execution_identity(), Some(42));
+        let first = client.execution_session().unwrap();
+        let second = client.execution_session().unwrap();
+        let request = LlmRequest {
+            model: ModelId::from("model"), system: None, messages: vec![], temperature: None,
+            max_tokens: None, reasoning_effort: None, context_items: vec![], prompt_cache_key: None,
+        };
+        let a = first.complete(request.clone()).await.unwrap().text;
+        assert_eq!(first.complete(request.clone()).await.unwrap().text, a);
+        let b = second.complete(request).await.unwrap().text;
+        assert_ne!(a, b);
+        drop(first);
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let closed = fs::read_to_string(tmp.path().join("plugin-data/account-test/closed")).unwrap_or_default();
+                if closed.contains(&a) && closed.contains(&b) { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        plugins.set_enabled("account-test", false).await.unwrap();
+        assert!(models.provider("account-test").is_err());
+        plugins.remove("account-test").await.unwrap();
+    }
 }

@@ -1,7 +1,16 @@
 {
-  "version": 1,
+  "version": 2,
   "id": "webrtc-remote-connection",
   "name": "跨设备访问",
   "description": "在另一台电脑或手机上打开这台电脑里的 Polaris。",
-  "kind": "transport"
+  "kind": "transport",
+  "settings": [
+    {
+      "id": "signal-endpoint",
+      "label": "信令服务器地址",
+      "placeholder": "wss://…",
+      "default": ""
+    }
+  ],
+  "browser_extension": true
 }

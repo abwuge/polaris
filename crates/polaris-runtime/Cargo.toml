@@ -7,6 +7,7 @@ license.workspace = true
 description = "Polaris runtime: model execution, task orchestration and memory"
 
 [dependencies]
+polaris-plugin-sdk = { path = "../polaris-plugin-sdk" }
 polaris-core = { path = "../polaris-core" }
 tokio.workspace = true
 tokio-util = "0.7"

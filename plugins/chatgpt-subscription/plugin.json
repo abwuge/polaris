@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "id": "chatgpt-subscription",
   "name": "ChatGPT 订阅",
   "description": "登录 ChatGPT 并使用账号授权的订阅模型。",
@@ -10,5 +10,7 @@
     "login": "Continue with ChatGPT",
     "pending": "等待在浏览器中完成 ChatGPT 授权",
     "usage_url": "https://chatgpt.com/settings/usage"
-  }
+  },
+  "settings": [],
+  "browser_extension": false
 }

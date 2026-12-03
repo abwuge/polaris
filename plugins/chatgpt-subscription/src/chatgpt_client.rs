@@ -10,7 +10,7 @@ pub struct ChatGptClient {
     provider_id: String,
     execution_identity: u64,
     http: reqwest::Client,
-    responses_session: Option<tokio::sync::Mutex<polaris_api_models::responses_ws::Session>>,
+    responses_session: Option<tokio::sync::Mutex<polaris_responses::responses_ws::Session>>,
 }
 impl ChatGptClient {
     pub fn new(auth: Arc<ChatGptAuth>, provider_id: String, account_email: &str) -> Self {
@@ -20,13 +20,14 @@ impl ChatGptClient {
             auth,
             provider_id,
             execution_identity,
-            http: polaris_api_models::http_client(),
+            http: polaris_responses::http_client(),
             responses_session: None,
         }
     }
 }
 #[async_trait]
 impl LlmClient for ChatGptClient {
+    fn uses_remote_compaction(&self, _model: &polaris_plugin_sdk::llm::ModelId) -> bool { true }
     fn execution_identity(&self) -> Option<u64> {
         Some(self.execution_identity)
     }
@@ -47,11 +48,12 @@ impl LlmClient for ChatGptClient {
             .access_token(&self.provider_id)
             .await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
-        polaris_api_models::remote_compaction::compact(
+        polaris_responses::remote_compaction::compact(
             &self.http,
             "https://api.openai.com/v1",
             &token,
             request,
+            Some(subscription_error),
         )
         .await
     }
@@ -66,9 +68,19 @@ impl LlmClient for ChatGptClient {
             return session
                 .lock()
                 .await
-                .complete(&self.http, endpoint, Some(&token), request)
+                .complete(&self.http, endpoint, Some(&token), request, Some(subscription_error))
                 .await;
         }
-        polaris_api_models::responses::complete(&self.http, endpoint, Some(&token), request).await
+        polaris_responses::responses::complete(&self.http, endpoint, Some(&token), request, Some(subscription_error)).await
     }
+}
+
+
+fn subscription_error(error: &serde_json::Value) -> Option<LlmError> {
+    Some(LlmError::Provider(match error["code"].as_str()? {
+        "subscription_sharing_usage_limit_exceeded" => "ChatGPT 应用额度已用完，请在 ChatGPT 设置中查看用量".into(),
+        "subscription_sharing_user_not_eligible" => "当前账号或工作区无法使用 ChatGPT 订阅".into(),
+        "subscription_sharing_usage_unavailable" => "暂时无法查询 ChatGPT 额度，请稍后重试".into(),
+        _ => return None,
+    }))
 }

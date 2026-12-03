@@ -1,0 +1,6 @@
+{
+  "worker": "polaris-local-memory-embeddings",
+  "features": [],
+  "client": null,
+  "extra_binaries": []
+}

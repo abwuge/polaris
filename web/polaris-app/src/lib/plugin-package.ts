@@ -45,7 +45,7 @@ export async function readLocalInterface(file: File): Promise<{ id: string; sour
   try {
     files = unzipSync(new Uint8Array(await file.arrayBuffer()), {
       filter: ({ name, originalSize }) => (name === "plugin.json" && originalSize <= 64 * 1024) ||
-        (name === "transport.js" && originalSize <= 256 * 1024),
+        (name === "client.js" && originalSize <= 256 * 1024),
     });
   } catch {
     throw new Error("无法打开 ZIP 插件包");
@@ -60,9 +60,9 @@ export async function readLocalInterface(file: File): Promise<{ id: string; sour
   } catch {
     throw new Error("无法读取插件包里的清单");
   }
-  if (manifest.kind !== "transport" || !files["transport.js"]) {
+  if (manifest.version !== 2 || manifest.browser_extension !== true || !files["client.js"]) {
     throw new Error("请先连接 Polaris，再安装这个插件");
   }
   if (typeof manifest.id !== "string") throw new Error("插件包里的名称无效");
-  return { id: manifest.id, source: decoder.decode(files["transport.js"]) };
+  return { id: manifest.id, source: decoder.decode(files["client.js"]) };
 }

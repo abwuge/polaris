@@ -20,7 +20,8 @@ use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::Client;
 use genai::{ModelIden, ServiceTarget};
 
-use polaris_runtime::settings::{load_api_key, read_credential, write_credential, ProviderProfile};
+use polaris_plugin_sdk::credentials::{load_api_key, read_credential, write_credential};
+use polaris_core::ProviderProfile;
 
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUsage, TransientKind};
 
@@ -29,7 +30,7 @@ pub struct GenaiClient {
     protocol: String,
     execution_identity: u64,
     http: reqwest::Client,
-    responses_session: Option<tokio::sync::Mutex<super::responses_ws::Session>>,
+    responses_session: Option<tokio::sync::Mutex<polaris_responses::responses_ws::Session>>,
 }
 
 impl GenaiClient {
@@ -97,7 +98,7 @@ impl GenaiClient {
             inner: client,
             protocol: profile.protocol.clone(),
             execution_identity,
-            http: super::http_client(),
+            http: polaris_responses::http_client(),
             responses_session: None,
         })
     }
@@ -118,6 +119,7 @@ pub(crate) fn adapter_for(p: &str) -> Result<AdapterKind, LlmError> {
 
 #[async_trait]
 impl LlmClient for GenaiClient {
+    fn uses_remote_compaction(&self, model: &polaris_plugin_sdk::llm::ModelId) -> bool { model.is_gpt() }
     fn execution_identity(&self) -> Option<u64> {
         (self.protocol == "openai").then_some(self.execution_identity)
     }
@@ -149,11 +151,12 @@ impl LlmClient for GenaiClient {
             .await
             .map_err(provider_error)?;
         let token = target.auth.single_key_value().unwrap_or_default();
-        super::remote_compaction::compact(
+        polaris_responses::remote_compaction::compact(
             &self.http,
             target.endpoint.base_url(),
             &token,
             request,
+            None,
         )
         .await
     }
@@ -173,10 +176,10 @@ impl LlmClient for GenaiClient {
                 return session
                     .lock()
                     .await
-                    .complete(&self.http, endpoint, token.as_deref(), request)
+                    .complete(&self.http, endpoint, token.as_deref(), request, None)
                     .await;
             }
-            return super::responses::complete(&self.http, endpoint, token.as_deref(), request)
+            return polaris_responses::responses::complete(&self.http, endpoint, token.as_deref(), request, None)
                 .await;
         }
         if !request.context_items.is_empty() {
@@ -285,7 +288,7 @@ fn visual_provider_error(error: genai::Error, has_images: bool) -> LlmError {
 
 fn classify_genai_error(error: &genai::Error) -> Option<LlmError> {
     use genai::{webc, Error};
-    use super::transport_error as transport;
+    use polaris_responses::transport_error as transport;
 
     match error {
         Error::HttpError { status, body, .. } => transport::http(status.as_u16(), body, None),
@@ -325,11 +328,11 @@ fn provider_error(error: genai::Error) -> LlmError {
         Error::RequiresApiKey { .. } | Error::NoAuthData { .. } | Error::NoAuthResolver { .. } => {
             "请在设置中填写 API Key".into()
         }
-        Error::HttpError { status, .. } => super::http_error(status.as_u16()),
+        Error::HttpError { status, .. } => polaris_responses::http_error(status.as_u16()),
         Error::WebAdapterCall { webc_error, .. } | Error::WebModelCall { webc_error, .. } => {
             match webc_error {
                 webc::Error::ResponseFailedStatus { status, .. } => {
-                    super::http_error(status.as_u16())
+                    polaris_responses::http_error(status.as_u16())
                 }
                 webc::Error::Reqwest(error) if error.is_timeout() => "模型请求超时，请重试".into(),
                 webc::Error::Reqwest(error) if error.is_connect() => {
@@ -340,7 +343,7 @@ fn provider_error(error: genai::Error) -> LlmError {
         }
         Error::WebStream { error, .. } => {
             if let Some(Error::HttpError { status, .. }) = error.downcast_ref::<Error>() {
-                super::http_error(status.as_u16())
+                polaris_responses::http_error(status.as_u16())
             } else if let Some(error) = error.downcast_ref::<reqwest::Error>() {
                 if error.is_connect() {
                     "无法连接模型接口，请检查服务地址".into()
@@ -380,7 +383,7 @@ impl ApiProvider {
 }
 
 #[async_trait]
-impl polaris_runtime::llm::models::ModelProvider for ApiProvider {
+impl polaris_plugin_sdk::llm::models::ModelProvider for ApiProvider {
     fn protocols(&self) -> Vec<&str> {
         vec![
             "openai",
@@ -546,7 +549,7 @@ mod tests {
             });
             assert!(matches!(
                 error,
-                polaris_runtime::llm::LlmError::ContextLength
+                polaris_plugin_sdk::llm::LlmError::ContextLength
             ));
             assert!(!error.to_string().contains("private prompt"));
         }
@@ -560,7 +563,7 @@ mod tests {
                     canonical_reason: "failure".into(),
                     body: r#"{"error":{"code":"insufficient_quota","message":"credential value"}}"#.into()
                 }),
-                polaris_runtime::llm::LlmError::Provider(_)
+                polaris_plugin_sdk::llm::LlmError::Provider(_)
             ));
         }
     }
@@ -568,7 +571,7 @@ mod tests {
     #[test]
     fn genai_classifies_rate_pressure_with_retry_hint_when_available() {
         use genai::{webc, Error, ModelIden};
-        use polaris_runtime::llm::{LlmError, TransientKind};
+        use polaris_plugin_sdk::llm::{LlmError, TransientKind};
         use reqwest::{header, StatusCode};
         use std::time::Duration;
 

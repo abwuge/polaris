@@ -190,7 +190,7 @@ impl MemoryService {
         let (status, message) = match result {
             Ok(true) => ("completed", "已根据历史证据更新记忆".into()),
             Ok(false) => ("completed", "本轮证据未支持变更".into()),
-            Err(ref error) => ("failed", self.store.memory_scrub(&error.to_string()).await),
+            Err(ref error) => ("failed", self.store.redact(&error.to_string()).await),
         };
         let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
         if result.is_ok() {
@@ -323,7 +323,7 @@ impl MemoryService {
         ids: &[&String],
     ) -> Result<HashMap<String, Vec<Vec<f32>>>> {
         let mut vectors = HashMap::<String, Vec<Vec<f32>>>::new();
-        if settings.embedding.backend == "disabled" {
+        if !self.embeddings.available(&settings.embedding) {
             return Ok(vectors);
         }
         let rows = sqlx::query(
@@ -368,7 +368,7 @@ impl MemoryService {
         let mut sources = Vec::new();
         for row in rows {
             let mut evidence: MemoryEvidence = serde_json::from_str(row.get("body"))?;
-            let excerpt = context_excerpt(&self.store.memory_scrub(&evidence.content).await, 600);
+            let excerpt = context_excerpt(&self.store.redact(&evidence.content).await, 600);
             evidence.truncated |= excerpt != evidence.content;
             evidence.content = excerpt;
             sources.push(Witness {
@@ -376,8 +376,8 @@ impl MemoryService {
                 workspace: super::scope(row.get("workspace")),
             });
         }
-        let title = self.store.memory_scrub(&record.title).await;
-        let content = self.store.memory_scrub(&record.content).await;
+        let title = self.store.redact(&record.title).await;
+        let content = self.store.redact(&record.content).await;
         let title_preview = context_excerpt(&title, 150);
         let content_preview = context_excerpt(&content, 1200);
         Ok(Some(Entry {

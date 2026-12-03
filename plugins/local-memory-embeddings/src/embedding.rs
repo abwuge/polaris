@@ -1,10 +1,12 @@
 //! One CPU model per server; a dedicated thread gives query requests priority.
-use polaris_runtime::memory::{hash, embedding::normalize};
+fn hash(text: &str) -> String { format!("{:x}", Sha256::digest(text.as_bytes())) }
 use fastembed::{
     InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel,
 };
 use futures_util::StreamExt;
-use polaris_core::EmbeddingSettings;
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct LocalConfig { pub model_dir: String }
+use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,12 +33,14 @@ struct State {
     key: String,
     status: String,
     channels: Option<Channels>,
-    cache: HashMap<String, Vec<f32>>,
+    generation: u64,
+    init: Option<tokio::task::AbortHandle>,
 }
 #[derive(Clone)]
 pub struct Embeddings {
     home: PathBuf,
     state: Arc<Mutex<State>>,
+    next: Arc<AtomicU64>,
 }
 #[derive(Deserialize)]
 struct Manifest {
@@ -47,44 +51,41 @@ struct Manifest {
 }
 impl Embeddings {
     pub fn new(home: PathBuf) -> Self {
-        Self { home, state: Arc::new(Mutex::new(State::default())) }
+        Self { home, state: Arc::new(Mutex::new(State::default())), next: Arc::new(AtomicU64::new(1)) }
     }
 
     pub fn status(&self) -> String {
         self.state.lock().unwrap().status.clone()
     }
-    pub fn key(settings: &EmbeddingSettings) -> String {
-        hash(&format!(
-            "e5-480-v1:{}:{}:{}:{}:{}:{}",
-            settings.backend,
-            settings.local_model_dir,
-            settings.provider_id,
-            settings.endpoint,
-            settings.model,
-            include_str!("model-manifest.json")
-        ))
+    pub fn key(settings: &LocalConfig) -> String {
+        hash(&format!("e5-480-v1:{}:{}", settings.model_dir, include_str!("model-manifest.json")))
+    }
+
+    pub fn deactivate(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(init) = state.init.take() { init.abort(); }
+        *state = State::default();
     }
     /// Initialization/download never blocks a task. Failures retry after the worker's backoff.
-    pub fn ensure(&self, settings: &EmbeddingSettings) {
+    pub fn ensure(&self, settings: &LocalConfig) {
         let key = Self::key(settings);
         let mut s = self.state.lock().unwrap();
         if s.key == key {
             return;
         }
+        if let Some(init) = s.init.take() { init.abort(); }
+        let generation = self.next.fetch_add(1, Ordering::Relaxed);
         *s = State {
             key: key.clone(),
-            status: format!("{}: initializing", settings.backend),
+            generation,
+            status: "initializing".into(),
             ..State::default()
         };
-        if settings.backend != "local" {
-            s.status = settings.backend.clone();
-            return;
-        }
         let this = self.clone();
         let settings = settings.clone();
         drop(s);
-        tokio::spawn(async move {
-            let result = this.local_dir(&settings).await;
+        let init = tokio::spawn(async move {
+            let result = this.local_dir(&settings, generation).await;
             match result {
                 Ok(dir) => {
                     let this2 = this.clone();
@@ -96,7 +97,7 @@ impl Embeddings {
                                 let (btx, brx) = mpsc::channel();
                                 {
                                     let mut s = this2.state.lock().unwrap();
-                                    if s.key != key {
+                                    if s.generation != generation {
                                         return;
                                     }
                                     s.channels = Some(Channels {
@@ -127,22 +128,25 @@ impl Embeddings {
                                     let _ = req.answer.send(res);
                                 }
                             }
-                            Err(_) => this2.failed(&key, "model initialization failed"),
+                            Err(_) => this2.failed(generation, "model initialization failed"),
                         })
                         .expect("embedding worker thread");
                 }
-                Err(error) => this.failed(&key,if error.contains("range") {"model range download failed; completed ranges retained"}else if error.contains("checksum") {"model checksum verification failed"}else {"model download failed; partial download retained, keyword recall remains available"}),
+                Err(error) => this.failed(generation,if error.contains("range") {"model range download failed; completed ranges retained"}else if error.contains("checksum") {"model checksum verification failed"}else {"model download failed; partial download retained, keyword recall remains available"}),
             }
         });
+        let mut state = self.state.lock().unwrap();
+        if state.generation == generation { state.init = Some(init.abort_handle()); }
+        else { init.abort(); }
     }
-    fn failed(&self, key: &str, msg: &str) {
+    fn failed(&self, generation: u64, msg: &str) {
         let mut s = self.state.lock().unwrap();
-        if s.key == key {
+        if s.generation == generation {
             s.status = msg.into();
             s.channels = None;
         }
     }
-    pub fn retry(&self, settings: &EmbeddingSettings) {
+    pub fn retry(&self, settings: &LocalConfig) {
         let key = Self::key(settings);
         let mut s = self.state.lock().unwrap();
         if s.key == key && s.channels.is_none() && s.status.contains("failed") {
@@ -151,12 +155,12 @@ impl Embeddings {
         drop(s);
         self.ensure(settings);
     }
-    async fn local_dir(&self, settings: &EmbeddingSettings) -> Result<PathBuf, String> {
+    async fn local_dir(&self, settings: &LocalConfig, generation: u64) -> Result<PathBuf, String> {
         let manifest: Manifest =
             serde_json::from_str(include_str!("model-manifest.json")).map_err(|e| e.to_string())?;
-        let custom = !settings.local_model_dir.is_empty();
+        let custom = !settings.model_dir.is_empty();
         let dir = if custom {
-            PathBuf::from(&settings.local_model_dir)
+            PathBuf::from(&settings.model_dir)
         } else {
             self.home
                 .join("models/multilingual-e5-small")
@@ -178,6 +182,7 @@ impl Embeddings {
             }
             {
                 let mut s = self.state.lock().unwrap();
+                if s.generation != generation { return Err("initialization cancelled".into()); }
                 s.status = format!("local: downloading {file}");
             }
             tokio::fs::create_dir_all(path.parent().unwrap())
@@ -204,7 +209,7 @@ impl Embeddings {
                 .get(file)
                 .filter(|size| **size > 64 * 1024 * 1024)
             {
-                self.download_large(&manifest, file, &tmp, offset, *total)
+                self.download_large(&manifest, file, &tmp, offset, *total, generation)
                     .await?;
                 let verify = tmp.clone();
                 let checksum = expected.clone();
@@ -282,6 +287,7 @@ impl Embeddings {
         tmp: &Path,
         offset: u64,
         total: u64,
+        generation: u64,
     ) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
         if offset > total {
@@ -364,8 +370,9 @@ impl Embeddings {
                 .map_err(|e| e.to_string())?
                 .len();
             paths.push((start, path));
-            self.state.lock().unwrap().status =
-                format!("local: downloading {file} ({completed}/{total} bytes)");
+            let mut state = self.state.lock().unwrap();
+            if state.generation != generation { return Err("initialization cancelled".into()); }
+            state.status = format!("local: downloading {file} ({completed}/{total} bytes)");
         }
         paths.sort_by_key(|(start, _)| *start);
         let mut output = tokio::fs::OpenOptions::new()
@@ -390,24 +397,15 @@ impl Embeddings {
     }
     pub async fn embed(
         &self,
-        settings: &EmbeddingSettings,
+        settings: &LocalConfig,
         texts: Vec<String>,
         query: bool,
     ) -> Result<Encoded, String> {
         self.ensure(settings);
-        let key = hash(&texts.join("\0"));
-        if query {
-            if let Some(v) = self.state.lock().unwrap().cache.get(&key) {
-                return Ok(vec![v.clone()]);
-            }
-        }
-        let channels = self
-            .state
-            .lock()
-            .unwrap()
-            .channels
-            .clone()
-            .ok_or("local model not ready")?;
+        let (generation, channels) = {
+            let state = self.state.lock().unwrap();
+            (state.generation, state.channels.clone().ok_or("local model not ready")?)
+        };
         let (tx, rx) = oneshot::channel();
         let req = Request {
             texts,
@@ -422,15 +420,8 @@ impl Embeddings {
         .send(req)
         .map_err(|_| "embedding worker closed")?;
         let res = rx.await.map_err(|_| "embedding request cancelled")??;
-        if self.state.lock().unwrap().key != Self::key(settings) {
-            return Err("embedding backend changed during request".into());
-        }
-        if query && res.len() == 1 {
-            let mut s = self.state.lock().unwrap();
-            if s.cache.len() >= 256 {
-                s.cache.clear();
-            }
-            s.cache.insert(key, res[0].clone());
+        if self.state.lock().unwrap().generation != generation {
+            return Err("embedding model changed during request".into());
         }
         Ok(res)
     }
@@ -517,9 +508,7 @@ fn encode(
             model
                 .embed(batch, Some(4))
                 .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(normalize)
-                .collect::<Result<Encoded, String>>()?,
+                .into_iter(),
         );
     }
     Ok(out)

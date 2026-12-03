@@ -129,7 +129,7 @@ async fn main() -> anyhow::Result<()> {
             {
                 println!(
                     "{role:?} {status:?}: {}",
-                    polaris_runtime::memory::scrub(&summary)
+                    polaris_runtime::util::scrub(&summary)
                         .chars()
                         .take(1000)
                         .collect::<String>()

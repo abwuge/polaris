@@ -16,7 +16,14 @@ use sha2::{Digest, Sha256};
 use crate::command::{self, ExecOutput};
 use crate::conversations::{ConversationAccess, ConversationAction};
 use crate::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role, TokenUsage};
-use crate::memory::{LiveReflection, MemoryProposal, LIVE_REFLECTION_OBSERVATIONS};
+
+
+/// A domain extension may add instructions and interpret its own response field.
+pub(crate) trait StepExtension: Send + Sync {
+    fn follows(&self, archived_steps: usize) -> bool;
+    fn instruction(&self) -> String;
+    fn result(&self, response: &str) -> Option<serde_json::Value>;
+}
 
 const EXECUTOR_SYSTEM: &str = include_str!("../../../prompts/executor.md");
 const MAX_FILE_OBSERVATIONS: usize = 128;
@@ -172,7 +179,7 @@ pub struct Executor {
     file_observations: VecDeque<FileObservation>,
     between_steps: Vec<(usize, Message)>,
     project_peers: Option<ProjectPeerContext>,
-    reflected_through_step: usize,
+    observations_delivered_through: usize,
     /// Latest correction / reminder injected from the Supervisor.
     pending_intervention: Option<String>,
     goal_text: String,
@@ -237,7 +244,7 @@ impl Executor {
             file_observations: VecDeque::new(),
             between_steps: Vec::new(),
             project_peers: None,
-            reflected_through_step: 0,
+            observations_delivered_through: 0,
             pending_intervention: None,
             goal_text,
             followup: None,
@@ -421,7 +428,7 @@ impl Executor {
             return Ok(false);
         }
         let source = self.history_text(end);
-        if self.model.is_gpt() {
+        if self.context_client.uses_remote_compaction(&self.model) {
             let mut input = self.compacted_items.clone();
             for (i, h) in self.history.iter().take(end).enumerate() {
                 let step = h.action_json();
@@ -520,8 +527,8 @@ impl Executor {
 
     pub(crate) async fn decide_step(
         &mut self,
-        reflection: Option<&LiveReflection>,
-    ) -> Result<(ExecutorStep, Option<Vec<MemoryProposal>>)> {
+        reflection: Option<&dyn StepExtension>,
+    ) -> Result<(ExecutorStep, Option<serde_json::Value>)> {
         let mut compacted_this_step = false;
         if self.context.enabled
             && self.context.trigger_bytes.is_some_and(|threshold| {
@@ -546,7 +553,7 @@ impl Executor {
                 match self.client.complete(self.request(messages)).await {
                     Ok(response) => break response,
                     Err(LlmError::ContextLength) if self.context.enabled => {
-                        if self.model.is_gpt() && compacted_this_step {
+                        if self.context_client.uses_remote_compaction(&self.model) && compacted_this_step {
                             return Err(LlmError::ContextLength.into());
                         }
                         if !self.compact_history().await? {
@@ -587,9 +594,9 @@ impl Executor {
     pub(crate) async fn execute_step(
         &mut self,
         step: ExecutorStep,
-        changes: Option<Vec<MemoryProposal>>,
+        changes: Option<serde_json::Value>,
         conversations: Option<&ConversationAccess<'_>>,
-    ) -> Result<(String, Option<Vec<MemoryProposal>>)> {
+    ) -> Result<(String, Option<serde_json::Value>)> {
         if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Run { .. }) {
             self.track_workspace().await?;
         }
@@ -703,20 +710,20 @@ impl Executor {
         }
     }
 
-    pub(crate) fn reflection_observations(&mut self) -> Option<Vec<(usize, String)>> {
+    pub(crate) fn take_evidence_observations(&mut self, count: usize) -> Option<Vec<(usize, String)>> {
         let mut seen = std::collections::HashSet::new();
         let observations: Vec<_> = self.history.iter().enumerate()
             .filter_map(|(index, entry)| {
                 let step = self.archived_steps + index + 1;
                 let id = entry.evidence_id.as_ref()?;
-                (step > self.reflected_through_step && seen.insert(id)).then(|| (step, id.clone()))
+                (step > self.observations_delivered_through && seen.insert(id)).then(|| (step, id.clone()))
             })
-            .take(LIVE_REFLECTION_OBSERVATIONS)
+            .take(count)
             .collect();
-        if observations.len() < LIVE_REFLECTION_OBSERVATIONS {
+        if observations.len() < count {
             return None;
         }
-        self.reflected_through_step = observations.last().unwrap().0;
+        self.observations_delivered_through = observations.last().unwrap().0;
         Some(observations)
     }
 
@@ -1119,7 +1126,7 @@ fn normalize_task_title(title: &str) -> Option<String> {
     if title.is_empty() || title.chars().count() > 80 {
         return None;
     }
-    let redacted = crate::memory::scrub(title);
+    let redacted = crate::util::scrub(title);
     (redacted.chars().count() <= 80).then_some(redacted)
 }
 
@@ -1212,6 +1219,7 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl LlmClient for Remote {
+    fn uses_remote_compaction(&self, _model: &polaris_plugin_sdk::llm::ModelId) -> bool { true }
         async fn complete(
             &self,
             request: LlmRequest,

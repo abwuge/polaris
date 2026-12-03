@@ -20,12 +20,12 @@ async fn main() -> anyhow::Result<()> {
     let store = Arc::new(Store::open(&db).await?);
     let memory = MemoryService::new(store.clone(), home.clone());
     let executable = PathBuf::from(std::env::var("POLARIS_MEMORY_PLUGIN")?);
-    let plugin = polaris_runtime::plugin_io::Worker::start(&executable, &home)?;
-    memory.embeddings.set_local_plugin(Some((plugin, "memory-bench".into())));
-    let mut settings = EmbeddingSettings { backend: "local".into(), ..EmbeddingSettings::default() };
-    if let Ok(dir) = std::env::var("POLARIS_MEMORY_MODEL_DIR") {
-        settings.local_model_dir = dir;
-    }
+    let plugin = polaris_plugin_sdk::plugin_io::Worker::start(&executable, &home, &home.join("credentials"))?;
+    let space = std::env::var("POLARIS_MEMORY_SPACE")?;
+    let config: std::collections::BTreeMap<String, String> = serde_json::from_str(&std::env::var("POLARIS_MEMORY_PLUGIN_CONFIG")?)?;
+    plugin.call::<()>("configure", polaris_plugin_sdk::plugin_io::PluginConfiguration { settings: config, transport: None }).await?;
+    memory.embeddings.set_providers(std::collections::BTreeMap::from([("bench".into(), Arc::new(polaris_plugin_sdk::embedding::WorkerEmbedding { worker: plugin, space }) as Arc<dyn polaris_plugin_sdk::embedding::EmbeddingProvider>)]));
+    let settings = EmbeddingSettings { provider: Some("bench".into()), ..EmbeddingSettings::default() };
     let start = Instant::now();
     loop {
         memory.embeddings.prepare(&settings, true).await;
@@ -246,11 +246,6 @@ async fn main() -> anyhow::Result<()> {
         .map_err(anyhow::Error::msg)?;
     println!("query_during_background_ms={}", start.elapsed().as_millis());
     concurrent.await?;
-    println!(
-        "offline_recheck: rerun with POLARIS_MEMORY_MODEL_DIR={} (local-only, checksums verified)",
-        home.join("models/multilingual-e5-small/614241f622f53c4eeff9890bdc4f31cfecc418b3")
-            .display()
-    );
     Ok(())
 }
 async fn store_pool(db: &std::path::Path) -> anyhow::Result<sqlx::SqlitePool> {

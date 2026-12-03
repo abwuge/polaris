@@ -1,20 +1,34 @@
-//! Remote embedding API and the connection to an installed local embedding plugin.
-use super::hash;
-use crate::plugin_io::Worker;
-use polaris_core::EmbeddingSettings;
+//! Provider-independent vector indexing and a built-in remote API provider.
+use crate::util::hash;
+use polaris_core::{EmbeddingSettings, RemoteEmbeddingSettings};
+use polaris_plugin_sdk::embedding::{EmbeddingBatch, EmbeddingProvider, EmbeddingRequest};
+pub use polaris_plugin_sdk::embedding::{cosine, normalize};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
+pub const REMOTE_PROVIDER: &str = "remote";
 type Encoded = Vec<Vec<f32>>;
-type LocalPlugin = (Arc<Worker>, String);
+
+#[derive(Clone)]
+struct Selection {
+    key: String,
+    generation: u64,
+    provider: Option<Arc<dyn EmbeddingProvider>>,
+}
+
+impl Selection {
+    fn same(&self, other: &Self) -> bool {
+        self.key == other.key && self.generation == other.generation
+    }
+}
 
 #[derive(Default)]
 struct State {
-    key: String,
+    selection: Option<Selection>,
     status: String,
     dimensions: Option<usize>,
     query_vectors: VecDeque<(String, Vec<f32>)>,
@@ -24,7 +38,8 @@ struct State {
 pub struct Embeddings {
     home: PathBuf,
     state: Arc<Mutex<State>>,
-    local: Arc<RwLock<Option<LocalPlugin>>>,
+    activation: Arc<tokio::sync::Mutex<()>>,
+    providers: Arc<RwLock<BTreeMap<String, Arc<dyn EmbeddingProvider>>>>,
     http: reqwest::Client,
 }
 
@@ -43,79 +58,77 @@ impl Embeddings {
         Self {
             home,
             state: Arc::new(Mutex::new(State::default())),
-            local: Arc::new(RwLock::new(None)),
+            activation: Default::default(),
+            providers: Default::default(),
             http,
         }
     }
 
-    pub fn set_local_plugin(&self, plugin: Option<LocalPlugin>) {
-        *self.local.write().unwrap() = plugin;
-        *self.state.lock().unwrap() = State::default();
+    /// Replace capability registrations, without disturbing an unchanged provider.
+    pub fn set_providers(&self, providers: BTreeMap<String, Arc<dyn EmbeddingProvider>>) {
+        *self.providers.write().unwrap() = providers;
+    }
+
+    fn selection(&self, settings: &EmbeddingSettings) -> Selection {
+        let provider: Option<Arc<dyn EmbeddingProvider>> = match settings.provider.as_deref() {
+            Some(REMOTE_PROVIDER) => Some(Arc::new(RemoteProvider {
+                config: settings.remote.clone(),
+                http: self.http.clone(),
+                home: self.home.clone(),
+            })),
+            Some(id) => self.providers.read().unwrap().get(id).filter(|p| p.available()).cloned(),
+            None => None,
+        };
+        let space = provider.as_ref().map(|p| p.space());
+        let generation = provider.as_ref().map_or(0, |p| p.generation());
+        let key = hash(&serde_json::to_string(&(&settings.provider, space)).unwrap());
+        Selection { key, generation, provider }
+    }
+
+    pub fn key(&self, settings: &EmbeddingSettings) -> String {
+        self.selection(settings).key
+    }
+
+    pub fn available(&self, settings: &EmbeddingSettings) -> bool {
+        self.selection(settings).provider.is_some()
     }
 
     pub fn status(&self) -> String {
         self.state.lock().unwrap().status.clone()
     }
 
-    pub fn key(&self, settings: &EmbeddingSettings) -> String {
-        let local = self.local.read().unwrap();
-        hash(&format!(
-            "embedding-v1:{}:{}:{}:{}:{}:{}",
-            settings.backend,
-            settings.local_model_dir,
-            settings.provider_id,
-            settings.endpoint,
-            settings.model,
-            local
-                .as_ref()
-                .filter(|_| settings.backend == "local")
-                .map_or("", |(_, space)| space),
-        ))
-    }
-
-    pub fn available(&self, settings: &EmbeddingSettings) -> bool {
-        match settings.backend.as_str() {
-            "local" => self.local.read().unwrap().is_some(),
-            "remote" => true,
-            _ => false,
+    async fn activate(&self, selection: &Selection) {
+        let _activation = self.activation.lock().await;
+        let previous = {
+            let mut state = self.state.lock().unwrap();
+            if state.selection.as_ref().is_some_and(|s| s.same(selection)) { return; }
+            let previous = state.selection.take();
+            *state = State {
+                selection: Some(selection.clone()),
+                status: if selection.provider.is_some() { "initializing".into() } else { "disabled or unavailable".into() },
+                ..State::default()
+            };
+            previous.and_then(|s| s.provider)
+        };
+        if let Some(previous) = previous {
+            // Different registered worker/model, or disabled. The old provider owns its resources.
+            if selection.provider.as_ref().is_none_or(|next| next.generation() != previous.generation() || next.space() != previous.space()) {
+                previous.deactivate().await;
+            }
         }
     }
 
     pub async fn prepare(&self, settings: &EmbeddingSettings, retry: bool) {
-        let local = self
-            .local
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|(worker, _)| worker.clone());
-        let status = match (settings.backend.as_str(), local) {
-            ("local", Some(worker)) => {
-                match tokio::time::timeout(
-                    Duration::from_secs(2),
-                    worker.call::<String>(
-                        "prepare",
-                        serde_json::json!({ "settings": settings, "retry": retry }),
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(status)) => status,
-                    Ok(Err(error)) => error.to_string(),
-                    Err(_) => "本地向量插件响应超时".into(),
-                }
-            }
-            ("local", None) => "本地记忆向量插件未启用".into(),
-            (backend, _) => backend.to_owned(),
+        let selection = self.selection(settings);
+        self.activate(&selection).await;
+        let status = match &selection.provider {
+            Some(provider) => provider.prepare(retry).await.unwrap_or_else(|error| error),
+            None => if settings.provider.is_some() { "向量 Provider 不可用".into() } else { "disabled".into() },
         };
-        let key = self.key(settings);
         let mut state = self.state.lock().unwrap();
-        if state.key != key {
-            *state = State {
-                key,
-                ..State::default()
-            };
+        if state.selection.as_ref().is_some_and(|s| s.same(&selection)) {
+            state.status = status;
         }
-        state.status = status;
     }
 
     pub async fn embed(
@@ -124,9 +137,7 @@ impl Embeddings {
         texts: Vec<String>,
         query: bool,
     ) -> Result<Encoded, String> {
-        self.embed_billed(settings, texts, query)
-            .await
-            .map(|(vectors, _)| vectors)
+        self.embed_billed(settings, texts, query).await.map(|(vectors, _)| vectors)
     }
 
     pub async fn embed_billed(
@@ -135,80 +146,75 @@ impl Embeddings {
         texts: Vec<String>,
         query: bool,
     ) -> Result<(Encoded, u32), String> {
-        if query && matches!(settings.backend.as_str(), "local" | "remote") {
-            self.embed_queries(settings, texts).await
+        let selection = self.selection(settings);
+        self.activate(&selection).await;
+        if selection.provider.is_none() {
+            return Err("向量 Provider 不可用".into());
+        }
+        if texts.is_empty() { return Ok((Vec::new(), 0)); }
+        if query {
+            self.embed_queries(settings, &selection, texts).await
         } else {
-            self.embed_uncached(settings, texts, query).await
+            self.embed_uncached(settings, &selection, texts, false).await
         }
     }
 
     async fn embed_uncached(
         &self,
         settings: &EmbeddingSettings,
+        selection: &Selection,
         texts: Vec<String>,
         query: bool,
     ) -> Result<(Encoded, u32), String> {
-        match settings.backend.as_str() {
-            "remote" => {
-                let key = self.key(settings);
-                {
-                    let mut state = self.state.lock().unwrap();
-                    if state.key != key {
-                        *state = State {
-                            key,
-                            status: "remote".into(),
-                            ..State::default()
-                        };
-                    }
-                }
-                self.remote(settings, texts).await
-            }
-            "local" => {
-                let worker = self
-                    .local
-                    .read()
-                    .unwrap()
-                    .as_ref()
-                    .map(|(worker, _)| worker.clone())
-                    .ok_or("本地记忆向量插件未启用")?;
-                worker
-                    .call::<Encoded>(
-                        "embed",
-                        serde_json::json!({
-                            "settings": settings, "texts": texts, "query": query,
-                        }),
-                    )
-                    .await
-                    .map(|vectors| (vectors, 0))
-                    .map_err(|e| e.to_string())
-            }
-            _ => Err("向量检索已关闭".into()),
+        let count = texts.len();
+        let result = selection.provider.as_ref().ok_or("向量 Provider 不可用")?
+            .embed(EmbeddingRequest { texts, query }).await?;
+        if (query && result.vectors.len() != count) || result.vectors.len() < count {
+            return Err("embedding response count does not match input".into());
         }
+        let mut dimensions = 0;
+        let mut vectors = Vec::with_capacity(result.vectors.len());
+        for vector in result.vectors {
+            if vector.is_empty() || vector.iter().any(|v| !v.is_finite())
+                || (dimensions != 0 && dimensions != vector.len())
+            {
+                return Err("inconsistent embeddings".into());
+            }
+            dimensions = vector.len();
+            vectors.push(normalize(vector)?);
+        }
+        if !self.selection(settings).same(selection) {
+            return Err("embedding provider changed during request".into());
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.selection.as_ref().is_none_or(|s| !s.same(selection)) {
+            return Err("embedding provider changed during request".into());
+        }
+        if state.dimensions.is_some_and(|d| d != dimensions) {
+            return Err("embedding dimensions changed; select a new model version".into());
+        }
+        state.dimensions = Some(dimensions);
+        Ok((vectors, result.tokens))
     }
+
     async fn embed_queries(
         &self,
         settings: &EmbeddingSettings,
+        selection: &Selection,
         texts: Vec<String>,
     ) -> Result<(Encoded, u32), String> {
         const MAX_QUERY_VECTORS: usize = 128;
-
-        let key = self.key(settings);
         let mut vectors = vec![Vec::new(); texts.len()];
         let mut missing = Vec::new();
         let mut requests = Vec::new();
         {
             let mut state = self.state.lock().unwrap();
-            if state.key != key {
-                *state = State {
-                    key: key.clone(),
-                    status: settings.backend.clone(),
-                    ..State::default()
-                };
+            if state.selection.as_ref().is_none_or(|s| !s.same(selection)) {
+                return Err("embedding provider changed during request".into());
             }
             for (index, text) in texts.into_iter().enumerate() {
                 let digest = hash(&text);
-                if let Some(position) = state.query_vectors.iter().position(|(id, _)| id == &digest)
-                {
+                if let Some(position) = state.query_vectors.iter().position(|(id, _)| id == &digest) {
                     let hit = state.query_vectors.remove(position).unwrap();
                     vectors[index] = hit.1.clone();
                     state.query_vectors.push_back(hit);
@@ -218,109 +224,63 @@ impl Embeddings {
                 }
             }
         }
-        if requests.is_empty() {
-            return Ok((vectors, 0));
-        }
-
-        let (encoded, tokens) = self.embed_uncached(settings, requests, true).await?;
-        if encoded.len() != missing.len() {
-            return Err("embedding response count does not match input".into());
-        }
+        if requests.is_empty() { return Ok((vectors, 0)); }
+        let (encoded, tokens) = self.embed_uncached(settings, selection, requests, true).await?;
         let mut state = self.state.lock().unwrap();
-        if state.key != key {
-            return Err("embedding backend changed during request".into());
+        if state.selection.as_ref().is_none_or(|s| !s.same(selection)) {
+            return Err("embedding provider changed during request".into());
         }
         for ((index, digest), vector) in missing.into_iter().zip(encoded) {
             vectors[index] = vector.clone();
             state.query_vectors.retain(|(id, _)| id != &digest);
-            if state.query_vectors.len() == MAX_QUERY_VECTORS {
-                state.query_vectors.pop_front();
-            }
+            if state.query_vectors.len() == MAX_QUERY_VECTORS { state.query_vectors.pop_front(); }
             state.query_vectors.push_back((digest, vector));
         }
         Ok((vectors, tokens))
     }
+}
 
-    async fn remote(
-        &self,
-        s: &EmbeddingSettings,
-        texts: Vec<String>,
-    ) -> Result<(Encoded, u32), String> {
+struct RemoteProvider {
+    config: RemoteEmbeddingSettings,
+    http: reqwest::Client,
+    home: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl EmbeddingProvider for RemoteProvider {
+    fn space(&self) -> String {
+        hash(&serde_json::to_string(&self.config).unwrap())
+    }
+    async fn prepare(&self, _retry: bool) -> Result<String, String> { Ok("remote".into()) }
+    async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingBatch, String> {
+        let s = &self.config;
+        let texts = request.texts;
         if s.endpoint.is_empty() || s.model.is_empty() {
             return Err("remote endpoint/model required".into());
         }
-        let mut req = self
-            .http
+        let mut req = self.http
             .post(format!("{}/embeddings", s.endpoint.trim_end_matches('/')))
             .json(&serde_json::json!({"model":s.model,"input":texts,"encoding_format":"float"}));
-        if !s.provider_id.is_empty() {
-            if let Some(key) =
-                crate::settings::read_credential(&self.home.join("credentials"), &s.provider_id)?
-            {
+        if !s.credential_id.is_empty() {
+            if let Some(key) = polaris_plugin_sdk::credentials::read_credential(&self.home.join("credentials"), &s.credential_id)? {
                 req = req.bearer_auth(key);
             }
         }
-        let result: serde_json::Value = req
-            .send()
-            .await
-            .map_err(|_| "remote embedding request failed")?
-            .error_for_status()
-            .map_err(|_| "remote embedding HTTP error")?
-            .json()
-            .await
-            .map_err(|_| "invalid embedding response")?;
+        let result: serde_json::Value = req.send().await.map_err(|_| "remote embedding request failed")?
+            .error_for_status().map_err(|_| "remote embedding HTTP error")?
+            .json().await.map_err(|_| "invalid embedding response")?;
         let data = result["data"].as_array().ok_or("missing embedding data")?;
         let mut out = vec![None; texts.len()];
-        let mut dims = 0;
         for item in data {
             let index = item["index"].as_u64().ok_or("invalid embedding index")? as usize;
-            let vector: Vec<f32> = serde_json::from_value(item["embedding"].clone())
-                .map_err(|_| "invalid float embedding")?;
-            if index >= out.len()
-                || out[index].is_some()
-                || vector.is_empty()
-                || vector.iter().any(|v| !v.is_finite())
-                || (dims != 0 && dims != vector.len())
-            {
-                return Err("inconsistent embeddings".into());
-            }
-            dims = vector.len();
-            out[index] = Some(normalize(vector)?);
+            let vector: Vec<f32> = serde_json::from_value(item["embedding"].clone()).map_err(|_| "invalid float embedding")?;
+            if index >= out.len() || out[index].is_some() { return Err("inconsistent embeddings".into()); }
+            out[index] = Some(vector);
         }
-        let out = out
-            .into_iter()
-            .map(|v| v.ok_or("missing embedding index".into()))
-            .collect::<Result<Encoded, String>>()?;
-        let key = self.key(s);
-        let mut state = self.state.lock().unwrap();
-        if state.key != key {
-            return Err("embedding backend changed during request".into());
-        }
-        if state.dimensions.is_some_and(|d| d != dims) {
-            return Err("embedding dimensions changed; select a new model version".into());
-        }
-        state.dimensions = Some(dims);
-        let tokens = result["usage"]["total_tokens"]
-            .as_u64()
+        let vectors = out.into_iter().map(|v| v.ok_or("missing embedding index".into())).collect::<Result<Encoded, String>>()?;
+        let tokens = result["usage"]["total_tokens"].as_u64()
             .unwrap_or_else(|| texts.iter().map(|s| s.len() as u64).sum())
             .min(u32::MAX as u64) as u32;
-        Ok((out, tokens))
-    }
-}
-pub fn normalize(mut vector: Vec<f32>) -> Result<Vec<f32>, String> {
-    let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if !norm.is_finite() || norm == 0.0 {
-        return Err("invalid vector norm".into());
-    }
-    for x in &mut vector {
-        *x /= norm;
-    }
-    Ok(vector)
-}
-pub fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
-    if a.len() != b.len() {
-        None
-    } else {
-        Some(a.iter().zip(b).map(|(a, b)| a * b).sum())
+        Ok(EmbeddingBatch { vectors, tokens })
     }
 }

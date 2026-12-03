@@ -1,0 +1,56 @@
+use super::{LlmClient};
+use anyhow::Result;
+use polaris_core::{ModelOption, ProviderAccount, ProviderProfile};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ModelBinding {
+    pub identity: Option<u64>,
+    pub sessions: bool,
+    pub remote_compaction: bool,
+}
+
+pub struct AccountLogin {
+    pub url: String,
+    pub finish: futures_util::future::BoxFuture<'static, Result<ConnectedAccount>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ConnectedAccount {
+    pub profile: ProviderProfile,
+    pub models: Option<Vec<ModelOption>>,
+}
+
+#[async_trait::async_trait]
+pub trait ModelProvider: Send + Sync {
+    fn protocols(&self) -> Vec<&str>;
+    fn available(&self) -> bool { true }
+    async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>>;
+    async fn ready(&self, _profile: &ProviderProfile) -> Result<bool> {
+        Ok(true)
+    }
+    fn has_api_key(&self, _profile: &ProviderProfile) -> Result<bool> {
+        Ok(false)
+    }
+    fn set_api_key(&self, _profile: &ProviderProfile, _key: &str) -> Result<()> {
+        anyhow::bail!("此连接方式不使用 API Key")
+    }
+    fn cost_description(&self, _profile: &ProviderProfile) -> &'static str {
+        "unknown"
+    }
+    async fn account(&self, _id: &str) -> Result<Option<ProviderAccount>> {
+        Ok(None)
+    }
+    async fn models(&self, _profile: &ProviderProfile) -> Result<Vec<ModelOption>> {
+        Ok(Vec::new())
+    }
+    async fn begin(&self, _id: Option<String>) -> Result<AccountLogin> {
+        anyhow::bail!("此连接方式不支持账号登录")
+    }
+    async fn sign_out(&self, _id: &str) -> Result<bool> {
+        anyhow::bail!("此连接方式未使用账号登录")
+    }
+    async fn forget(&self, _id: &str) -> Result<Option<bool>> {
+        Ok(None)
+    }
+}

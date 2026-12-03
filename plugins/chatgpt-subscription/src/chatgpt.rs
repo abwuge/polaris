@@ -4,7 +4,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
 use polaris_core::{ModelOption, ProviderAccount};
-use polaris_runtime::settings::{read_credential, write_credential};
+use polaris_plugin_sdk::credentials::{read_credential, write_credential, write_credential_with_secrets};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -83,9 +83,9 @@ pub struct LoginAttempt {
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 impl ChatGptAuth {
-    pub fn new(home: PathBuf) -> Arc<Self> {
+    pub fn new(root: PathBuf) -> Arc<Self> {
         Arc::new(Self {
-            root: home.join("credentials"),
+            root,
             http: Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()
@@ -106,10 +106,15 @@ impl ChatGptAuth {
         Ok(())
     }
     fn save(&self, records: &HashMap<String, Registration>) -> Result<()> {
-        write_credential(
+        let secrets = records.values().flat_map(|record| {
+            [&record.access_token, &record.refresh_token, &record.id_token]
+                .into_iter().filter_map(|token| token.clone())
+        }).collect();
+        write_credential_with_secrets(
             &self.root,
             "chatgpt-accounts",
             &serde_json::to_string(records)?,
+            secrets,
         )
         .map_err(anyhow::Error::msg)
     }
@@ -557,7 +562,7 @@ async fn reply(
     Ok(())
 }
 use polaris_core::ProviderProfile;
-use polaris_runtime::llm::{
+use polaris_plugin_sdk::llm::{
     models::{AccountLogin, ConnectedAccount, ModelProvider},
     LlmClient,
 };
@@ -659,7 +664,7 @@ mod tests {
     #[tokio::test]
     async fn login_uses_pkce_loopback_and_releases_pending_attempt() {
         let dir = tempfile::tempdir().unwrap();
-        let auth = ChatGptAuth::new(dir.path().into());
+        let auth = ChatGptAuth::new(dir.path().join("credentials"));
         let first = auth.begin(None).await.unwrap();
         let url = Url::parse(&first.url).unwrap();
         let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
@@ -729,7 +734,7 @@ mod tests {
     #[tokio::test]
     async fn callback_rejects_wrong_state_then_consumes_declined_consent() {
         let dir = tempfile::tempdir().unwrap();
-        let auth = ChatGptAuth::new(dir.path().into());
+        let auth = ChatGptAuth::new(dir.path().join("credentials"));
         let attempt = auth.begin(None).await.unwrap();
         let callback = attempt.redirect_uri.clone();
         let state = attempt.state.clone();

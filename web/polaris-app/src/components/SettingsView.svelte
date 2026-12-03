@@ -438,7 +438,7 @@
               <MemorySettings
                 bind:config={draft.memory}
                 providers={session.providers}
-                localPlugin={session.plugins.find((plugin) => plugin.enabled && plugin.manifest.kind === "embedding")?.manifest}
+                embeddingPlugins={session.plugins.filter((plugin) => plugin.enabled && plugin.manifest.kind === "embedding").map((plugin) => plugin.manifest)}
               />
             {/if}
           {:else}

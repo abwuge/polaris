@@ -202,7 +202,7 @@ async fn live_reflection_reuses_execution_prefix_and_applies_during_work() {
         client.clone(), Arc::new(Quality)).await;
     let mut settings = store.load_app_settings().await.unwrap();
     settings.memory.enabled = true;
-    settings.memory.embedding.backend = "disabled".into();
+    settings.memory.embedding.provider = None;
     store.save_app_settings(&settings).await.unwrap();
     let memory = polaris_runtime::memory::MemoryService::new(store.clone(), db.path().into());
     let runner = runner.with_memory(memory.clone());
@@ -1216,7 +1216,7 @@ async fn autonomous_memory_retains_real_checks_and_runs_after_task() {
     )
     .await;
     let mut settings = AppSettings::default();
-    settings.memory.embedding.backend = "disabled".into();
+    settings.memory.embedding.provider = None;
     store.save_app_settings(&settings).await.unwrap();
     let memory = polaris_runtime::memory::MemoryService::new(store.clone(), db.path().into());
     let runner = runner.with_memory(memory.clone());

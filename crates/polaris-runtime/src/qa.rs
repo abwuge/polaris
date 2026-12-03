@@ -45,12 +45,20 @@ pub struct AcceptanceEvidence<'a> {
     pub events: &'a [polaris_core::Event],
 }
 
+/// QA can emit evidence without knowing how the memory repository is implemented.
+#[async_trait::async_trait]
+pub trait EvidenceSink: Send + Sync {
+    async fn enabled_for(&self, task: TaskId) -> bool;
+    async fn record(&self, task: TaskId, kind: &str, content: &str, truncated: bool)
+        -> crate::store::Result<polaris_core::MemoryEvidence>;
+}
+
 pub struct QualityGate {
     client: Arc<dyn LlmClient>,
     model: ModelId,
     cache_key: String,
     history: Mutex<ReviewHistory>,
-    memory: Option<Arc<crate::memory::MemoryService>>,
+    memory: Option<Arc<dyn EvidenceSink>>,
     chat: Option<(Arc<crate::Store>, AgentId)>,
 }
 
@@ -85,7 +93,7 @@ impl QualityGate {
         self
     }
 
-    pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryService>) -> Self {
+    pub fn with_memory(mut self, memory: Arc<dyn EvidenceSink>) -> Self {
         self.memory = Some(memory);
         self
     }
@@ -120,7 +128,7 @@ impl QualityGate {
             });
             if let Some(memory) = &self.memory {
                 if memory.enabled_for(task_id).await {
-                    let _=memory.store.memory_evidence_bounded(task_id,"acceptance_result",&serde_json::json!({"command":cmd,"exit_code":out.exit_code,"stdout":tail(&out.stdout,4000),"stderr":tail(&out.stderr,4000)}).to_string(),out.stdout.len()>4000||out.stderr.len()>4000).await;
+                    let _=memory.record(task_id,"acceptance_result",&serde_json::json!({"command":cmd,"exit_code":out.exit_code,"stdout":tail(&out.stdout,4000),"stderr":tail(&out.stderr,4000)}).to_string(),out.stdout.len()>4000||out.stderr.len()>4000).await;
                 }
             }
             if let (Some((store, quality)), Some(recipient)) = (&self.chat, evidence.subject) {
@@ -176,12 +184,12 @@ impl QualityGate {
         let checks: Vec<_> = check_results.iter().map(|check| {
             let mut value = serde_json::to_value(check).expect("check result is serializable");
             let payload = value.to_string();
-            let id = format!("check:{}", crate::memory::hash(&payload));
+            let id = format!("check:{}", crate::util::hash(&payload));
             value["evidence_id"] = id.clone().into();
             (id, value, payload.len())
         }).collect();
         let outputs: Vec<_> = evidence.tool_output.iter().map(|output| {
-            let id = format!("output:{}", crate::memory::hash(output));
+            let id = format!("output:{}", crate::util::hash(output));
             (id.clone(), serde_json::json!({"evidence_id": id, "excerpt": output}), output.len())
         }).collect();
         let repeated_bytes: usize = checks.iter().chain(&outputs)

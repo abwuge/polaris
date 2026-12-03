@@ -1,18 +1,25 @@
 [package]
 name = "polaris-local-memory-embeddings"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
-polaris-core = { path = "../../crates/polaris-core" }
-polaris-runtime = { path = "../../crates/polaris-runtime" }
-anyhow.workspace = true
+polaris-plugin-sdk = { path = "../../crates/polaris-plugin-sdk" }
+anyhow = "1.0"
 futures-util = "0.3"
-serde.workspace = true
-serde_json.workspace = true
-tokio.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.40", features = ["full"] }
 sha2 = "0.10"
 fastembed = { version = "=7.1.0", default-features = false, features = ["ort-download-binaries", "hf-hub-rustls-tls"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
+
+[workspace]
+resolver = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

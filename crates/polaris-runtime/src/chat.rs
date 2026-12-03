@@ -230,7 +230,7 @@ impl Store {
         content: String,
         reply_to: Option<Uuid>,
     ) -> Result<ChatMessage> {
-        let content = self.memory_scrub(&content).await;
+        let content = self.redact(&content).await;
         self.append_chat(ChatMessage {
             id: Uuid::new_v4(),
             seq: 0,
@@ -451,7 +451,7 @@ impl Store {
             sender: ChatSender::Role(role),
             recipients: vec![],
             kind: ChatKind::Reply,
-            content: self.memory_scrub(&reply.reply).await,
+            content: self.redact(&reply.reply).await,
             reply_to: Some(original),
             quote: None,
             images: Vec::new(),
@@ -468,7 +468,7 @@ impl Store {
                     sender: ChatSender::Role(role),
                     recipients: handoff.recipients,
                     kind: ChatKind::Handoff,
-                    content: self.memory_scrub(&handoff.content).await,
+                    content: self.redact(&handoff.content).await,
                     reply_to: Some(original),
                     quote: None,
                     images: Vec::new(),
@@ -565,7 +565,7 @@ impl Store {
         summary: &str,
         prior_status: Option<TaskStatus>,
     ) -> Result<bool> {
-        let content = self.memory_scrub(summary).await;
+        let content = self.redact(summary).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let recipient = serde_json::to_string(&role)?;
         let status = prior_status.unwrap_or(TaskStatus::Succeeded);

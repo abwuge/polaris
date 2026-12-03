@@ -58,11 +58,7 @@ EOF
 echo "=> precompress"
 while IFS= read -r -d '' f; do
   gzip -9 -n -k -f "$f"
-  if command -v brotli >/dev/null 2>&1; then
-    brotli -q 11 -k -f "$f"
-  else
-    echo "   (brotli not installed, skipping .br for $f)"
-  fi
+  node -e 'const fs=require("node:fs"), z=require("node:zlib"), f=process.argv[1];fs.writeFileSync(f+".br",z.brotliCompressSync(fs.readFileSync(f),{params:{[z.constants.BROTLI_PARAM_QUALITY]:11}}))' "$f"
 done < <(find "$WEB_DIR" -type f \( -name '*.html' -o -name '*.js' -o -name '*.css' \) -print0)
 
 echo "=> sizes"

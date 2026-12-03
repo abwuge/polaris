@@ -1,0 +1,5 @@
+//! Narrow plugin interface. No task, memory, database or orchestration dependencies.
+pub mod credentials;
+pub mod embedding;
+pub mod llm;
+pub mod plugin_io;

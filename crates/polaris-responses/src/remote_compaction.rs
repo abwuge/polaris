@@ -7,6 +7,7 @@ pub async fn compact(
     endpoint: &str,
     token: &str,
     request: LlmRequest,
+    error_mapper: super::responses::ErrorMapper,
 ) -> Result<CompactResponse, LlmError> {
     let mut input = request.context_items.clone();
     input.extend(request.messages.iter().map(|m| json!({"role":match m.role { super::Role::User=>"user", super::Role::Assistant=>"assistant" }, "content":m.content})));
@@ -28,6 +29,10 @@ pub async fn compact(
     let retry_after = transport_error::retry_after(response.headers());
     let raw = response.text().await;
     if !status.is_success() {
+        let parsed = serde_json::from_str::<Value>(raw.as_deref().unwrap_or_default()).unwrap_or_default();
+        if let Some(error) = error_mapper.and_then(|map| map(parsed.get("error").unwrap_or(&parsed))) {
+            return Err(error);
+        }
         if let Some(error) = transport_error::http(status.as_u16(), raw.as_deref().unwrap_or_default(), retry_after) {
             return Err(error);
         }

@@ -49,12 +49,12 @@
 
 默认 FastEmbed **7.1.0**、ONNX Runtime CPU、两个 CPU 推理线程。模型为 [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small)，固定 revision `614241f622f53c4eeff9890bdc4f31cfecc418b3`。输入使用 `query:` / `passage:` 前缀，Mean pooling 后 L2 归一化，输出 384 维。长文按同一 tokenizer 分成最多 480 tokens 的片段，再加前缀，模型上限 512 tokens。片段向量对应完整记忆 ID，召回时只保留该 ID 的最佳相似度。
 
-模型运行在专用阻塞线程，服务端共享一个实例。查询队列优先，后台编码在每个片段之间检查查询。SQLite 保存 float32 向量；按范围过滤后精确计算相似度，不需要独立向量数据库。内容、模型配置、固定 revision 和分段策略共同确定缓存空间，模型配置变化会补建新空间，不混用向量。
+模型运行在本地向量插件的专用阻塞线程，插件共享一个实例。查询队列优先，后台编码在每个片段之间检查查询。SQLite 保存 float32 向量；按范围过滤后精确计算相似度，不需要独立向量数据库。内容、模型配置、固定 revision 和分段策略共同确定缓存空间，模型配置变化会补建新空间，不混用向量。
 
-首次启动在服务端数据目录自动缓存约 487 MB 文件：
+安装本地向量插件并选择该 provider 后，在插件私有数据目录自动缓存约 487 MB 文件：
 
 ```text
-<data-dir>/models/multilingual-e5-small/614241f622f53c4eeff9890bdc4f31cfecc418b3/
+<data-dir>/plugin-data/local-memory-embeddings/models/multilingual-e5-small/614241f622f53c4eeff9890bdc4f31cfecc418b3/
   onnx/model.onnx
   tokenizer.json
   config.json
@@ -64,7 +64,7 @@
 
 `model-manifest.json` 固定各文件 SHA256 与大小，加载前校验。大文件使用最多四个并发范围请求，验证 Content-Range，保留完整分段和断点文件，下载中断后自动继续。首次下载不会阻塞业务任务。默认下载自 Hugging Face；可显式设置服务端 `HF_ENDPOINT`，仍必须匹配固定文件哈希。
 
-设置页也允许指定包含上述文件的本地模型目录；指定目录缺失或校验失败会报告失败，不自动下载、不自动切换远程服务。缓存完成后无需网络即可推理。
+插件设置页也允许指定包含上述文件的本地模型目录；指定目录缺失或校验失败会报告失败，不自动下载、不自动切换远程服务。缓存完成后无需网络即可推理。
 
 远程后端须手动选择，支持 OpenAI 兼容 `/embeddings` JSON 接口，并复用现有 provider 私有凭据。校验返回索引、维度、有限数值与归一化。选择本地 embedding 只改变向量生成；自主反思仍会调用配置的语言模型。
 
@@ -85,7 +85,7 @@ cargo build --release --locked --bin polaris-ui --bin polaris-server
 bash scripts/build-macos-app.sh
 ```
 
-Rust 最低版本声明更新为 **1.88**，本机实际使用 Rust 1.88.0 通过 runtime/protocol 的 `cargo check --locked`（含 FastEmbed 与 ONNX 依赖）。三平台构建 workflow 加入工作区测试、前端生成/检查/构建、发布二进制启动检查及 1.88 runtime/protocol 兼容检查。所选 ONNX Runtime 发行依赖静态链接，不要求用户安装运行库；模型单独缓存。本机已验证 macOS 发布二进制和 `.app` 打包，Linux/Windows 结果须以相应 CI 实际执行为准。
+核心不依赖 FastEmbed 或 ONNX。三平台 CI 独立构建核心和各插件，运行依赖边界检查、核心测试、插件测试、前端生成/检查/构建并分别打包。以下实测数值是模块化整改前的基准，不代表当前版本重新测量的结果。
 
 58 项工作区测试覆盖自动学习 → 跨任务召回 → 用户纠错 → 后续角色请求改变，以及实际工具/验收证据、并发版本保护、别名与关联、项目/角色隔离、冲突、过期、删除来源抑制、撤销/恢复、暂停、重启、预算与远程 embedding 接口契约。自动化单测使用可控 mock，不消耗在线 API 额度。
 
@@ -101,10 +101,11 @@ cargo run --release --locked -p polaris-api-models --example memory-smoke
 
 ```sh
 cargo build --release --locked -p polaris-runtime --example memory_bench
+cargo build --release --locked --manifest-path plugins/local-memory-embeddings/Cargo.toml --target-dir target
+POLARIS_MEMORY_PLUGIN="$PWD/target/release/polaris-local-memory-embeddings" \
+POLARIS_MEMORY_SPACE=multilingual-e5-small-pinned-480-v1 \
+POLARIS_MEMORY_PLUGIN_CONFIG='{"model-dir":""}' \
 /usr/bin/time -l target/release/examples/memory_bench
-# 缓存完成后的离线复测：本地目录禁止下载，HF_ENDPOINT 故意设置为不可达地址
-POLARIS_MEMORY_MODEL_DIR="$PWD/target/memory-bench/models/multilingual-e5-small/614241f622f53c4eeff9890bdc4f31cfecc418b3" \
-HF_ENDPOINT=http://127.0.0.1:1 /usr/bin/time -l target/release/examples/memory_bench
 ```
 
 工具分别测模型就绪、首次编码、30 个不同热查询、小记忆库完整召回、32 条批量编码、长文分段、10,000/100,000 条 SQLite 精确向量扫描、后台推理期间查询，并验证真实本地索引/召回/用户纠错/删除。大规模扫描使用合成向量，包含 SQLite 读取、解码和余弦计算，**不等同于十万条完整正文的 Context Composer 性能**。`time -l` 峰值包含模型、SQLite 和大规模扫描，下载耗时需与缓存后模型加载分开。

@@ -71,7 +71,7 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 #[derive(Default)]
 pub(crate) struct SecretCache {
     pub(crate) loaded_at: Option<Instant>,
-    pub(crate) values: Vec<String>,
+    pub(crate) values: Option<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -119,7 +119,7 @@ impl Store {
     pub fn invalidate_secret_cache(&self) {
         if let Ok(mut cache) = self.secret_cache.lock() {
             cache.loaded_at = None;
-            cache.values.clear();
+            cache.values = None;
         }
     }
 

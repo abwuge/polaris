@@ -28,6 +28,7 @@ struct Client {
 
 #[async_trait]
 impl LlmClient for Client {
+    fn uses_remote_compaction(&self, model: &polaris_plugin_sdk::llm::ModelId) -> bool { self.inner.uses_remote_compaction(model) }
     fn execution_identity(&self) -> Option<u64> {
         self.inner.execution_identity()
     }

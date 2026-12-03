@@ -1,0 +1,19 @@
+[package]
+name = "polaris-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Polaris plugin RPC, provider contracts and shared credentials"
+
+[dependencies]
+polaris-core = { path = "../polaris-core" }
+anyhow.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+futures-util = "0.3"
+dirs = "6.0"
+tempfile = "3.10"

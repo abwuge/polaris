@@ -2,14 +2,14 @@
 //!
 //! Pure serde — no tokio, no axum. Compiles to wasm.
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use polaris_core::{AppSettings, Decision, Event, EventSeq, ProviderProfile, TaskId, TaskStatus};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.36";
+pub const PROTOCOL_VERSION: &str = "0.37";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -107,7 +107,7 @@ pub enum Command {
     FinishPluginInstall,
     CancelPluginInstall,
     SetPluginEnabled { id: String, enabled: bool },
-    SetPluginEndpoint { id: String, endpoint: String },
+    SetPluginConfig { id: String, config: BTreeMap<String, String> },
     RemovePlugin { id: String },
     GetPluginWeb { id: String },
     GetSettings,
@@ -217,6 +217,16 @@ pub enum PluginKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSetting {
+    pub id: String,
+    pub label: String,
+    pub placeholder: String,
+    pub default: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 pub struct PluginManifest {
     pub version: u32,
     pub id: String,
@@ -225,14 +235,15 @@ pub struct PluginManifest {
     pub kind: PluginKind,
     pub account: Option<AccountPluginUi>,
     pub embedding_space: Option<String>,
-    pub embedding_path_label: Option<String>,
+    pub settings: Vec<PluginSetting>,
+    pub browser_extension: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct PluginInfo {
     pub manifest: PluginManifest,
     pub enabled: bool,
-    pub endpoint: String,
+    pub config: BTreeMap<String, String>,
     pub error: Option<String>,
 }
 

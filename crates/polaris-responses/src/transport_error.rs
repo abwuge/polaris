@@ -8,7 +8,7 @@ use crate::{LlmError, TransientKind};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde_json::Value;
 
-pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+pub fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
@@ -17,7 +17,7 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     Some(date.duration_since(SystemTime::now()).unwrap_or_default())
 }
 
-pub(crate) fn http(status: u16, body: &str, retry_after: Option<Duration>) -> Option<LlmError> {
+pub fn http(status: u16, body: &str, retry_after: Option<Duration>) -> Option<LlmError> {
     if (400..500).contains(&status) && crate::context_length_error(body) {
         return Some(LlmError::ContextLength);
     }
@@ -47,7 +47,7 @@ pub(crate) fn http(status: u16, body: &str, retry_after: Option<Duration>) -> Op
     })
 }
 
-pub(crate) fn event(error: &Value) -> Option<LlmError> {
+pub fn event(error: &Value) -> Option<LlmError> {
     if permanent(error) {
         return None;
     }
@@ -80,8 +80,6 @@ fn permanent(error: &Value) -> bool {
                     | "billing_hard_limit_reached"
                     | "billing_error"
                     | "insufficient_credits"
-                    | "subscription_sharing_usage_limit_exceeded"
-                    | "subscription_sharing_user_not_eligible"
                     | "invalid_api_key"
                     | "authentication_error"
                     | "permission_denied"
@@ -94,7 +92,7 @@ fn permanent(error: &Value) -> bool {
         })
 }
 
-pub(crate) fn network(error: &reqwest::Error) -> Option<LlmError> {
+pub fn network(error: &reqwest::Error) -> Option<LlmError> {
     if error.is_timeout() {
         return Some(LlmError::transient(TransientKind::Timeout));
     }
@@ -134,7 +132,7 @@ pub(crate) fn network(error: &reqwest::Error) -> Option<LlmError> {
     None
 }
 
-pub(crate) fn reqwest(error: reqwest::Error) -> LlmError {
+pub fn reqwest(error: reqwest::Error) -> LlmError {
     network(&error).unwrap_or_else(|| LlmError::Provider(error.without_url().to_string()))
 }
 
@@ -178,7 +176,7 @@ mod tests {
             (429, r#"{"error":{"code":"insufficient_quota"}}"#),
             (
                 429,
-                r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#,
+                r#"{"error":{"code":"insufficient_quota"}}"#,
             ),
             (503, r#"{"error":{"type":"invalid_request_error"}}"#),
         ] {

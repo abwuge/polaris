@@ -270,7 +270,7 @@ impl MemoryService {
                             30 * (1 << attempts)
                         }
                 };
-                let detail = self.store.memory_scrub(&error.to_string()).await;
+                let detail = self.store.redact(&error.to_string()).await;
                 if !daily {
                     tracing::warn!(job_id = %id, task_id = %task_id, "memory reflection failed: {detail}");
                 }

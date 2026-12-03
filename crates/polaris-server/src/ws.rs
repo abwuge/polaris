@@ -311,12 +311,12 @@ pub async fn handle_text_connection(
                 }
             }
             command @ (Command::SetPluginEnabled { .. }
-            | Command::SetPluginEndpoint { .. } | Command::RemovePlugin { .. }) => {
+            | Command::SetPluginConfig { .. } | Command::RemovePlugin { .. }) => {
                 let result = async {
                     let manager = state.plugins.as_ref().ok_or_else(|| anyhow::anyhow!("插件管理未启用"))?;
                     match command {
                         Command::SetPluginEnabled { id, enabled } => manager.set_enabled(&id, enabled).await,
-                        Command::SetPluginEndpoint { id, endpoint } => manager.configure_endpoint(&id, endpoint).await,
+                        Command::SetPluginConfig { id, config } => manager.configure_settings(&id, config).await,
                         Command::RemovePlugin { id } => manager.remove(&id).await,
                         _ => unreachable!(),
                     }

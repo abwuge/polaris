@@ -9,41 +9,7 @@ use sqlx::Row;
 
 use crate::store::{Result, Store, StoreError};
 
-fn credential_dir() -> std::result::Result<std::path::PathBuf, String> {
-    if let Some(home) = std::env::var_os("POLARIS_HOME") {
-        return Ok(std::path::PathBuf::from(home).join("credentials"));
-    }
-    dirs::home_dir()
-        .map(|home| home.join(".polaris").join("credentials"))
-        .ok_or_else(|| "could not locate user home for credentials".into())
-}
-
-fn credential_path(
-    root: &std::path::Path,
-    provider_id: &str,
-) -> std::result::Result<std::path::PathBuf, String> {
-    if provider_id.is_empty()
-        || !provider_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err("invalid provider id".into());
-    }
-    if root
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err("credential directory must not be a symlink".into());
-    }
-    let path = root.join(provider_id);
-    if path
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err("credential file must not be a symlink".into());
-    }
-    Ok(path)
-}
+use polaris_plugin_sdk::credentials::write_credential;
 
 impl Store {
     pub(crate) async fn initialize_settings_schema(&self) -> Result<()> {
@@ -150,8 +116,8 @@ impl Store {
                 if settings.primary_provider == id {
                     settings.primary_provider.clear();
                 }
-                if settings.memory.embedding.provider_id == id {
-                    settings.memory.embedding.provider_id.clear();
+                if settings.memory.embedding.remote.credential_id == id {
+                    settings.memory.embedding.remote.credential_id.clear();
                 }
                 sqlx::query("UPDATE app_settings SET value=? WHERE key='app'")
                     .bind(serde_json::to_string(&settings)?)
@@ -236,11 +202,8 @@ impl Store {
                 "设置每日反思限额时，请同时填写单次输出上限，用于请求失败时预留用量".into(),
             ));
         }
-        if !matches!(
-            s.memory.embedding.backend.as_str(),
-            "local" | "remote" | "disabled"
-        ) {
-            return Err(StoreError::Invalid("未知的记忆索引方式".into()));
+        if s.memory.embedding.provider.as_ref().is_some_and(|id| id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')) {
+            return Err(StoreError::Invalid("未知的记忆向量 Provider ID".into()));
         }
         let json = serde_json::to_string(s)?;
         sqlx::query(
@@ -254,62 +217,9 @@ impl Store {
     }
 }
 
-pub fn save_api_key(provider_id: &str, key: &str) -> std::result::Result<(), String> {
-    write_credential(&credential_dir()?, provider_id, key)
-}
-
-pub fn write_credential(
-    root: &std::path::Path,
-    provider_id: &str,
-    key: &str,
-) -> std::result::Result<(), String> {
-    use std::io::Write;
-    let path = credential_path(root, provider_id)?;
-    if key.is_empty() {
-        return match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
-        };
-    }
-    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| e.to_string())?;
-    }
-    let mut file = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
-    file.write_all(key.as_bytes()).map_err(|e| e.to_string())?;
-    file.flush().map_err(|e| e.to_string())?;
-    file.persist(path).map_err(|e| e.error.to_string())?;
-    Ok(())
-}
-
-pub fn load_api_key(provider_id: &str) -> std::result::Result<Option<String>, String> {
-    read_credential(&credential_dir()?, provider_id)
-}
-
-pub fn read_credential(
-    root: &std::path::Path,
-    provider_id: &str,
-) -> std::result::Result<Option<String>, String> {
-    let path = credential_path(root, provider_id)?;
-    match std::fs::read_to_string(path) {
-        Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
-        Ok(_) => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-pub fn wipe_api_key(provider_id: &str) -> std::result::Result<(), String> {
-    save_api_key(provider_id, "")
-}
-
 #[cfg(test)]
 mod credential_tests {
-    use super::*;
+    use polaris_plugin_sdk::credentials::{read_credential, write_credential};
     #[test]
     fn private_credentials_round_trip_replace_and_remove() {
         let dir = tempfile::tempdir().unwrap();
@@ -389,7 +299,7 @@ mod settings_tests {
             ..AppSettings::default()
         };
         settings.memory.reflection = binding;
-        settings.memory.embedding.provider_id = id.clone();
+        settings.memory.embedding.remote.credential_id = id.clone();
         settings.quality_gate.profile_id = "another-provider".into();
         store.save_app_settings(&settings).await.unwrap();
         store.delete_provider(&id).await.unwrap();
@@ -398,7 +308,7 @@ mod settings_tests {
         assert!(saved.executor.profile_id.is_empty());
         assert!(saved.executor.model_override.is_empty());
         assert!(saved.memory.reflection.profile_id.is_empty());
-        assert!(saved.memory.embedding.provider_id.is_empty());
+        assert!(saved.memory.embedding.remote.credential_id.is_empty());
         assert_eq!(saved.quality_gate.profile_id, "another-provider");
         assert_eq!(saved.default_workspace, "/work");
     }

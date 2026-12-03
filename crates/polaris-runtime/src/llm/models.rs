@@ -4,53 +4,11 @@ use super::{CompactResponse, LlmClient, LlmError, LlmRequest, LlmResponse, Model
 mod selection;
 use crate::{orchestrator::RoleClient, Store};
 use anyhow::{Context, Result};
-use polaris_core::{AppSettings, ModelOption, ProviderAccount, ProviderProfile, ReasoningEffort, RoleSettings};
+use polaris_core::{AppSettings, ModelOption, ProviderProfile, ReasoningEffort, RoleSettings};
 pub use selection::{ModelPlan, ModelSelection};
 use std::sync::{Arc, RwLock};
 
-pub struct AccountLogin {
-    pub url: String,
-    pub finish: futures_util::future::BoxFuture<'static, Result<ConnectedAccount>>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct ConnectedAccount {
-    pub profile: ProviderProfile,
-    pub models: Option<Vec<ModelOption>>,
-}
-
-#[async_trait::async_trait]
-pub trait ModelProvider: Send + Sync {
-    fn protocols(&self) -> Vec<&str>;
-    async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>>;
-    async fn ready(&self, _profile: &ProviderProfile) -> Result<bool> {
-        Ok(true)
-    }
-    fn has_api_key(&self, _profile: &ProviderProfile) -> Result<bool> {
-        Ok(false)
-    }
-    fn set_api_key(&self, _profile: &ProviderProfile, _key: &str) -> Result<()> {
-        anyhow::bail!("此连接方式不使用 API Key")
-    }
-    fn cost_description(&self, _profile: &ProviderProfile) -> &'static str {
-        "unknown"
-    }
-    async fn account(&self, _id: &str) -> Result<Option<ProviderAccount>> {
-        Ok(None)
-    }
-    async fn models(&self, _profile: &ProviderProfile) -> Result<Vec<ModelOption>> {
-        Ok(Vec::new())
-    }
-    async fn begin(&self, _id: Option<String>) -> Result<AccountLogin> {
-        anyhow::bail!("此连接方式不支持账号登录")
-    }
-    async fn sign_out(&self, _id: &str) -> Result<bool> {
-        anyhow::bail!("此连接方式未使用账号登录")
-    }
-    async fn forget(&self, _id: &str) -> Result<Option<bool>> {
-        Ok(None)
-    }
-}
+pub use polaris_plugin_sdk::llm::models::{AccountLogin, ConnectedAccount, ModelProvider};
 
 struct ReasoningClient {
     inner: Arc<dyn LlmClient>,
@@ -59,6 +17,7 @@ struct ReasoningClient {
 
 #[async_trait::async_trait]
 impl LlmClient for ReasoningClient {
+    fn uses_remote_compaction(&self, model: &polaris_plugin_sdk::llm::ModelId) -> bool { self.inner.uses_remote_compaction(model) }
     fn execution_identity(&self) -> Option<u64> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hasher = DefaultHasher::new();
@@ -97,6 +56,7 @@ impl Models {
     pub fn protocols(&self) -> Vec<String> {
         self.providers.read().unwrap()
             .iter()
+            .filter(|p| p.available())
             .flat_map(|p| p.protocols().into_iter().map(str::to_owned))
             .collect()
     }
@@ -104,7 +64,7 @@ impl Models {
     pub fn provider(&self, protocol: &str) -> Result<Arc<dyn ModelProvider>> {
         self.providers.read().unwrap()
             .iter()
-            .find(|p| p.protocols().contains(&protocol))
+            .find(|p| p.available() && p.protocols().contains(&protocol))
             .cloned()
             .context("此连接方式未启用")
     }

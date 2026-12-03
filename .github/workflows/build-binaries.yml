@@ -83,12 +83,35 @@ jobs:
       - name: lint workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: verify plugin dependency boundaries
+        shell: bash
+        run: python3 scripts/check-plugin-boundaries.py
+
+      - name: test independent plugins
+        shell: bash
+        run: |
+          set -euo pipefail
+          for manifest in plugins/*/Cargo.toml; do
+            cargo test --manifest-path "$manifest" --target-dir target --locked --all-features
+            cargo clippy --manifest-path "$manifest" --target-dir target --locked --all-targets --all-features -- -D warnings
+          done
+
       - name: build web client
         shell: bash
         run: bash scripts/build-web.sh
 
       - name: build release binaries
         run: cargo build --release --locked --bin polaris-ui --bin polaris-server
+
+      - name: verify core without plugin source
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          moved="$(mktemp -d)"
+          trap 'mv "$moved/plugins" plugins; rmdir "$moved"' EXIT
+          mv plugins "$moved/plugins"
+          cargo check --locked -p polaris-server
 
       - name: verify packaged runtime starts
         run: target/release/polaris-server --help
@@ -105,8 +128,8 @@ jobs:
           Polaris release binaries
 
           polaris-ui starts the desktop app and launches polaris-server automatically when both binaries are in the same directory.
-          polaris-server runs the local runtime API with statically linked ONNX Runtime. No separate ONNX installation is required.
-          The multilingual-e5-small model is verified and cached independently in the server data directory.
+          polaris-server runs the local runtime API without optional plugin dependencies.
+          Optional plugins are installed separately from their ZIP packages.
           EOF
           tar -czf "dist/${{ matrix.archive }}" -C dist "polaris-${{ matrix.platform }}"
 
@@ -122,10 +145,22 @@ jobs:
           Polaris release binaries
 
           polaris-ui.exe starts the desktop app and launches polaris-server.exe automatically when both binaries are in the same directory.
-          polaris-server.exe runs the local runtime API with statically linked ONNX Runtime. No separate ONNX installation is required.
-          The multilingual-e5-small model is verified and cached independently in the server data directory.
+          polaris-server.exe runs the local runtime API. Optional capabilities are distributed as independent plugin packages.
+          Optional plugins are installed separately from their ZIP packages.
           "@ | Set-Content -Path "$bundleDir/README.txt"
           Compress-Archive -Path $bundleDir -DestinationPath "dist/${{ matrix.archive }}" -Force
+
+      - name: build independent plugin packages
+        shell: bash
+        run: bash scripts/build-plugins.sh
+
+      - name: upload plugin packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-plugins-${{ matrix.platform }}
+          path: target/plugins/*.zip
+          if-no-files-found: error
+          retention-days: 14
 
       - name: upload artifact
         uses: actions/upload-artifact@v4

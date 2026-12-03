@@ -25,7 +25,7 @@ cargo build --release --locked --bin polaris-ui --bin polaris-server
 open -n target/release/Polaris.app
 ```
 
-`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态，客户端通过生成的协议类型通信。当前协议为 0.23，客户端与服务端一起更新。
+`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态，客户端通过生成的协议类型通信。当前协议为 0.37，客户端与服务端一起更新。
 
 ## 插件
 
@@ -35,14 +35,22 @@ open -n target/release/Polaris.app
 - `local-memory-embeddings` 提供记忆的本地向量计算。
 - `webrtc-remote-connection` 提供 WebRTC 连接、信令和浏览器组件。
 
+每个插件拥有独立的 Cargo workspace、锁文件、清单与打包描述。核心与插件仅共享 `polaris-plugin-sdk` 的能力接口以及必要的公共类型；Responses 传输协议由独立的 `polaris-responses` 提供。插件私有设置、模型与缓存位于 `<data-dir>/plugin-data/<id>/`。插件是可信的独立进程，并非操作系统安全沙箱。
+
 运行 `./scripts/build-plugins.sh <目录名>` 生成 `target/plugins/<目录名>.zip`。在 **设置 → 插件 → 安装插件** 选择 ZIP，无需解压。已安装的插件可停用、启用或卸载。停用和卸载保留已保存的账号、模型配置与记忆。
 
 设置无法读取时，在设置中选择“恢复默认设置”，重新设置模型偏好、任务限额和记忆策略；已有 API 配置、凭据、任务和记忆数据保留。
 
-数据默认位于 `~/.polaris`。API 密钥和 OAuth 凭据保存在该目录的私有 `credentials` 文件中，不使用系统钥匙串。
+数据默认位于 `~/.polaris`。API 密钥和 OAuth 凭据保存在该目录的私有 `credentials/<id>` 文件中，使用统一的 value/secrets 结构，不使用系统钥匙串。
+
+本开发阶段仅支持当前协议与数据格式。升级至协议 0.37 / 插件 RPC 2 时，请同时更新服务端与客户端，卸载旧版插件目录后重新安装当前 ZIP，重置不符合当前结构的设置，并在安全位置备份不符合当前格式的旧凭据文件后重新授权/填写 API 密钥。不要删除任务或记忆数据库。不可读取的凭据存储会使脱敏失败关闭，直到旧凭据文件移出凭据目录或被重新配置。
 
 ```sh
 cargo test --workspace --locked
+python3 scripts/check-plugin-boundaries.py
+for manifest in plugins/*/Cargo.toml; do
+  cargo test --manifest-path "$manifest" --locked --all-features
+done
 npm run --prefix web/polaris-app check
 ```
 

@@ -5,7 +5,7 @@ pub mod executor;
 pub mod llm;
 pub mod memory;
 pub mod orchestrator;
-pub mod plugin_io;
+pub mod util;
 pub mod qa;
 pub mod roles;
 pub mod settings;
@@ -22,6 +22,7 @@ pub use settings::{AppSettings, ProviderProfile, RoleSettings};
 pub use store::Store;
 pub use telemetry::Telemetry;
 mod context;
+mod secrets;
 
 pub mod chat;
 mod conversations;

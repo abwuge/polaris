@@ -26,7 +26,6 @@ export interface ProviderPlugin {
   Editor: Component<ProviderEditorProps>;
   Pending?: Component<{ session: Session; mode: "pending"; ui?: AccountPluginUi }>;
   ui?: AccountPluginUi;
-  embeddingCredentials?: boolean;
 }
 
 export function providerPlugins(installed: PluginInfo[]): ProviderPlugin[] {

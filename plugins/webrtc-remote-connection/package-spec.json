@@ -1,0 +1,10 @@
+{
+  "worker": "polaris-webrtc-remote-connection",
+  "features": [
+    "transport"
+  ],
+  "client": "web/transport.ts",
+  "extra_binaries": [
+    "polaris-p2p"
+  ]
+}

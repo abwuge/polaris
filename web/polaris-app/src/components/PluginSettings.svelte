@@ -5,7 +5,7 @@
   import { installedTransports, installTransport, removeTransport } from "../lib/protocol/wire";
 
   let { session }: { session: Session } = $props();
-  let endpoints = $state<Record<string, string>>({});
+  let configs = $state<Record<string, Record<string, string>>>({});
   let localPlugins = $state(installedTransports());
   let busy = $state(false);
   let packageFile: HTMLInputElement;
@@ -64,16 +64,16 @@
   }
 
   function active(plugin: PluginInfo): boolean {
-    return plugin.enabled && (plugin.manifest.kind !== "transport" ||
+    return plugin.enabled && (!plugin.manifest.browser_extension ||
       localPlugins.some((local) => local.packageId === plugin.manifest.id));
   }
 
   async function toggle(plugin: PluginInfo): Promise<void> {
-    const { id, kind } = plugin.manifest;
+    const { id, browser_extension } = plugin.manifest;
     const enabled = !active(plugin);
     await apply(async () => {
       await session.request({ type: "set_plugin_enabled", id, enabled });
-      if (enabled && kind === "transport") {
+      if (enabled && browser_extension) {
         try {
           await loadInterface(id);
         } catch (error) {
@@ -98,7 +98,7 @@
 <section class="surface-card plugin-section">
   <h2>已安装的插件</h2>
   {#each session.plugins as plugin (plugin.manifest.id)}
-    {@const { manifest, endpoint, error } = plugin}
+    {@const { manifest, config, error } = plugin}
     <div class="plugin-row">
       <div class="row-between">
         <div>
@@ -111,17 +111,24 @@
         </div>
       </div>
       {#if error}<p class="field-hint">{error}</p>{/if}
-      {#if manifest.kind === "transport"}
-        <form class="row-gap" onsubmit={(event) => {
+      {#if manifest.settings.length}
+        <form onsubmit={(event) => {
           event.preventDefault();
           void apply(async () => {
-            await session.request({ type: "set_plugin_endpoint", id: manifest.id, endpoint: endpoints[manifest.id] ?? endpoint });
+            await session.request({ type: "set_plugin_config", id: manifest.id, config: { ...config, ...configs[manifest.id] } });
+            delete configs[manifest.id];
             await session.request({ type: "list_plugins" });
-          }, "连接地址已保存");
+          }, "插件设置已保存");
         }}>
-          <input aria-label="跨设备访问地址" placeholder="输入跨设备访问地址" value={endpoints[manifest.id] ?? endpoint}
-            oninput={(event) => { endpoints[manifest.id] = event.currentTarget.value; }} />
-          <button class="sm" disabled={busy}>保存地址</button>
+          {#each manifest.settings as field (field.id)}
+            <label class="field-label" for={manifest.id + "-" + field.id}>{field.label}</label>
+            <input id={manifest.id + "-" + field.id} placeholder={field.placeholder}
+              value={configs[manifest.id]?.[field.id] ?? config[field.id] ?? field.default}
+              oninput={(event) => {
+                configs[manifest.id] = { ...configs[manifest.id], [field.id]: event.currentTarget.value };
+              }} />
+          {/each}
+          <button class="sm" disabled={busy}>保存设置</button>
         </form>
       {/if}
     </div>
@@ -157,6 +164,6 @@
   .plugin-section { display: grid; gap: 14px; }
   .plugin-row { display: grid; gap: 8px; padding-block: 10px; border-bottom: 1px solid var(--border-subtle); }
   .plugin-row.row-between { display: flex; }
-  form { flex-wrap: wrap; }
+  form { display: grid; gap: 8px; }
   form input { flex: 1; min-width: 180px; }
 </style>

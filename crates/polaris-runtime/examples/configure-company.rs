@@ -1,5 +1,6 @@
 //! Configure the company's models. Read the API key from stdin.
-use polaris_runtime::settings::{save_api_key, AppSettings, ProviderProfile, RoleSettings};
+use polaris_plugin_sdk::credentials::save_api_key;
+use polaris_runtime::settings::{ AppSettings, ProviderProfile, RoleSettings};
 use polaris_runtime::Store;
 use std::io::Read;
 

@@ -74,8 +74,8 @@ impl ConversationAccess<'_> {
                 let (_, workspace) = self.store.get_task(self.current).await?;
                 let todo = self.store.create_project_todo(polaris_core::ProjectTodo {
                     id: *id, workspace,
-                    title: self.store.memory_scrub(title).await,
-                    description: self.store.memory_scrub(description).await,
+                    title: self.store.redact(title).await,
+                    description: self.store.redact(description).await,
                     source: Some(polaris_core::TodoSource { task_id: self.current, message_id: *message_id }),
                     closed: false,
                 }).await?;
@@ -95,7 +95,7 @@ impl ConversationAccess<'_> {
                 if content.trim().is_empty() {
                     return Err(StoreError::Invalid("消息不能为空".into()));
                 }
-                let content = self.store.memory_scrub(content.trim()).await;
+                let content = self.store.redact(content.trim()).await;
                 let message = self
                     .store
                     .submit_conversation_message(self.current, *task_id, *recipient, content)
@@ -145,7 +145,7 @@ impl Store {
         for row in rows.iter().take(PAGE_SIZE) {
             conversations.push(json!({
                 "task_id": row.get::<&str, _>("id"),
-                "title": self.memory_scrub(row.get("title")).await,
+                "title": self.redact(row.get("title")).await,
                 "workspace": row.get::<&str, _>("workspace"),
                 "status": row.get::<&str, _>("status"),
                 "updated_at": row.get::<&str, _>("updated_at"),
@@ -197,7 +197,7 @@ impl Store {
             }
             let mut message: Value = serde_json::from_str(&body)?;
             let text = self
-                .memory_scrub(message["content"].as_str().unwrap_or_default())
+                .redact(message["content"].as_str().unwrap_or_default())
                 .await;
             let offset = if seq == cursor.seq { cursor.offset } else { 0 };
             let content = text

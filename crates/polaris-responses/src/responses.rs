@@ -2,11 +2,15 @@ use super::{transport_error, LlmError, LlmRequest, LlmResponse, TokenUsage, Tran
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
+/// Optional provider-specific classification, before generic transport handling.
+pub type ErrorMapper = Option<fn(&Value) -> Option<LlmError>>;
+
 pub async fn complete(
     http: &reqwest::Client,
     endpoint: &str,
     token: Option<&str>,
     request: LlmRequest,
+    error_mapper: ErrorMapper,
 ) -> Result<LlmResponse, LlmError> {
     let has_images = request.has_images();
     let mut body = parameters(&request);
@@ -22,25 +26,23 @@ pub async fn complete(
         let status = response.status();
         let retry_after = transport_error::retry_after(response.headers());
         let body = response.text().await.unwrap_or_default();
+        let error = serde_json::from_str::<Value>(&body).unwrap_or_default();
+        if let Some(error) = error_mapper.and_then(|map| map(error.get("error").unwrap_or(&error))) {
+            return Err(error);
+        }
         if let Some(error) = transport_error::http(status.as_u16(), &body, retry_after) {
             return Err(error);
         }
-        let error = serde_json::from_str::<Value>(&body).unwrap_or_default();
+        let detail = super::http_error(status.as_u16());
         return Err(LlmError::Provider(
-            subscription_error(&error["error"])
-                .unwrap_or_else(|| {
-                    let detail = super::http_error(status.as_u16());
-                    if has_images && (status.as_u16() == 400 || status.as_u16() == 422) {
-                        format!("{detail}；请确认当前模型及连接支持图片输入，或移除图片后重试")
-                    } else {
-                        detail
-                    }
-                }),
+            if has_images && (status.as_u16() == 400 || status.as_u16() == 422) {
+                format!("{detail}；请确认当前模型及连接支持图片输入，或移除图片后重试")
+            } else { detail },
         ));
     }
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
-    let mut result = ResponseStream::default();
+    let mut result = ResponseStream::new(error_mapper);
     while let Some(bytes) = stream.next().await {
         buffer.extend_from_slice(&bytes.map_err(transport_error::reqwest)?);
         while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
@@ -73,41 +75,29 @@ pub(crate) fn parameters(request: &LlmRequest) -> Value {
     body
 }
 
-fn subscription_error(error: &Value) -> Option<String> {
-    Some(match error["code"].as_str()? {
-        "subscription_sharing_usage_limit_exceeded" => {
-            "ChatGPT 应用额度已用完，请在 ChatGPT 设置中查看用量".into()
-        }
-        "subscription_sharing_user_not_eligible" => "当前账号或工作区无法使用 ChatGPT 订阅".into(),
-        "subscription_sharing_usage_unavailable" => "暂时无法查询 ChatGPT 额度，请稍后重试".into(),
-        _ => return None,
-    })
-}
-
-fn response_error(error: &Value) -> LlmError {
+fn response_error(error: &Value, mapper: ErrorMapper) -> LlmError {
+    if let Some(error) = mapper.and_then(|map| map(error)) { return error; }
     if super::context_length_error(&error.to_string()) {
         return LlmError::ContextLength;
     }
-    if let Some(error) = transport_error::event(error) {
-        return error;
-    }
-    LlmError::Provider(subscription_error(error).unwrap_or_else(|| {
-        let detail = error.to_string().to_ascii_lowercase();
-        if detail.contains("image") || detail.contains("vision") {
-            "模型拒绝了图片输入；请选用支持视觉的模型或移除图片后重试".into()
-        } else {
-            "模型响应失败，请重试".into()
-        }
-    }))
+    if let Some(error) = transport_error::event(error) { return error; }
+    let detail = error.to_string().to_ascii_lowercase();
+    LlmError::Provider(if detail.contains("image") || detail.contains("vision") {
+        "模型拒绝了图片输入；请选用支持视觉的模型或移除图片后重试".into()
+    } else {
+        "模型响应失败，请重试".into()
+    })
 }
 #[derive(Default)]
 pub(crate) struct ResponseStream {
+    error_mapper: ErrorMapper,
     data: String,
     text: String,
     usage: TokenUsage,
     completed: bool,
 }
 impl ResponseStream {
+    pub(crate) fn new(error_mapper: ErrorMapper) -> Self { Self { error_mapper, ..Self::default() } }
     fn line(&mut self, line: &str) -> Result<(), LlmError> {
         if line.is_empty() {
             if self.data.is_empty() {
@@ -139,8 +129,8 @@ impl ResponseStream {
                 self.completed = true;
                 self.usage = super::responses_usage(&event["response"]["usage"]);
             }
-            Some("response.failed") => return Err(response_error(&event["response"]["error"])),
-            Some("error") => return Err(response_error(event.get("error").unwrap_or(event))),
+            Some("response.failed") => return Err(response_error(&event["response"]["error"], self.error_mapper)),
+            Some("error") => return Err(response_error(event.get("error").unwrap_or(event), self.error_mapper)),
             Some("response.incomplete") => {
                 return Err(LlmError::Parse("模型生成未完成，请重试".into()))
             }
@@ -200,7 +190,7 @@ mod tests {
         let result = complete(&http, &endpoint, None, LlmRequest {
             model: "gpt-test".into(), system: None, messages: vec![],
             temperature: None, max_tokens: None, context_items: vec![], prompt_cache_key: None, reasoning_effort: None,
-        }).await;
+        }, None).await;
         server.await.unwrap();
         assert!(matches!(result, Err(LlmError::Transient { kind: TransientKind::InterruptedStream, .. })), "{result:?}");
     }
@@ -215,7 +205,7 @@ mod tests {
         .unwrap();
         assert!(stream.finish().is_err());
         let mut stream = ResponseStream::default();
-        assert!(event(&mut stream,json!({"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}})).unwrap_err().to_string().contains("额度"));
+        assert!(event(&mut stream,json!({"type":"response.failed","response":{"error":{"code":"invalid_request_error"}}})).is_err());
     }
     #[test]
     fn streamed_context_rejection_can_trigger_compression() {

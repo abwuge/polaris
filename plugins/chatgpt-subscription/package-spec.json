@@ -1,0 +1,6 @@
+{
+  "worker": "polaris-chatgpt-subscription",
+  "features": [],
+  "client": null,
+  "extra_binaries": []
+}

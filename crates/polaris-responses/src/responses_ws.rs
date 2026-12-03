@@ -103,6 +103,7 @@ impl Session {
         endpoint: &str,
         token: Option<&str>,
         request: LlmRequest,
+        error_mapper: responses::ErrorMapper,
     ) -> Result<LlmResponse, LlmError> {
         if let Some(identity) = request
             .prompt_cache_key
@@ -151,7 +152,7 @@ impl Session {
                 };
 
                 match connection
-                    .exchange(deadline, &parameters, &input, appended_at)
+                    .exchange(deadline, &parameters, &input, appended_at, error_mapper)
                     .await
                 {
                     Ok((response, id, output)) => {
@@ -181,7 +182,7 @@ impl Session {
             self.http_only = true;
         }
 
-        let response = responses::complete(http, endpoint, token, request).await?;
+        let response = responses::complete(http, endpoint, token, request, error_mapper).await?;
         if self.http_only && response.usage.cached_input_tokens == Some(0) {
             tracing::info!(
                 input_tokens = response.usage.input_tokens,
@@ -251,6 +252,7 @@ impl Connection {
         parameters: &Value,
         input: &[Value],
         appended_at: Option<usize>,
+        error_mapper: responses::ErrorMapper,
     ) -> Result<(LlmResponse, Option<String>, Vec<Value>), ExchangeError> {
         let continuation = self
             .previous_id
@@ -282,7 +284,7 @@ impl Connection {
             .map_err(|_| ExchangeError::Inference(attempt_timed_out()))?
             .map_err(|_| ExchangeError::Reconnect)?;
 
-        let mut stream = ResponseStream::default();
+        let mut stream = ResponseStream::new(error_mapper);
         let mut output = Vec::new();
         let mut output_started = false;
         loop {

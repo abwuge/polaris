@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use super::{hash, scope, scrub_with_secrets, Row, Sqlite, Transaction, Uuid};
-use crate::{store::Result, Store};
+use super::{hash, scope, Row, Sqlite, Transaction, Uuid};
+use crate::{secrets::redact_with_secrets, store::Result, Store};
 use polaris_core::*;
 
 pub(in crate::memory) const CHAT_CORRECTION_PREFIX: &str = "chat-correction:";
@@ -205,8 +205,8 @@ impl Store {
         let project = scope(&workspace);
         let source_id = message.id.to_string();
         let record_id = format!("{CHAT_CORRECTION_PREFIX}{source_id}");
-        let secrets = self.cached_secrets(&mut **tx).await;
-        let original = scrub_with_secrets(&message.content, &secrets);
+        let secrets = self.cached_secrets().await;
+        let original = redact_with_secrets(&message.content, secrets.as_deref());
         let kind = if message.private {
             PRIVATE_KIND
         } else {
@@ -239,7 +239,7 @@ impl Store {
             version: 0,
             scope: project,
             title: "Standing project correction".into(),
-            content: scrub_with_secrets(body, &secrets),
+            content: redact_with_secrets(body, secrets.as_deref()),
             status: "active".into(),
             confidence: 1.0,
             source_ids: vec![source_id],

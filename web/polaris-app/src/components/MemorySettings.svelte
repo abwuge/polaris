@@ -17,8 +17,8 @@
   let {
     config = $bindable(),
     providers,
-    localPlugin,
-  }: { config: MemorySettings; providers: ProviderListItem[]; localPlugin?: PluginManifest } = $props();
+    embeddingPlugins,
+  }: { config: MemorySettings; providers: ProviderListItem[]; embeddingPlugins: PluginManifest[] } = $props();
 </script>
 
 <section class="surface-card settings-card">
@@ -59,24 +59,24 @@
   </div>
 
   <div class="backend-grid" role="radiogroup" aria-label="索引方式">
-    {#if localPlugin}
-    <button
-      type="button"
-      class="backend-card"
-      class:active={config.embedding.backend === "local"}
-      onclick={() => (config.embedding.backend = "local")}
-    >
-      <span class="backend-icon"><HardDrive size={16} /></span>
-      <strong>{localPlugin.name}</strong>
-      <span class="muted">{localPlugin.description}</span>
-    </button>
-    {/if}
+    {#each embeddingPlugins as plugin (plugin.id)}
+      <button
+        type="button"
+        class="backend-card"
+        class:active={config.embedding.provider === plugin.id}
+        onclick={() => (config.embedding.provider = plugin.id)}
+      >
+        <span class="backend-icon"><HardDrive size={16} /></span>
+        <strong>{plugin.name}</strong>
+        <span class="muted">{plugin.description}</span>
+      </button>
+    {/each}
 
     <button
       type="button"
       class="backend-card"
-      class:active={config.embedding.backend === "remote"}
-      onclick={() => (config.embedding.backend = "remote")}
+      class:active={config.embedding.provider === "remote"}
+      onclick={() => (config.embedding.provider = "remote")}
     >
       <span class="backend-icon"><Cloud size={16} /></span>
       <strong>远程 Embedding API</strong>
@@ -86,8 +86,8 @@
     <button
       type="button"
       class="backend-card"
-      class:active={config.embedding.backend === "disabled" || (config.embedding.backend === "local" && !localPlugin)}
-      onclick={() => (config.embedding.backend = "disabled")}
+      class:active={config.embedding.provider === null}
+      onclick={() => (config.embedding.provider = null)}
     >
       <span class="backend-icon"><FileSearch size={16} /></span>
       <strong>仅全文与关联</strong>
@@ -95,12 +95,15 @@
     </button>
   </div>
 
-  {#if config.embedding.backend === "remote"}
+  {#if config.embedding.provider !== null && config.embedding.provider !== "remote" && !embeddingPlugins.some((plugin) => plugin.id === config.embedding.provider)}
+    <p class="field-hint">所选向量 Provider 不可用。当前仅进行全文与关联召回。</p>
+  {/if}
+  {#if config.embedding.provider === "remote"}
     <div class="remote-fields">
       <div class="field-grid">
         <div class="field">
           <label class="field-label" for="emb-provider">凭据来源</label>
-          <select id="emb-provider" bind:value={config.embedding.provider_id}>
+          <select id="emb-provider" bind:value={config.embedding.remote.credential_id}>
             <option value="">无凭据</option>
             {#each providers.filter((p) => Object.hasOwn(apiProtocols, p.profile.protocol)) as p}
               <option value={p.profile.id}>{p.profile.name}</option>
@@ -111,7 +114,7 @@
           <label class="field-label" for="emb-model">Embedding 模型</label>
           <input
             id="emb-model"
-            bind:value={config.embedding.model}
+            bind:value={config.embedding.remote.model}
             placeholder="text-embedding-3-small"
           />
         </div>
@@ -120,7 +123,7 @@
         <label class="field-label" for="emb-endpoint">API 地址</label>
         <input
           id="emb-endpoint"
-          bind:value={config.embedding.endpoint}
+          bind:value={config.embedding.remote.endpoint}
           placeholder="https://…/v1"
         />
       </div>
@@ -144,16 +147,6 @@
       <ChevronDown size={14} />
     </summary>
     <div class="disclosure-body">
-      {#if config.embedding.backend === "local" && localPlugin?.embedding_path_label}
-        <div class="field">
-          <label class="field-label" for="emb-local-dir">{localPlugin.embedding_path_label}</label>
-          <input
-            id="emb-local-dir"
-            bind:value={config.embedding.local_model_dir}
-            placeholder="留空则自动下载并缓存"
-          />
-        </div>
-      {/if}
       <div class="field-grid">
         <div class="field">
           <label class="field-label" for="mem-max-items">最多召回条数</label>

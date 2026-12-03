@@ -3,25 +3,21 @@ use crate::{AgentRole, RoleSettings, TaskId};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-pub struct EmbeddingSettings {
-    /// local, remote, or disabled. Never falls back to a remote service.
-    pub backend: String,
-    pub local_model_dir: String,
-    pub provider_id: String,
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteEmbeddingSettings {
+    pub credential_id: String,
     pub endpoint: String,
     pub model: String,
 }
-impl Default for EmbeddingSettings {
-    fn default() -> Self {
-        Self {
-            backend: "disabled".into(),
-            local_model_dir: String::new(),
-            provider_id: String::new(),
-            endpoint: String::new(),
-            model: String::new(),
-        }
-    }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingSettings {
+    /// None selects only full-text and relationship recall.
+    #[serde(deserialize_with = "crate::settings::required_option")]
+    pub provider: Option<String>,
+    pub remote: RemoteEmbeddingSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

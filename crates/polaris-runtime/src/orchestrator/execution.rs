@@ -95,7 +95,7 @@ impl RunContext {
                 }
                 Err(e) => {
                     node.status = AgentStatus::Failed;
-                    node.result = crate::memory::scrub(&e.to_string());
+                    node.result = crate::util::scrub(&e.to_string());
                     if node.parent_id.is_some() {
                         node.result.push_str(&format!("\n工作副本：{recovery_path}"));
                     }
@@ -211,7 +211,7 @@ impl RunContext {
                     .await?;
                     let reflection = match &self.runner.memory {
                         Some(memory) => {
-                            if let Some(observations) = executor.reflection_observations() {
+                            if let Some(observations) = executor.take_evidence_observations(crate::memory::LIVE_REFLECTION_OBSERVATIONS) {
                                 memory.prepare_live_reflection(self.task, node, observations).await
                                     .unwrap_or_else(|error| {
                                         tracing::warn!(%error, "could not prepare live reflection");
@@ -232,7 +232,7 @@ impl RunContext {
                             }
                             self.check_request_admission()?;
                         }
-                        Ok(executor.decide_step(reflection.as_ref()).await)
+                        Ok(executor.decide_step(reflection.as_ref().map(|r| r as &dyn crate::executor::StepExtension)).await)
                     }).await;
                     let result = match decision {
                         Ok(Ok((step, changes))) => {
@@ -276,7 +276,7 @@ impl RunContext {
                     let (line, changes) = match result {
                         Ok(step) => step,
                         Err(error) => {
-                            let message = crate::memory::scrub(&error.to_string());
+                            let message = crate::util::scrub(&error.to_string());
                             self.role_event(node, &binding.model, RoleStatus::Failed, message, tokens)
                                 .await?;
                             return Err(RoleError::new(error.to_string()).into());
@@ -679,7 +679,7 @@ impl RunContext {
     ) -> Result<()> {
         match self.work_during_delegation_inner(parent, executor, trigger, checks).await {
             Err(OrchestratorError::Role(error)) => {
-                let reason = crate::memory::scrub(&error.to_string());
+                let reason = crate::util::scrub(&error.to_string());
                 self.role_event(parent, executor.model(), RoleStatus::Failed,
                     reason.clone(), TokenUsage::default()).await?;
                 if let WaitingTrigger::User(message) = trigger {
@@ -961,7 +961,7 @@ impl RunContext {
                 let reason = result.unwrap_err();
                 node.status = self.runner.store.agent(self.task, node.id).await?.status;
                 node.result = format!("子任务未交付：{}\n{}",
-                    crate::memory::scrub(&reason.to_string()), checkout.recover_async().await).trim().to_owned();
+                    crate::util::scrub(&reason.to_string()), checkout.recover_async().await).trim().to_owned();
                 self.save_node(&node).await?;
                 observations.push(format!("{} [{}]: {}", node.title, node.id, node.result));
                 reservations.release(node.id);
@@ -997,7 +997,7 @@ impl RunContext {
                 Ok(summary) => format!("{summary}\n{}", checkout.recover_async().await),
                 Err(error) => format!(
                     "子任务未交付：{}\n{}",
-                    crate::memory::scrub(&error.to_string()),
+                    crate::util::scrub(&error.to_string()),
                     checkout.recover_async().await,
                 ),
             };
