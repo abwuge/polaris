@@ -1,40 +1,191 @@
-import { expect, test } from '@playwright/test';
-import type { Command } from '../src/lib/protocol/generated';
-import { openFixtureApp } from './app-fixture';
+import { expect, test, type Locator } from '@playwright/test';
+import type { Command, Frame, ModelOption, ServerEvent } from '../src/lib/protocol/generated';
+import { openFixtureApp, runningTask } from './app-fixture';
 
-test('submits the chosen reasoning effort for the selected primary model', async ({ page }) => {
+const providerId = 'layout-provider';
+const models = [
+  { id: 'layout-model', name: 'Layout Model', capabilities: null, cost_hint: null, reasoning_efforts: ['low', 'high'] },
+  { id: 'alternate-model', name: 'Alternate Model', capabilities: null, cost_hint: null, reasoning_efforts: ['medium', 'xhigh', 'max'] },
+] satisfies ModelOption[];
+
+test('model effort stays inline, does not select on drag, and persists per model for submission', async ({ page }) => {
+  const [first, second] = models;
+  let currentModel = first.id;
+  let eventSeq = 1000;
+  const selections: string[] = [];
   const submitted: Extract<Command, { type: 'start_task' }>[] = [];
   await openFixtureApp(page, {
-    command(command) {
-      if (command.type === 'list_provider_models') return {
-        type: 'provider_models',
-        provider_id: command.provider_id,
-        models: [{
-          id: 'layout-model',
-          name: 'Layout Model',
-          capabilities: null,
-          cost_hint: null,
-          reasoning_efforts: ['low', 'high'],
-        }],
-      };
-      if (command.type === 'start_task') {
-        submitted.push(command);
-        return { type: 'task_started', task_id: 'layout-task-0' };
+    command(command, _attempt, socket) {
+      switch (command.type) {
+        case 'list_providers': return {
+          type: 'provider_list', pending_login: null, protocols: ['openai_responses'], providers: [{
+            profile: { id: providerId, name: 'Layout test provider', protocol: 'openai_responses', endpoint: 'https://provider.invalid/v1', default_model: currentModel },
+            ready: true, has_key: true, account: null,
+          }],
+        };
+        case 'list_provider_models': return { type: 'provider_models', provider_id: command.provider_id, models };
+        case 'set_primary_model': {
+          expect(command.provider_id).toBe(providerId);
+          selections.push(command.model);
+          currentModel = command.model;
+          // The fixture sends the correlated reply before these broadcasts.
+          queueMicrotask(() => {
+            for (const payload of [{ type: 'settings_changed' }, { type: 'providers_changed' }] as const) {
+              const frame: Frame<ServerEvent> = { seq: eventSeq++, correlation: null, payload };
+              socket.send(JSON.stringify(frame));
+            }
+          });
+          return { type: 'ok', correlation: 0 };
+        }
+        case 'start_task':
+          submitted.push(command);
+          return { type: 'task_started', task_id: 'layout-task-0' };
       }
     },
   });
 
-  const effort = page.getByRole('combobox', { name: '思考强度' });
-  await expect(effort).toHaveValue('');
-  expect(await effort.locator('option').evaluateAll((options) =>
-    options.map((option) => (option as HTMLOptionElement).value),
-  )).toEqual(['', 'low', 'high']);
-  await effort.selectOption('high');
-  await page.getByRole('textbox', { name: '任务目标' }).fill('选择思考强度');
-  await page.getByRole('button', { name: '开始任务' }).click();
-  await expect.poll(() => submitted[0]?.reasoning).toEqual({
-    provider_id: 'layout-provider',
-    model: 'layout-model',
-    effort: 'high',
-  });
+  const trigger = page.getByRole('button', { name: /切换主模型/ });
+  const slider = page.getByRole('slider', { name: /^思考强度/ });
+  const goalInput = page.getByRole('textbox', { name: '任务目标' });
+  const newTask = page.getByRole('button', { name: /^新建任务/ });
+  const modelOption = (model: ModelOption) => page.getByRole('button', { name: model.name, exact: true });
+  const expectPrimary = (model: ModelOption) =>
+    expect(trigger).toHaveAccessibleName(new RegExp(`${model.id}|${model.name}`));
+
+  async function openList() {
+    await goalInput.hover();
+    await trigger.click();
+    await expect(modelOption(first)).toBeVisible();
+    await expect(modelOption(second)).toBeVisible();
+  }
+
+  async function hoverInline(control: Locator, inList = false) {
+    // Measure before hovering so a newly opened surface cannot become the original row.
+    const original = await control.evaluate((button, allowRow) => {
+      let row = button;
+      if (allowRow) {
+        const buttons = 'button, [role="button"]';
+        while (row.parentElement && row.parentElement.querySelectorAll(buttons).length === 1) {
+          row = row.parentElement;
+        }
+      }
+      const { x, y, width, height } = row.getBoundingClientRect();
+      return { x, y, width, height };
+    }, inList);
+    await control.hover();
+    await expect(slider).toBeVisible();
+    const track = await slider.boundingBox();
+    const tolerance = 1; // Fractional CSS pixels.
+    expect(track !== null &&
+      track.x >= original.x - tolerance && track.y >= original.y - tolerance &&
+      track.x + track.width <= original.x + original.width + tolerance &&
+      track.y + track.height <= original.y + original.height + tolerance,
+    `POLARIS_EFFORT_MUST_STAY_INLINE: slider ${JSON.stringify(track)} is outside the original control ${JSON.stringify(original)}`).toBe(true);
+    return track!;
+  }
+
+  async function expectEndpoint(endpoint: 'min' | 'max') {
+    await expect.poll(() => slider.evaluate((element, edge) => {
+      if (element instanceof HTMLInputElement && element.type === 'range') {
+        return element.valueAsNumber === Number(element[edge] || (edge === 'min' ? 0 : 100));
+      }
+      const value = element.getAttribute('aria-valuenow');
+      return value !== null && Number(value) === Number(element.getAttribute(`aria-value${edge}`) ?? (edge === 'min' ? 0 : 100));
+    }, endpoint)).toBe(true);
+  }
+
+  async function dragEffort(model: ModelOption, direction: 'left' | 'right') {
+    const { x, y, width, height } = await hoverInline(modelOption(model), true);
+    const inset = Math.min(2, width / 4);
+    const left = x + inset;
+    const right = x + width - inset;
+    const centerY = y + height / 2;
+    const [from, to] = direction === 'right' ? [left, right] : [right, left];
+    await page.mouse.move(from, centerY);
+    await page.mouse.down();
+    await page.mouse.move(to, centerY, { steps: 8 });
+    await page.mouse.up();
+    await expect(modelOption(first)).toBeVisible();
+    await expect(modelOption(second)).toBeVisible();
+    await expectEndpoint(direction === 'right' ? 'max' : 'min');
+  }
+
+  async function submit(goal: string, reasoning?: (typeof submitted)[number]['reasoning']) {
+    const index = submitted.length;
+    await goalInput.fill(goal);
+    await page.getByRole('button', { name: '开始任务' }).click();
+    await expect.poll(() => submitted[index]?.goal).toBe(goal);
+    if (reasoning) {
+      expect(submitted[index].reasoning).toEqual(reasoning);
+    } else {
+      expect(submitted[index]).not.toHaveProperty('reasoning');
+    }
+    await expect(page.getByRole('heading', { name: runningTask })).toBeVisible();
+  }
+
+  // Load the actual catalog, then check geometry before invoking any effort callback.
+  await openList();
+  await page.keyboard.press('Escape');
+  await expect(modelOption(second)).toBeHidden();
+  await goalInput.hover();
+  await hoverInline(trigger);
+  await expect(page.getByRole('combobox', { name: '思考强度', exact: true }),
+    'POLARIS_LEGACY_REASONING_COMBOBOX: legacy reasoning combobox must be absent').toHaveCount(0);
+  await expectEndpoint('min');
+  await slider.press('End');
+  await expectEndpoint('max');
+
+  await openList();
+  await dragEffort(second, 'right');
+  await expectPrimary(first);
+  expect(selections, 'Dragging an unselected model must not send set_primary_model').toEqual([]);
+
+  // One touch stays down from the long press through both ends of the row.
+  await goalInput.hover();
+  const row = (await modelOption(second).boundingBox())!;
+  const finger = await page.context().newCDPSession(page);
+  const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', x?: number) =>
+    finger.send('Input.dispatchTouchEvent', {
+      type, touchPoints: x === undefined ? [] : [{ x, y: row.y + row.height / 2 }],
+    });
+  await touch('touchStart', row.x + row.width / 2);
+  await expect(slider).toBeVisible();
+  await touch('touchMove', row.x + 2);
+  await expectEndpoint('min');
+  await touch('touchMove', row.x + row.width - 2);
+  await expectEndpoint('max');
+  await touch('touchEnd');
+  await finger.detach();
+  await expect(modelOption(second)).toBeVisible();
+  await expectPrimary(first);
+  expect(selections).toEqual([]);
+
+  await goalInput.hover();
+  await modelOption(second).click();
+  await expect(modelOption(first)).toBeHidden();
+  await expectPrimary(second);
+  expect(selections).toEqual([second.id]);
+  await submit('使用拖动设置的第二个模型思考强度', { provider_id: providerId, model: second.id, effort: 'max' });
+  await newTask.click();
+
+  await page.reload();
+  await expectPrimary(second);
+  // Opening the list also waits for the catalog on the fresh page.
+  await openList();
+  await hoverInline(modelOption(second), true);
+  await expectEndpoint('max');
+  await goalInput.hover();
+  await dragEffort(second, 'left');
+  await expectPrimary(second);
+  expect(selections).toEqual([second.id]);
+  await goalInput.click();
+  await submit('拖回最左侧使用模型默认思考强度');
+  await newTask.click();
+
+  await openList();
+  await goalInput.hover();
+  await modelOption(first).click();
+  await expectPrimary(first);
+  expect(selections).toEqual([second.id, first.id]);
+  await submit('刷新后保留第一个模型独立设置的思考强度', { provider_id: providerId, model: first.id, effort: 'high' });
 });

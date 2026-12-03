@@ -3,7 +3,6 @@
   import {
     Play,
     ArrowUpRight,
-    ChevronDown,
     Sparkles,
     AlertTriangle,
     WifiOff,
@@ -26,38 +25,49 @@
   let workspaceProfile = $state("");
   let useMemory = $state(true);
   let changingModel = $state(false);
-  let selectedReasoning = $state<{ connection: string; value: TaskReasoning }>();
-  const reasoningLabels: Record<ReasoningEffort, string> = {
-    none: "关闭",
-    minimal: "极低",
-    low: "低",
-    medium: "中",
-    high: "高",
-    xhigh: "超高",
-    max: "最大",
-    ultra: "极限",
-  };
+  const reasoningStorageKey = "polaris.task-reasoning";
+  let preferences = $state(readReasoningPreferences());
   const primary = $derived(session.primaryProvider?.profile);
-  const reasoningLevels = $derived(
-    primary ? session.modelCatalogs[primary.id]?.models
-      .find((model) => model.id === primary.default_model)?.reasoning_efforts : undefined,
-  );
-  const reasoning = $derived(
-    selectedReasoning && selectedReasoning.connection === session.connectionProfileId
-      && selectedReasoning.value.provider_id === primary?.id
-      && selectedReasoning.value.model === primary?.default_model
-      && reasoningLevels?.includes(selectedReasoning.value.effort)
-      ? selectedReasoning.value : undefined,
-  );
+  function modelKey(providerId: string, model: string): string {
+    return JSON.stringify([session.connectionProfileId, providerId, model]);
+  }
 
-  function chooseReasoning(value: string): void {
-    const effort = reasoningLevels?.find((level) => level === value);
-    selectedReasoning = primary && effort
-      ? {
-          connection: session.connectionProfileId,
-          value: { provider_id: primary.id, model: primary.default_model, effort },
-        }
-      : undefined;
+  function getEffort(providerId: string, model: string): ReasoningEffort | undefined {
+    const saved = preferences[modelKey(providerId, model)];
+    return session.modelCatalogs[providerId]?.models.find((entry) => entry.id === model)
+      ?.reasoning_efforts?.find((level) => level === saved);
+  }
+
+  const reasoning = $derived.by((): TaskReasoning | undefined => {
+    if (!primary) return;
+    const effort = getEffort(primary.id, primary.default_model);
+    if (effort) return { provider_id: primary.id, model: primary.default_model, effort };
+  });
+
+  function readReasoningPreferences(): Record<string, unknown> {
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem(reasoningStorageKey) ?? "{}");
+      if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+        return saved as Record<string, unknown>;
+      }
+    } catch {
+      // Preferences remain usable for the session when storage is unavailable.
+    }
+    return {};
+  }
+
+  function chooseReasoning(providerId: string, model: string, effort: ReasoningEffort | undefined): void {
+    const key = modelKey(providerId, model);
+    if (preferences[key] === effort) return;
+    const next = { ...preferences };
+    if (effort === undefined) delete next[key];
+    else next[key] = effort;
+    preferences = next;
+    try {
+      localStorage.setItem(reasoningStorageKey, JSON.stringify(next));
+    } catch {
+      // Keep the choice in memory if it cannot be saved.
+    }
   }
   let busy = $state(false);
 
@@ -202,24 +212,8 @@
         <div class="composer-footer">
           <div class="composer-meta">
             {#if session.primaryProvider?.profile.default_model}
-              <TaskModelMenu {session} bind:busy={changingModel} />
-              {#if reasoningLevels?.length}
-                <div class="task-control reasoning-control">
-                  <select
-                    class="task-control-trigger"
-                    aria-label="思考强度"
-                    value={reasoning?.effort ?? ""}
-                    disabled={busy || changingModel}
-                    onchange={(event) => chooseReasoning(event.currentTarget.value)}
-                  >
-                    <option value="">思考强度 · 默认</option>
-                    {#each reasoningLevels as effort (effort)}
-                      <option value={effort}>思考强度 · {reasoningLabels[effort]}</option>
-                    {/each}
-                  </select>
-                  <span aria-hidden="true"><ChevronDown size={12} /></span>
-                </div>
-              {/if}
+              <TaskModelMenu {session} bind:busy={changingModel} disabled={busy}
+                {getEffort} onEffortChange={chooseReasoning} />
             {/if}
             <WorkspacePicker {session} current={resolvedWorkspace} onChoose={(path) => {
               workspaceProfile = session.connectionProfileId;
@@ -381,21 +375,6 @@
     border-top: 1px solid var(--border-subtle);
     background: var(--bg-surface-2);
     flex-wrap: wrap;
-  }
-
-  .reasoning-control select {
-    appearance: none;
-    padding-right: 25px;
-    cursor: pointer;
-  }
-
-  .reasoning-control > span {
-    position: absolute;
-    top: 50%;
-    right: 9px;
-    transform: translateY(-50%);
-    display: flex;
-    pointer-events: none;
   }
 
   .composer-meta {

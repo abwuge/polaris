@@ -1,21 +1,53 @@
 <script lang="ts">
   import { Check, ChevronDown, Sparkles } from "@lucide/svelte";
+  import type { ReasoningEffort } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
+  import TaskModelEffort from "./TaskModelEffort.svelte";
 
-  let { session, busy = $bindable(false) }: { session: Session; busy?: boolean } = $props();
+  let {
+    session,
+    busy = $bindable(false),
+    disabled = false,
+    getEffort,
+    onEffortChange,
+  }: {
+    session: Session;
+    busy?: boolean;
+    disabled?: boolean;
+    getEffort: (providerId: string, model: string) => ReasoningEffort | undefined;
+    onEffortChange: (providerId: string, model: string, effort: ReasoningEffort | undefined) => void;
+  } = $props();
+
+  const id = $props.id();
+  const listId = `${id}-model-list`;
   let open = $state(false);
   let root: HTMLDivElement;
-  let trigger: HTMLButtonElement;
+  let trigger = $state<HTMLButtonElement>();
+
   const primary = $derived(session.primaryProvider?.profile);
   const connections = $derived(session.providers.filter((provider) => provider.ready));
+  const primaryModel = $derived(primary && session.modelCatalogs[primary.id]?.models
+    .find((model) => model.id === primary.default_model));
+  const blocked = $derived(disabled || busy);
+
+  $effect(() => {
+    if (blocked) open = false;
+  });
+
+  function dismissOutside(event: MouseEvent): void {
+    if (!root.contains(event.target as Node)) open = false;
+  }
 
   function navigate(event: KeyboardEvent): void {
+    if (event.defaultPrevented) return;
     if (event.key === "Escape" && open) {
+      event.preventDefault();
       open = false;
-      trigger.focus();
+      if (root.contains(document.activeElement) && !blocked) trigger?.focus();
       return;
     }
-    if (!root.contains(document.activeElement) || !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    if (blocked || !root.contains(document.activeElement) || event.target instanceof HTMLInputElement) return;
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     if (!open) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
@@ -33,26 +65,33 @@
   }
 
   async function select(providerId: string, model: string): Promise<void> {
+    if (blocked) return;
     open = false;
-    trigger.focus();
+    trigger?.focus();
     if (primary?.id === providerId && primary.default_model === model) return;
     busy = true;
-    await session.perform(() => session.request({type: "set_primary_model", provider_id: providerId, model}));
-    busy = false;
+    try {
+      await session.perform(() => session.request({type: "set_primary_model", provider_id: providerId, model}));
+    } finally {
+      busy = false;
+    }
   }
 </script>
 
-<svelte:window
-  onclick={(event) => { if (open && !root.contains(event.target as Node)) open = false; }}
-  onkeydown={navigate}
-/>
-<div class="task-control" bind:this={root}>
-  <button class="task-control-trigger" type="button" bind:this={trigger} aria-label={`切换主模型，当前 ${primary?.default_model ?? ""}`}
-    aria-expanded={open} aria-controls="task-model-list" disabled={busy} onclick={() => { open = !open; }}>
-    <Sparkles size={13} /> <span>{primary?.default_model}</span> <ChevronDown size={12} />
-  </button>
+<svelte:window onpointerdown={dismissOutside} onclick={dismissOutside} onkeydown={navigate} />
+<div class="task-control" role="group" bind:this={root}>
+  {#key JSON.stringify([session.connectionProfileId, primary?.id, primary?.default_model])}
+    <TaskModelEffort bind:button={trigger} buttonClass="task-control-trigger"
+      label={`切换主模型，当前 ${primary?.default_model ?? ""}`} {listId} expanded={open} disabled={blocked}
+      levels={primaryModel?.reasoning_efforts ?? []}
+      effort={primary && getEffort(primary.id, primary.default_model)}
+      onEffortChange={(effort) => { if (primary) onEffortChange(primary.id, primary.default_model, effort); }}
+      onclick={() => { open = !open; }}>
+      <Sparkles size={13} /> <span>{primaryModel?.name ?? primary?.default_model}</span> <ChevronDown size={12} />
+    </TaskModelEffort>
+  {/key}
   {#if open}
-    <div id="task-model-list" class="task-control-popup" aria-label="主模型列表">
+    <div id={listId} class="task-control-popup" aria-label="主模型列表">
       {#each connections as provider (provider.profile.id)}
         {@const id = provider.profile.id}
         {@const catalog = session.modelCatalogs[id]}
@@ -64,9 +103,22 @@
           </button>
         {/if}
         {#each catalog?.models ?? [] as model (model.id)}
-          <button type="button" class="task-control-option" onclick={() => select(id, model.id)}>
-            <span>{model.name}</span>{#if primary?.id === id && primary.default_model === model.id}<Check size={14} />{/if}
-          </button>
+          {@const selected = primary?.id === id && primary.default_model === model.id}
+          {#snippet content()}
+            <span>{model.name}</span>{#if selected}<Check size={14} />{/if}
+          {/snippet}
+          {#if model.reasoning_efforts?.length}
+            <TaskModelEffort buttonClass="task-control-option" label={model.name} modelName={model.name}
+              levels={model.reasoning_efforts} effort={getEffort(id, model.id)}
+              onEffortChange={(effort) => onEffortChange(id, model.id, effort)}
+              onclick={() => select(id, model.id)}>
+              {@render content()}
+            </TaskModelEffort>
+          {:else}
+            <button type="button" class="task-control-option" onclick={() => select(id, model.id)}>
+              {@render content()}
+            </button>
+          {/if}
         {/each}
         {#if catalog?.status === "loading"}
           <div class="task-control-group">正在加载…</div>
