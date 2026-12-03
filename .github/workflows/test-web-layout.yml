@@ -16,5 +16,6 @@ jobs:
         with:
           node-version: 22
       - run: npm ci --prefix web/polaris-app
+      - run: npm --prefix web/polaris-app run check
       - run: npm --prefix web/polaris-app exec -- playwright install --with-deps chromium
       - run: npm --prefix web/polaris-app test

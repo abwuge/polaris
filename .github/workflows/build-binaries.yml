@@ -70,6 +70,13 @@ jobs:
             xinput \
             pkg-config
 
+      - name: verify generated protocol
+        shell: bash
+        run: |
+          cargo run --locked -p polaris-protocol --bin generate-ts
+          git diff --exit-code -- web/polaris-app/src/lib/protocol/generated
+          test -z "$(git ls-files --others --exclude-standard -- web/polaris-app/src/lib/protocol/generated)"
+
       - name: test workspace
         run: cargo test --workspace --locked
 
@@ -143,7 +150,7 @@ jobs:
   release:
     name: attach tag release assets
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build, web-layout]
+    needs: [build, web-layout, msrv]
     runs-on: ubuntu-latest
     permissions:
       contents: write

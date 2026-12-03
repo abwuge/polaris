@@ -525,8 +525,8 @@ async fn image_only_direct_message_reaches_only_the_addressed_worker() {
             .await
             .unwrap()
             .unwrap()
-            .images,
-        [image.clone()]
+            .images.as_slice(),
+        std::slice::from_ref(&image)
     );
     let captured = capture(json!({ "reply": "seen", "handoffs": [] }));
     for role in [t.right, t.root, t.quality, t.left] {

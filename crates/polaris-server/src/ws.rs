@@ -2682,7 +2682,7 @@ mod memory_protocol_tests {
             roundtrip(&tx, &mut rx, 18, start(Some(vec![changed_image]))).await,
             ServerEvent::Err { message, .. } if message.contains("此请求 ID 已用于不同的提交")
         ));
-        assert_eq!(store.initial_images(task_id).await.unwrap(), [image.clone()]);
+        assert_eq!(store.initial_images(task_id).await.unwrap().as_slice(), std::slice::from_ref(&image));
 
         for (index, contents) in ["first", "second", "third"].into_iter().enumerate() {
             if index > 0 {
@@ -2855,7 +2855,7 @@ mod memory_protocol_tests {
             1
         );
         let question = messages.iter().find(|message| message.id == question_id).unwrap();
-        assert_eq!(question.images, [image.clone()]);
+        assert_eq!(question.images.as_slice(), std::slice::from_ref(&image));
         assert!(matches!(roundtrip(&tx, &mut rx, 16, Command::GetTaskSnapshot { task_id }).await,
             ServerEvent::TaskSnapshot { initial_images, title, .. }
                 if initial_images == [image.clone()] && title.as_deref() == Some("Update the output file")));
