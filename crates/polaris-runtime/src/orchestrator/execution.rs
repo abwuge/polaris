@@ -7,8 +7,7 @@ struct RejectedDelivery {
     fingerprint: Option<[u8; 32]>,
     hard_check_failed: bool,
     checks: Vec<String>,
-    summary: String,
-    tool_output: Vec<String>,
+    tool_output: HashSet<String>,
     reason: String,
     user_seq: u64,
 }
@@ -356,16 +355,21 @@ impl RunContext {
                             continue;
                         }
                         if let Some(previous) = &rejected {
-                            let unchanged = if previous.hard_check_failed {
-                                previous.checks == dod.checks && !ran_new_repair
-                            } else {
-                                previous.summary == summary
-                                    && previous.tool_output == tool_output
-                                    && previous.user_seq == user_seq
-                            };
+                            // Rephrasing a proposal or rereading identical evidence
+                            // cannot repair a rejection. Only a changed workspace,
+                            // new guidance, changed checks, or genuinely new evidence
+                            // justifies another review.
+                            let unchanged = previous.checks == dod.checks
+                                && previous.user_seq == user_seq
+                                && if previous.hard_check_failed {
+                                    !ran_new_repair
+                                } else {
+                                    tool_output.iter().all(|output| previous.tool_output.contains(output))
+                                };
                             if previous.fingerprint == fingerprint && unchanged {
                                 return Err(OrchestratorError::Incomplete(previous.reason.clone()));
                             }
+
                         }
                         self.check_request_admission()?;
                         let quality = self.quality_node().await?;
@@ -511,8 +515,7 @@ impl RunContext {
                         fingerprint,
                         hard_check_failed: !outcome.failed_checks.is_empty(),
                         checks: dod.checks.clone(),
-                        summary,
-                        tool_output,
+                        tool_output: tool_output.into_iter().collect(),
                         reason: outcome.reason.clone(),
                         user_seq,
                     });

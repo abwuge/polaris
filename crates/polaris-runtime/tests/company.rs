@@ -819,10 +819,12 @@ async fn failed_hard_check_sends_evidence_directly_to_executor() {
         .any(|r| r.messages.iter().any(|m| m.content.contains("退出码 1"))));
 }
 #[tokio::test]
-async fn identical_rejected_delivery_does_not_trigger_another_review() {
+async fn rephrased_rejected_delivery_does_not_trigger_another_model_review() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![edit("result.txt", "draft"), done(), done()]);
+    let root = Script::new(vec![edit("result.txt", "draft"), done(),
+        json!({"step":"done","summary":"I am now describing exactly the same draft as complete"}),
+    ]);
     let quality = Script::new(vec![
         json!({"passed":false,"reason":"result.txt still contains a draft"}),
     ]);
@@ -1543,4 +1545,25 @@ async fn malformed_delegation_is_repaired_without_spawning_unintended_children()
     assert_eq!(store.agents(report.task_id).await.unwrap().iter().filter(|n| n.role == AgentRole::Executor).count(), 1);
     assert_eq!(std::fs::read_to_string(work.path().join("result.txt")).unwrap(), "done");
     assert_eq!(root.calls.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn paraphrasing_without_new_evidence_cannot_loop_semantic_review() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        edit("result.txt", "draft"),
+        json!({"step":"done","summary":"First claim"}),
+        json!({"step":"done","summary":"Second claim"}),
+    ]);
+    let quality = Script::new(vec![
+        json!({"passed":false,"reason":"result.txt still contains a draft"}),
+    ]);
+    let (runner, store) = setup(&work, &db, root.clone(), root.clone(),
+        root.clone(), quality.clone()).await;
+    let report = run_checked_fixture(&runner, &store, "write the final result".into(), dod(&[]))
+        .await.unwrap();
+    assert_eq!(report.status, TaskStatus::Failed);
+    assert_eq!(quality.calls.lock().unwrap().len(), 1);
+    assert_eq!(store.list_decisions(report.task_id).await.unwrap().len(), 1);
 }
