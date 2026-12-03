@@ -1707,3 +1707,76 @@ async fn dreaming_discovers_an_indexed_pair_and_marks_both_claims_as_disputed() 
         .iter()
         .any(|item| item.memory_id == a.id || item.memory_id == b.id));
 }
+
+#[tokio::test]
+async fn ordinary_execution_captures_natural_correction_without_extra_model_call() {
+    struct RuleModel {
+        output: String,
+        calls: Mutex<Vec<LlmRequest>>,
+    }
+    #[async_trait::async_trait]
+    impl LlmClient for RuleModel {
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            self.calls.lock().unwrap().push(request);
+            Ok(LlmResponse { text: self.output.clone(), usage: TokenUsage::default() })
+        }
+    }
+
+    let (tmp, service, _) = setup().await;
+    let workspace = tmp.path().to_str().unwrap();
+    let origin = service.store.queue_task("本机部署".into(), workspace, true).await.unwrap();
+    let root = service.store.agents(origin).await.unwrap().remove(0);
+    let original = "以后你直接替换更新即可";
+    let rule = "本机部署直接替换更新并核验";
+    let source = Uuid::new_v4();
+    let private = Uuid::new_v4();
+    let ordinary = Uuid::new_v4();
+    for (id, content, is_private) in [
+        (source, original, false),
+        (private, "以后私下处理琥珀", true),
+        (ordinary, "这次核对一下", false),
+    ] {
+        service.store.submit_user_message(crate::chat::UserMessage {
+            task: origin, id, content: content.into(), recipients: vec![root.id],
+            broadcast: false, confirmation: None, private: is_private, quote: None, images: vec![],
+        }).await.unwrap();
+    }
+    assert!(service.store.memory_record(&format!("chat-correction:{source}")).await.is_err());
+    let model = Arc::new(RuleModel {
+        output: serde_json::json!({
+            "step":"done","summary":"已核验",
+            "project_rules":[
+                {"message_id":source, "quote":original,"rule":rule},
+                {"message_id":private, "quote":"以后私下处理琥珀","rule":"leak private"},
+                {"message_id":ordinary, "quote":"fabricated quote","rule":"false rule"},
+                {"message_id":Uuid::new_v4(),"quote":"fabricated","rule":"false rule"}
+            ]
+        }).to_string(),
+        calls: Mutex::new(vec![]),
+    });
+    let wrapped = crate::chat::scoped_client(model.clone(), service.store.clone(), origin, root.id);
+    wrapped.complete(request()).await.unwrap();
+    assert_eq!(model.calls.lock().unwrap().len(), 1);
+    let received = serde_json::to_string(&model.calls.lock().unwrap()[0].response_input()).unwrap();
+    assert!(received.contains(original) && received.contains(&source.to_string()));
+    let saved = service.store.memory_record(&format!("chat-correction:{source}")).await.unwrap();
+    assert!(saved.content.contains(rule) && saved.content.contains(original));
+    assert_eq!(saved.source_ids, [source.to_string()]);
+    assert!(service.store.memory_record(&format!("chat-correction:{private}")).await.is_err());
+    assert!(service.store.memory_record(&format!("chat-correction:{ordinary}")).await.is_err());
+
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.memory.max_items = 1;
+    service.store.save_app_settings(&settings).await.unwrap();
+    let foreign = tempfile::tempdir().unwrap();
+    for (path, expected) in [(workspace, true), (foreign.path().to_str().unwrap(), false)] {
+        let next = task(&service, path).await;
+        let capture = Arc::new(Capture(Mutex::new(vec![])));
+        let mut input = request();
+        input.messages[0].content = "本机部署更新，替换安装包".into();
+        service.client(capture.clone(), next, AgentRole::Assistant).complete(input).await.unwrap();
+        let wire = serde_json::to_string(&capture.0.lock().unwrap()[0].response_input()).unwrap();
+        assert_eq!(wire.contains(&source.to_string()), expected, "{wire}");
+        assert!(!wire.contains("leak private") && !wire.contains("false rule"));
+    }
+}

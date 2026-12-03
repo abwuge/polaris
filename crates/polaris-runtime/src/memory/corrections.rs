@@ -100,6 +100,61 @@ impl Store {
         let Some(body) = standing_chat_body(&message.content, message.private) else {
             return Ok(());
         };
+        self.ingest_chat_correction_body(tx, message, body).await
+    }
+
+    /// Capture a standing rule recognized in the root assistant's ordinary
+    /// execution response. The source must be an addressed, public user
+    /// message and the evidence quote must occur verbatim in that message.
+    /// No separate model call, private-message inference, or fabricated source.
+    pub(crate) async fn capture_semantic_chat_correction(
+        &self,
+        task: TaskId,
+        role: AgentId,
+        source: Uuid,
+        quote: &str,
+        rule: &str,
+    ) -> Result<bool> {
+        let quote = quote.trim();
+        let rule = rule.trim();
+        if quote.is_empty() || quote.chars().count() > 2000 ||
+            rule.is_empty() || rule.chars().count() > 512 {
+            return Ok(false);
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let is_root: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agent_nodes WHERE id=? AND task_id=?
+             AND json_extract(body,'$.role')='assistant'
+             AND json_type(body,'$.parent_id')='null')"
+        ).bind(role.to_string()).bind(task.to_string()).fetch_one(&mut *tx).await?;
+        if !is_root { return Ok(false); }
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT body FROM chat_messages WHERE id=? AND task_id=?"
+        ).bind(source.to_string()).bind(task.to_string()).fetch_optional(&mut *tx).await?;
+        let Some(raw) = raw else { return Ok(false); };
+        let message: ChatMessage = serde_json::from_str(&raw)?;
+        if message.id != source || message.task_id != task || message.private
+            || message.sender != ChatSender::User || message.kind != ChatKind::Message
+            || !message.recipients.contains(&role) || !message.content.contains(quote) {
+            return Ok(false);
+        }
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE id=?)")
+            .bind(source.to_string()).fetch_one(&mut *tx).await?;
+        if exists { return Ok(false); }
+        let content = format!("{rule}\nOriginal user wording: {quote}");
+        self.ingest_chat_correction_body(&mut tx, &message, &content).await?;
+        let saved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE id=? AND kind=?)")
+            .bind(source.to_string()).bind(PROJECT_KIND).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
+    async fn ingest_chat_correction_body(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        message: &ChatMessage,
+        body: &str,
+    ) -> Result<()> {
         let task = message.task_id.to_string();
         if message.private {
             let [recipient] = message.recipients.as_slice() else {

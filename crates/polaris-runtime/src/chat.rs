@@ -724,6 +724,7 @@ impl LlmClient for ChatClient {
                 'id', json_extract(body, '$.id'),
                 'sender', json_extract(body, '$.sender'),
                 'kind', json_extract(body, '$.kind'),
+                'private', json_extract(body, '$.private'),
                 'content', json_extract(body, '$.content'),
                 'reply_to', json_extract(body, '$.reply_to'),
                 'quote', json_extract(body, '$.quote')), json_extract(body, '$.images'), seq
@@ -770,7 +771,23 @@ impl LlmClient for ChatClient {
                 .await
                 .map_err(|error| LlmError::Provider(error.to_string()))?;
         }
-        self.inner.complete(request).await
+        let response = self.inner.complete(request).await?;
+        // Semantic correction recognition piggybacks on the existing model
+        // response. A malformed sidecar cannot fail the user's execution.
+        if let Ok(action) = serde_json::from_str::<serde_json::Value>(response.text.trim()) {
+            if action.get("step").is_some() {
+                if let Some(rules) = action.get("project_rules").and_then(|value| value.as_array()) {
+                    for value in rules.iter().take(4) {
+                        let Some(source) = value.get("message_id").and_then(|v| v.as_str()).and_then(|id| Uuid::parse_str(id).ok()) else { continue };
+                        let (Some(quote), Some(rule)) = (value.get("quote").and_then(|v| v.as_str()), value.get("rule").and_then(|v| v.as_str())) else { continue };
+                        if let Err(error) = self.store.capture_semantic_chat_correction(self.task, self.role, source, quote, rule).await {
+                            tracing::warn!(%error, "could not record semantic project correction");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(response)
     }
 }
 
