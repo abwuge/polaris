@@ -83,6 +83,7 @@ export class Session {
     tokens_used: 0,
     wall_clock_secs: 0,
     pct_used: 0,
+    recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
   });
   taskCanResume = $state(false);
   taskMemory = $state<boolean | null>(null);
@@ -333,6 +334,7 @@ export class Session {
       tokens_used: 0,
       wall_clock_secs: 0,
       pct_used: 0,
+    recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
     };
   }
   openSettings(tab?: SettingsTab): void {

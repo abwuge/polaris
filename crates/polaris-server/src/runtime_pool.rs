@@ -114,7 +114,13 @@ pub fn spawn_task_tailer(
     tokio::spawn(async move {
         let mut last_chat = None;
         let mut last_decisions = HashMap::new();
-        let mut last_progress: Option<(u64, u64, u64, u8)> = None;
+        let mut last_progress: Option<ProgressView> = None;
+        // One historical read per execution round, then accumulate each
+        // streamed event once. Do not rescan large tool transcripts per step.
+        let mut recorded_usage = match store.recorded_usage(task_id, last_event).await {
+            Ok(usage) => Some(usage),
+            Err(error) => { warn!("tailer recorded_usage failed: {error}"); None }
+        };
 
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -139,6 +145,9 @@ pub fn spawn_task_tailer(
                 Ok(evs) => {
                     for ev in evs {
                         last_event = ev.seq;
+                        if let Some(usage) = &mut recorded_usage {
+                            usage.observe(&ev.kind);
+                        }
                         if matches!(ev.kind, polaris_core::EventKind::TaskTitleChanged { .. }) {
                             let _ = global_tx.send(ServerEvent::TasksChanged);
                         }
@@ -162,21 +171,23 @@ pub fn spawn_task_tailer(
                 Err(e) => warn!("tailer list_decisions failed: {e}"),
             }
 
-            // progress
-            match store.get_progress(task_id).await {
-                Ok(Some(p)) => {
-                    if Some(p) != last_progress {
-                        last_progress = Some(p);
-                        channel.send(TaskScopedEvent::Progress(ProgressView {
-                            steps: p.0,
-                            tokens_used: p.1,
-                            wall_clock_secs: p.2,
-                            pct_used: p.3,
-                        }));
+            // progress and lifetime metering are separate: a fresh round
+            // may reset its budget without erasing the historical totals.
+            if recorded_usage.is_none() {
+                recorded_usage = store.recorded_usage(task_id, last_event).await.ok();
+            }
+            if let Some(usage) = recorded_usage {
+                match store.get_progress(task_id).await {
+                    Ok(p) => {
+                        let (steps,tokens_used,wall_clock_secs,pct_used) = p.unwrap_or_default();
+                        let progress = ProgressView {steps,tokens_used,wall_clock_secs,pct_used,recorded_usage:usage};
+                        if last_progress.as_ref() != Some(&progress) {
+                            last_progress = Some(progress.clone());
+                            channel.send(TaskScopedEvent::Progress(progress));
+                        }
                     }
+                    Err(e) => warn!("tailer get_progress failed: {e}"),
                 }
-                Ok(None) => {}
-                Err(e) => warn!("tailer get_progress failed: {e}"),
             }
 
             if finished {

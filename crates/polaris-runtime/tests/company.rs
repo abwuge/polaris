@@ -127,7 +127,15 @@ async fn assistant_followup_extends_the_previous_request() {
     store.send_user_message(task, uuid::Uuid::new_v4(), "Explain the next change".into(),
         vec![], false, None).await.unwrap();
     store.set_task_status(task, TaskStatus::Running).await.unwrap();
-    assert_eq!(runner.run_followup(task, TaskStatus::Succeeded).await.unwrap().status, TaskStatus::Succeeded);
+    let followup = runner.run_followup(task, TaskStatus::Succeeded).await.unwrap();
+    assert_eq!(followup.status, TaskStatus::Succeeded);
+    assert_eq!(followup.usage.tokens_used, 10);
+    let lifetime = store.recorded_usage(task, store.last_event_seq(task).await.unwrap()).await.unwrap();
+    assert_eq!(lifetime.metered_events, 2);
+    assert_eq!(lifetime.input_tokens, 14);
+    assert_eq!(lifetime.output_tokens, 6);
+    assert_eq!(lifetime.input_tokens_without_cache_breakdown, 14);
+    assert_eq!(lifetime.cached_input_tokens, 0);
 
     let calls = script.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);

@@ -263,11 +263,14 @@
               </span>
               <span class="metric-chip tabular">
                 <Cpu size={12} />
-                <span>{formatTokens(session.progress.tokens_used)} tokens</span>
+                <span title="本轮预算用量，包含可取得的检索开销">{formatTokens(session.progress.tokens_used)} 本轮 tokens</span>
               </span>
               <span class="metric-chip tabular">
                 <Clock size={12} />
                 <span>{formatDuration(session.progress.wall_clock_secs)}</span>
+              </span>
+              <span class="metric-chip tabular" title="累计已记录业务模型用量，不等于供应商账单">
+                <span>{formatTokens(session.progress.recorded_usage.input_tokens + session.progress.recorded_usage.output_tokens)} 累计 tokens</span>
               </span>
               {#if session.progress.pct_used > 0}
                 <span class="budget-meter" title={`预算已使用 ${Math.round(session.progress.pct_used)}%`}>
@@ -279,6 +282,14 @@
                   </span>
                   <span class="tabular">{Math.round(session.progress.pct_used)}%</span>
                 </span>
+              {/if}
+            </div>
+            <div class="ws-metrics" aria-label="累计模型用量">
+              <span class="metric-chip tabular">输入 {formatTokens(session.progress.recorded_usage.input_tokens)}</span>
+              <span class="metric-chip tabular">输出 {formatTokens(session.progress.recorded_usage.output_tokens)}</span>
+              <span class="metric-chip tabular">缓存 {formatTokens(session.progress.recorded_usage.cached_input_tokens)}</span>
+              {#if session.progress.recorded_usage.input_tokens_without_cache_breakdown > 0}
+                <span class="metric-chip tabular" title="这些输入没有提供缓存命中量，不能视为未缓存">缓存未知 {formatTokens(session.progress.recorded_usage.input_tokens_without_cache_breakdown)}</span>
               {/if}
             </div>
             {#if session.taskModels.length}

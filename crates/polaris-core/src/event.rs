@@ -43,6 +43,34 @@ impl std::fmt::Display for EventSeq {
     }
 }
 
+/// Lifetime totals of persisted business-model telemetry. An event can
+/// represent several attempts/compaction calls; this is not a provider bill.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RecordedUsage {
+    pub metered_events: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub input_tokens_without_cache_breakdown: u64,
+}
+
+impl RecordedUsage {
+    pub fn observe(&mut self, kind: &EventKind) {
+        if let EventKind::RoleActivity { input_tokens, output_tokens, cached_input_tokens, .. } = kind {
+            let input = u64::from(*input_tokens);
+            let output = u64::from(*output_tokens);
+            if input == 0 && output == 0 { return; }
+            self.metered_events += 1;
+            self.input_tokens += input;
+            self.output_tokens += output;
+            match cached_input_tokens {
+                Some(cached) => self.cached_input_tokens += u64::from(*cached).min(input),
+                None => self.input_tokens_without_cache_breakdown += input,
+            }
+        }
+    }
+}
+
 /// A single structured telemetry event.
 ///
 /// Telemetry never summarises or reasons. It only extracts facts from
@@ -102,4 +130,25 @@ pub struct ToolCall {
     pub lines_changed: Option<u32>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    #[test]
+    fn lifetime_usage_preserves_unknown_cache_breakdown_and_uses_u64_totals() {
+        let mut usage = RecordedUsage::default();
+        for (input, output, cached) in [(0,0,None), (u32::MAX,7,Some(100)), (u32::MAX,11,None), (10,0,Some(20))] {
+            usage.observe(&EventKind::RoleActivity {
+                role: AgentRole::Assistant, status: RoleStatus::Completed,
+                model: "test".into(), summary: String::new(),
+                input_tokens: input, output_tokens: output, cached_input_tokens: cached,
+            });
+        }
+        assert_eq!(usage.metered_events,3);
+        assert_eq!(usage.input_tokens,2*u64::from(u32::MAX)+10);
+        assert_eq!(usage.output_tokens,18);
+        assert_eq!(usage.cached_input_tokens,110);
+        assert_eq!(usage.input_tokens_without_cache_breakdown,u64::from(u32::MAX));
+    }
 }

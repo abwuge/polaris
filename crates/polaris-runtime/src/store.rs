@@ -776,6 +776,40 @@ impl Store {
         Ok(out)
     }
 
+    /// Aggregate the recorded usage up to a sequence boundary (not the
+    /// limited snapshot history or the current round's mutable budget).
+    pub async fn recorded_usage(&self, task: TaskId, through: EventSeq) -> Result<polaris_core::RecordedUsage> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT kind_json FROM events WHERE task_id=? AND seq<=?
+             AND json_extract(kind_json,'$.type')='role_activity'"
+        ).bind(task.to_string()).bind(through.0 as i64).fetch_all(&self.pool).await?;
+        let mut usage = polaris_core::RecordedUsage::default();
+        for row in rows {
+            usage.observe(&serde_json::from_str(&row)?);
+        }
+        Ok(usage)
+    }
+
+    /// Used by the server for member chat after the execution round has
+    /// closed. The caller owns the task's chat/round lock.
+    pub async fn append_closed_chat_usage(
+        &self, task: TaskId, role: &AgentNode, model: &str, tokens: crate::llm::TokenUsage,
+    ) -> Result<Event> {
+        let event = Event {
+            seq: self.last_event_seq(task).await?.next(),
+            task_id: task, agent_id: Some(role.id), timestamp: Utc::now(),
+            kind: EventKind::RoleActivity {
+                role: role.role, status: polaris_core::RoleStatus::Completed,
+                model: model.into(), summary: "会话回复计量".into(),
+                input_tokens: tokens.input_tokens, output_tokens: tokens.output_tokens,
+                cached_input_tokens: tokens.cached_input_tokens,
+            },
+            executor_intent: None,
+        };
+        self.append_event(&event).await?;
+        Ok(event)
+    }
+
     pub async fn put_progress(
         &self,
         task_id: TaskId,

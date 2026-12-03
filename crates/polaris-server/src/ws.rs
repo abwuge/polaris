@@ -963,21 +963,9 @@ async fn build_snapshot(state: &AppState, task_id: TaskId) -> anyhow::Result<Ser
         _ => None,
     }).or(stored_title);
     let decisions = store.list_decisions(task_id).await?;
-    let progress = store
-        .get_progress(task_id)
-        .await?
-        .map(|(s, t, w, p)| ProgressView {
-            steps: s,
-            tokens_used: t,
-            wall_clock_secs: w,
-            pct_used: p,
-        })
-        .unwrap_or(ProgressView {
-            steps: 0,
-            tokens_used: 0,
-            wall_clock_secs: 0,
-            pct_used: 0,
-        });
+    let (steps, tokens_used, wall_clock_secs, pct_used) = store.get_progress(task_id).await?.unwrap_or_default();
+    let recorded_usage = store.recorded_usage(task_id, store.last_event_seq(task_id).await?).await?;
+    let progress = ProgressView { steps, tokens_used, wall_clock_secs, pct_used, recorded_usage };
     let models = store
         .task_model_plan(task_id)
         .await?
@@ -1433,13 +1421,14 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
             .await
             {
                 Ok(Ok((_, tokens))) => {
-                    if let Some((steps, used, seconds, pct)) =
-                        state.store.get_progress(task).await?
-                    {
-                        state
-                            .store
-                            .put_progress(task, steps, used + tokens.total() as u64, seconds, pct)
-                            .await?;
+                    // A closed member chat is separate from the last execution
+                    // budget, but belongs to the lifetime usage ledger.
+                    let event = state.store.append_closed_chat_usage(task, &node, &selected.model.0, tokens).await?;
+                    if let Some(channel) = state.pool.get(task).await {
+                        let recorded_usage = state.store.recorded_usage(task, event.seq).await?;
+                        let (steps,tokens_used,wall_clock_secs,pct_used) = state.store.get_progress(task).await?.unwrap_or_default();
+                        channel.send(TaskScopedEvent::Event(event));
+                        channel.send(TaskScopedEvent::Progress(ProgressView {steps,tokens_used,wall_clock_secs,pct_used,recorded_usage}));
                     }
                 }
                 result => {

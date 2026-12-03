@@ -55,6 +55,7 @@ export * from "./ProviderAccount";
 export * from "./ProviderListItem";
 export * from "./ProviderProfile";
 export * from "./ReasoningEffort";
+export * from "./RecordedUsage";
 export * from "./RoleSettings";
 export * from "./RoleStatus";
 export * from "./ServerEvent";

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.35";
+pub const PROTOCOL_VERSION: &str = "0.36";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -251,12 +251,13 @@ pub struct ModelAssignment {
     pub model: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ProgressView {
     pub steps: u64,
     pub tokens_used: u64,
     pub wall_clock_secs: u64,
     pub pct_used: u8,
+    pub recorded_usage: polaris_core::RecordedUsage,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
