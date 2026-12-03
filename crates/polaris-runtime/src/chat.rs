@@ -496,7 +496,7 @@ impl Store {
         role: AgentId,
         error: Option<&str>,
     ) -> Result<()> {
-        sqlx::query("UPDATE chat_deliveries SET status=?,error=? WHERE message_id=? AND role=?")
+        sqlx::query("UPDATE chat_deliveries SET status=?,error=? WHERE message_id=? AND role=? AND status IN ('pending','processing')")
             .bind(if error.is_some() {
                 "failed"
             } else {
@@ -526,9 +526,22 @@ impl Store {
             .bind(task.0.to_string())
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE chat_deliveries SET status='failed',error=CASE status WHEN 'processing' THEN '任务结束前未回复；可重发这条消息' ELSE '任务结束前未接收；可重发这条消息' END WHERE status IN ('pending','processing') AND message_id IN (SELECT id FROM chat_messages WHERE task_id=?)")
+        sqlx::query("UPDATE chat_deliveries SET status='interrupted',error='执行中断；继续原任务或原角色时恢复' WHERE status IN ('pending','processing') AND message_id IN (SELECT id FROM chat_messages WHERE task_id=?)")
             .bind(task.0.to_string()).execute(&mut *tx).await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Restore only the interrupted deliveries of the role being explicitly
+    /// continued. Keep the original message IDs, recipients, and ordering.
+    /// Actual reply failures and already delivered messages are not replayed.
+    pub(crate) async fn restore_role_deliveries(&self, task: TaskId, role: AgentId) -> Result<()> {
+        sqlx::query(
+            "UPDATE chat_deliveries SET status='pending',error=NULL
+             WHERE status='interrupted' AND role=? AND message_id IN (
+                 SELECT id FROM chat_messages WHERE task_id=?
+             )"
+        ).bind(serde_json::to_string(&role)?).bind(task.to_string()).execute(&self.pool).await?;
         Ok(())
     }
 

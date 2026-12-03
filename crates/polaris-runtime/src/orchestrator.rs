@@ -344,6 +344,9 @@ impl Orchestrator {
             .into_iter()
             .find(|n| n.role == AgentRole::Assistant && n.parent_id.is_none())
             .ok_or_else(|| RoleError::new("task has no assistant"))?;
+        if recovery.is_some() {
+            self.store.restore_role_deliveries(id, root.id).await?;
+        }
         let root_followup = if followup {
             let (requests, deliveries) = self.store.followup_context(id, root.id).await?;
             let context = format!(

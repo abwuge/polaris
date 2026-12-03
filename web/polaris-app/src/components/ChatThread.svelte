@@ -516,12 +516,12 @@
                 <span
                   class="delivery-chip"
                   class:delivered={d.status === "delivered"}
-                  class:pending={d.status === "pending" || d.status === "processing"}
+                  class:pending={d.status === "pending" || d.status === "processing" || d.status === "interrupted"}
                   class:failed={d.status === "failed"}
                 >
                   {#if d.status === "delivered"}
                     <Check size={11} />
-                  {:else if d.status === "pending" || d.status === "processing"}
+                  {:else if d.status === "pending" || d.status === "processing" || d.status === "interrupted"}
                     <Clock size={11} />
                   {:else}
                     <AlertCircle size={11} />
@@ -532,6 +532,8 @@
                       · 等待接收
                     {:else if d.status === "processing"}
                       · 已读，处理中
+                    {:else if d.status === "interrupted"}
+                      · 已中断，继续时恢复
                     {:else if d.status === "delivered"}
                       · 已回复
                     {:else}

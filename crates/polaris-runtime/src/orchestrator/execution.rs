@@ -799,6 +799,9 @@ impl RunContext {
                 result: String::new(),
             };
             self.save_node(&node).await?;
+            if previous.is_some() {
+                self.runner.store.restore_role_deliveries(self.task, node.id).await?;
+            }
             self.runner
                 .store
                 .role_message(

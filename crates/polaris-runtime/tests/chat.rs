@@ -436,12 +436,12 @@ async fn failed_reply_and_task_end_set_delivery_status_without_claiming_executio
         .unwrap()
         .is_empty());
     let messages = store.chat_messages(t.task).await.unwrap();
-    for id in [bad.id, pending.id] {
-        assert_eq!(
-            messages.iter().find(|m| m.id == id).unwrap().deliveries[0].status,
-            DeliveryStatus::Failed
-        );
-    }
+    assert_eq!(messages.iter().find(|m| m.id == bad.id).unwrap().deliveries[0].status, DeliveryStatus::Failed);
+    assert_eq!(messages.iter().find(|m| m.id == pending.id).unwrap().deliveries[0].status, DeliveryStatus::Interrupted);
+    assert!(store.tasks_with_pending_chat().await.unwrap().is_empty());
+    // A late response cannot mark an interrupted request delivered.
+    store.finish_delivery(pending.id, t.right, None).await.unwrap();
+    assert_eq!(store.chat_messages(t.task).await.unwrap().iter().find(|m| m.id == pending.id).unwrap().deliveries[0].status, DeliveryStatus::Interrupted);
 }
 
 #[tokio::test]

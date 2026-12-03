@@ -2038,12 +2038,21 @@ mod memory_protocol_tests {
             ServerEvent::Err { correlation: 2, message } if message.contains("查看任务和成员的当前状态")
         ));
 
+        // The original request must survive an interrupted execution with its
+        // identity unchanged; stopping must not automatically run it again.
+        let message_id = Uuid::new_v4();
+        let guidance = "Preserve the existing marker without appending it again.";
+        store.send_user_message(task_id, message_id, guidance.into(), vec![], false, None).await.unwrap();
         for (stop, snapshot, resume) in [(3, 4, 5), (6, 7, 8)] {
             assert!(matches!(roundtrip(&tx, &mut rx, stop, Command::StopTask { task_id }).await,
                 ServerEvent::Ok { .. }));
             timeout(deadline, state.pool.maintenance.idle()).await.unwrap();
             assert!(matches!(roundtrip(&tx, &mut rx, snapshot, Command::GetTaskSnapshot { task_id }).await,
                 ServerEvent::TaskSnapshot { status: TaskStatus::Aborted, can_resume: true, .. }));
+            let messages = store.chat_messages(task_id).await.unwrap();
+            let original = messages.iter().find(|message| message.id == message_id).unwrap();
+            assert_eq!(original.deliveries[0].status, polaris_core::DeliveryStatus::Interrupted);
+            assert!(!store.tasks_with_pending_chat().await.unwrap().contains(&task_id));
             if stop == 6 {
                 // The first acceptance reached the reviewer. The next round must run the check again.
                 std::fs::remove_file(workspace.join("check-marker.txt")).unwrap();
@@ -2053,6 +2062,10 @@ mod memory_protocol_tests {
                 ServerEvent::TaskStarted { task_id: resumed } if resumed == task_id));
             let first_resumed = timeout(deadline, observed.recv()).await.unwrap().unwrap();
             assert_recovery_request(&first_resumed, "Continue", "Write the file and finish", "one-time append");
+            assert!(first_resumed.messages.iter().any(|message| message.content.contains(guidance)));
+            let messages = store.chat_messages(task_id).await.unwrap();
+            let original = messages.iter().find(|message| message.id == message_id).unwrap();
+            assert_eq!(original.deliveries[0].status, polaris_core::DeliveryStatus::Processing);
             let qa = timeout(deadline, observed.recv()).await.unwrap().unwrap();
             let review = acceptance_input(&qa);
             assert_eq!(review["check_results"][0]["exit_code"], 0);
@@ -2065,6 +2078,10 @@ mod memory_protocol_tests {
         assert_eq!(store.get_task(task_id).await.unwrap().1, workspace.to_str().unwrap());
         assert_eq!(std::fs::read_to_string(workspace.join("out.txt")).unwrap().trim(), "x");
         assert_eq!(std::fs::read_to_string(workspace.join("check-marker.txt")).unwrap().trim(), "c");
+        let messages = store.chat_messages(task_id).await.unwrap();
+        assert_eq!(messages.iter().filter(|message| message.id == message_id).count(), 1);
+        assert_eq!(messages.iter().find(|message| message.id == message_id).unwrap().deliveries[0].status,
+            polaris_core::DeliveryStatus::Delivered);
         assert_eq!(model.calls.load(Ordering::SeqCst), 6);
         drop(tx);
         handle.await.unwrap();

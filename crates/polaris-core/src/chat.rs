@@ -138,6 +138,8 @@ pub enum DeliveryStatus {
     Pending,
     Processing,
     Delivered,
+    /// The task or role stopped before this request could be answered.
+    Interrupted,
     Failed,
 }
 
