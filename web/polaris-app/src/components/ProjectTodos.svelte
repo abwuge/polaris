@@ -121,7 +121,7 @@
           {/if}
           <button disabled={busy} onclick={() => { editing = todo; title = todo.title; description = todo.description; }}>编辑</button>
           <button disabled={busy} onclick={() => update(todo)}>{todo.closed ? "重新打开" : "关闭待办"}</button>
-          {#if !todo.closed}<button disabled={busy} onclick={() => start(todo)}>转为执行任务</button>{/if}
+          {#if !todo.closed}<button disabled={busy || session.updating} onclick={() => start(todo)}>转为执行任务</button>{/if}
         </div>
       </article>
     {/each}

@@ -68,6 +68,7 @@ export class Session {
   tasks = $state<TaskRow[]>([]);
   selected = $state<string | null>(null);
   sourceMessage = $state<string | null>(null);
+  updating = $state(false);
   status = $state("");
   goal = $state("");
   taskTitle = $state<string | null>(null);
@@ -149,6 +150,7 @@ export class Session {
     if (!resume) this.clearTask();
     this.memory = null;
     this.connection = "connecting";
+    this.updating = false;
     this.connectionName = profile.label;
     this.connectionProfileId = profile.id;
     this.error = "";
@@ -220,8 +222,8 @@ export class Session {
       this.fail(error);
     });
   }
-  #rejectUnconfirmedWork(): void {
-    for (const work of this.#unconfirmedWork) work.reject(new ConnectionLost("连接已断开，未收到提交确认"));
+  #rejectUnconfirmedWork(error = new ConnectionLost("连接已断开，未收到提交确认")): void {
+    for (const work of this.#unconfirmedWork) work.reject(error);
     this.#unconfirmedWork.clear();
   }
   async #transmitWork(client: PolarisClient, work: UnconfirmedWork): Promise<void> {
@@ -250,6 +252,7 @@ export class Session {
 
   async request(command: Command): Promise<ServerEvent> {
     if (command.type === "start_task" || command.type === "start_project_todo" || command.type === "retry_task" || command.type === "resume_task" || command.type === "send_message") {
+      if (this.updating) throw new Error("Polaris 正在更新，请在更新完成后重试");
       if (!this.client && !this.#resuming) throw new Error("请先连接 Polaris");
       return new Promise((resolve, reject) => {
         const work = { command, resolve, reject };
@@ -439,6 +442,10 @@ export class Session {
   handle(event: ServerEvent): void {
     switch (event.type) {
       case "hello_accepted":
+        break;
+      case "update_status":
+        this.updating = event.updating;
+        if (event.updating) this.#rejectUnconfirmedWork(new Error("Polaris 正在更新，未收到提交确认"));
         break;
       case "hello_rejected":
         this.connection = "failed";

@@ -483,7 +483,7 @@ async fn standing_project_correction_reaches_only_authorized_later_requests() {
         service.store.submit_user_message(crate::chat::UserMessage {
             task: origin, id, content: text.into(), recipients: vec![recipient],
             broadcast: false, confirmation: None, private, quote: None, images: vec![],
-        }, false).await.unwrap();
+        }).await.unwrap();
     }
     let (state, _) = service.store.get_task(origin).await.unwrap();
     let goal = service.store.get_goal(state.goal_id).await.unwrap();

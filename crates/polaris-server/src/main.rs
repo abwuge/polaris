@@ -99,6 +99,7 @@ struct UpdateControl {
     token: String,
     gate: Arc<Maintenance>,
     requests: mpsc::UnboundedSender<PendingUpdate>,
+    global_tx: tokio::sync::broadcast::Sender<polaris_protocol::ServerEvent>,
 }
 
 struct PendingUpdate {
@@ -282,6 +283,7 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
             token: update.token,
             gate: gate.clone(),
             requests,
+            global_tx: state.global_tx.clone(),
         });
     let (control_stop, mut control_stopped) = watch::channel(false);
     let control_task = tokio::spawn(async move {
@@ -346,7 +348,8 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
                             );
                             memory_stop.send_replace(false);
                             memory_job = memory.start_until(memory_stop.subscribe());
-                            *admission = Phase::Open;
+                            gate.set_draining(&mut admission, false);
+                            let _ = state.global_tx.send(polaris_protocol::ServerEvent::UpdateStatus { updating: false });
                             drop(admission);
                             if let Err(error) = restore_queued_work(&state).await {
                                 tracing::error!(%error, "could not restore queued work");
@@ -423,7 +426,6 @@ async fn request_update(
             "a server update is already in progress",
         ));
     }
-    *admission = Phase::Draining;
     if control
         .requests
         .send(PendingUpdate {
@@ -432,9 +434,10 @@ async fn request_update(
         })
         .is_err()
     {
-        *admission = Phase::Open;
         return Err((StatusCode::SERVICE_UNAVAILABLE, "server is shutting down"));
     }
+    control.gate.set_draining(&mut admission, true);
+    let _ = control.global_tx.send(polaris_protocol::ServerEvent::UpdateStatus { updating: true });
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -810,6 +813,7 @@ mod tests {
             token: "test-token".into(),
             gate: gate.clone(),
             requests,
+            global_tx: tokio::sync::broadcast::channel(8).0,
         };
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, "Bearer test-token".parse()?);

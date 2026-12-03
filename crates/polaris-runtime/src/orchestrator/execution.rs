@@ -84,6 +84,12 @@ impl RunContext {
                     node.status = AgentStatus::Succeeded;
                     node.result = summary.clone();
                 }
+                Err(OrchestratorError::PausedForUpdate) if node.id == self.root => {
+                    node.status = AgentStatus::Pending;
+                }
+                Err(OrchestratorError::PausedForUpdate) => {
+                    node.status = AgentStatus::Cancelled;
+                }
                 Err(OrchestratorError::Cancelled | OrchestratorError::BudgetExhausted) => {
                     node.status = AgentStatus::Cancelled
                 }
@@ -196,10 +202,11 @@ impl RunContext {
         let result = async {
             loop {
                 self.check_budget().await?;
+                journal!(false);
+                self.check_request_admission()?;
                 if node.id == self.root {
                     self.process_chat().await?;
                 }
-                journal!(false);
                 let (completion, user_seq) = if let Some((summary, user_seq)) = proposal.take() {
                     (Some(summary), user_seq)
                 } else {
@@ -227,6 +234,7 @@ impl RunContext {
                         }
                         None => None,
                     };
+                    self.check_request_admission()?;
                     let decision = self.wait(Some(stop), async {
                         Ok(executor.decide_step(reflection.as_ref()).await)
                     }).await;
@@ -414,6 +422,7 @@ impl RunContext {
                                 return Err(OrchestratorError::Incomplete(previous.reason.clone()));
                             }
                         }
+                        self.check_request_admission()?;
                         let quality = self.quality_node().await?;
                         let binding = self.binding(quality.role).await?;
                         let qa = self.reviewer.get_or_init(|| async {
@@ -454,6 +463,7 @@ impl RunContext {
                         if is_root {
                             journal!(false);
                             for cmd in dod.checks.iter().skip(acceptance_checks.len()) {
+                                self.check_request_admission()?;
                                 journal!(true);
                                 let out = self.wait(Some(stop), async {
                                     crate::command::run(&workspace, cmd).await
@@ -610,6 +620,9 @@ impl RunContext {
         let delegation = self.delegate(parent, workspace, tasks);
         tokio::pin!(delegation);
         loop {
+            if self.runner.updating.load(Ordering::SeqCst) {
+                return delegation.await;
+            }
             let pending = async {
                 loop {
                     if let Some(message) = self
@@ -641,10 +654,16 @@ impl RunContext {
             tokio::select! {
                 result = &mut delegation => {
                     let result = result?;
-                    reply.await?;
-                    return Ok(result);
+                    match reply.await {
+                        Ok(()) | Err(OrchestratorError::PausedForUpdate) => return Ok(result),
+                        Err(error) => return Err(error),
+                    }
                 }
-                result = &mut reply => result?,
+                result = &mut reply => match result {
+                    Ok(()) => {}
+                    Err(OrchestratorError::PausedForUpdate) => return delegation.await,
+                    Err(error) => return Err(error),
+                },
             }
         }
     }
@@ -733,6 +752,10 @@ impl RunContext {
         for task in tasks {
             if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
                 break;
+            }
+            if self.runner.updating.load(Ordering::SeqCst) {
+                observations.push(format!("{}：服务更新，子任务尚未启动。", task.title));
+                continue;
             }
             let model_binding = match task.model {
                 Some(model) => match self.delegated_binding(task.role.into(), &model).await? {

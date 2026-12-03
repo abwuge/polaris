@@ -178,6 +178,9 @@ pub async fn handle_text_connection(
                     ));
                     // Start pumping global broadcasts to this client.
                     let mut grx = state.global_tx.subscribe();
+                    if *state.pool.maintenance.admission().await != Phase::Open {
+                        let _ = out_tx.send((None, ServerEvent::UpdateStatus { updating: true }));
+                    }
                     let out2 = out_tx.clone();
                     global_pump = Some(tokio::spawn(async move {
                         while let Ok(ev) = grx.recv().await {
@@ -686,30 +689,25 @@ pub async fn handle_text_connection(
                 images,
             } => {
                 let admission = state.pool.maintenance.admission().await;
-                let queued = *admission == Phase::Draining;
-                let result = match *admission {
-                    Phase::Open | Phase::Draining => state.store.submit_user_message(
-                        polaris_runtime::chat::UserMessage {
-                            task: task_id,
-                            id: message_id,
-                            content,
-                            recipients,
-                            broadcast,
-                            confirmation: confirmation.as_deref(),
-                            private: private.unwrap_or(false),
-                            quote,
-                            images: images.unwrap_or_default(),
-                        },
-                        queued,
-                    ).await,
-                    Phase::Closing => break,
-                };
+                if *admission != Phase::Open {
+                    send_err(&out_tx, correlation, "Polaris 正在更新，请在更新完成后发送消息");
+                    continue;
+                }
+                let result = state.store.submit_user_message(polaris_runtime::chat::UserMessage {
+                    task: task_id,
+                    id: message_id,
+                    content,
+                    recipients,
+                    broadcast,
+                    confirmation: confirmation.as_deref(),
+                    private: private.unwrap_or(false),
+                    quote,
+                    images: images.unwrap_or_default(),
+                }).await;
                 match result {
                     Ok(_) => {
                         let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-                        if !queued {
-                            dispatch_chat(state.clone(), task_id);
-                        }
+                        dispatch_chat(state.clone(), task_id);
                     }
                     Err(error) => send_err(&out_tx, correlation, &error.to_string()),
                 }
@@ -1053,6 +1051,7 @@ async fn start_task(
     if let Some(task) = state.store.submitted_task_with_images(request_id, signature, images).await? {
         return Ok(task);
     }
+    anyhow::ensure!(*admission == Phase::Open, "Polaris 正在更新，请在更新完成后启动任务");
     drop(admission);
     let selected = if let Some(reasoning) = reasoning {
         let profile = state.models.profile(&reasoning.provider_id).await?;
@@ -1080,21 +1079,16 @@ async fn start_task(
     if let Some(task) = state.store.submitted_task_with_images(request_id, signature, images).await? {
         return Ok(task);
     }
+    anyhow::ensure!(*admission == Phase::Open, "Polaris 正在更新，请在更新完成后启动任务");
     let workspace = std::fs::canonicalize(workspace)?;
     let workspace_text = workspace.display().to_string();
-    let workspace_guard = if *admission == Phase::Open {
-        state.pool.workspace_lock(workspace.clone()).await.try_lock_owned().ok()
-    } else {
-        None
-    };
+    let workspace_guard = state.pool.workspace_lock(workspace.clone()).await.try_lock_owned().ok();
     let Some(workspace_guard) = workspace_guard else {
         let task = state.store.create_submitted_task(
             request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Pending, images, selected.as_ref(),
         ).await?;
-        if *admission == Phase::Open {
-            let state = state.clone();
-            tokio::spawn(async move { run_queued_task(&state, task).await });
-        }
+        let state = state.clone();
+        tokio::spawn(async move { run_queued_task(&state, task).await });
         return Ok(task);
     };
     let (orchestrator, initial) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
@@ -1122,7 +1116,6 @@ pub async fn restore_queued_work(state: &AppState) -> anyhow::Result<()> {
     if *admission != Phase::Open {
         return Ok(());
     }
-    state.store.release_queued_user_messages().await?;
     let tasks = state.store.queued_tasks().await?;
     for task in state.store.tasks_with_pending_chat().await? {
         dispatch_chat(state.clone(), task);
@@ -1166,11 +1159,19 @@ async fn execute_queued_task(state: &AppState, task: TaskId) -> anyhow::Result<(
     drop(admission);
     let use_memory = state.store.memory_task_enabled(task).await?;
     let selected = state.store.task_model_plan(task).await?;
-    let (orchestrator, plan) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
-    state.store.save_task_model_plan(task, &plan).await?;
+    let resuming = state.store.execution_checkpoint(task).await?.is_some();
+    let (orchestrator, plan) = task_runner(state, workspace, use_memory, selected.as_ref(), resuming).await?;
+    let round = if resuming {
+        let checkpoint = orchestrator.claim_failure_checkpoint(task).await?
+            .ok_or_else(|| anyhow::anyhow!("保存的检查点无法恢复，未开始新的执行"))?;
+        TaskRound::Resume(Box::new(checkpoint))
+    } else {
+        state.store.save_task_model_plan(task, &plan).await?;
+        TaskRound::Prepared
+    };
     state.pool.set_cancel(task, orchestrator.cancel_handle()).await;
     state.store.set_task_status(task, TaskStatus::Running).await?;
-    run_task_round(state, task, orchestrator, workspace_guard, TaskRound::Prepared).await;
+    run_task_round(state, task, orchestrator, workspace_guard, round).await;
     Ok(())
 }
 
@@ -1223,6 +1224,7 @@ async fn task_runner(
     let chat_state = state.clone();
     let orchestrator = Orchestrator::new(state.store.clone(), cfg)
         .with_memory(state.memory.clone())
+        .with_update_signal(state.pool.maintenance.update_signal())
         .with_execution_sessions(state.pool.execution_sessions.clone())
         .with_chat_dispatch(move |task_id| dispatch_chat(chat_state.clone(), task_id))
         .with_model_selection(state.models.clone(), settings, primary, move |task_id| {
@@ -1302,7 +1304,6 @@ async fn retry_task(state: &AppState, request: (TaskId, &str), task: TaskId) -> 
 
 async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, resume: bool) -> anyhow::Result<TaskId> {
     // Serialize admission and replay checks before trying the task and workspace locks.
-    // Unlike new submissions, a live checkpoint cannot be queued across cutover.
     let admission = state.pool.maintenance.admission().await;
     if *admission == Phase::Closing {
         return Err(Cutover.into());
@@ -1455,6 +1456,9 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
             models.binding(binding).await?
         };
         while let Some(message) = state.store.pending_chat(task, role).await? {
+            if *state.pool.maintenance.admission().await != Phase::Open {
+                return Ok(());
+            }
             if state.store.mark_chat_processing(message.id, role).await? {
                 state.broadcast_global(ServerEvent::ChatChanged { task_id: task });
             }
@@ -1553,9 +1557,7 @@ mod memory_protocol_tests {
                 global_tx: broadcast::channel(16).0, token: "token".into(),
                 server_id: Uuid::new_v4(), server_version: "test".into(),
             };
-            if !create {
-                *state.pool.maintenance.admission().await = Phase::Draining;
-            }
+            let _workspace_guard = state.pool.workspace_lock(workspace.clone().into()).await.lock_owned().await;
             let (tx, receiver) = mpsc::unbounded_channel();
             let (out, mut rx) = mpsc::unbounded_channel();
             let connection = tokio::spawn(handle_text_connection(receiver, out, state, "todo-test"));
@@ -1596,7 +1598,7 @@ mod memory_protocol_tests {
     }
 
     #[tokio::test]
-    async fn maintenance_keeps_existing_round_and_restores_deferred_requests() {
+    async fn maintenance_defers_the_next_model_call_and_rejects_new_work() {
         use polaris_runtime::llm::{
             models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse,
         };
@@ -1604,6 +1606,7 @@ mod memory_protocol_tests {
 
         #[derive(Clone, Default)]
         struct Model {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
             entered: Arc<Notify>,
             release: Arc<Notify>,
         }
@@ -1627,28 +1630,32 @@ mod memory_protocol_tests {
         impl LlmClient for Model {
             async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
                 let input = request.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
-                let summary = if input.contains("cutover question") {
-                    "cutover reply"
-                } else if input.contains("cutover goal") {
-                    "cutover result"
-                } else if input.contains("deferred question") {
-                    "deferred reply"
-                } else if input.contains("queued goal") {
-                    assert_eq!(request.model.0, "main");
-                    assert_eq!(request.reasoning_effort, Some(polaris_core::ReasoningEffort::High));
-                    "queued result"
-                } else {
-                    assert!(request.reasoning_effort.is_none());
-                    self.entered.notify_one();
-                    self.release.notified().await;
-                    "original result"
+                let text = match self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => {
+                        self.entered.notify_one();
+                        self.release.notified().await;
+                        if cfg!(windows) {
+                            r#"{"step":"run","command":"echo x>>../handoff-marker","intent":"write once"}"#
+                        } else {
+                            r#"{"step":"run","command":"printf x >> ../handoff-marker","intent":"write once"}"#
+                        }
+                    }
+                    1 => {
+                        assert_eq!(request.model.0, "main");
+                        assert!(input.contains("handoff-marker"), "the replacement must see the previous operation");
+                        r#"{"step":"done","summary":"finished after handoff"}"#
+                    }
+                    2 => r#"{"passed":true,"criteria":["marker written once"],"reason":"verified"}"#,
+                    n => panic!("unexpected model request {n}: {:?}", request.messages.iter().map(|message| message.content.chars().take(120).collect::<String>()).collect::<Vec<_>>()),
                 };
-                Ok(LlmResponse { text: serde_json::json!({"step":"done", "summary":summary}).to_string(), usage: Default::default() })
+                Ok(LlmResponse { text: text.into(), usage: Default::default() })
             }
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let workspace = dir.path().canonicalize().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
         let db = dir.path().join("test.db");
         let store = Arc::new(Store::open(&db).await.unwrap());
         store.put_provider(&ProviderProfile {
@@ -1666,7 +1673,10 @@ mod memory_protocol_tests {
         let old = make_state(store.clone());
         let original = start_task(&old, (TaskId::new(), "original"), "original goal".into(), Default::default(), workspace.clone(), false, InitialImages::Pasted(&[]), None).await.unwrap();
         timeout(Duration::from_secs(3), model.entered.notified()).await.unwrap();
-        *old.pool.maintenance.admission().await = Phase::Draining;
+        {
+            let mut admission = old.pool.maintenance.admission().await;
+            old.pool.maintenance.set_draining(&mut admission, true);
+        }
 
         let (tx, receiver) = mpsc::unbounded_channel();
         let (out, mut rx) = mpsc::unbounded_channel();
@@ -1680,51 +1690,27 @@ mod memory_protocol_tests {
             images: None,
             task_id: original, message_id, content: "deferred question".into(),
             recipients: vec![], broadcast: false, confirmation: None, private: None, quote: None,
-        }).await, ServerEvent::Ok { .. }));
-        let queued_command = Command::StartTask {
+        }).await, ServerEvent::Err { message, .. } if message.contains("正在更新")));
+        let new_task = Command::StartTask {
             images: None,
-            request_id: uuid::Uuid::new_v4(),
-            goal: "queued goal".into(), workspace: workspace.clone(), use_memory: false,
-            reasoning: Some(TaskReasoning {
-                provider_id: "test".into(),
-                model: "main".into(),
-                effort: polaris_core::ReasoningEffort::High,
-            }),
+            request_id: Uuid::new_v4(),
+            goal: "new task during update".into(), workspace: workspace.clone(), use_memory: false,
+            reasoning: None,
         };
-        let ServerEvent::TaskStarted { task_id: queued } = roundtrip(&tx, &mut rx, 3, queued_command.clone()).await else { panic!("expected pending task ID") };
-        assert_eq!(store.get_task(queued).await.unwrap().0.status, TaskStatus::Pending);
-        assert_eq!(
-            store.task_model_plan(queued).await.unwrap().unwrap().reasoning_effort,
-            Some(polaris_core::ReasoningEffort::High),
-        );
+        assert!(matches!(roundtrip(&tx, &mut rx, 3, new_task).await,
+            ServerEvent::Err { message, .. } if message.contains("正在更新")));
         assert!(!store.chat_messages(original).await.unwrap().iter().any(|m| m.id == message_id));
+        assert_eq!(store.list_tasks().await.unwrap().len(), 1);
         assert!(timeout(Duration::from_millis(30), old.pool.maintenance.idle()).await.is_err());
         model.release.notify_one();
         timeout(Duration::from_secs(5), old.pool.maintenance.idle()).await.unwrap();
-        assert_eq!(store.get_task(original).await.unwrap().0.status, TaskStatus::Succeeded);
-        assert!(store.chat_messages(original).await.unwrap().iter().any(|m| m.content == "original result"));
-        let cutover_id = Uuid::new_v4();
-        let cutover_message = Uuid::new_v4();
-        let late_task = Command::StartTask {
-            images: None,
-            request_id: cutover_id, goal: "cutover goal".into(), workspace: workspace.clone(), use_memory: false, reasoning: None,
-        };
-        let late_chat = Command::SendMessage {
-            images: None,
-            task_id: original, message_id: cutover_message, content: "cutover question".into(),
-            recipients: vec![], broadcast: false, confirmation: None, private: None, quote: None,
-        };
+        assert_eq!(store.get_task(original).await.unwrap().0.status, TaskStatus::Pending);
+        assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read_to_string(dir.path().join("handoff-marker")).unwrap().trim(), "x");
+        assert!(matches!(store.execution_checkpoint(original).await.unwrap(), Some((_, false))));
         old.pool.maintenance.seal(old.pool.maintenance.admission().await);
-        for (seq, command) in [(4, late_task.clone()), (5, late_chat.clone())] {
-            tx.send(serde_json::to_string(&Frame { seq, correlation: None, payload: command }).unwrap()).unwrap();
-        }
+        drop(tx);
         timeout(Duration::from_secs(3), connection).await.unwrap().unwrap();
-        while let Some(text) = rx.recv().await {
-            let frame: Frame<ServerEvent> = serde_json::from_str(&text).unwrap();
-            assert!(!matches!(frame.correlation, Some(4 | 5)));
-        }
-        assert_eq!(store.list_tasks().await.unwrap().len(), 2);
-        assert!(!store.chat_messages(original).await.unwrap().iter().any(|m| m.id == cutover_message));
         drop(old);
         drop(store);
 
@@ -1735,49 +1721,19 @@ mod memory_protocol_tests {
         restore_queued_work(&replacement).await.unwrap();
         timeout(Duration::from_secs(6), async {
             loop {
-                let messages = store.chat_messages(original).await.unwrap();
-                if messages.iter().any(|m| m.content == "deferred reply")
-                    && store.get_task(queued).await.unwrap().0.status == TaskStatus::Succeeded
-                {
-                    assert_eq!(messages.iter().filter(|m| m.id == message_id).count(), 1);
-                    break;
+                match store.get_task(original).await.unwrap().0.status {
+                    TaskStatus::Succeeded => break,
+                    TaskStatus::Pending | TaskStatus::Running => sleep(Duration::from_millis(20)).await,
+                    status => panic!("handoff ended with {status:?} after {} model calls",
+                        model.calls.load(std::sync::atomic::Ordering::SeqCst)),
                 }
-                sleep(Duration::from_millis(20)).await;
-            }
-        }).await.unwrap();
-        let (tx, receiver) = mpsc::unbounded_channel();
-        let (out, mut rx) = mpsc::unbounded_channel();
-        let connection = tokio::spawn(handle_text_connection(receiver, out, replacement.clone(), "replacement-test"));
-        assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
-            token: "token".into(), client_id: Uuid::new_v4(),
-            client_kind: polaris_protocol::ClientKind::Web, protocol_version: PROTOCOL_VERSION.into(),
-        }).await, ServerEvent::HelloAccepted { .. }));
-        assert!(matches!(roundtrip(&tx, &mut rx, 2, queued_command).await,
-            ServerEvent::TaskStarted { task_id } if task_id == queued));
-        let response = roundtrip(&tx, &mut rx, 3, late_task.clone()).await;
-        let ServerEvent::TaskStarted { task_id: cutover_task } = response else {
-            panic!("expected cutover task to start: {response:?}");
-        };
-        assert!(matches!(roundtrip(&tx, &mut rx, 4, late_task).await,
-            ServerEvent::TaskStarted { task_id } if task_id == cutover_task));
-        for seq in [5, 6] {
-            assert!(matches!(roundtrip(&tx, &mut rx, seq, late_chat.clone()).await, ServerEvent::Ok { .. }));
-        }
-        timeout(Duration::from_secs(6), async {
-            while !store.chat_messages(original).await.unwrap().iter().any(|m| m.content == "cutover reply") {
-                sleep(Duration::from_millis(20)).await;
             }
             replacement.pool.maintenance.idle().await;
         }).await.unwrap();
-        assert_eq!(store.list_tasks().await.unwrap().len(), 3);
-        assert_eq!(store.get_task(cutover_task).await.unwrap().0.status, TaskStatus::Succeeded);
-        let messages = store.chat_messages(original).await.unwrap();
-        assert_eq!(messages.iter().filter(|m| m.id == cutover_message).count(), 1);
-        assert_eq!(messages.iter().filter(|m| m.content == "cutover reply").count(), 1);
-        let messages = store.chat_messages(cutover_task).await.unwrap();
-        assert_eq!(messages.iter().filter(|m| m.content == "cutover result").count(), 1);
-        drop(tx);
-        connection.await.unwrap();
+        assert_eq!(store.list_tasks().await.unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(dir.path().join("handoff-marker")).unwrap().trim(), "x");
+        assert!(store.chat_messages(original).await.unwrap().iter().any(|m| m.content == "finished after handoff"));
+        assert!(store.execution_checkpoint(original).await.unwrap().is_none());
     }
 
     #[tokio::test]

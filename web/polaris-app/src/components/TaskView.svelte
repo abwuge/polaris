@@ -67,7 +67,7 @@
   );
 
   const canStart = $derived(
-    session.ready && Boolean(goal.trim() || clipboard.images.length) && !clipboard.reading && Boolean(resolvedWorkspace) && !busy && !changingModel,
+    session.ready && !session.updating && Boolean(goal.trim() || clipboard.images.length) && !clipboard.reading && Boolean(resolvedWorkspace) && !busy && !changingModel,
   );
 
   async function start(): Promise<void> {
@@ -232,6 +232,7 @@
           </div>
 
           <div class="composer-submit">
+            {#if session.updating}<span role="status">Polaris 正在更新，暂时无法启动任务。</span>{/if}
             <button type="submit" class="primary launch-btn" disabled={!canStart}>
               <Play size={14} />
               <span>{busy ? "正在启动…" : "开始任务"}</span>

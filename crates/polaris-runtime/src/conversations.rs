@@ -110,7 +110,6 @@ impl ConversationAccess<'_> {
                             quote: None,
                             images: Vec::new(),
                         },
-                        false,
                     )
                     .await?;
                 dispatch(*task_id);

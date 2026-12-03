@@ -169,7 +169,7 @@
   }
 
   async function submit(confirmed = false): Promise<void> {
-    if ((!draft.trim() && !clipboard.images.length) || clipboard.reading || busy || resending) return;
+    if (session.updating || (!draft.trim() && !clipboard.images.length) || clipboard.reading || busy || resending) return;
     if (broadcast && !confirmed) {
       confirmation = "";
       dialog.showModal();
@@ -225,7 +225,7 @@
   async function resend(message: ChatMessage, recipient: AgentId): Promise<void> {
     const taskId = session.selected;
     const key = `${message.id}:${recipient}`;
-    if (!taskId || !session.connected || busy || resending || resendAttempts[key]?.sent) return;
+    if (!taskId || !session.connected || session.updating || busy || resending || resendAttempts[key]?.sent) return;
 
     const id = resendAttempts[key]?.id ?? crypto.randomUUID();
     resendAttempts[key] = { id, sent: false };
@@ -540,7 +540,7 @@
                         type="button"
                         class="sm ghost resend-message"
                         aria-label={`重发给${roleName(d.role)}`}
-                        disabled={!session.connected || busy || !!resending}
+                        disabled={!session.connected || session.updating || busy || !!resending}
                         onclick={() => void resend(message, d.role)}
                       >
                         <RotateCcw size={11} />
@@ -668,6 +668,7 @@
     {/if}
     <ImagePreviews images={clipboard.images} remove={(index) => clipboard.remove(index)} disabled={busy} />
     {#if clipboard.error}<div role="alert">{clipboard.error}</div>{/if}
+    {#if session.updating}<div role="status">Polaris 正在更新，暂时无法发送消息。</div>{/if}
     <div class="composer-box">
       <textarea
         aria-label="聊天消息"
@@ -700,7 +701,7 @@
           <span class="kbd-hint">⌘↵</span>
           <button
             class="primary sm"
-            disabled={!session.connected || (!draft.trim() && !clipboard.images.length) || clipboard.reading || busy || !!resending}
+            disabled={!session.connected || session.updating || (!draft.trim() && !clipboard.images.length) || clipboard.reading || busy || !!resending}
             type="submit"
           >
             <Send size={13} />

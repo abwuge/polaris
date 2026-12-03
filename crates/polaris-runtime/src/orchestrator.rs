@@ -38,6 +38,8 @@ pub enum OrchestratorError {
     Checkpoint(String),
     #[error("task cancelled")]
     Cancelled,
+    #[error("waiting for Polaris service update")]
+    PausedForUpdate,
     #[error("task budget exhausted")]
     BudgetExhausted,
     #[error("node could not complete: {0}")]
@@ -80,6 +82,7 @@ pub struct Orchestrator {
     store: Arc<Store>,
     config: OrchestratorConfig,
     cancel: Arc<AtomicBool>,
+    updating: Arc<AtomicBool>,
     active_roles: Arc<ActiveRoles>,
     memory: Option<Arc<crate::memory::MemoryService>>,
     model_selection: Option<Arc<DeferredModels>>,
@@ -243,6 +246,7 @@ impl Orchestrator {
             store,
             config,
             cancel: Arc::new(AtomicBool::new(false)),
+            updating: Arc::default(),
             active_roles: Arc::default(),
             memory: None,
             model_selection: None,
@@ -250,6 +254,11 @@ impl Orchestrator {
             chat_dispatch: None,
         }
     }
+    pub fn with_update_signal(mut self, updating: Arc<AtomicBool>) -> Self {
+        self.updating = updating;
+        self
+    }
+
     pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryService>) -> Self {
         self.memory = Some(memory);
         self
@@ -472,14 +481,20 @@ impl Orchestrator {
         let status = match &result {
             Ok(_) => TaskStatus::Succeeded,
             Err(OrchestratorError::Cancelled) => TaskStatus::Aborted,
+            Err(OrchestratorError::PausedForUpdate) => TaskStatus::Pending,
             Err(OrchestratorError::BudgetExhausted) => TaskStatus::Halted,
             Err(_) => TaskStatus::Failed,
         };
-        if status != TaskStatus::Succeeded {
-            self.store.finish_task_and_pending_chat(id, status).await?;
+        match status {
+            TaskStatus::Pending => self.store.set_task_status(id, status).await?,
+            TaskStatus::Succeeded => {}
+            _ => self.store.finish_task_and_pending_chat(id, status).await?,
         }
         // Dropping structured child/review futures cancels the entire subtree. Persist that state.
         for mut node in self.store.agents(id).await? {
+            if status == TaskStatus::Pending && node.id == run.root {
+                continue;
+            }
             if matches!(
                 node.status,
                 AgentStatus::Running | AgentStatus::Waiting | AgentStatus::Pending
@@ -495,7 +510,7 @@ impl Orchestrator {
                 run.save_node(&node).await?;
             }
         }
-        if run.memory_enabled().await {
+        if status != TaskStatus::Pending && run.memory_enabled().await {
             self.store
                 .memory_evidence(id, "task_outcome", &format!("status={status:?}"))
                 .await?;
@@ -686,6 +701,16 @@ impl RunContext {
             false
         }
     }
+    fn check_request_admission(&self) -> Result<()> {
+        if self.runner.cancel.load(Ordering::SeqCst) {
+            return Err(OrchestratorError::Cancelled);
+        }
+        if self.runner.updating.load(Ordering::SeqCst) {
+            return Err(OrchestratorError::PausedForUpdate);
+        }
+        Ok(())
+    }
+
     async fn check_budget(&self) -> Result<()> {
         if self.runner.cancel.load(Ordering::SeqCst) {
             return Err(OrchestratorError::Cancelled);
@@ -804,6 +829,7 @@ impl RunContext {
             TokenUsage::default(),
         )
         .await?;
+        self.check_request_admission()?;
         let result = async { future.await.map_err(OrchestratorError::Role) };
         let result = self.wait(stop, result).await;
         let tokens = match &result {
@@ -854,7 +880,7 @@ impl RunContext {
             }
             if let Err(error) = self.process_chat().await {
                 // The execution future owns the checkpoint. Let it handle user cancellation.
-                if matches!(error, OrchestratorError::Cancelled) {
+                if matches!(error, OrchestratorError::Cancelled | OrchestratorError::PausedForUpdate) {
                     return std::future::pending().await;
                 }
                 return error;

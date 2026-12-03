@@ -1,7 +1,7 @@
 //! Admission and activity tracking for graceful server replacement.
 
 use std::{
-    sync::Arc,
+    sync::{atomic::{AtomicBool, Ordering}, Arc},
     time::{Duration, Instant},
 };
 
@@ -22,6 +22,7 @@ pub struct Maintenance {
     phase: Mutex<Phase>,
     active: Arc<watch::Sender<usize>>,
     closing: watch::Sender<bool>,
+    updating: Arc<AtomicBool>,
 }
 
 impl Default for Maintenance {
@@ -30,6 +31,7 @@ impl Default for Maintenance {
             phase: Mutex::new(Phase::Open),
             active: Arc::new(watch::channel(0).0),
             closing: watch::channel(false).0,
+            updating: Arc::default(),
         }
     }
 }
@@ -37,6 +39,15 @@ impl Default for Maintenance {
 impl Maintenance {
     pub async fn admission(&self) -> MutexGuard<'_, Phase> {
         self.phase.lock().await
+    }
+
+    pub(crate) fn update_signal(&self) -> Arc<AtomicBool> {
+        self.updating.clone()
+    }
+
+    pub fn set_draining(&self, guard: &mut MutexGuard<'_, Phase>, draining: bool) {
+        self.updating.store(draining, Ordering::SeqCst);
+        **guard = if draining { Phase::Draining } else { Phase::Open };
     }
 
     /// Register work while holding the admission guard in `Open`.

@@ -517,15 +517,12 @@ async fn image_only_direct_message_reaches_only_the_addressed_worker() {
                 quote: None,
                 images: vec![image.clone()],
             },
-            true,
         )
         .await
         .unwrap();
-    assert!(store.chat_messages(t.task).await.unwrap().is_empty());
     drop(store);
 
     let store = Arc::new(Store::open(&path).await.unwrap());
-    store.release_queued_user_messages().await.unwrap();
     assert_eq!(
         store
             .pending_chat(t.task, t.left)
