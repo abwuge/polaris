@@ -123,45 +123,19 @@ impl Store {
         }
     }
 
-    /// Stop interrupted rounds and keep uncertain checkpoints out of the startup queue.
+    /// Leave interrupted work available for explicit continuation in its original task.
     pub async fn reconcile_orphaned_tasks(&self) -> Result<usize> {
-        let orphaned: Vec<(String, bool)> = sqlx::query_as(
-            "SELECT t.id, c.task_id IS NOT NULL
-             FROM tasks t LEFT JOIN task_execution_checkpoints c ON c.task_id = t.id
-             WHERE t.status = 'running' OR (t.status = 'pending' AND c.uncertain = 1)",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let orphaned: Vec<String> = sqlx::query_scalar("SELECT id FROM tasks WHERE status = 'running'")
+            .fetch_all(&self.pool).await?;
         let count = orphaned.len();
-        for (id, checkpointed) in orphaned {
-            let Ok(uuid) = Uuid::parse_str(&id) else {
-                continue;
-            };
-            let task_id = TaskId(uuid);
-            let status = if checkpointed {
-                TaskStatus::Aborted
-            } else {
-                TaskStatus::Failed
-            };
-            self.finish_task_and_pending_chat(task_id, status).await?;
+        for id in orphaned {
+            let task_id = TaskId(parse_uuid(&id)?);
+            self.finish_task_and_pending_chat(task_id, TaskStatus::Aborted).await?;
             for mut node in self.agents(task_id).await? {
-                if matches!(
-                    node.status,
-                    polaris_core::AgentStatus::Running
-                        | polaris_core::AgentStatus::Waiting
-                        | polaris_core::AgentStatus::Pending
-                ) {
-                    node.status = if checkpointed {
-                        AgentStatus::Cancelled
-                    } else {
-                        AgentStatus::Failed
-                    };
+                if matches!(node.status, AgentStatus::Running | AgentStatus::Waiting | AgentStatus::Pending) {
+                    node.status = AgentStatus::Cancelled;
                     if node.result.is_empty() {
-                        node.result = if checkpointed {
-                            "服务重启，任务已停止；已保留执行检查点。".into()
-                        } else {
-                            "服务重启，任务已中断；可以重试任务。".into()
-                        };
+                        node.result = "服务重启，任务已中断；可以继续任务。".into();
                     }
                     self.put_agent(&node).await?;
                 }
@@ -190,16 +164,6 @@ impl Store {
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (goal_id) REFERENCES goals(id)
             )",
-            "CREATE TABLE IF NOT EXISTS task_execution_checkpoints (
-                task_id TEXT NOT NULL PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-                payload TEXT NOT NULL,
-                uncertain INTEGER NOT NULL CHECK (uncertain IN (0, 1))
-            )",
-            "CREATE TRIGGER IF NOT EXISTS clear_execution_checkpoint_on_success
-                AFTER UPDATE OF status ON tasks WHEN NEW.status = 'succeeded'
-                BEGIN
-                    DELETE FROM task_execution_checkpoints WHERE task_id = NEW.id;
-                END",
             "CREATE TABLE IF NOT EXISTS task_titles (
                 task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
                 title TEXT NOT NULL
@@ -485,9 +449,7 @@ impl Store {
     /// List queued task IDs in insertion order. This does not claim them.
     pub async fn queued_tasks(&self) -> Result<Vec<TaskId>> {
         let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM tasks WHERE status = 'pending' AND NOT EXISTS (
-                 SELECT 1 FROM task_execution_checkpoints WHERE task_id = tasks.id AND uncertain = 1
-             ) ORDER BY rowid",
+            "SELECT id FROM tasks WHERE status = 'pending' ORDER BY rowid",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -522,47 +484,6 @@ impl Store {
             .bind(task_status_str(status))
             .bind(Utc::now().to_rfc3339())
             .bind(id.0.to_string())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// Replace the checkpoint unless the task has already delivered successfully.
-    pub async fn save_execution_checkpoint(
-        &self,
-        id: TaskId,
-        payload: &str,
-        uncertain: bool,
-    ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO task_execution_checkpoints(task_id, payload, uncertain)
-             SELECT ?, ?, ? WHERE NOT EXISTS (
-                 SELECT 1 FROM tasks WHERE id = ? AND status = 'succeeded'
-             )
-             ON CONFLICT(task_id) DO UPDATE SET
-                 payload = excluded.payload, uncertain = excluded.uncertain",
-        )
-        .bind(id.to_string())
-        .bind(payload)
-        .bind(uncertain)
-        .bind(id.to_string())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn execution_checkpoint(&self, id: TaskId) -> Result<Option<(String, bool)>> {
-        Ok(sqlx::query_as(
-            "SELECT payload, uncertain FROM task_execution_checkpoints WHERE task_id = ?",
-        )
-        .bind(id.to_string())
-        .fetch_optional(&self.pool)
-        .await?)
-    }
-
-    pub async fn clear_execution_checkpoint(&self, id: TaskId) -> Result<()> {
-        sqlx::query("DELETE FROM task_execution_checkpoints WHERE task_id = ?")
-            .bind(id.to_string())
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -1149,7 +1070,7 @@ mod maintenance_queue_tests {
         assert_eq!(store.reconcile_orphaned_tasks().await.unwrap(), 1);
         assert_eq!(
             store.get_task(running).await.unwrap().0.status,
-            TaskStatus::Failed
+            TaskStatus::Aborted
         );
         assert_eq!(store.queued_tasks().await.unwrap(), vec![first, second]);
         let (task, workspace) = store.get_task(first).await.unwrap();
@@ -1167,169 +1088,6 @@ mod maintenance_queue_tests {
         assert_eq!(nodes[0].instruction, goal.text);
         assert!(!store.memory_task_enabled(first).await.unwrap());
         assert!(store.memory_task_enabled(second).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn durable_execution_checkpoint_upserts_reopens_and_clears() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("store.sqlite");
-        let store = Store::open(&path).await.unwrap();
-        let task = store
-            .queue_task("goal".into(), Default::default(), "/work", false)
-            .await
-            .unwrap();
-        assert_eq!(store.execution_checkpoint(task).await.unwrap(), None);
-        for (payload, uncertain) in [("first", false), ("second", true), ("third", false)] {
-            store
-                .save_execution_checkpoint(task, payload, uncertain)
-                .await
-                .unwrap();
-            assert_eq!(
-                store.execution_checkpoint(task).await.unwrap(),
-                Some((payload.into(), uncertain))
-            );
-        }
-        store.pool.close().await;
-
-        let store = Store::open(&path).await.unwrap();
-        assert_eq!(
-            store.execution_checkpoint(task).await.unwrap(),
-            Some(("third".into(), false))
-        );
-        store.clear_execution_checkpoint(task).await.unwrap();
-        store.clear_execution_checkpoint(task).await.unwrap();
-        assert_eq!(store.execution_checkpoint(task).await.unwrap(), None);
-        store
-            .save_execution_checkpoint(task, "fourth", true)
-            .await
-            .unwrap();
-        store
-            .set_task_status(task, TaskStatus::Aborted)
-            .await
-            .unwrap();
-        store.delete_task(task).await.unwrap();
-        assert_eq!(store.execution_checkpoint(task).await.unwrap(), None);
-        assert!(
-            store
-                .save_execution_checkpoint(task, "missing", false)
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn durable_execution_checkpoint_reconciliation_stops_interrupted_rounds() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("store.sqlite");
-        let store = Store::open(&path).await.unwrap();
-        let mut interrupted = Vec::new();
-        for (status, uncertain) in [
-            (TaskStatus::Running, false),
-            (TaskStatus::Running, true),
-            (TaskStatus::Pending, true),
-        ] {
-            let task = store
-                .queue_task("goal".into(), Default::default(), "/work", false)
-                .await
-                .unwrap();
-            store.set_task_status(task, status).await.unwrap();
-            store
-                .save_execution_checkpoint(task, "interrupted", uncertain)
-                .await
-                .unwrap();
-            interrupted.push((task, uncertain));
-        }
-        store.pool.close().await;
-
-        let store = Store::open(&path).await.unwrap();
-        assert!(store.queued_tasks().await.unwrap().is_empty());
-        assert_eq!(
-            store.reconcile_orphaned_tasks().await.unwrap(),
-            interrupted.len()
-        );
-        for (task, uncertain) in interrupted {
-            assert_eq!(
-                store.get_task(task).await.unwrap().0.status,
-                TaskStatus::Aborted
-            );
-            assert_eq!(
-                store.agents(task).await.unwrap()[0].status,
-                AgentStatus::Cancelled
-            );
-            assert_eq!(
-                store.execution_checkpoint(task).await.unwrap(),
-                Some(("interrupted".into(), uncertain))
-            );
-        }
-        assert!(store.queued_tasks().await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn durable_execution_checkpoint_clears_only_on_committed_delivery() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("store.sqlite");
-        let store = Store::open(&path).await.unwrap();
-        let task = store
-            .queue_task("goal".into(), Default::default(), "/work", false)
-            .await
-            .unwrap();
-        let root = store.agents(task).await.unwrap()[0].id;
-        store
-            .save_execution_checkpoint(task, "checkpoint", false)
-            .await
-            .unwrap();
-        for status in [TaskStatus::Aborted, TaskStatus::Failed] {
-            store
-                .finish_task_and_pending_chat(task, status)
-                .await
-                .unwrap();
-            assert!(store.execution_checkpoint(task).await.unwrap().is_some());
-        }
-        store
-            .set_task_status(task, TaskStatus::Running)
-            .await
-            .unwrap();
-        sqlx::query(
-            "CREATE TRIGGER reject_delivery BEFORE INSERT ON chat_messages
-             BEGIN SELECT RAISE(ABORT, 'injected delivery failure'); END",
-        )
-        .execute(&store.pool)
-        .await
-        .unwrap();
-        assert!(
-            store
-                .complete_task_after_chat(task, 0, root, "summary")
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            store.get_task(task).await.unwrap().0.status,
-            TaskStatus::Running
-        );
-        assert!(store.execution_checkpoint(task).await.unwrap().is_some());
-        sqlx::query("DROP TRIGGER reject_delivery")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        assert!(
-            store
-                .complete_task_after_chat(task, 0, root, "summary")
-                .await
-                .unwrap()
-        );
-        assert_eq!(store.execution_checkpoint(task).await.unwrap(), None);
-        store
-            .save_execution_checkpoint(task, "late write", true)
-            .await
-            .unwrap();
-        store.pool.close().await;
-
-        let store = Store::open(&path).await.unwrap();
-        assert_eq!(
-            store.get_task(task).await.unwrap().0.status,
-            TaskStatus::Succeeded
-        );
-        assert_eq!(store.execution_checkpoint(task).await.unwrap(), None);
     }
 
     #[tokio::test]

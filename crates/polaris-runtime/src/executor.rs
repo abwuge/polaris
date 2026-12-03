@@ -178,35 +178,6 @@ struct ProjectPeerContext {
     after_step: usize,
 }
 
-/// Logical executor state at a step boundary. Restore supplies fresh clients and
-/// starts without a workspace baseline; the next tracked action captures a new one.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct ExecutorCheckpoint {
-    system: String,
-    prompt_cache_key: String,
-    can_delegate: bool,
-    model: ModelId,
-    workspace: PathBuf,
-    history: Vec<HistoryEntry>,
-    #[serde(default)]
-    file_observations: VecDeque<FileObservation>,
-    between_steps: Vec<(usize, Message)>,
-    project_peers: Option<ProjectPeerContext>,
-    reflected_through_step: usize,
-    pending_intervention: Option<String>,
-    goal_text: String,
-    followup: Option<String>,
-    title_requested: bool,
-    task_title: Option<String>,
-    dod: Vec<String>,
-    pending_usage: TokenUsage,
-    context: polaris_core::ContextSettings,
-    working_summary: String,
-    archived_steps: usize,
-    context_changed: bool,
-    compacted_items: Vec<serde_json::Value>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HistoryEntry {
     step: ExecutorStep,
@@ -224,16 +195,6 @@ impl HistoryEntry {
             }
             step => serde_json::to_string(step).unwrap_or_default(),
         }
-    }
-}
-
-impl ExecutorCheckpoint {
-    pub(crate) fn workspace(&self) -> &std::path::Path {
-        &self.workspace
-    }
-
-    pub(crate) fn model(&self) -> &ModelId {
-        &self.model
     }
 }
 
@@ -271,94 +232,6 @@ impl Executor {
             archived_steps: 0,
             context_changed: false,
             compacted_items: vec![],
-        }
-    }
-
-    pub(crate) fn checkpoint(&self) -> ExecutorCheckpoint {
-        let Self {
-            system,
-            prompt_cache_key,
-            can_delegate,
-            client: _,
-            model,
-            workspace,
-            baseline: _,
-            history,
-            file_observations,
-            between_steps,
-            project_peers,
-            reflected_through_step,
-            pending_intervention,
-            goal_text,
-            followup,
-            title_requested,
-            task_title,
-            dod,
-            pending_usage,
-            context,
-            context_client: _,
-            working_summary,
-            archived_steps,
-            context_changed,
-            compacted_items,
-        } = self;
-        ExecutorCheckpoint {
-            system: system.clone(),
-            prompt_cache_key: prompt_cache_key.clone(),
-            can_delegate: *can_delegate,
-            model: model.clone(),
-            workspace: workspace.clone(),
-            history: history.clone(),
-            file_observations: file_observations.clone(),
-            between_steps: between_steps.clone(),
-            project_peers: project_peers.clone(),
-            reflected_through_step: *reflected_through_step,
-            pending_intervention: pending_intervention.clone(),
-            goal_text: goal_text.clone(),
-            followup: followup.clone(),
-            title_requested: *title_requested,
-            task_title: task_title.clone(),
-            dod: dod.clone(),
-            pending_usage: *pending_usage,
-            context: context.clone(),
-            working_summary: working_summary.clone(),
-            archived_steps: *archived_steps,
-            context_changed: *context_changed,
-            compacted_items: compacted_items.clone(),
-        }
-    }
-
-    pub(crate) fn from_checkpoint(
-        checkpoint: ExecutorCheckpoint,
-        client: Arc<dyn LlmClient>,
-        context_client: Arc<dyn LlmClient>,
-    ) -> Self {
-        Self {
-            system: checkpoint.system,
-            prompt_cache_key: checkpoint.prompt_cache_key,
-            can_delegate: checkpoint.can_delegate,
-            client,
-            model: checkpoint.model,
-            workspace: checkpoint.workspace,
-            baseline: None,
-            history: checkpoint.history,
-            file_observations: checkpoint.file_observations,
-            between_steps: checkpoint.between_steps,
-            project_peers: checkpoint.project_peers,
-            reflected_through_step: checkpoint.reflected_through_step,
-            pending_intervention: checkpoint.pending_intervention,
-            goal_text: checkpoint.goal_text,
-            followup: checkpoint.followup,
-            title_requested: checkpoint.title_requested,
-            task_title: checkpoint.task_title,
-            dod: checkpoint.dod,
-            pending_usage: checkpoint.pending_usage,
-            context: checkpoint.context,
-            context_client,
-            working_summary: checkpoint.working_summary,
-            archived_steps: checkpoint.archived_steps,
-            context_changed: checkpoint.context_changed,
-            compacted_items: checkpoint.compacted_items,
         }
     }
 
@@ -1364,11 +1237,7 @@ mod tests {
         executor.step().await.unwrap();
         let after_step = input(&executor);
         assert!(after_step.starts_with(&pending));
-        let mut restored = Executor::from_checkpoint(
-            serde_json::from_value(serde_json::to_value(executor.checkpoint()).unwrap()).unwrap(),
-            client.clone(),
-            client,
-        );
+        let mut restored = executor;
         restored.resume(Default::default());
         peer.title = Some("A changed title alone does not append".into());
         restored.update_project_peers(vec![peer.clone()]);
@@ -1435,85 +1304,6 @@ mod tests {
             1
         );
         assert!(messages.last().unwrap().content.contains("Current peer"));
-    }
-
-    #[tokio::test]
-    async fn checkpoint_restores_context_without_replaying_commands() {
-        let workspace = tempfile::tempdir().unwrap();
-        let marker = workspace.path().join("ran");
-        let done = r#"{"step":"done","summary":"continued","task_title":"New title"}"#;
-        let original_client = Scripted::new(vec![
-            response(
-                r#"{"step":"run","command":"echo ran > ran; echo prior-output","intent":"record one invocation"}"#,
-                11,
-            ),
-            response(done, 7),
-        ]);
-        let mut original = Executor::new(
-            original_client.clone(),
-            ModelId::from("gpt-test"),
-            workspace.path().to_owned(),
-            "Continue the original goal".into(),
-            vec!["Preserve prior evidence".into()],
-        )
-        .as_controller()
-        .with_followup("Prior accepted reply".into());
-        original.step().await.unwrap();
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "ran\n");
-        assert!(original.workspace_evidence().await.unwrap().is_some());
-
-        original.archived_steps = 2;
-        original.reflected_through_step = 3;
-        original.working_summary = "Earlier observations".into();
-        original.compacted_items = vec![serde_json::json!({
-            "type": "compaction",
-            "encrypted_content": "opaque-context"
-        })];
-        original.history[0].evidence_id = Some("command-evidence".into());
-        original.context.keep_recent_steps = 4;
-        original.pending_usage.cached_input_tokens = Some(0);
-        original.task_title = Some("Prior title".into());
-        original.request_task_title(true, Some("Prior title"));
-        original.inject_intervention("Continue without repeating the command".into());
-
-        let serialized = serde_json::to_value(original.checkpoint()).unwrap();
-        for excluded in ["client", "context_client", "baseline"] {
-            assert!(serialized.get(excluded).is_none());
-        }
-        std::fs::remove_file(&marker).unwrap();
-        let restored_client = Scripted::new(vec![response(done, 7)]);
-        let restored_context_client: Arc<dyn LlmClient> = Scripted::new(vec![]);
-        let mut restored = Executor::from_checkpoint(
-            serde_json::from_value(serialized.clone()).unwrap(),
-            restored_client.clone(),
-            restored_context_client.clone(),
-        );
-        assert!(Arc::ptr_eq(&restored.context_client, &restored_context_client));
-        assert_eq!(serde_json::to_value(restored.checkpoint()).unwrap(), serialized);
-        assert!(restored.baseline.is_none());
-        assert!(restored.workspace_evidence().await.unwrap().is_none());
-        assert!(!marker.exists());
-
-        original.decide_step(None).await.unwrap();
-        restored.step().await.unwrap();
-        assert!(!marker.exists());
-        assert_eq!(restored.take_task_title().as_deref(), Some("New title"));
-        assert_eq!(restored.take_usage().input_tokens, 18);
-
-        let original_requests = original_client.requests.lock().unwrap();
-        let restored_requests = restored_client.requests.lock().unwrap();
-        assert_eq!(restored_requests.len(), 1);
-        let request = &restored_requests[0];
-        assert_eq!(
-            serde_json::to_value(request).unwrap(),
-            serde_json::to_value(&original_requests[1]).unwrap(),
-        );
-        assert_eq!(request.prompt_cache_key.as_deref(), Some(original.prompt_cache_key.as_str()));
-        assert!(request.messages.iter().any(|message| {
-            message.content.starts_with("step 3:")
-                && message.content.contains("echo ran > ran")
-                && message.content.contains("observation: exit=0 stdout=prior-output")
-        }));
     }
 
     #[tokio::test]

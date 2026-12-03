@@ -356,12 +356,15 @@ impl Store {
         &self,
         task: TaskId,
         role: AgentId,
-    ) -> Result<Vec<ChatMessage>> {
-        let mut history = self.role_chat(task, role).await?;
-        for message in &mut history {
+    ) -> Result<(Vec<ChatMessage>, Vec<ChatMessage>)> {
+        let (mut requests, mut activity): (Vec<_>, Vec<_>) = self.role_chat(task, role).await?
+            .into_iter()
+            .partition(|message| matches!(message.sender, ChatSender::User));
+        // Tool-heavy sessions must not displace the user's earlier corrections.
+        for message in requests.iter_mut().chain(&mut activity) {
             message.images.clear();
         }
-        Ok(bound_conversation(history))
+        Ok((bound_conversation(requests), bound_conversation(activity)))
     }
 
     pub(crate) async fn followup_context(

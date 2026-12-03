@@ -14,7 +14,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::executor::{DelegatedTask, Executor};
 
-mod checkpoint;
 mod execution;
 use crate::llm::models::{ModelPlan, Models};
 use crate::llm::{LlmClient, ModelId, TokenUsage};
@@ -34,8 +33,6 @@ pub enum OrchestratorError {
     Telemetry(#[from] crate::telemetry::TelemetryError),
     #[error(transparent)]
     Role(#[from] RoleError),
-    #[error("execution checkpoint: {0}")]
-    Checkpoint(String),
     #[error("task cancelled")]
     Cancelled,
     #[error("waiting for Polaris service update")]
@@ -89,7 +86,7 @@ pub struct Orchestrator {
     execution_sessions: Arc<ExecutionSessions>,
     chat_dispatch: Option<Arc<crate::conversations::ChatDispatch>>,
 }
-/// Bounded assistant sessions for follow-ups, stops, and recoverable failures.
+/// Bounded assistant sessions for follow-ups.
 #[derive(Default)]
 pub struct ExecutionSessions(Mutex<VecDeque<RetainedExecutor>>);
 
@@ -97,34 +94,9 @@ struct RetainedExecutor {
     task: TaskId,
     binding: RoleClient,
     executor: Executor,
-    failure: Option<FailureBoundary>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct FailureBoundary {
-    event_start: EventSeq,
-    chat_start: u64,
-    usage: BudgetUsage,
-    workspace_fingerprint: Option<[u8; 32]>,
-    quality: Option<AgentId>,
-    round: execution::ExecutionRound,
-}
-
-pub struct FailureCheckpoint {
-    executor: Executor,
-    boundary: FailureBoundary,
 }
 
 impl RetainedExecutor {
-    async fn workspace_matches(&self, workspace: &std::path::Path) -> std::io::Result<bool> {
-        let Some(boundary) = &self.failure else { return Ok(false); };
-        if self.executor.workspace() != workspace {
-            return Ok(false);
-        }
-        Ok(self.executor.workspace_evidence().await?.map(|evidence| evidence.fingerprint)
-            == boundary.workspace_fingerprint)
-    }
-
     fn matches(&self, binding: &RoleClient) -> bool {
         self.binding.model == binding.model
             && (Arc::ptr_eq(&self.binding.client, &binding.client)
@@ -141,23 +113,15 @@ impl ExecutionSessions {
 
     async fn take(&self, task: TaskId, binding: &RoleClient) -> Option<Executor> {
         let mut sessions = self.0.lock().await;
-        let position = sessions.iter().position(|entry| entry.task == task && entry.failure.is_none())?;
+        let position = sessions.iter().position(|entry| entry.task == task)?;
         let entry = sessions.remove(position)?;
         entry.matches(binding).then_some(entry.executor)
     }
 
-    pub async fn can_resume(&self, task: TaskId, workspace: &std::path::Path) -> bool {
-        let sessions = self.0.lock().await;
-        match sessions.iter().find(|entry| entry.task == task && entry.failure.is_some()) {
-            Some(entry) => entry.workspace_matches(workspace).await.unwrap_or(false),
-            None => false,
-        }
-    }
-
-    async fn retain(&self, task: TaskId, binding: RoleClient, executor: Executor, failure: Option<FailureBoundary>) {
+    async fn retain(&self, task: TaskId, binding: RoleClient, executor: Executor) {
         let mut sessions = self.0.lock().await;
         sessions.retain(|entry| entry.task != task);
-        sessions.push_front(RetainedExecutor { task, binding, executor, failure });
+        sessions.push_front(RetainedExecutor { task, binding, executor });
         sessions.truncate(8);
     }
 }
@@ -355,44 +319,22 @@ impl Orchestrator {
         self.run_prepared(id).await
     }
     pub async fn run_prepared(&self, id: TaskId) -> Result<RunReport> {
-        self.run_round(id, false, None, None).await
+        self.run_round(id, false, None).await
     }
 
     pub async fn run_followup(&self, id: TaskId) -> Result<RunReport> {
-        self.run_round(id, true, None, None).await
+        self.run_round(id, true, None).await
     }
 
     pub async fn run_retry(&self, id: TaskId) -> Result<RunReport> {
-        self.run_round(id, false, Some(Recovery::Retry), None).await
+        self.run_round(id, false, Some(Recovery::Retry)).await
     }
 
     pub async fn run_continued(&self, id: TaskId) -> Result<RunReport> {
-        self.run_round(id, false, Some(Recovery::Continue), None).await
+        self.run_round(id, false, Some(Recovery::Continue)).await
     }
 
-    /// Claim a stopped or failed executor while the caller holds the task and workspace locks.
-    pub async fn claim_failure_checkpoint(&self, id: TaskId) -> Result<Option<FailureCheckpoint>> {
-        if let Some(saved) = checkpoint::load(&self.store, id).await? {
-            return self.restore_checkpoint(id, saved).await.map(Some);
-        }
-        let mut sessions = self.execution_sessions.0.lock().await;
-        let Some(position) = sessions.iter().position(|entry| entry.task == id && entry.failure.is_some()) else {
-            return Ok(None);
-        };
-        let entry = &sessions[position];
-        if !entry.matches(&self.config.assistant) || !entry.workspace_matches(&self.config.workspace).await? {
-            sessions.remove(position);
-            return Ok(None);
-        }
-        let entry = sessions.remove(position).expect("claimed session");
-        Ok(Some(FailureCheckpoint { executor: entry.executor, boundary: entry.failure.expect("interrupted session") }))
-    }
-
-    pub async fn run_resumed(&self, id: TaskId, checkpoint: FailureCheckpoint) -> Result<RunReport> {
-        self.run_round(id, false, None, Some(checkpoint)).await
-    }
-
-    async fn run_round(&self, id: TaskId, followup: bool, recovery: Option<Recovery>, checkpoint: Option<FailureCheckpoint>) -> Result<RunReport> {
+    async fn run_round(&self, id: TaskId, followup: bool, recovery: Option<Recovery>) -> Result<RunReport> {
         let (task, _) = self.store.get_task(id).await?;
         let mut goal = self.store.get_goal(task.goal_id).await?;
         let mut root = self
@@ -419,46 +361,34 @@ impl Orchestrator {
                 Recovery::Retry => "Retry",
                 Recovery::Continue => "Continue",
             };
-            let history = self.store.retry_context(id, root.id).await?;
+            let (requests, activity) = self.store.retry_context(id, root.id).await?;
             let context = format!(
-                "{action} the latest unfinished request in this existing conversation, or the original request if there is no follow-up. Inspect the current workspace and preserve completed work; do not blindly repeat prior actions.\nPrevious outcome: {}\nRecent conversation and activity (historical evidence): {}",
+                "{action} the latest unfinished request in this existing conversation, or the original request if there is no follow-up. Inspect the current workspace and preserve completed work. Verify the outcome of interrupted actions before repeating them; do not assume they had no effect.\nPrevious outcome: {}\nRecent activity (historical evidence): {}\nUser messages addressed to you, oldest first; apply the latest corrections: {}",
                 root.result,
-                serde_json::to_string(&history).unwrap_or_default(),
+                serde_json::to_string(&activity).unwrap_or_default(),
+                serde_json::to_string(&requests).unwrap_or_default(),
             );
             Some((goal.text.clone(), context))
         } else {
             None
         };
         let latest_event = self.store.last_event_seq(id).await?;
-        let (event_start, chat_start, usage, quality, executor) = match checkpoint {
-            Some(FailureCheckpoint { executor, boundary }) => (
-                boundary.event_start, boundary.chat_start, boundary.usage, boundary.quality, Some((executor, boundary.round)),
-            ),
-            None => (latest_event, self.store.chat_signature(id).await?.0 as u64, BudgetUsage::default(), None, None),
-        };
-        let record_goal = !followup && recovery.is_none() && executor.is_none();
-        let resuming = executor.is_some();
-        let qa_node = if let Some(quality) = quality {
-            self.store.agents(id).await?.into_iter().find(|agent| agent.id == quality)
-        } else {
-            None
-        };
+        let chat_start = self.store.chat_signature(id).await?.0 as u64;
+        let record_goal = !followup && recovery.is_none();
         let run = Arc::new(RunContext {
             runner: self.clone(),
             task: id,
             root: root.id,
             goal,
             root_followup,
-            review_saved_work: recovery == Some(Recovery::Continue),
+            review_saved_work: recovery.is_some(),
             started: Instant::now(),
-            prior_wall_clock_secs: usage.wall_clock_secs,
-            usage: Mutex::new(usage),
+            usage: Mutex::new(BudgetUsage::default()),
             events: Mutex::new(Telemetry::new(id, latest_event)),
-            event_start,
+            event_start: latest_event,
             chat_start,
             chat_lock: Mutex::new(()),
-            qa_node: Mutex::new(qa_node),
-            resuming,
+            qa_node: Mutex::new(None),
             reviewer: OnceCell::new(),
             role_clients: Mutex::new(HashMap::new()),
             delegation_models: OnceCell::new(),
@@ -475,7 +405,7 @@ impl Orchestrator {
         }
         let mut chat_ready = self.store.chat_ready.subscribe();
         let result = tokio::select! {
-            result = run.node_with_executor(root, self.config.workspace.clone(), executor) => result,
+            result = run.node(root, self.config.workspace.clone()) => result,
             error = run.listen_for_chat(&mut chat_ready) => Err(error),
         };
         let status = match &result {
@@ -528,7 +458,6 @@ impl Orchestrator {
             Err(
                 e @ (OrchestratorError::Store(_)
                 | OrchestratorError::Workspace(_)
-                | OrchestratorError::Checkpoint(_)
                 | OrchestratorError::Telemetry(_)
                 | OrchestratorError::Role(_)),
             ) => Err(e),
@@ -545,14 +474,12 @@ struct RunContext {
     root_followup: Option<(String, String)>,
     review_saved_work: bool,
     started: Instant,
-    prior_wall_clock_secs: u64,
     usage: Mutex<BudgetUsage>,
     events: Mutex<Telemetry>,
     event_start: EventSeq,
     chat_start: u64,
     chat_lock: Mutex<()>,
     qa_node: Mutex<Option<AgentNode>>,
-    resuming: bool,
     reviewer: OnceCell<crate::qa::QualityGate>,
     role_clients: Mutex<HashMap<AgentRole, RoleClient>>,
     delegation_models: OnceCell<DelegationModels>,
@@ -582,14 +509,6 @@ impl RunContext {
             AgentRole::QualityGate => ("quality_gate", &mut plan.quality_gate),
             AgentRole::Assistant => ("assistant", &mut plan.assistant),
         };
-        if self.resuming && !slot.profile_id.is_empty() {
-            let binding = self.wait(None, async {
-                selection.models.binding(slot).await
-                    .map_err(|e| RoleError::new(e.to_string()).into())
-            }).await?;
-            clients.insert(role, binding.clone());
-            return Ok(binding);
-        }
         let workspace = self.runner.config.workspace.to_string_lossy();
         let use_memory = self.memory_enabled().await;
         let selected = self
@@ -716,7 +635,7 @@ impl RunContext {
             return Err(OrchestratorError::Cancelled);
         }
         let mut usage = self.usage.lock().await;
-        usage.wall_clock_secs = self.prior_wall_clock_secs.saturating_add(self.started.elapsed().as_secs());
+        usage.wall_clock_secs = self.started.elapsed().as_secs();
         if usage.exhausted(&self.runner.config.budget) {
             return Err(OrchestratorError::BudgetExhausted);
         }
@@ -726,7 +645,7 @@ impl RunContext {
         let mut usage = self.usage.lock().await;
         usage.tokens_used += tokens.total() as u64;
         usage.steps += steps;
-        usage.wall_clock_secs = self.prior_wall_clock_secs.saturating_add(self.started.elapsed().as_secs());
+        usage.wall_clock_secs = self.started.elapsed().as_secs();
         self.runner
             .store
             .put_progress(
@@ -879,7 +798,7 @@ impl RunContext {
                 Err(broadcast::error::RecvError::Closed) => unreachable!("runner owns the sender"),
             }
             if let Err(error) = self.process_chat().await {
-                // The execution future owns the checkpoint. Let it handle user cancellation.
+                // Let the execution future handle user cancellation.
                 if matches!(error, OrchestratorError::Cancelled | OrchestratorError::PausedForUpdate) {
                     return std::future::pending().await;
                 }

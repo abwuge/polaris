@@ -3,7 +3,6 @@ use std::collections::HashSet;
 
 use super::*;
 
-#[derive(Clone, Serialize, Deserialize)]
 struct RejectedDelivery {
     fingerprint: Option<[u8; 32]>,
     hard_check_failed: bool,
@@ -13,38 +12,6 @@ struct RejectedDelivery {
     reason: String,
     user_seq: u64,
 }
-#[derive(Serialize, Deserialize)]
-pub(super) struct ExecutionRound {
-    revisions: u64,
-    dod: DefinitionOfDone,
-    repair_commands: HashSet<String>,
-    ran_new_repair: bool,
-    rejected: Option<RejectedDelivery>,
-    delegated: bool,
-    proposal: Option<(String, u64)>,
-    #[serde(deserialize_with = "deserialize_checks")]
-    acceptance_checks: Vec<crate::qa::CheckResult>,
-    saved_changes: Option<String>,
-    review_saved_work: bool,
-}
-
-fn deserialize_checks<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Vec<crate::qa::CheckResult>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(remote = "crate::qa::CheckResult")]
-    struct CheckResult {
-        command: String,
-        exit_code: i32,
-        stdout: String,
-        stderr: String,
-        truncated: bool,
-    }
-    #[derive(Deserialize)]
-    struct Entry(#[serde(with = "CheckResult")] crate::qa::CheckResult);
-    Ok(Vec::<Entry>::deserialize(deserializer)?.into_iter().map(|entry| entry.0).collect())
-}
-
 fn check_tail(text: &str) -> String {
     let mut start = text.len().saturating_sub(4000);
     while !text.is_char_boundary(start) {
@@ -56,23 +23,14 @@ fn check_tail(text: &str) -> String {
 impl RunContext {
     pub(super) fn node<'a>(
         self: &'a Arc<Self>,
-        node: AgentNode,
-        workspace: PathBuf,
-    ) -> BoxFuture<'a, Result<String>> {
-        self.node_with_executor(node, workspace, None)
-    }
-
-    pub(super) fn node_with_executor<'a>(
-        self: &'a Arc<Self>,
         mut node: AgentNode,
         workspace: PathBuf,
-        checkpoint: Option<(Executor, ExecutionRound)>,
     ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             let role = self.runner.active_roles.register(&node);
             node.status = AgentStatus::Running;
             self.save_node(&node).await?;
-            let result = self.node_inner(&mut node, workspace, checkpoint, &role.stop).await;
+            let result = self.node_inner(&mut node, workspace, &role.stop).await;
             let cancelled = {
                 let mut roles = role.roles.0.lock().unwrap();
                 roles.remove(&node.id);
@@ -106,7 +64,6 @@ impl RunContext {
         self: &Arc<Self>,
         node: &mut AgentNode,
         workspace: PathBuf,
-        checkpoint: Option<(Executor, ExecutionRound)>,
         stop: &CancellationToken,
     ) -> Result<String> {
         let binding = self.wait(Some(stop), self.node_binding(node)).await?;
@@ -115,17 +72,14 @@ impl RunContext {
             .as_ref()
             .filter(|_| node.parent_id.is_none());
         let goal = followup.map_or(&node.instruction, |(original, _)| original);
-        let retained = if followup.is_some() {
+        let retained = if followup.is_some() && !self.review_saved_work {
             self.runner.execution_sessions.take(self.task, &binding).await
                 .filter(|executor| executor.workspace() == workspace)
         } else {
             None
         };
-        let request_title = node.id == self.root && checkpoint.is_none();
-        let (checkpoint, round) = checkpoint.unzip();
-        let mut executor = if let Some(executor) = checkpoint {
-            executor
-        } else if let Some(mut executor) = retained {
+        let request_title = node.id == self.root && !self.review_saved_work;
+        let mut executor = if let Some(mut executor) = retained {
             executor.resume(self.runner.config.context.clone());
             executor
         } else {
@@ -172,38 +126,19 @@ impl RunContext {
             dispatch: self.runner.chat_dispatch.as_deref(),
         };
         let mut telemetry = Telemetry::new(self.task, EventSeq::ZERO);
-        let ExecutionRound {
-            mut revisions, mut dod, mut repair_commands, mut ran_new_repair,
-            mut rejected, mut delegated, mut proposal, mut acceptance_checks, review_saved_work,
-            saved_changes: inherited_changes,
-        } = round.unwrap_or_else(|| ExecutionRound {
-            revisions: 0, dod: node.dod.clone(), repair_commands: HashSet::new(),
-            ran_new_repair: false, rejected: None, delegated: false, proposal: None,
-            acceptance_checks: Vec::new(),
-            saved_changes: None,
-            review_saved_work: node.id == self.root && self.review_saved_work,
-        });
+        let mut revisions = 0;
+        let mut dod = node.dod.clone();
+        let mut repair_commands = HashSet::new();
+        let mut ran_new_repair = false;
+        let mut rejected: Option<RejectedDelivery> = None;
+        let mut proposal = None;
+        let mut acceptance_checks = Vec::new();
         let is_root = node.id == self.root;
+        let review_saved_work = is_root && self.review_saved_work;
         let mut project_peers = is_root.then(crate::project_peers::ProjectPeers::default);
-        let mut workspace_hash = if is_root { checkpoint::fingerprint(&workspace).await? } else { None };
-        let mut saved_changes = inherited_changes.clone();
-        macro_rules! journal {
-            ($uncertain:expr) => {
-                if is_root {
-                    self.journal(&executor, ExecutionRound {
-                        revisions, dod: dod.clone(), repair_commands: repair_commands.clone(),
-                        ran_new_repair, rejected: rejected.clone(), delegated,
-                        proposal: proposal.clone(), acceptance_checks: acceptance_checks.clone(),
-                        review_saved_work, saved_changes: saved_changes.clone(),
-                    }, workspace_hash, $uncertain).await?;
-                }
-            };
-        }
-        let mut checkpoint_failure = false;
         let result = async {
             loop {
                 self.check_budget().await?;
-                journal!(false);
                 self.check_request_admission()?;
                 if node.id == self.root {
                     self.process_chat().await?;
@@ -246,17 +181,12 @@ impl RunContext {
                         }
                         Ok(executor.decide_step(reflection.as_ref()).await)
                     }).await;
-                    let mut effect = false;
                     let result = match decision {
                         Ok(Ok((step, changes))) => {
                             if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
                                 self.charge(executor.take_usage(), 0).await?;
                                 return Err(OrchestratorError::Cancelled);
                             }
-                            use crate::executor::ExecutorStep;
-                            effect = matches!(step, ExecutorStep::Run { .. } | ExecutorStep::Edit { .. }
-                                | ExecutorStep::Delegate { .. } | ExecutorStep::Conversation { .. });
-                            if effect { journal!(true); }
                             let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. });
                             let action = executor.execute_step(step, changes, Some(&conversations));
                             if interruptible {
@@ -285,11 +215,6 @@ impl RunContext {
                             let message = crate::memory::scrub(&error.to_string());
                             self.role_event(node, &binding.model, RoleStatus::Failed, message, tokens)
                                 .await?;
-                            // Only checkpoint failures before the next action, on a direct initial round.
-                            checkpoint_failure = node.id == self.root && followup.is_none() && !delegated && rejected.is_none()
-                                && matches!(error, crate::executor::ExecutorError::Llm(
-                                    crate::llm::LlmError::Provider(_) | crate::llm::LlmError::Transient { .. }
-                                ) | crate::executor::ExecutorError::Parse(..));
                             return Err(RoleError::new(error.to_string()).into());
                         }
                     };
@@ -363,7 +288,6 @@ impl RunContext {
                             .await?;
                     }
                     if let Some((tasks, integration_checks)) = executor.delegation() {
-                        delegated = true;
                         let tasks = tasks.to_vec();
                         for check in integration_checks {
                             if !dod.checks.contains(check) {
@@ -383,25 +307,13 @@ impl RunContext {
                         self.save_node(node).await?;
                         executor.finish_delegation(result);
                     }
-                    if is_root && effect {
-                        workspace_hash = checkpoint::fingerprint(&workspace).await?;
-                        let current = executor.workspace_evidence().await?;
-                        saved_changes = match (inherited_changes.as_deref(), current.as_ref()) {
-                            (Some(prior), Some(current)) => Some(format!("{prior}\nSubsequent changes:\n{}", current.paths)),
-                            (None, Some(current)) => Some(current.paths.clone()),
-                            (Some(prior), None) => Some(prior.to_owned()),
-                            (None, None) => None,
-                        };
-                    }
-                    proposal = completion.as_ref().map(|summary| (summary.clone(), user_seq));
-                    journal!(false);
                     (completion, user_seq)
                 };
                 if let Some(summary) = completion {
                     proposal = Some((summary.clone(), user_seq));
                     let evidence = executor.workspace_evidence().await?;
-                    let fingerprint = if is_root { workspace_hash } else { evidence.as_ref().map(|e| e.fingerprint) };
-                    let changes = if is_root { saved_changes.as_deref() } else { evidence.as_ref().map(|e| e.paths.as_str()) };
+                    let fingerprint = evidence.as_ref().map(|e| e.fingerprint);
+                    let changes = evidence.as_ref().map(|e| e.paths.as_str());
                     // Without a baseline, prior writes cannot be ruled out by an empty diff.
                     let needs_review = review_saved_work || changes.is_some()
                         || !dod.criteria.is_empty() || !dod.checks.is_empty();
@@ -466,13 +378,11 @@ impl RunContext {
                             let start = execution_events.len() - 80;
                             execution_events.drain(..start);
                         }
-                        // Pre-fill the root review with durable check results. The reviewer
+                        // Pre-fill the root review with check results. The reviewer
                         // executes only the missing suffix for non-root reviews.
                         if is_root {
-                            journal!(false);
                             for cmd in dod.checks.iter().skip(acceptance_checks.len()) {
                                 self.check_request_admission()?;
-                                journal!(true);
                                 let out = self.wait(Some(stop), async {
                                     crate::command::run(&workspace, cmd).await
                                         .map_err(|error| RoleError::new(error.to_string()).into())
@@ -482,9 +392,7 @@ impl RunContext {
                                     stdout: check_tail(&out.stdout), stderr: check_tail(&out.stderr),
                                     truncated: out.stdout.len() > 4000 || out.stderr.len() > 4000,
                                 };
-                                workspace_hash = checkpoint::fingerprint(&workspace).await?;
                                 acceptance_checks.push(result.clone());
-                                journal!(false);
                                 if self.memory_enabled().await {
                                     let _ = self.runner.store.memory_evidence_bounded(self.task, "acceptance_result",
                                         &serde_json::to_string(&result).expect("check result is serializable"), result.truncated).await;
@@ -588,31 +496,8 @@ impl RunContext {
                 }
             }
         }.await;
-        if node.id == self.root {
-            let stopped = matches!(result, Err(OrchestratorError::Cancelled));
-            if result.is_ok() {
-                self.runner.execution_sessions.retain(self.task, binding, executor, None).await;
-            } else if stopped || checkpoint_failure {
-                if stopped {
-                    // Capture a comparison point even when the task has only read files.
-                    let _ = executor.track_workspace().await;
-                }
-                if let Ok(evidence) = executor.workspace_evidence().await {
-                    if stopped || evidence.is_some() {
-                        let boundary = FailureBoundary {
-                            event_start: self.event_start,
-                            chat_start: self.chat_start,
-                            usage: *self.usage.lock().await,
-                            workspace_fingerprint: evidence.map(|evidence| evidence.fingerprint),
-                            quality: self.qa_node.lock().await.as_ref().map(|node| node.id),
-                            round: ExecutionRound {
-                                saved_changes, revisions, dod, repair_commands, ran_new_repair, rejected, delegated, proposal, acceptance_checks, review_saved_work,
-                            },
-                        };
-                        self.runner.execution_sessions.retain(self.task, binding, executor, Some(boundary)).await;
-                    }
-                }
-            }
+        if is_root && result.is_ok() {
+            self.runner.execution_sessions.retain(self.task, binding, executor).await;
         }
         result
     }
