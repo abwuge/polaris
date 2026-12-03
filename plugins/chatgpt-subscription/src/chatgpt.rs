@@ -429,10 +429,15 @@ impl ChatGptAuth {
             models: Vec<Entry>,
         }
         #[derive(Deserialize)]
+        struct Level {
+            effort: polaris_core::ReasoningEffort,
+        }
+        #[derive(Deserialize)]
         struct Entry {
             slug: String,
             display_name: String,
             visibility: String,
+            supported_reasoning_levels: Option<Vec<Level>>,
         }
         let token = self.access_token(id).await?;
         let catalog: Catalog = self
@@ -453,6 +458,9 @@ impl ChatGptAuth {
                 name: m.display_name,
                 capabilities: None,
                 cost_hint: None,
+                reasoning_efforts: m.supported_reasoning_levels.map(|levels| {
+                    levels.into_iter().map(|level| level.effort).collect()
+                }),
             })
             .collect())
     }

@@ -58,6 +58,9 @@ pub async fn complete(
 }
 pub(crate) fn parameters(request: &LlmRequest) -> Value {
     let mut body = json!({"model":request.model.0,"store":false,"stream":true});
+    if let Some(effort) = request.reasoning_effort {
+        body["reasoning"] = json!({"effort": effort});
+    }
     if let Some(cache_key) = &request.prompt_cache_key {
         body["prompt_cache_key"] = cache_key.clone().into();
     }
@@ -196,7 +199,7 @@ mod tests {
         let http = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
         let result = complete(&http, &endpoint, None, LlmRequest {
             model: "gpt-test".into(), system: None, messages: vec![],
-            temperature: None, max_tokens: None, context_items: vec![], prompt_cache_key: None,
+            temperature: None, max_tokens: None, context_items: vec![], prompt_cache_key: None, reasoning_effort: None,
         }).await;
         server.await.unwrap();
         assert!(matches!(result, Err(LlmError::Transient { kind: TransientKind::InterruptedStream, .. })), "{result:?}");

@@ -16,9 +16,11 @@ Prefer good value without sacrificing task requirements. Unknown capabilities, p
 Return only a JSON object with optional integer candidate IDs under executor, tech_director, quality_gate and reflection. Do not generate task content."#;
 const CATALOG: &str = include_str!("catalog.json");
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelPlan {
     pub assistant: RoleSettings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<polaris_core::ReasoningEffort>,
     pub executor: RoleSettings,
     pub tech_director: RoleSettings,
     pub quality_gate: RoleSettings,
@@ -46,6 +48,7 @@ impl ModelPlan {
             quality_gate: resolve(&settings.quality_gate),
             reflection: resolve(&settings.memory.reflection),
             assistant,
+            reasoning_effort: None,
         }
     }
 
@@ -223,6 +226,7 @@ impl Models {
             model: assistant.model.clone(),
             context_items: vec![],
             prompt_cache_key: None,
+            reasoning_effort: None,
             system: Some(SYSTEM.to_owned()),
             messages: vec![Message {
                 role: Role::User,
@@ -386,6 +390,7 @@ mod tests {
                 name: "Worker".into(),
                 capabilities: None,
                 cost_hint: None,
+                reasoning_efforts: None,
             }])
         }
     }

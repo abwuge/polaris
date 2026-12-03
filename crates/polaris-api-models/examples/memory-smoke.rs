@@ -67,7 +67,7 @@ async fn smoke() -> anyhow::Result<()> {
     let next = create_task(&store, temp.path().to_str().unwrap(), TaskStatus::Running).await?;
     let wrapped = service.client(client, next, AgentRole::Executor);
     let request = || {
-        LlmRequest { context_items: vec![], prompt_cache_key: None, model: model.clone(), system: Some("Recommend the acceptance command using the current project preference. Return only that command. Do not execute tools.".into()), messages: vec![Message {images: Vec::new(), role: Role::User, content: "这个 Rust 工作区应使用哪条测试命令验收？".into()}], temperature: Some(0.0), max_tokens: Some(1024) }
+        LlmRequest { context_items: vec![], prompt_cache_key: None, reasoning_effort: None, model: model.clone(), system: Some("Recommend the acceptance command using the current project preference. Return only that command. Do not execute tools.".into()), messages: vec![Message {images: Vec::new(), role: Role::User, content: "这个 Rust 工作区应使用哪条测试命令验收？".into()}], temperature: Some(0.0), max_tokens: Some(1024) }
     };
     let before = wrapped.complete(request()).await?;
     anyhow::ensure!(

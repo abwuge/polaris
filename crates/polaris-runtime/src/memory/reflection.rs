@@ -109,6 +109,7 @@ impl ReflectionBatch {
         Ok(LlmRequest {
             context_items: vec![],
             prompt_cache_key: Some(format!("polaris:reflection:{task_id}")),
+            reasoning_effort: None,
             model,
             system: Some(PROMPT.into()),
             messages,

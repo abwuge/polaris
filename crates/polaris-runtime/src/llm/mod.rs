@@ -93,6 +93,8 @@ impl From<&str> for ModelId {
 pub struct LlmRequest {
     pub context_items: Vec<serde_json::Value>,
     pub prompt_cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<polaris_core::ReasoningEffort>,
     pub model: ModelId,
     pub system: Option<String>,
     pub messages: Vec<Message>,

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.29";
+pub const PROTOCOL_VERSION: &str = "0.30";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +43,9 @@ pub enum Command {
         goal: String,
         workspace: PathBuf,
         use_memory: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reasoning: Option<TaskReasoning>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         images: Option<Vec<polaris_core::ImageAttachment>>,
@@ -380,6 +383,13 @@ pub enum ServerEvent {
 
     // ---- Liveness ----
     Pong,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct TaskReasoning {
+    pub provider_id: String,
+    pub model: String,
+    pub effort: polaris_core::ReasoningEffort,
 }
 
 /// Per-task push variant (for the broadcast channel inside server).

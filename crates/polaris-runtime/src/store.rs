@@ -327,6 +327,7 @@ impl Store {
         use_memory: bool,
         status: TaskStatus,
         images: InitialImages<'_>,
+        model_plan: Option<&crate::llm::models::ModelPlan>,
     ) -> Result<TaskId> {
         validate_images(images.attachments()).map_err(|error| StoreError::Invalid(error.into()))?;
         let digest = images.digest(signature);
@@ -354,6 +355,13 @@ impl Store {
             sqlx::query("INSERT INTO task_initial_images(task_id,body) VALUES (?,?)")
                 .bind(task_id.to_string())
                 .bind(serde_json::to_string(images)?)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if let Some(plan) = model_plan {
+            sqlx::query("INSERT INTO task_model_plans(task_id,body) VALUES(?,?)")
+                .bind(task_id.to_string())
+                .bind(serde_json::to_string(plan)?)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -929,6 +937,7 @@ mod maintenance_queue_tests {
                     false,
                     TaskStatus::Pending,
                     InitialImages::Pasted(&[]),
+                    None,
                 )
                 .await
         };
@@ -984,6 +993,7 @@ mod maintenance_queue_tests {
                 true,
                 TaskStatus::Running,
                 InitialImages::Pasted(&[]),
+                None,
             )
         };
         let (first, second) = tokio::join!(submit(), submit());
@@ -1014,6 +1024,7 @@ mod maintenance_queue_tests {
                     false,
                     TaskStatus::Pending,
                     InitialImages::Pasted(&[]),
+                    None,
                 )
                 .await
                 .is_err()

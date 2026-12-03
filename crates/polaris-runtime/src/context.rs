@@ -15,6 +15,7 @@ pub(crate) fn summarize<'a>(
             .complete(LlmRequest {
                 context_items: vec![],
                 prompt_cache_key: None,
+                reasoning_effort: None,
                 model: model.clone(),
                 system: Some(SUMMARY_SYSTEM.into()),
                 messages: vec![Message {

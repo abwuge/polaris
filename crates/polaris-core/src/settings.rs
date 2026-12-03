@@ -23,12 +23,26 @@ pub struct ProviderAccount {
     pub plan_enabled: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+    Ultra,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ModelOption {
     pub id: String,
     pub name: String,
     pub capabilities: Option<String>,
     pub cost_hint: Option<String>,
+    pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

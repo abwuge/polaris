@@ -33,6 +33,7 @@ pub(crate) async fn ask_messages<T: DeserializeOwned>(
         .complete(LlmRequest {
             context_items: vec![],
             prompt_cache_key,
+            reasoning_effort: None,
             model: model.clone(),
             system: Some(system.to_owned()),
             messages,

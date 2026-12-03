@@ -418,6 +418,7 @@ impl MemoryService {
         let request = LlmRequest {
             context_items: vec![],
             prompt_cache_key: None,
+            reasoning_effort: None,
             model,
             system: Some(PROMPT.into()),
             messages: vec![Message {

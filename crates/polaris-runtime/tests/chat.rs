@@ -99,6 +99,7 @@ fn request() -> LlmRequest {
     LlmRequest {
         context_items: vec![],
         prompt_cache_key: None,
+        reasoning_effort: None,
         model: "mock".into(),
         system: None,
         messages: vec![],

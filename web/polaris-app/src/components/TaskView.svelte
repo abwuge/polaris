@@ -3,11 +3,13 @@
   import {
     Play,
     ArrowUpRight,
+    ChevronDown,
     Sparkles,
     AlertTriangle,
     WifiOff,
     LoaderCircle,
   } from "@lucide/svelte";
+  import type { ReasoningEffort, TaskReasoning } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
   import { ClipboardImages } from "../lib/clipboard-images.svelte";
@@ -24,6 +26,39 @@
   let workspaceProfile = $state("");
   let useMemory = $state(true);
   let changingModel = $state(false);
+  let selectedReasoning = $state<{ connection: string; value: TaskReasoning }>();
+  const reasoningLabels: Record<ReasoningEffort, string> = {
+    none: "关闭",
+    minimal: "极低",
+    low: "低",
+    medium: "中",
+    high: "高",
+    xhigh: "超高",
+    max: "最大",
+    ultra: "极限",
+  };
+  const primary = $derived(session.primaryProvider?.profile);
+  const reasoningLevels = $derived(
+    primary ? session.modelCatalogs[primary.id]?.models
+      .find((model) => model.id === primary.default_model)?.reasoning_efforts : undefined,
+  );
+  const reasoning = $derived(
+    selectedReasoning && selectedReasoning.connection === session.connectionProfileId
+      && selectedReasoning.value.provider_id === primary?.id
+      && selectedReasoning.value.model === primary?.default_model
+      && reasoningLevels?.includes(selectedReasoning.value.effort)
+      ? selectedReasoning.value : undefined,
+  );
+
+  function chooseReasoning(value: string): void {
+    const effort = reasoningLevels?.find((level) => level === value);
+    selectedReasoning = primary && effort
+      ? {
+          connection: session.connectionProfileId,
+          value: { provider_id: primary.id, model: primary.default_model, effort },
+        }
+      : undefined;
+  }
   let busy = $state(false);
 
   const resolvedWorkspace = $derived(
@@ -45,6 +80,7 @@
         goal: goal.trim(),
         workspace: resolvedWorkspace,
         use_memory: useMemory,
+        ...(reasoning ? { reasoning } : {}),
         ...(clipboard.images.length ? { images: [...clipboard.images] } : {}),
       }),
     );
@@ -167,6 +203,23 @@
           <div class="composer-meta">
             {#if session.primaryProvider?.profile.default_model}
               <TaskModelMenu {session} bind:busy={changingModel} />
+              {#if reasoningLevels?.length}
+                <div class="task-control reasoning-control">
+                  <select
+                    class="task-control-trigger"
+                    aria-label="思考强度"
+                    value={reasoning?.effort ?? ""}
+                    disabled={busy || changingModel}
+                    onchange={(event) => chooseReasoning(event.currentTarget.value)}
+                  >
+                    <option value="">思考强度 · 默认</option>
+                    {#each reasoningLevels as effort (effort)}
+                      <option value={effort}>思考强度 · {reasoningLabels[effort]}</option>
+                    {/each}
+                  </select>
+                  <span aria-hidden="true"><ChevronDown size={12} /></span>
+                </div>
+              {/if}
             {/if}
             <WorkspacePicker {session} current={resolvedWorkspace} onChoose={(path) => {
               workspaceProfile = session.connectionProfileId;
@@ -327,6 +380,21 @@
     border-top: 1px solid var(--border-subtle);
     background: var(--bg-surface-2);
     flex-wrap: wrap;
+  }
+
+  .reasoning-control select {
+    appearance: none;
+    padding-right: 25px;
+    cursor: pointer;
+  }
+
+  .reasoning-control > span {
+    position: absolute;
+    top: 50%;
+    right: 9px;
+    transform: translateY(-50%);
+    display: flex;
+    pointer-events: none;
   }
 
   .composer-meta {

@@ -7,12 +7,14 @@ use std::time::Instant;
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use polaris_core::{AppSettings, DefinitionOfDone, EventSeq, TaskId, TaskStatus};
+use polaris_core::{AppSettings, DefinitionOfDone, EventSeq, RoleSettings, TaskId, TaskStatus};
 use polaris_protocol::{
     Command, Frame, ModelAssignment, PendingAccountLogin, ProgressView, ProviderListItem,
-    ServerEvent, TaskRow, TaskScopedEvent, PROTOCOL_VERSION,
+    ServerEvent, TaskReasoning, TaskRow, TaskScopedEvent, PROTOCOL_VERSION,
 };
-use polaris_runtime::{store::InitialImages, Orchestrator, OrchestratorConfig, Store};
+use polaris_runtime::{
+    llm::models::ModelPlan, store::InitialImages, Orchestrator, OrchestratorConfig, Store,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -575,8 +577,8 @@ pub async fn handle_text_connection(
                 };
                 let signature = serde_json::to_string(&command).expect("serializable task request");
                 let result = match command {
-                    Command::StartTask { request_id, goal, workspace, use_memory, .. } => {
-                        start_task(&state, (TaskId(request_id), &signature), goal, DefinitionOfDone::default(), workspace, use_memory, InitialImages::Pasted(images.as_deref().unwrap_or_default())).await
+                    Command::StartTask { request_id, goal, workspace, use_memory, reasoning, .. } => {
+                        start_task(&state, (TaskId(request_id), &signature), goal, DefinitionOfDone::default(), workspace, use_memory, InitialImages::Pasted(images.as_deref().unwrap_or_default()), reasoning).await
                     }
                     Command::RetryTask { request_id, task_id } => {
                         retry_task(&state, (TaskId(request_id), &signature), task_id).await
@@ -991,6 +993,7 @@ async fn build_snapshot(state: &AppState, task_id: TaskId) -> anyhow::Result<Ser
 #[error("server update cutover")]
 struct Cutover;
 
+#[allow(clippy::too_many_arguments)]
 async fn start_task(
     state: &AppState,
     (request_id, signature): (TaskId, &str),
@@ -999,7 +1002,35 @@ async fn start_task(
     workspace: std::path::PathBuf,
     use_memory: bool,
     images: InitialImages<'_>,
+    reasoning: Option<TaskReasoning>,
 ) -> anyhow::Result<TaskId> {
+    let admission = state.pool.maintenance.admission().await;
+    if *admission == Phase::Closing {
+        return Err(Cutover.into());
+    }
+    if let Some(task) = state.store.submitted_task_with_images(request_id, signature, images).await? {
+        return Ok(task);
+    }
+    drop(admission);
+    let selected = if let Some(reasoning) = reasoning {
+        let profile = state.models.profile(&reasoning.provider_id).await?;
+        let available = state.models.model_options(&profile).await?;
+        anyhow::ensure!(
+            available.iter().any(|model| model.id == reasoning.model
+                && model.reasoning_efforts.as_ref().is_some_and(|levels| levels.contains(&reasoning.effort))),
+            "当前模型不支持所选思考强度，请重新选择"
+        );
+        Some(ModelPlan {
+            assistant: RoleSettings {
+                profile_id: profile.id,
+                model_override: reasoning.model,
+            },
+            reasoning_effort: Some(reasoning.effort),
+            ..ModelPlan::default()
+        })
+    } else {
+        None
+    };
     let admission = state.pool.maintenance.admission().await;
     if *admission == Phase::Closing {
         return Err(Cutover.into());
@@ -1016,7 +1047,7 @@ async fn start_task(
     };
     let Some(workspace_guard) = workspace_guard else {
         let task = state.store.create_submitted_task(
-            request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Pending, images,
+            request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Pending, images, selected.as_ref(),
         ).await?;
         if *admission == Phase::Open {
             let state = state.clone();
@@ -1024,14 +1055,10 @@ async fn start_task(
         }
         return Ok(task);
     };
-    let (orchestrator, initial) = task_runner(state, workspace, use_memory).await?;
+    let (orchestrator, initial) = task_runner(state, workspace, use_memory, selected.as_ref()).await?;
     let task_id = state.store.create_submitted_task(
-        request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Running, images,
+        request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Running, images, Some(&initial),
     ).await?;
-    if let Err(error) = state.store.save_task_model_plan(task_id, &initial).await {
-        let _ = state.store.finish_task_and_pending_chat(task_id, TaskStatus::Failed).await;
-        return Err(error.into());
-    }
     state.pool.set_cancel(task_id, orchestrator.cancel_handle()).await;
     let activity = state.pool.maintenance.activity();
     drop(admission);
@@ -1096,7 +1123,8 @@ async fn execute_queued_task(state: &AppState, task: TaskId) -> anyhow::Result<(
     let _activity = state.pool.maintenance.activity();
     drop(admission);
     let use_memory = state.store.memory_task_enabled(task).await?;
-    let (orchestrator, plan) = task_runner(state, workspace, use_memory).await?;
+    let selected = state.store.task_model_plan(task).await?;
+    let (orchestrator, plan) = task_runner(state, workspace, use_memory, selected.as_ref()).await?;
     state.store.save_task_model_plan(task, &plan).await?;
     state.pool.set_cancel(task, orchestrator.cancel_handle()).await;
     state.store.set_task_status(task, TaskStatus::Running).await?;
@@ -1108,12 +1136,21 @@ async fn task_runner(
     state: &AppState,
     workspace: std::path::PathBuf,
     use_memory: bool,
-) -> anyhow::Result<(Orchestrator, polaris_runtime::llm::models::ModelPlan)> {
+    selected: Option<&ModelPlan>,
+) -> anyhow::Result<(Orchestrator, ModelPlan)> {
     let settings = state.store.load_app_settings().await?;
     let models = &state.models;
-    let primary = models.primary(&settings).await?;
-    let mut initial = polaris_runtime::llm::models::ModelPlan::new(&settings, &primary);
-    let assistant = models.binding(&initial.assistant).await?;
+    let selected = selected.filter(|plan| plan.reasoning_effort.is_some());
+    let primary = if let Some(plan) = selected {
+        let mut profile = models.profile(&plan.assistant.profile_id).await?;
+        profile.default_model.clone_from(&plan.assistant.model_override);
+        profile
+    } else {
+        models.primary(&settings).await?
+    };
+    let mut initial = ModelPlan::new(&settings, &primary);
+    initial.reasoning_effort = selected.and_then(|plan| plan.reasoning_effort);
+    let assistant = models.assistant(&initial).await?;
     initial.executor = Default::default();
     initial.tech_director = Default::default();
     initial.quality_gate = Default::default();
@@ -1235,7 +1272,8 @@ async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, r
     let workspace_guard = state.pool.workspace_lock(workspace.clone()).await.try_lock_owned()
         .map_err(|_| anyhow::anyhow!("工作目录正在使用，请稍后继续"))?;
     let use_memory = state.store.memory_task_enabled(task).await?;
-    let (runner, _) = task_runner(state, workspace, use_memory).await?;
+    let selected = state.store.task_model_plan(task).await?;
+    let (runner, _) = task_runner(state, workspace, use_memory, selected.as_ref()).await?;
     let round = match runner.claim_failure_checkpoint(task).await? {
         Some(checkpoint) => TaskRound::Resume(Box::new(checkpoint)),
         None if row.status == TaskStatus::Aborted => TaskRound::Continue,
@@ -1299,7 +1337,8 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
                 .lock_owned()
                 .await;
             let use_memory = state.store.memory_task_enabled(task_id).await?;
-            let (runner, plan) = task_runner(state, workspace, use_memory).await?;
+            let selected = state.store.task_model_plan(task_id).await?;
+            let (runner, plan) = task_runner(state, workspace, use_memory, selected.as_ref()).await?;
             state.store.save_task_model_plan(task_id, &plan).await?;
             state.store.put_progress(task_id, 0, 0, 0, 0).await?;
             state.pool.set_cancel(task_id, runner.cancel_handle()).await;
@@ -1454,6 +1493,15 @@ mod memory_protocol_tests {
             async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
                 Ok(Arc::new(self.clone()))
             }
+            async fn models(&self, _: &ProviderProfile) -> anyhow::Result<Vec<polaris_core::ModelOption>> {
+                Ok(vec![polaris_core::ModelOption {
+                    id: "main".into(),
+                    name: "Main".into(),
+                    capabilities: None,
+                    cost_hint: None,
+                    reasoning_efforts: Some(vec![polaris_core::ReasoningEffort::High]),
+                }])
+            }
         }
         #[async_trait::async_trait]
         impl LlmClient for Model {
@@ -1466,8 +1514,11 @@ mod memory_protocol_tests {
                 } else if input.contains("deferred question") {
                     "deferred reply"
                 } else if input.contains("queued goal") {
+                    assert_eq!(request.model.0, "main");
+                    assert_eq!(request.reasoning_effort, Some(polaris_core::ReasoningEffort::High));
                     "queued result"
                 } else {
+                    assert!(request.reasoning_effort.is_none());
                     self.entered.notify_one();
                     self.release.notified().await;
                     "original result"
@@ -1493,7 +1544,7 @@ mod memory_protocol_tests {
             server_id: Uuid::new_v4(), server_version: "test".into(),
         };
         let old = make_state(store.clone());
-        let original = start_task(&old, (TaskId::new(), "original"), "original goal".into(), Default::default(), workspace.clone(), false, InitialImages::Pasted(&[])).await.unwrap();
+        let original = start_task(&old, (TaskId::new(), "original"), "original goal".into(), Default::default(), workspace.clone(), false, InitialImages::Pasted(&[]), None).await.unwrap();
         timeout(Duration::from_secs(3), model.entered.notified()).await.unwrap();
         *old.pool.maintenance.admission().await = Phase::Draining;
 
@@ -1514,9 +1565,18 @@ mod memory_protocol_tests {
             images: None,
             request_id: uuid::Uuid::new_v4(),
             goal: "queued goal".into(), workspace: workspace.clone(), use_memory: false,
+            reasoning: Some(TaskReasoning {
+                provider_id: "test".into(),
+                model: "main".into(),
+                effort: polaris_core::ReasoningEffort::High,
+            }),
         };
         let ServerEvent::TaskStarted { task_id: queued } = roundtrip(&tx, &mut rx, 3, queued_command.clone()).await else { panic!("expected pending task ID") };
         assert_eq!(store.get_task(queued).await.unwrap().0.status, TaskStatus::Pending);
+        assert_eq!(
+            store.task_model_plan(queued).await.unwrap().unwrap().reasoning_effort,
+            Some(polaris_core::ReasoningEffort::High),
+        );
         assert!(!store.chat_messages(original).await.unwrap().iter().any(|m| m.id == message_id));
         assert!(timeout(Duration::from_millis(30), old.pool.maintenance.idle()).await.is_err());
         model.release.notify_one();
@@ -1527,7 +1587,7 @@ mod memory_protocol_tests {
         let cutover_message = Uuid::new_v4();
         let late_task = Command::StartTask {
             images: None,
-            request_id: cutover_id, goal: "cutover goal".into(), workspace: workspace.clone(), use_memory: false,
+            request_id: cutover_id, goal: "cutover goal".into(), workspace: workspace.clone(), use_memory: false, reasoning: None,
         };
         let late_chat = Command::SendMessage {
             images: None,
@@ -1550,6 +1610,7 @@ mod memory_protocol_tests {
 
         let store = Arc::new(Store::open(&db).await.unwrap());
         assert_eq!(store.reconcile_orphaned_tasks().await.unwrap(), 0);
+        store.set_primary_model("test", "another-model").await.unwrap();
         let replacement = make_state(store.clone());
         restore_queued_work(&replacement).await.unwrap();
         timeout(Duration::from_secs(6), async {
@@ -1852,6 +1913,7 @@ mod memory_protocol_tests {
             workspace.clone(),
             false,
             InitialImages::Pasted(&[]),
+            None,
         ).await.unwrap();
 
         let deadline = Duration::from_secs(5);
@@ -2008,7 +2070,7 @@ mod memory_protocol_tests {
         }).await, ServerEvent::HelloAccepted { .. }));
         let ServerEvent::TaskStarted { task_id } = roundtrip(&tx, &mut rx, 2, Command::StartTask {
             images: None,
-            request_id: Uuid::new_v4(), goal: "Write the file and finish".into(), workspace: workspace.clone(), use_memory: false,
+            request_id: Uuid::new_v4(), goal: "Write the file and finish".into(), workspace: workspace.clone(), use_memory: false, reasoning: None,
         }).await else { panic!("expected an admitted task"); };
         timeout(Duration::from_secs(5), state.pool.maintenance.idle()).await.unwrap();
         assert!(matches!(roundtrip(&tx, &mut rx, 3, Command::GetTaskSnapshot { task_id }).await,
@@ -2202,6 +2264,7 @@ mod memory_protocol_tests {
             goal: "Write out.txt".into(),
             workspace: workspace.clone(),
             use_memory: false,
+            reasoning: None,
         };
         let submitted = start(Some(vec![image.clone()]));
         let ServerEvent::TaskStarted { task_id } = roundtrip(&tx, &mut rx, 2, submitted.clone()).await
@@ -2589,6 +2652,7 @@ mod memory_protocol_tests {
             workspace.clone(),
             false,
             InitialImages::Pasted(&[]),
+            None,
         )
         .await
         .unwrap();
@@ -2604,6 +2668,7 @@ mod memory_protocol_tests {
             workspace,
             false,
             InitialImages::Pasted(&[]),
+            None,
         )
         .await
         .unwrap();

@@ -348,6 +348,7 @@ impl Executor {
                 .compact(LlmRequest {
                     context_items: input,
                     prompt_cache_key: None,
+                    reasoning_effort: None,
                     model: self.model.clone(),
                     system: Some(self.system.clone()),
                     messages: vec![Message {
@@ -497,6 +498,7 @@ impl Executor {
         LlmRequest {
             context_items: self.compacted_items.clone(),
             prompt_cache_key: Some(self.prompt_cache_key.clone()),
+            reasoning_effort: None,
             model: self.model.clone(),
             system: Some(self.system.clone()),
             messages,

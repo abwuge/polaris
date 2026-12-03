@@ -1,10 +1,10 @@
 //! Shared provider selection for business roles and memory reflection.
-use super::{LlmClient, ModelId};
+use super::{CompactResponse, LlmClient, LlmError, LlmRequest, LlmResponse, ModelId};
 
 mod selection;
 use crate::{orchestrator::RoleClient, Store};
 use anyhow::{Context, Result};
-use polaris_core::{AppSettings, ModelOption, ProviderAccount, ProviderProfile, RoleSettings};
+use polaris_core::{AppSettings, ModelOption, ProviderAccount, ProviderProfile, ReasoningEffort, RoleSettings};
 pub use selection::{ModelPlan, ModelSelection};
 use std::sync::{Arc, RwLock};
 
@@ -49,6 +49,35 @@ pub trait ModelProvider: Send + Sync {
     }
     async fn forget(&self, _id: &str) -> Result<Option<bool>> {
         Ok(None)
+    }
+}
+
+struct ReasoningClient {
+    inner: Arc<dyn LlmClient>,
+    effort: ReasoningEffort,
+}
+
+#[async_trait::async_trait]
+impl LlmClient for ReasoningClient {
+    fn execution_identity(&self) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        self.inner.execution_identity()?.hash(&mut hasher);
+        self.effort.hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
+    fn execution_session(&self) -> Option<Arc<dyn LlmClient>> {
+        Some(Arc::new(Self { inner: self.inner.execution_session()?, effort: self.effort }))
+    }
+
+    async fn complete(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
+        request.reasoning_effort = Some(self.effort);
+        self.inner.complete(request).await
+    }
+
+    async fn compact(&self, request: LlmRequest) -> Result<CompactResponse, LlmError> {
+        self.inner.compact(request).await
     }
 }
 
@@ -173,6 +202,14 @@ impl Models {
         let app = self.store.load_app_settings().await?;
         let primary = self.primary(&app).await?;
         self.role(&settings.reflection, &primary).await
+    }
+
+    pub async fn assistant(&self, plan: &ModelPlan) -> Result<RoleClient> {
+        let mut binding = self.binding(&plan.assistant).await?;
+        if let Some(effort) = plan.reasoning_effort {
+            binding.client = Arc::new(ReasoningClient { inner: binding.client, effort });
+        }
+        Ok(binding)
     }
 
     pub async fn binding(&self, binding: &RoleSettings) -> Result<RoleClient> {

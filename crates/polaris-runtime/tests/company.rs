@@ -289,6 +289,7 @@ impl models::ModelProvider for ListedModels {
                 name: name.into(),
                 capabilities: None,
                 cost_hint: None,
+                reasoning_efforts: None,
             })
             .collect())
     }

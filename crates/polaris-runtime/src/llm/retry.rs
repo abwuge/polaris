@@ -184,6 +184,7 @@ mod tests {
             max_tokens: None,
             context_items: vec![],
             prompt_cache_key: Some("stable-key".into()),
+            reasoning_effort: None,
         };
         let mut cancelled = a.compact(request.clone());
         assert!(futures_util::poll!(&mut cancelled).is_pending());

@@ -109,6 +109,7 @@ fn request() -> LlmRequest {
     LlmRequest {
         context_items: vec![],
         prompt_cache_key: None,
+        reasoning_effort: None,
         model: ModelId::new("gpt-6-luna"),
         system: None,
         messages: vec![Message {
@@ -128,7 +129,9 @@ async fn streaming_responses_collect_text_and_usage() {
     assert_eq!(response.text, "{\"ok\":true}");
     assert_eq!(response.usage.total(), 12);
     assert_eq!(response.usage.cached_input_tokens, Some(4));
-    assert_eq!(worker.await.unwrap()["stream"], true);
+    let body = worker.await.unwrap();
+    assert_eq!(body["stream"], true);
+    assert!(body.get("reasoning").is_none());
 }
 
 #[tokio::test]
@@ -136,6 +139,7 @@ async fn responses_preserve_append_only_message_boundaries() {
     let (client, worker) = fixture(Some("completed")).await;
     let mut request = request();
     request.model = ModelId::new("gpt-6.2-sol");
+    request.reasoning_effort = Some(polaris_core::ReasoningEffort::High);
     request.prompt_cache_key = Some("executor-session".into());
     request.system = Some("Stable instructions".into());
     client.complete(request.clone()).await.unwrap();
@@ -154,6 +158,8 @@ async fn responses_preserve_append_only_message_boundaries() {
     client.complete(request).await.unwrap();
     let after = worker.await.unwrap();
     assert_eq!(before["prompt_cache_key"], "executor-session");
+    assert_eq!(before["reasoning"], json!({"effort":"high"}));
+    assert_eq!(after["reasoning"], before["reasoning"]);
     assert_eq!(after["prompt_cache_key"], before["prompt_cache_key"]);
     let before_input = before["input"].as_array().unwrap();
     let after_input = after["input"].as_array().unwrap();
@@ -387,6 +393,7 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
             .unwrap();
         let first = ws_request(&mut ws).await;
         assert_eq!(first["type"], "response.create");
+        assert_eq!(first["reasoning"], json!({"effort":"medium"}));
         assert_eq!(first["store"], false);
         assert_eq!(
             first["client_metadata"]["x-codex-turn-state"],
@@ -459,6 +466,7 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
 
     let mut request = request();
     request.prompt_cache_key = Some("test-scope".into());
+    request.reasoning_effort = Some(polaris_core::ReasoningEffort::Medium);
     let response = client.complete(request.clone()).await.unwrap();
     assert_eq!(response.text, "ok");
     assert_eq!(response.usage.cached_input_tokens, Some(12));
