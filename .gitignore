@@ -1,5 +1,6 @@
 /target
 /plugins/*/target/
+/scripts/plugin-packager/node_modules/
 **/*.rs.bk
 Cargo.lock.bak
 

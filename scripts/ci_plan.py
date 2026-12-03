@@ -73,48 +73,55 @@ def discover():
         return {p.relative_to(ROOT).as_posix() for p in seen}
 
     plugins = {name: closure(ROOT / "plugins" / name) for name in plugin_ids}
-    web_deps = closure(ROOT / "crates/polaris-protocol") | {"crates/polaris-web"}
-    return plugins, web_deps
+    protocol_deps = closure(ROOT / "crates/polaris-protocol")
+    return plugins, protocol_deps
 
 
 def under(path, root):
     return path == root or path.startswith(root + "/")
 
 
-def select(changes, plugins, web_deps):
-    """Unknown inputs invalidate every gate; only explicit docs are ignored."""
+def select(changes, plugins, protocol_deps):
+    """Unknown inputs invalidate every gate; only explicit docs are ignored.
+
+    The protocol generator and each plugin resolve against different Cargo locks.
+    A successful baseline proves unchanged inputs need not be revalidated.
+    """
     all_plugins = set(plugins)
     if changes is None:
-        return True, True, all_plugins
-    core, web, selected = False, False, set()
+        return True, True, True, all_plugins
+    core, web, protocol, selected = False, False, False, set()
     for path in changes:
         if path in {"README.md", "AGENTS.md"} or under(path, "docs"):
             continue
-        if under(path, "crates"):
+        if path == "Cargo.lock":
+            # Independent plugin workspaces use their own --locked resolution.
+            core = web = protocol = True
+        elif under(path, "crates"):
             core = True
-            web |= any(under(path, dep) for dep in web_deps)
+            protocol |= any(under(path, dep) for dep in protocol_deps)
+            web |= protocol or under(path, "crates/polaris-web")
             selected |= {name for name, deps in plugins.items()
                          if any(under(path, dep) for dep in deps)}
         elif under(path, "plugins"):
             affected = {name for name, deps in plugins.items()
                         if any(under(path, dep) for dep in deps)}
             if not affected:  # deleted, renamed or unrecognized plugin
-                return True, True, all_plugins
+                return True, True, True, all_plugins
             selected |= affected
         elif under(path, "web"):
             web = True
-            if path in {"web/polaris-app/package.json", "web/polaris-app/package-lock.json"}:
-                selected |= all_plugins
+            protocol |= under(path, "web/polaris-app/src/lib/protocol/generated")
         elif under(path, "prompts"):
             core = True
         elif path in {"scripts/build-web.sh", "scripts/build-web-cloudflare.sh",
                       "scripts/deploy-web-cloudflare.sh", "wrangler.toml"}:
-            web = True
-        elif path in {"scripts/build-plugins.sh", "scripts/package-plugins.mjs"}:
+            web = protocol = True
+        elif path in {"scripts/build-plugins.sh", "scripts/package-plugins.mjs"} or under(path, "scripts/plugin-packager"):
             selected |= all_plugins
         else:
-            return True, True, all_plugins
-    return core, web, selected
+            return True, True, True, all_plugins
+    return core, web, protocol, selected
 
 
 def baseline(head):
@@ -152,18 +159,18 @@ def changed_paths(base, head):
         return None
 
 
-def make_plan(plugins, web_deps, changes, event, ref, package_requested, deploy_requested):
+def make_plan(plugins, protocol_deps, changes, event, ref, package_requested, deploy_requested):
     main = ref == "refs/heads/main"
     package = ref.startswith("refs/tags/v") or (event == "workflow_dispatch" and package_requested)
     # PRs, releases and manual validations always run the full gate.
     if event != "push" or not main or package:
         changes = None
-    core, web, selected = select(changes, plugins, web_deps)
+    core, web, protocol, selected = select(changes, plugins, protocol_deps)
     deploy = main and ((event == "push" and web)
                        or (event == "workflow_dispatch" and deploy_requested))
     matrix = {"include": [dict(platform, plugin=name)
                           for name in sorted(selected) for platform in PLATFORMS]}
-    return {"core": core, "web": web, "has_plugins": bool(selected),
+    return {"core": core, "web": web, "protocol": protocol, "has_plugins": bool(selected),
             "plugin_matrix": matrix, "package": package, "deploy": deploy,
             "plugins": sorted(selected)}
 
@@ -176,13 +183,13 @@ def main():
     parser.add_argument("--package", action="store_true")
     parser.add_argument("--deploy", action="store_true")
     args = parser.parse_args()
-    plugins, web_deps = discover()
+    plugins, protocol_deps = discover()
     head = command("git", "rev-parse", "HEAD").strip()
     base = args.base
     if base is None and args.event == "push" and args.ref == "refs/heads/main":
         base = baseline(head)
     changes = changed_paths(base, head)
-    plan = make_plan(plugins, web_deps, changes, args.event, args.ref,
+    plan = make_plan(plugins, protocol_deps, changes, args.event, args.ref,
                      args.package or os.environ.get("PACKAGE_REQUESTED") == "true",
                      args.deploy or os.environ.get("DEPLOY_REQUESTED") == "true")
     print(json.dumps({"baseline": base, "changed_paths": sorted(changes) if changes is not None else None,

@@ -5,7 +5,7 @@ import { join, resolve, relative, isAbsolute } from "node:path";
 import { spawnSync } from "node:child_process";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const require = createRequire(new URL("../web/polaris-app/package.json", import.meta.url));
+const require = createRequire(new URL("./plugin-packager/package.json", import.meta.url));
 const { zipSync } = require("fflate");
 const ts = require("typescript");
 const ids = process.argv.slice(2);

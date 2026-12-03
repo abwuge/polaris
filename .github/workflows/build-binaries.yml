@@ -39,6 +39,7 @@ jobs:
     outputs:
       core: ${{ steps.plan.outputs.core }}
       web: ${{ steps.plan.outputs.web }}
+      protocol: ${{ steps.plan.outputs.protocol }}
       has_plugins: ${{ steps.plan.outputs.has_plugins }}
       plugin_matrix: ${{ steps.plan.outputs.plugin_matrix }}
       package: ${{ steps.plan.outputs.package }}
@@ -86,6 +87,7 @@ jobs:
         with:
           key: core-validation-v1
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: bash scripts/install-ci-linux-deps.sh
@@ -131,29 +133,52 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: plugins/${{ matrix.plugin }} -> target
-          key: ${{ matrix.plugin }}-${{ needs.plan.outputs.package == 'true' && 'release' || 'validation' }}-v1
+          key: ${{ matrix.plugin }}-validation-v1
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: test independent plugin
         shell: bash
         run: cargo test --manifest-path "plugins/$PLUGIN_ID/Cargo.toml" --locked --all-features
       - name: lint independent plugin
         shell: bash
         run: cargo clippy --manifest-path "plugins/$PLUGIN_ID/Cargo.toml" --locked --all-targets --all-features -- -D warnings
+
+  # Release caches contain only release dependencies; validation uses the same
+  # cache on ordinary pushes and releases. Publish only after plugin validation.
+  package_plugins:
+    name: package plugin ${{ matrix.plugin }} / ${{ matrix.platform }}
+    needs: [plan, plugins]
+    if: needs.plan.outputs.package == 'true' && needs.plan.outputs.has_plugins == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.plugin_matrix) }}
+    env:
+      PLUGIN_ID: ${{ matrix.plugin }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cache plugin release dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/${{ matrix.plugin }} -> target
+          key: ${{ matrix.plugin }}-release-only-v2
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@v4
-        if: needs.plan.outputs.package == 'true'
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: web/polaris-app/package-lock.json
+          cache-dependency-path: scripts/plugin-packager/package-lock.json
       - name: package independent plugin
-        if: needs.plan.outputs.package == 'true'
         shell: bash
         run: |
           bash scripts/build-plugins.sh "$PLUGIN_ID"
           mkdir -p dist
           cp "target/plugins/$PLUGIN_ID.zip" "dist/$PLUGIN_ID-$PLATFORM.zip"
       - name: upload plugin package
-        if: needs.plan.outputs.package == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: polaris-plugin-${{ matrix.plugin }}-${{ matrix.platform }}
@@ -174,6 +199,7 @@ jobs:
         with:
           key: msrv-v1
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
       - run: cargo check --locked -p polaris-runtime -p polaris-protocol
 
@@ -186,16 +212,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.plan.outputs.protocol == 'true'
       - uses: Swatinem/rust-cache@v2
+        if: needs.plan.outputs.protocol == 'true'
         with:
           key: web-protocol-v1
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/polaris-app/package-lock.json
       - name: verify generated protocol
+        if: needs.plan.outputs.protocol == 'true'
         run: |
           cargo run --locked -p polaris-protocol --bin generate-ts
           git diff --exit-code -- web/polaris-app/src/lib/protocol/generated
@@ -205,7 +235,7 @@ jobs:
       - name: check frontend types
         run: npm --prefix web/polaris-app run check
       - name: install browser
-        run: npm --prefix web/polaris-app exec -- playwright install --with-deps chromium
+        run: npm --prefix web/polaris-app exec -- playwright install --with-deps --only-shell chromium
       - name: frontend layout tests
         run: npm --prefix web/polaris-app test
       - name: build verified web bundle
@@ -247,6 +277,7 @@ jobs:
         with:
           key: core-release-v1
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: bash scripts/install-ci-linux-deps.sh
@@ -329,7 +360,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [plan, core, plugins, msrv, web, package_core, deploy]
+    needs: [plan, core, plugins, msrv, web, package_core, package_plugins, deploy]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -349,6 +380,7 @@ jobs:
               "plugins": outputs["has_plugins"] == "true",
               "web": outputs["web"] == "true",
               "package_core": outputs["package"] == "true",
+              "package_plugins": outputs["package"] == "true" and outputs["has_plugins"] == "true",
               "deploy": outputs["deploy"] == "true",
           }
           failed = []

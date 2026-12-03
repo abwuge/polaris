@@ -12,8 +12,8 @@ if [[ $# -eq 0 ]]; then
 fi
 [[ $# -gt 0 ]] || { echo "No plugins found" >&2; exit 1; }
 
-if [[ ! -f web/polaris-app/node_modules/typescript/lib/typescript.js ||
-      ! -f web/polaris-app/node_modules/fflate/package.json ]]; then
-  npm ci --prefix web/polaris-app
+if [[ ! -f scripts/plugin-packager/node_modules/typescript/lib/typescript.js ||
+      ! -f scripts/plugin-packager/node_modules/fflate/package.json ]]; then
+  npm ci --prefix scripts/plugin-packager --ignore-scripts
 fi
 node scripts/package-plugins.mjs "$@"

@@ -31,7 +31,7 @@ open -n target/release/Polaris.app
 
 普通 main 提交只验证自最近一次成功 CI 以来受影响的模块，失败或被取消的改动不会被跳过。共享 Rust 依赖变更会触发其所有依赖插件；没有可靠基线、每个 UTC 周的首次提交、PR 或手动运行执行全量门禁。各平台分别执行测试与严格 Clippy，插件各自使用独立 Cargo workspace 和缓存。
 
-发布 `v*` 标签或在 Actions 中手动运行 **Polaris CI**（勾选 release_packages）时，额外生成三平台核心及全部插件发布包；普通提交不再反复编译 Release。前端只进行一次协议生成校验、类型检查、布局测试和静态构建，已验证的 bundle 供 Pages 和发布构建复用。Pages 仅在 main 的 Web 相关内容变动或手动指定部署时发布。
+发布 `v*` 标签或在 Actions 中手动运行 **Polaris CI**（勾选 release_packages）时，额外生成三平台核心及全部插件发布包；普通提交不再反复编译 Release。前端只进行一次类型检查、布局测试和静态构建；协议生成校验仅在生成器、生成文件或其 Rust 依赖变更时（或全量验证时）运行。已验证的 bundle 供 Pages 和发布构建复用。验证与 Release 使用分离缓存，插件打包工具拥有独立的 npm 锁文件；只从 main 保存缓存，避免短期分支和标签反复占用缓存。Pages 仅在 main 的 Web 相关内容变动或手动指定部署时发布。
 
 ## 插件
 
