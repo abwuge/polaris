@@ -4,7 +4,29 @@ on:
   push:
     branches: ["main"]
     tags: ["v*"]
+    # Keep this list aligned with non_build_path() in scripts/ci_plan.py.
+    # GitHub does not apply path filters to tag pushes.
+    paths-ignore:
+      - 'README.md'
+      - 'AGENTS.md'
+      - 'LICENSE'
+      - 'docs/**'
+      - 'assets/branding/README.md'
+      - '.agent/**'
+      - '.codex/**'
+      - '.claude/**'
+      - '**/.gitignore'
   pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'AGENTS.md'
+      - 'LICENSE'
+      - 'docs/**'
+      - 'assets/branding/README.md'
+      - '.agent/**'
+      - '.codex/**'
+      - '.claude/**'
+      - '**/.gitignore'
   workflow_dispatch:
     inputs:
       release_packages:
@@ -51,8 +73,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: test CI selection
         run: python3 -m unittest discover -s scripts -p test_ci_plan.py
-      - name: verify plugin dependency boundaries
-        run: python3 scripts/check-plugin-boundaries.py
       - name: select affected modules
         id: plan
         env:
@@ -60,6 +80,9 @@ jobs:
           PACKAGE_REQUESTED: ${{ inputs.release_packages }}
           DEPLOY_REQUESTED: ${{ inputs.deploy_pages }}
         run: python3 scripts/ci_plan.py
+      - name: verify plugin dependency boundaries
+        if: steps.plan.outputs.core == 'true' || steps.plan.outputs.has_plugins == 'true'
+        run: python3 scripts/check-plugin-boundaries.py
 
   core:
     name: core ${{ matrix.platform }}
@@ -229,7 +252,7 @@ jobs:
         run: |
           cargo run --locked -p polaris-protocol --bin generate-ts
           git diff --exit-code -- web/polaris-app/src/lib/protocol/generated
-          test -z "$(git ls-files --others --exclude-standard -- web/polaris-app/src/lib/protocol/generated)"
+          test -z "$(git ls-files --others -- web/polaris-app/src/lib/protocol/generated)"
       - name: install frontend dependencies
         run: npm ci --prefix web/polaris-app
       - name: check frontend types

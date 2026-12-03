@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import subprocess
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PLATFORMS = (
@@ -81,8 +82,64 @@ def under(path, root):
     return path == root or path.startswith(root + "/")
 
 
+def non_build_path(path):
+    """Only explicit documentation, repository hygiene and local agent state."""
+    return (path in {"README.md", "AGENTS.md", "LICENSE", "assets/branding/README.md"}
+            or any(under(path, root) for root in ("docs", ".agent", ".codex", ".claude"))
+            or pathlib.PurePosixPath(path).name == ".gitignore")
+
+
+def license_metadata_only(path, before, after):
+    """Ignore only a top-level package license change; fail closed otherwise.
+
+    Dependency licenses, scripts, dependencies and all other manifest fields
+    remain build inputs. Both files must parse and retain the expected structure.
+    """
+    try:
+        if path == "Cargo.toml" or re.fullmatch(r"(crates|plugins)/[^/]+/Cargo\.toml", path):
+            old, new = map(tomllib.loads, (before, after))
+            old_package, new_package = ((old["workspace"]["package"], new["workspace"]["package"])
+                                        if path == "Cargo.toml" else
+                                        (old["package"], new["package"]))
+        elif path in {"web/polaris-app/package.json", "scripts/plugin-packager/package.json",
+                      "web/polaris-app/package-lock.json", "scripts/plugin-packager/package-lock.json"}:
+            old, new = map(json.loads, (before, after))
+            old_package, new_package = ((old["packages"][""], new["packages"][""])
+                                        if path.endswith("package-lock.json") else (old, new))
+        else:
+            return False
+        old_license = old_package.pop("license", None)
+        new_license = new_package.pop("license", None)
+        if (old_license is not None and not isinstance(old_license, str)
+                or not isinstance(new_license, str) or not new_license.strip()
+                or old_license == new_license):
+            return False
+        # repr preserves value types (unlike bool/int dictionary equality).
+        return repr(old) == repr(new)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def validation_paths(base, head, changes):
+    if changes is None:
+        return None
+    relevant = set()
+    for path in changes:
+        if non_build_path(path):
+            continue
+        if path.endswith(("Cargo.toml", "package.json", "package-lock.json")):
+            try:
+                if license_metadata_only(path, command("git", "show", f"{base}:{path}"),
+                                         command("git", "show", f"{head}:{path}")):
+                    continue
+            except (OSError, subprocess.CalledProcessError, UnicodeError):
+                pass
+        relevant.add(path)
+    return relevant
+
+
 def select(changes, plugins, protocol_deps):
-    """Unknown inputs invalidate every gate; only explicit docs are ignored.
+    """Unknown inputs invalidate every gate; only explicit non-build paths are ignored.
 
     The protocol generator and each plugin resolve against different Cargo locks.
     A successful baseline proves unchanged inputs need not be revalidated.
@@ -92,7 +149,7 @@ def select(changes, plugins, protocol_deps):
         return True, True, True, all_plugins
     core, web, protocol, selected = False, False, False, set()
     for path in changes:
-        if path in {"README.md", "AGENTS.md"} or under(path, "docs"):
+        if non_build_path(path):
             continue
         if path == "Cargo.lock":
             # Independent plugin workspaces use their own --locked resolution.
@@ -183,16 +240,23 @@ def main():
     parser.add_argument("--package", action="store_true")
     parser.add_argument("--deploy", action="store_true")
     args = parser.parse_args()
-    plugins, protocol_deps = discover()
     head = command("git", "rev-parse", "HEAD").strip()
     base = args.base
     if base is None and args.event == "push" and args.ref == "refs/heads/main":
         base = baseline(head)
     changes = changed_paths(base, head)
-    plan = make_plan(plugins, protocol_deps, changes, args.event, args.ref,
+    relevant = validation_paths(base, head, changes)
+    # A metadata-only main push requires neither Cargo metadata nor plugin discovery.
+    if (args.event == "push" and args.ref == "refs/heads/main" and relevant == set()
+            and not args.package and os.environ.get("PACKAGE_REQUESTED") != "true"):
+        plugins, protocol_deps = {}, set()
+    else:
+        plugins, protocol_deps = discover()
+    plan = make_plan(plugins, protocol_deps, relevant, args.event, args.ref,
                      args.package or os.environ.get("PACKAGE_REQUESTED") == "true",
                      args.deploy or os.environ.get("DEPLOY_REQUESTED") == "true")
     print(json.dumps({"baseline": base, "changed_paths": sorted(changes) if changes is not None else None,
+                      "validation_paths": sorted(relevant) if relevant is not None else None,
                       "plan": plan}, indent=2))
     if output := os.environ.get("GITHUB_OUTPUT"):
         with open(output, "a", encoding="utf-8") as f:

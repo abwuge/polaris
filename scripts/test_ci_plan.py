@@ -5,7 +5,8 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from ci_plan import baseline, changed_paths, make_plan, select
+from ci_plan import (baseline, changed_paths, license_metadata_only, make_plan,
+                     non_build_path, select, validation_paths)
 
 PLUGINS = {
     "chatgpt": {"plugins/chatgpt", "crates/core", "crates/sdk", "crates/responses"},
@@ -39,6 +40,60 @@ class PlanTests(unittest.TestCase):
                          (True, False, False, set()))
         self.assertEqual(select({"README.md", "docs/ci.md"}, PLUGINS, PROTOCOL),
                          (False, False, False, set()))
+
+    def test_non_build_paths_do_not_select_modules(self):
+        paths = {"README.md", "AGENTS.md", "LICENSE", "docs/ci.md",
+                 "assets/branding/README.md", ".agent/.codex/TODO.md",
+                 ".codex/state.json", ".claude/settings.json", ".gitignore",
+                 "web/polaris-app/.gitignore"}
+        self.assertTrue(all(non_build_path(path) for path in paths))
+        self.assertEqual(select(paths, PLUGINS, PROTOCOL),
+                         (False, False, False, set()))
+        self.assertEqual(select(paths | {"plugins/embedding/src/lib.rs"},
+                                PLUGINS, PROTOCOL),
+                         (False, False, False, {"embedding"}))
+        self.assertFalse(non_build_path("crates/runtime/src/README.md"))
+        self.assertFalse(non_build_path("docs-other/readme.md"))
+        self.assertFalse(non_build_path(".github/workflows/build-binaries.yml"))
+
+    def test_license_metadata_only(self):
+        old = '[workspace.package]\nversion = "0.1.0"\nlicense = "MIT"\n'
+        new = old.replace("MIT", "AGPL-3.0-only")
+        self.assertTrue(license_metadata_only("Cargo.toml", old, new))
+        self.assertFalse(license_metadata_only("Cargo.toml", old,
+                                              new.replace("0.1.0", "0.2.0")))
+        self.assertFalse(license_metadata_only("Cargo.toml", old, "not TOML"))
+        self.assertFalse(license_metadata_only("Cargo.toml", old,
+                                              new.replace('"AGPL-3.0-only"', 'true')))
+        old = '[package]\nname = "plugin"\nlicense = "MIT"\n[dependencies]\nfoo = "1"\n'
+        new = old.replace("MIT", "AGPL-3.0-only")
+        self.assertTrue(license_metadata_only("plugins/embedding/Cargo.toml", old, new))
+        self.assertFalse(license_metadata_only("plugins/embedding/Cargo.toml", old,
+                                              new.replace('foo = "1"', 'foo = "2"')))
+        self.assertFalse(license_metadata_only("unrecognized/Cargo.toml", old, new))
+        old = '{"name":"app","scripts":{"build":"vite build"}}'
+        new = '{"name":"app","license":"AGPL-3.0-only","scripts":{"build":"vite build"}}'
+        self.assertTrue(license_metadata_only("web/polaris-app/package.json", old, new))
+        self.assertFalse(license_metadata_only("web/polaris-app/package.json", old,
+                                              new.replace("vite build", "other")))
+        old = '{"packages":{"":{"name":"app"},"node_modules/foo":{"license":"MIT"}}}'
+        new = old.replace('"name":"app"', '"name":"app","license":"AGPL-3.0-only"')
+        self.assertTrue(license_metadata_only("web/polaris-app/package-lock.json", old, new))
+        self.assertFalse(license_metadata_only("web/polaris-app/package-lock.json", old,
+                                              new.replace("MIT", "BSD-3-Clause")))
+
+    def test_validation_paths_from_baseline(self):
+        old = '[workspace.package]\nlicense = "MIT"\n'
+        new = old.replace("MIT", "AGPL-3.0-only")
+        paths = {"Cargo.toml", "LICENSE", ".agent/.codex/TODO.md",
+                 "crates/runtime/src/lib.rs"}
+        with patch("ci_plan.command", side_effect=[old, new]):
+            self.assertEqual(validation_paths("base", "head", paths),
+                             {"crates/runtime/src/lib.rs"})
+        with patch("ci_plan.command", side_effect=subprocess.CalledProcessError(1, ["git"])):
+            self.assertEqual(validation_paths("base", "head", paths),
+                             {"Cargo.toml", "crates/runtime/src/lib.rs"})
+        self.assertIsNone(validation_paths(None, "head", None))
 
     def test_uncertain_inputs_are_full(self):
         for changes in (None, {"Cargo.toml"}, {"rust-toolchain.toml"},
