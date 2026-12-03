@@ -1100,8 +1100,7 @@ pub async fn restore_queued_work(state: &AppState) -> anyhow::Result<()> {
     }
     drop(admission);
     for task in tasks {
-        let state = state.clone();
-        tokio::spawn(async move { run_queued_task(&state, task).await });
+        schedule_queued_task(state.clone(), task);
     }
     Ok(())
 }
@@ -1259,6 +1258,19 @@ async fn run_task_round(
     state.broadcast_global(ServerEvent::TasksChanged);
     let _ = settle.send(());
     let _ = tailer.await;
+    // An update timeout may reopen admission just before this round records
+    // Pending. Recheck after persisting the round, not just at the drain scan.
+    if state.store.get_task(task).await.is_ok_and(|(row, _)| row.status == TaskStatus::Pending)
+        && *state.pool.maintenance.admission().await == Phase::Open
+    {
+        schedule_queued_task(state.clone(), task);
+    }
+}
+
+// Box the dispatch boundary: run_queued_task can itself pause and schedule
+// another round. The task lock and durable status prevent double execution.
+fn schedule_queued_task(state: AppState, task: TaskId) {
+    tokio::spawn(Box::pin(async move { run_queued_task(&state, task).await }));
 }
 
 async fn resume_task(state: &AppState, request: (TaskId, &str), task: TaskId) -> anyhow::Result<TaskId> {

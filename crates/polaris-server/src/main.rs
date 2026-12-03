@@ -204,7 +204,7 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
         )
         .await?,
     );
-    let (memory_stop, memory_rx) = watch::channel(false);
+    let (mut memory_stop, memory_rx) = watch::channel(false);
     let mut memory_job = memory.start_until(memory_rx);
     let notify_memory = memory.clone();
     let state = AppState {
@@ -312,8 +312,36 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
                     info!(binary = %binary.display(), "draining for server update");
                     let memory_stop_at = Instant::now();
                     memory_stop.send_replace(true);
-                    gate.wait_for_update(&mut memory_job, admitted_at, memory_stop_at)
-                        .await;
+                    let drained = gate.wait_for_update(
+                        &mut memory_job, admitted_at, memory_stop_at, Duration::from_secs(60),
+                    ).await;
+                    if !drained.ready() {
+                        // Keep the old stop signal asserted. A maintenance iteration may
+                        // still own durable writes. Chain the replacement loop AFTER that
+                        // worker joins rather than running two maintenance workers.
+                        let (next_stop, next_rx) = watch::channel(false);
+                        memory_stop = next_stop;
+                        if drained.memory_joined {
+                            memory_job = memory.start_until(next_rx);
+                        } else {
+                            let service = memory.clone();
+                            let previous = memory_job;
+                            memory_job = tokio::spawn(async move {
+                                let _ = previous.await;
+                                if !*next_rx.borrow() {
+                                    let _ = service.start_until(next_rx).await;
+                                }
+                            });
+                        }
+                        let mut admission = gate.admission().await;
+                        gate.set_draining(&mut admission, false);
+                        let _ = state.global_tx.send(polaris_protocol::ServerEvent::UpdateStatus { updating: false });
+                        drop(admission);
+                        if let Err(error) = restore_queued_work(&state).await {
+                            tracing::error!(%error, "could not restore work after update timeout");
+                        }
+                        continue;
+                    }
                     let spawn_started = Instant::now();
                     let mut admission = gate.admission().await;
                     match canonical_executable(&binary).and_then(|path| {

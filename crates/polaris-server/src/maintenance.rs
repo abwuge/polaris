@@ -18,6 +18,18 @@ pub enum Phase {
     Closing,
 }
 
+/// Whether the old service reached a safe replacement boundary.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DrainOutcome {
+    pub work_drained: bool,
+    pub memory_joined: bool,
+}
+impl DrainOutcome {
+    pub fn ready(&self) -> bool {
+        self.work_drained && self.memory_joined
+    }
+}
+
 pub struct Maintenance {
     phase: Mutex<Phase>,
     active: Arc<watch::Sender<usize>>,
@@ -71,11 +83,14 @@ impl Maintenance {
         memory_job: &mut JoinHandle<()>,
         admitted_at: Instant,
         memory_stop_at: Instant,
-    ) {
+        max_wait: Duration,
+    ) -> DrainOutcome {
         let mut idle = std::pin::pin!(self.idle());
         let period = Duration::from_secs(5);
         let mut progress = interval_at(tokio::time::Instant::now() + period, period);
         progress.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let deadline = tokio::time::sleep(max_wait.saturating_sub(admitted_at.elapsed()));
+        tokio::pin!(deadline);
         let mut waiting_for_work = true;
         let mut waiting_for_memory = true;
         tracing::info!(
@@ -99,6 +114,11 @@ impl Maintenance {
                         Err(error) => tracing::warn!(%error, wait_ms, "memory maintenance task ended unexpectedly"),
                     }
                 }
+                _ = &mut deadline => {
+                    tracing::warn!(active = *self.active.borrow(), waiting_for_work, waiting_for_memory,
+                        "update drain deadline reached; keeping the old service");
+                    break;
+                }
                 _ = progress.tick() => {
                     tracing::info!(
                         active = *self.active.borrow(),
@@ -109,6 +129,7 @@ impl Maintenance {
                 }
             }
         }
+        DrainOutcome { work_drained: !waiting_for_work, memory_joined: !waiting_for_memory }
     }
 
     pub fn closing(&self) -> watch::Receiver<bool> {
@@ -158,7 +179,7 @@ mod tests {
             let mut memory = tokio::spawn(async move { held_memory.await.unwrap() });
             let memory_done = memory.abort_handle();
             let now = Instant::now();
-            let mut update = std::pin::pin!(gate.wait_for_update(&mut memory, now, now));
+            let mut update = std::pin::pin!(gate.wait_for_update(&mut memory, now, now, Duration::from_secs(30)));
             assert_pending(update.as_mut()).await;
 
             if memory_first {
@@ -178,11 +199,49 @@ mod tests {
                 release_memory.send(()).unwrap();
             }
 
-            tokio::time::timeout(Duration::from_secs(2), update)
+            assert!(tokio::time::timeout(Duration::from_secs(2), update)
                 .await
-                .unwrap();
+                .unwrap().ready());
             assert_eq!(*gate.admission().await, Phase::Draining);
             assert!(!*gate.closing().borrow());
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_deadline_preserves_running_work_and_unjoined_memory() {
+        for memory_first in [false, true] {
+            let gate = Maintenance::default();
+            let mut admission = gate.admission().await;
+            let activity = gate.activity();
+            gate.set_draining(&mut admission, true);
+            drop(admission);
+            let (release, held) = tokio::sync::oneshot::channel();
+            let mut memory = tokio::spawn(async move { held.await.unwrap() });
+            let mut release = Some(release);
+            let mut activity = Some(activity);
+            if memory_first {
+                release.take().unwrap().send(()).unwrap();
+                while !memory.is_finished() { tokio::task::yield_now().await; }
+            } else {
+                drop(activity.take());
+            }
+            let now = Instant::now();
+            let result = gate.wait_for_update(&mut memory, now, now, Duration::from_millis(30)).await;
+            assert!(!result.ready());
+            assert_eq!(result.memory_joined, memory_first);
+            assert_eq!(result.work_drained, !memory_first);
+            assert!(!*gate.closing().borrow());
+            let mut admission = gate.admission().await;
+            gate.set_draining(&mut admission, false);
+            assert_eq!(*admission, Phase::Open);
+            assert!(!gate.update_signal().load(Ordering::SeqCst));
+            drop(admission);
+            if let Some(release) = release {
+                release.send(()).unwrap();
+                memory.await.unwrap();
+            }
+            drop(activity);
+            gate.idle().await;
         }
     }
 
