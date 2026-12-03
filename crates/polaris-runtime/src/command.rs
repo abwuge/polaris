@@ -157,22 +157,27 @@ mod tests {
     #[tokio::test]
     async fn shell_preserves_quoted_arguments_and_operators() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("out.txt");
-        std::fs::write(&file, "edited after failure").unwrap();
+        let file = dir.path().join("out file.txt");
+        let expected = "edited after failure";
+        std::fs::write(dir.path().join("expected file.txt"), expected).unwrap();
+        // Compare the complete bytes, not lines: a file need not end in CRLF.
         let check = if cfg!(windows) {
-            r#"findstr /x /c:"edited after failure" out.txt >nul && echo matched>marker.txt"#
+            r#"fc /b "out file.txt" "expected file.txt" >nul && echo matched>marker.txt"#
         } else {
-            r#"test "$(cat out.txt)" = 'edited after failure' && printf matched >marker.txt"#
+            r#"cmp -s 'out file.txt' 'expected file.txt' && printf matched >marker.txt"#
         };
-        let output = run(dir.path(), check).await.unwrap();
-        assert_eq!(output.exit_code, 0, "{}\n{}", output.stdout, output.stderr);
         let marker = dir.path().join("marker.txt");
-        assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "matched");
-        std::fs::remove_file(&marker).unwrap();
-        std::fs::write(&file, "different contents").unwrap();
-        let output = run(dir.path(), check).await.unwrap();
-        assert_ne!(output.exit_code, 0);
-        assert!(!marker.exists());
+        for content in [expected, "edited after failure\n", "different contents", "Edited after failure"] {
+            std::fs::write(&file, content).unwrap();
+            let output = run(dir.path(), check).await.unwrap();
+            assert_eq!(output.exit_code == 0, content == expected, "{content:?}: {}\n{}", output.stdout, output.stderr);
+            if content == expected {
+                assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "matched");
+                std::fs::remove_file(&marker).unwrap();
+            } else {
+                assert!(!marker.exists());
+            }
+        }
     }
 
     #[tokio::test]

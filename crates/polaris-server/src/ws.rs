@@ -2482,10 +2482,13 @@ mod memory_protocol_tests {
             token: "test-token".into(), client_id: Uuid::new_v4(),
             client_kind: polaris_protocol::ClientKind::Web, protocol_version: PROTOCOL_VERSION.into(),
         }).await, ServerEvent::HelloAccepted { .. }));
+        // The file is deliberately written without a trailing newline. FINDSTR /X
+        // can reject such a line on Windows, so compare the full bytes instead.
+        std::fs::write(workspace.join("expected file.txt"), "edited after failure").unwrap();
         let check = if cfg!(windows) {
-            "findstr /x /c:\"edited after failure\" out.txt >nul"
+            r#"fc /b out.txt "expected file.txt" >nul"#
         } else {
-            "test \"$(cat out.txt)\" = 'edited after failure'"
+            "cmp -s out.txt 'expected file.txt'"
         };
         let task_id = start_checked_fixture(
             &state, "Write the file and finish".into(),
