@@ -40,9 +40,16 @@ impl RunContext {
         checkpoint: Option<(Executor, ExecutionRound)>,
     ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
+            let role = self.runner.active_roles.register(&node);
             node.status = AgentStatus::Running;
             self.save_node(&node).await?;
-            let result = self.node_inner(&mut node, workspace, checkpoint).await;
+            let result = self.node_inner(&mut node, workspace, checkpoint, &role.stop).await;
+            let cancelled = {
+                let mut roles = role.roles.0.lock().unwrap();
+                roles.remove(&node.id);
+                role.stop.is_cancelled()
+            };
+            let result = if cancelled { Err(OrchestratorError::Cancelled) } else { result };
             match &result {
                 Ok(summary) => {
                     node.status = AgentStatus::Succeeded;
@@ -65,8 +72,9 @@ impl RunContext {
         node: &mut AgentNode,
         workspace: PathBuf,
         checkpoint: Option<(Executor, ExecutionRound)>,
+        stop: &CancellationToken,
     ) -> Result<String> {
-        let binding = self.node_binding(node).await?;
+        let binding = self.wait(Some(stop), self.node_binding(node)).await?;
         let followup = self
             .root_followup
             .as_ref()
@@ -108,7 +116,7 @@ impl RunContext {
             if node.role != AgentRole::Executor {
                 executor = executor
                     .as_controller()
-                    .with_delegation_models(self.delegation_models().await?);
+                    .with_delegation_models(self.wait(Some(stop), self.delegation_models()).await?);
             }
             executor.with_conversations()
         };
@@ -142,7 +150,9 @@ impl RunContext {
         let result = async {
             loop {
                 self.check_budget().await?;
-                self.process_chat().await?;
+                if node.id == self.root {
+                    self.process_chat().await?;
+                }
                 let (completion, user_seq) = if let Some((summary, user_seq)) = proposal.take() {
                     (Some(summary), user_seq)
                 } else {
@@ -170,19 +180,19 @@ impl RunContext {
                         }
                         None => None,
                     };
-                    let decision = self.wait(async {
+                    let decision = self.wait(Some(stop), async {
                         Ok(executor.decide_step(reflection.as_ref()).await)
                     }).await;
                     let result = match decision {
                         Ok(Ok((step, changes))) => {
-                            if self.runner.cancel.load(Ordering::SeqCst) {
+                            if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
                                 self.charge(executor.take_usage(), 0).await?;
                                 return Err(OrchestratorError::Cancelled);
                             }
                             let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. });
                             let action = executor.execute_step(step, changes, Some(&conversations));
                             if interruptible {
-                                match self.wait(async { Ok(action.await) }).await {
+                                match self.wait(Some(stop), async { Ok(action.await) }).await {
                                     Ok(result) => result,
                                     Err(error) => {
                                         self.charge(executor.take_usage(), 0).await?;
@@ -379,6 +389,7 @@ impl RunContext {
                                 &quality,
                                 &binding.model,
                                 "运行验收命令并检查实际变更",
+                                Some(stop),
                                 qa.evaluate_with_checks(
                                     self.task,
                                     &workspace,
@@ -408,8 +419,10 @@ impl RunContext {
                     }
                     if outcome.as_ref().is_none_or(|outcome| outcome.passed) {
                         proposal = Some((summary.clone(), user_seq));
-                        self.process_chat().await?;
-                        if self.runner.cancel.load(Ordering::SeqCst) {
+                        if node.id == self.root {
+                            self.process_chat().await?;
+                        }
+                        if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
                             return Err(OrchestratorError::Cancelled);
                         }
                         proposal = None;
@@ -596,6 +609,7 @@ impl RunContext {
             parent,
             &model,
             "回复等待期间的用户消息",
+            None,
             async {
                 let result = executor.reply_during_delegation(context).await;
                 crate::chat::finish_chat_response(
@@ -605,6 +619,7 @@ impl RunContext {
                     &active,
                     true,
                     result,
+                    |id| self.runner.active_roles.stop(id, Some(parent.id)),
                 )
                 .await
             },
@@ -618,10 +633,14 @@ impl RunContext {
         workspace: &std::path::Path,
         tasks: Vec<DelegatedTask>,
     ) -> Result<String> {
+        let stop = self.runner.active_roles.token(parent.id).expect("delegating role is active");
         let source = Snapshot::capture_async(workspace.to_owned()).await?;
         let mut children = FuturesUnordered::new();
         let mut observations = Vec::new();
         for task in tasks {
+            if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
+                break;
+            }
             let model_binding = match task.model {
                 Some(model) => match self.delegated_binding(task.role.into(), &model).await? {
                     Some(binding) => Some(binding),
@@ -674,7 +693,7 @@ impl RunContext {
         }
         for (mut node, mut checkout, result) in finished {
             let result = match result {
-                Ok(summary) if !self.runner.cancel.load(Ordering::SeqCst) => {
+                Ok(summary) if !stop.is_cancelled() && !self.runner.cancel.load(Ordering::SeqCst) => {
                     match checkout.integrate_async(workspace.to_owned()).await {
                         Ok(()) => format!("{summary}\n子任务已合并"),
                         Err(error) => {
@@ -696,6 +715,9 @@ impl RunContext {
             observations.push(format!("{} [{}]: {}", node.title, node.id, node.result));
         }
         self.check_budget().await?;
+        if stop.is_cancelled() {
+            return Err(OrchestratorError::Cancelled);
+        }
         Ok(observations.join("\n"))
     }
 }

@@ -787,6 +787,18 @@ fn guidance_messages(
 pub(crate) struct ChatReply {
     reply: String,
     handoffs: Vec<Handoff>,
+    #[serde(default)]
+    stop_children: Vec<AgentId>,
+}
+
+impl ChatReply {
+    fn apply_stops(&mut self, mut stop: impl FnMut(AgentId) -> bool) {
+        let mut seen = std::collections::HashSet::new();
+        for id in self.stop_children.drain(..).filter(|id| seen.insert(*id)) {
+            let status = if stop(id) { "已请求停止" } else { "无法停止" };
+            self.reply.push_str(&format!("\n{status}子角色 {id}。"));
+        }
+    }
 }
 #[derive(Deserialize)]
 struct Handoff {
@@ -891,6 +903,7 @@ pub async fn respond_pending(
         &nodes,
         state.status == TaskStatus::Running,
         result,
+        |_| false,
     )
     .await
 }
@@ -902,12 +915,13 @@ pub(crate) async fn finish_chat_response(
     nodes: &[AgentNode],
     running: bool,
     result: crate::roles::RoleResult<ChatReply>,
+    stop: impl FnMut(AgentId) -> bool,
 ) -> crate::roles::RoleResult<bool> {
     let task = message.task_id;
     let role = node.id;
     let usage;
     let outcome: std::result::Result<(), String> = match result {
-        Ok((reply, tokens)) => {
+        Ok((mut reply, tokens)) => {
             usage = tokens;
             if reply.reply.trim().is_empty()
                 || reply.handoffs.iter().any(|h| {
@@ -926,6 +940,7 @@ pub(crate) async fn finish_chat_response(
             {
                 Err("角色回复或转交对象无效".into())
             } else {
+                reply.apply_stops(stop);
                 store
                     .complete_chat_delivery(task, role, message.id, reply, running)
                     .await

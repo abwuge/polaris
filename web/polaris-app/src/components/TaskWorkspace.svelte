@@ -23,6 +23,7 @@
   let panel = $state<"team" | "activity" | null>(null);
   let retrying = $state(false);
   let retryError = $state("");
+  let stopRequestedFor = $state<AgentId | null>(null);
 
   const assistant = $derived(
     session.agents.find((agent) => agent.role === "assistant" && agent.parent_id === null),
@@ -46,6 +47,29 @@
       ? (activeChannel.slice(5) as AgentId)
       : null,
   );
+
+  const selectedChild = $derived(session.agents.find((node) =>
+    node.id === selectedAgent && node.parent_id !== null &&
+    (node.status === "running" || node.status === "waiting")
+  ));
+
+  $effect(() => {
+    if (stopRequestedFor && !session.agents.some((node) =>
+      node.id === stopRequestedFor && (node.status === "running" || node.status === "waiting")
+    )) stopRequestedFor = null;
+  });
+
+  async function stopSelectedChild(): Promise<void> {
+    const taskId = session.selected;
+    const agentId = selectedChild?.id;
+    if (!taskId || !agentId || stopRequestedFor === agentId) return;
+    stopRequestedFor = agentId;
+    const requested = await session.perform(
+      () => session.request({ type: "stop_agent", task_id: taskId, agent_id: agentId }),
+      "已请求停止子角色",
+    );
+    if (!requested && stopRequestedFor === agentId) stopRequestedFor = null;
+  }
 
   $effect(() => {
     if (
@@ -184,6 +208,13 @@
           ontoggle={(enabled) => session.setTaskMemory(session.selected!, enabled)} />
       {/if}
 
+      {#if session.status === "running" && selectedChild}
+        <button type="button" class="danger sm" disabled={!session.connected || stopRequestedFor === selectedChild.id}
+          onclick={stopSelectedChild}>
+          <Square size={12} />
+          <span>{stopRequestedFor === selectedChild.id ? "正在停止…" : "停止子角色"}</span>
+        </button>
+      {/if}
       {#if session.status === "running"}
         <button
           type="button"

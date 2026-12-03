@@ -43,7 +43,7 @@
   );
 
   const isRunning = $derived(
-    node.status === "running" || signal?.status === "running",
+    node.status === "running" || (node.status === "waiting" && signal?.status === "running"),
   );
 </script>
 

@@ -10,6 +10,7 @@ use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use polaris_core::*;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex, OnceCell};
+use tokio_util::sync::CancellationToken;
 
 use crate::executor::{DelegatedTask, Executor};
 
@@ -76,6 +77,7 @@ pub struct Orchestrator {
     store: Arc<Store>,
     config: OrchestratorConfig,
     cancel: Arc<AtomicBool>,
+    active_roles: Arc<ActiveRoles>,
     memory: Option<Arc<crate::memory::MemoryService>>,
     model_selection: Option<Arc<DeferredModels>>,
     execution_sessions: Arc<ExecutionSessions>,
@@ -164,13 +166,64 @@ struct DeferredModels {
 #[derive(Clone, Default)]
 pub struct CancelHandle {
     flag: Arc<AtomicBool>,
+    active_roles: Arc<ActiveRoles>,
 }
+#[derive(Default)]
+struct ActiveRoles(std::sync::Mutex<HashMap<AgentId, ActiveRole>>);
+
+struct ActiveRole {
+    parent: Option<AgentId>,
+    stop: CancellationToken,
+}
+
+impl ActiveRoles {
+    fn register(self: &Arc<Self>, node: &AgentNode) -> RoleRun {
+        let mut roles = self.0.lock().unwrap();
+        let stop = node.parent_id
+            .and_then(|parent| roles.get(&parent))
+            .map_or_else(CancellationToken::new, |parent| parent.stop.child_token());
+        roles.insert(node.id, ActiveRole { parent: node.parent_id, stop: stop.clone() });
+        RoleRun { roles: self.clone(), id: node.id, stop }
+    }
+
+    fn token(&self, id: AgentId) -> Option<CancellationToken> {
+        self.0.lock().unwrap().get(&id).map(|role| role.stop.clone())
+    }
+
+    fn stop(&self, id: AgentId, requester: Option<AgentId>) -> bool {
+        let roles = self.0.lock().unwrap();
+        let Some(role) = roles.get(&id) else { return false };
+        if role.parent.is_none() || requester.is_some_and(|parent| role.parent != Some(parent))
+            || role.stop.is_cancelled()
+        {
+            return false;
+        }
+        role.stop.cancel();
+        true
+    }
+}
+
+struct RoleRun {
+    roles: Arc<ActiveRoles>,
+    id: AgentId,
+    stop: CancellationToken,
+}
+
+impl Drop for RoleRun {
+    fn drop(&mut self) {
+        self.roles.0.lock().unwrap().remove(&self.id);
+    }
+}
+
 impl CancelHandle {
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
     }
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)
+    }
+    pub fn stop_agent(&self, agent: AgentId) -> bool {
+        !self.is_cancelled() && self.active_roles.stop(agent, None)
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,6 +238,7 @@ impl Orchestrator {
             store,
             config,
             cancel: Arc::new(AtomicBool::new(false)),
+            active_roles: Arc::default(),
             memory: None,
             model_selection: None,
             execution_sessions: Arc::new(ExecutionSessions::default()),
@@ -224,6 +278,7 @@ impl Orchestrator {
     pub fn cancel_handle(&self) -> CancelHandle {
         CancelHandle {
             flag: self.cancel.clone(),
+            active_roles: self.active_roles.clone(),
         }
     }
     fn binding(&self, role: AgentRole) -> &RoleClient {
@@ -498,7 +553,7 @@ impl RunContext {
         let workspace = self.runner.config.workspace.to_string_lossy();
         let use_memory = self.memory_enabled().await;
         let selected = self
-            .wait(async {
+            .wait(None, async {
                 selection
                     .models
                     .choose(
@@ -519,7 +574,7 @@ impl RunContext {
         let default_plan = ModelPlan::new(&selection.settings, &selection.primary);
         let default = default_plan.role(role);
         let (mut assignment, binding) = self
-            .wait(async {
+            .wait(None, async {
                 if wanted != default {
                     if let Ok(binding) = selection.models.binding(wanted).await {
                         return Ok((wanted.clone(), binding));
@@ -547,7 +602,7 @@ impl RunContext {
     async fn delegation_models(&self) -> Result<&DelegationModels> {
         self.delegation_models
             .get_or_try_init(|| {
-                self.wait(async {
+                self.wait(None, async {
                     match &self.runner.model_selection {
                         Some(selection) => selection
                             .models
@@ -589,7 +644,7 @@ impl RunContext {
             .model_selection
             .as_ref()
             .ok_or_else(|| RoleError::new("模型连接不可用"))?;
-        self.wait(async {
+        self.wait(None, async {
             selection
                 .models
                 .binding(binding)
@@ -680,7 +735,11 @@ impl RunContext {
         .await?;
         Ok(())
     }
-    async fn wait<T, F: Future<Output = Result<T>>>(&self, future: F) -> Result<T> {
+    async fn wait<T, F: Future<Output = Result<T>>>(
+        &self,
+        stop: Option<&CancellationToken>,
+        future: F,
+    ) -> Result<T> {
         let cancelled = async {
             loop {
                 if let Err(error) = self.check_budget().await {
@@ -689,13 +748,26 @@ impl RunContext {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        tokio::select! { biased; result = future => result, error = cancelled => Err(error) }
+        let role_stopped = async {
+            match stop {
+                Some(stop) => stop.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = role_stopped => Err(OrchestratorError::Cancelled),
+            result = future => result,
+            error = cancelled => Err(error),
+        }
     }
+
     async fn call<T: Serialize, F: Future<Output = RoleResult<T>>>(
         &self,
         node: &AgentNode,
         model: &ModelId,
         work: &str,
+        stop: Option<&CancellationToken>,
         future: F,
     ) -> Result<T> {
         self.check_budget().await?;
@@ -707,9 +779,8 @@ impl RunContext {
             TokenUsage::default(),
         )
         .await?;
-        let result = self
-            .wait(async { future.await.map_err(OrchestratorError::Role) })
-            .await;
+        let result = async { future.await.map_err(OrchestratorError::Role) };
+        let result = self.wait(stop, result).await;
         let tokens = match &result {
             Ok((_, t)) => *t,
             Err(OrchestratorError::Role(e)) => e.usage,
@@ -784,6 +855,7 @@ impl RunContext {
                     &node,
                     &binding.model,
                     "处理用户消息",
+                    None,
                     crate::chat::respond_pending(
                         &self.runner.store,
                         self.task,

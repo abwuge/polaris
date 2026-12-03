@@ -9,6 +9,7 @@ description = "Polaris runtime: model execution, task orchestration and memory"
 [dependencies]
 polaris-core = { path = "../polaris-core" }
 tokio.workspace = true
+tokio-util = "0.7"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

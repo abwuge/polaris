@@ -715,7 +715,7 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
     let root = Script::new(vec![
         delegate(vec![subtask(
             "subsystem",
-            "tech_director",
+            "technical",
             "implement subsystem",
             &check_file("result.txt"),
         )]),
@@ -1067,6 +1067,83 @@ async fn cancelling_parent_cancels_active_descendants_without_touching_git() {
         .all(|n| n.status == AgentStatus::Cancelled));
     assert!(!work.path().join(".git").exists());
 }
+#[tokio::test]
+async fn stopping_one_child_preserves_its_edits_without_merging_or_stopping_siblings() {
+    for through_chat in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let root = Script::new(vec![
+            delegate(vec![
+                subtask("stopped", "executor", "write stopped.txt", SUCCESS_COMMAND),
+                subtask("sibling", "technical", "write sibling.txt", SUCCESS_COMMAND),
+            ]),
+            done(),
+        ]);
+        let writers = |file| Arc::new(RepairingWorker {
+            script: Script::new(vec![edit(file, "saved"), done(), done()]),
+            entered: Notify::new(),
+            resume: Notify::new(),
+        });
+        let worker = writers("stopped.txt");
+        let sibling = writers("sibling.txt");
+        let (runner, store) = setup(
+            &work, &db, root.clone(), worker.clone(), sibling.clone(), Arc::new(Quality),
+        ).await;
+        let task = runner.prepare("Stop one child".into(), DefinitionOfDone {
+            criteria: Vec::new(),
+            checks: Vec::new(),
+        }).await.unwrap();
+        let assistant = store.agents(task).await.unwrap()[0].id;
+        let cancel = runner.cancel_handle();
+        let run = tokio::spawn(async move { runner.run_prepared(task).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            worker.entered.notified().await;
+            sibling.entered.notified().await;
+        }).await.unwrap();
+        let child = store.agents(task).await.unwrap().into_iter()
+            .find(|node| node.title == "stopped").unwrap().id;
+        assert!(!cancel.stop_agent(assistant));
+        if through_chat {
+            root.actions.lock().unwrap().push_front(json!({
+                "reply": "Stopping the requested worker.",
+                "handoffs": [],
+                "stop_children": [child],
+            }));
+            store.send_user_message(task, uuid::Uuid::new_v4(), "Stop the first worker.".into(),
+                vec![assistant], false, None).await.unwrap();
+        } else {
+            assert!(cancel.stop_agent(child));
+            assert!(!cancel.stop_agent(child));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.agent(task, child).await.unwrap().status != AgentStatus::Cancelled {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(!run.is_finished());
+        if through_chat {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !store.chat_messages(task).await.unwrap().iter()
+                    .any(|message| message.content.contains("已请求停止子角色"))
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+        }
+        sibling.resume.notify_one();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), run).await.unwrap()
+            .unwrap().unwrap().status, TaskStatus::Succeeded);
+        assert!(!work.path().join("stopped.txt").exists());
+        assert_eq!(std::fs::read_to_string(work.path().join("sibling.txt")).unwrap(), "saved");
+
+        let result = store.agent(task, child).await.unwrap().result;
+        let recovery = std::path::Path::new(result.split_once("工作副本：").unwrap().1.trim());
+        assert_eq!(std::fs::read_to_string(recovery.join("stopped.txt")).unwrap(), "saved");
+        std::fs::remove_dir_all(recovery).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn workers_cannot_create_children() {
     let work = tempfile::tempdir().unwrap();

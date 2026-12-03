@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.28";
+pub const PROTOCOL_VERSION: &str = "0.29";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +57,10 @@ pub enum Command {
     },
     StopTask {
         task_id: TaskId,
+    },
+    StopAgent {
+        task_id: TaskId,
+        agent_id: polaris_core::AgentId,
     },
     DeleteTask {
         task_id: TaskId,
@@ -417,6 +421,27 @@ mod tests {
             Command::Ping => {}
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn stop_agent_wire_shape() {
+        let task_id = TaskId(Uuid::from_u128(1));
+        let agent_id = polaris_core::AgentId(Uuid::from_u128(2));
+        let expected = serde_json::json!({
+            "type": "stop_agent",
+            "task_id": "00000000-0000-0000-0000-000000000001",
+            "agent_id": "00000000-0000-0000-0000-000000000002",
+        });
+        assert_eq!(
+            serde_json::to_value(Command::StopAgent { task_id, agent_id }).unwrap(),
+            expected
+        );
+        let decoded: Command = serde_json::from_value(expected).unwrap();
+        assert!(matches!(
+            decoded,
+            Command::StopAgent { task_id: task, agent_id: agent }
+                if task == task_id && agent == agent_id
+        ));
     }
 
     #[test]

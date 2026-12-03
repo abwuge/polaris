@@ -603,6 +603,18 @@ pub async fn handle_text_connection(
                 }
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
+            Command::StopAgent { task_id, agent_id } => {
+                let requested = if let Some(channel) = state.pool.get(task_id).await {
+                    channel.cancel.as_ref().is_some_and(|c| c.stop_agent(agent_id))
+                } else {
+                    false
+                };
+                if requested {
+                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                } else {
+                    send_err(&out_tx, correlation, "无法请求停止此成员，请查看任务和成员的当前状态");
+                }
+            }
             Command::DeleteTask { task_id } => {
                 let result = async {
                     let lock = state.pool.chat_lock(task_id).await;
@@ -1847,6 +1859,17 @@ mod memory_protocol_tests {
         let stalled_assistant = timeout(deadline, observed.recv()).await.unwrap().unwrap();
         assert_eq!(stalled_assistant.prompt_cache_key, first_assistant.prompt_cache_key);
         assert_eq!(std::fs::read_to_string(workspace.join("out.txt")).unwrap().trim(), "x");
+
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                2,
+                Command::StopAgent { task_id, agent_id: AgentId(Uuid::new_v4()) },
+            )
+            .await,
+            ServerEvent::Err { correlation: 2, message } if message.contains("查看任务和成员的当前状态")
+        ));
 
         for (stop, snapshot, resume) in [(3, 4, 5), (6, 7, 8)] {
             assert!(matches!(roundtrip(&tx, &mut rx, stop, Command::StopTask { task_id }).await,
