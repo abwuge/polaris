@@ -148,6 +148,9 @@ struct ActiveRoles(std::sync::Mutex<HashMap<AgentId, ActiveRole>>);
 struct ActiveRole {
     parent: Option<AgentId>,
     stop: CancellationToken,
+    status: AgentStatus,
+    last_activity: tokio::time::Instant,
+    stall_reported: bool,
 }
 
 impl ActiveRoles {
@@ -156,8 +159,38 @@ impl ActiveRoles {
         let stop = node.parent_id
             .and_then(|parent| roles.get(&parent))
             .map_or_else(CancellationToken::new, |parent| parent.stop.child_token());
-        roles.insert(node.id, ActiveRole { parent: node.parent_id, stop: stop.clone() });
+        roles.insert(node.id, ActiveRole {
+            parent: node.parent_id, stop: stop.clone(), status: AgentStatus::Running,
+            last_activity: tokio::time::Instant::now(), stall_reported: false,
+        });
         RoleRun { roles: self.clone(), id: node.id, stop }
+    }
+
+    fn touch(&self, id: AgentId, status: Option<AgentStatus>) {
+        if let Some(role) = self.0.lock().unwrap().get_mut(&id) {
+            if let Some(status) = status { role.status = status; }
+            role.last_activity = tokio::time::Instant::now();
+            role.stall_reported = false;
+        }
+    }
+
+    /// A single notification per uninterrupted quiet period. Waiting
+    /// controllers own their own descendant supervision, so don't report them
+    /// merely because they are waiting on healthy children.
+    fn stalled_children(&self, parent: AgentId, now: tokio::time::Instant, limit: Duration) -> Vec<(AgentId, u64)> {
+        let mut roles = self.0.lock().unwrap();
+        let mut stalled = Vec::new();
+        for (&id, role) in roles.iter_mut() {
+            let quiet = now.saturating_duration_since(role.last_activity);
+            if role.parent == Some(parent) && role.status == AgentStatus::Running
+                && !role.stop.is_cancelled() && !role.stall_reported && quiet >= limit
+            {
+                role.stall_reported = true;
+                stalled.push((id, quiet.as_secs()));
+            }
+        }
+        stalled.sort_by_key(|(id, _)| id.0);
+        stalled
     }
 
     fn token(&self, id: AgentId) -> Option<CancellationToken> {
@@ -685,6 +718,7 @@ impl RunContext {
     }
     async fn save_node(&self, node: &AgentNode) -> Result<()> {
         self.runner.store.put_agent(node).await?;
+        self.runner.active_roles.touch(node.id, Some(node.status));
         self.emit(
             node.id,
             EventKind::AgentChanged { node: node.clone() },
@@ -701,6 +735,7 @@ impl RunContext {
         summary: String,
         tokens: TokenUsage,
     ) -> Result<()> {
+        self.runner.active_roles.touch(node.id, None);
         self.emit(
             node.id,
             EventKind::RoleActivity {

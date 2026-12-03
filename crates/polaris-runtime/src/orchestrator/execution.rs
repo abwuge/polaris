@@ -39,6 +39,7 @@ impl Drop for DelegationReservations<'_> {
 enum WaitingTrigger {
     User(ChatMessage),
     ChildFailed { id: AgentId, title: String, result: String },
+    ChildQuiet(Vec<(AgentId, u64)>),
 }
 
 fn check_tail(text: &str) -> String {
@@ -575,6 +576,8 @@ impl RunContext {
         let (notice_tx, mut notices) = tokio::sync::mpsc::unbounded_channel();
         let delegation = self.delegate(parent, workspace, tasks, Some(notice_tx));
         tokio::pin!(delegation);
+        let mut watchdog = tokio::time::interval(Duration::from_secs(15));
+        watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if self.runner.updating.load(Ordering::SeqCst) {
                 return delegation.await;
@@ -606,6 +609,12 @@ impl RunContext {
                 result = &mut delegation => return result,
                 message = pending => WaitingTrigger::User(message?),
                 Some(notice) = notices.recv() => notice,
+                _ = watchdog.tick() => {
+                    let quiet = self.runner.active_roles.stalled_children(
+                        parent.id, tokio::time::Instant::now(), Duration::from_secs(90));
+                    if quiet.is_empty() { continue; }
+                    WaitingTrigger::ChildQuiet(quiet)
+                }
             };
             let reply = self.work_during_delegation(parent, executor, &trigger, checks);
             tokio::pin!(reply);
@@ -627,6 +636,31 @@ impl RunContext {
     }
 
     async fn work_during_delegation(
+        self: &Arc<Self>,
+        parent: &AgentNode,
+        executor: &mut Executor,
+        trigger: &WaitingTrigger,
+        checks: &mut Vec<String>,
+    ) -> Result<()> {
+        match self.work_during_delegation_inner(parent, executor, trigger, checks).await {
+            Err(OrchestratorError::Role(error)) => {
+                let reason = crate::memory::scrub(&error.to_string());
+                self.role_event(parent, executor.model(), RoleStatus::Failed,
+                    reason.clone(), TokenUsage::default()).await?;
+                if let WaitingTrigger::User(message) = trigger {
+                    self.runner.store.finish_delivery(message.id, parent.id, Some(&reason)).await?;
+                }
+                executor.begin_waiting_request(serde_json::json!({
+                    "type":"waiting_request_failed","reason":reason,
+                    "instruction":"Continue the delegated work; verify any partial actions before repeating them."
+                }));
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    async fn work_during_delegation_inner(
         self: &Arc<Self>,
         parent: &AgentNode,
         executor: &mut Executor,
@@ -662,6 +696,12 @@ impl RunContext {
                 "children": statuses,
                 "instruction": "A direct child failed while siblings are still working. Inspect evidence, repair or reassign only if useful, and preserve independent work. Reply with the supervision decision when done. This event is not a new user request."
             }), "委派期间处理子任务失败"),
+            WaitingTrigger::ChildQuiet(quiet) => (serde_json::json!({
+                "type":"supervise_during_delegation",
+                "quiet_children":quiet.iter().map(|(id, seconds)| serde_json::json!({"id":id,"quiet_seconds":seconds})).collect::<Vec<_>>(),
+                "children":statuses,
+                "instruction":"These direct children have emitted no execution activity for at least 90 seconds. This is a warning, not proof of failure. Consider whether a useful action, handoff or stop is warranted; otherwise reply briefly and let work continue. No repeated model polling."
+            }), "委派期间检查静默子任务"),
         };
         executor.begin_waiting_request(context);
         let conversations = crate::conversations::ConversationAccess {
@@ -710,13 +750,17 @@ impl RunContext {
                             |id| self.runner.active_roles.stop(id, Some(parent.id)),
                         ).await?;
                     }
-                    WaitingTrigger::ChildFailed { .. } => {
+                    WaitingTrigger::ChildFailed { .. } | WaitingTrigger::ChildQuiet(_) => {
                         crate::chat::publish_supervision_reply(
                             &self.runner.store, parent, &active, reply,
                             |id| self.runner.active_roles.stop(id, Some(parent.id)),
                         ).await?;
                     }
                 }
+                executor.begin_waiting_request(serde_json::json!({
+                    "type":"waiting_request_handled",
+                    "instruction":"This addressed request or supervision event is handled. Resume the original delegation and continue the parent task when the batch completes."
+                }));
                 return Ok(());
             }
         }

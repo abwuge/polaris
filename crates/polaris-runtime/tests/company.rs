@@ -1684,3 +1684,44 @@ async fn concrete_external_blocker_pauses_instead_of_repeating_and_can_continue(
     assert_eq!(calls.len(),5);
     assert!(calls[2].messages.iter().any(|m|m.content.contains("External authorization")));
 }
+
+#[tokio::test]
+async fn silent_child_wakes_parent_once_without_periodic_model_polling() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        delegate(vec![subtask("slow child", "executor", "write output.txt", &check_file("output.txt"))]),
+        json!({"reply":"The child is quiet; let it finish the current request.","handoffs":[]}),
+        done(),
+    ]);
+    let worker = Arc::new(RepairingWorker {
+        script: Script::new(vec![edit("output.txt","done"),done()]),
+        entered: Notify::new(), resume: Notify::new(),
+    });
+    let (runner,store)=setup(&work,&db,root.clone(),worker.clone(),Script::new(vec![]),Arc::new(Quality)).await;
+    let task=runner.prepare("Write output.txt".into()).await.unwrap();
+    let run=tokio::spawn(async move { runner.run_prepared(task).await });
+    tokio::time::timeout(Duration::from_secs(5),worker.entered.notified()).await.unwrap();
+    // Advance only the watchdog clock, not the real execution budget.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(110)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5),async {
+        loop {
+            if store.chat_messages(task).await.unwrap().iter().any(|m|m.content.contains("The child is quiet")) {break;}
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("watchdog did not wake the parent");
+    assert_eq!(root.calls.lock().unwrap().len(),2);
+    assert!(!run.is_finished());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(120)).await;
+    tokio::time::resume();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(root.calls.lock().unwrap().len(),2,"same quiet period must not repeat");
+    worker.resume.notify_one();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap().status,TaskStatus::Succeeded);
+    let calls=root.calls.lock().unwrap();
+    assert_eq!(calls.len(),3);
+    assert!(calls[1].messages.iter().any(|m|m.content.contains("quiet_children")&&m.content.contains("quiet_seconds")));
+}
