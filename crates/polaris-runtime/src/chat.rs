@@ -628,7 +628,7 @@ impl Store {
         let seq: Option<i64> = sqlx::query_scalar(
             "SELECT MAX(m.seq) FROM chat_messages m JOIN chat_deliveries d ON d.message_id=m.id
              WHERE m.task_id=? AND d.role=? AND json_extract(m.body,'$.sender.type') IN ('user','conversation')"
-        ).bind(task.0.to_string()).bind(role.0.to_string()).fetch_one(&self.pool).await?;
+        ).bind(task.0.to_string()).bind(serde_json::to_string(&role)?).fetch_one(&self.pool).await?;
         Ok(seq.unwrap_or(0) as u64)
     }
 
@@ -1210,6 +1210,8 @@ mod tests {
         assert_eq!(incoming.recipients, vec![root.id]);
         assert!(incoming.private);
         assert!(store.pending_chat(target, worker).await.unwrap().is_none());
+        assert_eq!(store.latest_role_request(target, root.id).await.unwrap(), incoming.seq);
+        assert_eq!(store.latest_role_request(target, worker).await.unwrap(), 0);
         assert!(store
             .followup_context(target, root.id)
             .await
