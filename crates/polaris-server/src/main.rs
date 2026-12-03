@@ -98,8 +98,12 @@ struct UpdateEndpoint {
 struct UpdateControl {
     token: String,
     gate: Arc<Maintenance>,
-    requests: mpsc::UnboundedSender<PathBuf>,
-    memory_stop: watch::Sender<bool>,
+    requests: mpsc::UnboundedSender<PendingUpdate>,
+}
+
+struct PendingUpdate {
+    binary: PathBuf,
+    admitted_at: Instant,
 }
 
 fn main() -> Result<()> {
@@ -278,7 +282,6 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
             token: update.token,
             gate: gate.clone(),
             requests,
-            memory_stop: memory_stop.clone(),
         });
     let (control_stop, mut control_stopped) = watch::channel(false);
     let control_task = tokio::spawn(async move {
@@ -303,12 +306,13 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let update_shutdown = async {
-                while let Some(binary) = requested.recv().await {
+                while let Some(PendingUpdate { binary, admitted_at }) = requested.recv().await {
                     info!(binary = %binary.display(), "draining for server update");
-                    let (joined, ()) = tokio::join!(&mut memory_job, gate.idle());
-                    if let Err(error) = joined {
-                        tracing::warn!(%error, "memory maintenance task ended unexpectedly");
-                    }
+                    let memory_stop_at = Instant::now();
+                    memory_stop.send_replace(true);
+                    gate.wait_for_update(&mut memory_job, admitted_at, memory_stop_at)
+                        .await;
+                    let spawn_started = Instant::now();
                     let mut admission = gate.admission().await;
                     match canonical_executable(&binary).and_then(|path| {
                         anyhow::ensure!(
@@ -325,11 +329,21 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
                     }) {
                         Ok(child) => {
                             gate.seal(admission);
-                            info!(pid = child.id(), "replacement spawned; shutting down");
+                            info!(
+                                pid = child.id(),
+                                spawn_ms = spawn_started.elapsed().as_millis() as u64,
+                                elapsed_ms = admitted_at.elapsed().as_millis() as u64,
+                                "replacement spawned; shutting down"
+                            );
                             return;
                         }
                         Err(error) => {
-                            tracing::error!(%error, "server update failed; resuming service");
+                            tracing::error!(
+                                %error,
+                                spawn_ms = spawn_started.elapsed().as_millis() as u64,
+                                elapsed_ms = admitted_at.elapsed().as_millis() as u64,
+                                "server update failed; resuming service"
+                            );
                             memory_stop.send_replace(false);
                             memory_job = memory.start_until(memory_stop.subscribe());
                             *admission = Phase::Open;
@@ -410,11 +424,17 @@ async fn request_update(
         ));
     }
     *admission = Phase::Draining;
-    if control.requests.send(request.binary).is_err() {
+    if control
+        .requests
+        .send(PendingUpdate {
+            binary: request.binary,
+            admitted_at: Instant::now(),
+        })
+        .is_err()
+    {
         *admission = Phase::Open;
         return Err((StatusCode::SERVICE_UNAVAILABLE, "server is shutting down"));
     }
-    control.memory_stop.send_replace(true);
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -780,6 +800,33 @@ fn write_server_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn update_without_a_receiver_leaves_admission_open() -> Result<()> {
+        let (requests, receiver) = mpsc::unbounded_channel();
+        drop(receiver);
+        let gate = Arc::new(Maintenance::default());
+        let control = UpdateControl {
+            token: "test-token".into(),
+            gate: gate.clone(),
+            requests,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, "Bearer test-token".parse()?);
+        let result = request_update(
+            ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 12345))),
+            State(control),
+            headers,
+            Json(UpdateRequest {
+                binary: std::env::current_exe()?.canonicalize()?,
+            }),
+        )
+        .await;
+        assert!(matches!(result, Err((StatusCode::SERVICE_UNAVAILABLE, _))));
+        assert_eq!(*gate.admission().await, Phase::Open);
+        assert!(!*gate.closing().borrow());
+        Ok(())
+    }
 
     #[test]
     fn creates_and_reuses_device_token() -> Result<()> {

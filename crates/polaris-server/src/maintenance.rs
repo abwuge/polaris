@@ -1,8 +1,15 @@
 //! Admission and activity tracking for graceful server replacement.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use tokio::sync::{watch, Mutex, MutexGuard};
+use tokio::{
+    sync::{watch, Mutex, MutexGuard},
+    task::JoinHandle,
+    time::{interval_at, MissedTickBehavior},
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -45,6 +52,54 @@ impl Maintenance {
         let _ = active.wait_for(|count| *count == 0).await;
     }
 
+    /// Drain the two independent prerequisites. Only the runtime knows when
+    /// its current maintenance iteration (including a spawned dream) is safe
+    /// to leave, so this waits for the cooperative stop, not a task abort.
+    pub async fn wait_for_update(
+        &self,
+        memory_job: &mut JoinHandle<()>,
+        admitted_at: Instant,
+        memory_stop_at: Instant,
+    ) {
+        let mut idle = std::pin::pin!(self.idle());
+        let period = Duration::from_secs(5);
+        let mut progress = interval_at(tokio::time::Instant::now() + period, period);
+        progress.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut waiting_for_work = true;
+        let mut waiting_for_memory = true;
+        tracing::info!(
+            active = *self.active.borrow(),
+            "waiting for admitted work and memory maintenance to drain"
+        );
+        while waiting_for_work || waiting_for_memory {
+            tokio::select! {
+                _ = &mut idle, if waiting_for_work => {
+                    waiting_for_work = false;
+                    tracing::info!(
+                        wait_ms = admitted_at.elapsed().as_millis() as u64,
+                        "admitted work drained"
+                    );
+                }
+                result = &mut *memory_job, if waiting_for_memory => {
+                    waiting_for_memory = false;
+                    let wait_ms = memory_stop_at.elapsed().as_millis() as u64;
+                    match result {
+                        Ok(()) => tracing::info!(wait_ms, "memory maintenance stopped"),
+                        Err(error) => tracing::warn!(%error, wait_ms, "memory maintenance task ended unexpectedly"),
+                    }
+                }
+                _ = progress.tick() => {
+                    tracing::info!(
+                        active = *self.active.borrow(),
+                        admitted_wait_ms = waiting_for_work.then(|| admitted_at.elapsed().as_millis() as u64),
+                        memory_wait_ms = waiting_for_memory.then(|| memory_stop_at.elapsed().as_millis() as u64),
+                        "still draining for server update"
+                    );
+                }
+            }
+        }
+    }
+
     pub fn closing(&self) -> watch::Receiver<bool> {
         self.closing.subscribe()
     }
@@ -70,6 +125,55 @@ impl Drop for Activity {
 mod tests {
     use super::*;
     use std::{future::Future, task::Poll};
+
+    async fn assert_pending<F: Future>(mut future: std::pin::Pin<&mut F>) {
+        std::future::poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn update_waits_for_whichever_prerequisite_finishes_last() {
+        for memory_first in [false, true] {
+            let gate = Maintenance::default();
+            let mut admission = gate.admission().await;
+            let activity = gate.activity();
+            *admission = Phase::Draining;
+            drop(admission);
+
+            let (release_memory, held_memory) = tokio::sync::oneshot::channel();
+            let mut memory = tokio::spawn(async move { held_memory.await.unwrap() });
+            let memory_done = memory.abort_handle();
+            let now = Instant::now();
+            let mut update = std::pin::pin!(gate.wait_for_update(&mut memory, now, now));
+            assert_pending(update.as_mut()).await;
+
+            if memory_first {
+                release_memory.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !memory_done.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_pending(update.as_mut()).await;
+                drop(activity);
+            } else {
+                drop(activity);
+                assert_pending(update.as_mut()).await;
+                release_memory.send(()).unwrap();
+            }
+
+            tokio::time::timeout(Duration::from_secs(2), update)
+                .await
+                .unwrap();
+            assert_eq!(*gate.admission().await, Phase::Draining);
+            assert!(!*gate.closing().borrow());
+        }
+    }
 
     #[tokio::test]
     async fn waits_for_all_admitted_work_before_cutover() {
