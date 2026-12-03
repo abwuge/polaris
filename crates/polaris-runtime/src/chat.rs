@@ -540,11 +540,32 @@ impl Store {
         role: AgentId,
         summary: &str,
     ) -> Result<bool> {
+        self.finish_reviewed_chat(task, reviewed_user_seq, role, summary, None).await
+    }
+
+    /// An answer to a follow-up is not evidence that unfinished work passed.
+    pub(crate) async fn finish_reviewed_chat(
+        &self,
+        task: TaskId,
+        reviewed_user_seq: u64,
+        role: AgentId,
+        summary: &str,
+        prior_status: Option<TaskStatus>,
+    ) -> Result<bool> {
         let content = self.memory_scrub(summary).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let recipient = serde_json::to_string(&role)?;
+        let status = prior_status.unwrap_or(TaskStatus::Succeeded);
+        let status = serde_json::to_value(status)?.as_str().unwrap().to_owned();
+        let reply_to: Option<Uuid> = if prior_status.is_some() {
+            sqlx::query_scalar::<_, String>(
+                "SELECT m.id FROM chat_messages m JOIN chat_deliveries d ON d.message_id=m.id
+                 WHERE m.task_id=? AND d.role=? AND m.seq<=? ORDER BY m.seq DESC LIMIT 1"
+            ).bind(task.0.to_string()).bind(&recipient).bind(reviewed_user_seq as i64)
+                .fetch_optional(&mut *tx).await?.and_then(|id| Uuid::parse_str(&id).ok())
+        } else { None };
         let result = sqlx::query(
-            "UPDATE tasks SET status='succeeded',updated_at=?
+            "UPDATE tasks SET status=?,updated_at=?
              WHERE id=? AND status='running'
                AND NOT EXISTS(
                    SELECT 1 FROM chat_messages WHERE task_id=? AND seq>?
@@ -555,6 +576,7 @@ impl Store {
                    WHERE m.task_id=? AND d.status IN ('pending','processing') AND d.role!=?
                )",
         )
+        .bind(status)
         .bind(Utc::now().to_rfc3339())
         .bind(task.0.to_string())
         .bind(task.0.to_string())
@@ -586,9 +608,9 @@ impl Store {
                 timestamp: Utc::now(),
                 sender: ChatSender::Role(role),
                 recipients: vec![],
-                kind: ChatKind::Delivery,
+                kind: if prior_status.is_some() { ChatKind::Reply } else { ChatKind::Delivery },
                 content,
-                reply_to: None,
+                reply_to,
                 quote: None,
                 images: Vec::new(),
                 private: false,

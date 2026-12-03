@@ -28,6 +28,7 @@ impl RunContext {
     ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             let role = self.runner.active_roles.register(&node);
+            let previous_node = node.clone();
             node.status = AgentStatus::Running;
             self.save_node(&node).await?;
             let result = self.node_inner(&mut node, workspace, &role.stop).await;
@@ -38,6 +39,9 @@ impl RunContext {
             };
             let result = if cancelled { Err(OrchestratorError::Cancelled) } else { result };
             match &result {
+                Ok(_) if node.id == self.root && self.replied_only.load(Ordering::SeqCst) => {
+                    node = previous_node;
+                }
                 Ok(summary) => {
                     node.status = AgentStatus::Succeeded;
                     node.result = summary.clone();
@@ -316,6 +320,21 @@ impl RunContext {
                     (completion, user_seq)
                 };
                 if let Some(summary) = completion {
+                    if executor.last_step_is_reply() {
+                        if let Some(prior_status) = self.previous_status.filter(|_| is_root) {
+                            self.process_chat().await?;
+                            if self.runner.store.finish_reviewed_chat(
+                                self.task, user_seq, node.id, &summary, Some(prior_status),
+                            ).await? {
+                                self.replied_only.store(true, Ordering::SeqCst);
+                                return Ok(summary);
+                            }
+                            continue;
+                        }
+                        // A newly started task cannot be completed by a non-delivery reply.
+                        executor.inject_intervention("Use done only for actual completion; continue the assigned goal.".into());
+                        continue;
+                    }
                     proposal = Some((summary.clone(), user_seq));
                     let evidence = executor.workspace_evidence().await?;
                     let fingerprint = evidence.as_ref().map(|e| e.fingerprint);
@@ -628,7 +647,7 @@ impl RunContext {
                     ).await?;
                     return Ok(());
                 }
-                WaitingAction::Step(ExecutorStep::Done { summary }) => {
+                WaitingAction::Step(ExecutorStep::Done { summary } | ExecutorStep::Reply { summary }) => {
                     let active: Vec<_> = self.runner.store.agents(self.task).await?
                         .into_iter().filter(|node| node.parent_id == Some(parent.id) || Some(node.id) == parent.parent_id)
                         .collect();

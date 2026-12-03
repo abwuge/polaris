@@ -1206,7 +1206,7 @@ async fn task_runner(
 
 enum TaskRound {
     Prepared,
-    Followup,
+    Followup(TaskStatus),
     Retry,
     Continue,
 }
@@ -1235,7 +1235,7 @@ async fn run_task_round(
     );
     let result = match round {
         TaskRound::Prepared => orchestrator.run_prepared(task).await,
-        TaskRound::Followup => orchestrator.run_followup(task).await,
+        TaskRound::Followup(previous_status) => orchestrator.run_followup(task, previous_status).await,
         TaskRound::Retry => orchestrator.run_retry(task).await,
         TaskRound::Continue => orchestrator.run_continued(task).await,
     };
@@ -1351,7 +1351,7 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
                 .store
                 .set_task_status(task_id, TaskStatus::Running)
                 .await?;
-            run_task_round(state, task_id, runner, TaskRound::Followup).await;
+            run_task_round(state, task_id, runner, TaskRound::Followup(task.status)).await;
         }
         respond_closed_chat(state, task_id).await
     }

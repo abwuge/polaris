@@ -127,7 +127,7 @@ async fn assistant_followup_extends_the_previous_request() {
     store.send_user_message(task, uuid::Uuid::new_v4(), "Explain the next change".into(),
         vec![], false, None).await.unwrap();
     store.set_task_status(task, TaskStatus::Running).await.unwrap();
-    assert_eq!(runner.run_followup(task).await.unwrap().status, TaskStatus::Succeeded);
+    assert_eq!(runner.run_followup(task, TaskStatus::Succeeded).await.unwrap().status, TaskStatus::Succeeded);
 
     let calls = script.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
@@ -1491,4 +1491,56 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
         let calls=script.calls.lock().unwrap();
         assert!(calls.iter().any(|r| r.messages.iter().any(|m| m.content.contains(&id.to_string()))));
     }
+}
+
+#[tokio::test]
+async fn explaining_failed_task_does_not_mark_original_goal_as_delivered() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        done(), done(),
+        json!({"step":"reply","summary":"The required file is missing; the original task is still incomplete."}),
+        edit("required.txt", "done"),
+        done(),
+    ]);
+    let (runner, store) = setup(&work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), Arc::new(Quality)).await;
+    let task = prepare_checked_fixture(&runner, &store, "Create required.txt".into(), dod(&[&check_file("required.txt")])).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Failed);
+    let failed_root = store.agents(task).await.unwrap().into_iter().find(|n| n.parent_id.is_none() && n.role == AgentRole::Assistant).unwrap();
+    let question = store.send_user_message(task, uuid::Uuid::new_v4(), "Why did the task fail?".into(), vec![], false, None).await.unwrap();
+    store.set_task_status(task, TaskStatus::Running).await.unwrap();
+    let answer = runner.run_followup(task, TaskStatus::Failed).await.unwrap();
+    assert_eq!(answer.status, TaskStatus::Failed);
+    assert_eq!(store.get_task(task).await.unwrap().0.status, TaskStatus::Failed);
+    let current_root = store.agent(task, failed_root.id).await.unwrap();
+    assert_eq!(current_root.status, failed_root.status);
+    assert_eq!(current_root.result, failed_root.result);
+    let messages = store.chat_messages(task).await.unwrap();
+    assert!(messages.iter().any(|m| m.kind == ChatKind::Reply && m.reply_to == Some(question.id) && m.content.contains("still incomplete")));
+    assert!(!messages.iter().any(|m| m.kind == ChatKind::Delivery));
+    assert!(!work.path().join("required.txt").exists());
+
+    store.send_user_message(task, uuid::Uuid::new_v4(), "Now complete the original task.".into(), vec![], false, None).await.unwrap();
+    store.set_task_status(task, TaskStatus::Running).await.unwrap();
+    assert_eq!(runner.run_followup(task, TaskStatus::Failed).await.unwrap().status, TaskStatus::Succeeded);
+    assert_eq!(std::fs::read_to_string(work.path().join("required.txt")).unwrap(), "done");
+}
+
+#[tokio::test]
+async fn malformed_delegation_is_repaired_without_spawning_unintended_children() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        json!({"step":"delegate","tasks":{"role":"executor"},"intent":"invalid shape"}),
+        json!({"step":"delegate","tasks":[],"intent":"empty batch"}),
+        delegate(vec![subtask("valid child", "executor", "write result.txt", &check_file("result.txt"))]),
+        done(),
+    ]);
+    let worker = Script::new(vec![edit("result.txt", "done"), done()]);
+    let (runner, store) = setup(&work, &db, root.clone(), worker, Script::new(vec![]), Arc::new(Quality)).await;
+    let report = runner.run("Write result.txt".into()).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    assert_eq!(store.agents(report.task_id).await.unwrap().iter().filter(|n| n.role == AgentRole::Executor).count(), 1);
+    assert_eq!(std::fs::read_to_string(work.path().join("result.txt")).unwrap(), "done");
+    assert_eq!(root.calls.lock().unwrap().len(), 4);
 }

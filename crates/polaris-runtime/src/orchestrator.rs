@@ -318,22 +318,23 @@ impl Orchestrator {
         self.run_prepared(id).await
     }
     pub async fn run_prepared(&self, id: TaskId) -> Result<RunReport> {
-        self.run_round(id, false, None).await
+        self.run_round(id, None, None).await
     }
 
-    pub async fn run_followup(&self, id: TaskId) -> Result<RunReport> {
-        self.run_round(id, true, None).await
+    pub async fn run_followup(&self, id: TaskId, previous_status: TaskStatus) -> Result<RunReport> {
+        self.run_round(id, Some(previous_status), None).await
     }
 
     pub async fn run_retry(&self, id: TaskId) -> Result<RunReport> {
-        self.run_round(id, false, Some(Recovery::Retry)).await
+        self.run_round(id, None, Some(Recovery::Retry)).await
     }
 
     pub async fn run_continued(&self, id: TaskId) -> Result<RunReport> {
-        self.run_round(id, false, Some(Recovery::Continue)).await
+        self.run_round(id, None, Some(Recovery::Continue)).await
     }
 
-    async fn run_round(&self, id: TaskId, followup: bool, recovery: Option<Recovery>) -> Result<RunReport> {
+    async fn run_round(&self, id: TaskId, previous_status: Option<TaskStatus>, recovery: Option<Recovery>) -> Result<RunReport> {
+        let followup = previous_status.is_some();
         let (task, _) = self.store.get_task(id).await?;
         let mut goal = self.store.get_goal(task.goal_id).await?;
         let mut root = self
@@ -346,8 +347,8 @@ impl Orchestrator {
         let root_followup = if followup {
             let (requests, deliveries) = self.store.followup_context(id, root.id).await?;
             let context = format!(
-                "Respond to the latest user requests in this conversation. Use tools to carry out requested work and answer questions normally.\nPrevious outcome: {}\nRecent accepted replies: {}\nLatest requests, in order: {}",
-                root.result,
+                "Respond to the latest user requests in this conversation. Use tools to carry out requested work and answer questions normally. Previous task status: {:?}. If the user only asks for an explanation or status, use reply, not done. Only use done when the requested work has actually been delivered.\nPrevious outcome: {}\nRecent accepted replies: {}\nLatest requests, in order: {}",
+                previous_status.unwrap(), root.result,
                 serde_json::to_string(&deliveries).unwrap_or_default(),
                 serde_json::to_string(&requests).unwrap_or_default(),
             );
@@ -380,7 +381,9 @@ impl Orchestrator {
             root: root.id,
             goal,
             root_followup,
-            review_saved_work: recovery.is_some(),
+            previous_status,
+            replied_only: AtomicBool::new(false),
+            review_saved_work: recovery.is_some() || previous_status.is_some_and(|s| s != TaskStatus::Succeeded),
             started: Instant::now(),
             usage: Mutex::new(BudgetUsage::default()),
             events: Mutex::new(Telemetry::new(id, latest_event)),
@@ -408,6 +411,7 @@ impl Orchestrator {
             error = run.listen_for_chat(&mut chat_ready) => Err(error),
         };
         let status = match &result {
+            Ok(_) if run.replied_only.load(Ordering::SeqCst) => previous_status.unwrap_or(TaskStatus::Failed),
             Ok(_) => TaskStatus::Succeeded,
             Err(OrchestratorError::Cancelled) => TaskStatus::Aborted,
             Err(OrchestratorError::PausedForUpdate) => TaskStatus::Pending,
@@ -415,6 +419,7 @@ impl Orchestrator {
             Err(_) => TaskStatus::Failed,
         };
         match status {
+            _ if run.replied_only.load(Ordering::SeqCst) => {},
             TaskStatus::Pending => self.store.set_task_status(id, status).await?,
             TaskStatus::Succeeded => {}
             _ => self.store.finish_task_and_pending_chat(id, status).await?,
@@ -439,7 +444,7 @@ impl Orchestrator {
                 run.save_node(&node).await?;
             }
         }
-        if status != TaskStatus::Pending && run.memory_enabled().await {
+        if status != TaskStatus::Pending && run.memory_enabled().await && !run.replied_only.load(Ordering::SeqCst) {
             self.store
                 .memory_evidence(id, "task_outcome", &format!("status={status:?}"))
                 .await?;
@@ -471,6 +476,8 @@ struct RunContext {
     root: AgentId,
     goal: Goal,
     root_followup: Option<(String, String)>,
+    previous_status: Option<TaskStatus>,
+    replied_only: AtomicBool,
     review_saved_work: bool,
     started: Instant,
     usage: Mutex<BudgetUsage>,

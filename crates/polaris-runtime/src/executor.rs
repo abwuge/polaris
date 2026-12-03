@@ -111,7 +111,11 @@ pub enum ExecutorStep {
         completed: Vec<String>,
         self_assessment: String,
     },
-    /// Executor declares it has completed (DoD passes are decided by QA).
+    /// An informational follow-up, not delivery of the original task.
+    Reply {
+        summary: String,
+    },
+    /// Propose a completed delivery for independent review.
     Done {
         summary: String,
     },
@@ -528,7 +532,7 @@ impl Executor {
         if let Some(checkpoint) = reflection {
             self.append_context(checkpoint.instruction());
         }
-        let mut retried_format = false;
+        let mut format_repairs = 0;
         let (step, changes) = loop {
             let response = loop {
                 let messages = self.build_messages();
@@ -560,8 +564,8 @@ impl Executor {
                         .and_then(|checkpoint| checkpoint.result(&response.text));
                     break (step, changes);
                 }
-                Err(error) if !retried_format => {
-                    retried_format = true;
+                Err(error) if format_repairs < 2 => {
+                    format_repairs += 1;
                     self.append_context(format!(
                         "Your previous reply was rejected before any action was run ({error}). Return ONLY one corrected JSON object matching the step schema."
                     ));
@@ -671,7 +675,7 @@ impl Executor {
                 "{current_action}\n{}\n{self_assessment}",
                 completed.join("\n")
             ),
-            ExecutorStep::Done { summary } => summary.clone(),
+            ExecutorStep::Done { summary } | ExecutorStep::Reply { summary } => summary.clone(),
         };
         let kind = if matches!(
             h.step,
@@ -706,6 +710,10 @@ impl Executor {
         }
         self.reflected_through_step = observations.last().unwrap().0;
         Some(observations)
+    }
+
+    pub(crate) fn last_step_is_reply(&self) -> bool {
+        self.history.last().is_some_and(|h| matches!(h.step, ExecutorStep::Reply { .. }))
     }
 
     pub fn latest_evidence(&self) -> Option<(String, bool)> {
@@ -973,6 +981,14 @@ impl Executor {
                 })
                 .to_string();
                 Ok(("(reported)".into(), line, false))
+            }
+            ExecutorStep::Reply { summary } => {
+                let line = serde_json::json!({
+                    "type": "exit",
+                    "exit_code": 0,
+                    "reason": summary,
+                }).to_string();
+                Ok((format!("reply: {summary}"), line, false))
             }
             ExecutorStep::Done { summary } => {
                 let line = serde_json::json!({
