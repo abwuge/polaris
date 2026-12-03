@@ -2,8 +2,8 @@
 import type { AgentId } from "./AgentId";
 import type { AgentRole } from "./AgentRole";
 import type { AgentStatus } from "./AgentStatus";
-import type { DefinitionOfDone } from "./DefinitionOfDone";
 import type { RoleSettings } from "./RoleSettings";
 import type { TaskId } from "./TaskId";
+import type { Verification } from "./Verification";
 
-export type AgentNode = { id: AgentId, task_id: TaskId, parent_id: AgentId | null, role: AgentRole, model_binding: RoleSettings | null, title: string, instruction: string, dod: DefinitionOfDone, status: AgentStatus, result: string, };
+export type AgentNode = { id: AgentId, task_id: TaskId, parent_id: AgentId | null, role: AgentRole, model_binding: RoleSettings | null, title: string, instruction: string, verification: Verification | null, status: AgentStatus, result: string, };

@@ -3,7 +3,7 @@
 use crate::command;
 use crate::llm::{LlmClient, Message, ModelId, Role, TokenUsage};
 use crate::roles::{ask_messages, RoleError, RoleResult};
-use polaris_core::{AgentId, DefinitionOfDone, EventSeq, TaskId};
+use polaris_core::{AgentId, Verification, EventSeq, TaskId};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path, sync::Arc};
 use tokio::sync::Mutex;
@@ -38,7 +38,7 @@ pub struct CheckResult {
 pub struct AcceptanceEvidence<'a> {
     pub subject: Option<AgentId>,
     pub goal: &'a str,
-    pub dod: &'a DefinitionOfDone,
+    pub dod: &'a Verification,
     pub proposal: &'a str,
     pub workspace_changes: Option<&'a str>,
     pub tool_output: &'a [String],
@@ -330,7 +330,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let gate = QualityGate::new(client.clone(), ModelId::new("review"));
         let task = TaskId::new();
-        let dod = DefinitionOfDone { criteria: vec![], checks: vec![] };
+        let dod = Verification { criteria: vec![], checks: vec![] };
         let first = AgentId::new();
         let second = AgentId::new();
         let shared = "common check output and observations. ".repeat(120);
@@ -383,7 +383,7 @@ mod tests {
         .unwrap();
         let gate = QualityGate::new(Arc::new(Review), ModelId::new("review"));
         for exit_code in [1, 0] {
-            let explicit = DefinitionOfDone {
+            let explicit = Verification {
                 criteria: vec![],
                 checks: vec![format!("exit {exit_code}")],
             };

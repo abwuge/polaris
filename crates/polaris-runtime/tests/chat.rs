@@ -43,10 +43,6 @@ async fn team(store: &Store) -> Team {
     let goal = Goal {
         id: GoalId::new(),
         text: "task".into(),
-        dod: DefinitionOfDone {
-            criteria: vec![],
-            checks: vec![],
-        },
     };
     store.put_goal(&goal).await.unwrap();
     let task = TaskId::new();
@@ -80,7 +76,7 @@ async fn team(store: &Store) -> Team {
                 model_binding: None,
                 title: title.into(),
                 instruction: title.into(),
-                dod: goal.dod.clone(),
+                verification: None,
                 status: AgentStatus::Running,
                 result: String::new(),
             })

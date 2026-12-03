@@ -98,10 +98,7 @@ async fn main() -> anyhow::Result<()> {
         },
     );
     let start = std::time::Instant::now();
-    let id=runner.prepare(format!("将 {} 的内容改成单独一行 done，并检查实际内容。简单修改可直接完成；若已有子任务，确认它们合并后再交付。",files.join(" 和 ")),DefinitionOfDone {
-        criteria:files.iter().map(|file|format!("{file} 的唯一一行是 done")).collect(),
-        checks:files.iter().map(|file|format!("test \"$(cat {file})\" = done")).collect(),
-    }).await?;
+    let id=runner.prepare(format!("将 {} 的内容改成单独一行 done，并检查实际内容。简单修改可直接完成；若已有子任务，确认它们合并后再交付。",files.join(" 和 "))).await?;
     let result = runner.run_prepared(id).await;
     for node in store.agents(id).await? {
         println!("{} {:?}: {:?}", node.title, node.role, node.status);

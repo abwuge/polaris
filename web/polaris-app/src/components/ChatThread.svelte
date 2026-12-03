@@ -287,8 +287,8 @@
       agentNode &&
         (agentNode.instruction ||
           agentNode.result ||
-          agentNode.dod.criteria.length ||
-          agentNode.dod.checks.length),
+          agentNode.verification?.criteria.length ||
+          agentNode.verification?.checks.length),
     ),
   );
 </script>
@@ -384,21 +384,21 @@
           <Markdown text={agentNode.instruction} />
         </div>
       {/if}
-      {#if agentNode.dod.criteria.length > 0}
+      {#if (agentNode.verification?.criteria.length ?? 0) > 0}
         <div class="brief-item">
           <span class="brief-label">验收标准</span>
           <ul>
-            {#each agentNode.dod.criteria as item}
+            {#each (agentNode.verification?.criteria ?? []) as item}
               <li>{item}</li>
             {/each}
           </ul>
         </div>
       {/if}
-      {#if agentNode.dod.checks.length > 0}
+      {#if (agentNode.verification?.checks.length ?? 0) > 0}
         <div class="brief-item">
           <span class="brief-label">检查命令</span>
           <div class="brief-checks">
-            {#each agentNode.dod.checks as cmd}
+            {#each (agentNode.verification?.checks ?? []) as cmd}
               <code>{cmd}</code>
             {/each}
           </div>

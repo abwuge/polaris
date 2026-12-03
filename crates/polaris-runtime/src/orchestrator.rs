@@ -281,11 +281,10 @@ impl Orchestrator {
             .unwrap_or(inner);
         crate::chat::scoped_client(inner, self.store.clone(), task, node.id)
     }
-    pub async fn prepare(&self, text: String, dod: DefinitionOfDone) -> Result<TaskId> {
+    pub async fn prepare(&self, text: String) -> Result<TaskId> {
         let goal = Goal {
             id: GoalId::new(),
             text,
-            dod,
         };
         self.store.put_goal(&goal).await?;
         let id = TaskId::new();
@@ -306,7 +305,7 @@ impl Orchestrator {
                 model_binding: None,
                 title: "助理".into(),
                 instruction: goal.text,
-                dod: goal.dod,
+                verification: None,
                 status: AgentStatus::Pending,
                 result: String::new(),
             })
@@ -314,8 +313,8 @@ impl Orchestrator {
         self.store.put_progress(id, 0, 0, 0, 0).await?;
         Ok(id)
     }
-    pub async fn run(&self, text: String, dod: DefinitionOfDone) -> Result<RunReport> {
-        let id = self.prepare(text, dod).await?;
+    pub async fn run(&self, text: String) -> Result<RunReport> {
+        let id = self.prepare(text).await?;
         self.run_prepared(id).await
     }
     pub async fn run_prepared(&self, id: TaskId) -> Result<RunReport> {
@@ -852,7 +851,7 @@ impl RunContext {
             model_binding: None,
             title: "独立质检".into(),
             instruction: "独立核对实际交付和检查结果".into(),
-            dod: self.goal.dod.clone(),
+            verification: None,
             status: AgentStatus::Running,
             result: String::new(),
         };

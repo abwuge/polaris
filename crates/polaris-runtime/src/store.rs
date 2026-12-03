@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use polaris_core::{
-    AgentId, AgentNode, AgentRole, AgentStatus, Decision, DecisionId, DefinitionOfDone,
+    AgentId, AgentNode, AgentRole, AgentStatus, Decision, DecisionId,
     DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId, InterventionLevel, TaskId, TaskState,
     TaskStatus, ImageAttachment, validate_images,
 };
@@ -152,7 +152,6 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS goals (
                 id TEXT PRIMARY KEY,
                 text TEXT NOT NULL,
-                dod_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             )",
             "CREATE TABLE IF NOT EXISTS tasks (
@@ -214,14 +213,12 @@ impl Store {
     }
 
     // ----- Goal -------------------------------------------------------------
-
     pub async fn put_goal(&self, goal: &Goal) -> Result<()> {
         sqlx::query(
-            "INSERT OR REPLACE INTO goals(id, text, dod_json, created_at) VALUES (?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO goals(id, text, created_at) VALUES (?, ?, ?)",
         )
         .bind(goal.id.0.to_string())
         .bind(&goal.text)
-        .bind(serde_json::to_string(&goal.dod)?)
         .bind(Utc::now().to_rfc3339())
         .execute(&self.pool)
         .await?;
@@ -229,7 +226,7 @@ impl Store {
     }
 
     pub async fn get_goal(&self, id: GoalId) -> Result<Goal> {
-        let row = sqlx::query("SELECT id, text, dod_json FROM goals WHERE id = ?")
+        let row = sqlx::query("SELECT id, text FROM goals WHERE id = ?")
             .bind(id.0.to_string())
             .fetch_optional(&self.pool)
             .await?
@@ -237,7 +234,6 @@ impl Store {
         Ok(Goal {
             id,
             text: row.get("text"),
-            dod: serde_json::from_str(row.get::<&str, _>("dod_json"))?,
         })
     }
 
@@ -247,7 +243,6 @@ impl Store {
     pub async fn queue_task(
         &self,
         text: String,
-        dod: DefinitionOfDone,
         workspace: &str,
         use_memory: bool,
     ) -> Result<TaskId> {
@@ -257,7 +252,6 @@ impl Store {
             &mut tx,
             id,
             text,
-            dod,
             workspace,
             use_memory,
             TaskStatus::Pending,
@@ -312,7 +306,6 @@ impl Store {
         id: TaskId,
         signature: &str,
         text: String,
-        dod: DefinitionOfDone,
         workspace: &str,
         use_memory: bool,
         status: TaskStatus,
@@ -340,7 +333,7 @@ impl Store {
             .bind(task_id.to_string())
             .execute(&mut *tx)
             .await?;
-        Self::insert_task(&mut tx, task_id, text, dod, workspace, use_memory, status).await?;
+        Self::insert_task(&mut tx, task_id, text, workspace, use_memory, status).await?;
         if !images.is_empty() {
             sqlx::query("INSERT INTO task_initial_images(task_id,body) VALUES (?,?)")
                 .bind(task_id.to_string())
@@ -397,7 +390,6 @@ impl Store {
         conn: &mut SqliteConnection,
         id: TaskId,
         text: String,
-        dod: DefinitionOfDone,
         workspace: &str,
         use_memory: bool,
         status: TaskStatus,
@@ -411,15 +403,14 @@ impl Store {
             model_binding: None,
             title: "助理".into(),
             instruction: text,
-            dod,
+            verification: None,
             status: AgentStatus::Pending,
             result: String::new(),
         };
         let now = Utc::now().to_rfc3339();
-        sqlx::query("INSERT INTO goals(id,text,dod_json,created_at) VALUES (?,?,?,?)")
+        sqlx::query("INSERT INTO goals(id,text,created_at) VALUES (?,?,?)")
             .bind(goal.0.to_string())
             .bind(&root.instruction)
-            .bind(serde_json::to_string(&root.dod)?)
             .bind(&now)
             .execute(&mut *conn)
             .await?;
@@ -923,7 +914,6 @@ mod maintenance_queue_tests {
                     request,
                     signature,
                     "goal".into(),
-                    Default::default(),
                     "/work",
                     false,
                     TaskStatus::Pending,
@@ -979,7 +969,6 @@ mod maintenance_queue_tests {
                 request,
                 "signature",
                 "goal".into(),
-                Default::default(),
                 "/work",
                 true,
                 TaskStatus::Running,
@@ -1010,7 +999,6 @@ mod maintenance_queue_tests {
                     request,
                     "signature",
                     "goal".into(),
-                    Default::default(),
                     "/work",
                     false,
                     TaskStatus::Pending,
@@ -1044,20 +1032,16 @@ mod maintenance_queue_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.sqlite");
         let store = Store::open(&path).await.unwrap();
-        let dod = DefinitionOfDone {
-            criteria: vec!["criterion".into()],
-            checks: vec!["true".into()],
-        };
         let first = store
-            .queue_task("first".into(), dod, "/work", false)
+            .queue_task("first".into(), "/work", false)
             .await
             .unwrap();
         let second = store
-            .queue_task("second".into(), Default::default(), "/work", true)
+            .queue_task("second".into(), "/work", true)
             .await
             .unwrap();
         let running = store
-            .queue_task("running".into(), Default::default(), "/work", true)
+            .queue_task("running".into(), "/work", true)
             .await
             .unwrap();
         store
@@ -1078,14 +1062,14 @@ mod maintenance_queue_tests {
         assert_eq!(workspace, "/work");
         let goal = store.get_goal(task.goal_id).await.unwrap();
         assert_eq!(goal.text, "first");
-        assert_eq!(goal.dod.criteria, vec!["criterion"]);
-        assert_eq!(goal.dod.checks, vec!["true"]);
+        assert!(serde_json::to_value(&goal).unwrap().get("dod").is_none());
         let nodes = store.agents(first).await.unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].role, AgentRole::Assistant);
         assert_eq!(nodes[0].parent_id, None);
         assert_eq!(nodes[0].status, AgentStatus::Pending);
         assert_eq!(nodes[0].instruction, goal.text);
+        assert!(nodes[0].verification.is_none());
         assert!(!store.memory_task_enabled(first).await.unwrap());
         assert!(store.memory_task_enabled(second).await.unwrap());
     }
@@ -1100,7 +1084,7 @@ mod maintenance_queue_tests {
             .unwrap();
         assert!(
             store
-                .queue_task("goal".into(), Default::default(), "/work", false)
+                .queue_task("goal".into(), "/work", false)
                 .await
                 .is_err()
         );

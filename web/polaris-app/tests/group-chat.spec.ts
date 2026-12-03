@@ -7,9 +7,9 @@ const assistant = 'assistant';
 const worker = 'worker';
 const agents: AgentNode[] = [
   { id: assistant, task_id: taskId, parent_id: null, role: 'assistant', model_binding: null,
-    title: '测试助理', instruction: '', dod: { criteria: [], checks: [] }, status: 'waiting', result: '' },
+    title: '测试助理', instruction: '', verification: null, status: 'waiting', result: '' },
   { id: worker, task_id: taskId, parent_id: assistant, role: 'executor', model_binding: null,
-    title: '测试执行者', instruction: '', dod: { criteria: [], checks: [] }, status: 'running', result: '' },
+    title: '测试执行者', instruction: '', verification: null, status: 'running', result: '' },
 ];
 
 const publicPrompt = 'How is delegation going?';

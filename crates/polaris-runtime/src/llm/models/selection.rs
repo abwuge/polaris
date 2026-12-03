@@ -215,7 +215,6 @@ impl Models {
         };
         let input = serde_json::json!({
             "goal": goal.text,
-            "acceptance_criteria": goal.dod.criteria,
             "preference": settings.model_preference,
             "automatic_roles": automatic,
             "main_model": 0,
@@ -449,10 +448,6 @@ mod tests {
         let goal = Goal {
             id: polaris_core::GoalId::new(),
             text: "routine edits".into(),
-            dod: polaris_core::DefinitionOfDone {
-                criteria: vec![],
-                checks: vec![],
-            },
         };
         let first = models
             .choose(

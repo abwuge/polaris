@@ -7,7 +7,7 @@ test('the member stop control sends a child-scoped command', async ({ page }) =>
   const root: AgentNode = {
     id: 'assistant', task_id: taskId, parent_id: null, role: 'assistant',
     title: '助理', status: 'waiting', model_binding: null, instruction: '',
-    dod: { criteria: [], checks: [] }, result: '',
+    verification: null, result: '',
   };
   const child: AgentNode = { ...root, id: 'worker', parent_id: root.id, role: 'executor', title: '运行中的执行者', status: 'running' };
   const requests: Command[] = [];

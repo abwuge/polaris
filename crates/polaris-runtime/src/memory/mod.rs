@@ -349,11 +349,7 @@ impl MemoryService {
             .collect();
         let contract = if include_goal {
             let goal = self.store.get_goal(task_state.goal_id).await?;
-            std::iter::once(goal.text)
-                .chain(goal.dod.criteria)
-                .chain(goal.dod.checks)
-                .collect::<Vec<_>>()
-                .join("\n")
+            goal.text
         } else {
             String::new()
         };

@@ -92,7 +92,7 @@ impl RunContext {
                 binding.model.clone(),
                 workspace.clone(),
                 goal.clone(),
-                node.dod.criteria.clone(),
+                node.verification.as_ref().map(|v| v.criteria.clone()).unwrap_or_default(),
             )
             .with_context(
                 self.runner.config.context.clone(),
@@ -127,7 +127,7 @@ impl RunContext {
         };
         let mut telemetry = Telemetry::new(self.task, EventSeq::ZERO);
         let mut revisions = 0;
-        let mut dod = node.dod.clone();
+        let mut dod = node.verification.clone().unwrap_or_default();
         let mut repair_commands = HashSet::new();
         let mut ran_new_repair = false;
         let mut rejected: Option<RejectedDelivery> = None;
@@ -674,7 +674,7 @@ impl RunContext {
                 model_binding,
                 title: task.title,
                 instruction: task.instruction,
-                dod: task.dod,
+                verification: Some(task.dod),
                 status: AgentStatus::Pending,
                 result: String::new(),
             };

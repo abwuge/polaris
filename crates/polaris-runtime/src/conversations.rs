@@ -225,7 +225,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use polaris_core::{ChatKind, DefinitionOfDone, Goal, GoalId, TaskState, TaskStatus};
+    use polaris_core::{ChatKind, Goal, GoalId, TaskState, TaskStatus};
 
     use super::*;
 
@@ -242,7 +242,6 @@ mod tests {
             let goal = Goal {
                 id: GoalId::new(),
                 text: title.into(),
-                dod: DefinitionOfDone::default(),
             };
             store.put_goal(&goal).await.unwrap();
             store

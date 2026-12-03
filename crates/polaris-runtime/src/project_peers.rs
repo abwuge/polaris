@@ -155,7 +155,6 @@ mod tests {
         let goal = Goal {
             id: Default::default(),
             text: goal.into(),
-            dod: Default::default(),
         };
         store.put_goal(&goal).await.unwrap();
         let id = TaskId::new();

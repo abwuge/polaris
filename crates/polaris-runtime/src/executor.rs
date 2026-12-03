@@ -123,7 +123,7 @@ pub struct DelegatedTask {
     pub instruction: String,
     pub role: DelegatedRole,
     pub model: Option<String>,
-    pub dod: polaris_core::DefinitionOfDone,
+    pub dod: polaris_core::Verification,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1544,7 +1544,7 @@ mod tests {
                     title: "worker".into(),
                     instruction: "do work".into(),
                     role: DelegatedRole::Executor,
-                    dod: polaris_core::DefinitionOfDone {
+                    dod: polaris_core::Verification {
                         criteria: vec![],
                         checks: vec![],
                     },

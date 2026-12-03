@@ -80,10 +80,6 @@ async fn main() -> anyhow::Result<()> {
     let goal = Goal {
         id: GoalId::new(),
         text: "检查 Rust 项目".into(),
-        dod: DefinitionOfDone {
-            criteria: vec!["实际测试通过".into()],
-            checks: vec![],
-        },
     };
     store.put_goal(&goal).await?;
     let task = TaskId::new();

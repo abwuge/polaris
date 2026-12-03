@@ -169,7 +169,7 @@ mod tests {
         let db = dir.path().join("test.db");
         let store = Store::open(&db).await.unwrap();
         let origin = store
-            .queue_task("original".into(), Default::default(), workspace, false)
+            .queue_task("original".into(), workspace, false)
             .await
             .unwrap();
         let todo = ProjectTodo {

@@ -1115,11 +1115,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(&dir.path().join("store.sqlite")).await.unwrap());
         let source = store
-            .queue_task("source".into(), Default::default(), "/work", false)
+            .queue_task("source".into(), "/work", false)
             .await
             .unwrap();
         let target = store
-            .queue_task("target".into(), Default::default(), "/work", false)
+            .queue_task("target".into(), "/work", false)
             .await
             .unwrap();
         let root = store.agents(target).await.unwrap().remove(0);
@@ -1257,7 +1257,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("store.sqlite")).await.unwrap();
         let task = store
-            .queue_task("goal".into(), Default::default(), "/work", false)
+            .queue_task("goal".into(), "/work", false)
             .await
             .unwrap();
         let root = store.agents(task).await.unwrap().remove(0);

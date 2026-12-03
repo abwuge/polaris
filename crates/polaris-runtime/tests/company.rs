@@ -51,11 +51,29 @@ fn subtask(title: &str, role: &str, instruction: &str, check: &str) -> Value {
 fn delegate(tasks: Vec<Value>) -> Value {
     json!({"step":"delegate","tasks":tasks,"intent":"delegate concrete bounded work"})
 }
-fn dod(checks: &[&str]) -> DefinitionOfDone {
-    DefinitionOfDone {
+fn dod(checks: &[&str]) -> Verification {
+    Verification {
         criteria: vec!["complete requested changes".into()],
         checks: checks.iter().map(|s| s.to_string()).collect(),
     }
+}
+// Only the test harness may attach a synthetic contract to a root role.
+// Product users express requirements in the goal text; delegated work has
+// its own independently evaluated internal contract.
+async fn prepare_checked_fixture(
+    runner: &Orchestrator, store: &Store, goal: String, contract: Verification,
+) -> polaris_runtime::orchestrator::Result<TaskId> {
+    let task = runner.prepare(goal).await?;
+    let mut root = store.agents(task).await?.remove(0);
+    root.verification = Some(contract);
+    store.put_agent(&root).await?;
+    Ok(task)
+}
+async fn run_checked_fixture(
+    runner: &Orchestrator, store: &Store, goal: String, contract: Verification,
+) -> polaris_runtime::orchestrator::Result<polaris_runtime::orchestrator::RunReport> {
+    let task = prepare_checked_fixture(runner, store, goal, contract).await?;
+    runner.run_prepared(task).await
 }
 struct Script {
     actions: Mutex<VecDeque<Value>>,
@@ -101,7 +119,7 @@ async fn assistant_followup_extends_the_previous_request() {
     let script = Script::new(vec![done(), done()]);
     let (runner, store) = setup(&workspace, &db, script.clone(), script.clone(),
         script.clone(), Arc::new(Quality)).await;
-    let task = runner.prepare("Inspect the project".into(), DefinitionOfDone {
+    let task = prepare_checked_fixture(&runner, &store, "Inspect the project".into(), Verification {
         criteria: vec![],
         checks: vec![],
     }).await.unwrap();
@@ -180,7 +198,7 @@ async fn live_reflection_reuses_execution_prefix_and_applies_during_work() {
     store.save_app_settings(&settings).await.unwrap();
     let memory = polaris_runtime::memory::MemoryService::new(store.clone(), db.path().into());
     let runner = runner.with_memory(memory.clone());
-    let task = runner.prepare("Inspect the fixture".into(), DefinitionOfDone {
+    let task = prepare_checked_fixture(&runner, &store, "Inspect the fixture".into(), Verification {
         criteria: vec![],
         checks: vec![],
     }).await.unwrap();
@@ -359,10 +377,9 @@ async fn native_delegation_uses_discovered_models_per_child() {
         })],
     ));
     let runner = runner.with_model_selection(models, settings, primary, |_| {});
-    let task = runner
-        .prepare(
+    let task = prepare_checked_fixture(&runner, &store,
             "Use Luna and Terra for separate questions".into(),
-            DefinitionOfDone::default(),
+            Verification::default(),
         )
         .await
         .unwrap();
@@ -430,10 +447,9 @@ async fn read_only_question_skips_reviews_and_git() {
         quality.clone(),
     )
     .await;
-    let report = runner
-        .run(
+    let report = run_checked_fixture(&runner, &store,
             "How is this repository organized?".into(),
-            DefinitionOfDone {
+            Verification {
                 criteria: vec![],
                 checks: vec![],
             },
@@ -493,7 +509,7 @@ async fn task_changes_leave_the_users_git_state_untouched() {
     let index = std::fs::read(work.path().join(".git/index")).unwrap();
 
     let root = Script::new(vec![edit("result.txt", "done"), done()]);
-    let (runner, _) = setup(
+    let (runner, store) = setup(
         &work,
         &db,
         root.clone(),
@@ -502,10 +518,9 @@ async fn task_changes_leave_the_users_git_state_untouched() {
         Arc::new(Quality),
     )
     .await;
-    let result = runner
-        .run(
+    let result = run_checked_fixture(&runner, &store,
             "write result.txt".into(),
-            DefinitionOfDone {
+            Verification {
                 criteria: vec![],
                 checks: vec![],
             },
@@ -552,8 +567,7 @@ async fn simple_task_is_done_by_assistant_without_creating_workers() {
         Arc::new(Quality),
     )
     .await;
-    let report = runner
-        .run(
+    let report = run_checked_fixture(&runner, &store,
             "write done".into(),
             dod(&[check_result]),
         )
@@ -636,7 +650,7 @@ async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
     .await;
     let result = tokio::time::timeout(
         Duration::from_secs(8),
-        runner.run(
+        run_checked_fixture(&runner, &store,
             "create left and right".into(),
             dod(&[]),
         ),
@@ -688,8 +702,7 @@ async fn missing_sibling_fix_blocks_parent_acceptance() {
     )
     .await;
 
-    let result = runner
-        .run("create left.txt and verify the sibling fix".into(), dod(&[]))
+    let result = run_checked_fixture(&runner, &store, "create left.txt and verify the sibling fix".into(), dod(&[]))
         .await
         .unwrap();
 
@@ -740,8 +753,7 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
         Arc::new(Quality),
     )
     .await;
-    let result = runner
-        .run(
+    let result = run_checked_fixture(&runner, &store,
             "implement subsystem".into(),
             dod(&[check_result]),
         )
@@ -787,8 +799,7 @@ async fn failed_hard_check_sends_evidence_directly_to_executor() {
         Arc::new(Quality),
     )
     .await;
-    let result = runner
-        .run(
+    let result = run_checked_fixture(&runner, &store,
             "write done".into(),
             dod(&[check_result]),
         )
@@ -824,8 +835,7 @@ async fn identical_rejected_delivery_does_not_trigger_another_review() {
         quality.clone(),
     )
     .await;
-    let report = runner
-        .run("write the final result".into(), dod(&[]))
+    let report = run_checked_fixture(&runner, &store, "write the final result".into(), dod(&[]))
         .await
         .unwrap();
     assert_eq!(report.status, TaskStatus::Failed);
@@ -852,8 +862,7 @@ async fn rephrased_delivery_does_not_rerun_an_unchanged_failed_check() {
         &work, &db, root.clone(), worker.clone(), root.clone(), Arc::new(Quality),
     )
     .await;
-    let report = runner
-        .run("Verify the child reports its blocker".into(), DefinitionOfDone {
+    let report = run_checked_fixture(&runner, &store, "Verify the child reports its blocker".into(), Verification {
             criteria: vec![],
             checks: vec![],
         })
@@ -919,8 +928,7 @@ async fn assistant_replies_and_hands_off_guidance_while_a_child_is_blocked() {
         Arc::new(Quality),
     )
     .await;
-    let task = runner
-        .prepare("Write result".into(), dod(&[]))
+    let task = prepare_checked_fixture(&runner, &store, "Write result".into(), dod(&[]))
         .await
         .unwrap();
     let assistant = store.agents(task).await.unwrap()[0].id;
@@ -1048,7 +1056,7 @@ async fn cancelling_parent_cancels_active_descendants_without_touching_git() {
     .await;
     let runner = Arc::new(runner);
     let cancel = runner.cancel_handle();
-    let id = runner.prepare("task".into(), dod(&[])).await.unwrap();
+    let id = prepare_checked_fixture(&runner, &store, "task".into(), dod(&[])).await.unwrap();
     let background = tokio::spawn(async move { runner.run_prepared(id).await });
     tokio::time::timeout(Duration::from_secs(5), entered.wait())
         .await
@@ -1090,7 +1098,7 @@ async fn stopping_one_child_preserves_its_edits_without_merging_or_stopping_sibl
         let (runner, store) = setup(
             &work, &db, root.clone(), worker.clone(), sibling.clone(), Arc::new(Quality),
         ).await;
-        let task = runner.prepare("Stop one child".into(), DefinitionOfDone {
+        let task = prepare_checked_fixture(&runner, &store, "Stop one child".into(), Verification {
             criteria: Vec::new(),
             checks: Vec::new(),
         }).await.unwrap();
@@ -1174,8 +1182,7 @@ async fn workers_cannot_create_children() {
         Arc::new(Quality),
     )
     .await;
-    let report = runner
-        .run("write done".into(), dod(&[&check_file("result.txt")]))
+    let report = run_checked_fixture(&runner, &store, "write done".into(), dod(&[&check_file("result.txt")]))
         .await
         .unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
@@ -1202,9 +1209,8 @@ async fn autonomous_memory_retains_real_checks_and_runs_after_task() {
     settings.memory.embedding.backend = "disabled".into();
     store.save_app_settings(&settings).await.unwrap();
     let memory = polaris_runtime::memory::MemoryService::new(store.clone(), db.path().into());
-    let result = runner
-        .with_memory(memory.clone())
-        .run("write done".into(), dod(&[&check_file("result.txt")]))
+    let runner = runner.with_memory(memory.clone());
+    let result = run_checked_fixture(&runner, &store, "write done".into(), dod(&[&check_file("result.txt")]))
         .await
         .unwrap();
     let evidence = store.memory_task_evidence(result.task_id).await.unwrap();
@@ -1255,8 +1261,7 @@ async fn user_guidance_arriving_during_acceptance_is_applied_before_delivery() {
         quality,
     )
     .await;
-    let id = runner
-        .prepare("write result".into(), dod(&[&check_file("result.txt")]))
+    let id = prepare_checked_fixture(&runner, &store, "write result".into(), dod(&[&check_file("result.txt")]))
         .await
         .unwrap();
     let assistant = store.agents(id).await.unwrap()[0].id;
@@ -1338,8 +1343,7 @@ async fn assistant_handles_messages_received_during_a_command_in_its_execution()
         Arc::new(Quality),
     )
     .await;
-    let id = runner
-        .prepare("Run the command".into(), dod(&[]))
+    let id = prepare_checked_fixture(&runner, &store, "Run the command".into(), dod(&[]))
         .await
         .unwrap();
     let background = tokio::spawn(async move { runner.run_prepared(id).await });
@@ -1408,7 +1412,7 @@ async fn recording_nonblocking_todo_keeps_running_and_does_not_waive_checks() {
     });
     let root = Script::new(vec![todo, edit("result.txt", "done"), done(), done()]);
     let (runner, store) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), Arc::new(Quality)).await;
-    let report = runner.run("write done".into(), dod(&[&check_file("required.txt")])).await.unwrap();
+    let report = run_checked_fixture(&runner, &store, "write done".into(), dod(&[&check_file("required.txt")])).await.unwrap();
     assert_ne!(report.status, TaskStatus::Succeeded);
     assert_eq!(std::fs::read_to_string(work.path().join("result.txt")).unwrap(), "done");
     let items = store.project_todos(work.path().to_str().unwrap()).await.unwrap();

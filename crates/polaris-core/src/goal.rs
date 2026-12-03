@@ -28,12 +28,11 @@ impl Default for GoalId {
 pub struct Goal {
     pub id: GoalId,
     pub text: String,
-    pub dod: DefinitionOfDone,
 }
 
-/// Explicit acceptance requirements supplied with a goal.
+/// Internal checks and criteria for a delegated work item.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
-pub struct DefinitionOfDone {
+pub struct Verification {
     /// Human-readable acceptance criteria. QA evaluates these.
     pub criteria: Vec<String>,
     /// Optional shell commands that must exit 0 for the task to be complete.

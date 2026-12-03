@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use polaris_core::{AppSettings, DefinitionOfDone, EventSeq, RoleSettings, TaskId, TaskStatus};
+use polaris_core::{AppSettings, EventSeq, RoleSettings, TaskId, TaskStatus};
 use polaris_protocol::{
     Command, Frame, ModelAssignment, PendingAccountLogin, ProgressView, ProviderListItem,
     ServerEvent, TaskReasoning, TaskRow, TaskScopedEvent, PROTOCOL_VERSION,
@@ -237,7 +237,7 @@ pub async fn handle_text_connection(
                     let todo = state.store.project_todo(id).await?;
                     anyhow::ensure!(!todo.closed, "请先重新打开待办");
                     let goal = if todo.description.is_empty() { todo.title } else { format!("{}\n\n{}", todo.title, todo.description) };
-                    start_task(&state, (TaskId(request_id), &signature), goal, DefinitionOfDone::default(), todo.workspace.into(), true, InitialImages::Pasted(&[]), None).await
+                    start_task(&state, (TaskId(request_id), &signature), goal, todo.workspace.into(), true, InitialImages::Pasted(&[]), None).await
                 }.await;
                 match result {
                     Ok(task_id) => {
@@ -619,7 +619,7 @@ pub async fn handle_text_connection(
                 let signature = serde_json::to_string(&command).expect("serializable task request");
                 let result = match command {
                     Command::StartTask { request_id, goal, workspace, use_memory, reasoning, .. } => {
-                        start_task(&state, (TaskId(request_id), &signature), goal, DefinitionOfDone::default(), workspace, use_memory, InitialImages::Pasted(images.as_deref().unwrap_or_default()), reasoning).await
+                        start_task(&state, (TaskId(request_id), &signature), goal, workspace, use_memory, InitialImages::Pasted(images.as_deref().unwrap_or_default()), reasoning).await
                     }
                     Command::RetryTask { request_id, task_id } => {
                         retry_task(&state, (TaskId(request_id), &signature), task_id).await
@@ -1026,7 +1026,6 @@ async fn start_task(
     state: &AppState,
     (request_id, signature): (TaskId, &str),
     goal_text: String,
-    dod: DefinitionOfDone,
     workspace: std::path::PathBuf,
     use_memory: bool,
     images: InitialImages<'_>,
@@ -1072,7 +1071,7 @@ async fn start_task(
     let workspace_text = workspace.display().to_string();
     let (orchestrator, initial) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
     let task_id = state.store.create_submitted_task(
-        request_id, signature, goal_text, dod, &workspace_text, use_memory, TaskStatus::Running, images, Some(&initial),
+        request_id, signature, goal_text, &workspace_text, use_memory, TaskStatus::Running, images, Some(&initial),
     ).await?;
     state.pool.set_cancel(task_id, orchestrator.cancel_handle()).await;
     let activity = state.pool.maintenance.activity();
@@ -1511,7 +1510,7 @@ mod memory_protocol_tests {
         let workspace = dir.path().canonicalize().unwrap().display().to_string();
         let db = dir.path().join("store.db");
         let store = Store::open(&db).await.unwrap();
-        let task_id = store.queue_task("Source".into(), Default::default(), &workspace, false).await.unwrap();
+        let task_id = store.queue_task("Source".into(), &workspace, false).await.unwrap();
         let message_id = Uuid::new_v4();
         store.send_user_message(task_id, message_id, "Record this follow-up".into(), vec![], false, None).await.unwrap();
         drop(store);
@@ -1566,6 +1565,32 @@ mod memory_protocol_tests {
             drop(tx);
             connection.await.unwrap();
         }
+    }
+
+    async fn start_checked_fixture(
+        state: &AppState,
+        goal: String,
+        contract: polaris_core::Verification,
+        workspace: std::path::PathBuf,
+    ) -> anyhow::Result<TaskId> {
+        let task = state.store.queue_task(goal, workspace.to_str().unwrap(), false).await?;
+        let mut root = state.store.agents(task).await?.remove(0);
+        root.verification = Some(contract);
+        state.store.put_agent(&root).await?;
+        // Use the same admitted execution path as a freshly submitted task.
+        let (runner, plan) = task_runner(state, workspace, false, None, false).await?;
+        state.store.save_task_model_plan(task, &plan).await?;
+        state.pool.set_cancel(task, runner.cancel_handle()).await;
+        state.store.set_task_status(task, TaskStatus::Running).await?;
+        let activity = state.pool.maintenance.activity();
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _activity = activity;
+            let lock = state.pool.chat_lock(task).await;
+            let _guard = lock.lock().await;
+            run_task_round(&state, task, runner, TaskRound::Prepared).await;
+        });
+        Ok(task)
     }
 
     #[tokio::test]
@@ -1642,8 +1667,8 @@ mod memory_protocol_tests {
         } else {
             "test \"$(cat ../handoff-marker)\" = x"
         };
-        let dod = DefinitionOfDone { criteria: vec!["marker written once".into()], checks: vec![check.into()] };
-        let original = start_task(&old, (TaskId::new(), "original"), "original goal".into(), dod, workspace.clone(), false, InitialImages::Pasted(&[]), None).await.unwrap();
+        let dod = polaris_core::Verification { criteria: vec!["marker written once".into()], checks: vec![check.into()] };
+        let original = start_checked_fixture(&old, "original goal".into(), dod, workspace.clone()).await.unwrap();
         timeout(Duration::from_secs(3), model.entered.notified()).await.unwrap();
         {
             let mut admission = old.pool.maintenance.admission().await;
@@ -1788,10 +1813,6 @@ mod memory_protocol_tests {
         let goal = Goal {
             id: GoalId::new(),
             text: "Original question".into(),
-            dod: DefinitionOfDone {
-                criteria: vec!["Keep this criterion".into()],
-                checks: vec!["true".into()],
-            },
         };
         let original = TaskState {
             id: TaskId::new(),
@@ -1812,7 +1833,9 @@ mod memory_protocol_tests {
         store.put_agent(&polaris_core::AgentNode {
             id: root, task_id: original.id, parent_id: None, model_binding: None,
             role: polaris_core::AgentRole::Assistant, title: "Assistant".into(),
-            instruction: goal.text.clone(), dod: goal.dod.clone(),
+            instruction: goal.text.clone(), verification: Some(polaris_core::Verification {
+                criteria: vec!["Keep this criterion".into()], checks: vec!["true".into()],
+            }),
             status: polaris_core::AgentStatus::Failed, result: "Model request failed".into(),
         }).await.unwrap();
         store.send_user_message(
@@ -1888,8 +1911,6 @@ mod memory_protocol_tests {
         let retry_goal = store.get_goal(retry.goal_id).await.unwrap();
         assert_eq!(retry_workspace, workspace.to_str().unwrap());
         assert_eq!(retry_goal.text, goal.text);
-        assert_eq!(retry_goal.dod.criteria, goal.dod.criteria);
-        assert_eq!(retry_goal.dod.checks, goal.dod.checks);
         assert!(!store.memory_task_enabled(retry_id).await.unwrap());
         tokio::time::timeout(std::time::Duration::from_secs(5), state.pool.maintenance.idle()).await.unwrap();
         let requests = model.0.lock().unwrap().clone();
@@ -1979,18 +2000,14 @@ mod memory_protocol_tests {
         } else {
             "test \"$(cat out.txt)\" = x && printf c > check-marker.txt"
         };
-        let task_id = start_task(
+        let task_id = start_checked_fixture(
             &state,
-            (TaskId(Uuid::new_v4()), "stop-recovery-test"),
             "Write the file and finish".into(),
-            DefinitionOfDone {
+            polaris_core::Verification {
                 criteria: vec!["The output contains exactly one x".into()],
                 checks: vec![acceptance_check.into()],
             },
             workspace.clone(),
-            false,
-            InitialImages::Pasted(&[]),
-            None,
         ).await.unwrap();
 
         let deadline = Duration::from_secs(5);
@@ -2244,18 +2261,14 @@ mod memory_protocol_tests {
                 } else {
                     "test \"$(cat out.txt)\" = x && printf c > check-marker.txt"
                 };
-                let task_id = start_task(
+                let task_id = start_checked_fixture(
                     &server,
-                    (TaskId(Uuid::new_v4()), "process-recovery-test"),
                     "Write the file and finish".into(),
-                    DefinitionOfDone {
+                    polaris_core::Verification {
                         criteria: vec!["The output contains exactly one x".into()],
                         checks: vec![hard_check.into()],
                     },
                     workspace.clone(),
-                    false,
-                    InitialImages::Pasted(&[]),
-                    None,
                 )
                 .await
                 .unwrap();
@@ -2456,10 +2469,10 @@ mod memory_protocol_tests {
         } else {
             "test \"$(cat out.txt)\" = 'edited after failure'"
         };
-        let task_id = start_task(
-            &state, (TaskId::new(), "failure-retry"), "Write the file and finish".into(),
-            DefinitionOfDone { criteria: vec!["Preserve the current file".into()], checks: vec![check.into()] },
-            workspace.clone(), false, InitialImages::Pasted(&[]), None,
+        let task_id = start_checked_fixture(
+            &state, "Write the file and finish".into(),
+            polaris_core::Verification { criteria: vec!["Preserve the current file".into()], checks: vec![check.into()] },
+            workspace.clone(),
         ).await.unwrap();
         timeout(Duration::from_secs(5), state.pool.maintenance.idle()).await.unwrap();
         assert!(matches!(roundtrip(&tx, &mut rx, 3, Command::GetTaskSnapshot { task_id }).await,
@@ -3101,7 +3114,6 @@ mod memory_protocol_tests {
             &state,
             (TaskId::new(), "test"),
             "Compute an earlier result".into(),
-            DefinitionOfDone::default(),
             workspace.clone(),
             false,
             InitialImages::Pasted(&[]),
@@ -3116,7 +3128,6 @@ mod memory_protocol_tests {
             &state,
             (TaskId::new(), "test"),
             "Find the earlier result and ask for confirmation".into(),
-            DefinitionOfDone::default(),
             workspace,
             false,
             InitialImages::Pasted(&[]),
@@ -3146,7 +3157,7 @@ mod memory_protocol_tests {
 
         let workspace = dir.path().join("workspace").canonicalize().unwrap();
         let start = |goal: &str| start_task(&state, (TaskId::new(), "parallel"),
-            goal.to_owned(), DefinitionOfDone::default(), workspace.clone(), false,
+            goal.to_owned(), workspace.clone(), false,
             InitialImages::Pasted(&[]), None);
         let owner = start("Own shared configuration").await.unwrap();
         let verifier = start("Verify shared configuration").await.unwrap();
@@ -3165,10 +3176,6 @@ mod memory_protocol_tests {
         let goal = Goal {
             id: GoalId::new(),
             text: "Interrupted".into(),
-            dod: DefinitionOfDone {
-                criteria: vec![],
-                checks: vec![],
-            },
         };
         let task = TaskState {
             id: TaskId::new(),
@@ -3185,7 +3192,7 @@ mod memory_protocol_tests {
             model_binding: None,
             title: "助理".into(),
             instruction: goal.text.clone(),
-            dod: goal.dod.clone(),
+            verification: None,
             status: AgentStatus::Running,
             result: String::new(),
         };

@@ -105,10 +105,6 @@ async fn create_task(store: &Store, workspace: &str, status: TaskStatus) -> anyh
     let goal = Goal {
         id: GoalId::new(),
         text: "Rust 工作区验收偏好测试".into(),
-        dod: DefinitionOfDone {
-            criteria: vec!["遵循最新验收约定".into()],
-            checks: vec![],
-        },
     };
     store.put_goal(&goal).await?;
     let id = TaskId::new();

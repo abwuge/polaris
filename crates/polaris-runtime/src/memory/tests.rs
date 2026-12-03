@@ -16,10 +16,6 @@ async fn task(m: &MemoryService, workspace: &str) -> TaskId {
     let goal = Goal {
         id: GoalId::new(),
         text: "验证 rust memory recall 经验".into(),
-        dod: DefinitionOfDone {
-            criteria: vec!["实际检查通过".into()],
-            checks: vec![],
-        },
     };
     m.store.put_goal(&goal).await.unwrap();
     let id = TaskId::new();
@@ -469,7 +465,7 @@ fn request() -> LlmRequest {
 async fn standing_project_correction_reaches_only_authorized_later_requests() {
     let (tmp, service, _) = setup().await;
     let workspace = tmp.path().to_str().unwrap();
-    let origin = service.store.queue_task("origin".into(), Default::default(), workspace, true).await.unwrap();
+    let origin = service.store.queue_task("origin".into(), workspace, true).await.unwrap();
     let root = service.store.agents(origin).await.unwrap().remove(0);
     let member = AgentId(Uuid::new_v4());
     service.store.put_agent(&AgentNode { id: member, role: AgentRole::Executor, parent_id: Some(root.id), ..root.clone() }).await.unwrap();
@@ -513,7 +509,7 @@ async fn standing_project_correction_reaches_only_authorized_later_requests() {
 async fn natural_project_correction_wins_single_recall_slot_with_original_source() {
     let (tmp, service, _) = setup().await;
     let workspace = tmp.path().to_str().unwrap();
-    let origin = service.store.queue_task("交付反馈".into(), Default::default(), workspace, true).await.unwrap();
+    let origin = service.store.queue_task("交付反馈".into(), workspace, true).await.unwrap();
     let root = service.store.agents(origin).await.unwrap().remove(0);
     let correction = "这不是交付。以后安装完都要平滑重启，再确认新版本已经运行。";
     let source = Uuid::new_v4();
@@ -562,7 +558,7 @@ async fn natural_project_correction_wins_single_recall_slot_with_original_source
 async fn historical_user_correction_is_recovered_and_reaches_next_project_request() {
     let (tmp, service, _) = setup().await;
     let workspace = tmp.path().to_str().unwrap();
-    let origin = service.store.queue_task("本机更新".into(), Default::default(), workspace, true).await.unwrap();
+    let origin = service.store.queue_task("本机更新".into(), workspace, true).await.unwrap();
     let source = Uuid::parse_str("c06f3e45-0046-4121-a58f-175d1ccff388").unwrap();
     let raw = "我去你妈的，每条对话最后都你妈说不重启，我他妈每条对话都纠正你重启，你他妈记忆呢？";
     let message = ChatMessage {
