@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use polaris_core::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -600,6 +600,16 @@ impl Store {
         Ok(true)
     }
 
+    /// Only addressed guidance invalidates a child's own proposal. The root
+    /// still observes the full conversation revision before closing the task.
+    pub(crate) async fn latest_role_request(&self, task: TaskId, role: AgentId) -> Result<u64> {
+        let seq: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(m.seq) FROM chat_messages m JOIN chat_deliveries d ON d.message_id=m.id
+             WHERE m.task_id=? AND d.role=? AND json_extract(m.body,'$.sender.type') IN ('user','conversation')"
+        ).bind(task.0.to_string()).bind(role.0.to_string()).fetch_one(&self.pool).await?;
+        Ok(seq.unwrap_or(0) as u64)
+    }
+
     /// Revision of inbound requests, including peer messages that require a delivery.
     pub async fn latest_user_message(&self, task: TaskId) -> Result<u64> {
         let seq: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM chat_messages WHERE task_id=? AND json_extract(body,'$.sender.type') IN ('user','conversation')")
@@ -794,7 +804,7 @@ fn guidance_messages(
     Ok(messages)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct ChatReply {
     reply: String,
     handoffs: Vec<Handoff>,
@@ -803,6 +813,9 @@ pub(crate) struct ChatReply {
 }
 
 impl ChatReply {
+    pub(crate) fn text(reply: String) -> Self {
+        Self { reply, handoffs: Vec::new(), stop_children: Vec::new() }
+    }
     fn apply_stops(&mut self, mut stop: impl FnMut(AgentId) -> bool) {
         let mut seen = std::collections::HashSet::new();
         for id in self.stop_children.drain(..).filter(|id| seen.insert(*id)) {
@@ -815,7 +828,7 @@ impl ChatReply {
         }
     }
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Handoff {
     recipients: Vec<AgentId>,
     content: String,

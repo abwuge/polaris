@@ -1420,3 +1420,75 @@ async fn recording_nonblocking_todo_keeps_running_and_does_not_waive_checks() {
     assert_eq!(items[0].source.as_ref().unwrap().task_id, report.task_id);
     assert_eq!(store.list_tasks().await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker_finishes() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        delegate(vec![subtask("technical owner", "technical", "implement subsystem", SUCCESS_COMMAND)]),
+        done(),
+    ]);
+    let technical = Script::new(vec![
+        delegate(vec![subtask("blocked leaf", "executor", "write leaf.txt", &check_file("leaf.txt"))]),
+        done(),
+    ]);
+    let leaf = Arc::new(RepairingWorker {
+        script: Script::new(vec![edit("leaf.txt", "done"), done()]),
+        entered: Notify::new(),
+        resume: Notify::new(),
+    });
+    let (runner, store) = setup(&work, &db, root.clone(), leaf.clone(), technical.clone(), Arc::new(Quality)).await;
+    let task = runner.prepare("Implement subsystem and follow user instructions".into()).await.unwrap();
+    let root_id = store.agents(task).await.unwrap()[0].id;
+    let run = tokio::spawn(async move { runner.run_prepared(task).await });
+    tokio::time::timeout(Duration::from_secs(5), leaf.entered.notified()).await.unwrap();
+    let nodes = store.agents(task).await.unwrap();
+    let technical_id = nodes.iter().find(|n| n.title == "technical owner").unwrap().id;
+    let leaf_id = nodes.iter().find(|n| n.title == "blocked leaf").unwrap().id;
+    assert_eq!(store.agent(task, root_id).await.unwrap().status, AgentStatus::Waiting);
+    assert_eq!(store.agent(task, technical_id).await.unwrap().status, AgentStatus::Waiting);
+
+    let todo_id = uuid::Uuid::new_v4();
+    let root_message_id = uuid::Uuid::new_v4();
+    {
+        let mut actions = root.actions.lock().unwrap();
+        actions.push_front(json!({"reply":"Recorded the todo and verified its returned record.","handoffs":[]}));
+        actions.push_front(json!({"step":"conversation","action":"record_todo","id":todo_id,
+            "title":"Verified waiting work","description":"Keep this follow-up","message_id":root_message_id,
+            "intent":"Persist the user's follow-up now"}));
+    }
+    {
+        let mut actions = technical.actions.lock().unwrap();
+        actions.push_front(json!({"reply":"Wrote and read the marker while the leaf was running.","handoffs":[]}));
+        actions.push_front(json!({"step":"read","file":"technical.txt","intent":"Read back the requested file"}));
+        actions.push_front(edit("technical.txt","verified before leaf completed"));
+    }
+    let root_message = store.send_user_message(task, root_message_id,
+        "Record a project todo now and check its returned record.".into(), vec![root_id], false, None).await.unwrap();
+    let technical_message = store.send_user_message(task, uuid::Uuid::new_v4(),
+        "Create and read back technical.txt now.".into(), vec![technical_id], false, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let messages = store.chat_messages(task).await.unwrap();
+            if [root_message.id, technical_message.id].iter().all(|id| messages.iter().any(|m|
+                m.kind == ChatKind::Reply && m.reply_to == Some(*id))) {
+                assert!(messages.iter().any(|m| m.sender == ChatSender::Role(technical_id)
+                    && m.kind == ChatKind::Tool && m.content.contains("verified before leaf completed")));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(store.project_todo(todo_id).await.unwrap().title, "Verified waiting work");
+    assert_eq!(store.agent(task, leaf_id).await.unwrap().status, AgentStatus::Running);
+    assert!(!run.is_finished());
+    leaf.resume.notify_one();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap().status, TaskStatus::Succeeded);
+    assert_eq!(std::fs::read_to_string(work.path().join("technical.txt")).unwrap(), "verified before leaf completed");
+    assert_eq!(std::fs::read_to_string(work.path().join("leaf.txt")).unwrap(), "done");
+    for (script, id) in [(root,root_message.id),(technical,technical_message.id)] {
+        let calls=script.calls.lock().unwrap();
+        assert!(calls.iter().any(|r| r.messages.iter().any(|m| m.content.contains(&id.to_string()))));
+    }
+}

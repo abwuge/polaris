@@ -809,7 +809,9 @@ impl RunContext {
     async fn process_chat(&self) -> Result<()> {
         let _guard = self.chat_lock.lock().await;
         for node in self.runner.store.agents(self.task).await? {
-            if node.id == self.root {
+            // A waiting controller services its own addressed messages with
+            // the full executor. Do not race that loop with a reply-only call.
+            if node.id == self.root || node.status == AgentStatus::Waiting {
                 continue;
             }
             while self

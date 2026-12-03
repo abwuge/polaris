@@ -141,6 +141,13 @@ impl From<DelegatedRole> for polaris_core::AgentRole {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum WaitingAction {
+    Step(ExecutorStep),
+    Reply(crate::chat::ChatReply),
+}
+
 pub struct Executor {
     system: String,
     prompt_cache_key: String,
@@ -322,18 +329,14 @@ impl Executor {
             _ => None,
         }
     }
-    pub fn finish_delegation(&mut self, result: String) {
-        if let Some(h) = self.history.last_mut() {
-            let announced = h.delegation_announced;
-            h.observation = result;
-            if announced {
-                self.append_context(format!(
-                    "Delegation result for step {}:\n{}",
-                    self.archived_steps + self.history.len(),
-                    self.history.last().unwrap().observation,
-                ));
-            }
-        }
+    pub(crate) fn begin_delegation(&mut self) -> usize {
+        let entry = self.history.last_mut().expect("delegation step");
+        entry.delegation_announced = true;
+        self.archived_steps + self.history.len()
+    }
+
+    pub(crate) fn finish_delegation(&mut self, step: usize, result: String) {
+        self.append_context(format!("Delegation result for step {step}:\n{result}"));
     }
 
     pub(crate) fn update_project_peers(&mut self, peers: Vec<crate::project_peers::ProjectPeer>) {
@@ -607,20 +610,36 @@ impl Executor {
         &self.model
     }
 
-    pub(crate) async fn reply_during_delegation(
-        &mut self,
-        context: serde_json::Value,
-    ) -> crate::roles::RoleResult<crate::chat::ChatReply> {
-        if let Some(entry) = self.history.last_mut() {
-            entry.delegation_announced = true;
-        }
+    pub(crate) fn begin_waiting_request(&mut self, context: serde_json::Value) {
         self.append_context(context.to_string());
-        let response = self
-            .client
-            .complete(self.request(self.build_messages()))
-            .await
-            .map_err(|error| crate::roles::RoleError::new(error.to_string()))?;
-        crate::roles::parse_response(response)
+    }
+
+    /// A waiting parent uses the same executor and all ordinary actions.
+    /// A linked chat reply closes only the addressed message, not the task.
+    pub(crate) async fn decide_during_delegation(
+        &mut self,
+    ) -> crate::roles::RoleResult<WaitingAction> {
+        let mut usage = TokenUsage::default();
+        for attempt in 0..3 {
+            let response = self.client.complete(self.request(self.build_messages())).await
+                .map_err(|error| crate::roles::RoleError { message: error.to_string(), usage })?;
+            usage.add(response.usage);
+            let parsed = crate::roles::parse_response::<WaitingAction>(response).and_then(|(action, _)| {
+                if let WaitingAction::Step(step) = &action {
+                    self.validate_step(step).map_err(crate::roles::RoleError::new)?;
+                }
+                Ok(action)
+            });
+            match parsed {
+                Ok(action) => return Ok((action, usage)),
+                Err(error) if attempt < 2 => self.append_context(format!(
+                    "Your response was rejected before any action ran: {}. Return a single normal step or a linked chat reply.",
+                    error.message
+                )),
+                Err(error) => return Err(crate::roles::RoleError { message: error.message, usage }),
+            }
+        }
+        unreachable!()
     }
 
     pub fn latest_chat(&self) -> Option<(polaris_core::ChatKind, String)> {
