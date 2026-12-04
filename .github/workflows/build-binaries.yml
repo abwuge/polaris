@@ -4,7 +4,8 @@ on:
   push:
     branches: ["main"]
     tags: ["v*"]
-    # Keep this list aligned with non_build_path() in scripts/ci_plan.py.
+    # Local-state and ignore-file changes must still run repository hygiene.
+    # The planner skips their expensive build jobs.
     # GitHub does not apply path filters to tag pushes.
     paths-ignore:
       - 'README.md'
@@ -12,10 +13,6 @@ on:
       - 'LICENSE'
       - 'docs/**'
       - 'assets/branding/README.md'
-      - '.agent/**'
-      - '.codex/**'
-      - '.claude/**'
-      - '**/.gitignore'
   pull_request:
     paths-ignore:
       - 'README.md'
@@ -23,10 +20,6 @@ on:
       - 'LICENSE'
       - 'docs/**'
       - 'assets/branding/README.md'
-      - '.agent/**'
-      - '.codex/**'
-      - '.claude/**'
-      - '**/.gitignore'
   workflow_dispatch:
     inputs:
       release_packages:
@@ -75,11 +68,7 @@ jobs:
       - name: reject tracked local files and build outputs
         shell: bash
         run: |
-          tracked_ignored="$(git ls-files --cached --ignored --exclude-per-directory=.gitignore)"
-          if [[ -n "$tracked_ignored" ]]; then
-            printf 'Tracked ignored paths:\n%s\n' "$tracked_ignored"
-            exit 1
-          fi
+          python3 scripts/check-repo-hygiene.py
       - name: test CI selection
         run: python3 -m unittest discover -s scripts -p test_ci_plan.py
       - name: select affected modules
