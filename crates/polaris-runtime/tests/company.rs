@@ -145,6 +145,32 @@ async fn assistant_followup_extends_the_previous_request() {
 }
 
 #[tokio::test]
+async fn retry_after_failed_acceptance_extends_the_live_request() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![done(), done(), edit("required.txt", "done"), done()]);
+    let (runner, store) = setup(&work, &db, root.clone(), Script::new(vec![]),
+        Script::new(vec![]), Arc::new(Quality)).await;
+    let task = prepare_checked_fixture(&runner, &store, "Create required.txt".into(),
+        dod(&[&check_file("required.txt")])).await.unwrap();
+    let guidance = store.send_user_message(task, uuid::Uuid::new_v4(),
+        "Keep this guidance in its original request position.".into(), vec![], false, None)
+        .await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Failed);
+    let before = root.calls.lock().unwrap().len();
+    store.set_task_status(task, TaskStatus::Running).await.unwrap();
+    assert_eq!(runner.run_retry(task).await.unwrap().status, TaskStatus::Succeeded);
+    let calls = root.calls.lock().unwrap();
+    let last = &calls[before - 1];
+    let retry = &calls[before];
+    assert!(last.messages.iter().any(|message| message.content.contains(&guidance.id.to_string())));
+    assert_eq!(retry.prompt_cache_key, last.prompt_cache_key);
+    assert!(retry.response_input().starts_with(&last.response_input()));
+    assert!(retry.messages.iter().any(|message| message.content.contains("Retry the latest unfinished request")));
+    assert_eq!(std::fs::read_to_string(work.path().join("required.txt")).unwrap(), "done");
+}
+
+#[tokio::test]
 async fn live_reflection_reuses_execution_prefix_and_applies_during_work() {
     struct LiveModel {
         calls: Mutex<Vec<LlmRequest>>,

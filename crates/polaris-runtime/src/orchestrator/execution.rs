@@ -149,15 +149,23 @@ impl RunContext {
             .as_ref()
             .filter(|_| node.parent_id.is_none());
         let goal = followup.map_or(&node.instruction, |(original, _)| original);
-        let retained = if followup.is_some() && !self.review_saved_work {
+        let retained = if followup.is_some() {
             self.runner.execution_sessions.take(self.task, &binding).await
                 .filter(|executor| executor.workspace() == workspace)
         } else {
             None
         };
+        if followup.is_some() {
+            tracing::info!(task_id = %self.task, reused = retained.is_some(), "assistant execution session continuation");
+        }
         let request_title = node.id == self.root && !self.review_saved_work;
         let mut executor = if let Some(mut executor) = retained {
             executor.resume(self.runner.config.context.clone());
+            if self.review_saved_work {
+                if let Some((_, context)) = followup {
+                    executor.continue_from_state(context.clone());
+                }
+            }
             executor
         } else {
             let client = binding
@@ -656,7 +664,7 @@ impl RunContext {
                 }
             }
         }.await;
-        if is_root && result.is_ok() {
+        if is_root {
             self.runner.execution_sessions.retain(self.task, binding, executor).await;
         }
         result

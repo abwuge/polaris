@@ -88,7 +88,7 @@ pub struct Orchestrator {
     execution_sessions: Arc<ExecutionSessions>,
     chat_dispatch: Option<Arc<crate::conversations::ChatDispatch>>,
 }
-/// Bounded assistant sessions for follow-ups.
+/// Bounded in-process assistant sessions for continuing a task.
 #[derive(Default)]
 pub struct ExecutionSessions(Mutex<VecDeque<RetainedExecutor>>);
 
