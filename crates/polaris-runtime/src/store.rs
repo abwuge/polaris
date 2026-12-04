@@ -148,6 +148,13 @@ impl Store {
         let stmts = [
             "CREATE TABLE IF NOT EXISTS decision_agents (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS agent_nodes (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, body TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS root_execution (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                agent_id TEXT NOT NULL,
+                state_json TEXT NOT NULL,
+                pending_effect TEXT,
+                waiting_effect TEXT
+            )",
             "CREATE TABLE IF NOT EXISTS event_agents (task_id TEXT NOT NULL, seq INTEGER NOT NULL, agent_id TEXT NOT NULL, PRIMARY KEY(task_id,seq))",
             "CREATE TABLE IF NOT EXISTS goals (
                 id TEXT PRIMARY KEY,
@@ -587,6 +594,71 @@ impl Store {
     }
 
     // ----- Events -----------------------------------------------------------
+
+    pub(crate) async fn root_execution(
+        &self,
+        task: TaskId,
+        agent: polaris_core::AgentId,
+    ) -> Result<Option<(crate::executor::ExecutorState, Option<String>)>> {
+        let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT state_json, pending_effect, waiting_effect FROM root_execution WHERE task_id=? AND agent_id=?",
+        )
+        .bind(task.to_string())
+        .bind(agent.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(state, pending, waiting)| {
+            let effects = match (pending, waiting) {
+                (Some(pending), Some(waiting)) => Some(format!("{pending}\nWhile waiting for delegation: {waiting}")),
+                (pending, waiting) => pending.or(waiting),
+            };
+            Ok((serde_json::from_str(&state)?, effects))
+        }).transpose()
+    }
+
+    pub(crate) async fn save_root_execution(
+        &self,
+        task: TaskId,
+        agent: polaris_core::AgentId,
+        state: &crate::executor::ExecutorState,
+        pending_effect: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO root_execution(task_id,agent_id,state_json,pending_effect) VALUES(?,?,?,?)
+             ON CONFLICT(task_id) DO UPDATE SET agent_id=excluded.agent_id,
+               state_json=excluded.state_json,pending_effect=excluded.pending_effect,waiting_effect=NULL",
+        )
+        .bind(task.to_string())
+        .bind(agent.to_string())
+        .bind(serde_json::to_string(state)?)
+        .bind(pending_effect)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn save_root_waiting_execution(
+        &self,
+        task: TaskId,
+        agent: polaris_core::AgentId,
+        state: &crate::executor::ExecutorState,
+        waiting_effect: Option<&str>,
+    ) -> Result<()> {
+        let updated = sqlx::query(
+            "UPDATE root_execution SET state_json=?, waiting_effect=?
+             WHERE task_id=? AND agent_id=? AND pending_effect IS NOT NULL",
+        )
+        .bind(serde_json::to_string(state)?)
+        .bind(waiting_effect)
+        .bind(task.to_string())
+        .bind(agent.to_string())
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(StoreError::Invalid("waiting root is missing its pending delegation".into()));
+        }
+        Ok(())
+    }
 
     pub async fn append_event(&self, event: &Event) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;

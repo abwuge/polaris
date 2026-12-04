@@ -26,6 +26,22 @@ pub struct UserMessage<'a> {
     pub images: Vec<ImageAttachment>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct RecoveryContext {
+    requests: Vec<ChatMessage>,
+    deliveries: Vec<ChatMessage>,
+    pub(crate) activity: Vec<ChatMessage>,
+    last_shell_action: Option<RecoveryShellAction>,
+}
+
+#[derive(Serialize)]
+struct RecoveryShellAction {
+    event_seq: u64,
+    command: String,
+    intent: Option<String>,
+    shell_exit_code: Option<i32>,
+}
+
 impl Store {
     pub(crate) async fn initialize_chat_schema(&self) -> Result<()> {
         for stmt in [
@@ -352,19 +368,65 @@ impl Store {
             .transpose()
     }
 
-    pub(crate) async fn retry_context(
+    pub(crate) async fn retry_context(&self, task: TaskId, role: AgentId) -> Result<RecoveryContext> {
+        let (mut requests, activity): (Vec<_>, Vec<_>) = self
+            .role_chat(task, role)
+            .await?
+            .into_iter()
+            .partition(|message| matches!(message.sender, ChatSender::User));
+        let (mut deliveries, mut activity): (Vec<_>, Vec<_>) = activity
+            .into_iter()
+            .partition(|message| message.kind == ChatKind::Delivery);
+        // Tool-heavy sessions must not displace earlier requests or accepted deliveries.
+        for message in requests.iter_mut().chain(&mut deliveries).chain(&mut activity) {
+            message.images.clear();
+            message.deliveries.retain(|delivery| delivery.role == role);
+        }
+        Ok(RecoveryContext {
+            requests: bound_conversation(requests),
+            deliveries: bound_conversation(deliveries),
+            activity: bound_conversation(activity),
+            last_shell_action: self.last_recovery_shell_action(task, role).await?,
+        })
+    }
+
+    async fn last_recovery_shell_action(
         &self,
         task: TaskId,
         role: AgentId,
-    ) -> Result<(Vec<ChatMessage>, Vec<ChatMessage>)> {
-        let (mut requests, mut activity): (Vec<_>, Vec<_>) = self.role_chat(task, role).await?
-            .into_iter()
-            .partition(|message| matches!(message.sender, ChatSender::User));
-        // Tool-heavy sessions must not displace the user's earlier corrections.
-        for message in requests.iter_mut().chain(&mut activity) {
-            message.images.clear();
+    ) -> Result<Option<RecoveryShellAction>> {
+        // Role activity can follow a shell dispatch without recording its outcome.
+        // A subsequent actual step or delivery supersedes the last shell action.
+        let row = sqlx::query(
+            "SELECT e.seq, e.kind_json, e.executor_intent FROM events e
+             JOIN event_agents a ON a.task_id=e.task_id AND a.seq=e.seq
+             WHERE e.task_id=? AND a.agent_id=?
+               AND json_extract(e.kind_json, '$.type') IN ('tool_call', 'self_report', 'executor_exited')
+             ORDER BY e.seq DESC LIMIT 1",
+        )
+        .bind(task.to_string())
+        .bind(role.0.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let EventKind::ToolCall(ToolCall { tool, command: Some(command), exit_code, .. }) =
+            serde_json::from_str(row.get("kind_json"))?
+        else {
+            return Ok(None);
+        };
+        if tool != "run" {
+            return Ok(None);
         }
-        Ok((bound_conversation(requests), bound_conversation(activity)))
+        let intent = row.get::<Option<String>, _>("executor_intent");
+        Ok(Some(RecoveryShellAction {
+            event_seq: row.get::<i64, _>("seq") as u64,
+            command: self.redact(&command).await,
+            intent: match intent {
+                Some(intent) => Some(self.redact(&intent).await),
+                None => None,
+            },
+            shell_exit_code: exit_code,
+        }))
     }
 
     pub(crate) async fn followup_context(

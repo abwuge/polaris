@@ -1658,6 +1658,174 @@ async fn terminal_child_failure_wakes_parent_while_unaffected_sibling_runs() {
     assert!(store.chat_messages(task).await.unwrap().iter().all(|m| m.sender != ChatSender::User));
 }
 
+fn interruptible_shell(workspace: &std::path::Path) -> &'static str {
+    if cfg!(windows) {
+        std::fs::write(
+            workspace.join("interrupt.cmd"),
+            "@echo off\r\necho started>>dispatch-log\r\n:wait\r\nping -n 2 127.0.0.1 > nul\r\ngoto wait\r\n",
+        ).unwrap();
+        "interrupt.cmd"
+    } else {
+        "echo started >> dispatch-log; while :; do sleep 0.05; done"
+    }
+}
+
+#[tokio::test]
+async fn continuation_restores_executor_input_after_interrupted_shell() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let command = interruptible_shell(work.path());
+    let before = Script::new(vec![
+        edit("prepared.txt", "completed prerequisite"),
+        json!({"step":"run","command":command,"intent":"start the test operation"}),
+    ]);
+    let (runner, store) = setup(&work, &db, before.clone(), Script::new(vec![]), Script::new(vec![]), Arc::new(Quality)).await;
+    let task = runner.prepare("Prepare and run the fixture".into()).await.unwrap();
+    store.send_user_message(task, uuid::Uuid::new_v4(), "Preserve the prepared file".into(), vec![], false, None).await.unwrap();
+    store.role_message(task, AgentId::new(), vec![], ChatKind::Tool,
+        "Private observation from another role".into(), None).await.unwrap();
+    let running = tokio::spawn(async move { runner.run_prepared(task).await });
+    let log = work.path().join("dispatch-log");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while std::fs::read_to_string(&log).unwrap_or_default().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+    drop(store);
+
+    let after = Script::new(vec![
+        json!({"step":"read","file":"dispatch-log","intent":"verify the actual interruption outcome"}),
+        done(),
+    ]);
+    let (runner, store) = setup(&work, &db, after.clone(), Script::new(vec![]), Script::new(vec![]), Arc::new(Quality)).await;
+    assert_eq!(store.reconcile_orphaned_tasks().await.unwrap(), 1);
+    assert!(store.resume_submitted_task(TaskId::new(), "continue", task).await.unwrap());
+    assert_eq!(runner.run_continued(task).await.unwrap().status, TaskStatus::Succeeded);
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().collect::<Vec<_>>(), ["started"]);
+    assert_eq!(std::fs::read_to_string(work.path().join("prepared.txt")).unwrap(), "completed prerequisite");
+
+    let before = before.calls.lock().unwrap();
+    let after = after.calls.lock().unwrap();
+    let original_step = before[1].messages.iter().find(|message| message.content.starts_with("step 1: ")).unwrap();
+    let resumed_step = after[0].messages.iter().find(|message| message.content.starts_with("step 1: ")).unwrap();
+    assert_eq!(serde_json::to_value(original_step).unwrap(), serde_json::to_value(resumed_step).unwrap());
+    let resumed_input = after[0].messages.iter().map(|message| message.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(resumed_input.contains("Preserve the prepared file"));
+    assert!(resumed_input.contains(command));
+    assert!(resumed_input.contains("No completed result was saved"));
+    assert!(resumed_input.contains("Check its actual outcome"));
+    assert!(!resumed_input.contains("Recovery history (oldest first"));
+    assert!(!resumed_input.contains("Private observation from another role"));
+    assert!(after[1].messages.iter().any(|message| message.content.starts_with("step 2: ") && message.content.contains("verify the actual interruption outcome")));
+}
+
+#[tokio::test]
+async fn continuation_restores_waiting_shell_and_active_delegation() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let command = interruptible_shell(work.path());
+    let mut assignment = delegate(vec![subtask(
+        "blocked worker", "executor", "write child.txt", &check_file("child.txt"),
+    )]);
+    assignment["intent"] = json!("delegate the independent child file");
+    let before = Script::new(vec![
+        assignment,
+        edit("waiting-prepared.txt", "completed while waiting"),
+        json!({"step":"run","command":command,"intent":"start the waiting shell operation"}),
+    ]);
+    let worker = Arc::new(RepairingWorker {
+        script: Script::new(vec![edit("child.txt", "done"), done()]),
+        entered: Notify::new(),
+        resume: Notify::new(),
+    });
+    let (runner, store) = setup(&work, &db, before, worker.clone(), Script::new(vec![]), Arc::new(Quality)).await;
+    let task = runner.prepare("Deliver the child file and handle follow-ups".into()).await.unwrap();
+    let assistant = store.agents(task).await.unwrap()[0].id;
+    let running = tokio::spawn(async move { runner.run_prepared(task).await });
+    tokio::time::timeout(Duration::from_secs(5), worker.entered.notified()).await.unwrap();
+    store.send_user_message(task, uuid::Uuid::new_v4(), "Start the waiting operation".into(),
+        vec![assistant], false, None).await.unwrap();
+    let log = work.path().join("dispatch-log");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while std::fs::read_to_string(&log).unwrap_or_default().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+    drop(store);
+
+    let after = Script::new(vec![
+        json!({"step":"read","file":"dispatch-log","intent":"inspect the interrupted waiting shell"}),
+        json!({"step":"blocked","reason":"The independent child did not finish"}),
+    ]);
+    let (runner, store) = setup(&work, &db, after.clone(), Script::new(vec![]), Script::new(vec![]), Arc::new(Quality)).await;
+    assert_eq!(store.reconcile_orphaned_tasks().await.unwrap(), 1);
+    assert!(store.resume_submitted_task(TaskId::new(), "continue", task).await.unwrap());
+    assert_eq!(runner.run_continued(task).await.unwrap().status, TaskStatus::Halted);
+    let calls = after.calls.lock().unwrap();
+    let recovery = calls[0].messages.iter().find(|message| message.content.contains("Interrupted action")).unwrap();
+    for expected in ["delegate 1 tasks; intent: delegate the independent child file", "While waiting for delegation: shell command", command, "start the waiting shell operation", "No completed result was saved", "Check its actual outcome"] {
+        assert!(recovery.content.contains(expected), "missing {expected}: {}", recovery.content);
+    }
+    assert!(calls[0].messages.iter().any(|message| message.content.starts_with("step 2: ")
+        && message.content.contains("wrote") && message.content.contains("waiting-prepared.txt")));
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().collect::<Vec<_>>(), ["started"]);
+}
+
+#[tokio::test]
+async fn continuation_without_state_uses_only_visible_role_history_and_shell_event() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let assistant = Script::new(vec![done()]);
+    let (runner, store) = setup(&work, &db, assistant.clone(), Script::new(vec![]), Script::new(vec![]), Arc::new(Quality)).await;
+    let task = runner.prepare("Original request".into()).await.unwrap();
+    let root = store.agents(task).await.unwrap()[0].id;
+    let other = AgentId::new();
+    store.put_agent(&AgentNode {
+        id: other, task_id: task, parent_id: Some(root), role: AgentRole::Executor,
+        model_binding: None, title: "Other member".into(), instruction: String::new(),
+        verification: None, status: AgentStatus::Cancelled, result: String::new(),
+    }).await.unwrap();
+    store.send_user_message(task, uuid::Uuid::new_v4(), "Earlier addressed correction".into(), vec![], false, None).await.unwrap();
+    store.role_message(task, root, vec![], ChatKind::Delivery, "Previous accepted delivery".into(), None).await.unwrap();
+    store.role_message(task, root, vec![], ChatKind::Tool, "Completed prerequisite observation".into(), None).await.unwrap();
+    store.submit_user_message(polaris_runtime::chat::UserMessage {
+        task, id: uuid::Uuid::new_v4(), content: "Unrelated private request".into(),
+        recipients: vec![other], broadcast: false, confirmation: None, private: true,
+        quote: None, images: vec![],
+    }).await.unwrap();
+    let shell = |command: &str, exit_code| EventKind::ToolCall(ToolCall {
+        tool: "run".into(), command: Some(command.into()), file: None, lines_changed: None,
+        exit_code, error: None,
+    });
+    for (seq, agent, kind) in [
+        (64, root, shell("detached-restart-fixture", Some(0))),
+        (65, root, EventKind::RoleActivity { role: AgentRole::Assistant, status: RoleStatus::Running,
+            model: "fixture".into(), summary: "Next step".into(), input_tokens: 0,
+            output_tokens: 0, cached_input_tokens: None }),
+        (66, other, shell("unrelated-private-command", None)),
+    ] {
+        store.append_event(&Event {
+            seq: EventSeq(seq), task_id: task, agent_id: Some(agent), timestamp: chrono::Utc::now(),
+            kind, executor_intent: None,
+        }).await.unwrap();
+    }
+    store.finish_task_and_pending_chat(task, TaskStatus::Aborted).await.unwrap();
+    assert!(store.resume_submitted_task(TaskId::new(), "continue", task).await.unwrap());
+    assert_eq!(runner.run_continued(task).await.unwrap().status, TaskStatus::Succeeded);
+    let calls = assistant.calls.lock().unwrap();
+    let input = calls[0].messages.iter().map(|message| message.content.as_str()).collect::<Vec<_>>().join("\n");
+    for expected in ["Earlier addressed correction", "Previous accepted delivery", "Completed prerequisite observation", "detached-restart-fixture", "recorded exit code describes the shell only", "Check the actual outcome"] {
+        assert!(input.contains(expected), "missing {expected}: {input}");
+    }
+    assert!(!input.contains("Unrelated private request"));
+    assert!(!input.contains("unrelated-private-command"));
+    assert!(!work.path().join("detached-restart-fixture").exists());
+}
+
 #[tokio::test]
 async fn concrete_external_blocker_pauses_instead_of_repeating_and_can_continue() {
     let work = tempfile::tempdir().unwrap();

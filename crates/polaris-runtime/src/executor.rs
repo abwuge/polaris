@@ -197,6 +197,22 @@ pub struct Executor {
     compacted_items: Vec<serde_json::Value>,
 }
 
+/// Logical execution state. Connections and workspace baselines are recreated in the new process.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ExecutorState {
+    history: Vec<HistoryEntry>,
+    file_observations: VecDeque<FileObservation>,
+    between_steps: Vec<(usize, Message)>,
+    project_peers: Option<ProjectPeerContext>,
+    observations_delivered_through: usize,
+    pending_intervention: Option<String>,
+    followup: Option<String>,
+    title_requested: bool,
+    working_summary: String,
+    archived_steps: usize,
+    compacted_items: Vec<serde_json::Value>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct ProjectPeerContext {
     peers: Vec<crate::project_peers::ProjectPeer>,
@@ -290,6 +306,45 @@ impl Executor {
     pub(crate) fn resume(&mut self, context: polaris_core::ContextSettings) {
         self.context = context;
         self.baseline = None;
+    }
+
+    pub(crate) fn save_state(&self) -> ExecutorState {
+        ExecutorState {
+            history: self.history.clone(),
+            file_observations: self.file_observations.clone(),
+            between_steps: self.between_steps.clone(),
+            project_peers: self.project_peers.clone(),
+            observations_delivered_through: self.observations_delivered_through,
+            pending_intervention: self.pending_intervention.clone(),
+            followup: self.followup.clone(),
+            title_requested: self.title_requested,
+            working_summary: self.working_summary.clone(),
+            archived_steps: self.archived_steps,
+            compacted_items: self.compacted_items.clone(),
+        }
+    }
+
+    pub(crate) fn restore_state(&mut self, state: ExecutorState) {
+        let ExecutorState {
+            history, file_observations, between_steps, project_peers,
+            observations_delivered_through, pending_intervention, followup,
+            title_requested, working_summary, archived_steps, compacted_items,
+        } = state;
+        self.history = history;
+        self.file_observations = file_observations;
+        self.between_steps = between_steps;
+        self.project_peers = project_peers;
+        self.observations_delivered_through = observations_delivered_through;
+        self.pending_intervention = pending_intervention;
+        self.followup = followup;
+        self.title_requested = title_requested;
+        self.working_summary = working_summary;
+        self.archived_steps = archived_steps;
+        self.compacted_items = compacted_items;
+    }
+
+    pub(crate) fn continue_from_state(&mut self, instruction: String) {
+        self.append_context(instruction);
     }
 
     pub fn as_controller(mut self) -> Self {

@@ -3,6 +3,23 @@ use std::collections::HashSet;
 
 use super::*;
 
+fn pending_effect(step: &crate::executor::ExecutorStep) -> Option<String> {
+    use crate::executor::ExecutorStep;
+    match step {
+        ExecutorStep::Run { command, intent } => Some(format!("shell command {command:?}; intent: {intent}")),
+        ExecutorStep::Edit { file, intent, .. } => Some(format!("edit {file:?}; intent: {intent}")),
+        ExecutorStep::Delegate { tasks, intent, .. } => Some(format!("delegate {} tasks; intent: {intent}", tasks.len())),
+        ExecutorStep::Conversation { action, intent } => match action {
+            crate::conversations::ConversationAction::Send { .. }
+            | crate::conversations::ConversationAction::RecordTodo { .. } => {
+                Some(format!("conversation action; intent: {intent}"))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 struct RejectedDelivery {
     fingerprint: Option<[u8; 32]>,
     hard_check_failed: bool,
@@ -120,6 +137,7 @@ impl RunContext {
         stop: &CancellationToken,
     ) -> Result<String> {
         let binding = self.wait(Some(stop), self.node_binding(node)).await?;
+        let is_root = node.id == self.root;
         let followup = self
             .root_followup
             .as_ref()
@@ -152,7 +170,13 @@ impl RunContext {
                 crate::llm::retry::scoped(binding.client.clone(), self.task, node.id),
             )
             .with_agent(node.id);
-            if let Some((_, context)) = followup {
+            let saved = if is_root { self.root_execution.lock().await.take() } else { None };
+            if let Some(saved) = saved {
+                executor.restore_state(saved);
+                if let Some((_, context)) = followup {
+                    executor.continue_from_state(context.clone());
+                }
+            } else if let Some((_, context)) = followup {
                 executor = executor.with_followup(context.clone());
             }
             if node.role != AgentRole::Executor {
@@ -187,7 +211,6 @@ impl RunContext {
         let mut proposal = None;
         let mut acceptance_checks: Vec<crate::qa::CheckResult> = Vec::new();
         let mut checked_revision = None;
-        let is_root = node.id == self.root;
         let review_saved_work = is_root && self.review_saved_work;
         let mut project_peers = is_root.then(crate::project_peers::ProjectPeers::default);
         let result = async {
@@ -250,6 +273,12 @@ impl RunContext {
                             {
                                 acceptance_checks.clear();
                                 checked_revision = None;
+                            }
+                            if is_root {
+                                if let Some(effect) = pending_effect(&step) {
+                                    let effect = self.runner.store.redact(&effect).await;
+                                    self.save_root_execution(&executor, Some(&effect)).await?;
+                                }
                             }
                             let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. });
                             let action = executor.execute_step(step, changes, Some(&conversations));
@@ -368,6 +397,9 @@ impl RunContext {
                         node.status = AgentStatus::Running;
                         self.save_node(node).await?;
                         executor.finish_delegation(step, result);
+                    }
+                    if is_root {
+                        self.save_root_execution(&executor, None).await?;
                     }
                     (completion, user_seq)
                 };
@@ -801,6 +833,11 @@ impl RunContext {
         }
     }
 
+    async fn save_root_execution(&self, executor: &Executor, pending: Option<&str>) -> Result<()> {
+        self.runner.store.save_root_execution(self.task, self.root, &executor.save_state(), pending).await?;
+        Ok(())
+    }
+
     async fn execute_waiting_step(
         self: &Arc<Self>,
         parent: &AgentNode,
@@ -810,8 +847,16 @@ impl RunContext {
         conversations: &crate::conversations::ConversationAccess<'_>,
         stop: &CancellationToken,
     ) -> Result<()> {
-        use crate::executor::ExecutorStep;
-        let interruptible = matches!(step, ExecutorStep::Run { .. });
+        let is_root = parent.id == self.root;
+        if is_root {
+            if let Some(effect) = pending_effect(&step) {
+                let effect = self.runner.store.redact(&effect).await;
+                self.runner.store.save_root_waiting_execution(
+                    self.task, parent.id, &executor.save_state(), Some(&effect),
+                ).await?;
+            }
+        }
+        let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. });
         let action = executor.execute_step(step, None, Some(conversations));
         let result = if interruptible {
             self.wait(Some(stop), async { Ok(action.await) }).await?
@@ -847,6 +892,11 @@ impl RunContext {
             // batch may run without discarding its parent executor.
             let result = self.delegate(parent, &executor.workspace(), tasks, None).await?;
             executor.finish_delegation(step, result);
+        }
+        if is_root {
+            self.runner.store.save_root_waiting_execution(
+                self.task, parent.id, &executor.save_state(), None,
+            ).await?;
         }
         Ok(())
     }
@@ -901,7 +951,7 @@ impl RunContext {
                 continue;
             }
             let instruction = if let Some(previous) = &previous {
-                let (_, activity) = self.runner.store.retry_context(self.task, id).await?;
+                let activity = self.runner.store.retry_context(self.task, id).await?.activity;
                 let recent = activity.iter().rev().take(6).rev().map(|message| {
                     message.content.chars().take(1000).collect::<String>()
                 }).collect::<Vec<_>>().join("\n");
