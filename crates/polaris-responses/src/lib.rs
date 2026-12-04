@@ -1,4 +1,5 @@
 //! Shared Responses protocol transport, independent of model providers.
+pub mod image_generation;
 pub mod remote_compaction;
 pub mod responses;
 pub mod responses_ws;

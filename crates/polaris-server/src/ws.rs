@@ -1495,7 +1495,7 @@ mod memory_protocol_tests {
         original_goal: &str,
         activity: &str,
     ) {
-        assert!(request.system.as_deref().unwrap_or_default().contains("the user's assistant"));
+        assert!(request.system.as_deref().unwrap_or_default().contains("the user's general-purpose assistant"));
         for expected in [format!("{action} the latest unfinished request").as_str(), original_goal, activity] {
             assert!(request.messages.iter().any(|m| m.content.contains(expected)),
                 "missing original conversation context: {expected}");

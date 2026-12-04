@@ -115,6 +115,16 @@ impl Client {
 
 #[async_trait]
 impl LlmClient for Client {
+    fn supports_image_generation(&self) -> bool { self.binding.image_generation }
+    async fn generate_image(&self, request: polaris_plugin_sdk::llm::ImageGenerationRequest)
+        -> Result<polaris_plugin_sdk::llm::GeneratedImage, LlmError> {
+        if !self.binding.image_generation {
+            return Err(LlmError::Provider("当前插件未提供原生图像生成".into()));
+        }
+        self.worker.call::<Result<polaris_plugin_sdk::llm::GeneratedImage,LlmError>>(
+            "generate_image", (&self.profile, request)).await
+            .map_err(|error| LlmError::Provider(error.to_string()))?
+    }
     fn uses_remote_compaction(&self, _model: &polaris_plugin_sdk::llm::ModelId) -> bool { self.binding.remote_compaction }
     fn execution_identity(&self) -> Option<u64> {
         self.binding.identity

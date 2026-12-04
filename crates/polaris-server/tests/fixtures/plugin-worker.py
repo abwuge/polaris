@@ -11,7 +11,7 @@ for line in sys.stdin:
     method, data = request["method"], request["data"]
     try:
         if method == "describe":
-            value = [2, os.path.basename(os.environ["POLARIS_PLUGIN_DATA"])]
+            value = [3, os.path.basename(os.environ["POLARIS_PLUGIN_DATA"])]
         elif method == "configure":
             configured = data["settings"]
             value = None
@@ -23,7 +23,7 @@ for line in sys.stdin:
             calls += 1
             value = {"vectors": [[3.0, 4.0] for _ in data["texts"]], "tokens": calls}
         elif method == "model_binding":
-            value = {"identity": 42, "sessions": True, "remote_compaction": True}
+            value = {"identity": 42, "sessions": True, "remote_compaction": True, "image_generation": False}
         elif method == "open_session":
             assert data[2] == 42 and data[0] not in sessions
             sessions.add(data[0])

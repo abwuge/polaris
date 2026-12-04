@@ -27,6 +27,14 @@ impl ChatGptClient {
 }
 #[async_trait]
 impl LlmClient for ChatGptClient {
+    fn supports_image_generation(&self) -> bool { true }
+    async fn generate_image(&self, request: polaris_plugin_sdk::llm::ImageGenerationRequest)
+        -> Result<polaris_plugin_sdk::llm::GeneratedImage, LlmError> {
+        let token = self.auth.access_token(&self.provider_id).await
+            .map_err(|e| LlmError::Provider(e.to_string()))?;
+        polaris_responses::image_generation::generate(&self.http, "https://api.openai.com/v1",
+            Some(&token), request, Some(subscription_error)).await
+    }
     fn uses_remote_compaction(&self, _model: &polaris_plugin_sdk::llm::ModelId) -> bool { true }
     fn execution_identity(&self) -> Option<u64> {
         Some(self.execution_identity)

@@ -17,6 +17,10 @@ struct ReasoningClient {
 
 #[async_trait::async_trait]
 impl LlmClient for ReasoningClient {
+    fn supports_image_generation(&self) -> bool { self.inner.supports_image_generation() }
+    async fn generate_image(&self, request: super::ImageGenerationRequest) -> Result<super::GeneratedImage, LlmError> {
+        self.inner.generate_image(request).await
+    }
     fn uses_remote_compaction(&self, model: &polaris_plugin_sdk::llm::ModelId) -> bool { self.inner.uses_remote_compaction(model) }
     fn execution_identity(&self) -> Option<u64> {
         use std::hash::{DefaultHasher, Hash, Hasher};
@@ -98,7 +102,7 @@ impl Models {
         let profiles = self.store.list_providers().await?;
         let discovered = futures_util::future::join_all(profiles.into_iter().map(|profile| async {
             let plugin = self.provider(&profile.protocol).ok()?;
-            if !plugin.ready(&profile).await.unwrap_or(false) {
+            if !tokio::time::timeout(std::time::Duration::from_secs(5), plugin.ready(&profile)).await.ok().and_then(Result::ok).unwrap_or(false) {
                 return None;
             }
             let models = tokio::time::timeout(

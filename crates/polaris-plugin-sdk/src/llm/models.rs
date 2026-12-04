@@ -8,6 +8,7 @@ pub struct ModelBinding {
     pub identity: Option<u64>,
     pub sessions: bool,
     pub remote_compaction: bool,
+    pub image_generation: bool,
 }
 
 pub struct AccountLogin {

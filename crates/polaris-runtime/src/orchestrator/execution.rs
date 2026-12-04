@@ -7,6 +7,7 @@ use super::*;
 fn pending_effect(step: &crate::executor::ExecutorStep) -> Option<String> {
     use crate::executor::ExecutorStep;
     match step {
+        ExecutorStep::GenerateImage { filename, intent, .. } => Some(format!("generate image {filename:?}; intent: {intent}")),
         ExecutorStep::Run { command, intent } => Some(format!("shell command {command:?}; intent: {intent}")),
         ExecutorStep::Edit { file, intent, .. } => Some(format!("edit {file:?}; intent: {intent}")),
         ExecutorStep::Delegate { tasks, intent, .. } => Some(format!("delegate {} tasks; intent: {intent}", tasks.len())),
@@ -134,6 +135,18 @@ fn check_tail(text: &str) -> String {
     text[start..].to_owned()
 }
 
+fn delivery_fingerprint(workspace: Option<[u8; 32]>, artifacts: &[crate::artifacts::PreparedArtifact]) -> Option<[u8; 32]> {
+    if artifacts.is_empty() { return workspace; }
+    let mut digest = sha2::Sha256::new();
+    if let Some(hash) = workspace { digest.update(hash); }
+    for a in artifacts {
+        digest.update(a.reference.sha256.as_bytes());
+        digest.update(a.reference.name.as_bytes());
+        digest.update(a.reference.mime.as_bytes());
+    }
+    Some(digest.finalize().into())
+}
+
 impl RunContext {
     pub(super) fn node<'a>(
         self: &'a Arc<Self>,
@@ -246,11 +259,18 @@ impl RunContext {
             crate::llm::retry::scoped(binding.client.clone(), self.task, node.id))
         .with_agent(node.id)
         .with_durable_context(self.runner.store.clone(), self.task, node.id);
+        if node.role != AgentRole::Executor { executor = executor.as_controller(); }
+        executor = executor.with_conversations();
         let request_title = is_root && !self.review_saved_work;
         let has_saved = saved.is_some();
         if let Some(saved) = saved {
             executor.restore_state(saved);
-            if !same_assignment { executor.start_assignment(); }
+            if !same_assignment {
+                executor.start_assignment();
+                if is_root && self.previous_status == Some(TaskStatus::Succeeded) {
+                    executor.retire_completed_observations().await.map_err(|error| RoleError::new(error.to_string()))?;
+                }
+            }
             if let Some((_, context)) = followup {
                 executor.continue_from_state(context.clone());
             } else if !is_root && !same_assignment {
@@ -261,11 +281,10 @@ impl RunContext {
             if let Some((_, context)) = followup {
                 executor = executor.with_followup(context.clone());
             }
-            if node.role != AgentRole::Executor {
-                executor = executor.as_controller()
-                    .with_delegation_models(self.wait(Some(stop), self.delegation_models()).await?);
-            }
-            executor = executor.with_conversations();
+
+        }
+        if is_root {
+            executor.configure_visual_tool(binding.client.clone(), artifact_staging.clone(), !same_assignment);
         }
         if is_root && !same_assignment {
             executor.append_context(format!("For a requested file or visual deliverable, create the actual files in this turn's private output directory (create it when needed): {}. Use deliver with the files; never send local filesystem links. Existing files in the workspace can also be delivered. PNG, JPEG and WebP render inline; other formats are downloadable.", artifact_staging.display()));
@@ -381,7 +400,10 @@ impl RunContext {
                                 control.pending_effects.push(PendingEffect { description, step: Some(step.clone()) });
                                 self.commit_execution(node.id, &executor, &control).await?;
                             }
-                            let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. });
+                            let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. } | crate::executor::ExecutorStep::GenerateImage { .. });
+                            if matches!(step, crate::executor::ExecutorStep::ListModels { .. }) {
+                                executor.set_delegation_models(self.wait(Some(stop), self.delegation_models()).await?);
+                            }
                             let action = executor.execute_step(step, changes, Some(&conversations));
                             if interruptible {
                                 match self.wait(Some(stop), async { Ok(action.await) }).await {
@@ -521,8 +543,8 @@ impl RunContext {
                     // A root informational answer is a first-class delivery, not
                     // an engineering submission. A failed task's status remains
                     // unchanged when the user merely asks about it.
-                    if is_reply && (!is_root || control.review.action_taken
-                        || (answer_status.is_none() && (review_saved_work
+                    if is_reply && (!is_root
+                        || (answer_status.is_none() && (control.review.action_taken || review_saved_work
                             || !control.review.dod.criteria.is_empty()
                             || !control.review.dod.checks.is_empty()))) {
                         executor.inject_intervention("A reply is only for an informational root request. Complete the actual action and use done; do not bypass acceptance or mark unfinished work complete.".into());
@@ -583,7 +605,8 @@ impl RunContext {
                     // Only the explicitly informational reply action bypasses
                     // independent review. A done proposal still requires review,
                     // including claims of external effects or an empty diff.
-                    if is_reply && evidence.as_ref().is_some_and(|changes| !changes.paths.is_empty()) {
+                    let changed_workspace = evidence.as_ref().is_some_and(|changes| !changes.paths.is_empty());
+                    if is_reply && answer_status.is_none() && changed_workspace {
                         executor.inject_intervention("This turn changed the workspace. Use done for the action and its verification, not an informational reply.".into());
                         control.review.clear_proposal();
                         self.commit_execution(node.id, &executor, &control).await?;
@@ -597,13 +620,10 @@ impl RunContext {
                             "name":a.reference.name,"mime":a.reference.mime,"size_bytes":a.reference.size_bytes,"sha256":a.reference.sha256
                         })).collect();
                         tool_output.push(format!("Runtime-validated attachment bytes for this delivery: {}", serde_json::to_string(&validated).unwrap_or_default()));
-                        // Review cache must also distinguish staged files outside the workspace.
-                        let mut digest = sha2::Sha256::new();
-                        if let Some(hash) = fingerprint { digest.update(hash); }
-                        digest.update(serde_json::to_vec(&validated).unwrap_or_default());
-                        fingerprint = Some(digest.finalize().into());
+                        fingerprint = delivery_fingerprint(fingerprint, &artifacts);
                     }
-                    let outcome = if is_reply || artifact_only { None } else {
+                    let direct_reply = is_reply && !control.review.action_taken && !changed_workspace;
+                    let outcome = if direct_reply || artifact_only { None } else {
                         if self.request_revision(node).await? != user_seq {
                             control.review.clear_proposal();
                             self.commit_execution(node.id, &executor, &control).await?;
@@ -703,7 +723,7 @@ impl RunContext {
                                 // A check may itself generate files. Record the
                                 // post-check workspace revision, not the old one.
                                 evidence = executor.workspace_evidence().await?;
-                                fingerprint = evidence.as_ref().map(|e| e.fingerprint);
+                                fingerprint = delivery_fingerprint(evidence.as_ref().map(|e| e.fingerprint), &artifacts);
                                 control.review.checked_revision = Some((fingerprint, user_seq, review_verification.checks.clone()));
                                 self.commit_execution(node.id, &executor, &control).await?;
                                 if self.memory_enabled().await {
@@ -715,7 +735,7 @@ impl RunContext {
                                         result.exit_code, result.stdout, result.stderr), None).await?;
                             }
                         }
-                        let current_turn = is_root && self.previous_status == Some(TaskStatus::Succeeded);
+                        let current_turn = is_root && (self.previous_status == Some(TaskStatus::Succeeded) || answer_status.is_some());
                         let guidance = self.runner.store.review_guidance(
                             self.task, node.id, user_seq,
                             if current_turn { self.chat_start } else { 0 },
@@ -1066,7 +1086,10 @@ impl RunContext {
             control.pending_effects.push(PendingEffect { description, step: Some(step.clone()) });
             self.commit_execution(parent.id, executor, control).await?;
         }
-        let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. });
+        let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. } | crate::executor::ExecutorStep::GenerateImage { .. });
+        if matches!(step, crate::executor::ExecutorStep::ListModels { .. }) {
+            executor.set_delegation_models(self.wait(Some(stop), self.delegation_models()).await?);
+        }
         let action = executor.execute_step(step, None, Some(conversations));
         let result = if interruptible {
             self.wait(Some(stop), async { Ok(action.await) }).await?

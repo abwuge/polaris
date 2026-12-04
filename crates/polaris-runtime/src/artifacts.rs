@@ -128,6 +128,34 @@ pub(crate) async fn prepare_artifacts(workspace: PathBuf, staging: PathBuf, file
         .map_err(|e| invalid(e.to_string()))?
 }
 
+/// Materialize the provider result only in the current round's output area.
+pub(crate) async fn save_generated_png(staging: PathBuf, filename: String, data: String) -> Result<PathBuf> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        if data.len() > MAX_FILE_BYTES.div_ceil(3) * 4 {
+            return Err(invalid("图像生成结果超过 16 MiB"));
+        }
+        let bytes = STANDARD.decode(data).map_err(|_| invalid("图像生成结果的 Base64 无效"))?;
+        if bytes.is_empty() || bytes.len() > MAX_FILE_BYTES || mime(&filename, &bytes)? != "image/png" {
+            return Err(invalid("图像生成未返回有效 PNG"));
+        }
+        std::fs::create_dir_all(&staging).map_err(|e| invalid(e.to_string()))?;
+        let path = staging.join(&filename);
+        // Publish complete bytes atomically, with no overwrite of prior results.
+        let temporary = staging.join(format!(".{}.tmp", Uuid::new_v4()));
+        let result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::hard_link(&temporary, &path)?;
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(temporary);
+        result.map_err(|e| invalid(e.to_string()))?;
+        Ok(path)
+    }).await.map_err(|error| invalid(error.to_string()))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

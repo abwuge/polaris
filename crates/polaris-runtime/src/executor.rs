@@ -114,6 +114,13 @@ pub enum ExecutorStep {
         action: ConversationAction,
         intent: String,
     },
+    ListModels { intent: String },
+    GenerateImage {
+        prompt: String,
+        filename: String,
+        size: String,
+        intent: String,
+    },
     /// Self-report — advisory only.
     Report {
         current_action: String,
@@ -199,6 +206,8 @@ pub struct Executor {
     pending_usage: TokenUsage,
     context: polaris_core::ContextSettings,
     context_client: Arc<dyn LlmClient>,
+    visual_tool: Option<(Arc<dyn LlmClient>, PathBuf)>,
+    model_inventory: Option<String>,
     working_summary: String,
     archived_steps: usize,
     context_changed: bool,
@@ -211,7 +220,6 @@ pub struct Executor {
 /// Logical execution state. Only the transport connection is ephemeral.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ExecutorState {
-    system: String,
     can_delegate: bool,
     goal_text: String,
     dod: Vec<String>,
@@ -272,6 +280,8 @@ impl Executor {
             prompt_cache_key: uuid::Uuid::new_v4().to_string(),
             can_delegate: false,
             context_client: client.clone(),
+            visual_tool: None,
+            model_inventory: None,
             client,
             model,
             workspace,
@@ -340,7 +350,6 @@ impl Executor {
 
     pub(crate) fn save_state(&self) -> ExecutorState {
         ExecutorState {
-            system: self.system.clone(),
             can_delegate: self.can_delegate,
             goal_text: self.goal_text.clone(),
             dod: self.dod.clone(),
@@ -365,13 +374,12 @@ impl Executor {
 
     pub(crate) fn restore_state(&mut self, state: ExecutorState) {
         let ExecutorState {
-            system, can_delegate, goal_text, dod, workspace, baseline, task_title,
+            can_delegate, goal_text, dod, workspace, baseline, task_title,
             active_assignment, latest_intervention,
             history, file_observations, between_steps, project_peers,
             observations_delivered_through, pending_intervention, followup,
             title_requested, working_summary, archived_steps, compacted_items,
         } = state;
-        self.system = system;
         self.can_delegate = can_delegate;
         self.goal_text = goal_text;
         self.dod = dod;
@@ -401,6 +409,32 @@ impl Executor {
         self.pending_intervention = None;
     }
 
+    pub(crate) async fn retire_completed_observations(&mut self) -> Result<()> {
+        if !self.context.enabled || self.durable.is_none() { return Ok(()); }
+        let is_bulk = |entry: &HistoryEntry| matches!(entry.step,
+            ExecutorStep::Read { .. } | ExecutorStep::Run { .. } | ExecutorStep::Conversation { .. });
+        let total: usize = self.history.iter().filter(|h| is_bulk(h)).map(|h| h.observation.len()).sum();
+        if total <= 64 * 1024 { return Ok(()); }
+        let mut archive = Vec::new();
+        for (index, entry) in self.history.iter_mut().enumerate() {
+            if !is_bulk(entry) || entry.observation.len() <= 2048 { continue; }
+            let mut tail = entry.observation.len().saturating_sub(768);
+            while !entry.observation.is_char_boundary(tail) { tail += 1; }
+            let compact = format!("{}\n[Completed-turn tool output archived; {} bytes. Retrieve the original conversation activity or re-read the relevant file if needed.]\n{}",
+                truncate(&entry.observation, 768), entry.observation.len(), &entry.observation[tail..]);
+            archive.push(serde_json::json!({"step":self.archived_steps + index + 1,"entry":entry.clone()}));
+            entry.observation = compact;
+            entry.truncated = true;
+        }
+        if !archive.is_empty() {
+            let (store, task, agent) = self.durable.as_ref().expect("durable executor");
+            store.context_transition(*task, *agent, "executor", "completed_turn_projection", &archive, &self.save_state()).await?;
+            tracing::info!(task_id=%task, agent_id=%agent, archived=archive.len(), prior_tool_bytes=total,
+                "retired completed-turn tool output");
+        }
+        Ok(())
+    }
+
     pub(crate) fn continue_from_state(&mut self, instruction: String) {
         self.active_assignment = Some((self.archived_steps + self.history.len(), instruction.clone()));
         self.append_context(instruction);
@@ -417,10 +451,10 @@ impl Executor {
         self
     }
 
-    pub(crate) fn with_delegation_models(
-        mut self,
+    pub(crate) fn set_delegation_models(
+        &mut self,
         models: &[(polaris_core::ProviderProfile, Vec<polaris_core::ModelOption>)],
-    ) -> Self {
+    ) {
         let inventory: Vec<_> = models
             .iter()
             .map(|(profile, options)| {
@@ -437,9 +471,7 @@ impl Executor {
                 serde_json::json!({"connection": profile.name, "models": entries})
             })
             .collect();
-        self.system.push_str("\nAvailable delegation models (connection data): ");
-        self.system.push_str(&serde_json::Value::Array(inventory).to_string());
-        self
+        self.model_inventory = Some(serde_json::Value::Array(inventory).to_string());
     }
     pub(crate) async fn track_workspace(&mut self) -> std::io::Result<()> {
         if self.baseline.is_none() {
@@ -496,6 +528,17 @@ impl Executor {
             peers,
             after_step: self.archived_steps + self.history.len(),
         });
+    }
+
+    pub(crate) fn configure_visual_tool(&mut self, client: Arc<dyn LlmClient>, staging: PathBuf, announce: bool) {
+        if client.supports_image_generation() {
+            self.visual_tool = Some((client, staging));
+            if announce {
+                self.append_context("Native image generation is available through the current connection (account/model entitlement is checked by the provider). For concept images, illustrations, and visual designs, prefer this over writing drawing code. Use {\"step\":\"generate_image\",\"prompt\":\"self-contained detailed image brief\",\"filename\":\"concept.png\",\"size\":\"1536x1024\",\"intent\":\"why\"}. Sizes: auto, 1024x1024, 1536x1024, 1024x1536. The tool returns a validated file path; deliver that PNG using deliver. Do not claim image generation succeeded on a provider error or repeatedly retry an uncertain operation.".into());
+            }
+        } else if announce {
+            self.append_context("The current connection does not offer native image generation. For requested visuals, use an appropriate supported drawing or plotting method, and disclose any important limitations. Do not invent an image tool.".into());
+        }
     }
 
     pub(crate) fn append_context(&mut self, content: String) {
@@ -566,6 +609,8 @@ impl Executor {
                     ExecutorStep::Read { .. } => Some("polaris_read"),
                     ExecutorStep::Edit { .. } => Some("polaris_edit"),
                     ExecutorStep::Run { .. } => Some("polaris_run"),
+                    ExecutorStep::GenerateImage { .. } => Some("polaris_generate_image"),
+                    ExecutorStep::ListModels { .. } => Some("polaris_list_models"),
                     ExecutorStep::Conversation { .. } => Some("polaris_conversation"),
                     ExecutorStep::Delegate { .. } => Some("polaris_delegate"),
                     _ => None,
@@ -823,6 +868,8 @@ impl Executor {
             ExecutorStep::Run { command, intent } => {
                 format!("$ {command}\n{intent}\n\n{}", h.observation)
             }
+            ExecutorStep::ListModels { .. } => format!("查询可委派模型\n{}", h.observation),
+            ExecutorStep::GenerateImage { filename, intent, .. } => format!("生成图像 {filename}\n{intent}\n\n{}", h.observation),
             ExecutorStep::Conversation { action, .. } => match action {
                 ConversationAction::Search { .. } => "搜索对话".into(),
                 ConversationAction::RecordTodo { .. } => format!("登记待办\n{}", h.observation),
@@ -843,7 +890,7 @@ impl Executor {
         let kind = if matches!(
             h.step,
             ExecutorStep::Read { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Run { .. }
-                | ExecutorStep::Conversation { .. }
+                | ExecutorStep::Conversation { .. } | ExecutorStep::GenerateImage { .. } | ExecutorStep::ListModels { .. }
         ) {
             polaris_core::ChatKind::Tool
         } else {
@@ -901,7 +948,7 @@ impl Executor {
         let h = self.history.last()?;
         if !matches!(
             h.step,
-            ExecutorStep::Read { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Run { .. }
+            ExecutorStep::Read { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Run { .. } | ExecutorStep::GenerateImage { .. }
         ) {
             return None;
         }
@@ -970,6 +1017,19 @@ impl Executor {
     }
 
     fn validate_step(&self, step: &ExecutorStep) -> std::result::Result<(), String> {
+        if matches!(step, ExecutorStep::ListModels { .. }) && !self.can_delegate {
+            return Err("only a controller can list delegation models".into());
+        }
+        if let ExecutorStep::GenerateImage { prompt, filename, size, .. } = step {
+            if self.visual_tool.is_none() || prompt.trim().is_empty() || prompt.len() > 32000
+                || filename.len() > 255 || filename.contains(['/', '\\'])
+                || filename.chars().any(char::is_control) || !filename.ends_with(".png")
+                || !matches!(size.as_str(), "auto" | "1024x1024" | "1536x1024" | "1024x1536")
+            {
+                return Err("generate_image requires an available native tool, a nonempty prompt, a simple PNG filename and a supported size".into());
+            }
+        }
+
         if let ExecutorStep::Deliver { summary, files } = step {
             if !self.can_delegate || summary.trim().is_empty() || files.is_empty() || files.len() > 8 || files.iter().any(|file| file.trim().is_empty()) {
                 return Err("deliver requires a controller, a summary, and 1 to 8 nonempty file paths".into());
@@ -1113,6 +1173,39 @@ impl Executor {
                     line,
                     false,
                 ))
+            }
+            ExecutorStep::ListModels { intent } => {
+                let inventory = self.model_inventory.take().unwrap_or_else(|| "[]".into());
+                Ok((format!("Available delegation models (connection data): {inventory}"),
+                    serde_json::json!({"type":"tool","tool":"list_models","intent":intent}).to_string(),false))
+            }
+            ExecutorStep::GenerateImage { prompt, filename, size, intent } => {
+                let result = if let Some((client, staging)) = &self.visual_tool {
+                    let path = staging.join(filename);
+                    // A successful previous generation is immutable until delivery;
+                    // never accidentally replace it after an interrupted request.
+                    if path.exists() {
+                        Err("该文件已存在，请使用现有文件交付或选择新文件名".into())
+                    } else {
+                        match client.generate_image(crate::llm::ImageGenerationRequest {
+                            model: self.model.clone(), prompt: prompt.clone(), size: size.clone(),
+                        }).await {
+                            Ok(image) => {
+                                self.pending_usage.add(image.usage);
+                                crate::artifacts::save_generated_png(staging.clone(), filename.clone(), image.data).await
+                                    .map(|path| format!("Native image generated and PNG decoded successfully. Deliver this file: {}", path.display()))
+                                    .map_err(|error| error.to_string())
+                            }
+                            Err(error) => Err(error.to_string()),
+                        }
+                    }
+                } else {
+                    Err("当前连接没有原生图像工具".to_owned())
+                };
+                let line = serde_json::json!({
+                    "type":"tool","tool":"generate_image","file":filename,"error":result.as_ref().err(),"intent":intent
+                }).to_string();
+                Ok((result.unwrap_or_else(|error| format!("Image generation failed: {error}. No new file was delivered.")), line, false))
             }
             ExecutorStep::Run { command, intent } => {
                 let output = command::run(&self.workspace, command).await?;

@@ -63,7 +63,7 @@ async fn main() -> Result<()> {
                 "model_binding" => {
                     let profile: ProviderProfile = serde_json::from_value(data)?;
                     let client = provider.client(&profile).await?;
-                    json!(ModelBinding { identity: client.execution_identity(), sessions: client.execution_session().is_some(), remote_compaction: client.uses_remote_compaction(&ModelId::new(profile.default_model.clone())) })
+                    json!(ModelBinding { identity: client.execution_identity(), sessions: client.execution_session().is_some(), remote_compaction: client.uses_remote_compaction(&ModelId::new(profile.default_model.clone())), image_generation: client.supports_image_generation() })
                 }
                 "open_session" => {
                     let (id, profile, identity): (Uuid, ProviderProfile, Option<u64>) = serde_json::from_value(data)?;
@@ -79,6 +79,11 @@ async fn main() -> Result<()> {
                     let id: Uuid = serde_json::from_value(data)?;
                     sessions.lock().await.remove(&id);
                     json!(null)
+                }
+                "generate_image" => {
+                    let (profile, request): (ProviderProfile, ImageGenerationRequest) = serde_json::from_value(data)?;
+                    let client = provider.client(&profile).await?;
+                    json!(client.generate_image(request).await)
                 }
                 "complete" | "compact" => {
                     let (profile, session, request): (ProviderProfile, Option<Uuid>, LlmRequest) =

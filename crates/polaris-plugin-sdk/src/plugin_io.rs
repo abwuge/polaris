@@ -19,7 +19,7 @@ use tokio::{
     sync::{mpsc, oneshot, Semaphore},
 };
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransportHost {

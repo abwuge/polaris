@@ -121,6 +121,21 @@ pub(crate) fn adapter_for(p: &str) -> Result<AdapterKind, LlmError> {
 
 #[async_trait]
 impl LlmClient for GenaiClient {
+    fn supports_image_generation(&self) -> bool { self.protocol == "openai" }
+
+    async fn generate_image(&self, request: polaris_plugin_sdk::llm::ImageGenerationRequest)
+        -> Result<polaris_plugin_sdk::llm::GeneratedImage, LlmError> {
+        if !self.supports_image_generation() {
+            return Err(LlmError::Provider("当前协议没有原生图像生成工具".into()));
+        }
+        let target = self.inner.resolve_service_target(ModelIden::new(
+            AdapterKind::OpenAIResp, request.model.0.clone(),
+        )).await.map_err(provider_error)?;
+        let token = target.auth.single_key_value().ok();
+        polaris_responses::image_generation::generate(&self.http, target.endpoint.base_url(),
+            token.as_deref(), request, None).await
+    }
+
     fn uses_remote_compaction(&self, model: &polaris_plugin_sdk::llm::ModelId) -> bool {
         // A GPT model name does not make a Chat Completions endpoint support
         // Responses compaction. Require the actual transport capability.

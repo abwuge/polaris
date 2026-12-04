@@ -192,6 +192,22 @@ impl TokenUsage {
     }
 }
 
+/// An isolated native image-generation operation, not a text completion or
+/// a shell command. The provider chooses the actual image model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageGenerationRequest {
+    pub model: ModelId,
+    pub prompt: String,
+    pub size: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeneratedImage {
+    /// Base64 PNG. Do not append these bytes to the conversational context.
+    pub data: String,
+    pub usage: TokenUsage,
+}
+
 /// Provider-agnostic model interface. Providers can keep transport state for
 /// the lifetime of one executor without exposing it to the runtime.
 #[async_trait]
@@ -207,6 +223,14 @@ pub trait LlmClient: Send + Sync {
 
     /// Select remote compaction only when the provider's model policy requires it.
     fn uses_remote_compaction(&self, _model: &ModelId) -> bool { false }
+
+    /// Whether this binding implements the native image operation. The
+    /// provider may still reject a particular account or model at execution.
+    fn supports_image_generation(&self) -> bool { false }
+
+    async fn generate_image(&self, _request: ImageGenerationRequest) -> Result<GeneratedImage, LlmError> {
+        Err(LlmError::Provider("当前连接未提供原生图像生成工具".into()))
+    }
 
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError>;
     async fn compact(&self, _request: LlmRequest) -> Result<CompactResponse, LlmError> {

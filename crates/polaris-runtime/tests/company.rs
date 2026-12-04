@@ -383,7 +383,7 @@ async fn native_delegation_uses_discovered_models_per_child() {
         })
     })
     .collect();
-    let root = Script::new(vec![delegate(tasks), done()]);
+    let root = Script::new(vec![json!({"step":"list_models","intent":"resolve named models"}), delegate(tasks), done()]);
     let primary_workers = Script::new(vec![done(), done()]);
     let secondary_workers = Script::new(vec![done()]);
     let (runner, store) = setup(
@@ -471,12 +471,13 @@ async fn native_delegation_uses_discovered_models_per_child() {
     assert_eq!(store.task_model_plan(task).await.unwrap().unwrap().executor, plan.executor);
 
     let calls = root.calls.lock().unwrap();
-    let system = calls[0].system.as_deref().unwrap();
+    let system = calls[1].messages.iter().map(|m|m.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(!calls[0].system.as_deref().unwrap().contains("provider/new-model-42"));
     for value in ["gpt-6-luna", "provider/new-model-42", "Terra", "gpt-6.1-sol"] {
         assert!(system.contains(value));
     }
     assert!(!system.contains("unlisted-model"));
-    assert!(calls[1].messages.iter().any(|message| {
+    assert!(calls[2].messages.iter().any(|message| {
         message.content.contains("未列出 unlisted-model，子任务未启动")
     }));
 }
@@ -2249,4 +2250,80 @@ async fn artifact_delivery_is_validated_and_survives_source_deletion() {
     let other=runner.prepare("Unrelated task".into()).await.unwrap();
     assert!(store.artifact_chunk(other,artifact.id,0).await.is_err());
     assert!(store.artifact_chunk(task,artifact.id,artifact.size_bytes).await.is_err());
+}
+
+#[tokio::test]
+async fn native_image_tool_delivers_actual_bytes_without_quality_gate() {
+    struct Visual(AtomicUsize);
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    #[async_trait]
+    impl LlmClient for Visual {
+        fn supports_image_generation(&self) -> bool { true }
+        async fn generate_image(&self, request: ImageGenerationRequest) -> Result<GeneratedImage,LlmError> {
+            assert_eq!(request.prompt,"A product concept");
+            assert_eq!(request.size,"1536x1024");
+            Ok(GeneratedImage {data: PNG.into(),usage:TokenUsage {input_tokens:4,output_tokens:9,..Default::default()}})
+        }
+        async fn complete(&self, request:LlmRequest)->Result<LlmResponse,LlmError> {
+            let n=self.0.fetch_add(1,Ordering::SeqCst);
+            let input=request.messages.iter().map(|m|m.content.as_str()).collect::<Vec<_>>().join("\n");
+            match n {
+                0 => {
+                    assert!(input.contains("Native image generation is available"));
+                    Ok(response(json!({"step":"generate_image","prompt":"A product concept","filename":"concept.png","size":"1536x1024","intent":"create the requested visual"})))
+                }
+                1 => {
+                    let path=input.split("Deliver this file: ").last().unwrap().lines().next().unwrap().trim();
+                    assert!(std::path::Path::new(path).is_file(), "{input}");
+                    Ok(response(json!({"step":"deliver","summary":"Here is the concept image","files":[path]})))
+                }
+                _=>panic!("unexpected image execution call {n}"),
+            }
+        }
+    }
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    let root=Arc::new(Visual(AtomicUsize::new(0)));
+    let quality=Script::new(vec![]);
+    let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let task=runner.prepare("Generate a product concept image".into()).await.unwrap();
+    let report=runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status,TaskStatus::Succeeded);
+    assert!(report.qa.is_none());
+    assert_eq!(root.0.load(Ordering::SeqCst),2);
+    assert!(quality.calls.lock().unwrap().is_empty());
+    let messages=store.chat_messages(task).await.unwrap();
+    let artifact=&messages.iter().find(|m|m.kind==ChatKind::Delivery).unwrap().artifacts[0];
+    let (data,eof)=store.artifact_chunk(task,artifact.id,0).await.unwrap();
+    assert!(eof);
+    assert_eq!(data,PNG);
+    assert!(!messages.iter().any(|m|m.content.contains(PNG)));
+}
+
+#[tokio::test]
+async fn completed_turn_retires_large_tool_outputs_but_preserves_dialogue_and_activity() {
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    let body=format!("{}CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT{}","a".repeat(5500),"b".repeat(5500));
+    std::fs::write(work.path().join("large.txt"),&body).unwrap();
+    let mut actions:Vec<_>=(0..7).map(|_| json!({"step":"read","file":"large.txt","intent":"inspect evidence"})).collect();
+    actions.push(json!({"step":"reply","summary":"Accepted design: keep collapsible execution status."}));
+    actions.push(json!({"step":"reply","summary":"I will keep the discussion focused."}));
+    let root=Script::new(actions);
+    let quality=Script::new(vec![]);
+    let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality).await;
+    let task=runner.prepare("Discuss the design using the evidence.".into()).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status,TaskStatus::Succeeded);
+    store.send_user_message(task,uuid::Uuid::new_v4(),"Explain just the interaction.".into(),vec![],false,None).await.unwrap();
+    assert_eq!(runner.run_followup(task,TaskStatus::Succeeded).await.unwrap().status,TaskStatus::Succeeded);
+    let calls=root.calls.lock().unwrap();
+    let prev=serde_json::to_string(&calls[calls.len()-2].messages).unwrap();
+    let next=serde_json::to_string(&calls.last().unwrap().messages).unwrap();
+    assert!(prev.contains("CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT"));
+    assert!(!next.contains("CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT"));
+    assert!(next.contains("Accepted design: keep collapsible execution status."));
+    assert!(next.contains("Explain just the interaction."));
+    assert!(next.len()<prev.len()/2);
+    drop(calls);
+    assert!(store.chat_messages(task).await.unwrap().iter().any(|m| m.kind==ChatKind::Tool && m.content.contains("CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT")));
 }
