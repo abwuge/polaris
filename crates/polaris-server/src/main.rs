@@ -58,7 +58,7 @@ enum ServerCommand {
     Status,
     /// Stop the running server recorded in server.json.
     Stop,
-    /// Stop the running server, then start a new detached server process.
+    /// Replace the running server without stopping its tasks, or start it if stopped.
     Restart,
     /// Ask the running local server to drain work and start a replacement.
     #[command(
@@ -487,6 +487,10 @@ async fn request_update(
 
 async fn update_command(home: &Path, binary: Option<&Path>) -> Result<()> {
     let info = read_server_json(home)?.context("polaris-server is not running")?;
+    request_replacement(info, binary).await
+}
+
+async fn request_replacement(info: ServerJson, binary: Option<&Path>) -> Result<()> {
     let endpoint = info
         .update
         .context("the recorded server does not support graceful update")?;
@@ -589,20 +593,16 @@ fn stop_command(home: &Path) -> Result<()> {
 }
 
 fn restart_command(home: &Path, args: &Args) -> Result<()> {
-    let previous = read_server_json(home)?;
-    if let Some(info) = previous.as_ref().filter(|info| pid_alive(info.pid)) {
-        stop_command(home)?;
-        if pid_alive(info.pid) {
-            anyhow::bail!(
-                "previous polaris-server pid {} did not stop within timeout",
-                info.pid
-            );
+    let bind = match read_server_json(home)? {
+        Some(info) if pid_alive(info.pid) => {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(request_replacement(info, None));
         }
-    }
-
-    let bind = previous
-        .map(|info| format!("{}:{}", info.bound_ip, info.port))
-        .unwrap_or_else(|| args.bind.clone());
+        Some(info) => SocketAddr::new(info.bound_ip.parse()?, info.port).to_string(),
+        None => args.bind.clone(),
+    };
 
     let exe = std::env::current_exe().context("resolving current executable")?;
     let child = spawn_server(&exe, home, &bind, args.print_endpoint, false)?;
