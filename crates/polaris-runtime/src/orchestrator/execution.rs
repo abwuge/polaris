@@ -25,6 +25,7 @@ pub(super) struct ReviewedCompletion {
 }
 
 struct RejectedDelivery {
+    summary: String,
     fingerprint: Option<[u8; 32]>,
     hard_check_failed: bool,
     checks: Vec<String>,
@@ -222,6 +223,7 @@ impl RunContext {
         let mut repair_commands = HashSet::new();
         let mut ran_new_repair = false;
         let mut rejected: Option<RejectedDelivery> = None;
+        let mut reviewed_text_revision = false;
         let mut proposal = None;
         let mut acceptance_checks: Vec<crate::qa::CheckResult> = Vec::new();
         let mut checked_revision = None;
@@ -470,10 +472,6 @@ impl RunContext {
                             continue;
                         }
                         if let Some(previous) = &rejected {
-                            // Rephrasing a proposal or rereading identical evidence
-                            // cannot repair a rejection. Only a changed workspace,
-                            // new guidance, changed checks, or genuinely new evidence
-                            // justifies another review.
                             let unchanged = previous.checks == dod.checks
                                 && previous.user_seq == user_seq
                                 && if previous.hard_check_failed {
@@ -482,9 +480,18 @@ impl RunContext {
                                     tool_output.iter().all(|output| previous.tool_output.contains(output))
                                 };
                             if previous.fingerprint == fingerprint && unchanged {
-                                return Err(OrchestratorError::Incomplete(previous.reason.clone()));
+                                // A changed answer can fix a semantic rejection without new
+                                // evidence. Let QA judge once; wording cannot repair a hard check.
+                                if previous.hard_check_failed
+                                    || reviewed_text_revision
+                                    || previous.summary.trim() == summary.trim()
+                                {
+                                    return Err(OrchestratorError::Incomplete(previous.reason.clone()));
+                                }
+                                reviewed_text_revision = true;
+                            } else {
+                                reviewed_text_revision = false;
                             }
-
                         }
                         let revision = (fingerprint, user_seq, review_verification.checks.clone());
                         if checked_revision.as_ref() != Some(&revision)
@@ -652,6 +659,7 @@ impl RunContext {
                     }
                     revisions += 1;
                     rejected = Some(RejectedDelivery {
+                        summary,
                         fingerprint,
                         hard_check_failed: !outcome.failed_checks.is_empty(),
                         checks: dod.checks.clone(),

@@ -869,12 +869,36 @@ async fn failed_hard_check_sends_evidence_directly_to_executor() {
         .any(|r| r.messages.iter().any(|m| m.content.contains("退出码 1"))));
 }
 #[tokio::test]
-async fn rephrased_rejected_delivery_does_not_trigger_another_model_review() {
+async fn revised_cache_explanation_is_reviewed_and_delivered_without_new_tool_evidence() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![edit("result.txt", "draft"), done(),
-        json!({"step":"done","summary":"I am now describing exactly the same draft as complete"}),
+    let revised = "13:30:51 的请求输入 34,758 token、缓存命中为 0；随后两步分别命中 34,944 和 35,456。后续请求恢复了高命中，首步零命中不代表任务上下文丢失。旧版重试改变了记忆插入位置，破坏了原请求前缀。";
+    let root = Script::new(vec![
+        json!({"step":"done","summary":"同一进程内重试现在沿用原会话；本机安装及健康检查通过。"}),
+        json!({"step":"done","summary":revised}),
     ]);
+    let quality = Script::new(vec![
+        json!({"passed":false,"reason":"安装已核实，但交付没有直接回答用户贴出的缓存数据。"}),
+        json!({"passed":true,"reason":"修订后的回答解释了用户提供的缓存数据。"}),
+    ]);
+    let (runner, store) = setup(&work, &db, root.clone(), root.clone(), root.clone(), quality.clone()).await;
+    let report = run_checked_fixture(&runner, &store, "解释重试首步 34,758 token 零命中，随后命中 34,944 和 35,456 的日志".into(), dod(&[])).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    {
+        let calls = quality.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].messages.iter().any(|message| message.content.contains(revised)));
+    }
+    assert!(store.chat_messages(report.task_id).await.unwrap().iter().any(|message| {
+        message.kind == ChatKind::Delivery && message.content == revised
+    }));
+}
+
+#[tokio::test]
+async fn unchanged_rejected_delivery_does_not_trigger_another_model_review() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![edit("result.txt", "draft"), done(), done()]);
     let quality = Script::new(vec![
         json!({"passed":false,"reason":"result.txt still contains a draft"}),
     ]);
@@ -1606,17 +1630,19 @@ async fn paraphrasing_without_new_evidence_cannot_loop_semantic_review() {
         edit("result.txt", "draft"),
         json!({"step":"done","summary":"First claim"}),
         json!({"step":"done","summary":"Second claim"}),
+        json!({"step":"done","summary":"Third claim"}),
     ]);
     let quality = Script::new(vec![
         json!({"passed":false,"reason":"result.txt still contains a draft"}),
+        json!({"passed":false,"reason":"the revised claim does not fix result.txt"}),
     ]);
     let (runner, store) = setup(&work, &db, root.clone(), root.clone(),
         root.clone(), quality.clone()).await;
     let report = run_checked_fixture(&runner, &store, "write the final result".into(), dod(&[]))
         .await.unwrap();
     assert_eq!(report.status, TaskStatus::Failed);
-    assert_eq!(quality.calls.lock().unwrap().len(), 1);
-    assert_eq!(store.list_decisions(report.task_id).await.unwrap().len(), 1);
+    assert_eq!(quality.calls.lock().unwrap().len(), 2);
+    assert_eq!(store.list_decisions(report.task_id).await.unwrap().len(), 2);
 }
 
 #[tokio::test]
