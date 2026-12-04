@@ -2971,6 +2971,12 @@ mod memory_protocol_tests {
     #[async_trait::async_trait]
     impl LlmClient for ConversationModel {
         async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            if request.system.as_deref().unwrap_or_default().contains("independent acceptance review") {
+                return Ok(LlmResponse {
+                    text: serde_json::json!({"passed":true,"reason":"Conversation fixture evidence reviewed."}).to_string(),
+                    usage: TokenUsage::default(),
+                });
+            }
             let goal = &request.messages[0].content;
             let action = if goal.contains("Own shared configuration") || goal.contains("Verify shared configuration") {
                 self.coordinate(&request).await
