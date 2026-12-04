@@ -69,6 +69,7 @@ struct ReviewHistory {
     subject: Option<AgentId>,
     last_event: Option<EventSeq>,
     last_tool_output: Vec<String>,
+    goal: String,
     evidence_ids: HashSet<String>,
 }
 
@@ -192,14 +193,9 @@ impl QualityGate {
             let id = format!("output:{}", crate::util::hash(output));
             (id.clone(), serde_json::json!({"evidence_id": id, "excerpt": output}), output.len())
         }).collect();
-        let repeated_bytes: usize = checks.iter().chain(&outputs)
-            .filter(|(id, _, _)| history.evidence_ids.contains(id))
-            .map(|(_, _, bytes)| bytes)
-            .sum();
-        // Start a new timeline when another subject seldom uses the previous evidence.
-        // Reusing a large transcript still has a cached-input cost.
-        if history.bytes >= REVIEW_HISTORY_BYTES
-            || (history.subject != evidence.subject && repeated_bytes.saturating_mul(4) < history.bytes)
+        // A different execution subject has a different authorization scope.
+        // Never retain another role's full review history just for caching.
+        if history.bytes >= REVIEW_HISTORY_BYTES || history.subject != evidence.subject
         {
             *history = ReviewHistory::default();
         }
@@ -233,7 +229,7 @@ impl QualityGate {
             "new_tool_output_excerpts": outputs[overlap..].iter().map(encode).collect::<Vec<_>>(),
             "check_results": checks.iter().map(encode).collect::<Vec<_>>(),
         });
-        if new_subject {
+        if new_subject || history.goal != evidence.goal {
             update["goal"] = evidence.goal.into();
         }
         let submission = Message {
@@ -259,6 +255,7 @@ impl QualityGate {
         history.bytes += submission.content.len() + verdict.content.len();
         history.messages.extend([submission, verdict]);
         history.subject = evidence.subject;
+        history.goal = evidence.goal.to_owned();
         history.last_event = evidence.events.last().map(|event| event.seq).or(last_event);
         history.last_tool_output = evidence.tool_output.to_vec();
         history.evidence_ids.extend(checks.into_iter().chain(outputs).map(|(id, _, _)| id));
@@ -367,7 +364,8 @@ mod tests {
         assert_eq!(update["new_tool_output_excerpts"].as_array().unwrap().len(), 1);
         assert!(update.get("goal").is_none());
 
-        assert!(requests[2].response_input().starts_with(&next_input));
+        assert!(!requests[2].response_input().starts_with(&next_input));
+        assert_eq!(requests[2].messages.len(), 1);
         let independent: serde_json::Value =
             serde_json::from_str(&requests[2].messages.last().unwrap().content).unwrap();
         assert_eq!(independent["new_review_subject"], true);
@@ -376,7 +374,7 @@ mod tests {
             serde_json::from_str(&requests[0].messages[0].content).unwrap();
         assert_eq!(
             independent["new_tool_output_excerpts"][0],
-            serde_json::json!({"evidence_id": original["new_tool_output_excerpts"][0]["evidence_id"]})
+            original["new_tool_output_excerpts"][0]
         );
         assert_eq!(independent["new_tool_output_excerpts"][1]["excerpt"], "integrated");
     }

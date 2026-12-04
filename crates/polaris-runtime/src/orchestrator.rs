@@ -878,7 +878,10 @@ impl RunContext {
         for node in self.runner.store.agents(self.task).await? {
             // A waiting controller services its own addressed messages with
             // the full executor. Do not race that loop with a reply-only call.
-            if node.id == self.root || node.status == AgentStatus::Waiting {
+            if node.id == self.root || node.status == AgentStatus::Waiting
+                || self.runner.active_roles.token(node.id).is_some()
+                || self.delegated_in_flight.lock().unwrap().contains(&node.id)
+            {
                 continue;
             }
             while self

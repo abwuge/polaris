@@ -504,6 +504,7 @@ impl Store {
         original: Uuid,
         reply: ChatReply,
         running: bool,
+        final_delivery: bool,
     ) -> Result<()> {
         let mut messages = vec![ChatMessage {
             id: Uuid::new_v4(),
@@ -540,7 +541,8 @@ impl Store {
             }
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let claimed=sqlx::query("UPDATE chat_deliveries SET status='delivered',error=NULL WHERE message_id=? AND role=? AND status IN ('pending','processing')")
+        let claimed=sqlx::query("UPDATE chat_deliveries SET status=?,error=NULL WHERE message_id=? AND role=? AND status IN ('pending','processing')")
+            .bind(if final_delivery { "delivered" } else { "processing" })
             .bind(original.to_string()).bind(serde_json::to_string(&role)?).execute(&mut *tx).await?.rows_affected();
         if claimed == 0 {
             return Ok(());
@@ -550,6 +552,40 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Close only the request revision actually reviewed in a child workspace,
+    /// after its work was integrated into the parent. Later requests stay open.
+    pub(crate) async fn complete_role_deliveries(
+        &self, task: TaskId, role: AgentId, through: u64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE chat_deliveries SET status='delivered',error=NULL
+             WHERE role=? AND status IN ('pending','processing') AND message_id IN (
+                 SELECT id FROM chat_messages WHERE task_id=? AND seq<=?
+             )"
+        ).bind(serde_json::to_string(&role)?).bind(task.to_string()).bind(through as i64)
+            .execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Public addressed requests are part of delivery review, not just the
+    /// original delegated assignment. Private transcript bodies stay scoped
+    /// to the addressed role; QA observes actual execution evidence.
+    pub(crate) async fn review_guidance(
+        &self, task: TaskId, role: AgentId, through: u64, after: u64,
+    ) -> Result<Vec<serde_json::Value>> {
+        Ok(self.role_chat(task, role).await?.into_iter()
+            .filter(|m| (m.seq > after || m.deliveries.iter().any(|d| d.role == role
+                && matches!(d.status, DeliveryStatus::Pending | DeliveryStatus::Processing)))
+                && m.seq <= through && !m.private
+                && m.recipients.contains(&role)
+                && (matches!(m.sender, ChatSender::User | ChatSender::Conversation { .. })
+                    || m.kind == ChatKind::Handoff))
+            .map(|m| serde_json::json!({
+                "id":m.id, "seq":m.seq, "sender":m.sender,
+                "kind":m.kind, "content":m.content, "images":m.images.len()
+            })).collect())
     }
 
     pub async fn finish_delivery(
@@ -644,7 +680,10 @@ impl Store {
              WHERE id=? AND status='running'
                AND NOT EXISTS(
                    SELECT 1 FROM chat_messages WHERE task_id=? AND seq>?
-                     AND json_extract(body,'$.sender.type') IN ('user','conversation')
+                     AND (json_extract(body,'$.sender.type') IN ('user','conversation')
+                          OR (json_extract(body,'$.kind')='handoff' AND EXISTS (
+                              SELECT 1 FROM json_each(body,'$.recipients') WHERE value=json_extract(?, '$')
+                          )))
                )
                AND NOT EXISTS(
                    SELECT 1 FROM chat_deliveries d JOIN chat_messages m ON m.id=d.message_id
@@ -656,6 +695,7 @@ impl Store {
         .bind(task.0.to_string())
         .bind(task.0.to_string())
         .bind(reviewed_user_seq as i64)
+        .bind(&recipient)
         .bind(task.0.to_string())
         .bind(&recipient)
         .execute(&mut *tx)
@@ -701,9 +741,11 @@ impl Store {
     /// still observes the full conversation revision before closing the task.
     pub(crate) async fn latest_role_request(&self, task: TaskId, role: AgentId) -> Result<u64> {
         let seq: Option<i64> = sqlx::query_scalar(
-            "SELECT MAX(m.seq) FROM chat_messages m JOIN chat_deliveries d ON d.message_id=m.id
-             WHERE m.task_id=? AND d.role=? AND json_extract(m.body,'$.sender.type') IN ('user','conversation')"
-        ).bind(task.0.to_string()).bind(serde_json::to_string(&role)?).fetch_one(&self.pool).await?;
+            "SELECT MAX(m.seq) FROM chat_messages m
+             WHERE m.task_id=? AND EXISTS (SELECT 1 FROM json_each(m.body,'$.recipients') WHERE value=?)
+               AND (json_extract(m.body,'$.sender.type') IN ('user','conversation')
+                    OR json_extract(m.body,'$.kind')='handoff')"
+        ).bind(task.0.to_string()).bind(role.0.to_string()).fetch_one(&self.pool).await?;
         Ok(seq.unwrap_or(0) as u64)
     }
 
@@ -1086,6 +1128,32 @@ pub(crate) async fn finish_chat_response(
     result: crate::roles::RoleResult<ChatReply>,
     stop: impl FnMut(AgentId) -> bool,
 ) -> crate::roles::RoleResult<bool> {
+    finish_chat_response_inner(store, message, node, nodes, running, true, result, stop).await
+}
+
+pub(crate) async fn acknowledge_execution_request(
+    store: &Store,
+    message: &ChatMessage,
+    node: &AgentNode,
+    nodes: &[AgentNode],
+    reply: ChatReply,
+    stop: impl FnMut(AgentId) -> bool,
+) -> crate::roles::RoleResult<bool> {
+    finish_chat_response_inner(store, message, node, nodes, true, false,
+        Ok((reply, TokenUsage::default())), stop).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_chat_response_inner(
+    store: &Store,
+    message: &ChatMessage,
+    node: &AgentNode,
+    nodes: &[AgentNode],
+    running: bool,
+    final_delivery: bool,
+    result: crate::roles::RoleResult<ChatReply>,
+    stop: impl FnMut(AgentId) -> bool,
+) -> crate::roles::RoleResult<bool> {
     let task = message.task_id;
     let role = node.id;
     let usage;
@@ -1097,7 +1165,7 @@ pub(crate) async fn finish_chat_response(
             } else {
                 reply.apply_stops(stop);
                 store
-                    .complete_chat_delivery(task, role, message.id, reply, running)
+                    .complete_chat_delivery(task, role, message.id, reply, running, final_delivery)
                     .await
                     .map_err(|e| e.to_string())
             }
@@ -1387,6 +1455,7 @@ mod tests {
                     stop_children: vec![],
                 },
                 false,
+                true,
             )
             .await
             .unwrap();

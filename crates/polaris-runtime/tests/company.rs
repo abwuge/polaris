@@ -129,12 +129,12 @@ async fn assistant_followup_extends_the_previous_request() {
     store.set_task_status(task, TaskStatus::Running).await.unwrap();
     let followup = runner.run_followup(task, TaskStatus::Succeeded).await.unwrap();
     assert_eq!(followup.status, TaskStatus::Succeeded);
-    assert_eq!(followup.usage.tokens_used, 10);
+    assert_eq!(followup.usage.tokens_used, 20);
     let lifetime = store.recorded_usage(task, store.last_event_seq(task).await.unwrap()).await.unwrap();
-    assert_eq!(lifetime.metered_events, 2);
-    assert_eq!(lifetime.input_tokens, 14);
-    assert_eq!(lifetime.output_tokens, 6);
-    assert_eq!(lifetime.input_tokens_without_cache_breakdown, 14);
+    assert_eq!(lifetime.metered_events, 4);
+    assert_eq!(lifetime.input_tokens, 28);
+    assert_eq!(lifetime.output_tokens, 12);
+    assert_eq!(lifetime.input_tokens_without_cache_breakdown, 28);
     assert_eq!(lifetime.cached_input_tokens, 0);
 
     let calls = script.calls.lock().unwrap();
@@ -284,8 +284,8 @@ async fn setup(
     (runner, store)
 }
 struct ListedModels {
-    primary: Arc<Script>,
-    secondary: Arc<Script>,
+    primary: Arc<dyn LlmClient>,
+    secondary: Arc<dyn LlmClient>,
 }
 
 #[async_trait]
@@ -318,6 +318,18 @@ impl models::ModelProvider for ListedModels {
                 reasoning_efforts: None,
             })
             .collect())
+    }
+}
+
+struct ReviewRoutingModel(Arc<Script>);
+#[async_trait]
+impl LlmClient for ReviewRoutingModel {
+    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse,LlmError> {
+        if request.system.as_deref().unwrap_or_default().contains("independent acceptance review") {
+            Quality.complete(request).await
+        } else {
+            self.0.complete(request).await
+        }
     }
 }
 
@@ -374,14 +386,18 @@ async fn native_delegation_uses_discovered_models_per_child() {
             profile_id: primary.id.clone(),
             model_override: primary.default_model.clone(),
         },
+        quality_gate: RoleSettings {
+            profile_id: primary.id.clone(),
+            model_override: primary.default_model.clone(),
+        },
         ..AppSettings::default()
     };
     let plan = models::ModelPlan::new(&settings, &primary);
     let models = Arc::new(models::Models::new(
         store.clone(),
         vec![Arc::new(ListedModels {
-            primary: primary_workers.clone(),
-            secondary: secondary_workers.clone(),
+            primary: Arc::new(ReviewRoutingModel(primary_workers.clone())),
+            secondary: Arc::new(ReviewRoutingModel(secondary_workers.clone())),
         })],
     ));
     let runner = runner.with_model_selection(models, settings, primary, |_| {});
@@ -395,7 +411,7 @@ async fn native_delegation_uses_discovered_models_per_child() {
     assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
 
     let nodes = store.agents(task).await.unwrap();
-    assert_eq!(nodes.len(), 4);
+    assert_eq!(nodes.iter().filter(|node|node.role!=AgentRole::QualityGate).count(), 4);
     let events = store.events_after(task, EventSeq::ZERO).await.unwrap();
     for (title, model, connection) in [
         ("luna", "gpt-6-luna", Some("primary")),
@@ -437,7 +453,7 @@ async fn native_delegation_uses_discovered_models_per_child() {
 }
 
 #[tokio::test]
-async fn read_only_question_skips_reviews_and_git() {
+async fn read_only_question_requires_no_shell_checks_or_git() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     std::fs::write(work.path().join("Cargo.toml"), "[workspace]").unwrap();
@@ -445,7 +461,7 @@ async fn read_only_question_skips_reviews_and_git() {
         json!({"step":"read","file":"Cargo.toml","intent":"inspect workspace"}),
         json!({"step":"done","summary":"This repository has a Cargo workspace."}),
     ]);
-    let quality = Script::new(vec![]);
+    let quality = Script::new(vec![json!({"passed":true,"reason":"The read observation directly answers the question."})]);
     let (runner, store) = setup(
         &work,
         &db,
@@ -465,9 +481,9 @@ async fn read_only_question_skips_reviews_and_git() {
         .await
         .unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
-    assert!(report.qa.is_none());
+    assert!(report.qa.as_ref().unwrap().check_results.is_empty());
     assert!(!work.path().join(".git").exists());
-    assert!(quality.calls.lock().unwrap().is_empty());
+    assert_eq!(quality.calls.lock().unwrap().len(),1);
     assert!(store
         .list_decisions(report.task_id)
         .await
@@ -980,7 +996,7 @@ async fn assistant_replies_and_hands_off_guidance_while_a_child_is_blocked() {
             {
                 assert_eq!(reply.sender, ChatSender::Role(assistant));
                 let original = history.iter().find(|entry| entry.id == message.id).unwrap();
-                assert_eq!(original.deliveries[0].status, DeliveryStatus::Delivered);
+                assert_eq!(original.deliveries[0].status, DeliveryStatus::Processing);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -999,6 +1015,7 @@ async fn assistant_replies_and_hands_off_guidance_while_a_child_is_blocked() {
         "corrected"
     );
     let messages = store.chat_messages(task).await.unwrap();
+    assert_eq!(messages.iter().find(|entry|entry.id==message.id).unwrap().deliveries[0].status,DeliveryStatus::Delivered);
     assert_eq!(
         messages
             .iter()
@@ -1957,4 +1974,97 @@ async fn stopping_parent_preserves_unmerged_worker_changes_and_recovery_path() {
     assert_eq!(std::fs::read_to_string(recovery.join("partial.txt")).unwrap(),"valuable unmerged work");
     assert!(!work.path().join("partial.txt").exists());
     std::fs::remove_dir_all(recovery).unwrap();
+}
+
+// A root has no explicit verification form, but an empty diff does not
+// exempt a claimed action from independent semantic verification.
+#[tokio::test]
+async fn unexecuted_write_is_rejected_even_without_a_root_contract() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![done(), done()]);
+    let quality = Script::new(vec![json!({"passed":false,"reason":"The required file was never created or verified."})]);
+    let (runner, store) = setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let task=runner.prepare("Create required.txt containing verified, then verify it exists.".into()).await.unwrap();
+    let report=runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status,TaskStatus::Failed);
+    assert!(!work.path().join("required.txt").exists());
+    assert_eq!(root.calls.lock().unwrap().len(),2);
+    {
+        let calls=quality.calls.lock().unwrap();
+        assert_eq!(calls.len(),1);
+        let submission:Value=serde_json::from_str(&calls[0].messages[0].content).unwrap();
+        assert!(submission["goal"].as_str().unwrap().contains("Create required.txt"));
+        assert!(submission["workspace_evidence"].is_null());
+        assert!(submission["new_execution_events"].as_array().unwrap().is_empty());
+    }
+    assert!(!store.chat_messages(task).await.unwrap().iter().any(|m|m.kind==ChatKind::Delivery));
+}
+
+#[tokio::test]
+async fn addressed_active_child_request_is_verified_and_delivered_only_after_merge() {
+    struct Child {
+        entered: Notify,
+        release: Notify,
+        calls: AtomicUsize,
+        reply_calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl LlmClient for Child {
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse,LlmError> {
+            if request.system.as_deref().unwrap_or_default().contains("writing a chat reply") {
+                self.reply_calls.fetch_add(1,Ordering::SeqCst);
+                return Ok(response(json!({"reply":"I will perform the requested write.","handoffs":[]})));
+            }
+            let n=self.calls.fetch_add(1,Ordering::SeqCst);
+            match n {
+                0 => {self.entered.notify_one();self.release.notified().await;Ok(response(edit("original.txt","original work")))}
+                1 => {assert!(request.messages.iter().any(|m|m.content.contains("additional.txt")));Ok(response(done()))}
+                2 => Ok(response(edit("additional.txt","verified"))),
+                3 => Ok(response(json!({"step":"read","file":"additional.txt","intent":"verify the requested contents"}))),
+                4 => Ok(response(done())),
+                _ => panic!("unexpected child execution call {n}"),
+            }
+        }
+    }
+    #[derive(Default)]
+    struct Review(AtomicUsize);
+    #[async_trait]
+    impl LlmClient for Review {
+        async fn complete(&self, req:LlmRequest)->Result<LlmResponse,LlmError>{
+            let last:Value=serde_json::from_str(&req.messages.last().unwrap().content).unwrap();
+            let combined=serde_json::to_string(&req.messages).unwrap();
+            if combined.contains("Also create additional.txt") {
+                self.0.fetch_add(1,Ordering::SeqCst);
+                if !last["workspace_evidence"].as_str().unwrap_or("").contains("additional.txt") {
+                    return Ok(response(json!({"passed":false,"reason":"The additional addressed write is not present in the verified workspace."})));
+                }
+            }
+            Ok(response(json!({"passed":true,"reason":"Actual scoped evidence reviewed."})))
+        }
+    }
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    let root=Script::new(vec![delegate(vec![subtask("worker","executor","write original.txt",&check_file("original.txt"))]),done()]);
+    let child=Arc::new(Child{entered:Notify::new(),release:Notify::new(),calls:AtomicUsize::new(0),reply_calls:AtomicUsize::new(0)});
+    let quality=Arc::new(Review::default());
+    let (runner,store)=setup(&work,&db,root,child.clone(),Script::new(vec![]),quality.clone()).await;
+    let task=runner.prepare("Write original.txt and complete added user requests.".into()).await.unwrap();
+    let run=tokio::spawn(async move{runner.run_prepared(task).await});
+    tokio::time::timeout(Duration::from_secs(5),child.entered.notified()).await.unwrap();
+    let worker=store.agents(task).await.unwrap().into_iter().find(|n|n.role==AgentRole::Executor).unwrap();
+    let msg=store.send_user_message(task,uuid::Uuid::new_v4(),"Also create additional.txt containing verified and read it back.".into(),vec![worker.id],false,None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(child.reply_calls.load(Ordering::SeqCst),0);
+    let messages=store.chat_messages(task).await.unwrap();
+    assert_ne!(messages.iter().find(|m|m.id==msg.id).unwrap().deliveries[0].status,DeliveryStatus::Delivered);
+    assert!(!work.path().join("additional.txt").exists());
+    child.release.notify_one();
+    let report=tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap();
+    assert_eq!(report.status,TaskStatus::Succeeded);
+    assert_eq!(std::fs::read_to_string(work.path().join("additional.txt")).unwrap(),"verified");
+    assert_eq!(child.calls.load(Ordering::SeqCst),5);
+    assert_eq!(child.reply_calls.load(Ordering::SeqCst),0);
+    assert_eq!(quality.0.load(Ordering::SeqCst),2);
+    assert_eq!(store.chat_messages(task).await.unwrap().iter().find(|m|m.id==msg.id).unwrap().deliveries[0].status,DeliveryStatus::Delivered);
 }

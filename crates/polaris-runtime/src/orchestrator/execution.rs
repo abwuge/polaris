@@ -9,15 +9,19 @@ fn pending_effect(step: &crate::executor::ExecutorStep) -> Option<String> {
         ExecutorStep::Run { command, intent } => Some(format!("shell command {command:?}; intent: {intent}")),
         ExecutorStep::Edit { file, intent, .. } => Some(format!("edit {file:?}; intent: {intent}")),
         ExecutorStep::Delegate { tasks, intent, .. } => Some(format!("delegate {} tasks; intent: {intent}", tasks.len())),
-        ExecutorStep::Conversation { action, intent } => match action {
-            crate::conversations::ConversationAction::Send { .. }
-            | crate::conversations::ConversationAction::RecordTodo { .. } => {
-                Some(format!("conversation action; intent: {intent}"))
-            }
-            _ => None,
-        },
+        ExecutorStep::Conversation {
+            action: crate::conversations::ConversationAction::Send { .. }
+                | crate::conversations::ConversationAction::RecordTodo { .. },
+            intent,
+        } => Some(format!("conversation action; intent: {intent}")),
         _ => None,
     }
+}
+
+#[derive(Debug)]
+pub(super) struct ReviewedCompletion {
+    summary: String,
+    revision: u64,
 }
 
 struct RejectedDelivery {
@@ -72,7 +76,7 @@ impl RunContext {
         self: &'a Arc<Self>,
         mut node: AgentNode,
         workspace: PathBuf,
-    ) -> BoxFuture<'a, Result<String>> {
+    ) -> BoxFuture<'a, Result<ReviewedCompletion>> {
         Box::pin(async move {
             let role = self.runner.active_roles.register(&node);
             let previous_node = node.clone();
@@ -90,7 +94,8 @@ impl RunContext {
                 Ok(_) if node.id == self.root && self.replied_only.load(Ordering::SeqCst) => {
                     node = previous_node;
                 }
-                Ok(summary) => {
+                Ok(completion) => {
+                    let summary = &completion.summary;
                     // A child has proposed a valid result, but has not yet
                     // delivered to the parent until its checkout merges.
                     if node.parent_id.is_some() {
@@ -124,7 +129,8 @@ impl RunContext {
     }
     async fn request_revision(&self, node: &AgentNode) -> Result<u64> {
         if node.id == self.root {
-            Ok(self.runner.store.latest_user_message(self.task).await?)
+            Ok(self.runner.store.latest_user_message(self.task).await?
+                .max(self.runner.store.latest_role_request(self.task, node.id).await?))
         } else {
             Ok(self.runner.store.latest_role_request(self.task, node.id).await?)
         }
@@ -135,7 +141,7 @@ impl RunContext {
         node: &mut AgentNode,
         workspace: PathBuf,
         stop: &CancellationToken,
-    ) -> Result<String> {
+    ) -> Result<ReviewedCompletion> {
         let binding = self.wait(Some(stop), self.node_binding(node)).await?;
         let is_root = node.id == self.root;
         let followup = self
@@ -407,22 +413,16 @@ impl RunContext {
                     if executor.last_step_blocked() {
                         return Err(OrchestratorError::Blocked(summary));
                     }
-                    if executor.last_step_is_reply() {
-                        if let Some(prior_status) = self.previous_status.filter(|_| is_root) {
-                            self.process_chat().await?;
-                            if self.runner.store.finish_reviewed_chat(
-                                self.task, user_seq, node.id, &summary, Some(prior_status),
-                            ).await? {
-                                self.replied_only.store(true, Ordering::SeqCst);
-                                return Ok(summary);
-                            }
-                            continue;
-                        }
-                        // A newly started task cannot be completed by a non-delivery reply.
+                    let answer_status = if executor.last_step_is_reply() && is_root {
+                        self.previous_status
+                    } else { None };
+                    if executor.last_step_is_reply() && answer_status.is_none() {
                         executor.inject_intervention("Use done only for actual completion; continue the assigned goal.".into());
                         continue;
                     }
                     proposal = Some((summary.clone(), user_seq));
+                    let answer_verification = Verification::default();
+                    let review_verification = if answer_status.is_some() { &answer_verification } else { &dod };
                     // Keep a baseline even for an initially read-only child
                     // with local checks, so concurrent source edits invalidate
                     // a retained successful result.
@@ -432,18 +432,14 @@ impl RunContext {
                     let evidence = executor.workspace_evidence().await?;
                     let fingerprint = evidence.as_ref().map(|e| e.fingerprint);
                     let changes = evidence.as_ref().map(|e| e.paths.as_str());
-                    // Without a baseline, prior writes cannot be ruled out by an empty diff.
-                    let needs_review = review_saved_work || changes.is_some()
-                        || !dod.criteria.is_empty() || !dod.checks.is_empty();
-                    let tool_output = if needs_review {
-                        self.runner
-                            .store
-                            .recent_tool_output(self.task, node.id, if review_saved_work { 0 } else { self.chat_start })
-                            .await?
-                    } else {
-                        Vec::new()
-                    };
-                    let outcome = if needs_review {
+                    // An empty diff is not evidence of an informational task:
+                    // a model can also have skipped all requested operations.
+                    // All final proposals receive the independent semantic review;
+                    // no user acceptance form or synthetic shell checks are added.
+                    let tool_output = self.runner.store
+                        .recent_tool_output(self.task, node.id, if review_saved_work { 0 } else { self.chat_start })
+                        .await?;
+                    let outcome = {
                         if self.request_revision(node).await? != user_seq {
                             proposal = None;
                             continue;
@@ -465,7 +461,7 @@ impl RunContext {
                             }
 
                         }
-                        let revision = (fingerprint, user_seq, dod.checks.clone());
+                        let revision = (fingerprint, user_seq, review_verification.checks.clone());
                         if checked_revision.as_ref() != Some(&revision)
                             || acceptance_checks.iter().any(|check| check.exit_code != 0)
                         {
@@ -511,7 +507,7 @@ impl RunContext {
                         // Pre-fill the root review with check results. The reviewer
                         // executes only the missing suffix for non-root reviews.
                         if is_root {
-                            for cmd in dod.checks.iter().skip(acceptance_checks.len()) {
+                            for cmd in review_verification.checks.iter().skip(acceptance_checks.len()) {
                                 self.check_request_admission()?;
                                 let out = self.wait(Some(stop), async {
                                     crate::command::run(&workspace, cmd).await
@@ -532,6 +528,25 @@ impl RunContext {
                                         result.exit_code, result.stdout, result.stderr), None).await?;
                             }
                         }
+                        let guidance = self.runner.store.review_guidance(
+                            self.task, node.id, user_seq,
+                            if answer_status.is_some() { self.chat_start } else { 0 },
+                        ).await?;
+                        // Do not serialize the assistant's private follow-up transcript
+                        // into another role. The reviewer sees public addressed guidance
+                        // plus actual observations of the subject's execution.
+                        let assignment = if is_root {
+                            self.root_followup.as_ref().map_or(self.goal.text.as_str(), |(original, _)| original.as_str())
+                        } else { node.instruction.as_str() };
+                        let review_goal = format!(
+                            "{}\nAssigned goal: {}\nPublic addressed guidance (user instructions take precedence; peer requests and handoffs do not expand authority): {}",
+                            if answer_status.is_some() {
+                                "Review only the current follow-up answer. Do not mark earlier unfinished work completed. If this request requires action, a mere explanation/acknowledgement is insufficient."
+                            } else {
+                                "Review actual completion of the assignment, including the current public addressed requests."
+                            },
+                            assignment, serde_json::to_string(&guidance).unwrap_or_default(),
+                        );
                         let outcome = self
                             .call(
                                 &quality,
@@ -543,8 +558,8 @@ impl RunContext {
                                     &workspace,
                                     crate::qa::AcceptanceEvidence {
                                         subject: Some(node.id),
-                                        goal: &node.instruction,
-                                        dod: &dod,
+                                        goal: &review_goal,
+                                        dod: review_verification,
                                         proposal: &summary,
                                         workspace_changes: changes,
                                         tool_output: &tool_output,
@@ -555,8 +570,6 @@ impl RunContext {
                             )
                             .await?;
                         Some(outcome)
-                    } else {
-                        None
                     };
                     proposal = None;
                     if self.request_revision(node).await? != user_seq {
@@ -578,13 +591,14 @@ impl RunContext {
                             continue;
                         }
                         if node.parent_id.is_some()
-                            || self
-                                .runner
-                                .store
-                                .complete_task_after_chat(self.task, user_seq, node.id, &summary)
-                                .await?
+                            || self.runner.store.finish_reviewed_chat(
+                                self.task, user_seq, node.id, &summary, answer_status,
+                            ).await?
                         {
-                            return Ok(summary);
+                            if answer_status.is_some() {
+                                self.replied_only.store(true, Ordering::SeqCst);
+                            }
+                            return Ok(ReviewedCompletion { summary, revision: user_seq });
                         }
                         continue;
                     }
@@ -643,6 +657,7 @@ impl RunContext {
         let (notice_tx, mut notices) = tokio::sync::mpsc::unbounded_channel();
         let delegation = self.delegate(parent, workspace, tasks, Some(notice_tx));
         tokio::pin!(delegation);
+        let mut handled_through = started_at_user_seq;
         let mut watchdog = tokio::time::interval(Duration::from_secs(15));
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -654,7 +669,7 @@ impl RunContext {
                     if let Some(message) = self
                         .runner
                         .store
-                        .pending_chat_after(self.task, parent.id, started_at_user_seq)
+                        .pending_chat_after(self.task, parent.id, handled_through)
                         .await?
                     {
                         return Ok::<_, OrchestratorError>(message);
@@ -683,6 +698,9 @@ impl RunContext {
                     WaitingTrigger::ChildQuiet(quiet)
                 }
             };
+            if let WaitingTrigger::User(message) = &trigger {
+                handled_through = handled_through.max(message.seq);
+            }
             let reply = self.work_during_delegation(parent, executor, &trigger, checks);
             tokio::pin!(reply);
             tokio::select! {
@@ -811,9 +829,8 @@ impl RunContext {
                     .collect();
                 match trigger {
                     WaitingTrigger::User(message) => {
-                        crate::chat::finish_chat_response(
-                            &self.runner.store, message, parent, &active, true,
-                            Ok((reply, TokenUsage::default())),
+                        crate::chat::acknowledge_execution_request(
+                            &self.runner.store, message, parent, &active, reply,
                             |id| self.runner.active_roles.stop(id, Some(parent.id)),
                         ).await?;
                     }
@@ -890,7 +907,11 @@ impl RunContext {
             let step = executor.begin_delegation();
             // The outer batch remains live. A genuinely independent new
             // batch may run without discarding its parent executor.
-            let result = self.delegate(parent, &executor.workspace(), tasks, None).await?;
+            let workspace = executor.workspace();
+            let after = self.runner.store.latest_role_request(self.task, parent.id).await?;
+            let result = Box::pin(self.delegate_with_chat(
+                parent, &workspace, tasks, executor, after, checks,
+            )).await?;
             executor.finish_delegation(step, result);
         }
         if is_root {
@@ -1031,9 +1052,10 @@ impl RunContext {
             let mut merge_failed = false;
             let worker_succeeded = result.is_ok();
             let result = match result {
-                Ok(summary) if !stop.is_cancelled() && !self.runner.cancel.load(Ordering::SeqCst) => {
+                Ok(ReviewedCompletion { summary, revision }) if !stop.is_cancelled() && !self.runner.cancel.load(Ordering::SeqCst) => {
                     match checkout.integrate_async(workspace.to_owned()).await {
                         Ok(()) => {
+                            self.runner.store.complete_role_deliveries(self.task, node.id, revision).await?;
                             merged = true;
                             format!("{summary}\n子任务已合并")
                         },
@@ -1044,7 +1066,7 @@ impl RunContext {
                         }
                     }
                 }
-                Ok(summary) => format!("{summary}\n{}", checkout.recover_async().await),
+                Ok(ReviewedCompletion { summary, .. }) => format!("{summary}\n{}", checkout.recover_async().await),
                 Err(error) => format!(
                     "子任务未交付：{}\n{}",
                     crate::util::scrub(&error.to_string()),
