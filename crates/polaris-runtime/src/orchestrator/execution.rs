@@ -217,6 +217,7 @@ impl RunContext {
         let mut proposal = None;
         let mut acceptance_checks: Vec<crate::qa::CheckResult> = Vec::new();
         let mut checked_revision = None;
+        let mut unresolved_revision = None;
         let review_saved_work = is_root && self.review_saved_work;
         let mut project_peers = is_root.then(crate::project_peers::ProjectPeers::default);
         let result = async {
@@ -420,6 +421,22 @@ impl RunContext {
                         executor.inject_intervention("Use done only for actual completion; continue the assigned goal.".into());
                         continue;
                     }
+                    if is_root && answer_status.is_none() {
+                        self.process_chat().await?;
+                        let unfinished = self.runner.store.interrupted_members(self.task, node.id, self.chat_start).await?;
+                        if !unfinished.is_empty() {
+                            let reason = format!("仍有未完成的成员请求（角色 ID、消息序号）：{}。继续原角色处理这些请求，核验实际执行和合并；不得代答或把未完成请求标为成功。",
+                                serde_json::to_string(&unfinished).unwrap_or_default());
+                            if unresolved_revision.as_ref() == Some(&unfinished) {
+                                return Err(OrchestratorError::Blocked(reason));
+                            }
+                            unresolved_revision = Some(unfinished);
+                            executor.inject_intervention(reason);
+                            proposal = None;
+                            continue;
+                        }
+                        unresolved_revision = None;
+                    }
                     proposal = Some((summary.clone(), user_seq));
                     let answer_verification = Verification::default();
                     let review_verification = if answer_status.is_some() { &answer_verification } else { &dod };
@@ -592,7 +609,7 @@ impl RunContext {
                         }
                         if node.parent_id.is_some()
                             || self.runner.store.finish_reviewed_chat(
-                                self.task, user_seq, node.id, &summary, answer_status,
+                                self.task, user_seq, node.id, &summary, answer_status, self.chat_start,
                             ).await?
                         {
                             if answer_status.is_some() {
@@ -1033,6 +1050,7 @@ impl RunContext {
                 node.status = self.runner.store.agent(self.task, node.id).await?.status;
                 node.result = format!("子任务未交付：{}\n{}",
                     crate::util::scrub(&reason.to_string()), checkout.recover_async().await).trim().to_owned();
+                self.runner.store.interrupt_role_deliveries(self.task, node.id).await?;
                 self.save_node(&node).await?;
                 observations.push(format!("{} [{}]: {}", node.title, node.id, node.result));
                 reservations.release(node.id);
@@ -1078,6 +1096,9 @@ impl RunContext {
                 else if worker_succeeded { AgentStatus::Cancelled }
                 else { self.runner.store.agent(self.task, node.id).await?.status };
             node.result = result.trim().to_owned();
+            if !merged {
+                self.runner.store.interrupt_role_deliveries(self.task, node.id).await?;
+            }
             self.save_node(&node).await?;
             observations.push(format!("{} [{}]: {}", node.title, node.id, node.result));
         }

@@ -2068,3 +2068,29 @@ async fn addressed_active_child_request_is_verified_and_delivered_only_after_mer
     assert_eq!(quality.0.load(Ordering::SeqCst),2);
     assert_eq!(store.chat_messages(task).await.unwrap().iter().find(|m|m.id==msg.id).unwrap().deliveries[0].status,DeliveryStatus::Delivered);
 }
+
+#[tokio::test]
+async fn failed_child_does_not_acknowledge_unexecuted_request_after_exit() {
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    let root=Script::new(vec![
+        delegate(vec![subtask("worker","executor","write original.txt",&check_file("original.txt"))]),
+        done(),done(),
+    ]);
+    let child=Arc::new(RepairingWorker {
+        script:Script::new(vec![edit("original.txt","original work"),json!({"step":"blocked","reason":"Cannot complete the requested additional operation."})]),
+        entered:Notify::new(),resume:Notify::new(),
+    });
+    let (runner,store)=setup(&work,&db,root,child.clone(),Script::new(vec![]),Arc::new(Quality)).await;
+    let task=runner.prepare("Complete original and addressed work.".into()).await.unwrap();
+    let run=tokio::spawn(async move{runner.run_prepared(task).await});
+    tokio::time::timeout(Duration::from_secs(5),child.entered.notified()).await.unwrap();
+    let worker=store.agents(task).await.unwrap().into_iter().find(|n|n.role==AgentRole::Executor).unwrap();
+    let msg=store.send_user_message(task,uuid::Uuid::new_v4(),"Also write additional.txt".into(),vec![worker.id],false,None).await.unwrap();
+    child.resume.notify_one();
+    let report=tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap();
+    assert_ne!(report.status,TaskStatus::Succeeded);
+    assert!(!work.path().join("additional.txt").exists());
+    assert_eq!(store.chat_messages(task).await.unwrap().iter().find(|m|m.id==msg.id).unwrap().deliveries[0].status,DeliveryStatus::Interrupted);
+    assert!(!child.script.calls.lock().unwrap().iter().any(|r|r.system.as_deref().unwrap_or_default().contains("writing a chat reply")));
+}

@@ -662,3 +662,20 @@ async fn reply_prompt_contains_only_role_scoped_evidence_and_authorized_roster()
     assert!(!prompt.contains(&t.right.to_string()));
     assert!(prompt.contains(&t.root.to_string()));
 }
+
+#[tokio::test]
+async fn historical_member_action_request_stays_interrupted() {
+    let dir=tempfile::tempdir().unwrap();
+    let store=Arc::new(Store::open(dir.path().join("db")).await.unwrap());
+    let t=team(&store).await;
+    store.set_task_status(t.task,TaskStatus::Succeeded).await.unwrap();
+    let message=store.send_user_message(t.task,Uuid::new_v4(),"Create a new file.".into(),vec![t.left],false,None).await.unwrap();
+    let model:Arc<dyn LlmClient>=capture(json!({"reply":"This requires resuming execution.","handoffs":[],"blocked_reason":"Cannot write from historical chat."}));
+    respond_pending(&store,t.task,t.left,&model,&"mock".into()).await.unwrap();
+    let messages=store.chat_messages(t.task).await.unwrap();
+    let d=&messages.iter().find(|m|m.id==message.id).unwrap().deliveries[0];
+    assert_eq!(d.status,DeliveryStatus::Interrupted);
+    assert!(d.error.as_deref().unwrap().contains("Cannot write"));
+    assert!(messages.iter().any(|m|m.reply_to==Some(message.id)));
+    assert!(store.pending_chat(t.task,t.left).await.unwrap().is_none());
+}
