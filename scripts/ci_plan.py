@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan CI from the last successful main push, never from an unvalidated parent."""
+"""Plan CI from independently validated module revisions on the main history."""
 import argparse
 import datetime as dt
 import json
@@ -152,7 +152,11 @@ def select(changes, plugins, protocol_deps, desktop_deps):
     for path in changes:
         if non_build_path(path):
             continue
-        if path == "Cargo.lock":
+        if path in {"scripts/ci_plan.py", "scripts/test_ci_plan.py", "scripts/check-repo-hygiene.py"}:
+            # The planning/hygiene job always checks these. They do not change
+            # the inputs or commands of any build/validation job.
+            continue
+        elif path == "Cargo.lock":
             # Independent plugin workspaces use their own --locked resolution.
             core = desktop = web = protocol = True
         elif under(path, "crates/polaris-ui"):
@@ -188,26 +192,97 @@ def select(changes, plugins, protocol_deps, desktop_deps):
     return core, desktop, web, protocol, selected
 
 
-def baseline(head):
-    """Use a successful push on this history, and require a full check each UTC week."""
+def validated_modules(jobs, plugins):
+    """A skipped job is never evidence. A failed sibling cannot erase a pass."""
+    passed = {job["name"]: job for job in jobs if job.get("conclusion") == "success"}
+    if "plan affected modules" not in passed:
+        return set()
+    result = set()
+    platforms = [p["platform"] for p in PLATFORMS]
+    if all(f"core {p}" in passed for p in platforms) and "runtime Rust 1.88 compatibility" in passed:
+        result.add("core")
+    if all(f"desktop {p}" in passed for p in platforms):
+        result.add("desktop")
+    for name in plugins:
+        if all(f"plugin {name} / {p}" in passed for p in platforms):
+            result.add(f"plugin:{name}")
+    web = passed.get("frontend verification and bundle", {})
+    steps = {step["name"] for step in web.get("steps", []) if step.get("conclusion") == "success"}
+    if "verify generated protocol" in steps:
+        result.add("protocol")
+    if {"check frontend types", "frontend layout tests", "build verified web bundle"} <= steps:
+        # A failed deployment still needs a new web bundle on a main push.
+        if "deploy verified web bundle" in passed:
+            result.add("web")
+    return result
+
+
+def module_names(plugins):
+    return {"core", "desktop", "web", "protocol"} | {f"plugin:{name}" for name in plugins}
+
+
+def baselines(head, plugins):
+    """Find a real successful validation for each module this UTC week.
+
+    Search completed main pushes (including failed workflows), verify ancestry,
+    and require the complete platform matrix for each individual module.
+    Do not mistake skipped checks or a partial matrix for a validated baseline.
+    """
+    result = {}
+    wanted = module_names(plugins)
     try:
+        repo = os.environ["GITHUB_REPOSITORY"]
         runs = json.loads(command(
-            "gh", "run", "list", "--repo", os.environ["GITHUB_REPOSITORY"],
+            "gh", "run", "list", "--repo", repo,
             "--workflow", "build-binaries.yml", "--branch", "main",
-            "--event", "push", "--status", "success", "--limit", "30",
-            "--json", "headSha,createdAt"))
+            "--event", "push", "--status", "completed", "--limit", "100",
+            "--json", "databaseId,headSha,createdAt"))
         week = dt.datetime.now(dt.timezone.utc).isocalendar()[:2]
         for run in runs:
             sha = run["headSha"]
             created = dt.datetime.fromisoformat(run["createdAt"].replace("Z", "+00:00"))
-            if (sha != head and created.isocalendar()[:2] == week
-                    and subprocess.run(["git", "merge-base", "--is-ancestor", sha, head],
-                                       cwd=ROOT, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL).returncode == 0):
-                return sha
+            if created.isocalendar()[:2] != week:
+                continue
+            if sha == head or subprocess.run(
+                ["git", "merge-base", "--is-ancestor", sha, head], cwd=ROOT,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            ).returncode != 0:
+                continue
+            # --paginate is necessary if more than 100 matrix jobs are added.
+            try:
+                jobs = json.loads(command(
+                    "gh", "api", "--paginate", "--slurp",
+                    f"repos/{repo}/actions/runs/{run['databaseId']}/jobs?filter=latest&per_page=100"))
+                verified = validated_modules([j for page in jobs for j in page["jobs"]], plugins)
+            except (KeyError, ValueError, OSError, subprocess.CalledProcessError) as exc:
+                print(f"Cannot verify run {run['databaseId']}: {type(exc).__name__}")
+                continue
+            for module in (verified & wanted) - result.keys():
+                result[module] = sha
+            if result.keys() >= wanted:
+                break
     except (KeyError, ValueError, OSError, subprocess.CalledProcessError) as exc:
-        print(f"No trustworthy CI baseline: {type(exc).__name__}")
-    return None
+        print(f"No trustworthy CI baselines: {type(exc).__name__}")
+    return result
+
+
+def module_selection(head, bases, plugins, protocol_deps, desktop_deps):
+    """Select only the modules with changed inputs since their own validation."""
+    decisions = {}
+    diffs = {}
+    for module in sorted(module_names(plugins)):
+        base = bases.get(module)
+        if base not in diffs:
+            changes = changed_paths(base, head)
+            relevant = validation_paths(base, head, changes)
+            diffs[base] = select(relevant, plugins, protocol_deps, desktop_deps)
+        core, desktop, web, protocol, selected = diffs[base]
+        if module.startswith("plugin:"):
+            decisions[module] = module.split(":", 1)[1] in selected
+        else:
+            decisions[module] = {"core": core, "desktop": desktop, "web": web, "protocol": protocol}[module]
+    return (decisions["core"], decisions["desktop"], decisions["web"],
+            decisions["protocol"], {name for name in plugins if decisions[f"plugin:{name}"]})
 
 
 def changed_paths(base, head):
@@ -223,13 +298,17 @@ def changed_paths(base, head):
         return None
 
 
-def make_plan(plugins, protocol_deps, desktop_deps, changes, event, ref, package_requested, deploy_requested):
+def make_plan(plugins, protocol_deps, desktop_deps, changes, event, ref, package_requested, deploy_requested, selection=None):
     main = ref == "refs/heads/main"
     package = ref.startswith("refs/tags/v") or (event == "workflow_dispatch" and package_requested)
     # PRs, releases and manual validations always run the full gate.
     if event != "push" or not main or package:
         changes = None
-    core, desktop, web, protocol, selected = select(changes, plugins, protocol_deps, desktop_deps)
+        selection = None
+    core, desktop, web, protocol, selected = selection if selection is not None else select(changes, plugins, protocol_deps, desktop_deps)
+    # Protocol validation runs in the web job, including a fresh frontend test
+    # when the protocol inputs changed.
+    web |= protocol
     deploy = main and ((event == "push" and web)
                        or (event == "workflow_dispatch" and deploy_requested))
     matrix = {"include": [dict(platform, plugin=name)
@@ -248,21 +327,22 @@ def main():
     parser.add_argument("--deploy", action="store_true")
     args = parser.parse_args()
     head = command("git", "rev-parse", "HEAD").strip()
-    base = args.base
-    if base is None and args.event == "push" and args.ref == "refs/heads/main":
-        base = baseline(head)
-    changes = changed_paths(base, head)
-    relevant = validation_paths(base, head, changes)
-    # A metadata-only main push requires neither Cargo metadata nor plugin discovery.
-    if (args.event == "push" and args.ref == "refs/heads/main" and relevant == set()
-            and not args.package and os.environ.get("PACKAGE_REQUESTED") != "true"):
-        plugins, protocol_deps, desktop_deps = {}, set(), set()
-    else:
-        plugins, protocol_deps, desktop_deps = discover()
+    package_requested = args.package or os.environ.get("PACKAGE_REQUESTED") == "true"
+    deploy_requested = args.deploy or os.environ.get("DEPLOY_REQUESTED") == "true"
+    plugins, protocol_deps, desktop_deps = discover()
+    selection = None
+    bases = {}
+    changes = relevant = None
+    if args.base is not None:
+        changes = changed_paths(args.base, head)
+        relevant = validation_paths(args.base, head, changes)
+        bases = dict.fromkeys(module_names(plugins), args.base)
+    elif args.event == "push" and args.ref == "refs/heads/main" and not package_requested:
+        bases = baselines(head, plugins)
+        selection = module_selection(head, bases, plugins, protocol_deps, desktop_deps)
     plan = make_plan(plugins, protocol_deps, desktop_deps, relevant, args.event, args.ref,
-                     args.package or os.environ.get("PACKAGE_REQUESTED") == "true",
-                     args.deploy or os.environ.get("DEPLOY_REQUESTED") == "true")
-    print(json.dumps({"baseline": base, "changed_paths": sorted(changes) if changes is not None else None,
+                     package_requested, deploy_requested, selection)
+    print(json.dumps({"baselines": bases, "changed_paths": sorted(changes) if changes is not None else None,
                       "validation_paths": sorted(relevant) if relevant is not None else None,
                       "plan": plan}, indent=2))
     if output := os.environ.get("GITHUB_OUTPUT"):

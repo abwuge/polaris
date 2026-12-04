@@ -5,8 +5,8 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from ci_plan import (baseline, changed_paths, license_metadata_only, make_plan,
-                     non_build_path, select, validation_paths)
+from ci_plan import (baselines, changed_paths, license_metadata_only, make_plan,
+                     module_selection, non_build_path, select, validated_modules, validation_paths)
 
 PLUGINS = {
     "chatgpt": {"plugins/chatgpt", "crates/core", "crates/sdk", "crates/responses"},
@@ -99,27 +99,54 @@ class PlanTests(unittest.TestCase):
     def test_uncertain_inputs_are_full(self):
         for changes in (None, {"Cargo.toml"}, {"rust-toolchain.toml"},
                         {"plugins/deleted/src/lib.rs"}, {".github/workflows/ci.yml"},
-                        {"scripts/ci_plan.py"}, {"unknown"}):
+                        {"unknown"}):
             self.assertEqual(select(changes, PLUGINS, PROTOCOL, DESKTOP), (True, True, True, True, set(PLUGINS)))
 
-    def test_baseline_rejects_non_ancestor_and_current_head(self):
+    def test_independent_success_even_when_workflow_fails(self):
+        def job(name, conclusion="success", steps=()):
+            return {"name": name, "conclusion": conclusion,
+                    "steps": [{"name": step, "conclusion": "success"} for step in steps]}
+        jobs = [job("plan affected modules"), job("core linux", "failure"),
+                job("core macos"), job("core windows"), job("runtime Rust 1.88 compatibility"),
+                job("frontend verification and bundle", steps=["build verified web bundle"])]
+        jobs.extend(job(f"plugin embedding / {platform}") for platform in ("linux", "macos", "windows"))
+        jobs.extend([job("plugin chatgpt / linux"), job("plugin chatgpt / macos", "skipped"),
+                     job("plugin chatgpt / windows")])
+        self.assertEqual(validated_modules(jobs, PLUGINS), {"plugin:embedding"})
+        self.assertEqual(validated_modules(jobs[1:], PLUGINS), set())
+        jobs.extend(job(f"desktop {p}") for p in ("linux", "macos", "windows"))
+        self.assertEqual(validated_modules(jobs, PLUGINS), {"desktop", "plugin:embedding"})
+
+    def test_baselines_reject_non_ancestor_and_current_head(self):
         created = dt.datetime.now(dt.timezone.utc).isoformat()
-        runs = [{"headSha": sha, "createdAt": created} for sha in ("head", "unrelated", "green")]
+        runs = [{"headSha": sha, "createdAt": created, "databaseId": n}
+                for n, sha in enumerate(("head", "unrelated", "plugin-pass"))]
+        jobs = [{"name": "plan affected modules", "conclusion": "success"}] + [
+            {"name": f"plugin embedding / {p}", "conclusion": "success"}
+            for p in ("linux", "macos", "windows")]
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/polaris"}), \
-             patch("ci_plan.command", return_value=json.dumps(runs)) as query, \
+             patch("ci_plan.command", side_effect=[json.dumps(runs), json.dumps([{"jobs": jobs}])]), \
              patch("ci_plan.subprocess.run", side_effect=[
                  subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]):
-            self.assertEqual(baseline("head"), "green")
-            self.assertIn("success", query.call_args.args)
-            self.assertIn("push", query.call_args.args)
+            self.assertEqual(baselines("head", PLUGINS), {"plugin:embedding": "plugin-pass"})
 
-    def test_missing_or_failed_baseline_forces_full(self):
+    def test_missing_or_failed_baseline_forces_only_unvalidated_module(self):
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/polaris"}), \
              patch("ci_plan.command", side_effect=subprocess.CalledProcessError(1, ["gh"])):
-            self.assertIsNone(baseline("head"))
+            self.assertEqual(baselines("head", PLUGINS), {})
         self.assertIsNone(changed_paths(None, "head"))
         with patch("ci_plan.subprocess.run", return_value=subprocess.CompletedProcess([], 1)):
             self.assertIsNone(changed_paths("unrelated", "head"))
+        bases = dict.fromkeys({"desktop", "web", "protocol"} | {f"plugin:{p}" for p in PLUGINS}, "green")
+        with patch("ci_plan.changed_paths", side_effect=lambda base, head: None if base is None else {"crates/runtime/src/lib.rs"}):
+            self.assertEqual(module_selection("head", bases, PLUGINS, PROTOCOL, DESKTOP),
+                             (True, False, False, False, set()))
+
+    def test_planner_and_hygiene_only(self):
+        paths = {"scripts/ci_plan.py", "scripts/test_ci_plan.py", "scripts/check-repo-hygiene.py"}
+        self.assertEqual(select(paths, PLUGINS, PROTOCOL, DESKTOP), (False, False, False, False, set()))
+        self.assertEqual(select(paths | {"crates/sdk/src/lib.rs"}, PLUGINS, PROTOCOL, DESKTOP),
+                         (True, False, False, False, set(PLUGINS)))
 
     def test_release_and_manual_never_skip(self):
         tag = make_plan(PLUGINS, PROTOCOL, DESKTOP, set(), "push", "refs/tags/v1", False, False)
