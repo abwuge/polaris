@@ -1,5 +1,6 @@
 //! Polaris runtime.
 
+mod artifacts;
 mod command;
 pub mod executor;
 pub mod llm;

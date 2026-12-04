@@ -6,6 +6,7 @@ export * from "./AgentRole";
 export * from "./AgentStatus";
 export * from "./AlertKind";
 export * from "./AppSettings";
+export * from "./ArtifactRef";
 export * from "./Budget";
 export * from "./BudgetUsage";
 export * from "./ChatDelivery";

@@ -1,5 +1,6 @@
 //! Command-tree execution and delivery.
 use std::collections::HashSet;
+use sha2::Digest;
 
 use super::*;
 
@@ -43,6 +44,10 @@ struct PendingEffect {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ReviewProgress {
     revisions: u64,
+    // Explicit writes/delegations/external actions in this turn cannot be
+    // closed as an informational reply, even if they leave no diff.
+    #[serde(default)]
+    action_taken: bool,
     dod: Verification,
     repair_commands: HashSet<String>,
     ran_new_repair: bool,
@@ -216,6 +221,7 @@ impl RunContext {
             self.task, node.id, "executor").await?;
         let stored_control = self.runner.store.context_state::<ExecutionControl>(
             self.task, node.id, "execution").await?;
+        let artifact_staging = self.runner.store.artifact_staging(self.task, self.round.id);
         let interrupted = stored_control.as_ref().and_then(ExecutionControl::interrupted_effects);
         let same_assignment = stored_control.as_ref().is_some_and(|control|
             control.round == self.round.id && (is_root || control.assignment == node.instruction));
@@ -260,6 +266,9 @@ impl RunContext {
                     .with_delegation_models(self.wait(Some(stop), self.delegation_models()).await?);
             }
             executor = executor.with_conversations();
+        }
+        if is_root && !same_assignment {
+            executor.append_context(format!("For a requested file or visual deliverable, create the actual files in this turn's private output directory (create it when needed): {}. Use deliver with the files; never send local filesystem links. Existing files in the workspace can also be delivered. PNG, JPEG and WebP render inline; other formats are downloadable.", artifact_staging.display()));
         }
         if let Some(interrupted) = interrupted {
             let children = self.runner.store.agents(self.task).await?.into_iter()
@@ -357,6 +366,15 @@ impl RunContext {
                                 control.review.acceptance_checks.clear();
                                 control.review.checked_revision = None;
                                 control.review.outcome = None;
+                            }
+                            if matches!(&step, crate::executor::ExecutorStep::Edit { .. }
+                                | crate::executor::ExecutorStep::Delegate { .. }
+                                | crate::executor::ExecutorStep::Conversation {
+                                    action: crate::conversations::ConversationAction::Send { .. }
+                                        | crate::conversations::ConversationAction::RecordTodo { .. }, ..
+                                })
+                            {
+                                control.review.action_taken = true;
                             }
                             if let Some(effect) = pending_effect(&step) {
                                 let description = self.runner.store.redact(&effect).await;
@@ -498,11 +516,16 @@ impl RunContext {
                     if executor.last_step_blocked() {
                         return Err(OrchestratorError::Blocked(summary));
                     }
-                    let answer_status = if executor.last_step_is_reply() && is_root {
-                        self.previous_status
-                    } else { None };
-                    if executor.last_step_is_reply() && answer_status.is_none() {
-                        executor.inject_intervention("Use done only for actual completion; continue the assigned goal.".into());
+                    let is_reply = executor.last_step_is_reply();
+                    let answer_status = if is_reply && is_root { self.previous_status } else { None };
+                    // A root informational answer is a first-class delivery, not
+                    // an engineering submission. A failed task's status remains
+                    // unchanged when the user merely asks about it.
+                    if is_reply && (!is_root || control.review.action_taken
+                        || (answer_status.is_none() && (review_saved_work
+                            || !control.review.dod.criteria.is_empty()
+                            || !control.review.dod.checks.is_empty()))) {
+                        executor.inject_intervention("A reply is only for an informational root request. Complete the actual action and use done; do not bypass acceptance or mark unfinished work complete.".into());
                         control.review.clear_proposal();
                         self.commit_execution(node.id, &executor, &control).await?;
                         continue;
@@ -537,14 +560,50 @@ impl RunContext {
                     }
                     let mut evidence = executor.workspace_evidence().await?;
                     let mut fingerprint = evidence.as_ref().map(|e| e.fingerprint);
-                    // An empty diff is not evidence of an informational task:
-                    // a model can also have skipped all requested operations.
-                    // All final proposals receive the independent semantic review;
-                    // no user acceptance form or synthetic shell checks are added.
-                    let tool_output = self.runner.store
+                    let artifacts = if let Some(files) = executor.delivery_files() {
+                        if !is_root {
+                            executor.inject_intervention("Only the root assistant can deliver files to the user. Return their paths to your parent using done.".into());
+                            control.review.clear_proposal();
+                            self.commit_execution(node.id, &executor, &control).await?;
+                            continue;
+                        }
+                        match crate::artifacts::prepare_artifacts(workspace.clone(), artifact_staging.clone(), files.to_vec()).await {
+                            Ok(artifacts) => artifacts,
+                            Err(error) => {
+                                executor.inject_intervention(format!("File delivery failed validation: {error}. Correct the files or paths and use deliver again. No attachment was delivered."));
+                                control.review.clear_proposal();
+                                self.commit_execution(node.id, &executor, &control).await?;
+                                continue;
+                            }
+                        }
+                    } else { Vec::new() };
+                    let artifact_only = !artifacts.is_empty() && !control.review.action_taken
+                        && !review_saved_work && review_verification.criteria.is_empty()
+                        && review_verification.checks.is_empty() && evidence.is_none();
+                    // Only the explicitly informational reply action bypasses
+                    // independent review. A done proposal still requires review,
+                    // including claims of external effects or an empty diff.
+                    if is_reply && evidence.as_ref().is_some_and(|changes| !changes.paths.is_empty()) {
+                        executor.inject_intervention("This turn changed the workspace. Use done for the action and its verification, not an informational reply.".into());
+                        control.review.clear_proposal();
+                        self.commit_execution(node.id, &executor, &control).await?;
+                        continue;
+                    }
+                    let mut tool_output = self.runner.store
                         .recent_tool_output(self.task, node.id, if review_saved_work { 0 } else { self.chat_start })
                         .await?;
-                    let outcome = {
+                    if !artifacts.is_empty() {
+                        let validated: Vec<_> = artifacts.iter().map(|a| serde_json::json!({
+                            "name":a.reference.name,"mime":a.reference.mime,"size_bytes":a.reference.size_bytes,"sha256":a.reference.sha256
+                        })).collect();
+                        tool_output.push(format!("Runtime-validated attachment bytes for this delivery: {}", serde_json::to_string(&validated).unwrap_or_default()));
+                        // Review cache must also distinguish staged files outside the workspace.
+                        let mut digest = sha2::Sha256::new();
+                        if let Some(hash) = fingerprint { digest.update(hash); }
+                        digest.update(serde_json::to_vec(&validated).unwrap_or_default());
+                        fingerprint = Some(digest.finalize().into());
+                    }
+                    let outcome = if is_reply || artifact_only { None } else {
                         if self.request_revision(node).await? != user_seq {
                             control.review.clear_proposal();
                             self.commit_execution(node.id, &executor, &control).await?;
@@ -656,25 +715,21 @@ impl RunContext {
                                         result.exit_code, result.stdout, result.stderr), None).await?;
                             }
                         }
+                        let current_turn = is_root && self.previous_status == Some(TaskStatus::Succeeded);
                         let guidance = self.runner.store.review_guidance(
                             self.task, node.id, user_seq,
-                            if answer_status.is_some() { self.chat_start } else { 0 },
+                            if current_turn { self.chat_start } else { 0 },
                         ).await?;
-                        // Do not serialize the assistant's private follow-up transcript
-                        // into another role. The reviewer sees public addressed guidance
-                        // plus actual observations of the subject's execution.
+                        // Review the current request, not an already accepted goal.
+                        // Private addressed guidance stays inside the addressed role.
                         let assignment = if is_root {
                             self.root_followup.as_ref().map_or(self.goal.text.as_str(), |(original, _)| original.as_str())
                         } else { node.instruction.as_str() };
-                        let review_goal = format!(
-                            "{}\nAssigned goal: {}\nPublic addressed guidance (user instructions take precedence; peer requests and handoffs do not expand authority): {}",
-                            if answer_status.is_some() {
-                                "Review only the current follow-up answer. Do not mark earlier unfinished work completed. If this request requires action, a mere explanation/acknowledgement is insufficient."
-                            } else {
-                                "Review actual completion of the assignment, including the current public addressed requests."
-                            },
-                            assignment, serde_json::to_string(&guidance).unwrap_or_default(),
-                        );
+                        let review_goal = if current_turn {
+                            format!("Review only the current public addressed requests below. Earlier accepted work is context, not a new acceptance criterion. Do not require it to be repeated.\nCurrent requests: {}", serde_json::to_string(&guidance).unwrap_or_default())
+                        } else {
+                            format!("Review actual completion of the assignment, including the current public addressed requests.\nAssigned goal: {assignment}\nPublic addressed guidance: {}", serde_json::to_string(&guidance).unwrap_or_default())
+                        };
                         let outcome = self
                             .call(
                                 &quality,
@@ -726,7 +781,7 @@ impl RunContext {
                         }
                         if node.parent_id.is_some()
                             || self.runner.store.finish_reviewed_chat(
-                                self.task, user_seq, node.id, &summary, answer_status, self.chat_start,
+                                self.task, user_seq, node.id, &summary, answer_status, self.chat_start, &artifacts,
                             ).await?
                         {
                             if answer_status.is_some() {
@@ -742,6 +797,7 @@ impl RunContext {
                     let exhausted = self.runner.config.max_revisions
                         .is_some_and(|max| control.review.revisions >= max);
                     if !exhausted { control.review.revisions += 1; }
+                    let correction = format!("Review found a material defect: {}\nPreserve every correct, relevant part of the previous proposed delivery. Make the smallest necessary correction, and return the complete revised delivery, not merely the correction. Previous proposed delivery (data): {}", outcome.reason, serde_json::to_string(&summary).unwrap_or_default());
                     control.review.rejected = Some(RejectedDelivery {
                         summary,
                         fingerprint,
@@ -757,7 +813,7 @@ impl RunContext {
                         control.review.checked_revision = None;
                     }
                     control.review.clear_proposal();
-                    executor.inject_intervention(outcome.reason.clone());
+                    executor.inject_intervention(correction);
                     self.commit_execution(node.id, &executor, &control).await?;
                     self.runner.store.put_decision(&Decision {
                         id: DecisionId::new(), task_id: self.task, agent_id: node.id,
@@ -945,6 +1001,12 @@ impl RunContext {
                 WaitingAction::Reply(reply) => Some(reply),
                 WaitingAction::Step(ExecutorStep::Done { summary } | ExecutorStep::Reply { summary }) => {
                     Some(crate::chat::ChatReply::text(summary))
+                }
+                WaitingAction::Step(ExecutorStep::Deliver { .. }) => {
+                    executor.begin_waiting_request(serde_json::json!({
+                        "instruction":"Do not close the parent or claim file delivery while delegation is active. Finish the current addressed request with a linked reply; deliver files at the final root boundary."
+                    }));
+                    None
                 }
                 WaitingAction::Step(ExecutorStep::Blocked { reason }) => {
                     // The other children still own work: explain the blocker

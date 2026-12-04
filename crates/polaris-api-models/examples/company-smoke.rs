@@ -22,7 +22,7 @@ impl LlmClient for FirstAction {
             .system
             .as_deref()
             .unwrap_or_default()
-            .starts_with("You are a Polaris command-tree")
+            .starts_with("The root is the user's general-purpose assistant")
             && self.first.swap(false, Ordering::SeqCst)
         {
             return Ok(LlmResponse { replay: None,

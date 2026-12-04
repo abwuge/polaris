@@ -48,6 +48,11 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS chat_messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, task_id TEXT NOT NULL, body TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS chat_task ON chat_messages(task_id,seq)",
             "CREATE TABLE IF NOT EXISTS chat_deliveries (message_id TEXT NOT NULL, role TEXT NOT NULL, status TEXT NOT NULL, error TEXT, PRIMARY KEY(message_id,role))",
+            "CREATE TABLE IF NOT EXISTS chat_artifacts (
+                id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+                metadata TEXT NOT NULL, content BLOB NOT NULL
+            )",
         ] {
             sqlx::query(stmt).execute(&self.pool).await?;
         }
@@ -78,6 +83,7 @@ impl Store {
                 || prior.private != message.private
                 || prior.quote != message.quote
                 || prior.images != message.images
+                || prior.artifacts != message.artifacts
             {
                 return Err(StoreError::Invalid("消息编号已被其他消息使用".into()));
             }
@@ -185,6 +191,7 @@ impl Store {
             quote,
             images,
             private,
+            artifacts: Vec::new(),
             deliveries,
         };
         self.persist_chat(message, true).await
@@ -228,6 +235,7 @@ impl Store {
             quote: None,
             images: Vec::new(),
             private,
+            artifacts: Vec::new(),
             deliveries: vec![ChatDelivery {
                 role,
                 status: DeliveryStatus::Pending,
@@ -260,6 +268,7 @@ impl Store {
             quote: None,
             images: Vec::new(),
             private: false,
+            artifacts: Vec::new(),
             deliveries: vec![],
         })
         .await
@@ -520,6 +529,7 @@ impl Store {
             quote: None,
             images: Vec::new(),
             private: false,
+            artifacts: Vec::new(),
             deliveries: vec![],
         }];
         if running {
@@ -537,6 +547,7 @@ impl Store {
                     quote: None,
                     images: Vec::new(),
                     private: false,
+                    artifacts: Vec::new(),
                     deliveries: vec![],
                 });
             }
@@ -613,7 +624,7 @@ impl Store {
                     || m.kind == ChatKind::Handoff))
             .map(|m| serde_json::json!({
                 "id":m.id, "seq":m.seq, "sender":m.sender,
-                "kind":m.kind, "content":m.content, "images":m.images.len()
+                "kind":m.kind, "content":m.content, "quote":m.quote, "images":m.images.len()
             })).collect())
     }
 
@@ -680,7 +691,7 @@ impl Store {
         role: AgentId,
         summary: &str,
     ) -> Result<bool> {
-        self.finish_reviewed_chat(task, reviewed_user_seq, role, summary, None, 0).await
+        self.finish_reviewed_chat(task, reviewed_user_seq, role, summary, None, 0, &[]).await
     }
 
     /// An answer to a follow-up is not evidence that unfinished work passed.
@@ -692,6 +703,7 @@ impl Store {
         summary: &str,
         prior_status: Option<TaskStatus>,
         round_start: u64,
+        artifacts: &[crate::artifacts::PreparedArtifact],
     ) -> Result<bool> {
         let content = self.redact(summary).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -770,7 +782,7 @@ impl Store {
                 .bind(serde_json::to_string(&node)?).bind(task.to_string()).bind(role.to_string())
                 .execute(&mut *tx).await?;
         }
-        insert_message(
+        let message = insert_message(
             &mut tx,
             ChatMessage {
                 id: Uuid::new_v4(),
@@ -785,10 +797,17 @@ impl Store {
                 quote: None,
                 images: Vec::new(),
                 private: false,
+                artifacts: artifacts.iter().map(|file| file.reference.clone()).collect(),
                 deliveries: vec![],
             },
         )
         .await?;
+        for artifact in artifacts {
+            sqlx::query("INSERT INTO chat_artifacts(id,task_id,message_id,metadata,content) VALUES(?,?,?,?,?)")
+                .bind(artifact.reference.id.to_string()).bind(task.to_string()).bind(message.id.to_string())
+                .bind(serde_json::to_string(&artifact.reference)?).bind(&artifact.bytes)
+                .execute(&mut *tx).await?;
+        }
         sqlx::query("DELETE FROM task_rounds WHERE task_id=?")
             .bind(task.to_string()).execute(&mut *tx).await?;
         tx.commit().await?;

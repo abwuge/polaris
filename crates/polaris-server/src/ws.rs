@@ -553,6 +553,13 @@ pub async fn handle_text_connection(
                 }
                 Err(e) => send_err(&out_tx, correlation, &e.to_string()),
             },
+            Command::GetArtifactChunk { task_id, artifact_id, offset } => {
+                match state.store.artifact_chunk(task_id, artifact_id, offset).await {
+                    Ok((data, eof)) => { let _ = out_tx.send((Some(correlation),
+                        ServerEvent::ArtifactChunk { task_id, artifact_id, offset, data, eof })); }
+                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                }
+            }
             Command::SubscribeTask { task_id, since_seq } => {
                 if let Some(prev) = task_subs.remove(&task_id) {
                     prev.abort();

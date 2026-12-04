@@ -128,7 +128,13 @@ pub enum ExecutorStep {
     Blocked {
         reason: String,
     },
-    /// Propose a completed delivery for independent review.
+    /// Deliver actual immutable files. Validation and persistence are done by
+    /// the runtime, not by a model interpreting host-path Markdown.
+    Deliver {
+        summary: String,
+        files: Vec<String>,
+    },
+    /// Propose a completed engineering delivery for independent review.
     Done {
         summary: String,
     },
@@ -832,7 +838,7 @@ impl Executor {
                 completed.join("\n")
             ),
             ExecutorStep::Blocked { reason } => reason.clone(),
-            ExecutorStep::Done { summary } | ExecutorStep::Reply { summary } => summary.clone(),
+            ExecutorStep::Done { summary } | ExecutorStep::Reply { summary } | ExecutorStep::Deliver { summary, .. } => summary.clone(),
         };
         let kind = if matches!(
             h.step,
@@ -871,7 +877,14 @@ impl Executor {
 
     pub(crate) fn terminal_summary(&self) -> Option<String> {
         match &self.history.last()?.step {
-            ExecutorStep::Done { summary } | ExecutorStep::Reply { summary } => Some(summary.clone()),
+            ExecutorStep::Done { summary } | ExecutorStep::Reply { summary } | ExecutorStep::Deliver { summary, .. } => Some(summary.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn delivery_files(&self) -> Option<&[String]> {
+        match &self.history.last()?.step {
+            ExecutorStep::Deliver { files, .. } => Some(files),
             _ => None,
         }
     }
@@ -957,6 +970,11 @@ impl Executor {
     }
 
     fn validate_step(&self, step: &ExecutorStep) -> std::result::Result<(), String> {
+        if let ExecutorStep::Deliver { summary, files } = step {
+            if !self.can_delegate || summary.trim().is_empty() || files.is_empty() || files.len() > 8 || files.iter().any(|file| file.trim().is_empty()) {
+                return Err("deliver requires a controller, a summary, and 1 to 8 nonempty file paths".into());
+            }
+        }
         if let ExecutorStep::Delegate { tasks, integration_checks, .. } = step {
             if tasks.is_empty() {
                 return Err("delegate.tasks must contain at least one child".into());
@@ -1160,7 +1178,7 @@ impl Executor {
                 }).to_string();
                 Ok((format!("reply: {summary}"), line, false))
             }
-            ExecutorStep::Done { summary } => {
+            ExecutorStep::Deliver { summary, .. } | ExecutorStep::Done { summary } => {
                 let line = serde_json::json!({
                     "type": "exit",
                     "exit_code": 0,

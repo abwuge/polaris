@@ -1,5 +1,6 @@
 <script lang="ts">
   import ImagePreviews from "./ImagePreviews.svelte";
+  import ArtifactAttachment from "./ArtifactAttachment.svelte";
   import { ClipboardImages } from "../lib/clipboard-images.svelte";
   import Markdown from "./Markdown.svelte";
   import { conversationTextParts, followConversationLink } from "../lib/conversation-link";
@@ -502,7 +503,11 @@
                   <ImagePreviews images={message.images ?? []} />
                 {:else}
                   <Markdown text={message.content} />
+                  <ImagePreviews images={message.images ?? []} />
                 {/if}
+                {#each message.artifacts ?? [] as artifact (artifact.id)}
+                  <ArtifactAttachment {session} taskId={message.task_id} {artifact} />
+                {/each}
               </div>
             </div>
           {/if}

@@ -647,6 +647,13 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        let staging = self.credentials_dir.parent().unwrap_or_else(|| Path::new("."))
+            .join("artifact-staging").join(&id);
+        if let Err(error) = tokio::fs::remove_dir_all(staging).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%error, task_id=%id, "could not remove artifact staging");
+            }
+        }
         Ok(())
     }
 

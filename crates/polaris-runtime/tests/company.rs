@@ -488,9 +488,9 @@ async fn read_only_question_requires_no_shell_checks_or_git() {
     std::fs::write(work.path().join("Cargo.toml"), "[workspace]").unwrap();
     let root = Script::new(vec![
         json!({"step":"read","file":"Cargo.toml","intent":"inspect workspace"}),
-        json!({"step":"done","summary":"This repository has a Cargo workspace."}),
+        json!({"step":"reply","summary":"This repository has a Cargo workspace."}),
     ]);
-    let quality = Script::new(vec![json!({"passed":true,"reason":"The read observation directly answers the question."})]);
+    let quality = Script::new(vec![]);
     let (runner, store) = setup(
         &work,
         &db,
@@ -510,9 +510,9 @@ async fn read_only_question_requires_no_shell_checks_or_git() {
         .await
         .unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
-    assert!(report.qa.as_ref().unwrap().check_results.is_empty());
+    assert!(report.qa.is_none());
     assert!(!work.path().join(".git").exists());
-    assert_eq!(quality.calls.lock().unwrap().len(),1);
+    assert!(quality.calls.lock().unwrap().is_empty());
     assert!(store
         .list_decisions(report.task_id)
         .await
@@ -1376,7 +1376,7 @@ async fn user_guidance_arriving_during_acceptance_is_applied_before_delivery() {
             r.system
                 .as_deref()
                 .unwrap_or_default()
-                .starts_with("You are a Polaris command-tree")
+                .starts_with("The root is the user's general-purpose assistant")
         })
         .collect();
     assert!(updates[2]
@@ -2151,4 +2151,102 @@ async fn failed_child_does_not_acknowledge_unexecuted_request_after_exit() {
     assert!(!work.path().join("additional.txt").exists());
     assert_eq!(store.chat_messages(task).await.unwrap().iter().find(|m|m.id==msg.id).unwrap().deliveries[0].status,DeliveryStatus::Interrupted);
     assert!(!child.script.calls.lock().unwrap().iter().any(|r|r.system.as_deref().unwrap_or_default().contains("writing a chat reply")));
+}
+
+#[tokio::test]
+async fn targeted_design_discussion_does_not_create_quality_roles_or_repeat_old_goal() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        json!({"step":"reply","summary":"打开任务直接进入助理会话。"}),
+        json!({"step":"reply","summary":"群聊保留交流和执行状态，执行记录按角色折叠。"}),
+        json!({"step":"reply","summary":"点击角色展开他的执行记录，保持群聊原位置。"}),
+    ]);
+    let quality = Script::new(vec![]);
+    let (runner, store) = setup(&work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
+    let task = runner.prepare("讨论任务入口是否应默认进入助理会话".into()).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
+    for (request, expected) in [
+        ("群聊不能只留交流，要能看执行状态", "群聊保留交流和执行状态，执行记录按角色折叠。"),
+        ("这部分呢？", "点击角色展开他的执行记录，保持群聊原位置。"),
+    ] {
+        let message = store.send_user_message(task, uuid::Uuid::new_v4(), request.into(), vec![], false, None).await.unwrap();
+        let report = runner.run_followup(task, TaskStatus::Succeeded).await.unwrap();
+        assert_eq!(report.status, TaskStatus::Succeeded);
+        assert!(report.qa.is_none());
+        assert!(store.chat_messages(task).await.unwrap().iter().any(|m| m.reply_to == Some(message.id) && m.content == expected));
+    }
+    assert!(quality.calls.lock().unwrap().is_empty());
+    assert!(store.agents(task).await.unwrap().iter().all(|n| n.role != AgentRole::QualityGate));
+    assert_eq!(root.calls.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_write_cannot_be_completed_as_an_informational_reply() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![edit("result.txt", "done"), json!({"step":"reply","summary":"claimed completion"}), done()]);
+    let quality = Script::new(vec![json!({"passed":true,"reason":"The actual write is present."})]);
+    let (runner, store) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
+    let task = runner.prepare("Write result.txt".into()).await.unwrap();
+    let report = runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    assert!(report.qa.unwrap().passed);
+    assert_eq!(quality.calls.lock().unwrap().len(), 1);
+    assert!(!store.chat_messages(task).await.unwrap().iter().any(|m| m.kind == ChatKind::Delivery && m.content == "claimed completion"));
+}
+
+#[tokio::test]
+async fn review_of_new_action_does_not_reopen_accepted_original_goal() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![json!({"step":"reply","summary":"Accepted unrelated navigation design"}), edit("layout.txt", "role list"), done()]);
+    let quality = Script::new(vec![json!({"passed":true,"reason":"Reviewed current change only."})]);
+    let (runner, store) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
+    let task = runner.prepare("Discuss navigation ORIGINAL_SCOPE_MARKER".into()).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
+    store.send_user_message(task, uuid::Uuid::new_v4(), "Implement the role list CURRENT_SCOPE_MARKER".into(), vec![], false, None).await.unwrap();
+    let report = runner.run_followup(task, TaskStatus::Succeeded).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    let calls = quality.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let request: Value = serde_json::from_str(&calls[0].messages[0].content).unwrap();
+    let goal = request["goal"].as_str().unwrap();
+    assert!(goal.contains("CURRENT_SCOPE_MARKER"));
+    assert!(!goal.contains("ORIGINAL_SCOPE_MARKER"));
+}
+
+#[tokio::test]
+async fn artifact_delivery_is_validated_and_survives_source_deletion() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let bytes = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC").unwrap();
+    std::fs::write(work.path().join("concept.png"), &bytes).unwrap();
+    std::fs::write(work.path().join("corrupt.png"), b"not a png").unwrap();
+    let root = Script::new(vec![
+        json!({"step":"deliver","summary":"Invalid image","files":["corrupt.png"]}),
+        json!({"step":"deliver","summary":"Here is the concept image","files":["concept.png"]}),
+    ]);
+    let quality = Script::new(vec![]);
+    let (runner, store) = setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let task=runner.prepare("Show the concept image".into()).await.unwrap();
+    let report=runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status,TaskStatus::Succeeded);
+    assert!(report.qa.is_none());
+    assert!(quality.calls.lock().unwrap().is_empty());
+    let messages=store.chat_messages(task).await.unwrap();
+    let delivery=messages.iter().find(|m|m.kind==ChatKind::Delivery).unwrap();
+    assert_eq!(delivery.content,"Here is the concept image");
+    assert_eq!(delivery.artifacts.len(),1);
+    let artifact=&delivery.artifacts[0];
+    assert_eq!(artifact.mime,"image/png");
+    assert_eq!(artifact.size_bytes as usize,bytes.len());
+    std::fs::remove_file(work.path().join("concept.png")).unwrap();
+    let (data,eof)=store.artifact_chunk(task,artifact.id,0).await.unwrap();
+    assert!(eof);
+    assert_eq!(STANDARD.decode(data).unwrap(),bytes);
+    let other=runner.prepare("Unrelated task".into()).await.unwrap();
+    assert!(store.artifact_chunk(other,artifact.id,0).await.is_err());
+    assert!(store.artifact_chunk(task,artifact.id,artifact.size_bytes).await.is_err());
 }

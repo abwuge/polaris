@@ -2988,10 +2988,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64",
  "chrono",
  "dirs 6.0.0",
  "futures-util",
  "ignore",
+ "image",
  "polaris-core",
  "polaris-plugin-sdk",
  "regex",

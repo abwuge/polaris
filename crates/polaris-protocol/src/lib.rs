@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.37";
+pub const PROTOCOL_VERSION: &str = "0.38";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -134,6 +134,12 @@ pub enum Command {
         task_id: TaskId,
         after_seq: u64,
         pending: Vec<Uuid>,
+    },
+
+    GetArtifactChunk {
+        task_id: TaskId,
+        artifact_id: Uuid,
+        offset: u32,
     },
 
     // ---- Memory (autonomous by default, always editable) ----
@@ -382,6 +388,14 @@ pub enum ServerEvent {
     TaskChat {
         task_id: TaskId,
         messages: Vec<polaris_core::ChatMessage>,
+    },
+
+    ArtifactChunk {
+        task_id: TaskId,
+        artifact_id: Uuid,
+        offset: u32,
+        data: String,
+        eof: bool,
     },
 
     // ---- Global alerts ----

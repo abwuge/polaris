@@ -105,6 +105,17 @@ pub fn validate_images(images: &[ImageAttachment]) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A server-owned immutable deliverable. The conversation carries metadata,
+/// never execution-host paths or large base64 payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ArtifactRef {
+    pub id: Uuid,
+    pub name: String,
+    pub mime: String,
+    pub size_bytes: u32,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ChatMessage {
     pub id: Uuid,
@@ -121,6 +132,9 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub images: Vec<ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub artifacts: Vec<ArtifactRef>,
     pub deliveries: Vec<ChatDelivery>,
 }
 

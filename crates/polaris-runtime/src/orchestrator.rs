@@ -351,7 +351,7 @@ impl Orchestrator {
         let root_followup = if followup {
             let (requests, deliveries) = self.store.followup_context(id, root.id).await?;
             let context = format!(
-                "This is a new turn in the existing conversation. The latest requests below are the work for this turn. Earlier goals and accepted replies are context; do not repeat or redo them unless the latest request calls for it. Use tools for requested work and answer questions normally. Previous task status: {:?}. If the user only asks for an explanation or status, use reply, not done. Only use done when the requested work has actually been delivered.\nPrevious outcome: {}\nRecent accepted replies: {}\nLatest requests, in order: {}{}",
+                "This is a new turn in the existing conversation. The latest requests below are the work for this turn. Earlier goals and accepted replies are context; do not repeat or redo them unless the latest request calls for it. Use tools for requested work and answer questions normally. Previous task status: {:?}. Use reply for informational requests (including discussion or design feedback); use done only for actual completed actions. Only use done when the requested work has actually been delivered.\nPrevious outcome: {}\nRecent accepted replies: {}\nLatest requests, in order: {}{}",
                 previous_status.unwrap(), round.prior_root.as_ref().map_or(root.result.as_str(), |node| node.result.as_str()),
                 serde_json::to_string(&deliveries).unwrap_or_default(),
                 serde_json::to_string(&requests).unwrap_or_default(),
