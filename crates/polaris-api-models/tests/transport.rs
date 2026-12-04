@@ -106,7 +106,7 @@ async fn fixture_for_protocol(
 }
 
 fn request() -> LlmRequest {
-    LlmRequest {
+    LlmRequest { replay: None,
         context_items: vec![],
         prompt_cache_key: None,
         reasoning_effort: None,
@@ -302,7 +302,7 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
     next.system = Some("current trusted instructions".into());
     next.context_items = compacted.output;
     let response =
-        polaris_responses::responses::complete(&http, &endpoint, Some("fixture-key"), next, None)
+        polaris_responses::responses::complete(&http, &endpoint, Some("fixture-key"), "fixture", next, None)
             .await
             .unwrap();
     assert_eq!(response.text, "continued");
@@ -374,7 +374,8 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = executor_client(listener.local_addr().unwrap());
+    let address = listener.local_addr().unwrap();
+    let client = executor_client(address);
     let worker = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         // Tungstenite defines the handshake callback error as a full HTTP response.
@@ -449,6 +450,7 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
                     "content":[{"type":"output_text","text":"ok","annotations":[]}]}
             }),
         ).await;
+        ws_event(&mut ws, json!({"type":"response.output_item.done","item":{"id":"rs_ephemeral","type":"reasoning","encrypted_content":"opaque-fixture","summary":[]}})).await;
         ws_complete(&mut ws, "resp_rebuilt").await;
         ws.close(None).await.unwrap();
 
@@ -456,11 +458,13 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
         let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
         let reconnected = ws_request(&mut ws).await;
         assert!(reconnected.get("previous_response_id").is_none());
-        assert_eq!(reconnected["input"].as_array().unwrap().len(), 5);
+        assert_eq!(reconnected["input"].as_array().unwrap().len(), 6);
         assert_eq!(reconnected["input"][3]["role"], "assistant");
         assert_eq!(reconnected["input"][3]["content"][0]["text"], "ok");
         assert!(reconnected["input"][3].get("id").is_none());
-        assert_eq!(reconnected["input"][4]["content"], "after disconnect");
+        assert_eq!(reconnected["input"][4]["encrypted_content"], "opaque-fixture");
+        assert!(reconnected["input"][4].get("id").is_none());
+        assert_eq!(reconnected["input"][5]["content"], "after disconnect");
         ws_complete(&mut ws, "resp_reconnected").await;
     });
 
@@ -470,25 +474,29 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
     let response = client.complete(request.clone()).await.unwrap();
     assert_eq!(response.text, "ok");
     assert_eq!(response.usage.cached_input_tokens, Some(12));
+    request.replay = response.replay;
     request.messages.push(Message {
         role: Role::User,
         images: Vec::new(),
         content: "tool output".into(),
     });
-    client.complete(request.clone()).await.unwrap();
+    request.replay = client.complete(request.clone()).await.unwrap().replay;
     request.messages[0].content = "corrected goal".into();
-    client.complete(request.clone()).await.unwrap();
+    request.replay = client.complete(request.clone()).await.unwrap().replay;
     request.messages.push(Message {
         role: Role::User,
         images: Vec::new(),
         content: "another step".into(),
     });
-    client.complete(request.clone()).await.unwrap();
+    request.replay = client.complete(request.clone()).await.unwrap().replay;
     request.messages.push(Message {
         role: Role::User,
         images: Vec::new(),
         content: "after disconnect".into(),
     });
+    drop(client);
+    let client = executor_client(address);
+    request.replay = serde_json::from_str(&serde_json::to_string(&request.replay).unwrap()).unwrap();
     client.complete(request).await.unwrap();
     worker.await.unwrap();
 }
@@ -517,7 +525,7 @@ async fn idle_websocket_answers_ping_and_retains_continuation() {
 
     let mut request = request();
     request.prompt_cache_key = Some("test-idle".into());
-    client.complete(request.clone()).await.unwrap();
+    request.replay = client.complete(request.clone()).await.unwrap().replay;
     tokio::time::timeout(std::time::Duration::from_secs(2), pong)
         .await
         .unwrap()
@@ -575,7 +583,7 @@ async fn rejected_upgrade_uses_http_for_the_rest_of_the_execution() {
     request.prompt_cache_key = Some("http-fallback".into());
     for _ in 0..2 {
         let response = session
-            .complete(&http, &endpoint, Some("fixture-key"), request.clone(), None)
+            .complete(&http, &endpoint, Some("fixture-key"), "fixture", request.clone(), None)
             .await
             .unwrap();
         assert_eq!(response.text, "http");
@@ -676,7 +684,7 @@ async fn cancelling_websocket_continuation_drops_socket_and_parent() {
             ws
         };
         let (response, mut ws) = tokio::join!(client.complete(request.clone()), server);
-        assert!(response.is_ok());
+        request.replay = response.unwrap().replay;
 
         request.messages.push(Message {
             role: Role::User,

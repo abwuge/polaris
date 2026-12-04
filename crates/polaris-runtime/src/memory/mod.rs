@@ -64,13 +64,14 @@ impl MemoryService {
         client: Arc<dyn LlmClient>,
         task_id: TaskId,
         role: AgentRole,
+        agent: AgentId,
     ) -> Arc<dyn LlmClient> {
         Arc::new(MemoryClient {
             service: self.clone(),
             inner: client,
             task_id,
             role,
-            recall_history: Default::default(),
+            agent,
         })
     }
     pub async fn enabled_for(&self, task: TaskId) -> bool {
@@ -651,10 +652,10 @@ struct MemoryClient {
     inner: Arc<dyn LlmClient>,
     task_id: TaskId,
     role: AgentRole,
-    recall_history: std::sync::Mutex<RecallHistory>,
+    agent: AgentId,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct RecallHistory {
     prompt: crate::llm::PromptHistory,
     known: BTreeMap<String, Map<String, Value>>,
@@ -724,17 +725,13 @@ impl LlmClient for MemoryClient {
         for recent in messages.rev().take(if execution { 3 } else { 2 }) {
             queries.push(("近期情境", recent.content.as_str(), 550));
         }
-        let previous_ids = if execution {
-            self.recall_history
-                .lock()
-                .unwrap()
-                .known
-                .keys()
-                .cloned()
-                .collect()
-        } else {
-            HashSet::new()
+        let stream = request.prompt_cache_key.as_ref().map(|key| format!("memory:{key}"));
+        let mut history: RecallHistory = match &stream {
+            Some(stream) => self.service.store.context_state(self.task_id, self.agent, stream)
+                .await.map_err(|error| LlmError::Provider(error.to_string()))?.unwrap_or_default(),
+            None => RecallHistory::default(),
         };
+        let previous_ids = history.known.keys().cloned().collect();
         let memory_usage = self
             .service
             .compose_queries(self.task_id, self.role, queries, true, previous_ids)
@@ -752,10 +749,9 @@ impl LlmClient for MemoryClient {
         }
         match memory_usage {
             Ok((usage, reset)) if execution => {
-                self.recall_history
-                    .lock()
-                    .unwrap()
-                    .apply(&mut request, usage.packet.items, reset);
+                history.apply(&mut request, usage.packet.items, reset);
+                self.service.store.put_context_state(self.task_id, self.agent, stream.as_deref().unwrap(), &history)
+                    .await.map_err(|error| LlmError::Provider(error.to_string()))?;
             }
             Ok((usage, _)) if !usage.packet.items.is_empty() => {
                 let context = serde_json::to_value(&usage.packet).unwrap_or_default();
@@ -769,8 +765,13 @@ impl LlmClient for MemoryClient {
             }
             Ok(_) => {}
             Err(_) => {
-                *self.recall_history.lock().unwrap() = RecallHistory::default();
-                tracing::warn!("memory recall unavailable; task proceeds");
+                // An embedding/network error must not silently remove the
+                // existing prompt prefix. Keep the already committed history,
+                // unless the executor explicitly started a new window.
+                if execution && !history.prompt.needs_reset(&request) {
+                    history.prompt.apply(&mut request);
+                }
+                tracing::warn!("memory recall unavailable; retaining committed context");
             }
         }
         let mut response = self.inner.complete(request).await?;

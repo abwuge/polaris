@@ -1,4 +1,5 @@
 use super::{transport_error, LlmError, LlmRequest, LlmResponse, TokenUsage, TransientKind};
+use polaris_plugin_sdk::llm::ReplayHistory;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
@@ -9,12 +10,14 @@ pub async fn complete(
     http: &reqwest::Client,
     endpoint: &str,
     token: Option<&str>,
+    scope: &str,
     request: LlmRequest,
     error_mapper: ErrorMapper,
 ) -> Result<LlmResponse, LlmError> {
     let has_images = request.has_images();
-    let mut body = parameters(&request);
-    body["input"] = request.response_input().into();
+    let (mut history, _) = prepare_replay(endpoint, scope, &request);
+    let mut body = history.parameters.clone();
+    body["input"] = json!(history.input);
     let mut outbound = http
         .post(format!("{}/responses", endpoint.trim_end_matches('/')))
         .json(&body);
@@ -56,7 +59,45 @@ pub async fn complete(
         result.line(line.trim_end_matches(['\r', '\n']))?;
     }
     result.line("")?;
-    result.finish()
+    let output = result.take_output();
+    let mut response = result.finish()?;
+    if request.prompt_cache_key.is_some() {
+        history.input.extend(output);
+        response.replay = Some(history);
+    }
+    Ok(response)
+}
+
+/// Build the exact full input independently of any live socket. A failed or
+/// cancelled exchange cannot consume the caller's last committed history.
+/// Repeated logical requests replay the previous *input*, not its answer.
+pub(crate) fn prepare_replay(endpoint: &str, scope: &str, request: &LlmRequest) -> (ReplayHistory, Option<usize>) {
+    let scope = format!("{}:{}", endpoint.trim_end_matches('/'), scope);
+    let mut parameters = parameters(request);
+    if request.prompt_cache_key.is_some() {
+        parameters["include"] = json!(["reasoning.encrypted_content"]);
+    }
+    let logical_input = request.response_input();
+    let mut appended_at = None;
+    let input = request.replay.as_ref()
+        .filter(|previous| previous.scope == scope
+            && previous.parameters["model"] == parameters["model"]
+            && previous.sent_len <= previous.input.len())
+        .and_then(|previous| {
+            let suffix = logical_input.strip_prefix(previous.logical_input.as_slice())?;
+            if suffix.is_empty() {
+                return Some(previous.input[..previous.sent_len].to_vec());
+            }
+            if previous.parameters == parameters {
+                appended_at = Some(previous.input.len());
+            }
+            let mut input = previous.input.clone();
+            input.extend_from_slice(suffix);
+            Some(input)
+        })
+        .unwrap_or_else(|| logical_input.clone());
+    let sent_len = input.len();
+    (ReplayHistory { scope, parameters, logical_input, input, sent_len }, appended_at)
 }
 pub(crate) fn parameters(request: &LlmRequest) -> Value {
     let mut body = json!({"model":request.model.0,"store":false,"stream":true});
@@ -95,6 +136,7 @@ pub(crate) struct ResponseStream {
     text: String,
     usage: TokenUsage,
     completed: bool,
+    output: Vec<Value>,
 }
 impl ResponseStream {
     pub(crate) fn new(error_mapper: ErrorMapper) -> Self { Self { error_mapper, ..Self::default() } }
@@ -125,7 +167,17 @@ impl ResponseStream {
                     .as_str()
                     .ok_or_else(|| LlmError::Parse("text delta 缺失".into()))?,
             ),
+            Some("response.output_item.done") => {
+                if let Some(item) = replayable_item(&event["item"]) {
+                    self.output.push(item);
+                }
+            }
             Some("response.completed") => {
+                // A gateway can omit output_item.done; the completed response
+                // is authoritative when it contains the complete output.
+                if let Some(items) = event["response"]["output"].as_array() {
+                    self.output = items.iter().filter_map(replayable_item).collect();
+                }
                 self.completed = true;
                 self.usage = super::responses_usage(&event["response"]["usage"]);
             }
@@ -139,6 +191,10 @@ impl ResponseStream {
         Ok(())
     }
 
+    pub(crate) fn take_output(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.output)
+    }
+
     pub(crate) fn finish(self) -> Result<LlmResponse, LlmError> {
         if !self.completed {
             return Err(LlmError::transient(TransientKind::InterruptedStream));
@@ -146,12 +202,23 @@ impl ResponseStream {
         if self.text.trim().is_empty() {
             return Err(LlmError::Parse("模型未返回文本".into()));
         }
-        Ok(LlmResponse {
+        Ok(LlmResponse { replay: None,
             text: self.text,
             usage: self.usage,
         })
     }
 }
+fn replayable_item(item: &Value) -> Option<Value> {
+    let mut item = item.as_object()?.clone();
+    if item.get("type").and_then(Value::as_str) != Some("message")
+        && !item.get("encrypted_content").is_some_and(Value::is_string) {
+        return None;
+    }
+    // Unstored provider IDs are not portable across sockets or processes.
+    item.remove("id");
+    Some(Value::Object(item))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,7 +254,7 @@ mod tests {
             socket.shutdown().await.unwrap();
         });
         let http = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
-        let result = complete(&http, &endpoint, None, LlmRequest {
+        let result = complete(&http, &endpoint, None, "fixture", LlmRequest { replay: None,
             model: "gpt-test".into(), system: None, messages: vec![],
             temperature: None, max_tokens: None, context_items: vec![], prompt_cache_key: None, reasoning_effort: None,
         }, None).await;

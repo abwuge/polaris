@@ -30,7 +30,7 @@ pub(crate) async fn ask_messages<T: DeserializeOwned>(
     messages: Vec<Message>,
 ) -> RoleResult<T> {
     let response = client
-        .complete(LlmRequest {
+        .complete(LlmRequest { replay: None,
             context_items: vec![],
             prompt_cache_key,
             reasoning_effort: None,

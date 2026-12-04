@@ -211,7 +211,7 @@ mod tests {
         let a = scoped(model.clone(), task, AgentId::new());
         let b = scoped(model.clone(), task, AgentId::new());
         assert_eq!(a.execution_identity(), Some(7));
-        let request = LlmRequest {
+        let request = LlmRequest { replay: None,
             model: "gpt-test".into(),
             system: None,
             messages: vec![],

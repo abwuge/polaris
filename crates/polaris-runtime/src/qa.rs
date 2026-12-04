@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 
 const REVIEW_HISTORY_BYTES: usize = 384_000;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QaOutcome {
     pub passed: bool,
     pub reason: String,
@@ -19,14 +19,14 @@ pub struct QaOutcome {
     pub check_results: Vec<CheckResult>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailedCheck {
     pub command: String,
     pub exit_code: i32,
     pub tail: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckResult {
     pub command: String,
     pub exit_code: i32,
@@ -62,7 +62,7 @@ pub struct QualityGate {
     chat: Option<(Arc<crate::Store>, AgentId)>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct ReviewHistory {
     messages: Vec<Message>,
     bytes: usize,
@@ -71,6 +71,7 @@ struct ReviewHistory {
     last_tool_output: Vec<String>,
     goal: String,
     evidence_ids: HashSet<String>,
+    last_verdict: Option<(String, QaOutcome)>,
 }
 
 impl QualityGate {
@@ -182,6 +183,25 @@ impl QualityGate {
         }
         // Checks can run concurrently. Only model requests share the review timeline.
         let mut history = self.history.lock().await;
+        let subject = evidence.subject.map_or_else(|| "none".into(), |id| id.to_string());
+        let stream = format!("review:{subject}");
+        let cache_key = if let Some((store, quality)) = &self.chat {
+            *history = store.context_state(task_id, *quality, &stream).await
+                .map_err(|error| RoleError::new(error.to_string()))?.unwrap_or_default();
+            format!("polaris:quality:{quality}:{subject}")
+        } else { self.cache_key.clone() };
+        let evidence_signature = crate::util::hash(&serde_json::json!({
+            "subject":evidence.subject, "goal":evidence.goal, "dod":dod,
+            "proposal":evidence.proposal, "workspace":evidence.workspace_changes,
+            "output":evidence.tool_output, "events":evidence.events, "checks":check_results,
+        }).to_string());
+        if self.chat.is_some() {
+            if let Some((signature, verdict)) = &history.last_verdict {
+                if signature == &evidence_signature {
+                    return Ok((verdict.clone(), TokenUsage::default()));
+                }
+            }
+        }
         let checks: Vec<_> = check_results.iter().map(|check| {
             let mut value = serde_json::to_value(check).expect("check result is serializable");
             let payload = value.to_string();
@@ -243,7 +263,7 @@ impl QualityGate {
             self.client.as_ref(),
             &self.model,
             include_str!("../../../prompts/qa.md"),
-            Some(self.cache_key.clone()),
+            Some(cache_key),
             messages,
         )
         .await?;
@@ -259,20 +279,19 @@ impl QualityGate {
         history.last_event = evidence.events.last().map(|event| event.seq).or(last_event);
         history.last_tool_output = evidence.tool_output.to_vec();
         history.evidence_ids.extend(checks.into_iter().chain(outputs).map(|(id, _, _)| id));
-        Ok((
-            QaOutcome {
-                passed: parsed.passed,
-                reason: parsed.reason,
-                criteria: if dod.criteria.is_empty() {
-                    parsed.criteria
-                } else {
-                    dod.criteria.clone()
-                },
-                failed_checks,
-                check_results: check_results.clone(),
-            },
-            usage,
-        ))
+        let outcome = QaOutcome {
+            passed: parsed.passed,
+            reason: parsed.reason,
+            criteria: if dod.criteria.is_empty() { parsed.criteria } else { dod.criteria.clone() },
+            failed_checks,
+            check_results: check_results.clone(),
+        };
+        history.last_verdict = Some((evidence_signature, outcome.clone()));
+        if let Some((store, quality)) = &self.chat {
+            store.put_context_state(task_id, *quality, &stream, &*history).await
+                .map_err(|error| RoleError::new(error.to_string()))?;
+        }
+        Ok((outcome, usage))
     }
 }
 
@@ -307,7 +326,7 @@ mod tests {
             let input: serde_json::Value =
                 serde_json::from_str(&request.messages[0].content).unwrap();
             assert_eq!(input["check_results"][0]["exit_code"], 0);
-            Ok(LlmResponse {
+            Ok(LlmResponse { replay: None,
                 text: r#"{"passed":true,"criteria":["Existing tests pass"],"reason":"Verified"}"#
                     .into(),
                 usage: TokenUsage::default(),
@@ -324,7 +343,7 @@ mod tests {
         impl LlmClient for Revisions {
             async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
                 self.0.lock().unwrap().push(request);
-                Ok(LlmResponse {
+                Ok(LlmResponse { replay: None,
                     text: r#"{"passed":false,"reason":"Verify the latest delta"}"#.into(),
                     usage: TokenUsage::default(),
                 })

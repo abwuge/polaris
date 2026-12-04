@@ -68,10 +68,10 @@ impl LlmClient for ChatGptClient {
             return session
                 .lock()
                 .await
-                .complete(&self.http, endpoint, Some(&token), request, Some(subscription_error))
+                .complete(&self.http, endpoint, Some(&token), &self.provider_id, request, Some(subscription_error))
                 .await;
         }
-        polaris_responses::responses::complete(&self.http, endpoint, Some(&token), request, Some(subscription_error)).await
+        polaris_responses::responses::complete(&self.http, endpoint, Some(&token), &self.provider_id, request, Some(subscription_error)).await
     }
 }
 

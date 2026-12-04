@@ -13,7 +13,7 @@ use crate::maintenance::Maintenance;
 
 use polaris_core::{EventSeq, TaskId};
 use polaris_protocol::{AlertKind, ProgressView, ServerEvent, TaskScopedEvent};
-use polaris_runtime::{CancelHandle, ExecutionSessions, Store};
+use polaris_runtime::{CancelHandle, Store};
 use serde_json::json;
 use tokio::sync::{broadcast, Mutex};
 use tracing::warn;
@@ -47,7 +47,6 @@ pub struct RuntimePool {
     tasks: Mutex<HashMap<TaskId, Arc<TaskChannel>>>,
     chats: Mutex<HashMap<TaskId, Arc<Mutex<()>>>>,
     pub maintenance: Arc<Maintenance>,
-    pub execution_sessions: Arc<ExecutionSessions>,
 }
 
 impl RuntimePool {
@@ -77,7 +76,6 @@ impl RuntimePool {
 
     pub async fn remove(&self, task_id: TaskId) {
         self.tasks.lock().await.remove(&task_id);
-        self.execution_sessions.remove(task_id).await;
         let mut chats = self.chats.lock().await;
         if chats.get(&task_id).is_some_and(|lock| Arc::strong_count(lock) == 1) {
             chats.remove(&task_id);

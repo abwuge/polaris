@@ -25,7 +25,7 @@ impl LlmClient for FirstAction {
             .starts_with("You are a Polaris command-tree")
             && self.first.swap(false, Ordering::SeqCst)
         {
-            return Ok(LlmResponse {
+            return Ok(LlmResponse { replay: None,
                 text: self.action.to_string(),
                 usage: TokenUsage::default(),
             });

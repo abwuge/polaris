@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::sync::{Barrier, Notify};
 
 fn response(value: Value) -> LlmResponse {
-    LlmResponse {
+    LlmResponse { replay: None,
         text: value.to_string(),
         usage: TokenUsage {
             input_tokens: 7,
@@ -1680,7 +1680,10 @@ async fn finished_child_can_be_reassigned_with_same_identity_and_previous_work()
     assert_eq!(std::fs::read_to_string(work.path().join("first.txt")).unwrap(),"first completed");
     assert_eq!(std::fs::read_to_string(work.path().join("second.txt")).unwrap(),"second completed");
     let calls = worker.script.calls.lock().unwrap();
-    assert!(calls[2].messages[0].content.contains("Prior outcome:"));
+    assert!(calls[2].messages.iter().any(|message| message.content.contains("Prior outcome:")));
+    assert!(calls[2].response_input().starts_with(&calls[1].response_input()));
+    // Structured edit observations intentionally omit the file contents; the
+    // old prompt prefix plus the original file must survive reassignment.
     assert!(calls[3].messages.iter().any(|m| m.content.contains("first completed")));
 }
 

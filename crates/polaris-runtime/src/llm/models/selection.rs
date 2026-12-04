@@ -221,7 +221,7 @@ impl Models {
             "candidates": candidates_json,
             "recent_workspace_outcomes": outcomes,
         });
-        let request = LlmRequest {
+        let request = LlmRequest { replay: None,
             model: assistant.model.clone(),
             context_items: vec![],
             prompt_cache_key: None,
@@ -414,7 +414,7 @@ mod tests {
                 assert_eq!(history[0]["input_tokens"], 12);
                 1
             };
-            Ok(LlmResponse {
+            Ok(LlmResponse { replay: None,
                 text: serde_json::json!({
                     "executor": choice, "quality_gate": 1, "tech_director": 999, "reflection": choice
                 }).to_string(),

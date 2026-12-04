@@ -29,6 +29,7 @@ pub struct GenaiClient {
     inner: Client,
     protocol: String,
     execution_identity: u64,
+    replay_scope: String,
     http: reqwest::Client,
     responses_session: Option<tokio::sync::Mutex<polaris_responses::responses_ws::Session>>,
 }
@@ -98,6 +99,7 @@ impl GenaiClient {
             inner: client,
             protocol: profile.protocol.clone(),
             execution_identity,
+            replay_scope: profile.id.clone(),
             http: polaris_responses::http_client(),
             responses_session: None,
         })
@@ -135,6 +137,7 @@ impl LlmClient for GenaiClient {
                 inner: self.inner.clone(),
                 protocol: self.protocol.clone(),
                 execution_identity: self.execution_identity,
+                replay_scope: self.replay_scope.clone(),
                 http: self.http.clone(),
                 responses_session: Some(Default::default()),
             }) as std::sync::Arc<dyn LlmClient>
@@ -181,10 +184,10 @@ impl LlmClient for GenaiClient {
                 return session
                     .lock()
                     .await
-                    .complete(&self.http, endpoint, token.as_deref(), request, None)
+                    .complete(&self.http, endpoint, token.as_deref(), &self.replay_scope, request, None)
                     .await;
             }
-            return polaris_responses::responses::complete(&self.http, endpoint, token.as_deref(), request, None)
+            return polaris_responses::responses::complete(&self.http, endpoint, token.as_deref(), &self.replay_scope, request, None)
                 .await;
         }
         if !request.context_items.is_empty() {
@@ -260,7 +263,7 @@ impl LlmClient for GenaiClient {
             return Err(LlmError::Parse("模型未返回文本，请重试".into()));
         }
 
-        Ok(LlmResponse { text, usage })
+        Ok(LlmResponse { replay: None, text, usage })
     }
 }
 

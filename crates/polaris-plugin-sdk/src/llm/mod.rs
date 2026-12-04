@@ -82,6 +82,9 @@ impl From<&str> for ModelId {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmRequest {
+    /// Explicit, durable provider replay state; never contains transport credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplayHistory>,
     pub context_items: Vec<serde_json::Value>,
     pub prompt_cache_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,6 +125,18 @@ impl LlmRequest {
     }
 }
 
+/// Complete provider input through a successful response. The transport is
+/// free to use a live response ID only when this exact prefix is available.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplayHistory {
+    pub scope: String,
+    pub parameters: serde_json::Value,
+    pub logical_input: Vec<serde_json::Value>,
+    pub input: Vec<serde_json::Value>,
+    /// Length of the actual request, before its completed output was appended.
+    pub sent_len: usize,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct CompactResponse {
     pub output: Vec<serde_json::Value>,
@@ -145,6 +160,8 @@ pub enum Role {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplayHistory>,
     pub text: String,
     pub usage: TokenUsage,
 }

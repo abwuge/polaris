@@ -74,6 +74,17 @@ pub(crate) struct SecretCache {
     pub(crate) values: Option<Vec<String>>,
 }
 
+/// The active turn, not a historical task status heuristic. A stopped or
+/// failed turn stays here until the same work is continued or a new turn starts.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct TaskRoundState {
+    pub id: Uuid,
+    pub previous_status: Option<TaskStatus>,
+    pub prior_root: Option<AgentNode>,
+    pub event_start: EventSeq,
+    pub chat_start: u64,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: Pool<Sqlite>,
@@ -148,13 +159,22 @@ impl Store {
         let stmts = [
             "CREATE TABLE IF NOT EXISTS decision_agents (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS agent_nodes (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, body TEXT NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS root_execution (
-                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+            "CREATE TABLE IF NOT EXISTS context_state (
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
                 agent_id TEXT NOT NULL,
-                state_json TEXT NOT NULL,
-                pending_effect TEXT,
-                waiting_effect TEXT
+                stream TEXT NOT NULL,
+                body TEXT NOT NULL,
+                PRIMARY KEY(task_id,agent_id,stream)
             )",
+            "CREATE TABLE IF NOT EXISTS context_events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                agent_id TEXT NOT NULL,
+                stream TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                body TEXT NOT NULL
+            )",
+            "CREATE INDEX IF NOT EXISTS context_events_stream ON context_events(task_id,agent_id,stream,seq)",
             "CREATE TABLE IF NOT EXISTS event_agents (task_id TEXT NOT NULL, seq INTEGER NOT NULL, agent_id TEXT NOT NULL, PRIMARY KEY(task_id,seq))",
             "CREATE TABLE IF NOT EXISTS goals (
                 id TEXT PRIMARY KEY,
@@ -169,6 +189,10 @@ impl Store {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (goal_id) REFERENCES goals(id)
+            )",
+            "CREATE TABLE IF NOT EXISTS task_rounds (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                body TEXT NOT NULL
             )",
             "CREATE TABLE IF NOT EXISTS task_titles (
                 task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
@@ -487,6 +511,39 @@ impl Store {
         Ok(())
     }
 
+    pub async fn task_round(&self, task: TaskId) -> Result<Option<TaskRoundState>> {
+        let body: Option<String> = sqlx::query_scalar("SELECT body FROM task_rounds WHERE task_id=?")
+            .bind(task.to_string()).fetch_optional(&self.pool).await?;
+        body.map(|body| serde_json::from_str(&body).map_err(Into::into)).transpose()
+    }
+
+    /// Admit the next turn and its identity in the same transaction. In
+    /// particular, never change a closed task to Running before storing its
+    /// previous status and original assistant outcome.
+    pub async fn begin_task_round(&self, task: TaskId, previous: Option<TaskStatus>) -> Result<TaskRoundState> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let prior_root = if previous.is_some() {
+            let body: String = sqlx::query_scalar(
+                "SELECT body FROM agent_nodes WHERE task_id=?
+                 AND json_extract(body,'$.parent_id') IS NULL AND json_extract(body,'$.role')='assistant'",
+            ).bind(task.to_string()).fetch_one(&mut *tx).await?;
+            Some(serde_json::from_str(&body)?)
+        } else { None };
+        let event: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq),0) FROM events WHERE task_id=?")
+            .bind(task.to_string()).fetch_one(&mut *tx).await?;
+        let chat: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq),0) FROM chat_messages WHERE task_id=?")
+            .bind(task.to_string()).fetch_one(&mut *tx).await?;
+        let round = TaskRoundState { id: Uuid::new_v4(), previous_status: previous,
+            prior_root, event_start: EventSeq(event as u64), chat_start: chat as u64 };
+        sqlx::query("INSERT INTO task_rounds(task_id,body) VALUES(?,?)
+                     ON CONFLICT(task_id) DO UPDATE SET body=excluded.body")
+            .bind(task.to_string()).bind(serde_json::to_string(&round)?).execute(&mut *tx).await?;
+        sqlx::query("UPDATE tasks SET status='running',updated_at=? WHERE id=?")
+            .bind(Utc::now().to_rfc3339()).bind(task.to_string()).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(round)
+    }
+
     pub async fn get_task(&self, id: TaskId) -> Result<(TaskState, String)> {
         let row = sqlx::query("SELECT goal_id, status, workspace FROM tasks WHERE id = ?")
             .bind(id.0.to_string())
@@ -593,70 +650,65 @@ impl Store {
         Ok(())
     }
 
-    // ----- Events -----------------------------------------------------------
-
-    pub(crate) async fn root_execution(
-        &self,
-        task: TaskId,
-        agent: polaris_core::AgentId,
-    ) -> Result<Option<(crate::executor::ExecutorState, Option<String>)>> {
-        let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT state_json, pending_effect, waiting_effect FROM root_execution WHERE task_id=? AND agent_id=?",
-        )
-        .bind(task.to_string())
-        .bind(agent.to_string())
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(|(state, pending, waiting)| {
-            let effects = match (pending, waiting) {
-                (Some(pending), Some(waiting)) => Some(format!("{pending}\nWhile waiting for delegation: {waiting}")),
-                (pending, waiting) => pending.or(waiting),
-            };
-            Ok((serde_json::from_str(&state)?, effects))
-        }).transpose()
+    /// Durable role-local context projections. All consumers reopen the same
+    /// stream rather than reconstructing it from a process-local cache.
+    pub(crate) async fn context_state<T: serde::de::DeserializeOwned>(
+        &self, task: TaskId, agent: AgentId, stream: &str,
+    ) -> Result<Option<T>> {
+        let body: Option<String> = sqlx::query_scalar(
+            "SELECT body FROM context_state WHERE task_id=? AND agent_id=? AND stream=?",
+        ).bind(task.to_string()).bind(agent.to_string()).bind(stream)
+            .fetch_optional(&self.pool).await?;
+        body.map(|body| serde_json::from_str(&body).map_err(Into::into)).transpose()
     }
 
-    pub(crate) async fn save_root_execution(
-        &self,
-        task: TaskId,
-        agent: polaris_core::AgentId,
-        state: &crate::executor::ExecutorState,
-        pending_effect: Option<&str>,
+    pub(crate) async fn put_context_state<T: serde::Serialize>(
+        &self, task: TaskId, agent: AgentId, stream: &str, state: &T,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO root_execution(task_id,agent_id,state_json,pending_effect) VALUES(?,?,?,?)
-             ON CONFLICT(task_id) DO UPDATE SET agent_id=excluded.agent_id,
-               state_json=excluded.state_json,pending_effect=excluded.pending_effect,waiting_effect=NULL",
-        )
-        .bind(task.to_string())
-        .bind(agent.to_string())
-        .bind(serde_json::to_string(state)?)
-        .bind(pending_effect)
-        .execute(&self.pool)
-        .await?;
+            "INSERT INTO context_state(task_id,agent_id,stream,body) VALUES(?,?,?,?)
+             ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body",
+        ).bind(task.to_string()).bind(agent.to_string()).bind(stream)
+            .bind(serde_json::to_string(state)?).execute(&self.pool).await?;
         Ok(())
     }
 
-    pub(crate) async fn save_root_waiting_execution(
-        &self,
-        task: TaskId,
-        agent: polaris_core::AgentId,
-        state: &crate::executor::ExecutorState,
-        waiting_effect: Option<&str>,
+    /// Commit a transition and its current projection together. The journal
+    /// keeps the original input deltas even after a context window is compacted.
+    pub(crate) async fn context_transition<T: serde::Serialize, E: serde::Serialize>(
+        &self, task: TaskId, agent: AgentId, stream: &str,
+        kind: &str, event: &E, state: &T,
     ) -> Result<()> {
-        let updated = sqlx::query(
-            "UPDATE root_execution SET state_json=?, waiting_effect=?
-             WHERE task_id=? AND agent_id=? AND pending_effect IS NOT NULL",
-        )
-        .bind(serde_json::to_string(state)?)
-        .bind(waiting_effect)
-        .bind(task.to_string())
-        .bind(agent.to_string())
-        .execute(&self.pool)
-        .await?;
-        if updated.rows_affected() != 1 {
-            return Err(StoreError::Invalid("waiting root is missing its pending delegation".into()));
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO context_events(task_id,agent_id,stream,kind,body) VALUES(?,?,?,?,?)",
+        ).bind(task.to_string()).bind(agent.to_string()).bind(stream).bind(kind)
+            .bind(serde_json::to_string(event)?).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO context_state(task_id,agent_id,stream,body) VALUES(?,?,?,?)
+             ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body",
+        ).bind(task.to_string()).bind(agent.to_string()).bind(stream)
+            .bind(serde_json::to_string(state)?).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    // ----- Events -----------------------------------------------------------
+
+    /// Commit the executor projection and control state atomically. A result
+    /// must never clear the in-flight action marker without its observation.
+    pub(crate) async fn commit_execution<T: serde::Serialize, E: serde::Serialize>(
+        &self, task: TaskId, agent: AgentId, executor: &T, control: &E,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for (stream, body) in [("executor", serde_json::to_string(executor)?),
+                              ("execution", serde_json::to_string(control)?)] {
+            sqlx::query("INSERT INTO context_state(task_id,agent_id,stream,body) VALUES(?,?,?,?)
+                         ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body")
+                .bind(task.to_string()).bind(agent.to_string()).bind(stream).bind(body)
+                .execute(&mut *tx).await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 

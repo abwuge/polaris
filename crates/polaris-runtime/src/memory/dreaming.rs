@@ -415,7 +415,7 @@ impl MemoryService {
             }
         };
         let (client, model) = model;
-        let request = LlmRequest {
+        let request = LlmRequest { replay: None,
             context_items: vec![],
             prompt_cache_key: None,
             reasoning_effort: None,

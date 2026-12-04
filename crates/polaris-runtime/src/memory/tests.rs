@@ -114,7 +114,7 @@ impl LlmClient for DefaultReflection {
     async fn complete(&self, request: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
         assert!(request.max_tokens.is_none());
         assert!(request.messages[1].content.contains("长证据尾部"));
-        Ok(LlmResponse {
+        Ok(LlmResponse { replay: None,
             text: r#"{"changes":[]}"#.into(),
             usage: TokenUsage {
                 input_tokens: 17,
@@ -163,7 +163,7 @@ async fn reflection_reuses_evidence_until_the_memory_snapshot_changes() {
 
         async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
             self.0.lock().unwrap().push(request);
-            Ok(LlmResponse {
+            Ok(LlmResponse { replay: None,
                 text: r#"{"changes":[]}"#.into(),
                 usage: TokenUsage {
                     input_tokens: 100,
@@ -424,7 +424,7 @@ impl LlmClient for Reflect {
             content: "在临时目录运行检查，避免污染工作区。".into(),
             ..change.clone()
         };
-        Ok(LlmResponse {
+        Ok(LlmResponse { replay: None,
             text: serde_json::json!({"changes":[change, independent]}).to_string(),
             usage: TokenUsage {
                 input_tokens: 50,
@@ -439,14 +439,14 @@ struct Capture(Mutex<Vec<LlmRequest>>);
 impl LlmClient for Capture {
     async fn complete(&self, r: LlmRequest) -> Result<LlmResponse, LlmError> {
         self.0.lock().unwrap().push(r);
-        Ok(LlmResponse {
+        Ok(LlmResponse { replay: None,
             text: "ok".into(),
             usage: TokenUsage::default(),
         })
     }
 }
 fn request() -> LlmRequest {
-    LlmRequest {
+    LlmRequest { replay: None,
         context_items: vec![],
         prompt_cache_key: None,
         reasoning_effort: None,
@@ -496,7 +496,7 @@ async fn standing_project_correction_reaches_only_authorized_later_requests() {
         (foreign, AgentRole::Assistant, false, false),
     ] {
         let capture = Arc::new(Capture(Mutex::new(vec![])));
-        service.client(capture.clone(), target, role).complete(request()).await.unwrap();
+        service.client(capture.clone(), target, role, AgentId::new()).complete(request()).await.unwrap();
         let wire = serde_json::to_string(&capture.0.lock().unwrap()[0].response_input()).unwrap();
         assert_eq!(wire.contains("cobalt verification"), expected, "{wire}");
         assert_eq!(wire.contains(&authorized.to_string()), expected, "{wire}");
@@ -544,7 +544,7 @@ async fn natural_project_correction_wins_single_recall_slot_with_original_source
         let mut input = request();
         let unrelated = (0..85).map(|n| format!(" term{n}")).collect::<String>();
         input.messages[0].content = if relevant { format!("平滑重启 {unrelated}") } else { unrelated };
-        service.client(capture.clone(), target, AgentRole::Assistant).complete(input).await.unwrap();
+        service.client(capture.clone(), target, AgentRole::Assistant, AgentId::new()).complete(input).await.unwrap();
         let wire = serde_json::to_string(&capture.0.lock().unwrap()[0].response_input()).unwrap();
         assert_eq!(wire.contains(&source.to_string()), expected, "{wire}");
         if expected {
@@ -575,7 +575,7 @@ async fn repeated_user_correction_reaches_next_project_request() {
         let capture = Arc::new(Capture(Mutex::new(vec![])));
         let mut input = request();
         input.messages[0].content = "新版本已部署，决定如何交付和平滑重启服务".into();
-        service.client(capture.clone(), target, AgentRole::Assistant).complete(input).await.unwrap();
+        service.client(capture.clone(), target, AgentRole::Assistant, AgentId::new()).complete(input).await.unwrap();
         let wire = serde_json::to_string(&capture.0.lock().unwrap()[0].response_input()).unwrap();
         assert_eq!(wire.contains(&source.to_string()), expected);
         assert_eq!(wire.contains(correction), expected);
@@ -609,7 +609,8 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     }
     let [mut violet, mut amber] = records.try_into().unwrap();
     let capture = Arc::new(Capture(Mutex::new(vec![])));
-    let client = service.client(capture.clone(), task, AgentRole::Executor);
+    let agent = AgentId::new();
+    let client = service.client(capture.clone(), task, AgentRole::Executor, agent);
     let mut request = request();
     request.prompt_cache_key = Some("execution".into());
     request.messages.push(Message {
@@ -618,6 +619,8 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
         content: "violet".into(),
     });
     client.complete(request.clone()).await.unwrap();
+    drop(client);
+    let client = service.client(capture.clone(), task, AgentRole::Executor, agent);
     for _ in 0..3 {
         request.messages.push(Message {
             role: Role::User,
@@ -761,7 +764,7 @@ async fn autonomous_learning_cross_task_correction_changes_next_prompt() {
         .unwrap());
     let t2 = task(&m, tmp.path().to_str().unwrap()).await;
     let capture = Arc::new(Capture(Mutex::new(vec![])));
-    let client = m.client(capture.clone(), t2, AgentRole::Executor);
+    let client = m.client(capture.clone(), t2, AgentRole::Executor, AgentId::new());
     client.complete(request()).await.unwrap();
     let records = m.store.memory_records(None).await.unwrap();
     assert_eq!(records.len(), 2);
@@ -1260,7 +1263,7 @@ async fn recall_uses_the_latest_role_local_observation_after_a_long_goal() {
         .after;
 
     let capture = Arc::new(Capture(Mutex::new(vec![])));
-    let client = service.client(capture, task, AgentRole::Executor);
+    let client = service.client(capture, task, AgentRole::Executor, AgentId::new());
     let mut request = request();
     request.messages[0].content = "generic goal ".repeat(200);
     request.messages.push(Message {
@@ -1400,7 +1403,7 @@ impl LlmClient for DreamModel {
                 .await
                 .unwrap();
         }
-        Ok(LlmResponse {
+        Ok(LlmResponse { replay: None,
             text: self.answer.to_string(),
             usage: TokenUsage {
                 input_tokens: 70,
@@ -1707,7 +1710,7 @@ async fn ordinary_execution_captures_natural_correction_without_extra_model_call
     impl LlmClient for RuleModel {
         async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
             self.calls.lock().unwrap().push(request);
-            Ok(LlmResponse { text: self.output.clone(), usage: TokenUsage::default() })
+            Ok(LlmResponse { replay: None, text: self.output.clone(), usage: TokenUsage::default() })
         }
     }
 
@@ -1763,7 +1766,7 @@ async fn ordinary_execution_captures_natural_correction_without_extra_model_call
         let capture = Arc::new(Capture(Mutex::new(vec![])));
         let mut input = request();
         input.messages[0].content = "本机部署更新，替换安装包".into();
-        service.client(capture.clone(), next, AgentRole::Assistant).complete(input).await.unwrap();
+        service.client(capture.clone(), next, AgentRole::Assistant, AgentId::new()).complete(input).await.unwrap();
         let wire = serde_json::to_string(&capture.0.lock().unwrap()[0].response_input()).unwrap();
         assert_eq!(wire.contains(&source.to_string()), expected, "{wire}");
         assert!(!wire.contains("leak private") && !wire.contains("false rule"));

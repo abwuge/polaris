@@ -75,6 +75,8 @@ async fn structured_file_io<T: Send + 'static>(
 pub enum ExecutorError {
     #[error(transparent)]
     Llm(#[from] LlmError),
+    #[error(transparent)]
+    Store(#[from] crate::store::StoreError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("could not parse executor step: {0}; raw was: {1}")]
@@ -195,11 +197,23 @@ pub struct Executor {
     archived_steps: usize,
     context_changed: bool,
     compacted_items: Vec<serde_json::Value>,
+    active_assignment: Option<(usize, String)>,
+    latest_intervention: Option<(usize, String)>,
+    durable: Option<(Arc<crate::Store>, polaris_core::TaskId, polaris_core::AgentId)>,
 }
 
-/// Logical execution state. Connections and workspace baselines are recreated in the new process.
-#[derive(Serialize, Deserialize)]
+/// Logical execution state. Only the transport connection is ephemeral.
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ExecutorState {
+    system: String,
+    can_delegate: bool,
+    goal_text: String,
+    dod: Vec<String>,
+    workspace: PathBuf,
+    baseline: Option<crate::workspace::Snapshot>,
+    task_title: Option<String>,
+    active_assignment: Option<(usize, String)>,
+    latest_intervention: Option<(usize, String)>,
     history: Vec<HistoryEntry>,
     file_observations: VecDeque<FileObservation>,
     between_steps: Vec<(usize, Message)>,
@@ -273,6 +287,9 @@ impl Executor {
             archived_steps: 0,
             context_changed: false,
             compacted_items: vec![],
+            active_assignment: None,
+            latest_intervention: None,
+            durable: None,
         }
     }
 
@@ -303,13 +320,29 @@ impl Executor {
         self.task_title.take()
     }
 
-    pub(crate) fn resume(&mut self, context: polaris_core::ContextSettings) {
-        self.context = context;
-        self.baseline = None;
+    pub(crate) fn with_durable_context(mut self, store: Arc<crate::Store>, task: polaris_core::TaskId, agent: polaris_core::AgentId) -> Self {
+        self.durable = Some((store, task, agent));
+        self
+    }
+
+    pub(crate) async fn persist_context(&self) -> Result<()> {
+        if let Some((store, task, agent)) = &self.durable {
+            store.put_context_state(*task, *agent, "executor", &self.save_state()).await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn save_state(&self) -> ExecutorState {
         ExecutorState {
+            system: self.system.clone(),
+            can_delegate: self.can_delegate,
+            goal_text: self.goal_text.clone(),
+            dod: self.dod.clone(),
+            workspace: self.workspace.clone(),
+            baseline: self.baseline.clone(),
+            task_title: self.task_title.clone(),
+            active_assignment: self.active_assignment.clone(),
+            latest_intervention: self.latest_intervention.clone(),
             history: self.history.clone(),
             file_observations: self.file_observations.clone(),
             between_steps: self.between_steps.clone(),
@@ -326,12 +359,22 @@ impl Executor {
 
     pub(crate) fn restore_state(&mut self, state: ExecutorState) {
         let ExecutorState {
+            system, can_delegate, goal_text, dod, workspace, baseline, task_title,
+            active_assignment, latest_intervention,
             history, file_observations, between_steps, project_peers,
             observations_delivered_through, pending_intervention, followup,
             title_requested, working_summary, archived_steps, compacted_items,
         } = state;
+        self.system = system;
+        self.can_delegate = can_delegate;
+        self.goal_text = goal_text;
+        self.dod = dod;
+        self.task_title = task_title;
+        self.active_assignment = active_assignment;
+        self.latest_intervention = latest_intervention;
         self.history = history;
-        self.file_observations = file_observations;
+        self.file_observations = if self.workspace == workspace { file_observations } else { VecDeque::new() };
+        self.baseline = if self.workspace == workspace { baseline } else { None };
         self.between_steps = between_steps;
         self.project_peers = project_peers;
         self.observations_delivered_through = observations_delivered_through;
@@ -341,9 +384,19 @@ impl Executor {
         self.working_summary = working_summary;
         self.archived_steps = archived_steps;
         self.compacted_items = compacted_items;
+        if self.workspace != workspace {
+            self.append_context(format!("Workspace for this assignment is now {}. Historical absolute paths refer to the prior workspace {}; inspect the current files before acting.", self.workspace.display(), workspace.display()));
+        }
+    }
+
+    pub(crate) fn start_assignment(&mut self) {
+        self.baseline = None;
+        self.latest_intervention = None;
+        self.pending_intervention = None;
     }
 
     pub(crate) fn continue_from_state(&mut self, instruction: String) {
+        self.active_assignment = Some((self.archived_steps + self.history.len(), instruction.clone()));
         self.append_context(instruction);
     }
 
@@ -439,7 +492,7 @@ impl Executor {
         });
     }
 
-    fn append_context(&mut self, content: String) {
+    pub(crate) fn append_context(&mut self, content: String) {
         self.between_steps.push((
             self.archived_steps + self.history.len(),
             Message { role: Role::User, content, images: Vec::new() },
@@ -462,10 +515,14 @@ impl Executor {
 
     fn history_text(&self, end: usize) -> String {
         let mut text = self.working_summary.clone();
+        let mut between = self.between_steps.iter().peekable();
         for (i, h) in self.history.iter().take(end).enumerate() {
+            let step = self.archived_steps + i + 1;
+            while let Some((_, message)) = between.next_if(|(after, _)| *after < step) {
+                text.push_str(&format!("\ncontext: {}\n", message.content));
+            }
             text.push_str(&format!(
-                "\nstep {}: {}\nobservation{}: {}\n",
-                self.archived_steps + i + 1,
+                "\nstep {step}: {}\nobservation{}: {}\n",
                 h.action_json(),
                 if h.truncated { " (truncated)" } else { "" },
                 h.observation
@@ -483,9 +540,21 @@ impl Executor {
             return Ok(false);
         }
         let source = self.history_text(end);
+        let archive = self.durable.as_ref().map(|_| serde_json::json!({
+            "through_step": self.archived_steps + end,
+            "history": &self.history[..end],
+            "between_steps": self.between_steps.iter()
+                .filter(|(after, _)| *after < self.archived_steps + end).collect::<Vec<_>>(),
+            "previous_summary": self.working_summary,
+            "previous_compaction": self.compacted_items,
+        }));
         if self.context_client.uses_remote_compaction(&self.model) {
             let mut input = self.compacted_items.clone();
+            let mut between = self.between_steps.iter().peekable();
             for (i, h) in self.history.iter().take(end).enumerate() {
+                while let Some((_, message)) = between.next_if(|(after, _)| *after < self.archived_steps + i + 1) {
+                    input.push(serde_json::json!({"role":message.role,"content":message.content}));
+                }
                 let step = h.action_json();
                 let name = match &h.step {
                     ExecutorStep::Read { .. } => Some("polaris_read"),
@@ -505,7 +574,7 @@ impl Executor {
             }
             let response = self
                 .context_client
-                .compact(LlmRequest {
+                .compact(LlmRequest { replay: None,
                     context_items: input,
                     prompt_cache_key: None,
                     reasoning_effort: None,
@@ -526,6 +595,9 @@ impl Executor {
                 .await?;
             self.pending_usage.add(response.usage);
             // The complete returned window is canonical, including retained items.
+            if response.output.is_empty() {
+                return Err(LlmError::Parse("远程上下文压缩返回空内容，保留原上下文".into()).into());
+            }
             self.compacted_items = response.output;
         } else {
             let summary = crate::context::summarize(
@@ -550,6 +622,19 @@ impl Executor {
         {
             let state = self.project_peers.take().expect("project peer context exists");
             self.append_project_peers(state.peers);
+        }
+        for current in [self.active_assignment.take(), self.latest_intervention.take()].into_iter().enumerate() {
+            let (index, value) = current;
+            let Some((after, content)) = value else { continue };
+            let after = if after < self.archived_steps {
+                self.append_context(content.clone());
+                self.archived_steps + self.history.len()
+            } else { after };
+            if index == 0 { self.active_assignment = Some((after, content)); }
+            else { self.latest_intervention = Some((after, content)); }
+        }
+        if let (Some((store, task, agent)), Some(archive)) = (&self.durable, archive) {
+            store.context_transition(*task, *agent, "executor", "compaction", &archive, &self.save_state()).await?;
         }
         self.context_changed = true;
         Ok(true)
@@ -593,9 +678,9 @@ impl Executor {
             compacted_this_step = self.compact_history().await?;
         }
         if let Some(intervention) = self.pending_intervention.take() {
-            self.append_context(format!(
-                "## Supervisor intervention (act on this NOW)\n{intervention}"
-            ));
+            let instruction = format!("## Supervisor intervention (act on this NOW)\n{intervention}");
+            self.latest_intervention = Some((self.archived_steps + self.history.len(), instruction.clone()));
+            self.append_context(instruction);
         }
         let reflection = reflection.filter(|checkpoint| checkpoint.follows(self.archived_steps));
         if let Some(checkpoint) = reflection {
@@ -604,6 +689,7 @@ impl Executor {
         let mut format_repairs = 0;
         let (step, changes) = loop {
             let response = loop {
+                self.persist_context().await?;
                 let messages = self.build_messages();
                 match self.client.complete(self.request(messages)).await {
                     Ok(response) => break response,
@@ -667,7 +753,7 @@ impl Executor {
     }
 
     fn request(&self, messages: Vec<Message>) -> LlmRequest {
-        LlmRequest {
+        LlmRequest { replay: None,
             context_items: self.compacted_items.clone(),
             prompt_cache_key: Some(self.prompt_cache_key.clone()),
             reasoning_effort: None,
@@ -694,6 +780,7 @@ impl Executor {
     ) -> crate::roles::RoleResult<WaitingAction> {
         let mut usage = TokenUsage::default();
         for attempt in 0..3 {
+            self.persist_context().await.map_err(|error| crate::roles::RoleError::new(error.to_string()))?;
             let response = self.client.complete(self.request(self.build_messages())).await
                 .map_err(|error| crate::roles::RoleError { message: error.to_string(), usage })?;
             usage.add(response.usage);
@@ -780,6 +867,13 @@ impl Executor {
         }
         self.observations_delivered_through = observations.last().unwrap().0;
         Some(observations)
+    }
+
+    pub(crate) fn terminal_summary(&self) -> Option<String> {
+        match &self.history.last()?.step {
+            ExecutorStep::Done { summary } | ExecutorStep::Reply { summary } => Some(summary.clone()),
+            _ => None,
+        }
     }
 
     pub(crate) fn last_step_blocked(&self) -> bool {
@@ -1258,7 +1352,7 @@ mod tests {
         }
     }
     fn response(text: &str, tokens: u32) -> std::result::Result<crate::llm::LlmResponse, LlmError> {
-        Ok(crate::llm::LlmResponse {
+        Ok(crate::llm::LlmResponse { replay: None,
             text: text.into(),
             usage: TokenUsage {
                 input_tokens: tokens,
@@ -1349,8 +1443,9 @@ mod tests {
         executor.step().await.unwrap();
         let after_step = input(&executor);
         assert!(after_step.starts_with(&pending));
-        let mut restored = executor;
-        restored.resume(Default::default());
+        let state = serde_json::from_str(&serde_json::to_string(&executor.save_state()).unwrap()).unwrap();
+        let mut restored = Executor::new(client.clone(), ModelId::from("test"), temp.path().to_owned(), "goal".into(), vec![]);
+        restored.restore_state(state);
         peer.title = Some("A changed title alone does not append".into());
         restored.update_project_peers(vec![peer.clone()]);
         assert_eq!(input(&restored), after_step);
@@ -1696,7 +1791,7 @@ mod tests {
         executor.request_task_title(false, None);
         executor.step().await.unwrap();
         assert_eq!(executor.take_task_title().as_deref(), Some("Initial title"));
-        executor.resume(polaris_core::ContextSettings::default());
+        executor.start_assignment();
         executor.request_task_title(true, Some("Initial title"));
         executor.step().await.unwrap();
         assert_eq!(executor.take_task_title().as_deref(), Some("Next title"));

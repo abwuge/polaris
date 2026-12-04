@@ -19,6 +19,8 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 
+use polaris_plugin_sdk::llm::ReplayHistory;
+
 use crate::{
     responses::{self, ResponseStream},
     LlmError, LlmRequest, LlmResponse, TransientKind,
@@ -31,7 +33,6 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Default)]
 pub struct Session {
     connection: Option<IdleConnection>,
-    replay: Option<ReplayHistory>,
     http_only: bool,
 }
 
@@ -74,6 +75,7 @@ struct Connection {
     identity: ConnectionIdentity,
     turn_state: Option<String>,
     previous_id: Option<String>,
+    committed: Option<ReplayHistory>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -81,14 +83,6 @@ struct ConnectionIdentity {
     url: reqwest::Url,
     bearer: Option<String>,
     cache_key: String,
-}
-
-struct ReplayHistory {
-    identity: ConnectionIdentity,
-    parameters: Value,
-    logical_input: Vec<Value>,
-    // Full input as seen by the provider, followed by its completed output items.
-    input: Vec<Value>,
 }
 
 enum ExchangeError {
@@ -102,6 +96,7 @@ impl Session {
         http: &reqwest::Client,
         endpoint: &str,
         token: Option<&str>,
+        scope: &str,
         request: LlmRequest,
         error_mapper: responses::ErrorMapper,
     ) -> Result<LlmResponse, LlmError> {
@@ -112,11 +107,7 @@ impl Session {
             .and_then(|key| ConnectionIdentity::new(endpoint, token, key))
         {
             let deadline = Instant::now() + ATTEMPT_TIMEOUT;
-            let mut parameters = responses::parameters(&request);
-            parameters["include"] = json!(["reasoning.encrypted_content"]);
-            let logical_input = request.response_input();
-            // Only a completed response can put the socket and replay history back.
-            let previous = self.replay.take();
+            let (mut history, appended_at) = responses::prepare_replay(endpoint, scope, &request);
             let mut existing = match self.connection.take() {
                 Some(connection) => timeout_at(deadline, connection.take())
                     .await
@@ -124,20 +115,13 @@ impl Session {
                 None => None,
             }
             .filter(|connection| connection.identity == identity);
-            let (mut input, appended_at) = previous
-                .filter(|previous| {
-                    previous.identity == identity && previous.parameters == parameters
-                })
-                .and_then(|mut previous| {
-                    let suffix = logical_input.strip_prefix(previous.logical_input.as_slice())?;
-                    if suffix.is_empty() {
-                        return None;
-                    }
-                    let appended_at = previous.input.len();
-                    previous.input.extend_from_slice(suffix);
-                    Some((previous.input, Some(appended_at)))
-                })
-                .unwrap_or_else(|| (logical_input.clone(), None));
+            if let Some(connection) = &mut existing {
+                // A socket's last response ID is only an optimization. Never
+                // use it for a different or uncommitted durable prefix.
+                if connection.committed.as_ref() != request.replay.as_ref() {
+                    connection.previous_id = None;
+                }
+            }
 
             for _ in 0..2 {
                 let mut connection = match existing.take() {
@@ -152,18 +136,14 @@ impl Session {
                 };
 
                 match connection
-                    .exchange(deadline, &parameters, &input, appended_at, error_mapper)
+                    .exchange(deadline, &history.parameters, &history.input, appended_at, error_mapper)
                     .await
                 {
-                    Ok((response, id, output)) => {
+                    Ok((mut response, id, output)) => {
                         connection.previous_id = id;
-                        input.extend(output);
-                        self.replay = Some(ReplayHistory {
-                            identity,
-                            parameters,
-                            logical_input,
-                            input,
-                        });
+                        history.input.extend(output);
+                        connection.committed = Some(history.clone());
+                        response.replay = Some(history);
                         self.connection = Some(IdleConnection::new(connection));
                         return Ok(response);
                     }
@@ -182,7 +162,7 @@ impl Session {
             self.http_only = true;
         }
 
-        let response = responses::complete(http, endpoint, token, request, error_mapper).await?;
+        let response = responses::complete(http, endpoint, token, scope, request, error_mapper).await?;
         if self.http_only && response.usage.cached_input_tokens == Some(0) {
             tracing::info!(
                 input_tokens = response.usage.input_tokens,
@@ -243,6 +223,7 @@ impl Connection {
             identity: identity.clone(),
             turn_state,
             previous_id: None,
+            committed: None,
         })
     }
 
@@ -285,7 +266,6 @@ impl Connection {
             .map_err(|_| ExchangeError::Reconnect)?;
 
         let mut stream = ResponseStream::new(error_mapper);
-        let mut output = Vec::new();
         let mut output_started = false;
         loop {
             let frame = timeout_at(deadline, self.socket.next()).await;
@@ -298,7 +278,7 @@ impl Connection {
                 Err(_) => return Err(ExchangeError::Inference(attempt_timed_out())),
                 _ => return Err(disconnected(output_started)),
             };
-            let mut event: Value = match frame {
+            let event: Value = match frame {
                 Message::Text(text) => serde_json::from_str(&text),
                 Message::Binary(bytes) => serde_json::from_slice(&bytes),
                 Message::Ping(_) => {
@@ -335,17 +315,8 @@ impl Connection {
             output_started |=
                 kind.starts_with("response.output_") || kind.starts_with("response.reasoning");
             stream.event(&event).map_err(ExchangeError::Inference)?;
-            if kind == "response.output_item.done" {
-                if let Some(item) = event["item"].as_object_mut() {
-                    let replayable = item.get("type").and_then(Value::as_str) == Some("message")
-                        || item.get("encrypted_content").is_some_and(Value::is_string);
-                    if replayable {
-                        // Unstored provider item IDs cannot be dereferenced after reconnecting.
-                        item.remove("id");
-                        output.push(event["item"].take());
-                    }
-                }
-            } else if kind == "response.completed" {
+            if kind == "response.completed" {
+                let output = stream.take_output();
                 let response = stream.finish().map_err(ExchangeError::Inference)?;
                 let id = event["response"]["id"]
                     .as_str()
@@ -374,7 +345,7 @@ fn attempt_timed_out() -> LlmError {
 fn disconnected(output_started: bool) -> ExchangeError {
     if output_started {
         // Output stays inside exchange until completion. The caller can repeat
-        // the logical input, but this attempt's socket and replay state are gone.
+        // the identical durable input; only this attempt's socket is gone.
         ExchangeError::Inference(LlmError::transient(TransientKind::InterruptedStream))
     } else {
         ExchangeError::Reconnect

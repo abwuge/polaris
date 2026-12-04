@@ -106,7 +106,7 @@ impl ReflectionBatch {
                 content: "For the evidence batch immediately above, verify every cited source ID and exact record version against the supplied snapshot. Each change needs an ID from current evidence. Omit any proposal that cannot be supported.".into(),
             });
         }
-        Ok(LlmRequest {
+        Ok(LlmRequest { replay: None,
             context_items: vec![],
             prompt_cache_key: Some(format!("polaris:reflection:{task_id}")),
             reasoning_effort: None,

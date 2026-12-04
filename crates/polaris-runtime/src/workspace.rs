@@ -8,13 +8,13 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Entry {
     File { digest: [u8; 32], executable: bool },
     Link(PathBuf),
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Snapshot(BTreeMap<PathBuf, Entry>);
 
 pub(crate) struct Changes {
@@ -183,6 +183,12 @@ pub(crate) struct ChildWorkspace {
     retained: bool,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ChildWorkspaceState {
+    path: PathBuf,
+    baseline: Snapshot,
+}
+
 impl Drop for ChildWorkspace {
     fn drop(&mut self) {
         if !self.retained {
@@ -214,6 +220,22 @@ impl ChildWorkspace {
             baseline,
             retained: false,
         })
+    }
+
+    pub(crate) fn state(&self) -> ChildWorkspaceState {
+        ChildWorkspaceState { path: self.path.clone(), baseline: self.baseline.clone() }
+    }
+
+    /// A retained, unmerged checkout is part of the role's work, not a new
+    /// delegation. Its original baseline is necessary for conflict detection.
+    pub(crate) fn reopen(state: ChildWorkspaceState) -> Option<Self> {
+        if !state.path.is_dir()
+            || !state.path.file_name().and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("polaris-worker-"))
+        {
+            return None;
+        }
+        Some(Self { path: state.path, baseline: state.baseline, retained: true })
     }
 
     pub(crate) fn path(&self) -> &Path {
