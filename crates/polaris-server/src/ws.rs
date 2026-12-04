@@ -2266,7 +2266,7 @@ mod memory_protocol_tests {
                 assert_eq!(messages.iter().filter(|message| message.kind == polaris_core::ChatKind::Reply
                     && message.reply_to == Some(question) && message.content == FOLLOWUP_ANSWER).count(), 1);
                 assert!(!messages.iter().any(|message| message.kind == polaris_core::ChatKind::Delivery));
-                assert_eq!(store.task_round(task).await.unwrap().is_none(), true);
+                assert!(store.task_round(task).await.unwrap().is_none());
                 let marker = std::fs::read_to_string(data.join("workspace/followup.txt")).unwrap();
                 assert_eq!(marker, if cfg!(windows) { "x\r\n" } else { "x" });
                 assert_eq!(messages.iter().filter(|message| message.kind == polaris_core::ChatKind::Tool

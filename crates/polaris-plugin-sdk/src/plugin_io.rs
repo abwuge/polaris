@@ -5,7 +5,7 @@ use std::{
     path::Path,
     process::Stdio,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -68,6 +68,7 @@ pub struct Worker {
     next: AtomicU64,
     task: tokio::task::AbortHandle,
     capacity: Semaphore,
+    alive: Arc<AtomicBool>,
 }
 
 struct Cancel<'a> {
@@ -99,6 +100,8 @@ impl Worker {
         let mut input = child.stdin.take().context("plugin stdin")?;
         let mut output = BufReader::new(child.stdout.take().context("plugin stdout")?).lines();
         let (jobs, mut queue) = mpsc::unbounded_channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let running = alive.clone();
         let task = tokio::spawn(async move {
             // Reading and writing must be independently polled. Large requests
             // and responses can each exceed an OS pipe's capacity.
@@ -110,8 +113,10 @@ impl Worker {
                     }
                 }
             };
+            // Keep pending replies outside the read future so their receivers
+            // cannot observe a disconnect before the worker is marked dead.
+            let mut pending = HashMap::<u64, oneshot::Sender<_>>::new();
             let reader = async {
-                let mut pending = HashMap::<u64, oneshot::Sender<_>>::new();
                 loop {
                     tokio::select! {
                         job = queue.recv() => {
@@ -144,6 +149,10 @@ impl Worker {
                 _ = writer => {},
                 _ = reader => {},
             }
+            running.store(false, Ordering::Release);
+            queue.close();
+            drop(pending);
+            drop(queue);
             let _ = child.kill().await;
         });
         Ok(Arc::new(Self {
@@ -151,14 +160,16 @@ impl Worker {
             next: AtomicU64::new(1),
             task: task.abort_handle(),
             capacity: Semaphore::new(MAX_IN_FLIGHT),
+            alive,
         }))
     }
 
     pub fn is_alive(&self) -> bool {
-        !self.jobs.is_closed()
+        self.alive.load(Ordering::Acquire) && !self.jobs.is_closed()
     }
 
     pub fn stop(&self) {
+        self.alive.store(false, Ordering::Release);
         self.task.abort();
     }
 
@@ -167,6 +178,7 @@ impl Worker {
     }
 
     pub async fn call_with_timeout<T: DeserializeOwned>(&self, method: &str, data: impl Serialize, deadline: std::time::Duration) -> Result<T> {
+        anyhow::ensure!(self.is_alive(), DEAD);
         let deadline = tokio::time::Instant::now() + deadline;
         let _permit = tokio::time::timeout_at(deadline, self.capacity.acquire())
             .await.context("插件请求排队超时")?.context(DEAD)?;
@@ -187,7 +199,13 @@ impl Worker {
             id,
             received: false,
         };
-        let response = tokio::time::timeout_at(deadline, answer).await.context("插件请求超时")?.context(DEAD)?;
+        let response = match tokio::time::timeout_at(deadline, answer).await.context("插件请求超时")? {
+            Ok(response) => response,
+            Err(error) => {
+                self.alive.store(false, Ordering::Release);
+                return Err(error).context(DEAD);
+            }
+        };
         cancel.received = true;
         Ok(serde_json::from_value(
             response.map_err(anyhow::Error::msg)?,
