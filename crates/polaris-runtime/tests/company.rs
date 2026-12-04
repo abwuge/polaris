@@ -141,7 +141,10 @@ async fn assistant_followup_extends_the_previous_request() {
     assert_eq!(calls.len(), 2);
     assert!(calls[1].response_input().starts_with(&calls[0].response_input()));
     assert_eq!(calls[1].prompt_cache_key, calls[0].prompt_cache_key);
-    assert!(calls[1].messages.iter().any(|item| item.content.contains("Explain the next change")));
+    assert!(calls[1].messages.iter().skip(calls[0].messages.len()).any(|item|
+        item.content.contains("The latest requests below are the work for this turn")
+            && item.content.contains("Explain the next change")),
+        "the first reused request must explicitly set the current turn's goal, not merely carry chat guidance");
 }
 
 #[tokio::test]

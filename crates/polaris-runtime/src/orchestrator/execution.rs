@@ -162,10 +162,8 @@ impl RunContext {
         let request_title = node.id == self.root && !self.review_saved_work;
         let mut executor = if let Some(mut executor) = retained {
             executor.resume(self.runner.config.context.clone());
-            if self.review_saved_work {
-                if let Some((_, context)) = followup {
-                    executor.continue_from_state(context.clone());
-                }
+            if let Some((_, context)) = followup {
+                executor.continue_from_state(context.clone());
             }
             executor
         } else {

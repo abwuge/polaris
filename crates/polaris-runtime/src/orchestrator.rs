@@ -394,7 +394,7 @@ impl Orchestrator {
         let root_followup = if followup {
             let (requests, deliveries) = self.store.followup_context(id, root.id).await?;
             let context = format!(
-                "Respond to the latest user requests in this conversation. Use tools to carry out requested work and answer questions normally. Previous task status: {:?}. If the user only asks for an explanation or status, use reply, not done. Only use done when the requested work has actually been delivered.\nPrevious outcome: {}\nRecent accepted replies: {}\nLatest requests, in order: {}{}",
+                "This is a new turn in the existing conversation. The latest requests below are the work for this turn. Earlier goals and accepted replies are context; do not repeat or redo them unless the latest request calls for it. Use tools for requested work and answer questions normally. Previous task status: {:?}. If the user only asks for an explanation or status, use reply, not done. Only use done when the requested work has actually been delivered.\nPrevious outcome: {}\nRecent accepted replies: {}\nLatest requests, in order: {}{}",
                 previous_status.unwrap(), root.result,
                 serde_json::to_string(&deliveries).unwrap_or_default(),
                 serde_json::to_string(&requests).unwrap_or_default(),
@@ -413,6 +413,13 @@ impl Orchestrator {
                 "{action} the latest unfinished request in this existing conversation, or the original request if there is no follow-up. Apply the latest addressed user corrections, inspect the current workspace, and preserve completed work. Previous outcome: {}",
                 root.result,
             );
+            let (requests, _) = self.store.followup_context(id, root.id).await?;
+            if !requests.is_empty() {
+                context.push_str(&format!(
+                    "\nCurrent unfinished requests (oldest first): {}. Resume these requests using the completed work as context; do not restart the original request.",
+                    serde_json::to_string(&requests).unwrap_or_default(),
+                ));
+            }
             if let Some(action) = interrupted_action {
                 context.push_str(&action);
             } else if root_execution.is_none() {
