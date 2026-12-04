@@ -977,10 +977,6 @@ pub async fn respond_pending(
         .get_task(task)
         .await
         .map_err(|e| crate::roles::RoleError::new(e.to_string()))?;
-    let goal = store
-        .get_goal(state.goal_id)
-        .await
-        .map_err(|e| crate::roles::RoleError::new(e.to_string()))?;
     let mut history = bound_conversation(
         store
             .role_chat(task, role)
@@ -998,6 +994,24 @@ pub async fn respond_pending(
         .iter()
         .find(|n| n.id == role)
         .ok_or_else(|| crate::roles::RoleError::new("unknown agent"))?;
+    let goal = if node.role == AgentRole::Assistant && node.parent_id.is_none() {
+        store.get_goal(state.goal_id).await
+            .map_err(|e| crate::roles::RoleError::new(e.to_string()))?.text
+    } else {
+        node.instruction.clone()
+    };
+    // IDs and topology suffice for authorized handoffs. Other members'
+    // instructions, results, and credentials/model bindings are not a chat transcript.
+    let roster: Vec<_> = nodes.iter().filter(|other| {
+        other.id == node.id || Some(other.id) == node.parent_id
+            || other.parent_id == Some(node.id)
+            || (node.role == AgentRole::QualityGate && other.role == AgentRole::Assistant)
+    }).map(|other| serde_json::json!({
+        "id": other.id, "role": other.role, "status": other.status,
+        "relation": if other.id == node.id { "self" }
+            else if Some(other.id) == node.parent_id { "parent" }
+            else if other.parent_id == Some(node.id) { "child" } else { "assistant" },
+    })).collect();
     let mut messages = vec![Message {
         role: Role::User,
         images: Vec::new(),
@@ -1006,7 +1020,7 @@ pub async fn respond_pending(
     let mut delivery_states = Vec::new();
     for entry in history {
         if !entry.deliveries.is_empty() {
-            delivery_states.push(serde_json::json!({"id":entry.id,"deliveries":entry.deliveries}));
+            delivery_states.push(serde_json::json!({"id":entry.id,"deliveries":entry.deliveries.iter().filter(|delivery| delivery.role == role).collect::<Vec<_>>()}));
         }
         messages.push(Message {
             role: Role::User,
@@ -1029,7 +1043,7 @@ pub async fn respond_pending(
         images: Vec::new(),
         content: serde_json::json!({
             "agent":node,
-            "team":nodes,
+            "team":roster,
             "task_status":state.status,
             "respond_to":message.id,
             "delivery_states":delivery_states,

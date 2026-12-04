@@ -630,3 +630,35 @@ async fn chat_is_read_while_model_is_running_and_still_awaits_a_reply() {
     let observed = store.chat_messages(t.task).await.unwrap();
     assert!(observed.iter().any(|row| row.reply_to == Some(message.id)));
 }
+
+#[tokio::test]
+async fn reply_prompt_contains_only_role_scoped_evidence_and_authorized_roster() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("db")).await.unwrap());
+    let t = team(&store).await;
+    let (state, _) = store.get_task(t.task).await.unwrap();
+    let mut goal = store.get_goal(state.goal_id).await.unwrap();
+    goal.text = "ROOT_PRIVATE_GOAL_SENTINEL".into();
+    store.put_goal(&goal).await.unwrap();
+    // Parent/other-role metadata is a separate negative control.
+    let mut sibling = store.agent(t.task, t.right).await.unwrap();
+    sibling.result = "SIBLING_RESULT_SENTINEL".into();
+    sibling.instruction = "SIBLING_INSTRUCTION_SENTINEL".into();
+    sibling.status = AgentStatus::Succeeded;
+    store.put_agent(&sibling).await.unwrap();
+    let mut root = store.agent(t.task, t.root).await.unwrap();
+    root.instruction = goal.text;
+    root.result = "PARENT_PRIVATE_RESULT_SENTINEL".into();
+    store.put_agent(&root).await.unwrap();
+    store.send_user_message(t.task, Uuid::new_v4(), "What is your progress?".into(), vec![t.left], false, None).await.unwrap();
+    let observer = capture(json!({"reply":"my own progress","handoffs":[]}));
+    let client: Arc<dyn LlmClient> = observer.clone();
+    respond_pending(&store,t.task,t.left,&client,&"mock".into()).await.unwrap();
+    let requests = observer.requests.lock().unwrap();
+    let prompt = serde_json::to_string(&requests[0]).unwrap();
+    for secret in ["SIBLING_RESULT_SENTINEL","SIBLING_INSTRUCTION_SENTINEL","PARENT_PRIVATE_RESULT_SENTINEL","ROOT_PRIVATE_GOAL_SENTINEL"] {
+        assert!(!prompt.contains(secret), "unaddressed data reached model: {secret}");
+    }
+    assert!(!prompt.contains(&t.right.to_string()));
+    assert!(prompt.contains(&t.root.to_string()));
+}
