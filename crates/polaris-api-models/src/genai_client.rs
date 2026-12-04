@@ -119,7 +119,12 @@ pub(crate) fn adapter_for(p: &str) -> Result<AdapterKind, LlmError> {
 
 #[async_trait]
 impl LlmClient for GenaiClient {
-    fn uses_remote_compaction(&self, model: &polaris_plugin_sdk::llm::ModelId) -> bool { model.0.rsplit('/').next().unwrap_or(&model.0).to_ascii_lowercase().starts_with("gpt-") }
+    fn uses_remote_compaction(&self, model: &polaris_plugin_sdk::llm::ModelId) -> bool {
+        // A GPT model name does not make a Chat Completions endpoint support
+        // Responses compaction. Require the actual transport capability.
+        self.protocol == "openai"
+            && model.0.rsplit('/').next().unwrap_or(&model.0).to_ascii_lowercase().starts_with("gpt-")
+    }
     fn execution_identity(&self) -> Option<u64> {
         (self.protocol == "openai").then_some(self.execution_identity)
     }
@@ -533,7 +538,7 @@ fn responses_reasoning_efforts(model: &str) -> Option<Vec<polaris_core::Reasonin
 
 #[cfg(test)]
 mod tests {
-    use super::adapter_for;
+    use super::{adapter_for, GenaiClient, LlmClient, ProviderProfile};
     use genai::adapter::AdapterKind;
 
     #[test]
@@ -610,6 +615,21 @@ mod tests {
     #[test]
     fn openai_protocol_uses_responses_api() {
         assert_eq!(adapter_for("openai").unwrap(), AdapterKind::OpenAIResp);
+    }
+
+    #[test]
+    fn gpt_name_does_not_enable_compaction_on_chat_completions() {
+        let profile = |protocol: &str| ProviderProfile {
+            id: "fixture".into(), name: "Fixture".into(), protocol: protocol.into(),
+            endpoint: "http://127.0.0.1:9/v1".into(), default_model: "gpt-6.2-sol".into(),
+        };
+        let model = polaris_plugin_sdk::llm::ModelId::new("gpt-6.2-sol");
+        for protocol in ["openai_cc", "anthropic", "gemini", "ollama"] {
+            let client = GenaiClient::from_profile_with_key(&profile(protocol), "fixture".into()).unwrap();
+            assert!(!client.uses_remote_compaction(&model));
+        }
+        let client = GenaiClient::from_profile_with_key(&profile("openai"), "fixture".into()).unwrap();
+        assert!(client.uses_remote_compaction(&model));
     }
 
     #[test]
