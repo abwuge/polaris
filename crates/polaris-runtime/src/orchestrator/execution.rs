@@ -8,7 +8,7 @@ fn pending_effect(step: &crate::executor::ExecutorStep) -> Option<String> {
     use crate::executor::ExecutorStep;
     match step {
         ExecutorStep::GenerateImage { filename, intent, .. } => Some(format!("generate image {filename:?}; intent: {intent}")),
-        ExecutorStep::Run { command, intent } | ExecutorStep::Check { command, intent } => Some(format!("shell command {command:?}; intent: {intent}")),
+        ExecutorStep::Run { command, intent, .. } => Some(format!("shell command {command:?}; intent: {intent}")),
         ExecutorStep::Edit { file, intent, .. } | ExecutorStep::Replace { file, intent, .. } => Some(format!("edit {file:?}; intent: {intent}")),
         ExecutorStep::Delegate { tasks, intent, .. } => Some(format!("delegate {} tasks; intent: {intent}", tasks.len())),
         ExecutorStep::Conversation {
@@ -86,7 +86,7 @@ impl ReviewProgress {
         self.operations.begin(step);
         // Opaque or mutating operations invalidate previous deterministic
         // receipts, even if the eventual workspace diff is empty.
-        if matches!(step, ExecutorStep::Run { .. } | ExecutorStep::Edit { .. }
+        if matches!(step, ExecutorStep::Run { required: false, .. } | ExecutorStep::Edit { .. }
             | ExecutorStep::Replace { .. } | ExecutorStep::Delegate { .. }
             | ExecutorStep::Conversation { action: crate::conversations::ConversationAction::Send { .. }
                 | crate::conversations::ConversationAction::RecordTodo { .. }, .. })
@@ -95,18 +95,18 @@ impl ReviewProgress {
             self.checked_revision = None;
             self.outcome = None;
         }
-        match step {
-            ExecutorStep::Check { command, .. } => {
-                if !self.requested.checks.contains(command) { self.requested.checks.push(command.clone()); }
+        if let ExecutorStep::Run { command, required: true, .. } = step {
+            if !self.requested.checks.contains(command) { self.requested.checks.push(command.clone()); }
+            self.outcome = None;
+        }
+    }
+
+    fn add_review_criteria(&mut self, criteria: Vec<String>) {
+        for criterion in criteria {
+            if !self.requested.criteria.contains(&criterion) {
+                self.requested.criteria.push(criterion);
                 self.outcome = None;
             }
-            ExecutorStep::Review { criteria, .. } => {
-                for criterion in criteria {
-                    if !self.requested.criteria.contains(criterion) { self.requested.criteria.push(criterion.clone()); }
-                }
-                self.outcome = None;
-            }
-            _ => {}
         }
     }
 
@@ -434,7 +434,7 @@ impl RunContext {
                         }
                         Ok(executor.decide_step(reflection.as_ref().map(|r| r as &dyn crate::executor::StepExtension)).await)
                     }).await;
-                    let (step, changes) = match decision {
+                    let (plan, changes) = match decision {
                         Ok(Ok(result)) => result,
                         Ok(Err(error)) => {
                             let tokens = executor.take_usage();
@@ -448,8 +448,8 @@ impl RunContext {
                             return Err(error);
                         }
                     };
-                    let (completion, changes) = self.execute_operation(
-                        node, &mut executor, step, changes, &mut control, &conversations,
+                    let completion = self.execute_plan(
+                        node, &mut executor, plan, &mut control, &conversations,
                         stop, user_seq, TokenUsage::default(), false,
                     ).await?;
                     if let Some(candidate) = executor.take_task_title() {
@@ -947,25 +947,26 @@ impl RunContext {
             };
             let reply = match action {
                 WaitingAction::Reply(reply) => Some(reply),
-                WaitingAction::Step(ExecutorStep::Done { summary } | ExecutorStep::Reply { summary }) => {
-                    Some(crate::chat::ChatReply::text(summary))
-                }
-                WaitingAction::Step(ExecutorStep::Deliver { .. }) => {
-                    executor.begin_waiting_request(serde_json::json!({
-                        "instruction":"Do not close the parent or claim file delivery while delegation is active. Finish the current addressed request with a linked reply; deliver files at the final root boundary."
-                    }));
-                    None
-                }
-                WaitingAction::Step(ExecutorStep::Blocked { reason }) => {
-                    // The other children still own work: explain the blocker
-                    // without terminating their independent execution.
-                    Some(crate::chat::ChatReply::text(reason))
-                }
-                WaitingAction::Step(step) => {
-                    let user_seq = self.request_revision(parent).await?;
-                    self.execute_operation(parent, executor, step, None, control, &conversations,
-                        &stop, user_seq, usage, true).await?;
-                    continue;
+                WaitingAction::Plan(plan) => {
+                    match plan.steps.as_slice() {
+                        [ExecutorStep::Done { summary } | ExecutorStep::Reply { summary }] => {
+                            control.review.add_review_criteria(plan.review_criteria);
+                            Some(crate::chat::ChatReply::text(summary.clone()))
+                        }
+                        [ExecutorStep::Deliver { .. }] => {
+                            executor.begin_waiting_request(serde_json::json!({
+                                "instruction":"Do not close the parent or claim file delivery while delegation is active. Finish the current addressed request with a linked reply; deliver files at the final root boundary."
+                            }));
+                            None
+                        }
+                        [ExecutorStep::Blocked { reason }] => Some(crate::chat::ChatReply::text(reason.clone())),
+                        _ => {
+                            let user_seq = self.request_revision(parent).await?;
+                            self.execute_plan(parent, executor, plan, control, &conversations,
+                                &stop, user_seq, usage, true).await?;
+                            continue;
+                        }
+                    }
                 }
             };
             self.charge(usage, 1).await?;
@@ -1030,6 +1031,49 @@ impl RunContext {
         Ok(())
     }
 
+    /// Execute a bounded plan without asking the model to choose already-known
+    /// operations again. Each operation still has its own durable receipt.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_plan(
+        self: &Arc<Self>,
+        node: &AgentNode,
+        executor: &mut Executor,
+        plan: crate::executor::OperationPlan,
+        control: &mut ExecutionControl,
+        conversations: &crate::conversations::ConversationAccess<'_>,
+        stop: &CancellationToken,
+        user_seq: u64,
+        mut usage: TokenUsage,
+        waiting: bool,
+    ) -> Result<Option<String>> {
+        control.review.add_review_criteria(plan.review_criteria);
+        let count = plan.steps.len();
+        for (index, step) in plan.steps.into_iter().enumerate() {
+            if index > 0 {
+                self.check_budget().await?;
+                self.check_request_admission()?;
+                if self.request_revision(node).await? != user_seq {
+                    executor.inject_intervention("New addressed guidance arrived; the unexecuted batch suffix was discarded. Reassess using actual receipts.".into());
+                    self.commit_execution(node.id, executor, control).await?;
+                    return Ok(None);
+                }
+            }
+            let (completion, failed) = self.execute_operation(
+                node, executor, step, control, conversations, stop, user_seq,
+                std::mem::take(&mut usage), waiting,
+            ).await?;
+            if completion.is_some() { return Ok(completion); }
+            if failed {
+                if index + 1 < count {
+                    executor.inject_intervention("A batch operation failed; the remaining operations were not executed. Inspect the receipt before deciding what to do.".into());
+                    self.commit_execution(node.id, executor, control).await?;
+                }
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
     /// One operation boundary for both active and waiting controllers. The
     /// scheduler decides what request is active; it does not reimplement tools.
     #[allow(clippy::too_many_arguments)]
@@ -1038,14 +1082,13 @@ impl RunContext {
         node: &AgentNode,
         executor: &mut Executor,
         step: crate::executor::ExecutorStep,
-        changes: Option<serde_json::Value>,
         control: &mut ExecutionControl,
         conversations: &crate::conversations::ConversationAccess<'_>,
         stop: &CancellationToken,
         user_seq: u64,
         mut usage: TokenUsage,
         waiting: bool,
-    ) -> Result<(Option<String>, Option<serde_json::Value>)> {
+    ) -> Result<(Option<String>, bool)> {
         use crate::executor::ExecutorStep;
         let depth = control.pending_effects.len();
         if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
@@ -1059,18 +1102,18 @@ impl RunContext {
             control.pending_effects.push(PendingEffect { description, step: Some(step.clone()) });
             self.commit_execution(node.id, executor, control).await?;
         }
-        let interruptible = matches!(step, ExecutorStep::Run { .. } | ExecutorStep::Check { .. } | ExecutorStep::GenerateImage { .. });
+        let interruptible = matches!(step, ExecutorStep::Run { .. } | ExecutorStep::GenerateImage { .. });
         if matches!(step, ExecutorStep::ListModels { .. }) {
             executor.set_delegation_models(self.wait(Some(stop), self.delegation_models()).await?);
         }
-        let action = executor.execute_step(step, changes, Some(conversations));
+        let action = executor.execute_step(step, Some(conversations));
         let result = if interruptible {
             self.wait(Some(stop), async { Ok(action.await) }).await
         } else {
             Ok(action.await)
         };
         usage.add(executor.take_usage());
-        let (event, changes) = match result {
+        let event = match result {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
                 self.charge(usage, 0).await?;
@@ -1089,6 +1132,8 @@ impl RunContext {
                 executor.set_latest_evidence_id(evidence.id);
             }
         }
+        let failed = matches!(&event.kind, EventKind::ToolCall(call)
+            if call.error.is_some() || call.exit_code.is_some_and(|code| code != 0));
         let completion = match &event.kind {
             EventKind::ExecutorExited { reason, .. } => Some(reason.clone()),
             _ => None,
@@ -1141,7 +1186,7 @@ impl RunContext {
             self.commit_execution(node.id, executor, control).await?;
             if !waiting { parent.status = AgentStatus::Running; self.save_node(&parent).await?; }
         }
-        Ok((completion, changes))
+        Ok((completion, failed))
     }
     async fn delegate(
         self: &Arc<Self>,

@@ -773,8 +773,13 @@ impl LlmClient for MemoryClient {
             // redundant action JSON and the auxiliary reflection output as new evidence.
             let structured =
                 serde_json::from_str::<Value>(reflection::json_response(&response.text)).ok();
-            let step = structured.as_ref().and_then(|value| value["step"].as_str());
-            if !matches!(step, Some("read" | "inspect" | "edit" | "replace" | "run" | "check" | "generate_image")) {
+            let is_tool = |value: &Value| matches!(value["step"].as_str(),
+                Some("read" | "inspect" | "edit" | "replace" | "run" | "generate_image"));
+            let tool_only = structured.as_ref().is_some_and(|value| {
+                is_tool(value) || value["steps"].as_array().is_some_and(|steps|
+                    !steps.is_empty() && steps.iter().all(is_tool))
+            });
+            if !tool_only {
                 let text = match structured {
                     Some(Value::Object(mut fields)) if fields.contains_key("memory_reflection") || fields.contains_key("project_rules") => {
                         fields.remove("memory_reflection");

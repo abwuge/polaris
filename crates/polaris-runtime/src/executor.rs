@@ -116,19 +116,13 @@ pub enum ExecutorStep {
         new: String,
         intent: String,
     },
+    /// Execute an unrestricted shell command. Required commands also supply
+    /// deterministic acceptance receipts; this does not reduce their effect risk.
     Run {
         command: String,
         intent: String,
-    },
-    /// Required deterministic test. A failed test cannot be waived by finishing.
-    Check {
-        command: String,
-        intent: String,
-    },
-    /// Request additional independent semantic verification at delivery.
-    Review {
-        criteria: Vec<String>,
-        intent: String,
+        #[serde(default)]
+        required: bool,
     },
     Conversation {
         #[serde(flatten)]
@@ -229,10 +223,19 @@ impl From<DelegatedRole> for polaris_core::AgentRole {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
+/// One model decision can contain several already-determined operations.
+pub(crate) struct OperationPlan {
+    pub steps: Vec<ExecutorStep>,
+    pub review_criteria: Vec<String>,
+}
+
+enum ModelDecision {
+    Plan(OperationPlan),
+    Reply(crate::chat::ChatReply),
+}
+
 pub(crate) enum WaitingAction {
-    Step(ExecutorStep),
+    Plan(OperationPlan),
     Reply(crate::chat::ChatReply),
 }
 
@@ -471,7 +474,7 @@ impl Executor {
     pub(crate) async fn retire_completed_observations(&mut self) -> Result<()> {
         if !self.context.enabled || self.durable.is_none() { return Ok(()); }
         let is_bulk = |entry: &HistoryEntry| matches!(entry.step,
-            ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Run { .. } | ExecutorStep::Check { .. } | ExecutorStep::Conversation { .. });
+            ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Run { .. } | ExecutorStep::Conversation { .. });
         let total: usize = self.history.iter().filter(|h| is_bulk(h)).map(|h| h.observation.len()).sum();
         if total <= 64 * 1024 { return Ok(()); }
         let mut archive = Vec::new();
@@ -669,8 +672,6 @@ impl Executor {
                     ExecutorStep::Inspect { .. } => Some("polaris_inspect"),
                     ExecutorStep::Edit { .. } => Some("polaris_edit"),
                     ExecutorStep::Replace { .. } => Some("polaris_replace"),
-                    ExecutorStep::Check { .. } => Some("polaris_check"),
-                    ExecutorStep::Review { .. } => Some("polaris_review"),
                     ExecutorStep::Run { .. } => Some("polaris_run"),
                     ExecutorStep::GenerateImage { .. } => Some("polaris_generate_image"),
                     ExecutorStep::ListModels { .. } => Some("polaris_list_models"),
@@ -771,14 +772,29 @@ impl Executor {
 
     /// Decide and execute one operation, returning its typed event.
     pub async fn step(&mut self) -> Result<StepEvent> {
-        let (step, changes) = self.decide_step(None).await?;
-        self.execute_step(step, changes, None).await.map(|(line, _)| line)
+        let (mut plan, _) = self.decide_step(None).await?;
+        if plan.steps.len() != 1 {
+            return Err(ExecutorError::Parse("the single-operation test interface needs one operation".into(), String::new()));
+        }
+        self.execute_step(plan.steps.remove(0), None).await
     }
 
     pub(crate) async fn decide_step(
         &mut self,
         reflection: Option<&dyn StepExtension>,
-    ) -> Result<(ExecutorStep, Option<serde_json::Value>)> {
+    ) -> Result<(OperationPlan, Option<serde_json::Value>)> {
+        let (decision, changes) = self.decide(reflection, false).await?;
+        match decision {
+            ModelDecision::Plan(plan) => Ok((plan, changes)),
+            ModelDecision::Reply(_) => unreachable!("linked replies are only valid while waiting"),
+        }
+    }
+
+    async fn decide(
+        &mut self,
+        reflection: Option<&dyn StepExtension>,
+        waiting: bool,
+    ) -> Result<(ModelDecision, Option<serde_json::Value>)> {
         let mut compacted_this_step = false;
         if self.context.enabled
             && self.context.trigger_bytes.is_some_and(|threshold| {
@@ -816,9 +832,11 @@ impl Executor {
                 }
             };
             self.pending_usage.add(response.usage);
-            match parse_step(&response.text).and_then(|(step, title)| {
-                self.validate_step(&step)?;
-                Ok((step, title))
+            match parse_decision(&response.text, waiting).and_then(|(decision, title)| {
+                if let ModelDecision::Plan(plan) = &decision {
+                    self.validate_plan(plan)?;
+                }
+                Ok((decision, title))
             }) {
                 Ok((step, title)) => {
                     if std::mem::take(&mut self.title_requested) {
@@ -832,7 +850,7 @@ impl Executor {
                 Err(error) if format_repairs < 2 => {
                     format_repairs += 1;
                     self.append_context(format!(
-                        "Your previous reply was rejected before any action was run ({error}). Return ONLY one corrected JSON object matching the step schema."
+                        "Your previous reply was rejected before any action was run ({error}). Return ONLY one corrected decision object matching the operation schema."
                     ));
                 }
                 Err(error) => return Err(ExecutorError::Parse(error, response.text)),
@@ -845,12 +863,11 @@ impl Executor {
     pub(crate) async fn execute_step(
         &mut self,
         step: ExecutorStep,
-        changes: Option<serde_json::Value>,
         conversations: Option<&ConversationAccess<'_>>,
-    ) -> Result<(StepEvent, Option<serde_json::Value>)> {
+    ) -> Result<StepEvent> {
         self.last_write = None;
         self.last_check = None;
-        if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. } | ExecutorStep::Check { .. }) {
+        if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. }) {
             self.track_workspace().await?;
         }
         let (observation, telemetry_line, truncated) = self.apply_step(&step, conversations).await?;
@@ -861,7 +878,7 @@ impl Executor {
             delegation_announced: false,
             evidence_id: None,
         });
-        Ok((telemetry_line, changes))
+        Ok(telemetry_line)
     }
 
     pub(crate) fn last_step_is_write(&self) -> bool {
@@ -902,28 +919,13 @@ impl Executor {
     pub(crate) async fn decide_during_delegation(
         &mut self,
     ) -> crate::roles::RoleResult<WaitingAction> {
-        let mut usage = TokenUsage::default();
-        for attempt in 0..3 {
-            self.persist_context().await.map_err(|error| crate::roles::RoleError::new(error.to_string()))?;
-            let response = self.client.complete(self.request(self.build_messages())).await
-                .map_err(|error| crate::roles::RoleError { message: error.to_string(), usage })?;
-            usage.add(response.usage);
-            let parsed = crate::roles::parse_response::<WaitingAction>(response).and_then(|(action, _)| {
-                if let WaitingAction::Step(step) = &action {
-                    self.validate_step(step).map_err(crate::roles::RoleError::new)?;
-                }
-                Ok(action)
-            });
-            match parsed {
-                Ok(action) => return Ok((action, usage)),
-                Err(error) if attempt < 2 => self.append_context(format!(
-                    "Your response was rejected before any action ran: {}. Return a single normal step or a linked chat reply.",
-                    error.message
-                )),
-                Err(error) => return Err(crate::roles::RoleError { message: error.message, usage }),
-            }
+        let result = self.decide(None, true).await;
+        let usage = self.take_usage();
+        match result {
+            Ok((ModelDecision::Plan(plan), _)) => Ok((WaitingAction::Plan(plan), usage)),
+            Ok((ModelDecision::Reply(reply), _)) => Ok((WaitingAction::Reply(reply), usage)),
+            Err(error) => Err(crate::roles::RoleError { message: error.to_string(), usage }),
         }
-        unreachable!()
     }
 
     pub fn latest_chat(&self) -> Option<(polaris_core::ChatKind, String)> {
@@ -939,10 +941,9 @@ impl Executor {
             ExecutorStep::Edit { file, intent, .. } | ExecutorStep::Replace { file, intent, .. } => {
                 format!("修改 {file}\n{intent}\n\n{}", h.observation)
             }
-            ExecutorStep::Run { command, intent } | ExecutorStep::Check { command, intent } => {
+            ExecutorStep::Run { command, intent, .. } => {
                 format!("$ {command}\n{intent}\n\n{}", h.observation)
             }
-            ExecutorStep::Review { intent, .. } => format!("请求独立验收\n{intent}\n{}", h.observation),
             ExecutorStep::ListModels { .. } => format!("查询可委派模型\n{}", h.observation),
             ExecutorStep::GenerateImage { filename, intent, .. } => format!("生成图像 {filename}\n{intent}\n\n{}", h.observation),
             ExecutorStep::Conversation { action, .. } => match action {
@@ -964,8 +965,8 @@ impl Executor {
         };
         let kind = if matches!(
             h.step,
-            ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. } | ExecutorStep::Check { .. }
-                | ExecutorStep::Conversation { .. } | ExecutorStep::GenerateImage { .. } | ExecutorStep::ListModels { .. } | ExecutorStep::Review { .. }
+            ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. }
+                | ExecutorStep::Conversation { .. } | ExecutorStep::GenerateImage { .. } | ExecutorStep::ListModels { .. }
         ) {
             polaris_core::ChatKind::Tool
         } else {
@@ -1028,7 +1029,7 @@ impl Executor {
         let h = self.history.last()?;
         if !matches!(
             h.step,
-            ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. } | ExecutorStep::Check { .. } | ExecutorStep::GenerateImage { .. }
+            ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. } | ExecutorStep::GenerateImage { .. }
         ) {
             return None;
         }
@@ -1096,6 +1097,25 @@ impl Executor {
         messages
     }
 
+    fn validate_plan(&self, plan: &OperationPlan) -> std::result::Result<(), String> {
+        if plan.steps.is_empty() || plan.steps.len() > 8 {
+            return Err("a decision must contain 1 to 8 operations".into());
+        }
+        if plan.review_criteria.len() > 16 || plan.review_criteria.iter().any(|c| c.trim().is_empty()) {
+            return Err("review_criteria must contain at most 16 nonempty criteria".into());
+        }
+        for step in &plan.steps {
+            if plan.steps.len() > 1 && !matches!(step,
+                ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } |
+                ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. })
+            {
+                return Err("batches may contain only read, inspect, edit, replace and run; delivery and delegation need their own decision".into());
+            }
+            self.validate_step(step)?;
+        }
+        Ok(())
+    }
+
     fn validate_step(&self, step: &ExecutorStep) -> std::result::Result<(), String> {
         match step {
             ExecutorStep::Inspect { path, pattern, .. } if path.trim().is_empty()
@@ -1103,11 +1123,8 @@ impl Executor {
                 return Err("inspect requires a workspace path and an optional nonempty literal search pattern of at most 1024 bytes".into()),
             ExecutorStep::Replace { old, new, .. } if old.is_empty() || old == new || old.len() + new.len() > 4096 =>
                 return Err("replace needs one nonempty exact match, a different replacement and at most 4096 combined UTF-8 bytes".into()),
-            ExecutorStep::Check { command, .. } if command.trim().is_empty() =>
+            ExecutorStep::Run { command, .. } if command.trim().is_empty() =>
                 return Err("check requires a nonempty test command".into()),
-            ExecutorStep::Review { criteria, .. } if criteria.is_empty() || criteria.len() > 16
-                || criteria.iter().any(|criterion| criterion.trim().is_empty()) =>
-                return Err("review requires 1 to 16 specific acceptance criteria".into()),
             _ => {}
         }
         if matches!(step, ExecutorStep::ListModels { .. }) && !self.can_delegate {
@@ -1176,28 +1193,22 @@ impl Executor {
                     })
                 })
                 .await?;
-                let contents = match read {
+                let content_result = match read {
                     Ok((path, target, bytes, version)) => {
                         if let Some(version) = version {
                             self.observe_file(path, target, version);
                         }
-                        match bytes.and_then(|bytes| {
-                            String::from_utf8(bytes).map_err(|_| {
-                                io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")
-                            })
-                        }) {
-                            Ok(contents) => contents,
-                            Err(e) => format!("(read failed: {e})"),
-                        }
+                        bytes.and_then(|bytes| String::from_utf8(bytes)
+                            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")))
                     }
-                    Err(e) => format!("(read rejected: {e})"),
+                    Err(e) => Err(e),
                 };
-                let line = StepEvent::tool("read", intent, Some(file), None, None, None, None);
-                Ok((
-                    truncate(&contents, 16000).to_string(),
-                    line,
-                    contents.len() > 16000,
-                ))
+                let (contents, error) = match content_result {
+                    Ok(contents) => (contents, None),
+                    Err(error) => (format!("(read failed: {error})"), Some(error.to_string())),
+                };
+                let line = StepEvent::tool("read", intent, Some(file), None, None, None, error);
+                Ok((truncate(&contents, 16000).to_string(), line, contents.len() > 16000))
             }
             ExecutorStep::Inspect { path, pattern, intent } => {
                 let workspace = self.workspace.clone();
@@ -1311,13 +1322,12 @@ impl Executor {
                 let line = StepEvent::tool("generate_image", intent, Some(filename), None, None, None, result.as_ref().err().cloned());
                 Ok((result.unwrap_or_else(|error| format!("Image generation failed: {error}. No new file was delivered.")), line, false))
             }
-            ExecutorStep::Run { command, intent } | ExecutorStep::Check { command, intent } => {
+            ExecutorStep::Run { command, intent, required } => {
                 let output = command::run(&self.workspace, command).await?;
-                let is_check = matches!(step, ExecutorStep::Check { .. });
-                if is_check {
+                if *required {
                     self.last_check = Some(crate::verification::CheckResult::from_output(command, &output));
                 }
-                let line = StepEvent::tool(if is_check { "check" } else { "run" }, intent, None,
+                let line = StepEvent::tool("run", intent, None,
                     Some(command), None, Some(output.exit_code), err_summary(&output));
                 let observation = format!(
                     "exit={} stdout={} stderr={}",
@@ -1339,10 +1349,6 @@ impl Executor {
                 let line = StepEvent::tool("conversation", intent, None, None, None, None, result.as_ref().err().cloned());
                 let observation = result.unwrap_or_else(|error| serde_json::json!({"error": error}));
                 Ok((observation.to_string(), line, false))
-            }
-            ExecutorStep::Review { criteria, intent } => {
-                Ok((format!("Independent verification required for: {}", criteria.join("; ")),
-                    StepEvent::tool("review", intent, None, None, None, None, None),false))
             }
             ExecutorStep::Report {
                 current_action,
@@ -1497,25 +1503,37 @@ fn resolve_workspace_path(workspace: &Path, file: &str) -> io::Result<(PathBuf, 
     Err(io::Error::new(io::ErrorKind::NotFound, "workspace disappeared"))
 }
 
-fn parse_step(text: &str) -> std::result::Result<(ExecutorStep, Option<String>), String> {
-    fn decode(json: &str) -> serde_json::Result<(ExecutorStep, Option<String>)> {
-        let step = serde_json::from_str::<ExecutorStep>(json)?;
-        let title = serde_json::from_str::<serde_json::Value>(json)
-            .ok()
-            .and_then(|value| normalize_task_title(value.get("task_title")?.as_str()?));
-        Ok((step, title))
+fn parse_decision(text: &str, waiting: bool) -> std::result::Result<(ModelDecision, Option<String>), String> {
+    fn decode(json: &str, waiting: bool) -> std::result::Result<(ModelDecision, Option<String>), String> {
+        let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let title = value.get("task_title").and_then(|v| normalize_task_title(v.as_str()?));
+        if waiting && value.get("reply").is_some() && value.get("step").is_none() && value.get("steps").is_none() {
+            let reply = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            return Ok((ModelDecision::Reply(reply), title));
+        }
+        let review_criteria = value.get("review_criteria").cloned()
+            .map(serde_json::from_value::<Vec<String>>).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
+        let steps = if let Some(batch) = value.get("steps") {
+            if value.get("step").is_some() {
+                return Err("use either a single step or steps, not both".into());
+            }
+            serde_json::from_value(batch.clone()).map_err(|e| e.to_string())?
+        } else {
+            vec![serde_json::from_value(value).map_err(|e| e.to_string())?]
+        };
+        Ok((ModelDecision::Plan(OperationPlan { steps, review_criteria }), title))
     }
 
     let text = text.trim();
     // A complete object has one schema error; nested fields are not actions.
     if text.starts_with('{') && find_json_object_end(text, 0) == Some(text.len() - 1) {
-        return decode(text).map_err(|error| error.to_string());
+        return decode(text, waiting).map_err(|error| error.to_string());
     }
     let mut first_error = None;
     let mut cursor = 0;
     while let Some(i) = text[cursor..].find('{').map(|offset| cursor + offset) {
         if let Some(end) = find_json_object_end(text, i) {
-            match decode(&text[i..=end]) {
+            match decode(&text[i..=end], waiting) {
                 Ok(step) => return Ok(step),
                 Err(error) => { first_error.get_or_insert_with(|| error.to_string()); }
             }
@@ -1525,6 +1543,14 @@ fn parse_step(text: &str) -> std::result::Result<(ExecutorStep, Option<String>),
         }
     }
     Err(first_error.unwrap_or_else(|| "no JSON".into()))
+}
+
+#[cfg(test)]
+fn parse_step(text: &str) -> std::result::Result<(ExecutorStep, Option<String>), String> {
+    match parse_decision(text, false)? {
+        (ModelDecision::Plan(mut plan), title) if plan.steps.len() == 1 => Ok((plan.steps.remove(0), title)),
+        _ => Err("expected one operation".into()),
+    }
 }
 
 fn normalize_task_title(title: &str) -> Option<String> {

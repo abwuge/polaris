@@ -31,8 +31,6 @@ pub enum OrchestratorError {
     #[error(transparent)]
     Workspace(#[from] std::io::Error),
     #[error(transparent)]
-    Telemetry(#[from] crate::telemetry::TelemetryError),
-    #[error(transparent)]
     Role(#[from] RoleError),
     #[error("task cancelled")]
     Cancelled,
@@ -483,7 +481,6 @@ impl Orchestrator {
             Err(
                 e @ (OrchestratorError::Store(_)
                 | OrchestratorError::Workspace(_)
-                | OrchestratorError::Telemetry(_)
                 | OrchestratorError::Role(_)),
             ) => Err(e),
             _ => Ok(report),

@@ -47,6 +47,12 @@ impl OperationVerification {
 
     pub fn record_write(&mut self, mut receipt: WriteReceipt) {
         self.replacement_bytes = self.replacement_bytes.saturating_add(receipt.replacement_bytes);
+        let documentation = receipt.path.extension().is_some_and(|ext| ext == "md")
+            && (receipt.path.parent().is_some_and(|parent| parent.as_os_str().is_empty())
+                || receipt.path.starts_with("docs"));
+        if !documentation {
+            self.require("source, configuration or non-document edit requires semantic verification");
+        }
         // A small final patch does not erase earlier full-file writes.
         if let Some(previous) = self.writes.get(&receipt.path) {
             receipt.exact_replacement &= previous.exact_replacement;
@@ -63,6 +69,9 @@ impl OperationVerification {
 
     pub fn review_reasons(&self, changes: Option<&Changes>, has_checks: bool) -> Vec<String> {
         let mut reasons = self.independent.clone();
+        if has_checks {
+            reasons.insert("opaque shell effects".into());
+        }
         if self.attempted_write && self.writes.is_empty() {
             reasons.insert("write has no verified receipt".into());
         }

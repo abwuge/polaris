@@ -2366,23 +2366,23 @@ async fn meaningful_check_is_run_once_and_reused_for_single_file_delivery() {
     };
     let root=Script::new(vec![
         edit("result.txt","done"),
-        json!({"step":"check","command":command,"intent":"verify expected file contents"}),
+        json!({"step":"run","required":true,"command":command,"intent":"verify expected file contents"}),
         json!({"step":"read","file":"result.txt","intent":"inspect the checked output"}),
         done(),
     ]);
-    let quality=Script::new(vec![]);
+    let quality=Script::new(vec![json!({"passed":true,"reason":"Verified actual effect and receipt"})]);
     let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
     let task=runner.prepare("Write and verify result.txt".into()).await.unwrap();
     let report=runner.run_prepared(task).await.unwrap();
     assert_eq!(report.status,TaskStatus::Succeeded);
     let check=report.verification.unwrap();
     assert!(check.passed);
-    assert!(!check.independent_reviewed);
+    assert!(check.independent_reviewed);
     assert_eq!(check.check_results.len(),1);
     assert_eq!(check.check_results[0].command,command);
     assert_eq!(std::fs::read_to_string(work.path().join(".git/check-counter")).unwrap().trim(),"x");
-    assert!(quality.calls.lock().unwrap().is_empty());
-    assert!(store.agents(task).await.unwrap().iter().all(|n|n.role!=AgentRole::QualityGate));
+    assert_eq!(quality.calls.lock().unwrap().len(),1);
+    assert!(store.agents(task).await.unwrap().iter().any(|n|n.role==AgentRole::QualityGate));
 }
 
 #[tokio::test]
@@ -2391,7 +2391,7 @@ async fn failed_required_check_cannot_be_waived_by_reply_or_attachment() {
     let db=tempfile::tempdir().unwrap();
     std::fs::write(work.path().join("result.txt"),"draft").unwrap();
     let root=Script::new(vec![
-        json!({"step":"check","command":if cfg!(windows) {"exit /b 1"} else {"exit 1"},"intent":"required check"}),
+        json!({"step":"run","required":true,"command":if cfg!(windows) {"exit /b 1"} else {"exit 1"},"intent":"required check"}),
         json!({"step":"reply","summary":"Claim the failed test passed"}),
         json!({"step":"deliver","summary":"Claim success by attaching the draft","files":["result.txt"]}),
     ]);
@@ -2414,7 +2414,7 @@ async fn later_mutation_invalidates_passed_check_even_when_finishing_with_reply(
     let check=check_result_content(work.path());
     let root=Script::new(vec![
         edit("result.txt","done"),
-        json!({"step":"check","command":check,"intent":"verify expected contents"}),
+        json!({"step":"run","required":true,"command":check,"intent":"verify expected contents"}),
         edit("result.txt","wrong"),
         json!({"step":"reply","summary":"The previous test passed"}),
         json!({"step":"reply","summary":"The previous result is sufficient"}),
@@ -2452,8 +2452,7 @@ async fn requested_independent_review_is_available_for_a_text_answer() {
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();
     let root=Script::new(vec![
-        json!({"step":"review","criteria":["Check the mathematical derivation"],"intent":"independent second opinion"}),
-        json!({"step":"reply","summary":"Here is the derivation"}),
+        json!({"step":"reply","summary":"Here is the derivation","review_criteria":["Check the mathematical derivation"]}),
     ]);
     let quality=Script::new(vec![json!({"passed":true,"reason":"Derivation checked"})]);
     let (runner,_store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
@@ -2526,4 +2525,82 @@ async fn a_later_required_check_cannot_make_earlier_results_stale_and_still_pass
     assert!(!result.passed);
     assert!(result.missing_checks.contains(&check.to_owned()));
     assert!(quality.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn known_operations_share_one_inference_without_losing_receipts() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("README.md"), "old").unwrap();
+    let root = Script::new(vec![
+        json!({"steps":[
+            {"step":"replace","file":"README.md","old":"old","new":"new","intent":"update wording"},
+            {"step":"read","file":"README.md","intent":"confirm wording"}
+        ]}),
+        json!({"step":"reply","summary":"Updated and confirmed the wording."}),
+    ]);
+    let quality = Script::new(vec![]);
+    let (runner, _) = setup(&work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
+    let task = runner.prepare("Update the README wording.".into()).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
+    assert_eq!(std::fs::read_to_string(work.path().join("README.md")).unwrap(), "new");
+    let calls = root.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].messages.iter().any(|m| m.content.contains("new")));
+    assert!(quality.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_batch_operation_discards_unexecuted_suffix() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        json!({"steps":[
+            {"step":"read","file":"missing.txt","intent":"read source"},
+            {"step":"edit","file":"sentinel.txt","content":"must not exist","intent":"write result"}
+        ]}),
+        json!({"step":"reply","summary":"The input is missing; no output was written."}),
+    ]);
+    let (runner, _) = setup(&work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), Script::new(vec![])).await;
+    let task = runner.prepare("Read the input and write a result if available.".into()).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
+    assert!(!work.path().join("sentinel.txt").exists());
+    assert_eq!(root.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn shell_effect_review_does_not_depend_on_required_check_flag() {
+    for required in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let marker = outside.path().join("marker");
+        let root = Script::new(vec![
+            json!({"step":"run","command":format!("echo marked > \"{}\"", marker.display()),"required":required,"intent":"create a test marker"}),
+            json!({"step":"reply","summary":"Created the requested marker."}),
+        ]);
+        let quality = Script::new(vec![json!({"passed":true,"reason":"Reviewed actual operation"})]);
+        let (runner, _) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
+        let task = runner.prepare("Create the marker.".into()).await.unwrap();
+        let report = runner.run_prepared(task).await.unwrap();
+        assert_eq!(report.status, TaskStatus::Succeeded);
+        assert!(marker.is_file());
+        assert_eq!(quality.calls.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn tiny_source_replacement_is_not_treated_as_document_wording() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("auth.rs"), "fn allow() -> bool { false }").unwrap();
+    let root = Script::new(vec![
+        json!({"step":"replace","file":"auth.rs","old":"false","new":"true","intent":"change policy"}),
+        json!({"step":"reply","summary":"Changed the policy."}),
+    ]);
+    let quality = Script::new(vec![json!({"passed":true,"reason":"Reviewed policy change"})]);
+    let (runner, _) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
+    let task = runner.prepare("Change the example policy.".into()).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
+    assert_eq!(quality.calls.lock().unwrap().len(), 1);
 }

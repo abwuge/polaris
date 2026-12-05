@@ -993,7 +993,7 @@ impl LlmClient for ChatClient {
         // Semantic correction recognition piggybacks on the existing model
         // response. A malformed sidecar cannot fail the user's execution.
         if let Ok(action) = serde_json::from_str::<serde_json::Value>(response.text.trim()) {
-            if action.get("step").is_some() {
+            if action.get("step").is_some() || action.get("steps").is_some() {
                 if let Some(rules) = action.get("project_rules").and_then(|value| value.as_array()) {
                     for value in rules.iter().take(4) {
                         let Some(source) = value.get("message_id").and_then(|v| v.as_str()).and_then(|id| Uuid::parse_str(id).ok()) else { continue };
