@@ -85,12 +85,33 @@ pub struct TaskRoundState {
     pub chat_start: u64,
 }
 
+/// Notifications contain committed facts, not independently mutable state.
+#[derive(Clone, Debug)]
+pub enum TaskUpdate {
+    Event(Event),
+    Decision(Decision),
+    Progress(TaskId, (u64, u64, u64, u8)),
+    Chat(TaskId, Vec<Uuid>),
+    Status(TaskId, TaskStatus),
+}
+
+impl TaskUpdate {
+    pub fn task_id(&self) -> TaskId {
+        match self {
+            Self::Event(event) => event.task_id,
+            Self::Decision(decision) => decision.task_id,
+            Self::Progress(task, _) | Self::Chat(task, _) | Self::Status(task, _) => *task,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: Pool<Sqlite>,
     pub(crate) credentials_dir: PathBuf,
     pub(crate) secret_cache: Arc<Mutex<SecretCache>>,
     pub(crate) chat_ready: broadcast::Sender<TaskId>,
+    updates: broadcast::Sender<TaskUpdate>,
 }
 
 impl Store {
@@ -118,6 +139,7 @@ impl Store {
             credentials_dir,
             secret_cache: Arc::new(Mutex::new(SecretCache::default())),
             chat_ready: broadcast::channel(64).0,
+            updates: broadcast::channel(1024).0,
         };
         store.initialize_schema().await?;
         store.initialize_chat_schema().await?;
@@ -125,6 +147,20 @@ impl Store {
         store.initialize_memory_schema().await?;
         store.initialize_todo_schema().await?;
         Ok(store)
+    }
+
+    pub fn subscribe_updates(&self) -> broadcast::Receiver<TaskUpdate> {
+        self.updates.subscribe()
+    }
+
+    pub(crate) fn publish_chat(&self, task: TaskId, ids: Vec<Uuid>) {
+        if !ids.is_empty() {
+            let _ = self.updates.send(TaskUpdate::Chat(task, ids));
+        }
+    }
+
+    pub fn publish_status(&self, task: TaskId, status: TaskStatus) {
+        let _ = self.updates.send(TaskUpdate::Status(task, status));
     }
 
     pub fn invalidate_secret_cache(&self) {
@@ -747,6 +783,7 @@ impl Store {
                 .await?;
         }
         tx.commit().await?;
+        let _ = self.updates.send(TaskUpdate::Event(event.clone()));
         Ok(())
     }
 
@@ -879,6 +916,7 @@ impl Store {
         sqlx::query("INSERT INTO decision_agents(id,agent_id) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET agent_id=excluded.agent_id")
             .bind(d.id.0.to_string()).bind(d.agent_id.to_string()).execute(&mut *tx).await?;
         tx.commit().await?;
+        let _ = self.updates.send(TaskUpdate::Decision(d.clone()));
         Ok(())
     }
 
@@ -967,6 +1005,7 @@ impl Store {
         .bind(Utc::now().to_rfc3339())
         .execute(&self.pool)
         .await?;
+        let _ = self.updates.send(TaskUpdate::Progress(task_id, (steps,tokens_used,wall_clock_secs,pct_used)));
         Ok(())
     }
 

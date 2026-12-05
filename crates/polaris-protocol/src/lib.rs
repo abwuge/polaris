@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.38";
+pub const PROTOCOL_VERSION: &str = "0.39";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +93,8 @@ pub enum Command {
     SubscribeTask {
         task_id: TaskId,
         since_seq: Option<EventSeq>,
+        chat_after_seq: u64,
+        chat_pending: Vec<Uuid>,
     },
     UnsubscribeTask {
         task_id: TaskId,
@@ -382,9 +384,6 @@ pub enum ServerEvent {
     TaskModelsChanged {
         task_id: TaskId,
     },
-    ChatChanged {
-        task_id: TaskId,
-    },
     TaskChat {
         task_id: TaskId,
         messages: Vec<polaris_core::ChatMessage>,
@@ -425,15 +424,6 @@ pub struct TaskReasoning {
     pub provider_id: String,
     pub model: String,
     pub effort: polaris_core::ReasoningEffort,
-}
-
-/// Per-task push variant (for the broadcast channel inside server).
-#[derive(Debug, Clone)]
-pub enum TaskScopedEvent {
-    Event(Event),
-    Decision(Decision),
-    Status(TaskStatus),
-    Progress(ProgressView),
 }
 
 #[cfg(test)]

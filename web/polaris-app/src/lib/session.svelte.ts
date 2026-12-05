@@ -363,7 +363,9 @@ export class Session {
       .then((response) => {
         if (this.selected !== id || response.type !== "task_snapshot") return;
         const lastSeq = response.recent_events.at(-1)?.seq ?? null;
-        this.send({ type: "subscribe_task", task_id: id, since_seq: lastSeq });
+        this.send({ type: "subscribe_task", task_id: id, since_seq: lastSeq,
+          chat_after_seq: response.messages.at(-1)?.seq ?? 0,
+          chat_pending: response.messages.filter(message => message.deliveries.some(d => d.status !== "delivered")).map(message => message.id) });
       })
       .catch((error) => {
         if (this.selected === id) this.fail(error);
@@ -395,15 +397,10 @@ export class Session {
           task_id: task,
           after_seq: this.messages.at(-1)?.seq ?? 0,
           pending: this.messages
-            .filter((message) => message.deliveries.some((d) => d.status === "pending"))
+            .filter((message) => message.deliveries.some((d) => d.status !== "delivered"))
             .map((message) => message.id),
         });
         if (this.#chatRefresh !== refresh || result.type !== "task_chat") return;
-        if (result.messages.length) {
-          const merged = new Map(this.messages.map((message) => [message.id, message]));
-          for (const message of result.messages) merged.set(message.id, message);
-          this.messages = [...merged.values()].sort((a, b) => a.seq - b.seq);
-        }
       } while (refresh.again);
     } catch (error) {
       if (this.#chatRefresh === refresh) this.fail(error);
@@ -552,7 +549,6 @@ export class Session {
           if (event.status === "failed") this.send({ type: "get_task_snapshot", task_id: event.task_id });
           else {
             this.taskCanResume = false;
-            if (event.status !== "running") void this.refreshTaskChat(event.task_id);
           }
         }
         break;
@@ -562,8 +558,12 @@ export class Session {
       case "task_models_changed":
         if (this.selected === event.task_id) this.send({ type: "get_task_snapshot", task_id: event.task_id });
         break;
-      case "chat_changed":
-        void this.refreshTaskChat(event.task_id);
+      case "task_chat":
+        if (this.selected === event.task_id && event.messages.length) {
+          const merged = new Map(this.messages.map(message => [message.id, message]));
+          for (const message of event.messages) merged.set(message.id, message);
+          this.messages = [...merged.values()].sort((a,b) => a.seq-b.seq);
+        }
         break;
       case "memory_snapshot":
         this.memory = event.snapshot;

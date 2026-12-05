@@ -105,6 +105,7 @@ impl Store {
             self.ingest_chat_correction(&mut tx, &message).await?;
         }
         tx.commit().await?;
+        self.publish_chat(message.task_id, vec![message.id]);
         if !message.deliveries.is_empty() {
             let _ = self.chat_ready.send(message.task_id);
         }
@@ -472,31 +473,24 @@ impl Store {
     }
 
     pub async fn mark_chat_processing(&self, id: Uuid, role: AgentId) -> Result<bool> {
-        let updated = sqlx::query(
-            "UPDATE chat_deliveries SET status='processing' WHERE message_id=? AND role=? AND status='pending'",
-        )
-        .bind(id.to_string())
-        .bind(serde_json::to_string(&role)?)
-        .execute(&self.pool)
-        .await?;
-        Ok(updated.rows_affected() != 0)
+        let task: Option<String> = sqlx::query_scalar(
+            "UPDATE chat_deliveries SET status='processing' WHERE message_id=? AND role=? AND status='pending'
+             RETURNING (SELECT task_id FROM chat_messages WHERE id=chat_deliveries.message_id)",
+        ).bind(id.to_string()).bind(serde_json::to_string(&role)?)
+            .fetch_optional(&self.pool).await?;
+        if let Some(task) = task {
+            self.publish_chat(TaskId(Uuid::parse_str(&task).map_err(|e| StoreError::Invalid(e.to_string()))?), vec![id]);
+            Ok(true)
+        } else { Ok(false) }
     }
 
-    async fn mark_guidance_processing(
-        &self,
-        task: TaskId,
-        role: AgentId,
-        through: i64,
-    ) -> Result<()> {
-        sqlx::query(
+    async fn mark_guidance_processing(&self, task: TaskId, role: AgentId, through: i64) -> Result<()> {
+        let ids: Vec<String> = sqlx::query_scalar(
             "UPDATE chat_deliveries SET status='processing' WHERE role=? AND status='pending'
-             AND message_id IN (SELECT id FROM chat_messages WHERE task_id=? AND seq<=?)",
-        )
-        .bind(serde_json::to_string(&role)?)
-        .bind(task.to_string())
-        .bind(through)
-        .execute(&self.pool)
-        .await?;
+             AND message_id IN (SELECT id FROM chat_messages WHERE task_id=? AND seq<=?) RETURNING message_id",
+        ).bind(serde_json::to_string(&role)?).bind(task.to_string()).bind(through)
+            .fetch_all(&self.pool).await?;
+        self.publish_chat(task, chat_ids(ids)?);
         Ok(())
     }
 
@@ -565,10 +559,12 @@ impl Store {
         if claimed == 0 {
             return Ok(());
         }
+        let mut ids = vec![original];
         for message in messages {
-            insert_message(&mut tx, message).await?;
+            ids.push(insert_message(&mut tx, message).await?.id);
         }
         tx.commit().await?;
+        self.publish_chat(task, ids);
         Ok(())
     }
 
@@ -577,25 +573,27 @@ impl Store {
     pub(crate) async fn complete_role_deliveries(
         &self, task: TaskId, role: AgentId, through: u64,
     ) -> Result<()> {
-        sqlx::query(
+        let ids: Vec<String> = sqlx::query_scalar(
             "UPDATE chat_deliveries SET status='delivered',error=NULL
              WHERE role=? AND status IN ('pending','processing') AND message_id IN (
                  SELECT id FROM chat_messages WHERE task_id=? AND seq<=?
-             )"
+             ) RETURNING message_id"
         ).bind(serde_json::to_string(&role)?).bind(task.to_string()).bind(through as i64)
-            .execute(&self.pool).await?;
+            .fetch_all(&self.pool).await?;
+        self.publish_chat(task, chat_ids(ids)?);
         Ok(())
     }
 
     /// Do not let a later historical chat acknowledge an execution request
     /// whose workspace failed or was not merged.
     pub(crate) async fn interrupt_role_deliveries(&self, task: TaskId, role: AgentId) -> Result<()> {
-        sqlx::query(
+        let ids: Vec<String> = sqlx::query_scalar(
             "UPDATE chat_deliveries SET status='interrupted',error='角色尚未完成执行或合并；继续原角色时恢复'
              WHERE role=? AND status IN ('pending','processing') AND message_id IN (
                  SELECT id FROM chat_messages WHERE task_id=?
-             )"
-        ).bind(serde_json::to_string(&role)?).bind(task.to_string()).execute(&self.pool).await?;
+             ) RETURNING message_id"
+        ).bind(serde_json::to_string(&role)?).bind(task.to_string()).fetch_all(&self.pool).await?;
+        self.publish_chat(task, chat_ids(ids)?);
         Ok(())
     }
 
@@ -634,7 +632,7 @@ impl Store {
         role: AgentId,
         error: Option<&str>,
     ) -> Result<()> {
-        sqlx::query("UPDATE chat_deliveries SET status=?,error=? WHERE message_id=? AND role=? AND status IN ('pending','processing')")
+        let task: Option<String> = sqlx::query_scalar("UPDATE chat_deliveries SET status=?,error=? WHERE message_id=? AND role=? AND status IN ('pending','processing') RETURNING (SELECT task_id FROM chat_messages WHERE id=chat_deliveries.message_id)")
             .bind(if error.is_some() {
                 "failed"
             } else {
@@ -643,8 +641,11 @@ impl Store {
             .bind(error)
             .bind(id.to_string())
             .bind(serde_json::to_string(&role)?)
-            .execute(&self.pool)
+            .fetch_optional(&self.pool)
             .await?;
+        if let Some(task) = task {
+            self.publish_chat(TaskId(Uuid::parse_str(&task).map_err(|e| StoreError::Invalid(e.to_string()))?), vec![id]);
+        }
         Ok(())
     }
 
@@ -664,9 +665,11 @@ impl Store {
             .bind(task.0.to_string())
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE chat_deliveries SET status='interrupted',error='执行中断；继续原任务或原角色时恢复' WHERE status IN ('pending','processing') AND message_id IN (SELECT id FROM chat_messages WHERE task_id=?)")
-            .bind(task.0.to_string()).execute(&mut *tx).await?;
+        let ids: Vec<String> = sqlx::query_scalar("UPDATE chat_deliveries SET status='interrupted',error='执行中断；继续原任务或原角色时恢复' WHERE status IN ('pending','processing') AND message_id IN (SELECT id FROM chat_messages WHERE task_id=?) RETURNING message_id")
+            .bind(task.0.to_string()).fetch_all(&mut *tx).await?;
+        let ids = chat_ids(ids)?;
         tx.commit().await?;
+        self.publish_chat(task, ids);
         Ok(())
     }
 
@@ -674,12 +677,13 @@ impl Store {
     /// continued. Keep the original message IDs, recipients, and ordering.
     /// Actual reply failures and already delivered messages are not replayed.
     pub(crate) async fn restore_role_deliveries(&self, task: TaskId, role: AgentId) -> Result<()> {
-        sqlx::query(
+        let ids: Vec<String> = sqlx::query_scalar(
             "UPDATE chat_deliveries SET status='pending',error=NULL
              WHERE status='interrupted' AND role=? AND message_id IN (
                  SELECT id FROM chat_messages WHERE task_id=?
-             )"
-        ).bind(serde_json::to_string(&role)?).bind(task.to_string()).execute(&self.pool).await?;
+             ) RETURNING message_id"
+        ).bind(serde_json::to_string(&role)?).bind(task.to_string()).fetch_all(&self.pool).await?;
+        self.publish_chat(task, chat_ids(ids)?);
         Ok(())
     }
 
@@ -748,16 +752,16 @@ impl Store {
         if result.rows_affected() == 0 {
             return Ok(false);
         }
-        sqlx::query(
+        let ids: Vec<String> = sqlx::query_scalar(
             "UPDATE chat_deliveries SET status='delivered',error=NULL
              WHERE role=? AND status IN ('pending','processing') AND message_id IN (
                  SELECT id FROM chat_messages WHERE task_id=? AND seq<=?
-             )",
+             ) RETURNING message_id",
         )
         .bind(&recipient)
         .bind(task.0.to_string())
         .bind(reviewed_user_seq as i64)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
         // The terminal assistant state and the accepted user-visible message
         // must be committed with the task status; a crash after delivery
@@ -810,7 +814,10 @@ impl Store {
         }
         sqlx::query("DELETE FROM task_rounds WHERE task_id=?")
             .bind(task.to_string()).execute(&mut *tx).await?;
+        let mut ids = chat_ids(ids)?;
+        ids.push(message.id);
         tx.commit().await?;
+        self.publish_chat(task, ids);
         Ok(true)
     }
 
@@ -832,6 +839,10 @@ impl Store {
             .bind(task.0.to_string()).fetch_one(&self.pool).await?;
         Ok(seq.unwrap_or(0) as u64)
     }
+}
+
+fn chat_ids(ids: Vec<String>) -> Result<Vec<Uuid>> {
+    ids.into_iter().map(|id| Uuid::parse_str(&id).map_err(|e| StoreError::Invalid(e.to_string()))).collect()
 }
 
 async fn insert_message_with_deliveries(

@@ -10,10 +10,10 @@ use futures_util::{SinkExt, StreamExt};
 use polaris_core::{AppSettings, EventSeq, RoleSettings, TaskId, TaskStatus};
 use polaris_protocol::{
     Command, Frame, ModelAssignment, PendingAccountLogin, ProgressView, ProviderListItem,
-    ServerEvent, TaskReasoning, TaskRow, TaskScopedEvent, PROTOCOL_VERSION,
+    ServerEvent, TaskReasoning, TaskRow, PROTOCOL_VERSION, AlertKind,
 };
 use polaris_runtime::{
-    llm::models::ModelPlan, store::InitialImages, Orchestrator, OrchestratorConfig, Store,
+    llm::models::ModelPlan, store::{InitialImages, TaskUpdate}, Orchestrator, OrchestratorConfig, Store,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -22,7 +22,6 @@ use tracing::{info, warn};
 use crate::app::{AppState, PendingLogin};
 use crate::maintenance::Phase;
 use crate::plugins::PackageUpload;
-use crate::runtime_pool::spawn_task_tailer;
 
 pub async fn handle_ws(ws: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = ws.split();
@@ -178,15 +177,27 @@ pub async fn handle_text_connection(
                     ));
                     // Start pumping global broadcasts to this client.
                     let mut grx = state.global_tx.subscribe();
+                    let mut updates = state.store.subscribe_updates();
                     if *state.pool.maintenance.admission().await != Phase::Open {
                         let _ = out_tx.send((None, ServerEvent::UpdateStatus { updating: true }));
                     }
                     let out2 = out_tx.clone();
                     global_pump = Some(tokio::spawn(async move {
-                        while let Ok(ev) = grx.recv().await {
-                            if out2.send((None, ev)).is_err() {
-                                break;
-                            }
+                        loop {
+                            let event = tokio::select! {
+                                result = grx.recv() => match result {
+                                    Ok(event) => event,
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => ServerEvent::TasksChanged,
+                                    Err(_) => break,
+                                },
+                                result = updates.recv() => match result {
+                                    Ok(TaskUpdate::Event(event)) if matches!(event.kind, polaris_core::EventKind::TaskTitleChanged { .. }) => ServerEvent::TasksChanged,
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => ServerEvent::TasksChanged,
+                                    Err(_) => break,
+                                    _ => continue,
+                                }
+                            };
+                            if out2.send((None, event)).is_err() { break; }
                         }
                     }));
                     continue;
@@ -562,56 +573,23 @@ pub async fn handle_text_connection(
                     Err(error) => send_err(&out_tx, correlation, &error.to_string()),
                 }
             }
-            Command::SubscribeTask { task_id, since_seq } => {
-                if let Some(prev) = task_subs.remove(&task_id) {
-                    prev.abort();
+            Command::SubscribeTask { task_id, since_seq, chat_after_seq, chat_pending } => {
+                if let Some(prev) = task_subs.remove(&task_id) { prev.abort(); }
+                // Subscribe before reading catch-up rows so no committed update
+                // can fall in the gap between snapshot and live delivery.
+                let rx = state.store.subscribe_updates();
+                if state.store.get_task(task_id).await.is_err() {
+                    send_err(&out_tx, correlation, "任务不存在");
+                    continue;
                 }
-                let live_rx = if state.store.get_task(task_id).await.is_ok() {
-                    Some(state.pool.ensure(task_id).await.subscribe())
-                } else {
-                    None
-                };
-                let out2 = out_tx.clone();
-
-                // Replay missed events from store and remember the highest seq sent.
-                let after = since_seq.unwrap_or(EventSeq::ZERO);
-                let mut replayed_max = after;
-                if let Ok(events) = state.store.events_after(task_id, after).await {
-                    for ev in events {
-                        replayed_max = replayed_max.max(ev.seq);
-                        let _ = out2.send((None, ServerEvent::TaskEvent { task_id, event: ev }));
+                let app = state.clone();
+                let out = out_tx.clone();
+                task_subs.insert(task_id, tokio::spawn(async move {
+                    if let Err(error) = stream_task_updates(app, out, task_id, since_seq.unwrap_or(EventSeq::ZERO),
+                        chat_after_seq, chat_pending, rx).await {
+                        warn!("task subscription failed: {error}");
                     }
-                }
-
-                if let Some(mut rx) = live_rx {
-                    let handle = tokio::spawn(async move {
-                        while let Ok(ev) = rx.recv().await {
-                            let payload = match ev {
-                                TaskScopedEvent::Event(e) => {
-                                    if e.seq <= replayed_max {
-                                        continue;
-                                    }
-                                    ServerEvent::TaskEvent { task_id, event: e }
-                                }
-                                TaskScopedEvent::Decision(d) => ServerEvent::TaskDecision {
-                                    task_id,
-                                    decision: d,
-                                },
-                                TaskScopedEvent::Status(s) => {
-                                    ServerEvent::TaskStatusChanged { task_id, status: s }
-                                }
-                                TaskScopedEvent::Progress(p) => ServerEvent::TaskProgress {
-                                    task_id,
-                                    progress: p,
-                                },
-                            };
-                            if out2.send((None, payload)).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    task_subs.insert(task_id, handle);
-                }
+                }));
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
             Command::UnsubscribeTask { task_id } => {
@@ -648,19 +626,13 @@ pub async fn handle_text_connection(
                 }
             }
             Command::StopTask { task_id } => {
-                if let Some(channel) = state.pool.get(task_id).await {
-                    if let Some(c) = &channel.cancel {
-                        c.cancel();
-                    }
+                if let Some(cancel) = state.pool.get(task_id).await {
+                    cancel.cancel();
                 }
                 let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
             Command::StopAgent { task_id, agent_id } => {
-                let requested = if let Some(channel) = state.pool.get(task_id).await {
-                    channel.cancel.as_ref().is_some_and(|c| c.stop_agent(agent_id))
-                } else {
-                    false
-                };
+                let requested = state.pool.get(task_id).await.is_some_and(|cancel| cancel.stop_agent(agent_id));
                 if requested {
                     let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
                 } else {
@@ -974,7 +946,7 @@ async fn build_snapshot(state: &AppState, task_id: TaskId) -> anyhow::Result<Ser
     }).or(stored_title);
     let decisions = store.list_decisions(task_id).await?;
     let (steps, tokens_used, wall_clock_secs, pct_used) = store.get_progress(task_id).await?.unwrap_or_default();
-    let recorded_usage = store.recorded_usage(task_id, store.last_event_seq(task_id).await?).await?;
+    let recorded_usage = store.recorded_usage(task_id, recent_events.last().map_or(EventSeq::ZERO, |event| event.seq)).await?;
     let progress = ProgressView { steps, tokens_used, wall_clock_secs, pct_used, recorded_usage };
     let models = store
         .task_model_plan(task_id)
@@ -1209,28 +1181,83 @@ enum TaskRound {
     Continue,
 }
 
+async fn stream_task_updates(
+    state: AppState, out: mpsc::UnboundedSender<(Option<u64>, ServerEvent)>,
+    task: TaskId, mut cursor: EventSeq, chat_after: u64, chat_pending: Vec<uuid::Uuid>,
+    mut rx: tokio::sync::broadcast::Receiver<TaskUpdate>,
+) -> anyhow::Result<()> {
+    let store = &state.store;
+    let send = |event| out.send((None, event)).is_ok();
+    let mut usage = store.recorded_usage(task, cursor).await?;
+    let mut raw_progress = store.get_progress(task).await?.unwrap_or_default();
+    for event in store.events_after(task, cursor).await? {
+        cursor = cursor.max(event.seq);
+        usage.observe(&event.kind);
+        if !send(ServerEvent::TaskEvent { task_id: task, event }) { return Ok(()); }
+    }
+    let messages = store.chat_since(task, chat_after, &chat_pending).await?;
+    if !messages.is_empty() && !send(ServerEvent::TaskChat { task_id: task, messages }) { return Ok(()); }
+    for decision in store.list_decisions(task).await? {
+        if !send(ServerEvent::TaskDecision { task_id: task, decision }) { return Ok(()); }
+    }
+    let (current, _) = store.get_task(task).await?;
+    if !send(ServerEvent::TaskStatusChanged { task_id: task, status: current.status }) { return Ok(()); }
+    let mut last_progress = None;
+    loop {
+        let (steps, tokens_used, wall_clock_secs, pct_used) = raw_progress;
+        let progress = ProgressView { steps, tokens_used, wall_clock_secs, pct_used, recorded_usage: usage };
+        if last_progress.as_ref() != Some(&progress) {
+            if !send(ServerEvent::TaskProgress { task_id: task, progress: progress.clone() }) { return Ok(()); }
+            last_progress = Some(progress);
+        }
+        let update = match rx.recv().await {
+            Ok(update) if update.task_id() == task => update,
+            Ok(_) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                // Re-subscribe before rebuilding from the durable source.
+                rx = store.subscribe_updates();
+                let snapshot = build_snapshot(&state, task).await?;
+                if let ServerEvent::TaskSnapshot { recent_events, progress, .. } = &snapshot {
+                    cursor = recent_events.last().map_or(EventSeq::ZERO, |event| event.seq);
+                    usage = progress.recorded_usage;
+                    raw_progress = (progress.steps, progress.tokens_used, progress.wall_clock_secs, progress.pct_used);
+                }
+                if !send(snapshot) { return Ok(()); }
+                last_progress = None;
+                continue;
+            }
+        };
+        match update {
+            TaskUpdate::Event(event) if event.seq > cursor => {
+                cursor = event.seq;
+                usage.observe(&event.kind);
+                if !send(ServerEvent::TaskEvent { task_id: task, event }) { return Ok(()); }
+            }
+            TaskUpdate::Decision(decision) => {
+                if !send(ServerEvent::TaskDecision { task_id: task, decision }) { return Ok(()); }
+            }
+            TaskUpdate::Progress(_, progress) => raw_progress = progress,
+            TaskUpdate::Chat(_, ids) => {
+                let messages = store.chat_since(task, u64::MAX, &ids).await?;
+                if !messages.is_empty() && !send(ServerEvent::TaskChat { task_id: task, messages }) { return Ok(()); }
+            }
+            TaskUpdate::Status(_, status) => {
+                if !send(ServerEvent::TaskStatusChanged { task_id: task, status }) { return Ok(()); }
+            }
+            TaskUpdate::Event(_) => {}
+        }
+    }
+}
+
 async fn run_task_round(
     state: &AppState,
     task: TaskId,
     orchestrator: Orchestrator,
     round: TaskRound,
 ) {
-    let channel = state.pool.ensure(task).await;
-    channel.send(TaskScopedEvent::Status(TaskStatus::Running));
+    state.store.publish_status(task, TaskStatus::Running);
     state.broadcast_global(ServerEvent::TasksChanged);
-    let (settle, settled) = tokio::sync::oneshot::channel();
-    let tailer = spawn_task_tailer(
-        state.store.clone(),
-        state.pool.clone(),
-        task,
-        state
-            .store
-            .last_event_seq(task)
-            .await
-            .unwrap_or(EventSeq::ZERO),
-        state.global_tx.clone(),
-        settled,
-    );
     let result = match round {
         TaskRound::Prepared => orchestrator.run_prepared(task).await,
         TaskRound::Followup(previous_status) => orchestrator.run_followup(task, previous_status).await,
@@ -1255,8 +1282,14 @@ async fn run_task_round(
         }
     }
     state.broadcast_global(ServerEvent::TasksChanged);
-    let _ = settle.send(());
-    let _ = tailer.await;
+    if let Ok((row, _)) = state.store.get_task(task).await {
+        state.store.publish_status(task, row.status);
+        state.broadcast_global(ServerEvent::Alert {
+            alert_id: uuid::Uuid::new_v4(),
+            kind: AlertKind::TaskCompleted,
+            payload: serde_json::json!({"task_id":task,"status":row.status}),
+        });
+    }
     // An update timeout may reopen admission just before this round records
     // Pending. Recheck after persisting the round, not just at the drain scan.
     if state.store.get_task(task).await.is_ok_and(|(row, _)| row.status == TaskStatus::Pending)
@@ -1318,7 +1351,6 @@ async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, r
 }
 
 pub fn dispatch_chat(state: AppState, task_id: TaskId) {
-    state.broadcast_global(ServerEvent::ChatChanged { task_id });
     tokio::spawn(async move {
         if state.store.get_task(task_id).await.is_ok_and(|(task, _)| {
             !matches!(task.status, TaskStatus::Pending | TaskStatus::Running)
@@ -1377,8 +1409,7 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
                 }
             }
         }
-        state.broadcast_global(ServerEvent::ChatChanged { task_id });
-    }
+        }
 }
 
 async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<()> {
@@ -1413,9 +1444,7 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
             if *state.pool.maintenance.admission().await != Phase::Open {
                 return Ok(());
             }
-            if state.store.mark_chat_processing(message.id, role).await? {
-                state.broadcast_global(ServerEvent::ChatChanged { task_id: task });
-            }
+            state.store.mark_chat_processing(message.id, role).await?;
             match tokio::time::timeout(
                 std::time::Duration::from_secs(90),
                 polaris_runtime::chat::respond_pending(
@@ -1431,13 +1460,7 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
                 Ok(Ok((_, tokens))) => {
                     // A closed member chat is separate from the last execution
                     // budget, but belongs to the lifetime usage ledger.
-                    let event = state.store.append_closed_chat_usage(task, &node, &selected.model.0, tokens).await?;
-                    if let Some(channel) = state.pool.get(task).await {
-                        let recorded_usage = state.store.recorded_usage(task, event.seq).await?;
-                        let (steps,tokens_used,wall_clock_secs,pct_used) = state.store.get_progress(task).await?.unwrap_or_default();
-                        channel.send(TaskScopedEvent::Event(event));
-                        channel.send(TaskScopedEvent::Progress(ProgressView {steps,tokens_used,wall_clock_secs,pct_used,recorded_usage}));
-                    }
+                    state.store.append_closed_chat_usage(task, &node, &selected.model.0, tokens).await?;
                 }
                 result => {
                     let error = match result {
@@ -1450,7 +1473,6 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
                         .await?;
                 }
             }
-            state.broadcast_global(ServerEvent::ChatChanged { task_id: task });
         }
     }
     Ok(())
@@ -2923,7 +2945,9 @@ mod memory_protocol_tests {
                         3,
                         Command::SubscribeTask {
                             task_id,
-                            since_seq: None
+                            since_seq: None,
+                            chat_after_seq: 0,
+                            chat_pending: vec![],
                         },
                     )
                     .await,
