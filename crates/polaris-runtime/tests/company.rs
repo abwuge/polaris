@@ -511,7 +511,7 @@ async fn read_only_question_requires_no_shell_checks_or_git() {
         .await
         .unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
-    assert!(report.qa.is_none());
+    assert!(report.verification.is_none());
     assert!(!work.path().join(".git").exists());
     assert!(quality.calls.lock().unwrap().is_empty());
     assert!(store
@@ -583,7 +583,7 @@ async fn task_changes_leave_the_users_git_state_untouched() {
         .unwrap();
 
     assert_eq!(result.status, TaskStatus::Succeeded);
-    assert!(result.qa.unwrap().check_results.is_empty());
+    assert!(result.verification.unwrap().check_results.is_empty());
     assert_eq!(git(&["rev-parse", "HEAD"]), head);
     assert_eq!(git(&["symbolic-ref", "HEAD"]), branch);
     assert_eq!(git(&["show-ref"]), refs);
@@ -713,7 +713,7 @@ async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
     .unwrap()
     .unwrap();
     assert_eq!(result.status, TaskStatus::Succeeded);
-    let checks = result.qa.unwrap().check_results;
+    let checks = result.verification.unwrap().check_results;
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0].command, integration_check);
     assert_eq!(checks[0].exit_code, 0);
@@ -761,7 +761,7 @@ async fn missing_sibling_fix_blocks_parent_acceptance() {
         .unwrap();
 
     assert_eq!(result.status, TaskStatus::Failed);
-    let checks = result.qa.unwrap().check_results;
+    let checks = result.verification.unwrap().check_results;
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0].command, integration_check);
     assert_ne!(checks[0].exit_code, 0);
@@ -2174,7 +2174,7 @@ async fn targeted_design_discussion_does_not_create_quality_roles_or_repeat_old_
         let message = store.send_user_message(task, uuid::Uuid::new_v4(), request.into(), vec![], false, None).await.unwrap();
         let report = runner.run_followup(task, TaskStatus::Succeeded).await.unwrap();
         assert_eq!(report.status, TaskStatus::Succeeded);
-        assert!(report.qa.is_none());
+        assert!(report.verification.is_none());
         assert!(store.chat_messages(task).await.unwrap().iter().any(|m| m.reply_to == Some(message.id) && m.content == expected));
     }
     assert!(quality.calls.lock().unwrap().is_empty());
@@ -2183,18 +2183,18 @@ async fn targeted_design_discussion_does_not_create_quality_roles_or_repeat_old_
 }
 
 #[tokio::test]
-async fn a_write_cannot_be_completed_as_an_informational_reply() {
+async fn reply_does_not_waive_verification_of_a_full_file_write() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![edit("result.txt", "done"), json!({"step":"reply","summary":"claimed completion"}), done()]);
+    let root = Script::new(vec![edit("result.txt", "done"), json!({"step":"reply","summary":"verified completion"})]);
     let quality = Script::new(vec![json!({"passed":true,"reason":"The actual write is present."})]);
     let (runner, store) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
     let task = runner.prepare("Write result.txt".into()).await.unwrap();
     let report = runner.run_prepared(task).await.unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
-    assert!(report.qa.unwrap().passed);
+    assert!(report.verification.unwrap().passed);
     assert_eq!(quality.calls.lock().unwrap().len(), 1);
-    assert!(!store.chat_messages(task).await.unwrap().iter().any(|m| m.kind == ChatKind::Delivery && m.content == "claimed completion"));
+    assert!(store.chat_messages(task).await.unwrap().iter().any(|m| m.kind == ChatKind::Delivery && m.content == "verified completion"));
 }
 
 #[tokio::test]
@@ -2234,7 +2234,7 @@ async fn artifact_delivery_is_validated_and_survives_source_deletion() {
     let task=runner.prepare("Show the concept image".into()).await.unwrap();
     let report=runner.run_prepared(task).await.unwrap();
     assert_eq!(report.status,TaskStatus::Succeeded);
-    assert!(report.qa.is_none());
+    assert!(report.verification.is_none());
     assert!(quality.calls.lock().unwrap().is_empty());
     let messages=store.chat_messages(task).await.unwrap();
     let delivery=messages.iter().find(|m|m.kind==ChatKind::Delivery).unwrap();
@@ -2289,7 +2289,7 @@ async fn native_image_tool_delivers_actual_bytes_without_quality_gate() {
     let task=runner.prepare("Generate a product concept image".into()).await.unwrap();
     let report=runner.run_prepared(task).await.unwrap();
     assert_eq!(report.status,TaskStatus::Succeeded);
-    assert!(report.qa.is_none());
+    assert!(report.verification.is_none());
     assert_eq!(root.0.load(Ordering::SeqCst),2);
     assert!(quality.calls.lock().unwrap().is_empty());
     let messages=store.chat_messages(task).await.unwrap();
@@ -2326,4 +2326,204 @@ async fn completed_turn_retires_large_tool_outputs_but_preserves_dialogue_and_ac
     assert!(next.len()<prev.len()/2);
     drop(calls);
     assert!(store.chat_messages(task).await.unwrap().iter().any(|m| m.kind==ChatKind::Tool && m.content.contains("CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT")));
+}
+
+#[tokio::test]
+async fn bounded_exact_change_is_verified_independently_of_delivery_format() {
+    for terminal in [
+        json!({"step":"reply","summary":"Corrected the typo"}),
+        json!({"step":"done","summary":"Corrected the typo"}),
+        json!({"step":"deliver","summary":"Corrected the typo","files":["README.md"]}),
+    ] {
+        let work=tempfile::tempdir().unwrap();
+        let db=tempfile::tempdir().unwrap();
+        std::fs::write(work.path().join("README.md"),"# Project\nAn exmaple.\n").unwrap();
+        let root=Script::new(vec![
+            json!({"step":"replace","file":"README.md","old":"exmaple","new":"example","intent":"fix the requested typo"}),
+            terminal,
+        ]);
+        let quality=Script::new(vec![]);
+        let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+        let task=runner.prepare("Fix the README typo.".into()).await.unwrap();
+        let report=runner.run_prepared(task).await.unwrap();
+        assert_eq!(report.status,TaskStatus::Succeeded);
+        assert_eq!(std::fs::read_to_string(work.path().join("README.md")).unwrap(),"# Project\nAn example.\n");
+        assert!(quality.calls.lock().unwrap().is_empty());
+        assert!(store.agents(task).await.unwrap().iter().all(|n|n.role!=AgentRole::QualityGate));
+        assert_eq!(root.calls.lock().unwrap().len(),2);
+    }
+}
+
+#[tokio::test]
+async fn meaningful_check_is_run_once_and_reused_for_single_file_delivery() {
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(work.path()).status().unwrap().success());
+    let command=if cfg!(windows) {
+        "findstr /x done result.txt >nul && echo x>>.git/check-counter"
+    } else {
+        "test \"$(cat result.txt)\" = done && printf x >> .git/check-counter"
+    };
+    let root=Script::new(vec![
+        edit("result.txt","done"),
+        json!({"step":"check","command":command,"intent":"verify expected file contents"}),
+        json!({"step":"read","file":"result.txt","intent":"inspect the checked output"}),
+        done(),
+    ]);
+    let quality=Script::new(vec![]);
+    let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let task=runner.prepare("Write and verify result.txt".into()).await.unwrap();
+    let report=runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status,TaskStatus::Succeeded);
+    let check=report.verification.unwrap();
+    assert!(check.passed);
+    assert!(!check.independent_reviewed);
+    assert_eq!(check.check_results.len(),1);
+    assert_eq!(check.check_results[0].command,command);
+    assert_eq!(std::fs::read_to_string(work.path().join(".git/check-counter")).unwrap().trim(),"x");
+    assert!(quality.calls.lock().unwrap().is_empty());
+    assert!(store.agents(task).await.unwrap().iter().all(|n|n.role!=AgentRole::QualityGate));
+}
+
+#[tokio::test]
+async fn failed_required_check_cannot_be_waived_by_reply_or_attachment() {
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("result.txt"),"draft").unwrap();
+    let root=Script::new(vec![
+        json!({"step":"check","command":if cfg!(windows) {"exit /b 1"} else {"exit 1"},"intent":"required check"}),
+        json!({"step":"reply","summary":"Claim the failed test passed"}),
+        json!({"step":"deliver","summary":"Claim success by attaching the draft","files":["result.txt"]}),
+    ]);
+    let quality=Script::new(vec![]);
+    let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let task=runner.prepare("Verify the final result".into()).await.unwrap();
+    let report=runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status,TaskStatus::Failed);
+    assert!(!report.verification.unwrap().passed);
+    assert!(quality.calls.lock().unwrap().is_empty());
+    assert!(store.agents(task).await.unwrap().iter().all(|n|n.role!=AgentRole::QualityGate));
+    assert!(!store.chat_messages(task).await.unwrap().iter().any(|m| m.kind==ChatKind::Delivery));
+    assert_eq!(root.calls.lock().unwrap().len(),3);
+}
+
+#[tokio::test]
+async fn later_mutation_invalidates_passed_check_even_when_finishing_with_reply() {
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    let check=check_result_content(work.path());
+    let root=Script::new(vec![
+        edit("result.txt","done"),
+        json!({"step":"check","command":check,"intent":"verify expected contents"}),
+        edit("result.txt","wrong"),
+        json!({"step":"reply","summary":"The previous test passed"}),
+        json!({"step":"reply","summary":"The previous result is sufficient"}),
+    ]);
+    let quality=Script::new(vec![]);
+    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let task=runner.prepare("Write and test result.txt".into()).await.unwrap();
+    let report=runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status,TaskStatus::Failed);
+    assert!(!report.verification.unwrap().passed);
+    assert!(quality.calls.lock().unwrap().is_empty());
+    assert!(store.chat_messages(task).await.unwrap().iter().any(|m|m.kind==ChatKind::Tool && m.content.contains("退出码：1")));
+}
+
+#[tokio::test]
+async fn multiple_file_replacements_still_require_independent_review() {
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    for file in ["a.txt","b.txt"] {std::fs::write(work.path().join(file),"old").unwrap();}
+    let root=Script::new(vec![
+        json!({"step":"replace","file":"a.txt","old":"old","new":"new","intent":"change A"}),
+        json!({"step":"replace","file":"b.txt","old":"old","new":"new","intent":"change B"}),
+        json!({"step":"reply","summary":"Updated both files"}),
+    ]);
+    let quality=Script::new(vec![json!({"passed":true,"reason":"Integration reviewed"})]);
+    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let task=runner.prepare("Update the two files consistently.".into()).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status,TaskStatus::Succeeded);
+    assert_eq!(quality.calls.lock().unwrap().len(),1);
+    assert!(store.agents(task).await.unwrap().iter().any(|n|n.role==AgentRole::QualityGate));
+}
+
+#[tokio::test]
+async fn requested_independent_review_is_available_for_a_text_answer() {
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    let root=Script::new(vec![
+        json!({"step":"review","criteria":["Check the mathematical derivation"],"intent":"independent second opinion"}),
+        json!({"step":"reply","summary":"Here is the derivation"}),
+    ]);
+    let quality=Script::new(vec![json!({"passed":true,"reason":"Derivation checked"})]);
+    let (runner,_store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let task=runner.prepare("Explain the derivation and independently verify it".into()).await.unwrap();
+    let report=runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status,TaskStatus::Succeeded);
+    assert!(report.verification.unwrap().passed);
+    let calls=quality.calls.lock().unwrap();
+    assert_eq!(calls.len(),1);
+    assert!(calls[0].messages.iter().any(|m|m.content.contains("Check the mathematical derivation")));
+}
+
+#[tokio::test]
+async fn structured_inspection_does_not_require_independent_review() {
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("README.md"),"The project uses Rust.").unwrap();
+    let root=Script::new(vec![
+        json!({"step":"inspect","path":".","pattern":"uses Rust","intent":"search workspace"}),
+        json!({"step":"reply","summary":"The project uses Rust."}),
+    ]);
+    let quality=Script::new(vec![]);
+    let (runner,_)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let task=runner.prepare("Which language is the project written in?".into()).await.unwrap();
+    let report=runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status,TaskStatus::Succeeded);
+    assert!(report.verification.is_none());
+    assert!(quality.calls.lock().unwrap().is_empty());
+    let calls=root.calls.lock().unwrap();
+    assert!(calls[1].messages.iter().any(|m|m.content.contains("README.md:1:The project uses Rust.")));
+}
+
+#[tokio::test]
+async fn attachment_followup_can_preserve_an_unfinished_task_outcome() {
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("diagnostic.txt"),"diagnostic evidence").unwrap();
+    let root=Script::new(vec![
+        json!({"step":"blocked","reason":"Original work has an unresolved dependency"}),
+        json!({"step":"deliver","summary":"Here is the diagnostic file","files":["diagnostic.txt"],"preserve_prior":true}),
+    ]);
+    let quality=Script::new(vec![]);
+    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let task=runner.prepare("Complete the original work".into()).await.unwrap();
+    let prior=runner.run_prepared(task).await.unwrap().status;
+    assert_ne!(prior,TaskStatus::Succeeded);
+    let message=store.send_user_message(task,uuid::Uuid::new_v4(),"Show the diagnostic file".into(),vec![],false,None).await.unwrap();
+    let report=runner.run_followup(task,prior).await.unwrap();
+    assert_eq!(report.status,prior);
+    assert!(report.verification.is_none());
+    assert!(quality.calls.lock().unwrap().is_empty());
+    assert!(store.chat_messages(task).await.unwrap().iter().any(|m|m.reply_to==Some(message.id)&&m.artifacts.len()==1));
+}
+
+#[tokio::test]
+async fn a_later_required_check_cannot_make_earlier_results_stale_and_still_pass() {
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    let check=check_result_content(work.path());
+    let mutator=if cfg!(windows) {"echo wrong>result.txt"} else {"printf wrong > result.txt"};
+    let root=Script::new(vec![edit("result.txt","done"),done(),done()]);
+    let quality=Script::new(vec![]);
+    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let task=prepare_checked_fixture(&runner,&store,"Write and verify result.txt".into(), Verification {
+        criteria:vec![], checks:vec![check.into(),mutator.into()]
+    }).await.unwrap();
+    let report=runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status,TaskStatus::Failed);
+    let result=report.verification.unwrap();
+    assert!(!result.passed);
+    assert!(result.missing_checks.contains(&check.to_owned()));
+    assert!(quality.calls.lock().unwrap().is_empty());
 }

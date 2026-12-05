@@ -18,6 +18,9 @@ enum Entry {
 pub(crate) struct Snapshot(BTreeMap<PathBuf, Entry>);
 
 pub(crate) struct Changes {
+    /// Exact changed paths and final bytes, not a bounded display excerpt.
+    /// None denotes deletion, symlink or executable-bit change.
+    pub(crate) files: BTreeMap<PathBuf, Option<[u8; 32]>>,
     pub(crate) paths: String,
     pub(crate) fingerprint: [u8; 32],
 }
@@ -139,7 +142,14 @@ impl Snapshot {
         }
         let mut fingerprint = Sha256::new();
         let mut paths = Vec::new();
+        let mut files = BTreeMap::new();
         for (index, path) in changed.iter().enumerate() {
+            let digest = match (self.0.get(*path), after.0.get(*path)) {
+                (Some(Entry::File { executable: before, .. }), Some(Entry::File { digest, executable })) if before == executable => Some(*digest),
+                (None, Some(Entry::File { digest, executable: false })) => Some(*digest),
+                _ => None,
+            };
+            files.insert((*path).to_owned(), digest);
             fingerprint.update(path.as_os_str().as_encoded_bytes());
             fingerprint.update([0]);
             let action = match after.0.get(*path) {
@@ -171,6 +181,7 @@ impl Snapshot {
             }
         }
         Ok(Some(Changes {
+            files,
             paths: paths.join("\n"),
             fingerprint: fingerprint.finalize().into(),
         }))

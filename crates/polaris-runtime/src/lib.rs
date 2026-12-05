@@ -18,7 +18,8 @@ pub use executor::{Executor, ExecutorStep};
 pub use orchestrator::{
     CancelHandle, Orchestrator, OrchestratorConfig, ProgressSnapshot, RunReport,
 };
-pub use qa::{QaOutcome, QualityGate};
+pub use qa::QualityGate;
+pub use verification::{CheckResult, FailedCheck, VerificationOutcome};
 pub use settings::{AppSettings, ProviderProfile, RoleSettings};
 pub use store::Store;
 pub use telemetry::Telemetry;
@@ -30,3 +31,5 @@ mod conversations;
 mod project_peers;
 
 mod todo;
+
+pub mod verification;

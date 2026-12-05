@@ -33,17 +33,6 @@ pub struct MemoryService {
     models: Arc<crate::llm::models::Models>,
     reflection_session: Arc<tokio::sync::Mutex<Option<reflection::ReflectionSession>>>,
 }
-#[async_trait::async_trait]
-impl crate::qa::EvidenceSink for MemoryService {
-    async fn enabled_for(&self, task: TaskId) -> bool {
-        MemoryService::enabled_for(self, task).await
-    }
-
-    async fn record(&self, task: TaskId, kind: &str, content: &str, truncated: bool)
-        -> crate::store::Result<MemoryEvidence> {
-        self.store.memory_evidence_bounded(task, kind, content, truncated).await
-    }
-}
 
 impl MemoryService {
     pub fn new(store: Arc<Store>, home: PathBuf) -> Arc<Self> {
@@ -785,7 +774,7 @@ impl LlmClient for MemoryClient {
             let structured =
                 serde_json::from_str::<Value>(reflection::json_response(&response.text)).ok();
             let step = structured.as_ref().and_then(|value| value["step"].as_str());
-            if !matches!(step, Some("read" | "edit" | "run")) {
+            if !matches!(step, Some("read" | "inspect" | "edit" | "replace" | "run" | "check" | "generate_image")) {
                 let text = match structured {
                     Some(Value::Object(mut fields)) if fields.contains_key("memory_reflection") || fields.contains_key("project_rules") => {
                         fields.remove("memory_reflection");

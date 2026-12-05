@@ -17,7 +17,8 @@ use crate::executor::{DelegatedTask, Executor};
 mod execution;
 use crate::llm::models::{ModelPlan, Models};
 use crate::llm::{LlmClient, ModelId, TokenUsage};
-use crate::qa::{QaOutcome, QualityGate};
+use crate::qa::QualityGate;
+use crate::verification::VerificationOutcome;
 use crate::roles::{RoleError, RoleResult};
 use crate::store::Store;
 use crate::telemetry::Telemetry;
@@ -74,7 +75,7 @@ pub struct RunReport {
     pub status: TaskStatus,
     pub steps: u64,
     pub usage: BudgetUsage,
-    pub qa: Option<QaOutcome>,
+    pub verification: Option<VerificationOutcome>,
 }
 #[derive(Clone)]
 pub struct Orchestrator {
@@ -351,7 +352,7 @@ impl Orchestrator {
         let root_followup = if followup {
             let (requests, deliveries) = self.store.followup_context(id, root.id).await?;
             let context = format!(
-                "This is a new turn in the existing conversation. The latest requests below are the work for this turn. Earlier goals and accepted replies are context; do not repeat or redo them unless the latest request calls for it. Use tools for requested work and answer questions normally. Previous task status: {:?}. Use reply for informational requests (including discussion or design feedback); use done only for actual completed actions. Only use done when the requested work has actually been delivered.\nPrevious outcome: {}\nRecent accepted replies: {}\nLatest requests, in order: {}{}",
+                "This is a new turn in the existing conversation. The latest requests below are the work for this turn. Earlier goals and accepted replies are context; do not repeat or redo them unless the latest request calls for it. Use tools for requested work and answer questions normally. Previous task status: {:?}. Use reply to answer the current request while preserving the previous outcome. Use done only when you have actually completed the work whose outcome should change. All delivery actions enforce the same current verification obligations.\nPrevious outcome: {}\nRecent accepted replies: {}\nLatest requests, in order: {}{}",
                 previous_status.unwrap(), round.prior_root.as_ref().map_or(root.result.as_str(), |node| node.result.as_str()),
                 serde_json::to_string(&deliveries).unwrap_or_default(),
                 serde_json::to_string(&requests).unwrap_or_default(),
@@ -414,7 +415,7 @@ impl Orchestrator {
             reviewer: OnceCell::new(),
             role_clients: Mutex::new(HashMap::new()),
             delegation_models: OnceCell::new(),
-            last_qa: Mutex::new(None),
+            last_verification: Mutex::new(None),
         });
         if record_goal && run.memory_enabled().await {
             self.store
@@ -476,7 +477,7 @@ impl Orchestrator {
             status,
             steps: usage.steps,
             usage,
-            qa: run.last_qa.lock().await.clone(),
+            verification: run.last_verification.lock().await.clone(),
         };
         match result {
             Err(
@@ -511,7 +512,7 @@ struct RunContext {
     reviewer: OnceCell<crate::qa::QualityGate>,
     role_clients: Mutex<HashMap<AgentRole, RoleClient>>,
     delegation_models: OnceCell<DelegationModels>,
-    last_qa: Mutex<Option<QaOutcome>>,
+    last_verification: Mutex<Option<VerificationOutcome>>,
 }
 impl RunContext {
     async fn binding(&self, role: AgentRole) -> Result<RoleClient> {

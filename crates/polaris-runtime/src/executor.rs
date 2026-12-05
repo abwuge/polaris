@@ -100,13 +100,36 @@ pub enum ExecutorStep {
         file: String,
         intent: String,
     },
+    /// Workspace-only inspection without running an arbitrary shell.
+    Inspect {
+        path: String,
+        pattern: Option<String>,
+        intent: String,
+    },
     Edit {
         file: String,
         contents: String,
         intent: String,
     },
+    /// Precise, bounded, uniquely matched text change, verified by read-back.
+    Replace {
+        file: String,
+        old: String,
+        new: String,
+        intent: String,
+    },
     Run {
         command: String,
+        intent: String,
+    },
+    /// Required deterministic test. A failed test cannot be waived by finishing.
+    Check {
+        command: String,
+        intent: String,
+    },
+    /// Request additional independent semantic verification at delivery.
+    Review {
+        criteria: Vec<String>,
         intent: String,
     },
     Conversation {
@@ -127,7 +150,7 @@ pub enum ExecutorStep {
         completed: Vec<String>,
         self_assessment: String,
     },
-    /// An informational follow-up, not delivery of the original task.
+    /// Reply to the current request while preserving an earlier task outcome, if any.
     Reply {
         summary: String,
     },
@@ -140,8 +163,10 @@ pub enum ExecutorStep {
     Deliver {
         summary: String,
         files: Vec<String>,
+        #[serde(default)]
+        preserve_prior: bool,
     },
-    /// Propose a completed engineering delivery for independent review.
+    /// Close the requested work; the operation ledger determines verification.
     Done {
         summary: String,
     },
@@ -208,6 +233,8 @@ pub struct Executor {
     context_client: Arc<dyn LlmClient>,
     visual_tool: Option<(Arc<dyn LlmClient>, PathBuf)>,
     model_inventory: Option<String>,
+    last_write: Option<crate::verification::WriteReceipt>,
+    last_check: Option<crate::verification::CheckResult>,
     working_summary: String,
     archived_steps: usize,
     context_changed: bool,
@@ -282,6 +309,8 @@ impl Executor {
             context_client: client.clone(),
             visual_tool: None,
             model_inventory: None,
+            last_write: None,
+            last_check: None,
             client,
             model,
             workspace,
@@ -412,7 +441,7 @@ impl Executor {
     pub(crate) async fn retire_completed_observations(&mut self) -> Result<()> {
         if !self.context.enabled || self.durable.is_none() { return Ok(()); }
         let is_bulk = |entry: &HistoryEntry| matches!(entry.step,
-            ExecutorStep::Read { .. } | ExecutorStep::Run { .. } | ExecutorStep::Conversation { .. });
+            ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Run { .. } | ExecutorStep::Check { .. } | ExecutorStep::Conversation { .. });
         let total: usize = self.history.iter().filter(|h| is_bulk(h)).map(|h| h.observation.len()).sum();
         if total <= 64 * 1024 { return Ok(()); }
         let mut archive = Vec::new();
@@ -607,7 +636,11 @@ impl Executor {
                 let step = h.action_json();
                 let name = match &h.step {
                     ExecutorStep::Read { .. } => Some("polaris_read"),
+                    ExecutorStep::Inspect { .. } => Some("polaris_inspect"),
                     ExecutorStep::Edit { .. } => Some("polaris_edit"),
+                    ExecutorStep::Replace { .. } => Some("polaris_replace"),
+                    ExecutorStep::Check { .. } => Some("polaris_check"),
+                    ExecutorStep::Review { .. } => Some("polaris_review"),
                     ExecutorStep::Run { .. } => Some("polaris_run"),
                     ExecutorStep::GenerateImage { .. } => Some("polaris_generate_image"),
                     ExecutorStep::ListModels { .. } => Some("polaris_list_models"),
@@ -789,7 +822,9 @@ impl Executor {
         changes: Option<serde_json::Value>,
         conversations: Option<&ConversationAccess<'_>>,
     ) -> Result<(String, Option<serde_json::Value>)> {
-        if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Run { .. }) {
+        self.last_write = None;
+        self.last_check = None;
+        if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. } | ExecutorStep::Check { .. }) {
             self.track_workspace().await?;
         }
         let (observation, telemetry_line, truncated) = self.apply_step(&step, conversations).await?;
@@ -801,6 +836,18 @@ impl Executor {
             evidence_id: None,
         });
         Ok((telemetry_line, changes))
+    }
+
+    pub(crate) fn last_step_is_write(&self) -> bool {
+        self.history.last().is_some_and(|entry| matches!(entry.step, ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. }))
+    }
+
+    pub(crate) fn take_write_receipt(&mut self) -> Option<crate::verification::WriteReceipt> {
+        self.last_write.take()
+    }
+
+    pub(crate) fn take_check_result(&mut self) -> Option<crate::verification::CheckResult> {
+        self.last_check.take()
     }
 
     fn request(&self, messages: Vec<Message>) -> LlmRequest {
@@ -862,12 +909,14 @@ impl Executor {
             ExecutorStep::Read { file, intent } => {
                 format!("读取 {file}\n{intent}\n\n{}", h.observation)
             }
-            ExecutorStep::Edit { file, intent, .. } => {
+            ExecutorStep::Inspect { path, intent, .. } => format!("检查 {path}\n{intent}\n\n{}", h.observation),
+            ExecutorStep::Edit { file, intent, .. } | ExecutorStep::Replace { file, intent, .. } => {
                 format!("修改 {file}\n{intent}\n\n{}", h.observation)
             }
-            ExecutorStep::Run { command, intent } => {
+            ExecutorStep::Run { command, intent } | ExecutorStep::Check { command, intent } => {
                 format!("$ {command}\n{intent}\n\n{}", h.observation)
             }
+            ExecutorStep::Review { intent, .. } => format!("请求独立验收\n{intent}\n{}", h.observation),
             ExecutorStep::ListModels { .. } => format!("查询可委派模型\n{}", h.observation),
             ExecutorStep::GenerateImage { filename, intent, .. } => format!("生成图像 {filename}\n{intent}\n\n{}", h.observation),
             ExecutorStep::Conversation { action, .. } => match action {
@@ -889,8 +938,8 @@ impl Executor {
         };
         let kind = if matches!(
             h.step,
-            ExecutorStep::Read { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Run { .. }
-                | ExecutorStep::Conversation { .. } | ExecutorStep::GenerateImage { .. } | ExecutorStep::ListModels { .. }
+            ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. } | ExecutorStep::Check { .. }
+                | ExecutorStep::Conversation { .. } | ExecutorStep::GenerateImage { .. } | ExecutorStep::ListModels { .. } | ExecutorStep::Review { .. }
         ) {
             polaris_core::ChatKind::Tool
         } else {
@@ -940,15 +989,20 @@ impl Executor {
         self.history.last().is_some_and(|h| matches!(h.step, ExecutorStep::Blocked { .. }))
     }
 
-    pub(crate) fn last_step_is_reply(&self) -> bool {
-        self.history.last().is_some_and(|h| matches!(h.step, ExecutorStep::Reply { .. }))
+    pub(crate) fn preserves_previous_outcome(&self) -> bool {
+        self.history.last().is_some_and(|h| matches!(h.step,
+            ExecutorStep::Reply { .. } | ExecutorStep::Deliver { preserve_prior: true, .. }))
+    }
+
+    pub(crate) fn claims_work_completed(&self) -> bool {
+        self.history.last().is_some_and(|h| matches!(h.step, ExecutorStep::Done { .. }))
     }
 
     pub fn latest_evidence(&self) -> Option<(String, bool)> {
         let h = self.history.last()?;
         if !matches!(
             h.step,
-            ExecutorStep::Read { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Run { .. } | ExecutorStep::GenerateImage { .. }
+            ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. } | ExecutorStep::Check { .. } | ExecutorStep::GenerateImage { .. }
         ) {
             return None;
         }
@@ -1017,6 +1071,19 @@ impl Executor {
     }
 
     fn validate_step(&self, step: &ExecutorStep) -> std::result::Result<(), String> {
+        match step {
+            ExecutorStep::Inspect { path, pattern, .. } if path.trim().is_empty()
+                || pattern.as_ref().is_some_and(|p| p.is_empty() || p.len() > 1024) =>
+                return Err("inspect requires a workspace path and an optional nonempty literal search pattern of at most 1024 bytes".into()),
+            ExecutorStep::Replace { old, new, .. } if old.is_empty() || old == new || old.len() + new.len() > 4096 =>
+                return Err("replace needs one nonempty exact match, a different replacement and at most 4096 combined UTF-8 bytes".into()),
+            ExecutorStep::Check { command, .. } if command.trim().is_empty() =>
+                return Err("check requires a nonempty test command".into()),
+            ExecutorStep::Review { criteria, .. } if criteria.is_empty() || criteria.len() > 16
+                || criteria.iter().any(|criterion| criterion.trim().is_empty()) =>
+                return Err("review requires 1 to 16 specific acceptance criteria".into()),
+            _ => {}
+        }
         if matches!(step, ExecutorStep::ListModels { .. }) && !self.can_delegate {
             return Err("only a controller can list delegation models".into());
         }
@@ -1030,7 +1097,7 @@ impl Executor {
             }
         }
 
-        if let ExecutorStep::Deliver { summary, files } = step {
+        if let ExecutorStep::Deliver { summary, files, .. } = step {
             if !self.can_delegate || summary.trim().is_empty() || files.is_empty() || files.len() > 8 || files.iter().any(|file| file.trim().is_empty()) {
                 return Err("deliver requires a controller, a summary, and 1 to 8 nonempty file paths".into());
             }
@@ -1112,14 +1179,29 @@ impl Executor {
                     contents.len() > 16000,
                 ))
             }
-            ExecutorStep::Edit {
-                file,
-                contents,
-                intent,
-            } => {
+            ExecutorStep::Inspect { path, pattern, intent } => {
+                let workspace = self.workspace.clone();
+                let requested = path.clone();
+                let pattern = pattern.clone();
+                let result = tokio::task::spawn_blocking(move || inspect_workspace(&workspace, &requested, pattern.as_deref()))
+                    .await.map_err(io::Error::other)?;
+                let (observation, truncated, error) = match result {
+                    Ok((text, truncated)) => (text, truncated, None),
+                    Err(error) => (format!("Inspection failed: {error}"), false, Some(error.to_string())),
+                };
+                Ok((observation, serde_json::json!({
+                    "type":"tool","tool":"inspect","file":path,"intent":intent,"error":error,
+                }).to_string(), truncated))
+            }
+            ExecutorStep::Edit { file, intent, .. } | ExecutorStep::Replace { file, intent, .. } => {
                 let workspace = self.workspace.clone();
                 let requested = file.clone();
-                let bytes = contents.clone().into_bytes();
+                let action = step.clone();
+                let exact_replacement = matches!(step, ExecutorStep::Replace { .. });
+                let replacement_bytes = match step {
+                    ExecutorStep::Replace { old, new, .. } => old.len() + new.len(),
+                    _ => 0,
+                };
                 let observations = self.file_observations.clone();
                 let written = structured_file_io(move || -> io::Result<_> {
                     let (path, target) = resolve_workspace_path(&workspace, &requested)?;
@@ -1129,50 +1211,60 @@ impl Executor {
                     let previous = std::fs::read(&path);
                     if let Some(entry) = expected {
                         if FileVersion::observed(&previous).as_ref() != Some(&entry.version) {
-                            return Ok(None);
+                            return Ok(Err("File changed since the last observation; re-read before editing.".to_owned()));
                         }
                     }
+                    let (bytes, old_lines) = match action {
+                        ExecutorStep::Edit { contents, .. } => (
+                            contents.into_bytes(),
+                            previous.as_ref().ok().and_then(|b| std::str::from_utf8(b).ok())
+                                .map_or(0, |text| text.lines().count() as i64),
+                        ),
+                        ExecutorStep::Replace { old, new, .. } => {
+                            let before = previous?;
+                            let text = std::str::from_utf8(&before).map_err(io::Error::other)?;
+                            if old.is_empty() || old == new || old.len() + new.len() > 4096
+                                || text.match_indices(&old).count() != 1 {
+                                return Ok(Err("Exact replacement requires one unique match and a bounded different replacement. No write was made.".into()));
+                            }
+                            (text.replacen(&old, &new, 1).into_bytes(), text.lines().count() as i64)
+                        }
+                        _ => unreachable!(),
+                    };
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    let prev_lines = previous.ok()
-                        .and_then(|bytes| String::from_utf8(bytes).ok())
-                        .map_or(0, |text| text.lines().count() as i64);
                     std::fs::write(&path, &bytes)?;
-                    Ok(Some((path, target, FileVersion::present(&bytes), prev_lines)))
-                })
-                .await??;
-                let Some((path, target, version, prev_lines)) = written else {
-                    let observation = format!(
-                        "Edit conflict: {file} changed since your last observation or its current version could not be verified. No write was made. Re-read the file before proposing a new edit and coordinate with other sessions if needed."
-                    );
-                    let line = serde_json::json!({
-                        "type": "tool",
-                        "tool": "edit",
-                        "file": file,
-                        "error": observation,
-                        "intent": intent,
-                    });
-                    return Ok((observation, line.to_string(), false));
+                    if std::fs::read(&path)? != bytes {
+                        return Ok(Err("Write read-back mismatch; file must be inspected and repaired.".into()));
+                    }
+                    let root = workspace.canonicalize()?;
+                    let relative = target.strip_prefix(root).map_err(io::Error::other)?.to_owned();
+                    let receipt = crate::verification::WriteReceipt {
+                        path: relative, digest: Sha256::digest(&bytes).into(), exact_replacement, replacement_bytes,
+                    };
+                    let lines = (String::from_utf8_lossy(&bytes).lines().count() as i64 - old_lines)
+                        .unsigned_abs().max(1) as u32;
+                    Ok(Ok((path, target, FileVersion::present(&bytes), receipt, bytes.len(), lines)))
+                }).await??;
+                let tool = if exact_replacement { "replace" } else { "edit" };
+                let (path, target, version, receipt, bytes, lines_changed) = match written {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let observation = format!("Edit conflict: {file}: {error}");
+                        let line = serde_json::json!({
+                            "type":"tool","tool":tool,"file":file,"error":observation,"intent":intent
+                        }).to_string();
+                        return Ok((observation, line, false));
+                    }
                 };
                 tracing::trace!(target: "polaris::executor::dispatch", action = "edit", "dispatching executor action");
                 self.observe_file(path, target, version);
-                let new_lines = contents.lines().count() as i64;
-                let lines_changed = (new_lines - prev_lines).unsigned_abs() as u32;
-                let lines_changed = lines_changed.max(1); // any write counts
+                self.last_write = Some(receipt);
                 let line = serde_json::json!({
-                    "type": "tool",
-                    "tool": "edit",
-                    "file": file,
-                    "lines_changed": lines_changed,
-                    "intent": intent,
-                })
-                .to_string();
-                Ok((
-                    format!("wrote {} bytes to {file}", contents.len()),
-                    line,
-                    false,
-                ))
+                    "type":"tool","tool":tool,"file":file,"lines_changed":lines_changed,"intent":intent
+                }).to_string();
+                Ok((format!("wrote {bytes} bytes to {file}; exact byte read-back verified"), line, false))
             }
             ExecutorStep::ListModels { intent } => {
                 let inventory = self.model_inventory.take().unwrap_or_else(|| "[]".into());
@@ -1207,11 +1299,15 @@ impl Executor {
                 }).to_string();
                 Ok((result.unwrap_or_else(|error| format!("Image generation failed: {error}. No new file was delivered.")), line, false))
             }
-            ExecutorStep::Run { command, intent } => {
+            ExecutorStep::Run { command, intent } | ExecutorStep::Check { command, intent } => {
                 let output = command::run(&self.workspace, command).await?;
+                let is_check = matches!(step, ExecutorStep::Check { .. });
+                if is_check {
+                    self.last_check = Some(crate::verification::CheckResult::from_output(command, &output));
+                }
                 let line = serde_json::json!({
                     "type": "tool",
-                    "tool": "run",
+                    "tool": if is_check { "check" } else { "run" },
                     "command": command,
                     "exit_code": output.exit_code,
                     "error": err_summary(&output),
@@ -1243,6 +1339,10 @@ impl Executor {
                 });
                 let observation = result.unwrap_or_else(|error| serde_json::json!({"error": error}));
                 Ok((observation.to_string(), line.to_string(), false))
+            }
+            ExecutorStep::Review { criteria, intent } => {
+                Ok((format!("Independent verification required for: {}", criteria.join("; ")),
+                    serde_json::json!({"type":"tool","tool":"review","intent":intent}).to_string(),false))
             }
             ExecutorStep::Report {
                 current_action,
@@ -1282,6 +1382,72 @@ impl Executor {
             }
         }
     }
+}
+
+fn inspect_workspace(workspace: &Path, requested: &str, pattern: Option<&str>) -> io::Result<(String, bool)> {
+    const MAX_OUTPUT: usize = 16000;
+    const MAX_FILES: usize = 2000;
+    const MAX_FILE_BYTES: u64 = 512 * 1024;
+    const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+    let root = workspace.canonicalize()?;
+    let path = if requested == "." { root.clone() } else { resolve_workspace_path(workspace, requested)?.1 };
+    let mut output = String::new();
+    let mut truncated = false;
+    fn append(output: &mut String, truncated: &mut bool, line: &str) -> bool {
+        if output.len().saturating_add(line.len()+1) > MAX_OUTPUT {
+            *truncated = true;
+            false
+        } else {
+            output.push_str(line);
+            output.push('\n');
+            true
+        }
+    }
+    let relative = |path: &Path| path.strip_prefix(&root).unwrap_or(path).display().to_string();
+    if let Some(pattern) = pattern {
+        let mut total = 0;
+        let mut count = 0;
+        let mut walker = ignore::WalkBuilder::new(&path);
+        walker.hidden(false).require_git(false).follow_links(false).max_depth(Some(24))
+            .filter_entry(|entry| entry.file_name() != ".git");
+        for entry in walker.build() {
+            let entry = entry.map_err(io::Error::other)?;
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) { continue; }
+            count += 1;
+            let name = relative(entry.path());
+            if count > MAX_FILES || total >= MAX_READ_BYTES { truncated = true; break; }
+            if name.contains(pattern) && !append(&mut output, &mut truncated, &format!("path: {name}")) { break; }
+            let metadata = std::fs::symlink_metadata(entry.path())?;
+            if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES { continue; }
+            let file = std::fs::File::open(entry.path())?;
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            file.take(MAX_FILE_BYTES+1).read_to_end(&mut bytes)?;
+            total += bytes.len() as u64;
+            if bytes.len() as u64 > MAX_FILE_BYTES { continue; }
+            let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+            for (index, line) in text.lines().enumerate() {
+                if line.contains(pattern) && !append(&mut output, &mut truncated, &format!("{name}:{}:{}", index+1, truncate(line, 512))) {
+                    break;
+                }
+            }
+            if truncated || output.len() >= MAX_OUTPUT.saturating_sub(1024) { truncated = true; break; }
+        }
+    } else if path.is_dir() {
+        let mut entries = std::fs::read_dir(&path)?.take(MAX_FILES+1).collect::<io::Result<Vec<_>>>()?;
+        if entries.len() > MAX_FILES { entries.truncate(MAX_FILES); truncated = true; }
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let kind = entry.file_type()?;
+            let name = format!("{}{}", relative(&entry.path()), if kind.is_dir() { "/" } else { "" });
+            if !append(&mut output, &mut truncated, &name) { break; }
+        }
+    } else {
+        let metadata = std::fs::metadata(&path)?;
+        append(&mut output, &mut truncated, &format!("{}: {} bytes", relative(&path), metadata.len()));
+    }
+    if output.is_empty() { output.push_str("(no matching entries)"); }
+    Ok((output, truncated))
 }
 
 fn err_summary(o: &ExecOutput) -> Option<String> {

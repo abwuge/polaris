@@ -1,39 +1,14 @@
-//! Acceptance checks and an evidence-based quality report.
+//! Optional independent semantic reviewer. It never runs check commands.
 
-use crate::command;
+use crate::verification::{CheckResult, VerificationOutcome, deterministic_outcome};
 use crate::llm::{LlmClient, Message, ModelId, Role, TokenUsage};
 use crate::roles::{ask_messages, RoleError, RoleResult};
 use polaris_core::{AgentId, Verification, EventSeq, TaskId};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{collections::HashSet, sync::Arc};
 use tokio::sync::Mutex;
 
 const REVIEW_HISTORY_BYTES: usize = 384_000;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QaOutcome {
-    pub passed: bool,
-    pub reason: String,
-    pub criteria: Vec<String>,
-    pub failed_checks: Vec<FailedCheck>,
-    pub check_results: Vec<CheckResult>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FailedCheck {
-    pub command: String,
-    pub exit_code: i32,
-    pub tail: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CheckResult {
-    pub command: String,
-    pub exit_code: i32,
-    pub stdout: String,
-    pub stderr: String,
-    pub truncated: bool,
-}
 
 pub struct AcceptanceEvidence<'a> {
     pub subject: Option<AgentId>,
@@ -45,20 +20,11 @@ pub struct AcceptanceEvidence<'a> {
     pub events: &'a [polaris_core::Event],
 }
 
-/// QA can emit evidence without knowing how the memory repository is implemented.
-#[async_trait::async_trait]
-pub trait EvidenceSink: Send + Sync {
-    async fn enabled_for(&self, task: TaskId) -> bool;
-    async fn record(&self, task: TaskId, kind: &str, content: &str, truncated: bool)
-        -> crate::store::Result<polaris_core::MemoryEvidence>;
-}
-
 pub struct QualityGate {
     client: Arc<dyn LlmClient>,
     model: ModelId,
     cache_key: String,
     history: Mutex<ReviewHistory>,
-    memory: Option<Arc<dyn EvidenceSink>>,
     chat: Option<(Arc<crate::Store>, AgentId)>,
 }
 
@@ -71,7 +37,7 @@ struct ReviewHistory {
     last_tool_output: Vec<String>,
     goal: String,
     evidence_ids: HashSet<String>,
-    last_verdict: Option<(String, QaOutcome)>,
+    last_verdict: Option<(String, VerificationOutcome)>,
 }
 
 impl QualityGate {
@@ -81,7 +47,6 @@ impl QualityGate {
             model,
             cache_key: format!("polaris:quality:{}", uuid::Uuid::new_v4()),
             history: Mutex::default(),
-            memory: None,
             chat: None,
         }
     }
@@ -95,93 +60,21 @@ impl QualityGate {
         self
     }
 
-    pub fn with_memory(mut self, memory: Arc<dyn EvidenceSink>) -> Self {
-        self.memory = Some(memory);
-        self
-    }
     pub async fn evaluate(
         &self,
         task_id: TaskId,
-        workspace: &Path,
         evidence: AcceptanceEvidence<'_>,
-    ) -> RoleResult<QaOutcome> {
-        self.evaluate_with_checks(task_id, workspace, evidence, &mut Vec::new()).await
-    }
-
-    pub(crate) async fn evaluate_with_checks(
-        &self,
-        task_id: TaskId,
-        workspace: &Path,
-        evidence: AcceptanceEvidence<'_>,
-        check_results: &mut Vec<CheckResult>,
-    ) -> RoleResult<QaOutcome> {
+        check_results: &[CheckResult],
+    ) -> RoleResult<VerificationOutcome> {
         let dod = evidence.dod;
-        for cmd in dod.checks.iter().skip(check_results.len()) {
-            let out = command::run(workspace, cmd)
-                .await
-                .map_err(|e| RoleError::new(e.to_string()))?;
-            // Record completion before publishing any async telemetry.
-            check_results.push(CheckResult {
-                command: cmd.clone(),
-                exit_code: out.exit_code,
-                stdout: tail(&out.stdout, 4000),
-                stderr: tail(&out.stderr, 4000),
-                truncated: out.stdout.len() > 4000 || out.stderr.len() > 4000,
-            });
-            if let Some(memory) = &self.memory {
-                if memory.enabled_for(task_id).await {
-                    let _=memory.record(task_id,"acceptance_result",&serde_json::json!({"command":cmd,"exit_code":out.exit_code,"stdout":tail(&out.stdout,4000),"stderr":tail(&out.stderr,4000)}).to_string(),out.stdout.len()>4000||out.stderr.len()>4000).await;
-                }
-            }
-            if let (Some((store, quality)), Some(recipient)) = (&self.chat, evidence.subject) {
-                store
-                    .role_message(
-                        task_id,
-                        *quality,
-                        vec![recipient],
-                        polaris_core::ChatKind::Tool,
-                        format!(
-                            "$ {cmd}\n退出码：{}\n\n{}\n{}",
-                            out.exit_code,
-                            tail(&out.stdout, 4000),
-                            tail(&out.stderr, 4000)
-                        ),
-                        None,
-                    )
-                    .await
-                    .map_err(|e| RoleError::new(e.to_string()))?;
-            }
+        let deterministic = deterministic_outcome(dod, check_results);
+        if !deterministic.missing_checks.is_empty() {
+            return Err(RoleError::new("semantic review requires current deterministic checks"));
         }
-        let failed_checks: Vec<_> = check_results.iter().filter(|check| check.exit_code != 0)
-            .map(|check| FailedCheck {
-                command: check.command.clone(),
-                exit_code: check.exit_code,
-                tail: tail(&format!("{}\n{}", check.stdout, check.stderr), 4000),
-            }).collect();
-        if !failed_checks.is_empty() {
-            return Ok((
-                QaOutcome {
-                    passed: false,
-                    reason: failed_checks
-                        .iter()
-                        .map(|check| {
-                            format!(
-                                "`{}` 退出码 {}\n命令输出（仅作证据）\n{:?}",
-                                check.command,
-                                check.exit_code,
-                                check.tail.trim()
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n\n"),
-                    criteria: dod.criteria.clone(),
-                    failed_checks,
-                    check_results: check_results.clone(),
-                },
-                TokenUsage::default(),
-            ));
+        if !deterministic.passed {
+            return Ok((deterministic, TokenUsage::default()));
         }
-        // Checks can run concurrently. Only model requests share the review timeline.
+        // Only semantic model requests share the review timeline.
         let mut history = self.history.lock().await;
         let subject = evidence.subject.map_or_else(|| "none".into(), |id| id.to_string());
         let stream = format!("review:{subject}");
@@ -279,12 +172,14 @@ impl QualityGate {
         history.last_event = evidence.events.last().map(|event| event.seq).or(last_event);
         history.last_tool_output = evidence.tool_output.to_vec();
         history.evidence_ids.extend(checks.into_iter().chain(outputs).map(|(id, _, _)| id));
-        let outcome = QaOutcome {
+        let outcome = VerificationOutcome {
             passed: parsed.passed,
+            independent_reviewed: true,
+            missing_checks: Vec::new(),
             reason: parsed.reason,
             criteria: if dod.criteria.is_empty() { parsed.criteria } else { dod.criteria.clone() },
-            failed_checks,
-            check_results: check_results.clone(),
+            failed_checks: Vec::new(),
+            check_results: check_results.to_vec(),
         };
         history.last_verdict = Some((evidence_signature, outcome.clone()));
         if let Some((store, quality)) = &self.chat {
@@ -301,17 +196,6 @@ struct ParsedOutcome {
     criteria: Vec<String>,
     passed: bool,
     reason: String,
-}
-
-fn tail(s: &str, n: usize) -> String {
-    if s.len() <= n {
-        return s.to_owned();
-    }
-    let mut start = s.len() - n;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    s[start..].to_owned()
 }
 
 #[cfg(test)]
@@ -351,7 +235,6 @@ mod tests {
         }
 
         let client = Arc::new(Revisions::default());
-        let workspace = tempfile::tempdir().unwrap();
         let gate = QualityGate::new(client.clone(), ModelId::new("review"));
         let task = TaskId::new();
         let dod = Verification { criteria: vec![], checks: vec![] };
@@ -363,7 +246,7 @@ mod tests {
             (first, "Fix layout", vec![shared.clone(), "new".into()]),
             (second, "Verify integration", vec![shared, "integrated".into()]),
         ] {
-            gate.evaluate(task, workspace.path(), AcceptanceEvidence {
+            gate.evaluate(task, AcceptanceEvidence {
                 subject: Some(subject),
                 goal,
                 dod: &dod,
@@ -371,7 +254,7 @@ mod tests {
                 workspace_changes: None,
                 tool_output: &evidence,
                 events: &[],
-            }).await.unwrap();
+            }, &[]).await.unwrap();
         }
         let requests = client.0.lock().unwrap();
         let next_input = requests[1].response_input();
@@ -399,42 +282,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acceptance_runs_only_explicit_checks() {
-        let workspace = tempfile::tempdir().unwrap();
-        std::fs::write(
-            workspace.path().join("package.json"),
-            r#"{"packageManager":"pnpm@10.0.0","scripts":{"test":"vitest run"}}"#,
-        )
-        .unwrap();
+    async fn semantic_review_consumes_only_actual_check_receipts() {
         let gate = QualityGate::new(Arc::new(Review), ModelId::new("review"));
+        let explicit = Verification { criteria: vec![], checks: vec!["test".into()] };
+        let evidence = || AcceptanceEvidence {
+            subject: None, goal: "Fix the regression", dod: &explicit,
+            proposal: "The tests pass", workspace_changes: Some("modified: src/test.ts"),
+            tool_output: &[], events: &[],
+        };
+        assert!(gate.evaluate(TaskId::new(), evidence(), &[]).await.is_err());
         for exit_code in [1, 0] {
-            let explicit = Verification {
-                criteria: vec![],
-                checks: vec![format!("exit {exit_code}")],
+            let check = CheckResult {
+                command: "test".into(), exit_code, stdout: "".into(),
+                stderr: "".into(), truncated: false,
             };
-            let (outcome, _) = gate
-                .evaluate(
-                    TaskId::new(),
-                    workspace.path(),
-                    AcceptanceEvidence {
-                        subject: None,
-                        goal: "Fix the regression",
-                        dod: &explicit,
-                        proposal: "The tests pass",
-                        workspace_changes: Some("modified: src/test.ts"),
-                        tool_output: &[],
-                        events: &[],
-                    },
-                )
-                .await
-                .unwrap();
+            let (outcome, _) = gate.evaluate(TaskId::new(), evidence(), &[check]).await.unwrap();
             assert_eq!(outcome.passed, exit_code == 0);
             assert_eq!(outcome.check_results[0].exit_code, exit_code);
-            if outcome.passed {
-                assert_eq!(outcome.criteria, ["Existing tests pass"]);
-            } else {
-                assert_eq!(outcome.failed_checks[0].command, "exit 1");
-            }
+            if outcome.passed { assert_eq!(outcome.criteria, ["Existing tests pass"]); }
+            else { assert_eq!(outcome.failed_checks[0].command, "test"); }
         }
     }
 }

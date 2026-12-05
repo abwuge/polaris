@@ -8,8 +8,8 @@ fn pending_effect(step: &crate::executor::ExecutorStep) -> Option<String> {
     use crate::executor::ExecutorStep;
     match step {
         ExecutorStep::GenerateImage { filename, intent, .. } => Some(format!("generate image {filename:?}; intent: {intent}")),
-        ExecutorStep::Run { command, intent } => Some(format!("shell command {command:?}; intent: {intent}")),
-        ExecutorStep::Edit { file, intent, .. } => Some(format!("edit {file:?}; intent: {intent}")),
+        ExecutorStep::Run { command, intent } | ExecutorStep::Check { command, intent } => Some(format!("shell command {command:?}; intent: {intent}")),
+        ExecutorStep::Edit { file, intent, .. } | ExecutorStep::Replace { file, intent, .. } => Some(format!("edit {file:?}; intent: {intent}")),
         ExecutorStep::Delegate { tasks, intent, .. } => Some(format!("delegate {} tasks; intent: {intent}", tasks.len())),
         ExecutorStep::Conversation {
             action: crate::conversations::ConversationAction::Send { .. }
@@ -45,20 +45,23 @@ struct PendingEffect {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ReviewProgress {
     revisions: u64,
-    // Explicit writes/delegations/external actions in this turn cannot be
-    // closed as an informational reply, even if they leave no diff.
-    #[serde(default)]
-    action_taken: bool,
+    // Inherited assignment contract and current operation obligations are separate.
     dod: Verification,
+    #[serde(default)]
+    operations: crate::verification::OperationVerification,
+    #[serde(default)]
+    requested: Verification,
     repair_commands: HashSet<String>,
     ran_new_repair: bool,
     rejected: Option<RejectedDelivery>,
     reviewed_text_revision: bool,
     proposal: Option<(String, u64)>,
-    acceptance_checks: Vec<crate::qa::CheckResult>,
+    acceptance_checks: Vec<crate::verification::CheckResult>,
     checked_revision: Option<(Option<[u8; 32]>, u64, Vec<String>)>,
     unresolved_revision: Option<Vec<(String, i64)>>,
-    outcome: Option<crate::qa::QaOutcome>,
+    outcome: Option<crate::verification::VerificationOutcome>,
+    #[serde(default)]
+    reviewed_signature: Option<String>,
 }
 
 impl ReviewProgress {
@@ -66,6 +69,70 @@ impl ReviewProgress {
         self.proposal = None;
         self.outcome = None;
     }
+
+    fn verification(&self, preserve_prior: bool) -> Verification {
+        let mut result = if preserve_prior { Verification::default() } else { self.dod.clone() };
+        for check in &self.requested.checks {
+            if !result.checks.contains(check) { result.checks.push(check.clone()); }
+        }
+        for criterion in &self.requested.criteria {
+            if !result.criteria.contains(criterion) { result.criteria.push(criterion.clone()); }
+        }
+        result
+    }
+
+    fn begin_operation(&mut self, step: &crate::executor::ExecutorStep) {
+        use crate::executor::ExecutorStep;
+        self.operations.begin(step);
+        // Opaque or mutating operations invalidate previous deterministic
+        // receipts, even if the eventual workspace diff is empty.
+        if matches!(step, ExecutorStep::Run { .. } | ExecutorStep::Edit { .. }
+            | ExecutorStep::Replace { .. } | ExecutorStep::Delegate { .. }
+            | ExecutorStep::Conversation { action: crate::conversations::ConversationAction::Send { .. }
+                | crate::conversations::ConversationAction::RecordTodo { .. }, .. })
+        {
+            self.acceptance_checks.clear();
+            self.checked_revision = None;
+            self.outcome = None;
+        }
+        match step {
+            ExecutorStep::Check { command, .. } => {
+                if !self.requested.checks.contains(command) { self.requested.checks.push(command.clone()); }
+                self.outcome = None;
+            }
+            ExecutorStep::Review { criteria, .. } => {
+                for criterion in criteria {
+                    if !self.requested.criteria.contains(criterion) { self.requested.criteria.push(criterion.clone()); }
+                }
+                self.outcome = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn review_signature(fingerprint: Option<[u8;32]>, user_seq: u64, verification: &Verification, summary: &str) -> String {
+        crate::util::hash(&serde_json::json!({
+            "fingerprint": fingerprint, "request":user_seq, "verification":verification,"proposal":summary,
+        }).to_string())
+    }
+
+    fn retain_current_checks(&mut self, fingerprint: Option<[u8;32]>, user_seq: u64) {
+        if self.checked_revision.as_ref().is_none_or(|(hash, seq, _)| *hash != fingerprint || *seq != user_seq) {
+            self.acceptance_checks.clear();
+            self.outcome = None;
+        }
+    }
+
+    fn record_check(&mut self, result: crate::verification::CheckResult, fingerprint: Option<[u8;32]>, user_seq: u64) {
+        self.retain_current_checks(fingerprint, user_seq);
+        self.acceptance_checks.retain(|check| check.command != result.command);
+        if result.exit_code == 0 && self.rejected.as_ref().is_some_and(|previous| previous.hard_check_failed) {
+            self.ran_new_repair = true;
+        }
+        self.acceptance_checks.push(result);
+        self.checked_revision = Some((fingerprint, user_seq, self.verification(false).checks));
+    }
+
 }
 
 /// The durable control plane for each executor, including its current review
@@ -127,13 +194,6 @@ enum WaitingTrigger {
     ChildQuiet(Vec<(AgentId, u64)>),
 }
 
-fn check_tail(text: &str) -> String {
-    let mut start = text.len().saturating_sub(4000);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_owned()
-}
 
 fn delivery_fingerprint(workspace: Option<[u8; 32]>, artifacts: &[crate::artifacts::PreparedArtifact]) -> Option<[u8; 32]> {
     if artifacts.is_empty() { return workspace; }
@@ -374,33 +434,13 @@ impl RunContext {
                                 self.charge(executor.take_usage(), 0).await?;
                                 return Err(OrchestratorError::Cancelled);
                             }
-                            // Even a shell command that looks read-only can change
-                            // ignored dependencies or external state. Invalidate
-                            // cached check results on every potentially mutating action.
-                            if matches!(step, crate::executor::ExecutorStep::Run { .. }
-                                | crate::executor::ExecutorStep::Edit { .. }
-                                | crate::executor::ExecutorStep::Delegate { .. }
-                                | crate::executor::ExecutorStep::Conversation { .. })
-                            {
-                                control.review.acceptance_checks.clear();
-                                control.review.checked_revision = None;
-                                control.review.outcome = None;
-                            }
-                            if matches!(&step, crate::executor::ExecutorStep::Edit { .. }
-                                | crate::executor::ExecutorStep::Delegate { .. }
-                                | crate::executor::ExecutorStep::Conversation {
-                                    action: crate::conversations::ConversationAction::Send { .. }
-                                        | crate::conversations::ConversationAction::RecordTodo { .. }, ..
-                                })
-                            {
-                                control.review.action_taken = true;
-                            }
+                            control.review.begin_operation(&step);
                             if let Some(effect) = pending_effect(&step) {
                                 let description = self.runner.store.redact(&effect).await;
                                 control.pending_effects.push(PendingEffect { description, step: Some(step.clone()) });
                                 self.commit_execution(node.id, &executor, &control).await?;
                             }
-                            let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. } | crate::executor::ExecutorStep::GenerateImage { .. });
+                            let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. } | crate::executor::ExecutorStep::Check { .. } | crate::executor::ExecutorStep::GenerateImage { .. });
                             if matches!(step, crate::executor::ExecutorStep::ListModels { .. }) {
                                 executor.set_delegation_models(self.wait(Some(stop), self.delegation_models()).await?);
                             }
@@ -434,6 +474,7 @@ impl RunContext {
                             return Err(RoleError::new(error.to_string()).into());
                         }
                     };
+                    self.record_operation_result(&mut executor, &mut control, user_seq).await?;
                     if executor.delegation().is_none() {
                         control.pending_effects.clear();
                     }
@@ -486,7 +527,7 @@ impl RunContext {
                             if let EventKind::ToolCall(call) = &event.kind {
                                 if let Some(command) = &call.command {
                                     // A setup command may repair an ignored dependency without changing the diff.
-                                    if call.exit_code == Some(0) && !control.review.dod.checks.contains(command) {
+                                    if call.exit_code == Some(0) && !control.review.verification(false).checks.contains(command) {
                                         control.review.ran_new_repair |= control.review.repair_commands.insert(command.clone());
                                     }
                                 }
@@ -514,8 +555,8 @@ impl RunContext {
                     if let Some((tasks, integration_checks)) = executor.delegation() {
                         let tasks = tasks.to_vec();
                         for check in integration_checks {
-                            if !control.review.dod.checks.contains(check) {
-                                control.review.dod.checks.push(check.clone());
+                            if !control.review.requested.checks.contains(check) {
+                                control.review.requested.checks.push(check.clone());
                             }
                         }
                         executor.track_workspace().await?;
@@ -538,20 +579,10 @@ impl RunContext {
                     if executor.last_step_blocked() {
                         return Err(OrchestratorError::Blocked(summary));
                     }
-                    let is_reply = executor.last_step_is_reply();
-                    let answer_status = if is_reply && is_root { self.previous_status } else { None };
-                    // A root informational answer is a first-class delivery, not
-                    // an engineering submission. A failed task's status remains
-                    // unchanged when the user merely asks about it.
-                    if is_reply && (!is_root
-                        || (answer_status.is_none() && (control.review.action_taken || review_saved_work
-                            || !control.review.dod.criteria.is_empty()
-                            || !control.review.dod.checks.is_empty()))) {
-                        executor.inject_intervention("A reply is only for an informational root request. Complete the actual action and use done; do not bypass acceptance or mark unfinished work complete.".into());
-                        control.review.clear_proposal();
-                        self.commit_execution(node.id, &executor, &control).await?;
-                        continue;
-                    }
+                    let answer_status = if executor.preserves_previous_outcome() && is_root { self.previous_status } else { None };
+                    // Response disposition controls only whether an earlier task
+                    // outcome is preserved. All terminal forms share the same
+                    // operation and check obligations below.
                     if is_root && answer_status.is_none() {
                         self.process_chat().await?;
                         let unfinished = self.runner.store.interrupted_members(self.task, node.id, self.chat_start).await?;
@@ -573,11 +604,11 @@ impl RunContext {
                         control.review.unresolved_revision = None;
                     }
                     control.review.proposal = Some((summary.clone(), user_seq));
-                    let review_verification = if answer_status.is_some() { Verification::default() } else { control.review.dod.clone() };
+                    let review_verification = control.review.verification(answer_status.is_some());
                     // Keep a baseline even for an initially read-only child
                     // with local checks, so concurrent source edits invalidate
                     // a retained successful result.
-                    if !control.review.dod.checks.is_empty() {
+                    if !review_verification.checks.is_empty() {
                         executor.track_workspace().await?;
                     }
                     let mut evidence = executor.workspace_evidence().await?;
@@ -599,19 +630,24 @@ impl RunContext {
                             }
                         }
                     } else { Vec::new() };
-                    let artifact_only = !artifacts.is_empty() && !control.review.action_taken
-                        && !review_saved_work && review_verification.criteria.is_empty()
-                        && review_verification.checks.is_empty() && evidence.is_none();
-                    // Only the explicitly informational reply action bypasses
-                    // independent review. A done proposal still requires review,
-                    // including claims of external effects or an empty diff.
-                    let changed_workspace = evidence.as_ref().is_some_and(|changes| !changes.paths.is_empty());
-                    if is_reply && answer_status.is_none() && changed_workspace {
-                        executor.inject_intervention("This turn changed the workspace. Use done for the action and its verification, not an informational reply.".into());
-                        control.review.clear_proposal();
-                        self.commit_execution(node.id, &executor, &control).await?;
-                        continue;
+                    // Determine the minimum verification from actual operations.
+                    // A plain answer does not have a concrete completion claim;
+                    // a claimed work completion with no receipt is unsubstantiated.
+                    let unsupported_claim = executor.claims_work_completed() && artifacts.is_empty()
+                        && !control.review.operations.has_effect() && evidence.is_none()
+                        && review_verification.checks.is_empty();
+                    let mut review_reasons = control.review.operations.review_reasons(evidence.as_ref(), !review_verification.checks.is_empty());
+                    if !is_root { review_reasons.push("delegated assignment".into()); }
+                    if !review_verification.criteria.is_empty() { review_reasons.push("explicit semantic criteria".into()); }
+                    if review_saved_work && answer_status.is_none() { review_reasons.push("recovery of unfinished work".into()); }
+                    if unsupported_claim { review_reasons.push("completion claim without supporting operation evidence".into()); }
+                    if control.review.rejected.as_ref().is_some_and(|previous| previous.user_seq == user_seq && !previous.hard_check_failed) {
+                        review_reasons.push("unresolved independent review rejection".into());
                     }
+                    let requires_verification = !review_reasons.is_empty() || !review_verification.checks.is_empty()
+                        || control.review.operations.has_effect() || evidence.is_some();
+                    tracing::info!(task_id=%self.task, agent_id=%node.id, ?review_reasons,
+                        checks=review_verification.checks.len(), "delivery verification requirements");
                     let mut tool_output = self.runner.store
                         .recent_tool_output(self.task, node.id, if review_saved_work { 0 } else { self.chat_start })
                         .await?;
@@ -622,8 +658,7 @@ impl RunContext {
                         tool_output.push(format!("Runtime-validated attachment bytes for this delivery: {}", serde_json::to_string(&validated).unwrap_or_default()));
                         fingerprint = delivery_fingerprint(fingerprint, &artifacts);
                     }
-                    let direct_reply = is_reply && !control.review.action_taken && !changed_workspace;
-                    let outcome = if direct_reply || artifact_only { None } else {
+                    let outcome = if !requires_verification { None } else {
                         if self.request_revision(node).await? != user_seq {
                             control.review.clear_proposal();
                             self.commit_execution(node.id, &executor, &control).await?;
@@ -631,14 +666,19 @@ impl RunContext {
                         }
                         let mut text_revision = false;
                         if let Some(previous) = control.review.rejected.clone().filter(|_| control.review.outcome.is_none()) {
-                            let unchanged = previous.checks == control.review.dod.checks
+                            let unchanged = previous.checks == review_verification.checks
                                 && previous.user_seq == user_seq
                                 && if previous.hard_check_failed {
                                     !control.review.ran_new_repair
                                 } else {
                                     tool_output.iter().all(|output| previous.tool_output.contains(output))
                                 };
-                            if previous.fingerprint == fingerprint && unchanged {
+                            // Attaching a different artifact or rephrasing a
+                            // reply cannot repair a failing deterministic test.
+                            let current_fingerprint = if previous.hard_check_failed {
+                                evidence.as_ref().map(|e| e.fingerprint)
+                            } else { fingerprint };
+                            if previous.fingerprint == current_fingerprint && unchanged {
                                 // A changed answer can fix a semantic rejection without new
                                 // evidence. Let QA judge once; wording cannot repair a hard check.
                                 if previous.hard_check_failed
@@ -655,32 +695,17 @@ impl RunContext {
                                 control.review.reviewed_text_revision = false;
                             }
                         }
-                        let revision = (fingerprint, user_seq, review_verification.checks.clone());
-                        if control.review.checked_revision.as_ref() != Some(&revision) {
-                            control.review.acceptance_checks.clear();
+                        let workspace_fingerprint = evidence.as_ref().map(|e| e.fingerprint);
+                        control.review.retain_current_checks(workspace_fingerprint, user_seq);
+                        let signature = ReviewProgress::review_signature(fingerprint, user_seq, &review_verification, &summary);
+                        if control.review.reviewed_signature.as_ref() != Some(&signature) {
                             control.review.outcome = None;
                         }
-                        control.review.checked_revision = Some(revision);
+                        control.review.checked_revision = Some((workspace_fingerprint, user_seq, review_verification.checks.clone()));
                         self.commit_execution(node.id, &executor, &control).await?;
                         if let Some(outcome) = control.review.outcome.clone() {
                             Some(outcome)
                         } else {
-                        self.check_request_admission()?;
-                        let quality = self.quality_node().await?;
-                        let binding = self.binding(quality.role).await?;
-                        let qa = self.reviewer.get_or_init(|| async {
-                            let client = binding.client.execution_session()
-                                .unwrap_or_else(|| binding.client.clone());
-                            let mut qa = QualityGate::new(
-                                self.runner.scoped_client(self.task, &quality, client),
-                                binding.model.clone(),
-                            )
-                            .with_chat(self.runner.store.clone(), quality.id);
-                            if let Some(memory) = &self.runner.memory {
-                                qa = qa.with_memory(memory.clone());
-                            }
-                            qa
-                        }).await;
                         let mut execution_events: Vec<_> = self
                             .runner
                             .store
@@ -701,40 +726,48 @@ impl RunContext {
                             let start = execution_events.len() - 80;
                             execution_events.drain(..start);
                         }
-                        // Execute only the missing checks and commit each result.
-                        // An uncertain check is never silently repeated.
-                        {
-                            for cmd in review_verification.checks.iter().skip(control.review.acceptance_checks.len()) {
-                                self.check_request_admission()?;
-                                let description = self.runner.store.redact(&format!("acceptance check {cmd:?}")).await;
-                                control.pending_effects.push(PendingEffect { description, step: None });
-                                self.commit_execution(node.id, &executor, &control).await?;
-                                let out = self.wait(Some(stop), async {
-                                    crate::command::run(&workspace, cmd).await
-                                        .map_err(|error| RoleError::new(error.to_string()).into())
-                                }).await?;
-                                let result = crate::qa::CheckResult {
-                                    command: cmd.clone(), exit_code: out.exit_code,
-                                    stdout: check_tail(&out.stdout), stderr: check_tail(&out.stderr),
-                                    truncated: out.stdout.len() > 4000 || out.stderr.len() > 4000,
-                                };
-                                control.review.acceptance_checks.push(result.clone());
-                                control.pending_effects.pop();
-                                // A check may itself generate files. Record the
-                                // post-check workspace revision, not the old one.
-                                evidence = executor.workspace_evidence().await?;
-                                fingerprint = delivery_fingerprint(evidence.as_ref().map(|e| e.fingerprint), &artifacts);
-                                control.review.checked_revision = Some((fingerprint, user_seq, review_verification.checks.clone()));
-                                self.commit_execution(node.id, &executor, &control).await?;
-                                if self.memory_enabled().await {
-                                    let _ = self.runner.store.memory_evidence_bounded(self.task, "acceptance_result",
-                                        &serde_json::to_string(&result).expect("check result is serializable"), result.truncated).await;
-                                }
-                                self.runner.store.role_message(self.task, quality.id, vec![node.id],
-                                    ChatKind::Tool, format!("$ {cmd}\n退出码：{}\n\n{}\n{}",
-                                        result.exit_code, result.stdout, result.stderr), None).await?;
-                            }
+                        // The runtime runs mandatory deterministic checks, not the QA role.
+                        // A check that was explicitly run on the current revision is reused.
+                        for cmd in &review_verification.checks {
+                            if control.review.acceptance_checks.iter().any(|check| &check.command == cmd) { continue; }
+                            self.check_request_admission()?;
+                            let description = self.runner.store.redact(&format!("acceptance check {cmd:?}")).await;
+                            control.pending_effects.push(PendingEffect { description, step: None });
+                            self.commit_execution(node.id, &executor, &control).await?;
+                            let out = self.wait(Some(stop), async {
+                                crate::command::run(&workspace, cmd).await
+                                    .map_err(|error| RoleError::new(error.to_string()).into())
+                            }).await?;
+                            let result = crate::verification::CheckResult::from_output(cmd, &out);
+                            // A command can generate files; store the actual
+                            // post-check revision together with its receipt.
+                            evidence = executor.workspace_evidence().await?;
+                            fingerprint = delivery_fingerprint(evidence.as_ref().map(|e| e.fingerprint), &artifacts);
+                            control.review.record_check(result.clone(), evidence.as_ref().map(|e| e.fingerprint), user_seq);
+                            control.pending_effects.pop();
+                            self.commit_execution(node.id, &executor, &control).await?;
+                            self.publish_check(node.id, &result).await?;
                         }
+                        let check_results: Vec<_> = review_verification.checks.iter().filter_map(|cmd|
+                            control.review.acceptance_checks.iter().find(|result| &result.command == cmd).cloned()
+                        ).collect();
+                        let deterministic = crate::verification::deterministic_outcome(&review_verification, &check_results);
+                        let mut current_reasons = control.review.operations.review_reasons(evidence.as_ref(), !review_verification.checks.is_empty());
+                        current_reasons.extend(review_reasons.iter().cloned());
+                        let outcome = if !deterministic.passed || current_reasons.is_empty() {
+                            deterministic
+                        } else {
+                        self.check_request_admission()?;
+                        let quality = self.quality_node().await?;
+                        let binding = self.binding(quality.role).await?;
+                        let qa = self.reviewer.get_or_init(|| async {
+                            let client = binding.client.execution_session()
+                                .unwrap_or_else(|| binding.client.clone());
+                            QualityGate::new(
+                                self.runner.scoped_client(self.task, &quality, client),
+                                binding.model.clone(),
+                            ).with_chat(self.runner.store.clone(), quality.id)
+                        }).await;
                         let current_turn = is_root && (self.previous_status == Some(TaskStatus::Succeeded) || answer_status.is_some());
                         let guidance = self.runner.store.review_guidance(
                             self.task, node.id, user_seq,
@@ -745,20 +778,22 @@ impl RunContext {
                         let assignment = if is_root {
                             self.root_followup.as_ref().map_or(self.goal.text.as_str(), |(original, _)| original.as_str())
                         } else { node.instruction.as_str() };
-                        let review_goal = if current_turn {
+                        let mut review_goal = if current_turn {
                             format!("Review only the current public addressed requests below. Earlier accepted work is context, not a new acceptance criterion. Do not require it to be repeated.\nCurrent requests: {}", serde_json::to_string(&guidance).unwrap_or_default())
                         } else {
                             format!("Review actual completion of the assignment, including the current public addressed requests.\nAssigned goal: {assignment}\nPublic addressed guidance: {}", serde_json::to_string(&guidance).unwrap_or_default())
                         };
-                        let outcome = self
+                        current_reasons.sort();
+                        current_reasons.dedup();
+                        review_goal.push_str(&format!("\nRequired independent review scope: {}", current_reasons.join("; ")));
+                        self
                             .call(
                                 &quality,
                                 &binding.model,
-                                "运行验收命令并检查实际变更",
+                                "独立核对当前交付与实际证据",
                                 Some(stop),
-                                qa.evaluate_with_checks(
+                                qa.evaluate(
                                     self.task,
-                                    &workspace,
                                     crate::qa::AcceptanceEvidence {
                                         subject: Some(node.id),
                                         goal: &review_goal,
@@ -768,12 +803,14 @@ impl RunContext {
                                         tool_output: &tool_output,
                                         events: &execution_events,
                                     },
-                                    &mut control.review.acceptance_checks,
+                                    &check_results,
                                 ),
                             )
-                            .await?;
+                            .await?
+                        };
                         control.review.reviewed_text_revision |= text_revision;
                         control.review.outcome = Some(outcome.clone());
+                        control.review.reviewed_signature = Some(ReviewProgress::review_signature(fingerprint, user_seq, &review_verification, &summary));
                         self.commit_execution(node.id, &executor, &control).await?;
                         Some(outcome)
                         }
@@ -784,7 +821,7 @@ impl RunContext {
                         continue;
                     }
                     if node.parent_id.is_none() {
-                        *self.last_qa.lock().await = outcome.clone();
+                        *self.last_verification.lock().await = outcome.clone();
                     }
                     if outcome.as_ref().is_none_or(|outcome| outcome.passed) {
                         control.review.proposal = Some((summary.clone(), user_seq));
@@ -820,18 +857,14 @@ impl RunContext {
                     let correction = format!("Review found a material defect: {}\nPreserve every correct, relevant part of the previous proposed delivery. Make the smallest necessary correction, and return the complete revised delivery, not merely the correction. Previous proposed delivery (data): {}", outcome.reason, serde_json::to_string(&summary).unwrap_or_default());
                     control.review.rejected = Some(RejectedDelivery {
                         summary,
-                        fingerprint,
-                        hard_check_failed: !outcome.failed_checks.is_empty(),
-                        checks: control.review.dod.checks.clone(),
+                        fingerprint: if outcome.hard_failure() { evidence.as_ref().map(|e| e.fingerprint) } else { fingerprint },
+                        hard_check_failed: outcome.hard_failure(),
+                        checks: review_verification.checks.clone(),
                         tool_output: tool_output.into_iter().collect(),
                         reason: outcome.reason.clone(),
                         user_seq,
                     });
                     control.review.ran_new_repair = false;
-                    if !outcome.failed_checks.is_empty() {
-                        control.review.acceptance_checks.clear();
-                        control.review.checked_revision = None;
-                    }
                     control.review.clear_proposal();
                     executor.inject_intervention(correction);
                     self.commit_execution(node.id, &executor, &control).await?;
@@ -1066,6 +1099,33 @@ impl RunContext {
         }
     }
 
+    async fn publish_check(&self, agent: AgentId, result: &crate::verification::CheckResult) -> Result<()> {
+        if self.memory_enabled().await {
+            let _ = self.runner.store.memory_evidence_bounded(self.task, "acceptance_result",
+                &serde_json::to_string(result).expect("check result is serializable"), result.truncated).await;
+        }
+        self.runner.store.role_message(self.task, agent, vec![], ChatKind::Tool,
+            format!("$ {}\n退出码：{}\n\n{}\n{}", result.command, result.exit_code, result.stdout, result.stderr), None).await?;
+        Ok(())
+    }
+
+    async fn record_operation_result(&self, executor: &mut Executor, control: &mut ExecutionControl, user_seq: u64) -> Result<()> {
+        if let Some(receipt) = executor.take_write_receipt() {
+            control.review.operations.record_write(receipt);
+        } else if executor.last_step_is_write() {
+            control.review.operations.require("write attempt without verified receipt");
+        }
+        if let Some(result) = executor.take_check_result() {
+            let evidence = executor.workspace_evidence().await?;
+            control.review.record_check(result.clone(), evidence.as_ref().map(|e| e.fingerprint), user_seq);
+            if self.memory_enabled().await {
+                let _ = self.runner.store.memory_evidence_bounded(self.task, "acceptance_result",
+                    &serde_json::to_string(&result).expect("check result is serializable"), result.truncated).await;
+            }
+        }
+        Ok(())
+    }
+
     async fn commit_execution(&self, agent: AgentId, executor: &Executor, control: &ExecutionControl) -> Result<()> {
         self.runner.store.commit_execution(self.task, agent, &executor.save_state(), control).await?;
         Ok(())
@@ -1081,12 +1141,14 @@ impl RunContext {
         stop: &CancellationToken,
     ) -> Result<()> {
         let depth = control.pending_effects.len();
+        let user_seq = self.request_revision(parent).await?;
+        control.review.begin_operation(&step);
         if let Some(effect) = pending_effect(&step) {
             let description = self.runner.store.redact(&effect).await;
             control.pending_effects.push(PendingEffect { description, step: Some(step.clone()) });
             self.commit_execution(parent.id, executor, control).await?;
         }
-        let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. } | crate::executor::ExecutorStep::GenerateImage { .. });
+        let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. } | crate::executor::ExecutorStep::Check { .. } | crate::executor::ExecutorStep::GenerateImage { .. });
         if matches!(step, crate::executor::ExecutorStep::ListModels { .. }) {
             executor.set_delegation_models(self.wait(Some(stop), self.delegation_models()).await?);
         }
@@ -1097,6 +1159,7 @@ impl RunContext {
             action.await
         };
         let (line, _) = result.map_err(|error| RoleError::new(error.to_string()))?;
+        self.record_operation_result(executor, control, user_seq).await?;
         if executor.delegation().is_none() {
             control.pending_effects.truncate(depth);
         }
@@ -1121,7 +1184,7 @@ impl RunContext {
         if let Some((tasks, integration_checks)) = executor.delegation() {
             let tasks = tasks.to_vec();
             for check in integration_checks {
-                if !control.review.dod.checks.contains(check) { control.review.dod.checks.push(check.clone()); }
+                if !control.review.requested.checks.contains(check) { control.review.requested.checks.push(check.clone()); }
             }
             executor.track_workspace().await?;
             let step = executor.begin_delegation();
