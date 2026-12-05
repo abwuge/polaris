@@ -395,6 +395,7 @@ pub async fn handle_text_connection(
                                 }
                                 app.store.put_provider(&profile).await?;
                                 app.store.invalidate_secret_cache();
+                                app.models.invalidate_inventory();
                                 Ok::<_, anyhow::Error>(id)
                             }
                             .await;
@@ -442,6 +443,7 @@ pub async fn handle_text_connection(
                 .await;
                 match result {
                     Ok(revocation_confirmed) => {
+                        state.models.invalidate_inventory();
                         let _ = out_tx.send((
                             Some(correlation),
                             ServerEvent::AccountSignedOut {
@@ -866,6 +868,7 @@ pub async fn handle_text_connection(
                 match result {
                     Ok(()) => {
                         state.store.invalidate_secret_cache();
+                        state.models.invalidate_inventory();
                         let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
                         state.broadcast_global(ServerEvent::ProvidersChanged);
                     }

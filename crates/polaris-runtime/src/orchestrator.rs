@@ -400,7 +400,6 @@ impl Orchestrator {
             root_followup,
             round: round.clone(),
             previous_status,
-            replied_only: AtomicBool::new(false),
             review_saved_work: recovery.is_some() || previous_status.is_some_and(|s| s != TaskStatus::Succeeded),
             started: Instant::now(),
             usage: Mutex::new(BudgetUsage::default()),
@@ -412,6 +411,7 @@ impl Orchestrator {
             qa_node: Mutex::new(None),
             reviewer: OnceCell::new(),
             role_clients: Mutex::new(HashMap::new()),
+            automatic_plan: OnceCell::new(),
             delegation_models: OnceCell::new(),
             last_verification: Mutex::new(None),
         });
@@ -429,16 +429,16 @@ impl Orchestrator {
             result = run.node(root, self.config.workspace.clone()) => result,
             error = run.listen_for_chat(&mut chat_ready) => Err(error),
         };
+        let replied_only = result.as_ref().is_ok_and(|completion| completion.preserved_status.is_some());
         let status = match &result {
-            Ok(_) if run.replied_only.load(Ordering::SeqCst) => previous_status.unwrap_or(TaskStatus::Failed),
-            Ok(_) => TaskStatus::Succeeded,
+            Ok(completion) => completion.preserved_status.unwrap_or(TaskStatus::Succeeded),
             Err(OrchestratorError::Cancelled) => TaskStatus::Aborted,
             Err(OrchestratorError::PausedForUpdate) => TaskStatus::Pending,
             Err(OrchestratorError::BudgetExhausted | OrchestratorError::Blocked(_)) => TaskStatus::Halted,
             Err(_) => TaskStatus::Failed,
         };
         match status {
-            _ if run.replied_only.load(Ordering::SeqCst) => {},
+            _ if replied_only => {},
             TaskStatus::Pending => self.store.set_task_status(id, status).await?,
             TaskStatus::Succeeded => {}
             _ => self.store.finish_task_and_pending_chat(id, status).await?,
@@ -463,7 +463,7 @@ impl Orchestrator {
                 run.save_node(&node).await?;
             }
         }
-        if status != TaskStatus::Pending && run.memory_enabled().await && !run.replied_only.load(Ordering::SeqCst) {
+        if status != TaskStatus::Pending && run.memory_enabled().await && !replied_only {
             self.store
                 .memory_evidence(id, "task_outcome", &format!("status={status:?}"))
                 .await?;
@@ -496,7 +496,6 @@ struct RunContext {
     root_followup: Option<(String, String)>,
     round: crate::store::TaskRoundState,
     previous_status: Option<TaskStatus>,
-    replied_only: AtomicBool,
     review_saved_work: bool,
     started: Instant,
     usage: Mutex<BudgetUsage>,
@@ -507,7 +506,8 @@ struct RunContext {
     delegated_in_flight: std::sync::Mutex<std::collections::HashSet<AgentId>>,
     qa_node: Mutex<Option<AgentNode>>,
     reviewer: OnceCell<crate::qa::QualityGate>,
-    role_clients: Mutex<HashMap<AgentRole, RoleClient>>,
+    role_clients: Mutex<HashMap<AgentRole, Arc<OnceCell<RoleClient>>>>,
+    automatic_plan: OnceCell<ModelPlan>,
     delegation_models: OnceCell<DelegationModels>,
     last_verification: Mutex<Option<VerificationOutcome>>,
 }
@@ -519,69 +519,54 @@ impl RunContext {
         if role == AgentRole::Assistant {
             return Ok(self.runner.config.assistant.clone());
         }
-        let mut clients = self.role_clients.lock().await;
-        if let Some(binding) = clients.get(&role) {
-            return Ok(binding.clone());
-        }
-        let mut plan = self
-            .runner
-            .store
-            .task_model_plan(self.task)
-            .await?
-            .ok_or_else(|| RoleError::new("task has no model plan"))?;
-        let (role_name, slot) = match role {
-            AgentRole::Executor => ("executor", &mut plan.executor),
-            AgentRole::TechDirector => ("tech_director", &mut plan.tech_director),
-            AgentRole::QualityGate => ("quality_gate", &mut plan.quality_gate),
-            AgentRole::Assistant => ("assistant", &mut plan.assistant),
-        };
-        let workspace = self.runner.config.workspace.to_string_lossy();
-        let use_memory = self.memory_enabled().await;
-        let selected = self
-            .wait(None, async {
-                selection
-                    .models
-                    .choose(
-                        &selection.settings,
-                        &selection.primary,
-                        &self.runner.config.assistant,
-                        &self.goal,
-                        use_memory.then_some(workspace.as_ref()),
-                        &[role_name],
-                    )
-                    .await
-                    .map_err(|e| RoleError::new(e.to_string()).into())
-            })
-            .await?;
-        self.charge(selected.usage, 0).await?;
-
-        let wanted = selected.plan.role(role);
-        let default_plan = ModelPlan::new(&selection.settings, &selection.primary);
-        let default = default_plan.role(role);
-        let (mut assignment, binding) = self
-            .wait(None, async {
+        // A role initializes once, independently of other roles. Never hold
+        // the registry mutex while waiting on a provider or inference.
+        let slot = self.role_clients.lock().await
+            .entry(role).or_insert_with(|| Arc::new(OnceCell::new())).clone();
+        let client = slot.get_or_try_init(|| async {
+            let manual = match role {
+                AgentRole::Executor => &selection.settings.executor,
+                AgentRole::TechDirector => &selection.settings.tech_director,
+                AgentRole::QualityGate => &selection.settings.quality_gate,
+                AgentRole::Assistant => unreachable!(),
+            };
+            let default_plan = ModelPlan::new(&selection.settings, &selection.primary);
+            let default = default_plan.role(role);
+            let wanted = if manual == &RoleSettings::default() {
+                let plan = self.automatic_plan.get_or_try_init(|| async {
+                    let workspace = self.runner.config.workspace.to_string_lossy();
+                    let use_memory = self.memory_enabled().await;
+                    let selected = self.wait(None, async {
+                        selection.models.choose(
+                            &selection.settings, &selection.primary,
+                            &self.runner.config.assistant, &self.goal,
+                            use_memory.then_some(workspace.as_ref()),
+                            &["executor", "tech_director", "quality_gate"],
+                        ).await.map_err(|e| RoleError::new(e.to_string()).into())
+                    }).await?;
+                    self.charge(selected.usage, 0).await?;
+                    Ok::<_, OrchestratorError>(selected.plan)
+                }).await?;
+                plan.role(role)
+            } else {
+                default
+            };
+            let (mut assignment, binding) = self.wait(None, async {
                 if wanted != default {
                     if let Ok(binding) = selection.models.binding(wanted).await {
                         return Ok((wanted.clone(), binding));
                     }
                 }
-                let binding = selection
-                    .models
-                    .binding(default)
-                    .await
+                let binding = selection.models.binding(default).await
                     .map_err(|e| RoleError::new(e.to_string()))?;
                 Ok((default.clone(), binding))
-            })
-            .await?;
-        assignment.model_override = binding.model.0.clone();
-        *slot = assignment;
-        self.runner
-            .store
-            .save_task_model_plan(self.task, &plan)
-            .await?;
-        (selection.changed)(self.task);
-        clients.insert(role, binding.clone());
-        Ok(binding)
+            }).await?;
+            assignment.model_override = binding.model.0.clone();
+            self.runner.store.save_task_role_binding(self.task, role, &assignment).await?;
+            (selection.changed)(self.task);
+            Ok::<_, OrchestratorError>(binding)
+        }).await?;
+        Ok(client.clone())
     }
 
     async fn delegation_models(&self) -> Result<&DelegationModels> {

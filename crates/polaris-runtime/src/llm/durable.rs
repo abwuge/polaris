@@ -22,7 +22,7 @@ struct Client {
 #[derive(Default, Serialize, Deserialize)]
 struct Timeline {
     revision: u64,
-    logical_input: Vec<Value>,
+    logical_hashes: Vec<String>,
     replay: Option<ReplayHistory>,
 }
 
@@ -49,20 +49,25 @@ impl LlmClient for Client {
         let mut state: Timeline = self.store.context_state(self.task, self.agent, &stream)
             .await.map_err(storage)?.unwrap_or_default();
         let logical = request.response_input();
-        let (common, change) = delta(&state.logical_input, &logical);
-        if common != state.logical_input.len() {
+        // The journal holds the actual logical input deltas; the replay
+        // holds the provider's committed prefix. Only hashes are needed here
+        // to find the next logical delta, not a third copy of the transcript.
+        let hashes: Vec<_> = logical.iter().map(|item| hash(std::slice::from_ref(item))).collect();
+        let common = state.logical_hashes.iter().zip(&hashes).take_while(|(a,b)| a == b).count();
+        let previous_len = state.logical_hashes.len();
+        if common != previous_len {
             state.revision += 1;
         }
-        let previous_len = state.logical_input.len();
-        state.logical_input = logical;
-        let logical_hash = hash(&state.logical_input);
+        let change = json!({"prefix_items": common, "items": &logical[common..]});
+        state.logical_hashes = hashes;
+        let logical_hash = hash(&logical);
         self.store.context_transition(self.task, self.agent, &stream, "request",
             &json!({"revision":state.revision,"input":change,"hash":logical_hash,
                 "model":request.model,"reasoning_effort":request.reasoning_effort,
                 "temperature":request.temperature,"max_tokens":request.max_tokens}), &state)
             .await.map_err(storage)?;
         tracing::info!(task_id=%self.task, agent_id=%self.agent, stream, revision=state.revision,
-            prefix_items=common, previous_items=previous_len, input_items=state.logical_input.len(),
+            prefix_items=common, previous_items=previous_len, input_items=state.logical_hashes.len(),
             input_hash=%logical_hash, "durable model request");
         request.replay = state.replay.clone();
         let result = self.inner.complete(request).await;

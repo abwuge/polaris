@@ -24,6 +24,7 @@ fn pending_effect(step: &crate::executor::ExecutorStep) -> Option<String> {
 pub(super) struct ReviewedCompletion {
     summary: String,
     revision: u64,
+    pub(super) preserved_status: Option<TaskStatus>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -231,7 +232,7 @@ impl RunContext {
                 Err(OrchestratorError::Cancelled)
             } else { result };
             match &result {
-                Ok(_) if node.id == self.root && self.replied_only.load(Ordering::SeqCst) => {
+                Ok(completion) if node.id == self.root && completion.preserved_status.is_some() => {
                     node = previous_node;
                 }
                 Ok(completion) => {
@@ -735,10 +736,7 @@ impl RunContext {
                                 self.task, user_seq, node.id, &summary, answer_status, self.chat_start, &artifacts,
                             ).await?
                         {
-                            if answer_status.is_some() {
-                                self.replied_only.store(true, Ordering::SeqCst);
-                            }
-                            return Ok(ReviewedCompletion { summary, revision: user_seq });
+                            return Ok(ReviewedCompletion { summary, revision: user_seq, preserved_status: answer_status });
                         }
                         control.review.clear_proposal();
                         self.commit_execution(node.id, &executor, &control).await?;
@@ -1333,7 +1331,7 @@ impl RunContext {
             let mut merge_failed = false;
             let worker_succeeded = result.is_ok();
             let result = match result {
-                Ok(ReviewedCompletion { summary, revision }) if !stop.is_cancelled() && !self.runner.cancel.load(Ordering::SeqCst) => {
+                Ok(ReviewedCompletion { summary, revision, .. }) if !stop.is_cancelled() && !self.runner.cancel.load(Ordering::SeqCst) => {
                     match checkout.integrate_async(workspace.to_owned()).await {
                         Ok(()) => {
                             self.runner.store.complete_role_deliveries(self.task, node.id, revision).await?;

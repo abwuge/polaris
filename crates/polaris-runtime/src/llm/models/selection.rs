@@ -307,6 +307,26 @@ impl Store {
         Ok(())
     }
 
+    /// Update only the activated role's binding; concurrent roles must not
+    /// replace the rest of the plan with an older snapshot.
+    pub(crate) async fn save_task_role_binding(
+        &self, task: TaskId, role: polaris_core::AgentRole, binding: &RoleSettings,
+    ) -> crate::store::Result<()> {
+        let path = match role {
+            polaris_core::AgentRole::Assistant => "$.assistant",
+            polaris_core::AgentRole::Executor => "$.executor",
+            polaris_core::AgentRole::TechDirector => "$.tech_director",
+            polaris_core::AgentRole::QualityGate => "$.quality_gate",
+        };
+        let result = sqlx::query("UPDATE task_model_plans SET body=json_set(body, ?, json(?)) WHERE task_id=?")
+            .bind(path).bind(serde_json::to_string(binding)?).bind(task.to_string())
+            .execute(&self.pool).await?;
+        if result.rows_affected() != 1 {
+            return Err(crate::store::StoreError::NotFound("task model plan".into()));
+        }
+        Ok(())
+    }
+
     pub async fn task_model_plan(&self, task: TaskId) -> crate::store::Result<Option<ModelPlan>> {
         let json: Option<String> =
             sqlx::query_scalar("SELECT body FROM task_model_plans WHERE task_id=?")
@@ -421,6 +441,39 @@ mod tests {
                 usage: TokenUsage { input_tokens: 24, output_tokens: 5, ..TokenUsage::default() },
             })
         }
+    }
+
+    #[tokio::test]
+    async fn model_inventory_is_shared_and_invalidated_on_configuration_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingProvider(AtomicUsize);
+        #[async_trait::async_trait]
+        impl ModelProvider for CountingProvider {
+            fn protocols(&self) -> Vec<&str> { vec!["test"] }
+            async fn client(&self, _: &ProviderProfile) -> Result<Arc<dyn LlmClient>> { Ok(Arc::new(Planner)) }
+            async fn models(&self, profile: &ProviderProfile) -> Result<Vec<ModelOption>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![ModelOption { id: profile.default_model.clone(), name: "Model".into(),
+                    capabilities: None, cost_hint: None, reasoning_efforts: None }])
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        let mut profile = ProviderProfile { id: "p".into(), name: "Test".into(),
+            protocol: "test".into(), endpoint: String::new(), default_model: "main".into() };
+        store.put_provider(&profile).await.unwrap();
+        let provider = Arc::new(CountingProvider(AtomicUsize::new(0)));
+        let models = Models::new(store.clone(), vec![provider.clone()]);
+        let (a, b) = tokio::join!(models.discover(), models.discover());
+        assert_eq!(a.unwrap()[0].1[0].id, "main");
+        assert_eq!(b.unwrap()[0].1[0].id, "main");
+        assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+        profile.default_model = "next".into();
+        store.put_provider(&profile).await.unwrap();
+        assert_eq!(models.discover().await.unwrap()[0].1[0].id, "next");
+        models.invalidate_inventory();
+        models.discover().await.unwrap();
+        assert_eq!(provider.0.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]

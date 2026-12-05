@@ -6,7 +6,9 @@ use crate::{orchestrator::RoleClient, Store};
 use anyhow::{Context, Result};
 use polaris_core::{AppSettings, ModelOption, ProviderProfile, ReasoningEffort, RoleSettings};
 pub use selection::{ModelPlan, ModelSelection};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, atomic::{AtomicU64, Ordering}};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 pub use polaris_plugin_sdk::llm::models::{AccountLogin, ConnectedAccount, ModelProvider};
 
@@ -44,17 +46,31 @@ impl LlmClient for ReasoningClient {
     }
 }
 
+struct Inventory {
+    generation: u64,
+    profiles: String,
+    fetched: Instant,
+    models: Vec<(ProviderProfile, Vec<ModelOption>)>,
+}
+
 pub struct Models {
     providers: RwLock<Vec<Arc<dyn ModelProvider>>>,
     store: Arc<Store>,
+    inventory_generation: AtomicU64,
+    inventory: Mutex<Option<Inventory>>,
 }
 impl Models {
     pub fn new(store: Arc<Store>, providers: Vec<Arc<dyn ModelProvider>>) -> Self {
-        Self { providers: RwLock::new(providers), store }
+        Self { providers: RwLock::new(providers), store, inventory_generation: AtomicU64::new(0), inventory: Mutex::new(None) }
     }
 
     pub fn set_providers(&self, providers: Vec<Arc<dyn ModelProvider>>) {
         *self.providers.write().unwrap() = providers;
+        self.invalidate_inventory();
+    }
+
+    pub fn invalidate_inventory(&self) {
+        self.inventory_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn protocols(&self) -> Vec<String> {
@@ -99,7 +115,19 @@ impl Models {
         anyhow::bail!("请在设置中连接并选择主模型")
     }
     pub(crate) async fn discover(&self) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {
+        // One discovery per configuration and short TTL, shared by tasks
+        // and by explicit delegation/model selection. Only discovery waits on
+        // this mutex; ordinary provider connections remain independent.
+        let mut inventory = self.inventory.lock().await;
+        let generation = self.inventory_generation.load(Ordering::Acquire);
         let profiles = self.store.list_providers().await?;
+        let signature = serde_json::to_string(&profiles)?;
+        if let Some(cached) = inventory.as_ref() {
+            if cached.generation == generation && cached.profiles == signature
+                && cached.fetched.elapsed() < Duration::from_secs(30) {
+                return Ok(cached.models.clone());
+            }
+        }
         let discovered = futures_util::future::join_all(profiles.into_iter().map(|profile| async {
             let plugin = self.provider(&profile.protocol).ok()?;
             if !tokio::time::timeout(std::time::Duration::from_secs(5), plugin.ready(&profile)).await.ok().and_then(Result::ok).unwrap_or(false) {
@@ -116,7 +144,11 @@ impl Models {
             Some((profile, models))
         }))
         .await;
-        Ok(discovered.into_iter().flatten().collect())
+        let models: Vec<_> = discovered.into_iter().flatten().collect();
+        if self.inventory_generation.load(Ordering::Acquire) == generation {
+            *inventory = Some(Inventory { generation, profiles: signature, fetched: Instant::now(), models: models.clone() });
+        }
+        Ok(models)
     }
 
     pub(crate) async fn delegation_models(&self) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {
