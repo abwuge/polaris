@@ -1,9 +1,7 @@
 //! Executor — LLM-driven coding agent.
 //!
-//! Each step the Executor produces one ExecutorStep (read / edit / run /
-//! report / done) which the runtime applies in the workspace. The step is
-//! also serialised as a Telemetry-compatible JSON line so the same parser
-//! handles both real Executor output and synthetic test streams.
+//! Models propose operations; the executor produces typed results. The runtime
+//! owns dispatch, persistence, verification and publication.
 
 use std::collections::VecDeque;
 use std::io;
@@ -12,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use polaris_core::{EventKind, ToolCall};
 
 use crate::command::{self, ExecOutput};
 use crate::conversations::{ConversationAccess, ConversationAction};
@@ -85,8 +84,7 @@ pub enum ExecutorError {
 
 pub type Result<T> = std::result::Result<T, ExecutorError>;
 
-/// One unit of Executor work, decided by the LLM. Mirrors the JSON shape
-/// emitted on stdout for Telemetry consumption.
+/// One unit of Executor work proposed by the model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum ExecutorStep {
@@ -170,6 +168,38 @@ pub enum ExecutorStep {
     Done {
         summary: String,
     },
+}
+
+/// Typed result of a completed operation. No local JSON transport is needed.
+#[derive(Debug)]
+pub struct StepEvent {
+    pub kind: EventKind,
+    pub intent: Option<String>,
+}
+
+impl StepEvent {
+    fn tool(tool: &str, intent: &str, file: Option<&str>, command: Option<&str>,
+            lines_changed: Option<u32>, exit_code: Option<i32>, error: Option<String>) -> Self {
+        Self {
+            kind: EventKind::ToolCall(ToolCall {
+                tool: tool.into(), file: file.map(str::to_owned), command: command.map(str::to_owned),
+                lines_changed, exit_code, error,
+            }),
+            intent: Some(intent.to_owned()),
+        }
+    }
+
+    fn report(step: u64, current_action: &str, completed: Vec<String>, assessment: &str) -> Self {
+        Self {
+            kind: EventKind::SelfReport { step, current_action: current_action.into(),
+                completed, blocked: None, self_assessment: Some(assessment.into()) },
+            intent: Some(current_action.into()),
+        }
+    }
+
+    fn exit(exit_code: i32, reason: &str) -> Self {
+        Self { kind: EventKind::ExecutorExited { exit_code, reason: reason.into() }, intent: None }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -739,12 +769,8 @@ impl Executor {
         self.pending_intervention = Some(instruction);
     }
 
-    /// Decide and execute one step. Returns:
-    /// - `Some(line)` — the Telemetry-compatible JSON line to append to the
-    ///   event stream
-    /// - `None` — no work to do (e.g. Done was reached on a previous step
-    ///   and the caller hasn't picked it up yet)
-    pub async fn step(&mut self) -> Result<String> {
+    /// Decide and execute one operation, returning its typed event.
+    pub async fn step(&mut self) -> Result<StepEvent> {
         let (step, changes) = self.decide_step(None).await?;
         self.execute_step(step, changes, None).await.map(|(line, _)| line)
     }
@@ -821,7 +847,7 @@ impl Executor {
         step: ExecutorStep,
         changes: Option<serde_json::Value>,
         conversations: Option<&ConversationAccess<'_>>,
-    ) -> Result<(String, Option<serde_json::Value>)> {
+    ) -> Result<(StepEvent, Option<serde_json::Value>)> {
         self.last_write = None;
         self.last_check = None;
         if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. } | ExecutorStep::Check { .. }) {
@@ -1130,14 +1156,14 @@ impl Executor {
         &mut self,
         step: &ExecutorStep,
         conversations: Option<&ConversationAccess<'_>>,
-    ) -> Result<(String, String, bool)> {
+    ) -> Result<(String, StepEvent, bool)> {
         match step {
             ExecutorStep::Delegate { intent, .. } => {
                 if !self.can_delegate {
                     return Err(ExecutorError::Parse("this role cannot delegate".into(), String::new()));
                 }
-                Ok(("子任务待执行".into(), serde_json::json!({"type":"report","step":self.archived_steps+self.history.len()+1,
-                    "current_action":intent,"completed":[],"self_assessment":"delegating"}).to_string(), false))
+                Ok(("子任务待执行".into(), StepEvent::report((self.archived_steps+self.history.len()+1) as u64,
+                    intent, Vec::new(), "delegating"), false))
             }
             ExecutorStep::Read { file, intent } => {
                 let workspace = self.workspace.clone();
@@ -1166,13 +1192,7 @@ impl Executor {
                     }
                     Err(e) => format!("(read rejected: {e})"),
                 };
-                let line = serde_json::json!({
-                    "type": "tool",
-                    "tool": "read",
-                    "file": file,
-                    "intent": intent,
-                })
-                .to_string();
+                let line = StepEvent::tool("read", intent, Some(file), None, None, None, None);
                 Ok((
                     truncate(&contents, 16000).to_string(),
                     line,
@@ -1189,9 +1209,7 @@ impl Executor {
                     Ok((text, truncated)) => (text, truncated, None),
                     Err(error) => (format!("Inspection failed: {error}"), false, Some(error.to_string())),
                 };
-                Ok((observation, serde_json::json!({
-                    "type":"tool","tool":"inspect","file":path,"intent":intent,"error":error,
-                }).to_string(), truncated))
+                Ok((observation, StepEvent::tool("inspect", intent, Some(path), None, None, None, error), truncated))
             }
             ExecutorStep::Edit { file, intent, .. } | ExecutorStep::Replace { file, intent, .. } => {
                 let workspace = self.workspace.clone();
@@ -1252,24 +1270,20 @@ impl Executor {
                     Ok(value) => value,
                     Err(error) => {
                         let observation = format!("Edit conflict: {file}: {error}");
-                        let line = serde_json::json!({
-                            "type":"tool","tool":tool,"file":file,"error":observation,"intent":intent
-                        }).to_string();
+                        let line = StepEvent::tool(tool, intent, Some(file), None, None, None, Some(observation.clone()));
                         return Ok((observation, line, false));
                     }
                 };
                 tracing::trace!(target: "polaris::executor::dispatch", action = "edit", "dispatching executor action");
                 self.observe_file(path, target, version);
                 self.last_write = Some(receipt);
-                let line = serde_json::json!({
-                    "type":"tool","tool":tool,"file":file,"lines_changed":lines_changed,"intent":intent
-                }).to_string();
+                let line = StepEvent::tool(tool, intent, Some(file), None, Some(lines_changed), None, None);
                 Ok((format!("wrote {bytes} bytes to {file}; exact byte read-back verified"), line, false))
             }
             ExecutorStep::ListModels { intent } => {
                 let inventory = self.model_inventory.take().unwrap_or_else(|| "[]".into());
                 Ok((format!("Available delegation models (connection data): {inventory}"),
-                    serde_json::json!({"type":"tool","tool":"list_models","intent":intent}).to_string(),false))
+                    StepEvent::tool("list_models", intent, None, None, None, None, None),false))
             }
             ExecutorStep::GenerateImage { prompt, filename, size, intent } => {
                 let result = if let Some((client, staging)) = &self.visual_tool {
@@ -1294,9 +1308,7 @@ impl Executor {
                 } else {
                     Err("当前连接没有原生图像工具".to_owned())
                 };
-                let line = serde_json::json!({
-                    "type":"tool","tool":"generate_image","file":filename,"error":result.as_ref().err(),"intent":intent
-                }).to_string();
+                let line = StepEvent::tool("generate_image", intent, Some(filename), None, None, None, result.as_ref().err().cloned());
                 Ok((result.unwrap_or_else(|error| format!("Image generation failed: {error}. No new file was delivered.")), line, false))
             }
             ExecutorStep::Run { command, intent } | ExecutorStep::Check { command, intent } => {
@@ -1305,15 +1317,8 @@ impl Executor {
                 if is_check {
                     self.last_check = Some(crate::verification::CheckResult::from_output(command, &output));
                 }
-                let line = serde_json::json!({
-                    "type": "tool",
-                    "tool": if is_check { "check" } else { "run" },
-                    "command": command,
-                    "exit_code": output.exit_code,
-                    "error": err_summary(&output),
-                    "intent": intent,
-                })
-                .to_string();
+                let line = StepEvent::tool(if is_check { "check" } else { "run" }, intent, None,
+                    Some(command), None, Some(output.exit_code), err_summary(&output));
                 let observation = format!(
                     "exit={} stdout={} stderr={}",
                     output.exit_code,
@@ -1331,53 +1336,33 @@ impl Executor {
                     Some(access) => access.execute(action).await.map_err(|error| error.to_string()),
                     None => Err("当前运行环境不提供对话访问".into()),
                 };
-                let line = serde_json::json!({
-                    "type": "tool",
-                    "tool": "conversation",
-                    "error": result.as_ref().err(),
-                    "intent": intent,
-                });
+                let line = StepEvent::tool("conversation", intent, None, None, None, None, result.as_ref().err().cloned());
                 let observation = result.unwrap_or_else(|error| serde_json::json!({"error": error}));
-                Ok((observation.to_string(), line.to_string(), false))
+                Ok((observation.to_string(), line, false))
             }
             ExecutorStep::Review { criteria, intent } => {
                 Ok((format!("Independent verification required for: {}", criteria.join("; ")),
-                    serde_json::json!({"type":"tool","tool":"review","intent":intent}).to_string(),false))
+                    StepEvent::tool("review", intent, None, None, None, None, None),false))
             }
             ExecutorStep::Report {
                 current_action,
                 completed,
                 self_assessment,
             } => {
-                let line = serde_json::json!({
-                    "type": "report",
-                    "step": (self.archived_steps + self.history.len()) as u64 + 1,
-                    "current_action": current_action,
-                    "completed": completed,
-                    "self_assessment": self_assessment,
-                })
-                .to_string();
+                let line = StepEvent::report((self.archived_steps + self.history.len()) as u64 + 1,
+                    current_action, completed.clone(), self_assessment);
                 Ok(("(reported)".into(), line, false))
             }
             ExecutorStep::Blocked { reason } => {
-                let line = serde_json::json!({"type":"exit","exit_code":1,"reason":reason}).to_string();
+                let line = StepEvent::exit(1, reason);
                 Ok((format!("blocked: {reason}"), line, false))
             }
             ExecutorStep::Reply { summary } => {
-                let line = serde_json::json!({
-                    "type": "exit",
-                    "exit_code": 0,
-                    "reason": summary,
-                }).to_string();
+                let line = StepEvent::exit(0, summary);
                 Ok((format!("reply: {summary}"), line, false))
             }
             ExecutorStep::Deliver { summary, .. } | ExecutorStep::Done { summary } => {
-                let line = serde_json::json!({
-                    "type": "exit",
-                    "exit_code": 0,
-                    "reason": summary,
-                })
-                .to_string();
+                let line = StepEvent::exit(0, summary);
                 Ok((format!("done: {summary}"), line, false))
             }
         }
@@ -1929,10 +1914,7 @@ mod tests {
         let mut executor = executor(business.clone(), temp.path())
             .with_context(polaris_core::ContextSettings::default(), summaries.clone());
         let line = executor.step().await.unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&line).unwrap()["step"],
-            4
-        );
+        assert!(matches!(line.kind, EventKind::SelfReport { step: 4, .. }));
         assert_eq!(executor.take_usage().total(), 57);
         assert!(executor.take_context_changed());
         assert_eq!(executor.archived_steps, 2);
@@ -2158,7 +2140,7 @@ mod tests {
             vec![],
         );
         let line = ex.step().await.unwrap();
-        assert!(line.contains("recovered"));
+        assert!(matches!(line.kind, EventKind::ExecutorExited { reason, .. } if reason == "recovered"));
         assert_eq!(client.requests.lock().unwrap().len(), 2);
         assert_eq!(ex.take_usage().total(), 18);
     }
@@ -2173,7 +2155,7 @@ mod tests {
         let mut ex = Executor::new(client.clone(), ModelId::from("test"), ws.path().to_owned(), "goal".into(), vec![]);
         ex.can_delegate = true;
         let line = ex.step().await.unwrap();
-        assert!(line.contains("continued without an invalid batch"));
+        assert!(matches!(line.kind, EventKind::ExecutorExited { reason, .. } if reason == "continued without an invalid batch"));
         let requests = client.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert!(requests[1].messages.iter().any(|message| message.content.contains("delegate.tasks must contain at least one child")));

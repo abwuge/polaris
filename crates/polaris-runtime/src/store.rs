@@ -674,7 +674,7 @@ impl Store {
     ) -> Result<()> {
         sqlx::query(
             "INSERT INTO context_state(task_id,agent_id,stream,body) VALUES(?,?,?,?)
-             ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body",
+             ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body WHERE context_state.body<>excluded.body",
         ).bind(task.to_string()).bind(agent.to_string()).bind(stream)
             .bind(serde_json::to_string(state)?).execute(&self.pool).await?;
         Ok(())
@@ -693,7 +693,7 @@ impl Store {
             .bind(serde_json::to_string(event)?).execute(&mut *tx).await?;
         sqlx::query(
             "INSERT INTO context_state(task_id,agent_id,stream,body) VALUES(?,?,?,?)
-             ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body",
+             ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body WHERE context_state.body<>excluded.body",
         ).bind(task.to_string()).bind(agent.to_string()).bind(stream)
             .bind(serde_json::to_string(state)?).execute(&mut *tx).await?;
         tx.commit().await?;
@@ -711,7 +711,7 @@ impl Store {
         for (stream, body) in [("executor", serde_json::to_string(executor)?),
                               ("execution", serde_json::to_string(control)?)] {
             sqlx::query("INSERT INTO context_state(task_id,agent_id,stream,body) VALUES(?,?,?,?)
-                         ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body")
+                         ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body WHERE context_state.body<>excluded.body")
                 .bind(task.to_string()).bind(agent.to_string()).bind(stream).bind(body)
                 .execute(&mut *tx).await?;
         }

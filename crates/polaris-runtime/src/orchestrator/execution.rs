@@ -227,7 +227,9 @@ impl RunContext {
                 roles.remove(&node.id);
                 role.stop.is_cancelled()
             };
-            let result = if cancelled { Err(OrchestratorError::Cancelled) } else { result };
+            let result = if cancelled && !(node.id == self.root && result.is_ok()) {
+                Err(OrchestratorError::Cancelled)
+            } else { result };
             match &result {
                 Ok(_) if node.id == self.root && self.replied_only.load(Ordering::SeqCst) => {
                     node = previous_node;
@@ -264,7 +266,12 @@ impl RunContext {
                     }
                 }
             }
-            self.save_node(&node).await?;
+            if node.id == self.root && result.is_ok() {
+                self.runner.active_roles.touch(node.id, Some(node.status));
+                self.emit(node.id, EventKind::AgentChanged { node }, None).await?;
+            } else {
+                self.save_node(&node).await?;
+            }
             result
         })
     }
@@ -380,7 +387,6 @@ impl RunContext {
             current: self.task,
             dispatch: self.runner.chat_dispatch.as_deref(),
         };
-        let mut telemetry = Telemetry::new(self.task, EventSeq::ZERO);
         self.commit_execution(node.id, &executor, &control).await?;
         let review_saved_work = is_root && self.review_saved_work;
         let mut project_peers = is_root.then(crate::project_peers::ProjectPeers::default);
@@ -428,61 +434,24 @@ impl RunContext {
                         }
                         Ok(executor.decide_step(reflection.as_ref().map(|r| r as &dyn crate::executor::StepExtension)).await)
                     }).await;
-                    let result = match decision {
-                        Ok(Ok((step, changes))) => {
-                            if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
-                                self.charge(executor.take_usage(), 0).await?;
-                                return Err(OrchestratorError::Cancelled);
-                            }
-                            control.review.begin_operation(&step);
-                            if let Some(effect) = pending_effect(&step) {
-                                let description = self.runner.store.redact(&effect).await;
-                                control.pending_effects.push(PendingEffect { description, step: Some(step.clone()) });
-                                self.commit_execution(node.id, &executor, &control).await?;
-                            }
-                            let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. } | crate::executor::ExecutorStep::Check { .. } | crate::executor::ExecutorStep::GenerateImage { .. });
-                            if matches!(step, crate::executor::ExecutorStep::ListModels { .. }) {
-                                executor.set_delegation_models(self.wait(Some(stop), self.delegation_models()).await?);
-                            }
-                            let action = executor.execute_step(step, changes, Some(&conversations));
-                            if interruptible {
-                                match self.wait(Some(stop), async { Ok(action.await) }).await {
-                                    Ok(result) => result,
-                                    Err(error) => {
-                                        self.charge(executor.take_usage(), 0).await?;
-                                        return Err(error);
-                                    }
-                                }
-                            } else {
-                                action.await
-                            }
+                    let (step, changes) = match decision {
+                        Ok(Ok(result)) => result,
+                        Ok(Err(error)) => {
+                            let tokens = executor.take_usage();
+                            self.charge(tokens, 0).await?;
+                            self.role_event(node, &binding.model, RoleStatus::Failed,
+                                crate::util::scrub(&error.to_string()), tokens).await?;
+                            return Err(RoleError::new(error.to_string()).into());
                         }
-                        Ok(Err(error)) => Err(error),
                         Err(error) => {
                             self.charge(executor.take_usage(), 0).await?;
                             return Err(error);
                         }
                     };
-                    let tokens = executor.take_usage();
-                    self.charge(tokens, 0).await?;
-                    let (line, changes) = match result {
-                        Ok(step) => step,
-                        Err(error) => {
-                            let message = crate::util::scrub(&error.to_string());
-                            self.role_event(node, &binding.model, RoleStatus::Failed, message, tokens)
-                                .await?;
-                            return Err(RoleError::new(error.to_string()).into());
-                        }
-                    };
-                    self.record_operation_result(&mut executor, &mut control, user_seq).await?;
-                    if executor.delegation().is_none() {
-                        control.pending_effects.clear();
-                    }
-                    if let Some(summary) = executor.terminal_summary() {
-                        control.review.proposal = Some((summary, user_seq));
-                        control.review.outcome = None;
-                    }
-                    self.commit_execution(node.id, &executor, &control).await?;
+                    let (completion, changes) = self.execute_operation(
+                        node, &mut executor, step, changes, &mut control, &conversations,
+                        stop, user_seq, TokenUsage::default(), false,
+                    ).await?;
                     if let Some(candidate) = executor.take_task_title() {
                         if title.as_ref() != Some(&candidate) {
                             match self.emit(node.id, EventKind::TaskTitleChanged { title: candidate.clone() }, None).await {
@@ -491,88 +460,13 @@ impl RunContext {
                             }
                         }
                     }
-                    self.charge(TokenUsage::default(), 1).await?;
-                    self.role_event(
-                        node,
-                        &binding.model,
-                        RoleStatus::Completed,
-                        "执行步骤完成".into(),
-                        tokens,
-                    )
-                    .await?;
-                    if self.memory_enabled().await {
-                        if let Some((text, truncated)) = executor.latest_evidence() {
-                            let evidence = self.runner.store
-                                .memory_evidence_bounded(self.task, "tool_observation", &text, truncated)
-                                .await?;
-                            executor.set_latest_evidence_id(evidence.id);
-                        }
-                        if let (Some(memory), Some(checkpoint), Some(changes)) =
-                            (&self.runner.memory, reflection, changes)
-                        {
-                            if let Err(error) = memory.queue_live_reflection(self.task, checkpoint, changes).await {
-                                tracing::warn!(%error, "could not queue live reflection");
-                            }
-                        }
-                    }
-                    let mut completion = None;
-                    for event in telemetry.ingest_line(&line)?.events {
-                        if let EventKind::ExecutorExited { reason, .. } = &event.kind {
-                            completion = Some(reason.clone());
-                        }
-                        if control.review.rejected
-                            .as_ref()
-                            .is_some_and(|previous| previous.hard_check_failed)
-                        {
-                            if let EventKind::ToolCall(call) = &event.kind {
-                                if let Some(command) = &call.command {
-                                    // A setup command may repair an ignored dependency without changing the diff.
-                                    if call.exit_code == Some(0) && !control.review.verification(false).checks.contains(command) {
-                                        control.review.ran_new_repair |= control.review.repair_commands.insert(command.clone());
-                                    }
-                                }
-                            }
-                        }
-                        self.emit(node.id, event.kind, event.executor_intent)
-                            .await?;
-                    }
-                    if let Some((kind, text)) = executor
-                        .latest_chat()
-                        .filter(|_| node.id != self.root || completion.is_none())
+                    if let (Some(memory), Some(checkpoint), Some(changes)) =
+                        (&self.runner.memory, reflection, changes)
                     {
-                        self.runner
-                            .store
-                            .role_message(
-                                self.task,
-                                node.id,
-                                node.parent_id.into_iter().collect(),
-                                kind,
-                                text,
-                                None,
-                            )
-                            .await?;
-                    }
-                    if let Some((tasks, integration_checks)) = executor.delegation() {
-                        let tasks = tasks.to_vec();
-                        for check in integration_checks {
-                            if !control.review.requested.checks.contains(check) {
-                                control.review.requested.checks.push(check.clone());
-                            }
+                        if let Err(error) = memory.queue_live_reflection(self.task, checkpoint, changes).await {
+                            tracing::warn!(%error, "could not queue live reflection");
                         }
-                        executor.track_workspace().await?;
-                        node.status = AgentStatus::Waiting;
-                        self.save_node(node).await?;
-                        let step = executor.begin_delegation();
-                        self.commit_execution(node.id, &executor, &control).await?;
-                        let result = self.delegate_with_chat(
-                            node, &workspace, tasks, &mut executor, user_seq, &mut control,
-                        ).await?;
-                        node.status = AgentStatus::Running;
-                        self.save_node(node).await?;
-                        executor.finish_delegation(step, result);
                     }
-                    control.pending_effects.clear();
-                    self.commit_execution(node.id, &executor, &control).await?;
                     (completion, user_seq)
                 };
                 if let Some(summary) = completion {
@@ -1047,9 +941,10 @@ impl RunContext {
                 Err(OrchestratorError::Role(error)) => error.usage,
                 _ => TokenUsage::default(),
             };
-            self.charge(usage, 1).await?;
-            let (action, _) = decision?;
-            self.role_event(parent, &model, RoleStatus::Completed, "委派期间执行步骤".into(), usage).await?;
+            let (action, _) = match decision {
+                Ok(result) => result,
+                Err(error) => { self.charge(usage, 1).await?; return Err(error); }
+            };
             let reply = match action {
                 WaitingAction::Reply(reply) => Some(reply),
                 WaitingAction::Step(ExecutorStep::Done { summary } | ExecutorStep::Reply { summary }) => {
@@ -1067,10 +962,14 @@ impl RunContext {
                     Some(crate::chat::ChatReply::text(reason))
                 }
                 WaitingAction::Step(step) => {
-                    self.execute_waiting_step(parent, executor, step, control, &conversations, &stop).await?;
-                    None
+                    let user_seq = self.request_revision(parent).await?;
+                    self.execute_operation(parent, executor, step, None, control, &conversations,
+                        &stop, user_seq, usage, true).await?;
+                    continue;
                 }
             };
+            self.charge(usage, 1).await?;
+            self.role_event(parent, &model, RoleStatus::Completed, "委派期间执行步骤".into(), usage).await?;
             if let Some(reply) = reply {
                 let active: Vec<_> = self.runner.store.agents(self.task).await?
                     .into_iter().filter(|node| node.parent_id == Some(parent.id) || Some(node.id) == parent.parent_id)
@@ -1131,43 +1030,57 @@ impl RunContext {
         Ok(())
     }
 
-    async fn execute_waiting_step(
+    /// One operation boundary for both active and waiting controllers. The
+    /// scheduler decides what request is active; it does not reimplement tools.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_operation(
         self: &Arc<Self>,
-        parent: &AgentNode,
+        node: &AgentNode,
         executor: &mut Executor,
         step: crate::executor::ExecutorStep,
+        changes: Option<serde_json::Value>,
         control: &mut ExecutionControl,
         conversations: &crate::conversations::ConversationAccess<'_>,
         stop: &CancellationToken,
-    ) -> Result<()> {
+        user_seq: u64,
+        mut usage: TokenUsage,
+        waiting: bool,
+    ) -> Result<(Option<String>, Option<serde_json::Value>)> {
+        use crate::executor::ExecutorStep;
         let depth = control.pending_effects.len();
-        let user_seq = self.request_revision(parent).await?;
+        if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
+            usage.add(executor.take_usage());
+            self.charge(usage, 0).await?;
+            return Err(OrchestratorError::Cancelled);
+        }
         control.review.begin_operation(&step);
         if let Some(effect) = pending_effect(&step) {
             let description = self.runner.store.redact(&effect).await;
             control.pending_effects.push(PendingEffect { description, step: Some(step.clone()) });
-            self.commit_execution(parent.id, executor, control).await?;
+            self.commit_execution(node.id, executor, control).await?;
         }
-        let interruptible = matches!(step, crate::executor::ExecutorStep::Run { .. } | crate::executor::ExecutorStep::Check { .. } | crate::executor::ExecutorStep::GenerateImage { .. });
-        if matches!(step, crate::executor::ExecutorStep::ListModels { .. }) {
+        let interruptible = matches!(step, ExecutorStep::Run { .. } | ExecutorStep::Check { .. } | ExecutorStep::GenerateImage { .. });
+        if matches!(step, ExecutorStep::ListModels { .. }) {
             executor.set_delegation_models(self.wait(Some(stop), self.delegation_models()).await?);
         }
-        let action = executor.execute_step(step, None, Some(conversations));
+        let action = executor.execute_step(step, changes, Some(conversations));
         let result = if interruptible {
-            self.wait(Some(stop), async { Ok(action.await) }).await?
+            self.wait(Some(stop), async { Ok(action.await) }).await
         } else {
-            action.await
+            Ok(action.await)
         };
-        let (line, _) = result.map_err(|error| RoleError::new(error.to_string()))?;
+        usage.add(executor.take_usage());
+        let (event, changes) = match result {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                self.charge(usage, 0).await?;
+                self.role_event(node, executor.model(), RoleStatus::Failed,
+                    crate::util::scrub(&error.to_string()), usage).await?;
+                return Err(RoleError::new(error.to_string()).into());
+            }
+            Err(error) => { self.charge(usage, 0).await?; return Err(error); }
+        };
         self.record_operation_result(executor, control, user_seq).await?;
-        if executor.delegation().is_none() {
-            control.pending_effects.truncate(depth);
-        }
-        self.commit_execution(parent.id, executor, control).await?;
-        let mut telemetry = Telemetry::new(self.task, EventSeq::ZERO);
-        for event in telemetry.ingest_line(&line)?.events {
-            self.emit(parent.id, event.kind, event.executor_intent).await?;
-        }
         if self.memory_enabled().await {
             if let Some((text, truncated)) = executor.latest_evidence() {
                 let evidence = self.runner.store.memory_evidence_bounded(
@@ -1176,31 +1089,59 @@ impl RunContext {
                 executor.set_latest_evidence_id(evidence.id);
             }
         }
-        if let Some((kind, text)) = executor.latest_chat() {
-            self.runner.store.role_message(
-                self.task, parent.id, parent.parent_id.into_iter().collect(), kind, text, None,
-            ).await?;
+        let completion = match &event.kind {
+            EventKind::ExecutorExited { reason, .. } => Some(reason.clone()),
+            _ => None,
+        };
+        if !waiting {
+            if let Some(summary) = executor.terminal_summary() {
+                control.review.proposal = Some((summary, user_seq));
+                control.review.outcome = None;
+            }
         }
-        if let Some((tasks, integration_checks)) = executor.delegation() {
-            let tasks = tasks.to_vec();
-            for check in integration_checks {
+        if control.review.rejected.as_ref().is_some_and(|previous| previous.hard_check_failed) {
+            if let EventKind::ToolCall(call) = &event.kind {
+                if let Some(command) = &call.command {
+                    if call.exit_code == Some(0) && !control.review.verification(false).checks.contains(command) {
+                        control.review.ran_new_repair |= control.review.repair_commands.insert(command.clone());
+                    }
+                }
+            }
+        }
+        let delegation = executor.delegation().map(|(tasks, checks)| (tasks.to_vec(), checks.to_vec()));
+        let delegation_step = if let Some((_, checks)) = &delegation {
+            for check in checks {
                 if !control.review.requested.checks.contains(check) { control.review.requested.checks.push(check.clone()); }
             }
             executor.track_workspace().await?;
-            let step = executor.begin_delegation();
-            self.commit_execution(parent.id, executor, control).await?;
-            // The outer batch remains live. A genuinely independent new
-            // batch may run without discarding its parent executor.
+            Some(executor.begin_delegation())
+        } else {
+            control.pending_effects.truncate(depth);
+            None
+        };
+        // Exactly one result checkpoint. A delegate keeps its in-flight
+        // marker until the children have returned and integration is recorded.
+        self.commit_execution(node.id, executor, control).await?;
+        self.charge(usage, 1).await?;
+        self.role_event(node, executor.model(), RoleStatus::Completed, "执行步骤完成".into(), usage).await?;
+        self.emit(node.id, event.kind, event.intent).await?;
+        if let Some((kind, text)) = executor.latest_chat().filter(|_| waiting || node.id != self.root || completion.is_none()) {
+            self.runner.store.role_message(self.task, node.id, node.parent_id.into_iter().collect(), kind, text, None).await?;
+        }
+        if let Some((tasks, _)) = delegation {
             let workspace = executor.workspace();
-            let after = self.runner.store.latest_role_request(self.task, parent.id).await?;
+            let mut parent = node.clone();
+            if !waiting { parent.status = AgentStatus::Waiting; self.save_node(&parent).await?; }
+            let step = delegation_step.expect("delegation was announced");
             let result = Box::pin(self.delegate_with_chat(
-                parent, &workspace, tasks, executor, after, control,
+                &parent, &workspace, tasks, executor, user_seq, control,
             )).await?;
             executor.finish_delegation(step, result);
+            control.pending_effects.truncate(depth);
+            self.commit_execution(node.id, executor, control).await?;
+            if !waiting { parent.status = AgentStatus::Running; self.save_node(&parent).await?; }
         }
-        control.pending_effects.truncate(depth);
-        self.commit_execution(parent.id, executor, control).await?;
-        Ok(())
+        Ok((completion, changes))
     }
     async fn delegate(
         self: &Arc<Self>,
