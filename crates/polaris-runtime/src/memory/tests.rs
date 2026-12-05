@@ -1804,3 +1804,34 @@ impl polaris_plugin_sdk::embedding::EmbeddingProvider for FixtureEmbedding {
         Ok(polaris_plugin_sdk::embedding::EmbeddingBatch { vectors: request.texts.iter().map(|_| vec![1.0, 0.0]).collect(), tokens: 0 })
     }
 }
+
+#[tokio::test]
+async fn unchanged_execution_round_reuses_recall_and_revocation_invalidates_it() {
+    let (tmp, service, task) = setup().await;
+    service.store.begin_task_round(task, None).await.unwrap();
+    let evidence = service.store.memory_evidence(task, "tool_observation", "fixture").await.unwrap();
+    let memory = service.store.memory_commit(record(tmp.path().to_str().unwrap(), evidence.id), 0, "user", "fixture").await.unwrap().after;
+    let capture = Arc::new(Capture(Mutex::new(vec![])));
+    let agent = AgentId::new();
+    let client = service.client(capture.clone(), task, AgentRole::Executor, agent);
+    let mut input = request();
+    input.prompt_cache_key = Some("round-reuse".into());
+    client.complete(input.clone()).await.unwrap();
+    input.messages.push(Message { role: Role::User, images: vec![], content: "tool result".into() });
+    client.complete(input.clone()).await.unwrap();
+    let count = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_usages")
+        .fetch_one(&service.store.pool).await.unwrap() };
+    assert_eq!(count().await, 1);
+    let mut revoked = memory.clone();
+    revoked.status = "deleted".into();
+    service.store.memory_commit(revoked, memory.version, "user", "revocation").await.unwrap();
+    client.complete(input).await.unwrap();
+    assert_eq!(count().await, 2);
+    let requests = capture.0.lock().unwrap();
+    let first = serde_json::to_string(&requests[0].response_input()).unwrap();
+    let second = serde_json::to_string(&requests[1].response_input()).unwrap();
+    let third = serde_json::to_string(&requests[2].response_input()).unwrap();
+    assert!(first.contains(&memory.id));
+    assert!(second.contains(&memory.id));
+    assert!(!third.contains(&memory.id));
+}

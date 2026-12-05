@@ -7,15 +7,19 @@ pub use polaris_plugin_sdk::llm::*;
 /// Timeline of messages added by a request wrapper between execution steps.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PromptHistory {
-    context_items: Vec<serde_json::Value>,
+    context_hash: String,
     base_hashes: Vec<String>,
     entries: Vec<(usize, Message)>,
 }
 
 impl PromptHistory {
     pub(crate) fn needs_reset(&self, request: &LlmRequest) -> bool {
-        self.context_items != request.context_items
+        self.context_hash != Self::context_hash(request)
             || !Self::hashes(request).starts_with(&self.base_hashes)
+    }
+
+    fn context_hash(request: &LlmRequest) -> String {
+        crate::util::hash(&serde_json::to_string(&request.context_items).expect("serialize context items"))
     }
 
     fn hashes(request: &LlmRequest) -> Vec<String> {
@@ -40,9 +44,7 @@ impl PromptHistory {
     }
 
     pub(crate) fn apply(&mut self, request: &mut LlmRequest) {
-        if self.context_items != request.context_items {
-            self.context_items.clone_from(&request.context_items);
-        }
+        self.context_hash = Self::context_hash(request);
         self.base_hashes = Self::hashes(request);
         if self.entries.is_empty() {
             return;
