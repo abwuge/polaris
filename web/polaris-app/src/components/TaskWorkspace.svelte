@@ -354,6 +354,7 @@
 
       {#if session.settings?.memory.enabled && session.taskMemory !== null}
         <TaskMemoryToggle
+          compact
           enabled={session.taskMemory}
           disabled={!session.connected}
           ontoggle={(enabled) => session.setTaskMemory(session.selected!, enabled)}

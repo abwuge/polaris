@@ -3,8 +3,18 @@
   import type { ReasoningEffort } from "../lib/protocol/generated";
 
   let {
-    button = $bindable(), buttonClass, label, modelName, listId, expanded,
-    disabled = false, levels = [], effort, onEffortChange, onclick, children,
+    button = $bindable(),
+    buttonClass,
+    label,
+    modelName,
+    listId,
+    expanded,
+    disabled = false,
+    levels = [],
+    effort,
+    onEffortChange,
+    onclick,
+    children,
   }: {
     button?: HTMLButtonElement;
     buttonClass: string;
@@ -22,9 +32,16 @@
 
   const id = $props.id();
   const labels: Record<ReasoningEffort, string> = {
-    none: "关闭", minimal: "极低", low: "低", medium: "中",
-    high: "高", xhigh: "超高", max: "最大", ultra: "极限",
+    none: "关闭",
+    minimal: "极低",
+    low: "低",
+    medium: "中",
+    high: "高",
+    xhigh: "超高",
+    max: "最大",
+    ultra: "极限",
   };
+
   const adjustable = $derived(!disabled && levels.length > 0);
   const index = $derived(effort === undefined ? 0 : levels.indexOf(effort) + 1);
   const levelLabel = $derived(index ? labels[levels[index - 1]] : "默认");
@@ -36,10 +53,18 @@
   let hovered = $state(false);
   let focused = $state(false);
   let dragging = $state(false);
-  let press: { id: number; x: number; y: number; touch: boolean; moved: boolean } | undefined;
+  let dragPct = $state<number | null>(null);
+  let press:
+    | { id: number; x: number; y: number; touch: boolean; moved: boolean }
+    | undefined;
   let hold: ReturnType<typeof setTimeout> | undefined;
   let suppressClick = false;
   const visible = $derived(adjustable && (hovered || focused || dragging));
+
+  const snappedPct = $derived(
+    levels.length > 0 ? Math.round((index / levels.length) * 100) : 0,
+  );
+  const fillPct = $derived(dragging && dragPct !== null ? dragPct : snappedPct);
 
   $effect(() => {
     if (!adjustable) cancelPress();
@@ -50,13 +75,20 @@
     clearTimeout(hold);
     press = undefined;
     dragging = false;
+    dragPct = null;
   }
 
   function pointerDown(event: ButtonPointerEvent): void {
     if (!adjustable || !event.isPrimary || event.button !== 0) return;
     suppressClick = false;
     const touch = event.pointerType === "touch";
-    press = { id: event.pointerId, x: event.clientX, y: event.clientY, touch, moved: false };
+    press = {
+      id: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      touch,
+      moved: false,
+    };
     event.currentTarget.setPointerCapture(event.pointerId);
     hold = setTimeout(() => {
       dragging = true;
@@ -67,7 +99,9 @@
   function updateFromPointer(x: number): void {
     if (!range) return;
     const bounds = range.getBoundingClientRect();
+    if (!bounds.width) return;
     const fraction = Math.max(0, Math.min(1, (x - bounds.left) / bounds.width));
+    dragPct = Math.round(fraction * 100);
     onEffortChange?.(levels[Math.round(fraction * levels.length) - 1]);
   }
 
@@ -92,12 +126,24 @@
 
   function pointerUp(event: ButtonPointerEvent): void {
     if (press?.id !== event.pointerId) return;
-    if (dragging && (press.moved || Math.abs(event.clientX - press.x) >= 6)) updateFromPointer(event.clientX);
+    if (dragging && (press.moved || Math.abs(event.clientX - press.x) >= 6)) {
+      updateFromPointer(event.clientX);
+    }
     const bounds = event.currentTarget.getBoundingClientRect();
-    if (event.clientX < bounds.left || event.clientX > bounds.right ||
-        event.clientY < bounds.top || event.clientY > bounds.bottom) suppressClick = true;
-    hovered = event.pointerType === "mouse" && event.clientX >= bounds.left && event.clientX <= bounds.right &&
-      event.clientY >= bounds.top && event.clientY <= bounds.bottom;
+    if (
+      event.clientX < bounds.left ||
+      event.clientX > bounds.right ||
+      event.clientY < bounds.top ||
+      event.clientY > bounds.bottom
+    ) {
+      suppressClick = true;
+    }
+    hovered =
+      event.pointerType === "mouse" &&
+      event.clientX >= bounds.left &&
+      event.clientX <= bounds.right &&
+      event.clientY >= bounds.top &&
+      event.clientY <= bounds.bottom;
     cancelPress();
   }
 
@@ -126,27 +172,94 @@
   }
 </script>
 
-<svelte:window onkeydown={(event) => { if (event.key === "Escape") hovered = false; }} />
-<div class="effort-control">
-  <button class={buttonClass} class:adjustable type="button" bind:this={button} {disabled}
-    aria-label={label} aria-expanded={expanded} aria-controls={listId}
+<svelte:window
+  onkeydown={(event) => {
+    if (event.key === "Escape") hovered = false;
+  }}
+/>
+
+<div
+  class="effort-control"
+  class:is-dragging={dragging}
+  class:is-focused={focused}
+>
+  {#if adjustable}
+    <div class="effort-float" aria-hidden="true">
+      <span class="float-label">思考强度</span>
+      <strong class="float-level">{levelLabel}</strong>
+    </div>
+  {/if}
+
+  <button
+    class={buttonClass}
+    class:adjustable
+    class:dragging
+    class:has-effort={adjustable && index > 0}
+    style:--effort-pct={`${fillPct}%`}
+    type="button"
+    bind:this={button}
+    {disabled}
+    aria-label={label}
+    aria-expanded={expanded}
+    aria-controls={listId}
     aria-describedby={adjustable ? id : undefined}
     aria-keyshortcuts={adjustable ? "Shift+ArrowDown" : undefined}
-    title={adjustable ? hint : undefined} onclick={click} onkeydown={enterKeyboardMode}
-    onpointerenter={(event) => { hovered = event.pointerType === "mouse"; }}
-    onpointerleave={() => { hovered = false; }}
-    onpointerdown={pointerDown} onpointermove={pointerMove} onpointerup={pointerUp}
-    onlostpointercapture={cancelPress} onpointercancel={cancelPress}
-    oncontextmenu={(event) => { if (adjustable && press?.touch) event.preventDefault(); }}>
-    {@render children()}
+    onclick={click}
+    onkeydown={enterKeyboardMode}
+    onpointerenter={(event) => {
+      hovered = event.pointerType === "mouse";
+    }}
+    onpointerleave={() => {
+      hovered = false;
+    }}
+    onpointerdown={pointerDown}
+    onpointermove={pointerMove}
+    onpointerup={pointerUp}
+    onlostpointercapture={cancelPress}
+    onpointercancel={cancelPress}
+    oncontextmenu={(event) => {
+      if (adjustable && press?.touch) event.preventDefault();
+    }}
+  >
+    {#if adjustable}
+      <span class="effort-fill" aria-hidden="true"></span>
+      <span class="effort-notches" aria-hidden="true">
+        {#each Array(levels.length + 1) as _, dotIdx (dotIdx)}
+          <span class="effort-notch" class:filled={dotIdx <= index}></span>
+        {/each}
+      </span>
+    {/if}
+    <span class="effort-inner">
+      {@render children()}
+      {#if adjustable && (index > 0 || dragging)}
+        <span class="effort-pill-tag">{levelLabel}</span>
+      {/if}
+    </span>
   </button>
+
   {#if adjustable}
     <span {id} hidden>{hint}</span>
-    <input class:visible type="range" tabindex="-1" min="0" max={levels.length} step="1" value={index}
-      aria-label={modelName ? `思考强度 · ${modelName}` : "思考强度"} aria-valuetext={levelLabel}
-      bind:this={range} onfocus={() => { focused = true; }} onblur={() => { focused = false; }}
+    <input
+      class:visible
+      type="range"
+      tabindex="-1"
+      min="0"
+      max={levels.length}
+      step="1"
+      value={index}
+      aria-label={modelName ? `思考强度 · ${modelName}` : "思考强度"}
+      aria-valuetext={levelLabel}
+      bind:this={range}
+      onfocus={() => {
+        focused = true;
+      }}
+      onblur={() => {
+        focused = false;
+      }}
       onkeydown={escapeRange}
-      oninput={(event) => onEffortChange?.(levels[event.currentTarget.valueAsNumber - 1])} />
+      oninput={(event) =>
+        onEffortChange?.(levels[event.currentTarget.valueAsNumber - 1])}
+    />
   {/if}
 </div>
 
@@ -157,59 +270,170 @@
   }
 
   .adjustable {
+    position: relative;
+    overflow: hidden;
     display: flex;
     touch-action: pan-y;
     -webkit-touch-callout: none;
     user-select: none;
+    transition:
+      border-color 0.16s ease,
+      box-shadow 0.16s ease,
+      transform 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+      background 0.14s ease;
   }
 
   .adjustable:active:not(:disabled) {
     transform: none;
   }
 
+  .adjustable.dragging {
+    cursor: ew-resize;
+    border-color: var(--link-color) !important;
+    box-shadow: 0 0 0 3px var(--link-soft);
+    transform: scale(1.02);
+  }
+
+  .effort-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: var(--effort-pct, 0%);
+    background: linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--link-color) 18%, transparent),
+      color-mix(in srgb, var(--link-color) 42%, transparent)
+    );
+    border-right: 1.5px solid color-mix(in srgb, var(--link-color) 70%, transparent);
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      width 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.16s ease;
+  }
+
+  .adjustable.has-effort .effort-fill {
+    opacity: 0.35;
+  }
+
+  .adjustable:hover .effort-fill,
+  .effort-control.is-focused .effort-fill {
+    opacity: 0.6;
+  }
+
+  .adjustable.dragging .effort-fill {
+    opacity: 1;
+    transition:
+      width 0.05s linear,
+      opacity 0.1s ease;
+  }
+
+  .effort-notches {
+    position: absolute;
+    inset: auto 10px 3px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.16s ease;
+  }
+
+  .adjustable.dragging .effort-notches,
+  .effort-control.is-focused .effort-notches {
+    opacity: 0.7;
+  }
+
+  .effort-notch {
+    width: 3px;
+    height: 3px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    transition: background 0.12s ease, transform 0.12s ease;
+  }
+
+  .effort-notch.filled {
+    background: var(--link-color);
+    transform: scale(1.15);
+  }
+
+  .effort-inner {
+    position: relative;
+    z-index: 1;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    width: 100%;
+    pointer-events: none;
+  }
+
+  .effort-pill-tag {
+    margin-left: auto;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 0 5px;
+    border-radius: var(--radius-pill);
+    background: var(--link-soft);
+    color: var(--link-color);
+    line-height: 1.5;
+    flex-shrink: 0;
+  }
+
+  /* Live floating indicator bubble shown while dragging or keyboard adjusting */
+  .effort-float {
+    position: absolute;
+    bottom: calc(100% + 7px);
+    left: 50%;
+    transform: translateX(-50%) translateY(5px) scale(0.94);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 30;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface);
+    border: 1px solid var(--link-color);
+    box-shadow: var(--shadow-md);
+    font-size: 11.5px;
+    white-space: nowrap;
+    transition:
+      opacity 0.14s ease,
+      transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .effort-control.is-dragging .effort-float,
+  .effort-control.is-focused .effort-float {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0) scale(1);
+  }
+
+  .float-label {
+    color: var(--text-muted);
+  }
+
+  .float-level {
+    color: var(--link-color);
+    font-weight: 650;
+  }
+
+  /* Keep native accessible range input strictly inside the button bounds */
   input[type="range"] {
     appearance: none;
     position: absolute;
-    inset-inline: 8px;
-    bottom: 1px;
-    width: calc(100% - 16px);
-    height: 7px;
+    inset: 0;
+    width: 100%;
+    height: 100%;
     margin: 0;
-    background: transparent;
-    color: var(--text-primary);
+    padding: 0;
+    border: 0;
+    opacity: 0;
     visibility: hidden;
-    /* The button distinguishes a short click from a drag. */
     pointer-events: none;
   }
 
   input.visible {
     visibility: visible;
-  }
-
-  input::-webkit-slider-runnable-track {
-    height: 2px;
-    background: var(--border-strong);
-  }
-
-  input::-moz-range-track {
-    height: 2px;
-    background: var(--border-strong);
-  }
-
-  input::-webkit-slider-thumb {
-    appearance: none;
-    width: 6px;
-    height: 6px;
-    margin-top: -2px;
-    border-radius: 50%;
-    background: currentColor;
-  }
-
-  input::-moz-range-thumb {
-    width: 6px;
-    height: 6px;
-    border: 0;
-    border-radius: 50%;
-    background: currentColor;
   }
 </style>
