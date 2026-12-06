@@ -3,15 +3,13 @@
   import { conversationEvent, conversationFromHash, conversationId, conversationUrl, copyConversationUrl } from "./lib/conversation-link";
   import polarisIcon from "../../../assets/branding/polaris-icon.svg";
   import {
-    ListTodo,
+    MessageSquare,
+    CheckSquare,
     BrainCircuit,
     Settings,
     Plus,
     X,
     Search,
-    Sun,
-    Moon,
-    Monitor,
     Menu,
     AlertCircle,
     CheckCircle2,
@@ -23,7 +21,7 @@
   } from "@lucide/svelte";
   import { type SettingsTab, Session } from "./lib/session.svelte";
   import type { TaskRow } from "./lib/protocol/generated";
-  import { Theme, type ThemeMode } from "./lib/theme.svelte";
+  import { Theme } from "./lib/theme.svelte";
   import { taskStatusLabel } from "./lib/i18n";
   import ProjectTodos from "./components/ProjectTodos.svelte";
   import TaskView from "./components/TaskView.svelte";
@@ -112,6 +110,15 @@
   const runningCount = $derived(
     session.tasks.filter((t) => t.status === "running").length,
   );
+
+  const memoryNeedsAttention = $derived(
+    Boolean(
+      session.memory?.records.some((r) => r.status === "conflict") ||
+        session.memory?.jobs.some((j) => j.status === "failed"),
+    ),
+  );
+
+  const todosFocused = $derived(session.view === "todos");
 
   const filteredTasks = $derived(
     taskQuery.trim()
@@ -246,26 +253,10 @@
     mobileNavOpen = false;
   }
 
-  function openSettings(
-    tab?: SettingsTab,
-  ): void {
+  function openSettings(tab?: SettingsTab): void {
     session.openSettings(tab);
     mobileNavOpen = false;
   }
-
-  function cycleTheme(): void {
-    const order: ThemeMode[] = ["system", "dark", "light"];
-    const next = order[(order.indexOf(theme.mode) + 1) % order.length];
-    theme.setMode(next);
-  }
-
-  const themeTitle = $derived(
-    theme.mode === "system"
-      ? "外观：跟随系统（点击切换）"
-      : theme.mode === "dark"
-        ? "外观：深色模式（点击切换）"
-        : "外观：浅色模式（点击切换）",
-  );
 </script>
 
 <svelte:head><title>Polaris</title></svelte:head>
@@ -288,22 +279,20 @@
           </span>
           <span class="brand-name">Polaris</span>
         </button>
-        <div class="row-gap">
-          <button
-            class="icon-btn"
-            onclick={cycleTheme}
-            title={themeTitle}
-            aria-label={themeTitle}
-          >
-            {#if theme.mode === "dark"}
-              <Moon size={15} />
-            {:else if theme.mode === "light"}
-              <Sun size={15} />
-            {:else}
-              <Monitor size={15} />
-            {/if}
-          </button>
-        </div>
+        <button
+          type="button"
+          class="brand-memory-btn"
+          class:active={session.view === "memory"}
+          onclick={openMemory}
+          title="记忆库"
+          aria-label="记忆"
+        >
+          <BrainCircuit size={14} />
+          <span>记忆</span>
+          {#if memoryNeedsAttention}
+            <span class="nav-alert-dot" aria-hidden="true"></span>
+          {/if}
+        </button>
       </div>
 
       <button class="new-task-cta" onclick={openNewTask}>
@@ -314,31 +303,43 @@
         <span class="kbd">⌘N</span>
       </button>
 
-      <nav class="nav-tabs" aria-label="主导航">
+      <nav class="nav-tabs adaptive-nav" aria-label="主导航">
         <button
+          type="button"
           class:active={session.view === "tasks"}
+          class:expanded={!todosFocused}
+          class:compact={todosFocused}
+          aria-label="任务"
+          title="任务"
           onclick={() => {
             session.view = "tasks";
             mobileNavOpen = false;
           }}
         >
-          <ListTodo size={14} />
-          <span>任务</span>
+          <MessageSquare size={14} />
+          {#if !todosFocused}
+            <span class="nav-label">任务</span>
+          {/if}
           {#if runningCount > 0}
             <span class="nav-badge">{runningCount}</span>
           {/if}
         </button>
-        <button class:active={session.view === "todos"} onclick={() => { session.view = "todos"; mobileNavOpen = false; }}>待办</button>
-        <button class:active={session.view === "memory"} onclick={openMemory}>
-          <BrainCircuit size={14} />
-          <span>记忆</span>
-        </button>
         <button
-          class:active={session.view === "settings"}
-          onclick={() => openSettings()}
+          type="button"
+          class:active={todosFocused}
+          class:expanded={todosFocused}
+          class:compact={!todosFocused}
+          aria-label="待办"
+          title="待办"
+          onclick={() => {
+            session.view = "todos";
+            mobileNavOpen = false;
+          }}
         >
-          <Settings size={14} />
-          <span>设置</span>
+          <CheckSquare size={14} />
+          {#if todosFocused}
+            <span class="nav-label">待办</span>
+          {/if}
         </button>
       </nav>
     </div>
@@ -424,6 +425,16 @@
         <span class="connection-chip-state">
           <ChevronRight size={14} />
         </span>
+      </button>
+      <button
+        type="button"
+        class="footer-settings-btn"
+        class:active={session.view === "settings"}
+        onclick={() => openSettings()}
+        title="设置"
+        aria-label="设置"
+      >
+        <Settings size={15} />
       </button>
     </div>
   </aside>
