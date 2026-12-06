@@ -41,7 +41,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 740 
       await details.click();
       await expect(details).toHaveAttribute('aria-pressed', 'true');
       const toolbar = page.locator('.ws-header-actions');
-      await expect(toolbar.getByRole('button')).toHaveCount(5);
+      await expect(toolbar.getByRole('button')).toHaveCount(4);
       for (const control of await toolbar.getByRole('button').all()) await expectUnobstructed(control, { scroll: false });
       await expectNoHorizontalOverflow(page);
     });

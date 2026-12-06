@@ -23,7 +23,7 @@ test('task title replaces the fallback without changing the selected conversatio
   await expect(row).toContainText(runningTask);
   await row.click();
   await expect(page.getByRole('heading', { name: runningTask })).toBeVisible();
-  const conversation = page.locator('[aria-label="全体成员群聊"]');
+  const conversation = page.locator('[aria-label="助理"]');
   await expect(conversation.locator('article.msg').filter({ hasText: runningTask })).toBeVisible();
   await expect.poll(() => Boolean(subscription)).toBe(true);
 
