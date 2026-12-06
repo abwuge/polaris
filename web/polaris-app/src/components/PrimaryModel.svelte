@@ -28,9 +28,12 @@
     const providerId = connection.profile.id;
     busy = true;
     const ok = await session.perform(
-      () => session.request({
-        type: "set_primary_model", provider_id: providerId, model: model.trim(),
-      }),
+      () =>
+        session.request({
+          type: "set_primary_model",
+          provider_id: providerId,
+          model: model.trim(),
+        }),
       "主模型已保存",
     );
     if (ok) onSaved(providerId);
@@ -41,26 +44,53 @@
 <section class="surface-card settings-card">
   <h2>主模型</h2>
 
-  <div class="field-grid">
-    {#if connections.length > 1}
+  {#if connections.length > 1}
+    <div class="field-grid">
       <div class="field">
-        <label for="primary-connection">连接</label>
+        <label class="field-label" for="primary-connection">连接</label>
         <select
           id="primary-connection"
           value={connection?.profile.id ?? ""}
-          onchange={(event) => { selectedId = event.currentTarget.value; }}
+          onchange={(event) => {
+            selectedId = event.currentTarget.value;
+          }}
         >
           {#each connections as provider (provider.profile.id)}
             <option value={provider.profile.id}>{provider.profile.name}</option>
           {/each}
         </select>
       </div>
-    {/if}
-    {#if models.length || loading}
-      <div class="field">
-        <label for="primary-model">模型</label>
-        <select id="primary-model" aria-label="主模型" bind:value={model}
-          disabled={loading || busy}>
+      {#if models.length || loading}
+        <div class="field">
+          <label class="field-label" for="primary-model">模型</label>
+          <select
+            id="primary-model"
+            aria-label="主模型"
+            bind:value={model}
+            disabled={loading || busy}
+          >
+            {#if !model}<option value="" disabled>选择模型</option>{/if}
+            {#if loading}<option value={model}>正在读取模型…</option>{/if}
+            {#if !loading && model && !models.some((candidate) => candidate.id === model)}
+              <option value={model}>{model}</option>
+            {/if}
+            {#each models as candidate (candidate.id)}
+              <option value={candidate.id}>{candidate.name}</option>
+            {/each}
+          </select>
+        </div>
+      {/if}
+    </div>
+  {:else if models.length || loading}
+    <div class="field">
+      <label class="field-label" for="primary-model">模型</label>
+      <div class="single-model-row">
+        <select
+          id="primary-model"
+          aria-label="主模型"
+          bind:value={model}
+          disabled={loading || busy}
+        >
           {#if !model}<option value="" disabled>选择模型</option>{/if}
           {#if loading}<option value={model}>正在读取模型…</option>{/if}
           {#if !loading && model && !models.some((candidate) => candidate.id === model)}
@@ -70,15 +100,24 @@
             <option value={candidate.id}>{candidate.name}</option>
           {/each}
         </select>
+        <button
+          type="button"
+          class="primary apply-btn"
+          onclick={() => save()}
+          disabled={!connection?.ready || !model.trim() || busy || loading}
+        >
+          <Check size={14} /> 设为主模型
+        </button>
       </div>
-    {/if}
-  </div>
+    </div>
+  {/if}
+
   {#if connection?.account == null && !loading}
     <details class="disclosure" open={!models.length}>
       <summary>手动填写模型 <ChevronDown size={14} /></summary>
       <div class="field disclosure-body">
-        <label for="primary-model-name">模型名称</label>
-        <input id="primary-model-name" bind:value={model} />
+        <label class="field-label" for="primary-model-name">模型名称</label>
+        <input id="primary-model-name" class="mono-input" bind:value={model} />
       </div>
     </details>
   {/if}
@@ -87,9 +126,15 @@
     <div class="row-between">
       <p class="field-hint">{failed ? "模型列表读取失败" : "没有可用模型"}</p>
       {#if failed}
-        <button type="button" class="sm" onclick={() => {
-          if (connection) void session.refreshModelCatalog(connection);
-        }}>重试</button>
+        <button
+          type="button"
+          class="sm"
+          onclick={() => {
+            if (connection) void session.refreshModelCatalog(connection);
+          }}
+        >
+          重试
+        </button>
       {/if}
     </div>
   {/if}
@@ -104,17 +149,50 @@
     </details>
   {/if}
 
-  <div class="row-gap">
-    <button type="button" class="primary" onclick={() => save()} disabled={!connection?.ready || !model.trim() || busy || loading}>
-      <Check size={14} /> 设为主模型
-    </button>
-  </div>
+  {#if connections.length > 1 || (!models.length && !loading)}
+    <div class="row-gap">
+      <button
+        type="button"
+        class="primary"
+        onclick={() => save()}
+        disabled={!connection?.ready || !model.trim() || busy || loading}
+      >
+        <Check size={14} /> 设为主模型
+      </button>
+    </div>
+  {/if}
 </section>
 
 <style>
   .settings-card {
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 14px;
+  }
+
+  .single-model-row {
+    display: flex;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .single-model-row select {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .apply-btn {
+    flex-shrink: 0;
+  }
+
+  .mono-input {
+    font-family: var(--font-mono);
+    font-size: 12.5px !important;
+  }
+
+  @media (max-width: 520px) {
+    .single-model-row {
+      flex-direction: column;
+    }
   }
 </style>

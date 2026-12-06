@@ -24,7 +24,7 @@
     Lock,
     List,
     Network,
-    ArrowLeft,
+    ChevronLeft,
   } from "@lucide/svelte";
   import type {
     AppSettings,
@@ -312,7 +312,7 @@
       <div class="row-gap">
         {#if onBack}
           <button type="button" onclick={onBack}>
-            <ArrowLeft size={14} />
+            <ChevronLeft size={14} />
             返回
           </button>
         {/if}
@@ -329,12 +329,6 @@
   <div class="memory-studio">
     <header class="mem-header">
       <div class="mem-header-left">
-        {#if onBack}
-          <button type="button" class="sm ghost back-btn" onclick={onBack} aria-label="返回">
-            <ArrowLeft size={15} />
-            <span>返回</span>
-          </button>
-        {/if}
         <h1>记忆库</h1>
         <div class="mem-badges">
           <span class="pill">
@@ -397,6 +391,19 @@
           <Plus size={13} />
           <span>新增记忆</span>
         </button>
+        {#if onBack}
+          <button
+            type="button"
+            class="esc-close-btn"
+            aria-label="返回"
+            title="关闭记忆库 (Esc)"
+            onclick={onBack}
+          >
+            <X size={13} />
+            <span>关闭</span>
+            <span class="esc-kbd">ESC</span>
+          </button>
+        {/if}
       </div>
     </header>
 
@@ -457,6 +464,13 @@
     {#if tab === "library"}
       <div class="library-shell" class:has-draft={draft !== null}>
         <aside class="scope-rail" aria-label="工作区范围">
+          {#if onBack}
+            <button type="button" class="rail-back-btn" onclick={onBack}>
+              <ChevronLeft size={14} />
+              <span>返回任务</span>
+              <span class="esc-kbd">Esc</span>
+            </button>
+          {/if}
           <div class="scope-rail-title">按范围浏览</div>
           <div class="scope-list">
             {#each scopeBuckets as bucket (bucket.scope)}
@@ -1441,6 +1455,59 @@
     letter-spacing: 0.04em;
     text-transform: uppercase;
     padding: 2px 8px;
+  }
+
+  .rail-back-btn {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 5px;
+    padding: 6px 8px;
+    margin-bottom: 6px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .rail-back-btn:hover:not(:disabled) {
+    background: var(--bg-surface);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .esc-close-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+  }
+
+  .esc-close-btn:hover:not(:disabled) {
+    background: var(--bg-surface-2);
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+
+  .esc-kbd {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    line-height: 1.3;
+  }
+
+  .esc-close-btn .esc-kbd {
+    margin-left: 2px;
   }
 
   .scope-list {

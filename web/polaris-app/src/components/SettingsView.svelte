@@ -15,7 +15,8 @@
     Sun,
     Moon,
     RotateCcw,
-    ArrowLeft,
+    ChevronLeft,
+    X,
   } from "@lucide/svelte";
   import type { Session, SettingsTab } from "../lib/session.svelte";
   import type { AppSettings } from "../lib/protocol/generated";
@@ -167,6 +168,10 @@
     { id: "connection", label: "连接与外观" },
   ];
 
+  const activeNavLabel = $derived(
+    navItems.find((item) => item.id === effectiveTab)?.label ?? "设置",
+  );
+
   const themeOptions: Array<{ mode: ThemeMode; title: string }> = [
     { mode: "system", title: "跟随系统" },
     { mode: "dark", title: "深色" },
@@ -175,44 +180,60 @@
 </script>
 
 <div class="settings-studio">
-  <header class="settings-header">
-    {#if onBack}
-      <button type="button" class="sm ghost" onclick={onBack} aria-label="返回">
-        <ArrowLeft size={15} />
-        <span>返回</span>
-      </button>
-    {/if}
-    <h1>设置</h1>
-  </header>
-
   <div class="settings-body">
-    <nav class="settings-rail" aria-label="设置分类">
-      {#each navItems as nav}
-        <button
-          type="button"
-          class="settings-nav-btn"
-          class:active={effectiveTab === nav.id}
-          onclick={() => setTab(nav.id)}
-        >
-          {#if nav.id === "models"}
-            <Sparkles size={15} />
-          {:else if nav.id === "execution"}
-            <Cpu size={15} />
-          {:else if nav.id === "memory"}
-            <BrainCircuit size={15} />
-          {:else if nav.id === "plugins"}
-            <Puzzle size={15} />
-          {:else}
-            <Plug size={15} />
-          {/if}
-          <span>{nav.label}</span>
+    <aside class="settings-sidebar">
+      {#if onBack}
+        <button type="button" class="rail-back-btn" onclick={onBack}>
+          <ChevronLeft size={14} />
+          <span>返回任务</span>
+          <span class="esc-kbd">Esc</span>
         </button>
-      {/each}
-    </nav>
+      {/if}
+      <div class="rail-heading">设置</div>
+      <nav class="settings-rail" aria-label="设置分类">
+        {#each navItems as nav}
+          <button
+            type="button"
+            class="settings-nav-btn"
+            class:active={effectiveTab === nav.id}
+            onclick={() => setTab(nav.id)}
+          >
+            {#if nav.id === "models"}
+              <Sparkles size={15} />
+            {:else if nav.id === "execution"}
+              <Cpu size={15} />
+            {:else if nav.id === "memory"}
+              <BrainCircuit size={15} />
+            {:else if nav.id === "plugins"}
+              <Puzzle size={15} />
+            {:else}
+              <Plug size={15} />
+            {/if}
+            <span>{nav.label}</span>
+          </button>
+        {/each}
+      </nav>
+    </aside>
 
     <div class="settings-pane">
       <div class="settings-scroll">
         <div class="settings-stack">
+          <div class="pane-head">
+            <h1>{activeNavLabel}</h1>
+            {#if onBack}
+              <button
+                type="button"
+                class="esc-close-btn"
+                aria-label="返回"
+                title="关闭设置 (Esc)"
+                onclick={onBack}
+              >
+                <X size={13} />
+                <span>关闭</span>
+                <span class="esc-kbd">ESC</span>
+              </button>
+            {/if}
+          </div>
           {#if effectiveTab === "plugins"}
             <PluginSettings {session} />
           {:else if effectiveTab === "connection"}
@@ -524,38 +545,103 @@
     overflow: hidden;
   }
 
-  .settings-header {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-height: 54px;
-    padding: 10px 20px;
-    border-bottom: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    flex-shrink: 0;
-  }
-
-  .settings-header h1 {
-    font-size: 16px;
-    font-weight: 640;
-  }
-
   .settings-body {
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: 196px minmax(0, 1fr);
+    grid-template-columns: 204px minmax(0, 1fr);
     overflow: hidden;
   }
 
-  .settings-rail {
+  .settings-sidebar {
     padding: 12px 10px;
     border-right: 1px solid var(--border-subtle);
     background: var(--bg-rail);
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
     overflow-y: auto;
+  }
+
+  .rail-back-btn {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 6px;
+    padding: 7px 10px;
+    margin-bottom: 8px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+
+  .rail-back-btn:hover:not(:disabled) {
+    background: var(--bg-surface);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .rail-heading {
+    padding: 2px 10px 4px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    text-transform: uppercase;
+  }
+
+  .settings-rail {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .esc-kbd {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    line-height: 1.3;
+  }
+
+  .pane-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-bottom: 2px;
+  }
+
+  .pane-head h1 {
+    font-size: 18px;
+    font-weight: 650;
+  }
+
+  .esc-close-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+  }
+
+  .esc-close-btn:hover:not(:disabled) {
+    background: var(--bg-surface-2);
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+
+  .esc-close-btn .esc-kbd {
+    margin-left: 2px;
   }
 
   .settings-nav-btn {
@@ -591,11 +677,13 @@
   .settings-scroll {
     flex: 1;
     overflow-y: auto;
-    padding: 20px 26px 36px;
+    padding: 22px 28px 36px;
   }
 
   .settings-stack {
-    max-width: 740px;
+    width: 100%;
+    max-width: 920px;
+    margin: 0 auto;
     display: flex;
     flex-direction: column;
     gap: 16px;
@@ -838,12 +926,19 @@
     .settings-body {
       grid-template-columns: 1fr;
     }
-    .settings-rail {
-      flex-direction: row;
-      overflow-x: auto;
+    .settings-sidebar {
       border-right: 0;
       border-bottom: 1px solid var(--border-subtle);
       padding: 8px 12px;
+      gap: 6px;
+    }
+    .rail-back-btn,
+    .rail-heading {
+      display: none;
+    }
+    .settings-rail {
+      flex-direction: row;
+      overflow-x: auto;
     }
     .settings-scroll {
       padding: 16px 14px 28px;

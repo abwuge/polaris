@@ -219,6 +219,15 @@
       if (e.key === "Escape" && taskMenu) {
         e.preventDefault();
         closeTaskMenu(true);
+        return;
+      }
+      if (e.key === "Escape" && isFullStage && !e.defaultPrevented) {
+        if (document.querySelector("dialog[open]")) return;
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        e.preventDefault();
+        closeFullStage();
+        return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n" && !e.shiftKey) {
         const tag = (e.target as HTMLElement | null)?.tagName;
