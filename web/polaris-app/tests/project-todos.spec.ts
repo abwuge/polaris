@@ -10,11 +10,18 @@ test('project backlog registers without starting a task and opens the source mes
     kind: 'message', content: 'Original follow-up request', private: false,
     reply_to: null, quote: null, images: [], deliveries: [],
   };
-  const todos: ProjectTodo[] = [{
-    id: '00000000-0000-4000-8000-000000000002', workspace: '/workspace/layout',
-    title: 'Assistant follow-up', description: 'Check next time', closed: false,
-    source: { task_id: source.task_id, message_id: source.id },
-  }];
+  const todos: ProjectTodo[] = [
+    {
+      id: '00000000-0000-4000-8000-000000000002', workspace: '/workspace/layout',
+      title: 'Assistant follow-up', description: 'Check next time', closed: false,
+      source: { task_id: source.task_id, message_id: source.id },
+    },
+    {
+      id: '00000000-0000-4000-8000-000000000003', workspace: '/workspace/layout',
+      title: 'Finished backlog item', description: 'Already done', closed: true,
+      source: null,
+    },
+  ];
   await openFixtureApp(page, { command(command) {
     seen.push(command);
     if (command.type === 'list_project_todos') return { type: 'project_todos', todos };
@@ -29,7 +36,19 @@ test('project backlog registers without starting a task and opens the source mes
       progress: { steps: 1, tokens_used: 0, wall_clock_secs: 1, pct_used: 0, recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 } },
     };
   } });
-  await page.getByRole('button', { name: '待办', exact: true }).click();
+  const nav = page.getByRole('navigation', { name: '主导航' });
+  await expect(nav.getByRole('button', { name: '任务', exact: true })).toHaveClass(/\bexpanded\b/);
+  await expect(nav.getByRole('button', { name: '待办', exact: true })).toHaveClass(/\bcompact\b/);
+  await nav.getByRole('button', { name: '待办', exact: true }).click();
+  await expect(nav.getByRole('button', { name: '待办', exact: true })).toHaveClass(/\bexpanded\b/);
+  await expect(nav.getByRole('button', { name: '任务', exact: true })).toHaveClass(/\bcompact\b/);
+
+  // Completed todos are hidden from the default Open tab
+  await expect(page.getByRole('heading', { name: 'Finished backlog item' })).toHaveCount(0);
+  await page.getByRole('tablist', { name: '待办状态' }).getByRole('tab', { name: /已完成/ }).click();
+  await expect(page.getByRole('heading', { name: 'Finished backlog item' })).toBeVisible();
+  await page.getByRole('tablist', { name: '待办状态' }).getByRole('tab', { name: /待处理/ }).click();
+
   await page.getByRole('textbox', { name: '标题' }).fill('Manual follow-up');
   await page.getByRole('button', { name: '登记待办' }).click();
   await expect(page.getByRole('heading', { name: 'Manual follow-up' })).toBeVisible();

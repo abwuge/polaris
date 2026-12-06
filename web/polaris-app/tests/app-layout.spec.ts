@@ -48,7 +48,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 740 
 
     test('memory tabs and the failed-job retry control stay reachable', async ({ page }) => {
       await showSidebar(page, mobile);
-      await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '记忆' }).click();
+      await page.locator('.sidebar').getByRole('button', { name: '记忆', exact: true }).click();
       await expectSidebarClosed(page, mobile);
       const tabs = page.getByRole('navigation', { name: '记忆导航' });
       const jobs = tabs.getByRole('button', { name: /后台处理/ });
@@ -60,13 +60,19 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 740 
       await expectNoHorizontalOverflow(page);
     });
 
-    test('settings navigation remains reachable', async ({ page }) => {
+    test('settings navigation remains reachable and shows save bar only when dirty', async ({ page }) => {
       await showSidebar(page, mobile);
-      await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '设置' }).click();
+      await page.locator('.sidebar').getByRole('button', { name: '设置', exact: true }).click();
       await expectSidebarClosed(page, mobile);
       const nav = page.getByRole('navigation', { name: '设置分类' });
-      await expect(nav.getByRole('button').first()).toBeVisible();
+      await expect(nav.getByRole('button')).toHaveCount(5);
       for (const control of await nav.getByRole('button').all()) await expectUnobstructed(control);
+      await nav.getByRole('button', { name: '执行与上下文' }).click();
+      await expect(page.getByRole('button', { name: '保存设置' })).toHaveCount(0);
+      await page.getByLabel('默认工作目录').fill('/workspace/updated');
+      await expectUnobstructed(page.getByRole('button', { name: '保存设置' }));
+      await page.getByRole('button', { name: '放弃更改' }).click();
+      await expect(page.getByRole('button', { name: '保存设置' })).toHaveCount(0);
       await expectNoHorizontalOverflow(page);
     });
 
