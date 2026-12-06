@@ -15,6 +15,7 @@
     Sun,
     Moon,
     RotateCcw,
+    ArrowLeft,
   } from "@lucide/svelte";
   import type { Session, SettingsTab } from "../lib/session.svelte";
   import type { AppSettings } from "../lib/protocol/generated";
@@ -28,7 +29,15 @@
   import OptionalNumber from "./OptionalNumber.svelte";
   import type { Theme, ThemeMode } from "../lib/theme.svelte";
 
-  let { session, theme }: { session: Session; theme: Theme } = $props();
+  let {
+    session,
+    theme,
+    onBack,
+  }: {
+    session: Session;
+    theme: Theme;
+    onBack?: () => void;
+  } = $props();
 
   let draft = $state<AppSettings | null>(null);
   let draftProfileId = $state("");
@@ -167,6 +176,12 @@
 
 <div class="settings-studio">
   <header class="settings-header">
+    {#if onBack}
+      <button type="button" class="sm ghost" onclick={onBack} aria-label="返回">
+        <ArrowLeft size={15} />
+        <span>返回</span>
+      </button>
+    {/if}
     <h1>设置</h1>
   </header>
 
@@ -512,8 +527,9 @@
   .settings-header {
     display: flex;
     align-items: center;
+    gap: 10px;
     min-height: 54px;
-    padding: 10px 24px;
+    padding: 10px 20px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     flex-shrink: 0;

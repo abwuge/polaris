@@ -37,10 +37,12 @@ test('project backlog registers without starting a task and opens the source mes
     };
   } });
   const nav = page.getByRole('navigation', { name: '主导航' });
+  const todoNavBtn = nav.getByRole('button', { name: '待办', exact: true });
   await expect(nav.getByRole('button', { name: '任务', exact: true })).toHaveClass(/\bexpanded\b/);
-  await expect(nav.getByRole('button', { name: '待办', exact: true })).toHaveClass(/\bcompact\b/);
-  await nav.getByRole('button', { name: '待办', exact: true }).click();
-  await expect(nav.getByRole('button', { name: '待办', exact: true })).toHaveClass(/\bexpanded\b/);
+  await expect(todoNavBtn).toHaveClass(/\bcompact\b/);
+  await expect(todoNavBtn.locator('.todo-badge')).toHaveText('1');
+  await todoNavBtn.click();
+  await expect(todoNavBtn).toHaveClass(/\bexpanded\b/);
   await expect(nav.getByRole('button', { name: '任务', exact: true })).toHaveClass(/\bcompact\b/);
 
   // Completed todos are hidden from the default Open tab
@@ -52,6 +54,7 @@ test('project backlog registers without starting a task and opens the source mes
   await page.getByRole('textbox', { name: '标题' }).fill('Manual follow-up');
   await page.getByRole('button', { name: '登记待办' }).click();
   await expect(page.getByRole('heading', { name: 'Manual follow-up' })).toBeVisible();
+  await expect(todoNavBtn.locator('.todo-badge')).toHaveText('2');
   expect(seen.some(command => command.type === 'start_task' || command.type === 'start_project_todo')).toBe(false);
   await page.getByRole('button', { name: '查看来源消息' }).click();
   await expect(page.getByText(source.content)).toBeVisible();

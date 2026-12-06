@@ -692,6 +692,36 @@ details.disclosure > .disclosure-body {
   background: var(--bg-canvas);
 }
 
+.app-shell.full-stage {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.app-shell.full-stage > .sidebar,
+.app-shell.full-stage > .sidebar-backdrop,
+.app-shell.full-stage .mobile-topbar {
+  display: none;
+}
+
+.app-shell.compact-sidebar {
+  grid-template-columns: 212px minmax(0, 1fr);
+}
+
+.app-shell.compact-sidebar .sidebar-top {
+  padding: 12px 10px 10px;
+  gap: 9px;
+}
+
+.app-shell.compact-sidebar .task-item {
+  padding: 7px 8px;
+  gap: 2px;
+}
+
+.app-shell.compact-sidebar .task-item-title {
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+  font-size: 12.5px;
+}
+
 /* Left Sidebar Rail */
 .sidebar {
   background: var(--bg-rail);
@@ -838,6 +868,7 @@ details.disclosure > .disclosure-body {
 }
 
 .nav-tabs button {
+  position: relative;
   border: 0;
   background: transparent;
   color: var(--text-muted);
@@ -876,16 +907,47 @@ details.disclosure > .disclosure-body {
 }
 
 .nav-badge {
-  font-size: 10px;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
+  font-size: 10.5px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
   border-radius: var(--radius-pill);
   background: var(--status-running-soft);
   color: var(--status-running);
   display: inline-grid;
   place-items: center;
   font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.nav-corner-badge {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--status-running);
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-grid;
+  place-items: center;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 0 0 1.5px var(--bg-input);
+}
+
+.nav-badge.todo-badge {
+  background: var(--link-soft);
+  color: var(--link-color);
+  margin-left: auto;
+}
+
+.nav-corner-badge.todo-badge {
+  background: var(--link-color);
+  color: #ffffff;
 }
 
 /* Sidebar Task List */
@@ -1205,7 +1267,8 @@ dialog.modal::backdrop {
 
 /* Responsive Shell */
 @media (max-width: 900px) {
-  .app-shell {
+  .app-shell,
+  .app-shell.compact-sidebar {
     grid-template-columns: 1fr;
   }
 

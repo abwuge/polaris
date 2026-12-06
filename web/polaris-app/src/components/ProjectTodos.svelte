@@ -72,7 +72,10 @@
     loading = true;
     try {
       const response = await session.request({ type: "list_project_todos", workspace: path });
-      if (version === loadVersion && response.type === "project_todos") todos = response.todos;
+      if (version === loadVersion && response.type === "project_todos") {
+        todos = response.todos;
+        session.openTodoCount = response.todos.filter((t) => !t.closed).length;
+      }
     } catch (cause) {
       if (version === loadVersion) error = String(cause);
     } finally {
@@ -527,15 +530,15 @@
   .todo-scroll {
     flex: 1;
     overflow-y: auto;
-    padding: 20px 22px 36px;
+    padding: 14px 20px 28px;
   }
 
   .todo-container {
-    width: min(100%, 780px);
+    width: min(100%, 840px);
     margin: 0 auto;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 10px;
   }
 
   .todo-error {
@@ -614,8 +617,8 @@
   .todo-card {
     display: flex;
     align-items: flex-start;
-    gap: 12px;
-    padding: 13px 15px;
+    gap: 10px;
+    padding: 10px 13px;
     border-radius: var(--radius-md);
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);

@@ -85,6 +85,7 @@ export class Session {
   });
   taskCanResume = $state(false);
   taskMemory = $state<boolean | null>(null);
+  openTodoCount = $state<number>(0);
   memory = $state<MemorySnapshot | null>(null);
   pendingLogin = $state<PendingAccountLogin | null>(null);
   client: PolarisClient | null = null;
@@ -146,6 +147,7 @@ export class Session {
     this.plugins = [];
     this.pendingLogin = null;
     this.tasks = [];
+    this.openTodoCount = 0;
     if (!resume) this.clearTask();
     this.memory = null;
     this.connection = "connecting";
@@ -404,6 +406,17 @@ export class Session {
       if (this.#chatRefresh === refresh) this.fail(error);
     } finally {
       if (this.#chatRefresh === refresh) this.#chatRefresh = null;
+    }
+  }
+  async refreshOpenTodos(workspace: string): Promise<void> {
+    if (!this.client || !workspace) return;
+    try {
+      const result = await this.request({ type: "list_project_todos", workspace });
+      if (result.type === "project_todos") {
+        this.openTodoCount = result.todos.filter((todo) => !todo.closed).length;
+      }
+    } catch {
+      // Background badge refresh should not surface an error toast.
     }
   }
   async refreshMemory(id?: string): Promise<void> {

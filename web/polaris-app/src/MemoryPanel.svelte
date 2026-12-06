@@ -24,6 +24,7 @@
     Lock,
     List,
     Network,
+    ArrowLeft,
   } from "@lucide/svelte";
   import type {
     AppSettings,
@@ -51,6 +52,7 @@
     request,
     refresh,
     onOpenSettings,
+    onBack,
   }: {
     snapshot: MemorySnapshot | null;
     settings: AppSettings | null;
@@ -58,6 +60,7 @@
     request: (command: Command) => Promise<ServerEvent>;
     refresh: (id?: string) => Promise<void>;
     onOpenSettings?: (tab: SettingsTab) => void;
+    onBack?: () => void;
   } = $props();
 
   let tab = $state<"library" | "changes" | "recall" | "jobs">("library");
@@ -306,18 +309,32 @@
       <div class="empty-icon"><WifiOff size={22} /></div>
       <h2>{connected ? "正在载入记忆配置…" : "未连接到工作环境"}</h2>
       <p class="secondary">连接 Polaris 服务后即可查看、编辑、撤销和锁定长期记忆。</p>
-      {#if !connected && onOpenSettings}
-        <button class="primary" onclick={() => onOpenSettings("connection")}>
-          连接设置
-          <ArrowUpRight size={15} />
-        </button>
-      {/if}
+      <div class="row-gap">
+        {#if onBack}
+          <button type="button" onclick={onBack}>
+            <ArrowLeft size={14} />
+            返回
+          </button>
+        {/if}
+        {#if !connected && onOpenSettings}
+          <button class="primary" onclick={() => onOpenSettings("connection")}>
+            连接设置
+            <ArrowUpRight size={15} />
+          </button>
+        {/if}
+      </div>
     </div>
   </div>
 {:else}
   <div class="memory-studio">
     <header class="mem-header">
       <div class="mem-header-left">
+        {#if onBack}
+          <button type="button" class="sm ghost back-btn" onclick={onBack} aria-label="返回">
+            <ArrowLeft size={15} />
+            <span>返回</span>
+          </button>
+        {/if}
         <h1>记忆库</h1>
         <div class="mem-badges">
           <span class="pill">

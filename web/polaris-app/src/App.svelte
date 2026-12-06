@@ -107,6 +107,22 @@
     else deleteError = session.error;
   }
 
+  const isFullStage = $derived(
+    session.view === "memory" || session.view === "settings",
+  );
+
+  let returnView = $state<"tasks" | "todos">("tasks");
+
+  $effect(() => {
+    if (session.view === "tasks" || session.view === "todos") {
+      returnView = session.view;
+    }
+  });
+
+  function closeFullStage(): void {
+    session.view = returnView;
+  }
+
   const runningCount = $derived(
     session.tasks.filter((t) => t.status === "running").length,
   );
@@ -119,6 +135,20 @@
   );
 
   const todosFocused = $derived(session.view === "todos");
+
+  const activeTodoWorkspace = $derived(
+    session.tasks.find((task) => task.id === session.selected)?.workspace ||
+      session.tasks[0]?.workspace ||
+      session.settings?.default_workspace ||
+      "",
+  );
+
+  $effect(() => {
+    const ws = activeTodoWorkspace;
+    if (session.connected && ws) {
+      untrack(() => void session.refreshOpenTodos(ws));
+    }
+  });
 
   const filteredTasks = $derived(
     taskQuery.trim()
@@ -261,7 +291,11 @@
 
 <svelte:head><title>Polaris</title></svelte:head>
 
-<div class="app-shell">
+<div
+  class="app-shell"
+  class:full-stage={isFullStage}
+  class:compact-sidebar={session.view === "todos"}
+>
   {#if mobileNavOpen}
     <div
       class="sidebar-backdrop open"
@@ -321,7 +355,9 @@
             <span class="nav-label">任务</span>
           {/if}
           {#if runningCount > 0}
-            <span class="nav-badge">{runningCount}</span>
+            <span class={todosFocused ? "nav-corner-badge" : "nav-badge"}>
+              {runningCount > 99 ? "99+" : runningCount}
+            </span>
           {/if}
         </button>
         <button
@@ -330,7 +366,7 @@
           class:expanded={todosFocused}
           class:compact={!todosFocused}
           aria-label="待办"
-          title="待办"
+          title={session.openTodoCount > 0 ? `待办（${session.openTodoCount}）` : "待办"}
           onclick={() => {
             session.view = "todos";
             mobileNavOpen = false;
@@ -339,6 +375,14 @@
           <CheckSquare size={14} />
           {#if todosFocused}
             <span class="nav-label">待办</span>
+          {/if}
+          {#if session.openTodoCount > 0}
+            <span
+              class={todosFocused ? "nav-badge todo-badge" : "nav-corner-badge todo-badge"}
+              aria-hidden="true"
+            >
+              {session.openTodoCount > 99 ? "99+" : session.openTodoCount}
+            </span>
           {/if}
         </button>
       </nav>
@@ -489,7 +533,7 @@
     {/if}
 
     {#if session.view === "settings"}
-      <SettingsView {session} {theme} />
+      <SettingsView {session} {theme} onBack={closeFullStage} />
     {:else if session.view === "todos"}
       <ProjectTodos {session} onOpen={selectTask} />
     {:else if session.view === "memory"}
@@ -500,6 +544,7 @@
         request={(c) => session.request(c)}
         refresh={(id) => session.refreshMemory(id)}
         onOpenSettings={(tab) => openSettings(tab)}
+        onBack={closeFullStage}
       />
     {:else}
       <TaskView {session} />
