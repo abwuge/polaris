@@ -695,7 +695,7 @@ impl Store {
         role: AgentId,
         summary: &str,
     ) -> Result<bool> {
-        self.finish_reviewed_chat(task, reviewed_user_seq, role, summary, None, 0, &[]).await
+        self.finish_reviewed_chat(task, reviewed_user_seq, role, summary, None, &[]).await
     }
 
     /// An answer to a follow-up is not evidence that unfinished work passed.
@@ -706,11 +706,17 @@ impl Store {
         role: AgentId,
         summary: &str,
         prior_status: Option<TaskStatus>,
-        round_start: u64,
         artifacts: &[crate::artifacts::PreparedArtifact],
     ) -> Result<bool> {
         let content = self.redact(summary).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Read the authoritative round inside the delivery transaction,
+        // rather than accepting another copy of its start cursor.
+        let round: Option<String> = sqlx::query_scalar("SELECT body FROM task_rounds WHERE task_id=?")
+            .bind(task.to_string()).fetch_optional(&mut *tx).await?;
+        let round: Option<crate::store::TaskRoundState> =
+            round.map(|body| serde_json::from_str(&body)).transpose()?;
+        let round_start = round.as_ref().map_or(0, |round| round.chat_start);
         let recipient = serde_json::to_string(&role)?;
         let status = prior_status.unwrap_or(TaskStatus::Succeeded);
         let status = serde_json::to_value(status)?.as_str().unwrap().to_owned();
@@ -771,12 +777,8 @@ impl Store {
         if let Some(saved_node) = saved_node {
             let mut node: AgentNode = serde_json::from_str(&saved_node)?;
             if prior_status.is_some() {
-                let round: Option<String> = sqlx::query_scalar("SELECT body FROM task_rounds WHERE task_id=?")
-                    .bind(task.to_string()).fetch_optional(&mut *tx).await?;
-                if let Some(round) = round {
-                    if let Some(prior) = serde_json::from_str::<crate::store::TaskRoundState>(&round)?.prior_root {
-                        node = prior;
-                    }
+                if let Some(prior) = round.and_then(|round| round.prior_root) {
+                    node = prior;
                 }
             } else {
                 node.status = AgentStatus::Succeeded;

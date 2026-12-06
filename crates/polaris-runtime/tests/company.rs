@@ -2316,15 +2316,16 @@ async fn completed_turn_retires_large_tool_outputs_but_preserves_dialogue_and_ac
     assert_eq!(runner.run_prepared(task).await.unwrap().status,TaskStatus::Succeeded);
     store.send_user_message(task,uuid::Uuid::new_v4(),"Explain just the interaction.".into(),vec![],false,None).await.unwrap();
     assert_eq!(runner.run_followup(task,TaskStatus::Succeeded).await.unwrap().status,TaskStatus::Succeeded);
-    let calls=root.calls.lock().unwrap();
-    let prev=serde_json::to_string(&calls[calls.len()-2].messages).unwrap();
-    let next=serde_json::to_string(&calls.last().unwrap().messages).unwrap();
-    assert!(prev.contains("CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT"));
-    assert!(!next.contains("CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT"));
-    assert!(next.contains("Accepted design: keep collapsible execution status."));
-    assert!(next.contains("Explain just the interaction."));
-    assert!(next.len()<prev.len()/2);
-    drop(calls);
+    {
+        let calls=root.calls.lock().unwrap();
+        let prev=serde_json::to_string(&calls[calls.len()-2].messages).unwrap();
+        let next=serde_json::to_string(&calls.last().unwrap().messages).unwrap();
+        assert!(prev.contains("CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT"));
+        assert!(!next.contains("CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT"));
+        assert!(next.contains("Accepted design: keep collapsible execution status."));
+        assert!(next.contains("Explain just the interaction."));
+        assert!(next.len()<prev.len()/2);
+    }
     assert!(store.chat_messages(task).await.unwrap().iter().any(|m| m.kind==ChatKind::Tool && m.content.contains("CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT")));
 }
 

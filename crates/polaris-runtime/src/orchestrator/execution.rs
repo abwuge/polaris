@@ -345,11 +345,8 @@ impl RunContext {
                 executor.continue_from_state(format!("Current assignment (continue the same role, not a new role): {}\nCurrent verification: {}",
                     node.instruction, serde_json::to_string(&node.verification).unwrap_or_default()));
             }
-        } else {
-            if let Some((_, context)) = followup {
-                executor = executor.with_followup(context.clone());
-            }
-
+        } else if let Some((_, context)) = followup {
+            executor = executor.with_followup(context.clone());
         }
         if is_root {
             executor.configure_visual_tool(binding.client.clone(), artifact_staging.clone(), !same_assignment);
@@ -733,7 +730,7 @@ impl RunContext {
                         }
                         if node.parent_id.is_some()
                             || self.runner.store.finish_reviewed_chat(
-                                self.task, user_seq, node.id, &summary, answer_status, self.chat_start, &artifacts,
+                                self.task, user_seq, node.id, &summary, answer_status, &artifacts,
                             ).await?
                         {
                             return Ok(ReviewedCompletion { summary, revision: user_seq, preserved_status: answer_status });
