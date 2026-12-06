@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "id": "chatgpt-subscription",
   "name": "ChatGPT 订阅",
   "description": "登录 ChatGPT 并使用账号授权的订阅模型。",

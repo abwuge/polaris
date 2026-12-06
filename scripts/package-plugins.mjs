@@ -5,6 +5,10 @@ import { join, resolve, relative, isAbsolute } from "node:path";
 import { spawnSync } from "node:child_process";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const sdkSource = readFileSync(join(root, "crates", "polaris-plugin-sdk", "src", "plugin_io.rs"), "utf8");
+const version = sdkSource.match(/^pub const VERSION: u32 = (\d+);$/m);
+if (!version) throw new Error("Missing plugin SDK protocol version");
+const sdkVersion = Number(version[1]);
 const require = createRequire(new URL("./plugin-packager/package.json", import.meta.url));
 const { zipSync } = require("fflate");
 const ts = require("typescript");
@@ -35,7 +39,7 @@ for (const id of ids) {
   const spec = JSON.parse(readFileSync(join(source, "package-spec.json"), "utf8"));
   const worker = validateName(spec.worker);
   const extra = spec.extra_binaries.map(validateName);
-  if (manifest.id !== id || manifest.version !== 2 || manifest.browser_extension !== (spec.client !== null)) {
+  if (manifest.id !== id || manifest.version !== sdkVersion || manifest.browser_extension !== (spec.client !== null)) {
     throw new Error("Plugin manifest and package spec disagree");
   }
   const args = [
