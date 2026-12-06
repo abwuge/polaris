@@ -178,4 +178,3 @@ fn tail(s: &str, n: usize) -> String {
     }
     s[start..].to_owned()
 }
-
