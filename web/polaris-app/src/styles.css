@@ -25,45 +25,58 @@
   color-scheme: dark;
 
   /* Layered Surfaces */
-  --bg-canvas: #111;
-  --bg-rail: #181818;
-  --bg-surface: #202020;
-  --bg-surface-2: #262626;
-  --bg-elevated: #2e2e2e;
-  --bg-input: #171717;
-  --bg-code: #161616;
-  --bg-glass: rgba(32, 32, 32, 0.9);
+  --bg-canvas: #0f0f10;
+  --bg-rail: #161618;
+  --bg-surface: #1b1b1e;
+  --bg-surface-2: #232327;
+  --bg-elevated: #2b2b30;
+  --bg-input: #141416;
+  --bg-code: #151518;
+  --bg-glass: rgba(27, 27, 30, 0.92);
+  --msg-user-bg: rgba(255, 255, 255, 0.024);
+  --msg-hover-bg: rgba(255, 255, 255, 0.038);
 
   /* Borders & Hairlines */
-  --border-subtle: rgba(255, 255, 255, 0.075);
-  --border: rgba(255, 255, 255, 0.14);
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border: rgba(255, 255, 255, 0.13);
   --border-strong: rgba(255, 255, 255, 0.24);
 
   /* Ink */
-  --text-primary: #f5f5f5;
-  --text-secondary: #c1c1c1;
-  --text-muted: #a0a0a0;
+  --text-primary: #f4f4f5;
+  --text-secondary: #bdbdc2;
+  --text-muted: #8c8c94;
 
   /* Interactive Controls */
-  --accent: #f0f0f0;
-  --accent-hover: #fff;
-  --accent-ink: #171717;
+  --accent: #f4f4f5;
+  --accent-hover: #ffffff;
+  --accent-ink: #141416;
   --accent-soft: rgba(255, 255, 255, 0.09);
-  --accent-border: rgba(255, 255, 255, 0.33);
+  --accent-border: rgba(255, 255, 255, 0.30);
+  --link-color: #60a5fa;
+  --link-soft: rgba(96, 165, 250, 0.13);
 
-  /* Status Indicators */
-  --status-running: #f0f0f0;
-  --status-running-soft: color-mix(in srgb, var(--status-running) 10%, transparent);
-  --status-success: #d1d1d1;
-  --status-success-soft: color-mix(in srgb, var(--status-success) 10%, transparent);
-  --status-warn: #c0c0c0;
-  --status-warn-soft: color-mix(in srgb, var(--status-warn) 10%, transparent);
-  --status-danger: #f5f5f5;
-  --status-danger-soft: color-mix(in srgb, var(--status-danger) 10%, transparent);
-  --status-info: #b8b8b8;
-  --status-info-soft: color-mix(in srgb, var(--status-info) 10%, transparent);
-  --status-director: #cdcdcd;
-  --status-director-soft: color-mix(in srgb, var(--status-director) 10%, transparent);
+  /* Semantic Status & Role Accents */
+  --status-running: #60a5fa;
+  --status-running-soft: rgba(96, 165, 250, 0.14);
+  --status-success: #4ade80;
+  --status-success-soft: rgba(74, 222, 128, 0.13);
+  --status-warn: #fbbf24;
+  --status-warn-soft: rgba(251, 191, 36, 0.14);
+  --status-danger: #f87171;
+  --status-danger-soft: rgba(248, 113, 113, 0.14);
+  --status-info: #38bdf8;
+  --status-info-soft: rgba(56, 189, 248, 0.14);
+  --status-director: #c084fc;
+  --status-director-soft: rgba(192, 132, 252, 0.14);
+
+  --role-assistant: #7dd3fc;
+  --role-assistant-soft: rgba(56, 189, 248, 0.13);
+  --role-director: #c4b5fd;
+  --role-director-soft: rgba(167, 139, 250, 0.14);
+  --role-qa: #5eead4;
+  --role-qa-soft: rgba(45, 212, 191, 0.13);
+  --role-executor: #cbd5e1;
+  --role-executor-soft: rgba(148, 163, 184, 0.13);
 
   /* Elevation & Radii */
   --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.24);
@@ -81,41 +94,54 @@
 .theme-preview[data-preview="light"] {
   color-scheme: light;
 
-  --bg-canvas: #fafafa;
-  --bg-rail: #f2f2f2;
-  --bg-surface: #fff;
-  --bg-surface-2: #f5f5f5;
-  --bg-elevated: #ebebeb;
-  --bg-input: #fff;
-  --bg-code: #f0f0f0;
+  --bg-canvas: #ffffff;
+  --bg-rail: #f5f5f7;
+  --bg-surface: #ffffff;
+  --bg-surface-2: #f1f2f4;
+  --bg-elevated: #e7e8ec;
+  --bg-input: #ffffff;
+  --bg-code: #f5f6f8;
   --bg-glass: rgba(255, 255, 255, 0.94);
+  --msg-user-bg: rgba(15, 23, 42, 0.022);
+  --msg-hover-bg: rgba(15, 23, 42, 0.036);
 
-  --border-subtle: rgba(0, 0, 0, 0.075);
-  --border: rgba(0, 0, 0, 0.13);
-  --border-strong: rgba(0, 0, 0, 0.25);
+  --border-subtle: rgba(15, 23, 42, 0.07);
+  --border: rgba(15, 23, 42, 0.12);
+  --border-strong: rgba(15, 23, 42, 0.24);
 
-  --text-primary: #171717;
-  --text-secondary: #454545;
-  --text-muted: #626262;
+  --text-primary: #141416;
+  --text-secondary: #43454d;
+  --text-muted: #686b76;
 
-  --accent: #202020;
-  --accent-hover: #383838;
-  --accent-ink: #fff;
-  --accent-soft: rgba(0, 0, 0, 0.06);
-  --accent-border: rgba(0, 0, 0, 0.32);
+  --accent: #18181b;
+  --accent-hover: #303036;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(24, 24, 27, 0.06);
+  --accent-border: rgba(24, 24, 27, 0.28);
+  --link-color: #2563eb;
+  --link-soft: rgba(37, 99, 235, 0.09);
 
-  --status-running: #292929;
-  --status-running-soft: color-mix(in srgb, var(--status-running) 10%, transparent);
-  --status-success: #454545;
-  --status-success-soft: color-mix(in srgb, var(--status-success) 10%, transparent);
-  --status-warn: #505050;
-  --status-warn-soft: color-mix(in srgb, var(--status-warn) 10%, transparent);
-  --status-danger: #171717;
-  --status-danger-soft: color-mix(in srgb, var(--status-danger) 10%, transparent);
-  --status-info: #535353;
-  --status-info-soft: color-mix(in srgb, var(--status-info) 10%, transparent);
-  --status-director: #404040;
-  --status-director-soft: color-mix(in srgb, var(--status-director) 10%, transparent);
+  --status-running: #2563eb;
+  --status-running-soft: rgba(37, 99, 235, 0.10);
+  --status-success: #15803d;
+  --status-success-soft: rgba(21, 128, 61, 0.10);
+  --status-warn: #b45309;
+  --status-warn-soft: rgba(180, 83, 9, 0.10);
+  --status-danger: #dc2626;
+  --status-danger-soft: rgba(220, 38, 38, 0.10);
+  --status-info: #0284c7;
+  --status-info-soft: rgba(2, 132, 199, 0.10);
+  --status-director: #7c3aed;
+  --status-director-soft: rgba(124, 58, 237, 0.10);
+
+  --role-assistant: #0284c7;
+  --role-assistant-soft: rgba(2, 132, 199, 0.10);
+  --role-director: #7c3aed;
+  --role-director-soft: rgba(124, 58, 237, 0.10);
+  --role-qa: #0f766e;
+  --role-qa-soft: rgba(15, 118, 110, 0.10);
+  --role-executor: #475569;
+  --role-executor-soft: rgba(71, 85, 105, 0.10);
 
   --shadow-sm: 0 1px 4px rgba(0, 0, 0, 0.05);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.07);
@@ -482,8 +508,8 @@ textarea::placeholder {
 }
 
 .status-dot.online {
-  background: var(--status-running);
-  box-shadow: 0 0 0 3px var(--status-running-soft);
+  background: var(--status-success);
+  box-shadow: 0 0 0 3px var(--status-success-soft);
 }
 
 @keyframes pulse-dot {
@@ -879,7 +905,6 @@ details.disclosure > .disclosure-body {
 .task-item.selected {
   background: var(--bg-surface-2);
   border-color: var(--border);
-  box-shadow: var(--shadow-sm);
 }
 
 .task-item-top {

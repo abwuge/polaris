@@ -1,0 +1,783 @@
+<script lang="ts">
+  import { tick } from "svelte";
+  import {
+    Send,
+    X,
+    AtSign,
+    Megaphone,
+    Compass,
+    Layers,
+    ShieldCheck,
+    Terminal,
+  } from "@lucide/svelte";
+  import type {
+    AgentId,
+    AgentNode,
+    ChatQuote,
+    ImageAttachment,
+  } from "../lib/protocol/generated";
+  import type { Session } from "../lib/session.svelte";
+  import { memberLabel } from "../lib/chat";
+  import { agentStatusLabel } from "../lib/i18n";
+  import { ClipboardImages } from "../lib/clipboard-images.svelte";
+  import ImagePreviews from "./ImagePreviews.svelte";
+
+  type MentionOption = {
+    id: AgentId | "__all__";
+    label: string;
+    role: AgentNode["role"] | "all";
+    statusLabel: string;
+    summary: string;
+  };
+
+  let {
+    session,
+    mode,
+    role = null,
+    failedTask = false,
+    busy = false,
+    resending = "",
+    draft = $bindable(""),
+    draftQuote = $bindable<ChatQuote | null>(null),
+    quoteSender = "",
+    recipients = $bindable<AgentId[]>([]),
+    broadcast = $bindable(false),
+    clipboard,
+    onsubmit,
+  }: {
+    session: Session;
+    mode: "assistant" | "group" | "dm";
+    role?: AgentId | null;
+    failedTask?: boolean;
+    busy?: boolean;
+    resending?: string;
+    draft: string;
+    draftQuote: ChatQuote | null;
+    quoteSender?: string;
+    recipients: AgentId[];
+    broadcast: boolean;
+    clipboard: ClipboardImages;
+    onsubmit: (confirmed?: boolean) => Promise<void>;
+  } = $props();
+
+  let composer = $state<HTMLTextAreaElement>();
+  let dialog: HTMLDialogElement;
+  let confirmInput = $state<HTMLInputElement>();
+  let confirmation = $state("");
+
+  let mentionOpen = $state(false);
+  let mentionQuery = $state("");
+  let mentionIndex = $state(0);
+  let mentionTriggerAt = $state<number | null>(null);
+
+  const taskRoles = $derived(session.agents.map((n) => n.id));
+  const roleName = (id: AgentId) => memberLabel(session.agents, id);
+
+  const targets = $derived(
+    mode === "dm" && role
+      ? [role]
+      : mode === "assistant"
+        ? role
+          ? [role]
+          : []
+        : broadcast
+          ? taskRoles
+          : recipients.length
+            ? recipients
+            : session.agents
+                .filter((n) => n.role === "assistant" && n.parent_id === null)
+                .map((n) => n.id),
+  );
+
+  const mentionOptions = $derived.by((): MentionOption[] => {
+    if (mode !== "group" || taskRoles.length === 0) return [];
+    const latestSummary = (id: AgentId) => {
+      const ev = session.events
+        .filter((e) => e.agent_id === id && e.kind.type === "role_activity")
+        .at(-1);
+      if (ev?.kind.type === "role_activity" && ev.kind.summary) return ev.kind.summary;
+      return session.agents.find((n) => n.id === id)?.result || "";
+    };
+    const items: MentionOption[] = [
+      ...session.agents.map((node) => ({
+        id: node.id,
+        label: roleName(node.id),
+        role: node.role,
+        statusLabel: agentStatusLabel(node.status),
+        summary: latestSummary(node.id),
+      })),
+      {
+        id: "__all__",
+        label: "全体成员",
+        role: "all",
+        statusLabel: "广播",
+        summary: "发送前需输入大写 YES 确认",
+      },
+    ];
+    const q = mentionQuery.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) ||
+        item.summary.toLowerCase().includes(q),
+    );
+  });
+
+  $effect(() => {
+    if (mentionIndex >= mentionOptions.length) {
+      mentionIndex = Math.max(0, mentionOptions.length - 1);
+    }
+  });
+
+  export function focus(): void {
+    composer?.focus();
+  }
+
+  function autoResize(): void {
+    if (!composer) return;
+    composer.style.height = "auto";
+    composer.style.height = `${Math.min(180, Math.max(42, composer.scrollHeight))}px`;
+  }
+
+  $effect(() => {
+    draft;
+    void tick().then(autoResize);
+  });
+
+  function detectMentionTrigger(): void {
+    if (mode !== "group" || !composer) {
+      mentionOpen = false;
+      return;
+    }
+    const cursor = composer.selectionStart ?? draft.length;
+    const before = draft.slice(0, cursor);
+    const match = before.match(/(?:^|\s)@([^\s@]{0,24})$/);
+    if (match) {
+      mentionOpen = true;
+      mentionQuery = match[1] ?? "";
+      mentionTriggerAt = cursor - match[1].length - 1;
+      mentionIndex = 0;
+    } else if (mentionTriggerAt !== null) {
+      mentionOpen = false;
+      mentionQuery = "";
+      mentionTriggerAt = null;
+    }
+  }
+
+  function pickMention(id: AgentId | "__all__"): void {
+    if (id === "__all__") {
+      broadcast = true;
+      recipients = [];
+    } else {
+      broadcast = false;
+      if (!recipients.includes(id)) {
+        const next = [...recipients, id];
+        if (next.length === taskRoles.length && taskRoles.length > 0) {
+          recipients = [];
+          broadcast = true;
+        } else {
+          recipients = next;
+        }
+      }
+    }
+    if (mentionTriggerAt !== null && composer) {
+      const cursor = composer.selectionStart ?? draft.length;
+      draft = draft.slice(0, mentionTriggerAt) + draft.slice(cursor);
+      const nextPos = mentionTriggerAt;
+      void tick().then(() => {
+        composer?.focus();
+        composer?.setSelectionRange(nextPos, nextPos);
+      });
+    } else {
+      composer?.focus();
+    }
+    mentionOpen = false;
+    mentionQuery = "";
+    mentionTriggerAt = null;
+  }
+
+  function removeRecipient(id: AgentId): void {
+    recipients = recipients.filter((r) => r !== id);
+  }
+
+  function toggleMentionButton(): void {
+    if (mentionOpen) {
+      mentionOpen = false;
+      mentionQuery = "";
+      mentionTriggerAt = null;
+    } else {
+      mentionOpen = true;
+      mentionQuery = "";
+      mentionTriggerAt = null;
+      mentionIndex = 0;
+    }
+  }
+
+  async function requestSubmit(): Promise<void> {
+    if (
+      !session.connected ||
+      session.updating ||
+      (!draft.trim() && !clipboard.images.length) ||
+      clipboard.reading ||
+      busy ||
+      !!resending
+    ) {
+      return;
+    }
+    if (mode === "group" && broadcast) {
+      confirmation = "";
+      dialog.showModal();
+      await tick();
+      confirmInput?.focus();
+      return;
+    }
+    await onsubmit(false);
+  }
+
+  function handleKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (mentionOpen && mentionOptions.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        mentionIndex = (mentionIndex + 1) % mentionOptions.length;
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        mentionIndex = (mentionIndex - 1 + mentionOptions.length) % mentionOptions.length;
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        pickMention(mentionOptions[mentionIndex].id);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        mentionOpen = false;
+        mentionQuery = "";
+        mentionTriggerAt = null;
+        return;
+      }
+    }
+    if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      void requestSubmit();
+    }
+  }
+
+  const placeholderText = $derived.by(() => {
+    if (mode === "dm" && role) {
+      return `私聊 ${roleName(role)}…`;
+    }
+    if (mode === "group") {
+      return failedTask ? "询问本次任务…" : "在群聊中发送消息，输入 @ 选择成员…";
+    }
+    return failedTask ? "询问助理或补充说明…" : "发消息给助理…";
+  });
+
+  const canSend = $derived(
+    session.connected &&
+      !session.updating &&
+      Boolean(draft.trim() || clipboard.images.length) &&
+      !clipboard.reading &&
+      !busy &&
+      !resending,
+  );
+</script>
+
+<form
+  class="chat-composer"
+  onsubmit={(e) => {
+    e.preventDefault();
+    void requestSubmit();
+  }}
+>
+  {#if draftQuote}
+    <div class="draft-quote" aria-label="待发送的引用">
+      <div class="draft-quote-body">
+        {#if quoteSender}
+          <span class="draft-quote-sender">回复 {quoteSender}</span>
+        {/if}
+        <blockquote class="message-quote">{draftQuote.text}</blockquote>
+      </div>
+      <button
+        type="button"
+        class="sm ghost"
+        aria-label="移除引用"
+        disabled={busy}
+        onclick={() => (draftQuote = null)}
+      >
+        <X size={14} />
+      </button>
+    </div>
+  {/if}
+
+  <ImagePreviews
+    images={clipboard.images}
+    remove={(index) => clipboard.remove(index)}
+    disabled={busy}
+  />
+  {#if clipboard.error}<div class="composer-alert" role="alert">{clipboard.error}</div>{/if}
+  {#if session.updating}<div class="composer-status" role="status">Polaris 正在更新，暂时无法发送消息。</div>{/if}
+
+  <div class="composer-anchor">
+    {#if mentionOpen && mode === "group" && mentionOptions.length > 0}
+      <div class="mention-popover" role="listbox" aria-label="选择提及成员">
+        {#each mentionOptions as opt, idx (opt.id)}
+          <button
+            type="button"
+            role="option"
+            class="mention-option"
+            class:selected={idx === mentionIndex}
+            aria-selected={idx === mentionIndex}
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => pickMention(opt.id)}
+          >
+            <span class="mention-opt-icon" data-role={opt.role}>
+              {#if opt.role === "assistant"}
+                <Compass size={13} />
+              {:else if opt.role === "tech_director"}
+                <Layers size={13} />
+              {:else if opt.role === "quality_gate"}
+                <ShieldCheck size={13} />
+              {:else if opt.role === "all"}
+                <Megaphone size={13} />
+              {:else}
+                <Terminal size={13} />
+              {/if}
+            </span>
+            <span class="mention-opt-body">
+              <span class="mention-opt-top">
+                <strong>@{opt.label}</strong>
+                <span class="mention-opt-status">{opt.statusLabel}</span>
+              </span>
+              {#if opt.summary}
+                <span class="mention-opt-summary">{opt.summary}</span>
+              {/if}
+            </span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    <div class="composer-box">
+      {#if mode === "group" && (broadcast || recipients.length > 0)}
+        <div class="selected-mentions" aria-label="已选接收对象">
+          {#if broadcast}
+            <span class="selected-chip broadcast">
+              <Megaphone size={11} />
+              @全体成员
+              <button
+                type="button"
+                aria-label="取消全体成员广播"
+                onclick={() => (broadcast = false)}
+              >
+                <X size={11} />
+              </button>
+            </span>
+          {:else}
+            {#each recipients as id (id)}
+              <span class="selected-chip">
+                @{roleName(id)}
+                <button
+                  type="button"
+                  aria-label={`移除 ${roleName(id)}`}
+                  onclick={() => removeRecipient(id)}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            {/each}
+          {/if}
+        </div>
+      {/if}
+
+      <textarea
+        aria-label="聊天消息"
+        rows="1"
+        bind:this={composer}
+        bind:value={draft}
+        oninput={detectMentionTrigger}
+        onpaste={(event) => void clipboard.paste(event, busy)}
+        placeholder={placeholderText}
+        onkeydown={handleKeyDown}
+      ></textarea>
+
+      <div class="composer-bar">
+        <div class="composer-bar-left">
+          {#if mode === "group" && taskRoles.length > 0}
+            <button
+              type="button"
+              class="sm ghost at-btn"
+              class:active={mentionOpen}
+              aria-label="提及成员"
+              aria-expanded={mentionOpen}
+              onclick={toggleMentionButton}
+            >
+              <AtSign size={13} />
+              <span>提及</span>
+            </button>
+          {/if}
+          <span class="target-hint">
+            {#if mode === "dm" && role}
+              私聊 · <strong>{roleName(role)}</strong>
+            {:else if mode === "group"}
+              →
+              <strong>
+                {broadcast
+                  ? "全体成员"
+                  : targets.length
+                    ? targets.map(roleName).join("、")
+                    : "助理"}
+              </strong>
+            {:else}
+              → <strong>{role ? roleName(role) : "助理"}</strong>
+            {/if}
+          </span>
+        </div>
+
+        <div class="row-gap">
+          <span class="kbd-hint">Enter 发送 · Shift+Enter 换行</span>
+          <button class="primary sm" disabled={!canSend} type="submit">
+            <Send size={13} />
+            <span>{busy ? "发送中…" : "发送"}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</form>
+
+<dialog
+  bind:this={dialog}
+  class="modal"
+  onclose={() => {
+    confirmation = "";
+  }}
+>
+  <form
+    onsubmit={(e) => {
+      e.preventDefault();
+      if (confirmation !== "YES") return;
+      dialog.close();
+      void onsubmit(true);
+    }}
+  >
+    <div class="modal-header">
+      <div class="row-gap">
+        <Megaphone size={16} />
+        <h3>广播给全体成员</h3>
+      </div>
+      <button
+        type="button"
+        class="icon-btn"
+        aria-label="取消广播"
+        onclick={() => dialog.close()}
+      >
+        <X size={16} />
+      </button>
+    </div>
+    <div class="modal-body">
+      <p class="secondary">
+        当前任务中的所有角色都会同时收到这条消息并据此调整行为。请输入
+        <strong>YES</strong> 确认发送。
+      </p>
+      <div class="field">
+        <label class="field-label" for="broadcast-confirm">确认文字</label>
+        <input
+          id="broadcast-confirm"
+          bind:this={confirmInput}
+          bind:value={confirmation}
+          aria-label="输入 YES 确认广播"
+          placeholder="输入 YES"
+          autocomplete="off"
+        />
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" onclick={() => dialog.close()}>取消</button>
+      <button class="primary" type="submit" disabled={confirmation !== "YES"}>
+        确认发送
+      </button>
+    </div>
+  </form>
+</dialog>
+
+<style>
+  .chat-composer {
+    padding: 10px 20px 14px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .draft-quote {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .draft-quote-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .draft-quote-sender {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .message-quote {
+    margin: 0;
+    border-inline-start: 2px solid var(--border-strong);
+    padding-inline-start: 8px;
+    max-height: 5em;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .composer-alert {
+    font-size: 12px;
+    color: var(--status-danger);
+  }
+
+  .composer-status {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .composer-anchor {
+    position: relative;
+  }
+
+  /* @ Mention Autocomplete Popover */
+  .mention-popover {
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 0;
+    width: min(360px, 100%);
+    max-height: 260px;
+    overflow-y: auto;
+    padding: 4px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-md);
+    z-index: 25;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .mention-option {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 9px;
+    border-radius: var(--radius-xs);
+    border: 0;
+    background: transparent;
+    text-align: left;
+    white-space: normal;
+  }
+
+  .mention-option:hover,
+  .mention-option.selected {
+    background: var(--bg-surface-2);
+  }
+
+  .mention-opt-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    background: var(--role-assistant-soft);
+    color: var(--role-assistant);
+  }
+
+  .mention-opt-icon[data-role="tech_director"] {
+    background: var(--role-director-soft);
+    color: var(--role-director);
+  }
+
+  .mention-opt-icon[data-role="quality_gate"] {
+    background: var(--role-qa-soft);
+    color: var(--role-qa);
+  }
+
+  .mention-opt-icon[data-role="executor"] {
+    background: var(--role-executor-soft);
+    color: var(--role-executor);
+  }
+
+  .mention-opt-icon[data-role="all"] {
+    background: var(--status-warn-soft);
+    color: var(--status-warn);
+  }
+
+  .mention-opt-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .mention-opt-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12.5px;
+  }
+
+  .mention-opt-status {
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .mention-opt-summary {
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Composer Input Box */
+  .composer-box {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    overflow: hidden;
+    transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  }
+
+  .composer-box:focus-within {
+    border-color: var(--border-strong);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .selected-mentions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding: 8px 11px 0;
+  }
+
+  .selected-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 11.5px;
+    font-weight: 550;
+    background: var(--link-soft);
+    color: var(--link-color);
+    border: 1px solid color-mix(in srgb, var(--link-color) 28%, transparent);
+  }
+
+  .selected-chip.broadcast {
+    background: var(--status-warn-soft);
+    color: var(--status-warn);
+    border-color: color-mix(in srgb, var(--status-warn) 35%, transparent);
+  }
+
+  .selected-chip button {
+    border: 0;
+    background: transparent;
+    padding: 0;
+    color: inherit;
+    opacity: 0.72;
+    cursor: pointer;
+  }
+
+  .selected-chip button:hover {
+    opacity: 1;
+    background: transparent;
+  }
+
+  .composer-box textarea {
+    border: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    padding: 10px 12px 4px !important;
+    font-size: 13.5px;
+    line-height: 1.55;
+    min-height: 42px;
+    max-height: 180px;
+    resize: none;
+  }
+
+  .composer-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5px 10px 7px 10px;
+  }
+
+  .composer-bar-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .at-btn {
+    padding: 3px 7px;
+  }
+
+  .at-btn.active {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+
+  .target-hint {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .target-hint strong {
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+
+  .kbd-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  @media (max-width: 720px) {
+    .chat-composer {
+      padding: 10px 12px 12px;
+    }
+    .kbd-hint {
+      display: none;
+    }
+  }
+</style>

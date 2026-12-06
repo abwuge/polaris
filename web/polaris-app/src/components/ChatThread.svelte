@@ -1,28 +1,15 @@
 <script lang="ts">
-  import ImagePreviews from "./ImagePreviews.svelte";
-  import ArtifactAttachment from "./ArtifactAttachment.svelte";
-  import { ClipboardImages } from "../lib/clipboard-images.svelte";
-  import Markdown from "./Markdown.svelte";
-  import { conversationTextParts, followConversationLink } from "../lib/conversation-link";
   import { tick } from "svelte";
   import {
-    Send,
-    X,
-    Terminal,
-    ChevronDown,
     ArrowDown,
-    Compass,
-    Layers,
-    ShieldCheck,
-    Users,
-    Check,
-    Clock,
     AlertCircle,
     Info,
     Copy,
+    Check,
     Reply,
-    Megaphone,
     RotateCcw,
+    Compass,
+    Lock,
   } from "@lucide/svelte";
   import type {
     AgentId,
@@ -33,14 +20,20 @@
     ImageAttachment,
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
-  import { memberLabel } from "../lib/chat";
-  import { roleLabel as roleTypeLabel, agentStatusLabel } from "../lib/i18n";
-  import { formatShortTime } from "../lib/format";
+  import { buildTimeline, memberLabel, senderLabel } from "../lib/chat";
+  import { agentStatusLabel, roleLabel as roleTypeLabel } from "../lib/i18n";
+  import { ClipboardImages } from "../lib/clipboard-images.svelte";
+  import ImagePreviews from "./ImagePreviews.svelte";
+  import Markdown from "./Markdown.svelte";
+  import ToolStepGroup from "./ToolStepGroup.svelte";
+  import ChatMessageRow from "./ChatMessageRow.svelte";
+  import ChatComposer from "./ChatComposer.svelte";
 
   let {
     session,
     messages,
     title,
+    mode = "assistant",
     role = null,
     initialMessage = "",
     initialImages = [],
@@ -50,10 +43,12 @@
     retrying,
     retryError,
     onretry,
+    onselectAgent,
   }: {
     session: Session;
     messages: ChatMessage[];
     title: string;
+    mode?: "assistant" | "group" | "dm";
     role?: AgentId | null;
     initialMessage?: string;
     initialImages?: ImageAttachment[];
@@ -63,33 +58,19 @@
     retrying: boolean;
     retryError: string;
     onretry: () => Promise<void>;
+    onselectAgent?: (id: AgentId) => void;
   } = $props();
-
-  $effect(() => {
-    const id = session.sourceMessage;
-    if (!id || !messages.some((message) => message.id === id)) return;
-    void tick().then(() => {
-      if (session.sourceMessage !== id) return;
-      const target = document.getElementById(`chat-message-${id}`);
-      if (!target) return;
-      target.focus({ preventScroll: true });
-      target.scrollIntoView({ block: "center" });
-      session.sourceMessage = null;
-    });
-  });
 
   const agentNode = $derived<AgentNode | null>(
     role ? (session.agents.find((n) => n.id === role) ?? null) : null,
   );
-  const roleName = (id: AgentId) => memberLabel(session.agents, id);
-  const roleType = (id: AgentId) =>
-    session.agents.find((n) => n.id === id)?.role ?? "executor";
   const taskRoles = $derived(session.agents.map((n) => n.id));
+  const timeline = $derived(buildTimeline(messages));
 
   let draft = $state("");
   const clipboard = new ClipboardImages();
   let draftQuote = $state<ChatQuote | null>(null);
-  let composer: HTMLTextAreaElement;
+  let composerRef = $state<ChatComposer>();
   let recipients = $state<AgentId[]>([]);
   let broadcast = $state(false);
   let busy = $state(false);
@@ -107,34 +88,38 @@
   let resendError = $state<{ key: string; message: string } | null>(null);
   let showBrief = $state(false);
   let copiedId = $state("");
-
-  let dialog: HTMLDialogElement;
-  let confirmInput: HTMLInputElement;
-  let confirmation = $state("");
   let viewport: HTMLDivElement;
   let follow = $state(true);
 
   const targets = $derived(
-    role
+    mode === "dm" && role
       ? [role]
-      : broadcast
-        ? taskRoles
-        : recipients.length
-          ? recipients
-          : session.agents
-              .filter((n) => n.role === "assistant" && n.parent_id === null)
-              .map((n) => n.id),
+      : mode === "assistant"
+        ? role
+          ? [role]
+          : []
+        : broadcast
+          ? taskRoles
+          : recipients.length
+            ? recipients
+            : session.agents
+                .filter((n) => n.role === "assistant" && n.parent_id === null)
+                .map((n) => n.id),
   );
 
-  const activity = $derived(
-    role
-      ? session.events
-          .filter((e) => e.agent_id === role)
-          .map((e) => e.kind)
-          .filter((k) => k.type === "role_activity")
-          .at(-1)
-      : null,
-  );
+  $effect(() => {
+    const id = session.sourceMessage;
+    if (!id || !messages.some((message) => message.id === id)) return;
+    void tick().then(() => {
+      if (session.sourceMessage !== id) return;
+      const target = document.getElementById(`chat-message-${id}`);
+      if (!target) return;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "center" });
+      flashElement(target);
+      session.sourceMessage = null;
+    });
+  });
 
   $effect(() => {
     initialMessage;
@@ -151,6 +136,12 @@
     }
   });
 
+  function flashElement(el: HTMLElement): void {
+    el.classList.remove("msg-flash");
+    void el.offsetWidth;
+    el.classList.add("msg-flash");
+  }
+
   function scrollToBottom(): void {
     follow = true;
     if (viewport) {
@@ -158,31 +149,42 @@
     }
   }
 
-  function toggleRecipient(id: AgentId): void {
-    broadcast = false;
-    recipients = recipients.includes(id)
-      ? recipients.filter((r) => r !== id)
-      : [...recipients, id];
-    if (recipients.length === taskRoles.length && taskRoles.length > 0) {
-      recipients = [];
-      broadcast = true;
-    }
+  function resolveQuoteSender(source: ChatQuoteSource): string {
+    if (source.type === "goal") return "你";
+    if (source.type === "result") return "助理";
+    const found = session.messages.find((m) => m.id === source.message_id);
+    return found ? senderLabel(found.sender, session.agents) : "";
+  }
+
+  function jumpToQuote(source: ChatQuoteSource): void {
+    const domId =
+      source.type === "goal"
+        ? "chat-message-goal"
+        : source.type === "result"
+          ? "chat-message-result"
+          : `chat-message-${source.message_id}`;
+    const el = document.getElementById(domId);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    flashElement(el);
   }
 
   async function submit(confirmed = false): Promise<void> {
-    if (session.updating || (!draft.trim() && !clipboard.images.length) || clipboard.reading || busy || resending) return;
-    if (broadcast && !confirmed) {
-      confirmation = "";
-      dialog.showModal();
-      await tick();
-      confirmInput?.focus();
+    if (
+      session.updating ||
+      (!draft.trim() && !clipboard.images.length) ||
+      clipboard.reading ||
+      busy ||
+      resending
+    ) {
       return;
     }
     const trimmed = draft.trim();
+    const isBroadcast = mode === "group" && broadcast;
     const message =
       failed &&
       failed.content === trimmed &&
-      failed.broadcast === broadcast &&
+      failed.broadcast === isBroadcast &&
       JSON.stringify(failed.images) === JSON.stringify(clipboard.images) &&
       JSON.stringify(failed.quote) === JSON.stringify(draftQuote) &&
       JSON.stringify(failed.recipients) === JSON.stringify(targets)
@@ -191,7 +193,7 @@
             id: crypto.randomUUID(),
             content: trimmed,
             recipients: [...targets],
-            broadcast,
+            broadcast: isBroadcast,
             quote: draftQuote,
             images: [...clipboard.images],
           };
@@ -213,6 +215,8 @@
       clipboard.clear();
       draftQuote = null;
       failed = null;
+      recipients = [];
+      broadcast = false;
       follow = true;
       void session.refreshTaskChat(session.selected!);
     } catch (e) {
@@ -226,7 +230,16 @@
   async function resend(message: ChatMessage, recipient: AgentId): Promise<void> {
     const taskId = session.selected;
     const key = `${message.id}:${recipient}`;
-    if (!taskId || !session.connected || session.updating || busy || resending || resendAttempts[key]?.sent) return;
+    if (
+      !taskId ||
+      !session.connected ||
+      session.updating ||
+      busy ||
+      resending ||
+      resendAttempts[key]?.sent
+    ) {
+      return;
+    }
 
     const id = resendAttempts[key]?.id ?? crypto.randomUUID();
     resendAttempts[key] = { id, sent: false };
@@ -254,21 +267,32 @@
     }
   }
 
-  function quoteMessage(button: HTMLButtonElement, source: ChatQuoteSource, text: string): void {
+  function quoteMessage(
+    button: HTMLButtonElement,
+    source: ChatQuoteSource,
+    text: string,
+  ): void {
     const selection = window.getSelection();
     if (selection && !selection.isCollapsed && selection.rangeCount === 1) {
       const range = selection.getRangeAt(0);
-      const content = button.closest("article")?.querySelectorAll("[data-quote-content]");
+      const content = button
+        .closest("article")
+        ?.querySelectorAll("[data-quote-content]");
       const selected = selection.toString();
-      if (selected.trim() && Array.from(content ?? []).some((element) =>
-        element.contains(range.startContainer) && element.contains(range.endContainer),
-      )) {
+      if (
+        selected.trim() &&
+        Array.from(content ?? []).some(
+          (element) =>
+            element.contains(range.startContainer) &&
+            element.contains(range.endContainer),
+        )
+      ) {
         text = selected;
       }
     }
     draftQuote = { source, text };
     selection?.removeAllRanges();
-    composer?.focus();
+    composerRef?.focus();
   }
 
   async function copyText(id: string, text: string): Promise<void> {
@@ -294,75 +318,23 @@
   );
 </script>
 
-{#snippet messageActions(id: string, text: string, source: ChatQuoteSource)}
-  <div class="msg-actions">
-    <button type="button" class="sm ghost" onclick={() => void copyText(id, text)}>
-      {#if copiedId === id}
-        <Check size={12} /> 已复制
-      {:else}
-        <Copy size={12} /> 复制
-      {/if}
-    </button>
-    <button
-      type="button"
-      class="sm ghost"
-      disabled={busy}
-      onmousedown={(event) => event.preventDefault()}
-      onclick={(event) => quoteMessage(event.currentTarget, source, text)}
-    >
-      <Reply size={12} /> 回复
-    </button>
-  </div>
-{/snippet}
-
-{#snippet quotePreview(quote: ChatQuote)}
-  <blockquote class="message-quote">{quote.text}</blockquote>
-{/snippet}
-
 <section class="chat-studio" aria-label={title}>
-  <header class="chat-top">
-    <div class="chat-top-left">
-      <span class="chat-avatar" data-role={agentNode?.role ?? "group"}>
-        {#if agentNode?.role === "assistant"}
-          <Compass size={15} />
-        {:else if agentNode?.role === "tech_director"}
-          <Layers size={15} />
-        {:else if agentNode?.role === "quality_gate"}
-          <ShieldCheck size={15} />
-        {:else if agentNode}
-          <Terminal size={15} />
-        {:else}
-          <Users size={15} />
-        {/if}
-      </span>
-      <div class="chat-title-group">
-        <div class="chat-title-row">
-          <h3>{title}</h3>
-          {#if agentNode}
-            <span class="pill sm-pill">{roleTypeLabel(agentNode.role)}</span>
-            <span
-              class="pill sm-pill"
-              class:running={agentNode.status === "running"}
-              class:succeeded={agentNode.status === "succeeded"}
-              class:failed={agentNode.status === "failed"}
-              class:waiting={agentNode.status === "waiting"}
-            >
-              {agentStatusLabel(agentNode.status)}
-            </span>
-          {/if}
-        </div>
-        {#if activity?.type === "role_activity"}
-          <span class="chat-subtitle">
-            {#if activity.model}
-              <code>{activity.model}</code> ·
-            {/if}
-            {activity.summary}
-          </span>
-        {/if}
+  {#if mode === "dm" && agentNode}
+    <div class="dm-strip">
+      <div class="dm-strip-left">
+        <Lock size={12} />
+        <strong>{memberLabel(session.agents, agentNode.id)}</strong>
+        <span class="pill sm-pill">{roleTypeLabel(agentNode.role)}</span>
+        <span
+          class="pill sm-pill"
+          class:running={agentNode.status === "running"}
+          class:succeeded={agentNode.status === "succeeded"}
+          class:failed={agentNode.status === "failed"}
+          class:waiting={agentNode.status === "waiting"}
+        >
+          {agentStatusLabel(agentNode.status)}
+        </span>
       </div>
-    </div>
-
-    <div class="chat-top-right">
       {#if hasBrief}
         <button
           type="button"
@@ -375,7 +347,7 @@
         </button>
       {/if}
     </div>
-  </header>
+  {/if}
 
   {#if showBrief && agentNode}
     <div class="agent-brief">
@@ -389,7 +361,7 @@
         <div class="brief-item">
           <span class="brief-label">验收标准</span>
           <ul>
-            {#each (agentNode.verification?.criteria ?? []) as item}
+            {#each agentNode.verification?.criteria ?? [] as item}
               <li>{item}</li>
             {/each}
           </ul>
@@ -399,7 +371,7 @@
         <div class="brief-item">
           <span class="brief-label">检查命令</span>
           <div class="brief-checks">
-            {#each (agentNode.verification?.checks ?? []) as cmd}
+            {#each agentNode.verification?.checks ?? [] as cmd}
               <code>{cmd}</code>
             {/each}
           </div>
@@ -425,198 +397,182 @@
       }}
     >
       {#if initialMessage || initialImages.length}
-        <article class="msg from-user">
-          <div class="msg-header"><strong class="msg-sender">你</strong></div>
-          <div class="msg-bubble">
-            {#if initialMessage}<p class="msg-text" data-quote-content>{initialMessage}</p>{/if}
-            <ImagePreviews images={initialImages} />
+        <article class="msg static-msg from-user" id="chat-message-goal" tabindex="-1">
+          {#if initialMessage}
+            <div class="msg-hover-actions">
+              <button
+                type="button"
+                class="sm ghost"
+                onclick={() => void copyText("initial", initialMessage)}
+              >
+                {#if copiedId === "initial"}
+                  <Check size={12} /> 已复制
+                {:else}
+                  <Copy size={12} /> 复制
+                {/if}
+              </button>
+              <button
+                type="button"
+                class="sm ghost"
+                disabled={busy}
+                onmousedown={(event) => event.preventDefault()}
+                onclick={(event) =>
+                  quoteMessage(event.currentTarget, { type: "goal" }, initialMessage)}
+              >
+                <Reply size={12} /> 回复
+              </button>
+            </div>
+          {/if}
+          <div class="msg-gutter">
+            <span class="msg-avatar" data-role="user">你</span>
           </div>
-          {#if initialMessage}{@render messageActions("initial", initialMessage, { type: "goal" })}{/if}
+          <div class="msg-main">
+            <div class="msg-header">
+              <strong class="msg-sender">你</strong>
+              <span class="meta-tag">任务目标</span>
+            </div>
+            <div class="msg-content">
+              {#if initialMessage}
+                <p class="msg-text" data-quote-content>{initialMessage}</p>
+              {/if}
+              <ImagePreviews images={initialImages} />
+            </div>
+          </div>
         </article>
       {/if}
 
-      {#each messages as message (message.id)}
-        {@const isUser = message.sender.type === "user"}
-        {@const senderRole =
-          message.sender.type === "role" ? roleType(message.sender.role) : message.sender.type}
-        <article
-          class="msg"
-          id={`chat-message-${message.id}`}
-          tabindex="-1"
-          class:from-user={isUser}
-          class:is-tool={message.kind === "tool"}
-          class:is-handoff={message.kind === "handoff"}
-        >
-          <div class="msg-header">
-            {#if !isUser}
-              <span class="msg-dot" data-role={senderRole}></span>
-            {/if}
-            <strong class="msg-sender">
-              {#if message.sender.type === "conversation"}
-                <span title={message.sender.role.task_id}>
-                  来自对话 {message.sender.role.task_id.slice(0, 8)}
-                </span>
-              {:else}
-                {message.sender.type === "user" ? "你" : roleName(message.sender.role)}
-              {/if}
-            </strong>
-            {#if message.kind === "handoff"}
-              <span class="kind-tag handoff">工作指令</span>
-            {:else if message.kind === "tool"}
-              <span class="kind-tag tool">工具调用</span>
-            {/if}
-            <time class="msg-time tabular" datetime={message.timestamp}>
-              {formatShortTime(message.timestamp)}
-            </time>
-          </div>
-
-          {#if message.kind === "tool"}
-            <details class="tool-card">
-              <summary class="tool-card-head">
-                <span class="tool-card-left">
-                  <Terminal size={13} />
-                  <span class="tool-card-title" data-quote-content>
-                    {message.content.split("\n")[0] || "工具输出"}
-                  </span>
-                </span>
-                <span class="tool-card-chevron"><ChevronDown size={14} /></span>
-              </summary>
-              <div class="tool-card-body">
-                <pre data-quote-content>{message.content}</pre>
-              </div>
-            </details>
-          {:else}
-            <div class="msg-bubble">
-              {#if message.recipients.length > 0}
-                <div class="msg-mentions">
-                  {#each message.recipients as target}
-                    <span class="mention-chip">@{roleName(target)}</span>
-                  {/each}
-                </div>
-              {/if}
-              {#if message.quote}
-                {@render quotePreview(message.quote)}
-              {/if}
-              <div data-quote-content>
-                {#if isUser}
-                  {#if message.content}<p class="msg-text">{#each conversationTextParts(message.content, window.location) as part}{#if part.href}<a href={part.href} onclick={(event) => followConversationLink(event, part.href!)}>{part.text}</a>{:else}{part.text}{/if}{/each}</p>{/if}
-                  <ImagePreviews images={message.images ?? []} />
-                {:else}
-                  <Markdown text={message.content} />
-                  <ImagePreviews images={message.images ?? []} />
-                {/if}
-                {#each message.artifacts ?? [] as artifact (artifact.id)}
-                  <ArtifactAttachment {session} taskId={message.task_id} {artifact} />
-                {/each}
-              </div>
-            </div>
-          {/if}
-
-          {@render messageActions(message.id, message.content, { type: "message", message_id: message.id })}
-
-          {#if message.deliveries.length > 0}
-            <div class="msg-deliveries">
-              {#each message.deliveries as d}
-                {@const key = `${message.id}:${d.role}`}
-                <span
-                  class="delivery-chip"
-                  class:delivered={d.status === "delivered"}
-                  class:pending={d.status === "pending" || d.status === "processing" || d.status === "interrupted"}
-                  class:failed={d.status === "failed"}
-                >
-                  {#if d.status === "delivered"}
-                    <Check size={11} />
-                  {:else if d.status === "pending" || d.status === "processing" || d.status === "interrupted"}
-                    <Clock size={11} />
-                  {:else}
-                    <AlertCircle size={11} />
-                  {/if}
-                  <span>
-                    {roleName(d.role)}
-                    {#if d.status === "pending"}
-                      · 等待接收
-                    {:else if d.status === "processing"}
-                      · 已读，处理中
-                    {:else if d.status === "interrupted"}
-                      · 已中断，继续时恢复
-                    {:else if d.status === "delivered"}
-                      · 已回复
-                    {:else}
-                      · {d.error || "回复失败"}
-                    {/if}
-                  </span>
-                  {#if isUser && d.status === "failed" && (!role || role === d.role)}
-                    {#if resendAttempts[key]?.sent}
-                      <span class="resend-status" role="status">已重发</span>
-                    {:else}
-                      <button
-                        type="button"
-                        class="sm ghost resend-message"
-                        aria-label={`重发给${roleName(d.role)}`}
-                        disabled={!session.connected || session.updating || busy || !!resending}
-                        onclick={() => void resend(message, d.role)}
-                      >
-                        <RotateCcw size={11} />
-                        {resending === key ? "重发中…" : "重发"}
-                      </button>
-                    {/if}
-                  {/if}
-                </span>
-                {#if resendError?.key === key}
-                  <span class="delivery-chip failed" role="alert">重发失败 · {resendError.message}</span>
-                {/if}
-              {/each}
-            </div>
-          {/if}
-        </article>
+      {#each timeline as item (item.id)}
+        {#if item.type === "date"}
+          <div class="date-divider"><span>{item.label}</span></div>
+        {:else if item.type === "tool_group"}
+          <ToolStepGroup
+            messages={item.messages}
+            {copiedId}
+            {busy}
+            oncopy={(id, text) => void copyText(id, text)}
+            onquote={quoteMessage}
+          />
+        {:else}
+          <ChatMessageRow
+            {session}
+            message={item.message}
+            {mode}
+            {role}
+            grouped={item.grouped}
+            {copiedId}
+            {busy}
+            {resending}
+            {resendAttempts}
+            {resendError}
+            {resolveQuoteSender}
+            oncopy={(id, text) => void copyText(id, text)}
+            onquote={quoteMessage}
+            onresend={(msg, rec) => void resend(msg, rec)}
+            onjumpQuote={jumpToQuote}
+            {onselectAgent}
+          />
+        {/if}
       {/each}
 
       {#if result}
-        <article class="msg">
-          <div class="msg-header"><strong class="msg-sender">助理</strong></div>
-          <div class="msg-bubble" data-quote-content><Markdown text={result} /></div>
-          {@render messageActions("result", result, { type: "result" })}
+        <article class="msg static-msg" id="chat-message-result" tabindex="-1">
+          <div class="msg-hover-actions">
+            <button
+              type="button"
+              class="sm ghost"
+              onclick={() => void copyText("result", result)}
+            >
+              {#if copiedId === "result"}
+                <Check size={12} /> 已复制
+              {:else}
+                <Copy size={12} /> 复制
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="sm ghost"
+              disabled={busy}
+              onmousedown={(event) => event.preventDefault()}
+              onclick={(event) =>
+                quoteMessage(event.currentTarget, { type: "result" }, result)}
+            >
+              <Reply size={12} /> 回复
+            </button>
+          </div>
+          <div class="msg-gutter">
+            <span class="msg-avatar" data-role="assistant"><Compass size={15} /></span>
+          </div>
+          <div class="msg-main">
+            <div class="msg-header">
+              <strong class="msg-sender">助理</strong>
+              <span class="meta-tag delivery">已交付</span>
+            </div>
+            <div class="msg-content delivery-box" data-quote-content>
+              <Markdown text={result} />
+            </div>
+          </div>
         </article>
       {/if}
 
       {#if failedTask}
-        <section class="task-failure">
-          <p role="status"><AlertCircle size={14} /> 任务未完成</p>
-          {#if failure}
-            <details>
-              <summary>错误详情</summary>
-              <p>{failure}</p>
-            </details>
-          {/if}
-          <div class="row-gap">
-            {#if session.ready}
-              <button type="button" class="sm primary" disabled={retrying} onclick={onretry}>
-                <RotateCcw size={13} /> {retrying ? "正在重试…" : "重试失败任务"}
-              </button>
+        <div class="failure-wrap">
+          <section class="task-failure">
+            <p role="status"><AlertCircle size={14} /> 任务未完成</p>
+            {#if failure}
+              <details>
+                <summary>错误详情</summary>
+                <p>{failure}</p>
+              </details>
             {/if}
-            <button type="button" class="sm" disabled={!!retrying}
-              onclick={() => session.openSettings(session.connected ? "models" : "connection")}>
-              {session.connected ? "模型设置" : "连接设置"}
-            </button>
-          </div>
-          {#if retryError}
-            <p role="alert">无法恢复任务：{retryError}</p>
-          {/if}
-        </section>
+            <div class="row-gap">
+              {#if session.ready}
+                <button
+                  type="button"
+                  class="sm primary"
+                  disabled={retrying}
+                  onclick={onretry}
+                >
+                  <RotateCcw size={13} />
+                  {retrying ? "正在重试…" : "重试失败任务"}
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="sm"
+                disabled={!!retrying}
+                onclick={() =>
+                  session.openSettings(session.connected ? "models" : "connection")}
+              >
+                {session.connected ? "模型设置" : "连接设置"}
+              </button>
+            </div>
+            {#if retryError}
+              <p role="alert">无法恢复任务：{retryError}</p>
+            {/if}
+          </section>
+        </div>
       {/if}
 
       {#if failed}
-        <article class="msg from-user">
-          <div class="msg-bubble failed-bubble">
-            {#if failed.quote}{@render quotePreview(failed.quote)}{/if}
-            {#if failed.content}<p class="msg-text">{failed.content}</p>{/if}
-            <ImagePreviews images={failed.images} />
+        <article class="msg static-msg from-user failed-row">
+          <div class="msg-gutter">
+            <span class="msg-avatar" data-role="user">你</span>
           </div>
-          <div class="msg-deliveries">
-            <span class="delivery-chip failed">
+          <div class="msg-main">
+            <div class="msg-header">
+              <strong class="msg-sender">你</strong>
+            </div>
+            <div class="msg-content failed-box">
+              {#if failed.quote}
+                <blockquote class="inline-quote">{failed.quote.text}</blockquote>
+              {/if}
+              {#if failed.content}<p class="msg-text">{failed.content}</p>{/if}
+              <ImagePreviews images={failed.images} />
+            </div>
+            <div class="failed-hint">
               <AlertCircle size={11} />
-              发送失败 · {error} · 点击发送即可重试
-            </span>
+              <span>发送失败 · {error} · 点击发送即可重试</span>
+            </div>
           </div>
         </article>
       {/if}
@@ -635,174 +591,25 @@
     {/if}
   </div>
 
-  <form
-    class="chat-composer"
-    onsubmit={(e) => {
-      e.preventDefault();
-      void submit();
-    }}
-  >
-    {#if !role && taskRoles.length > 0}
-      <div class="recipient-bar" aria-label="消息接收对象">
-        {#each taskRoles as id}
-          <button
-            type="button"
-            class="recipient-pill"
-            class:selected={recipients.includes(id) && !broadcast}
-            aria-pressed={recipients.includes(id) && !broadcast}
-            onclick={() => toggleRecipient(id)}
-          >
-            @{roleName(id)}
-          </button>
-        {/each}
-        <button
-          type="button"
-          class="recipient-pill broadcast-pill"
-          class:selected={broadcast}
-          aria-pressed={broadcast}
-          onclick={() => {
-            broadcast = !broadcast;
-            recipients = [];
-          }}
-        >
-          <Megaphone size={11} />
-          @全体成员
-        </button>
-      </div>
-    {/if}
-
-    {#if draftQuote}
-      <div class="draft-quote" aria-label="待发送的引用">
-        {@render quotePreview(draftQuote)}
-        <button type="button" class="sm ghost" aria-label="移除引用" disabled={busy} onclick={() => draftQuote = null}>
-          <X size={14} />
-        </button>
-      </div>
-    {/if}
-    <ImagePreviews images={clipboard.images} remove={(index) => clipboard.remove(index)} disabled={busy} />
-    {#if clipboard.error}<div role="alert">{clipboard.error}</div>{/if}
-    {#if session.updating}<div role="status">Polaris 正在更新，暂时无法发送消息。</div>{/if}
-    <div class="composer-box">
-      <textarea
-        aria-label="聊天消息"
-        rows="2"
-        bind:this={composer}
-        bind:value={draft}
-        onpaste={(event) => void clipboard.paste(event, busy)}
-        placeholder={role
-          ? `给 ${roleName(role)} 发送${failedTask ? "消息" : "补充指令或提问"}…`
-          : failedTask ? "询问本次任务…" : "发送消息调整方向；未选择 @ 对象时默认发给助理…"}
-        onkeydown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-            e.preventDefault();
-            void submit();
-          }
-        }}
-      ></textarea>
-      <div class="composer-bar">
-        <span class="target-hint">
-          发送给
-          <strong>
-            {broadcast
-              ? "全体成员"
-              : targets.length
-                ? targets.map(roleName).join("、")
-                : "助理"}
-          </strong>
-        </span>
-        <div class="row-gap">
-          <span class="kbd-hint">⌘↵</span>
-          <button
-            class="primary sm"
-            disabled={!session.connected || session.updating || (!draft.trim() && !clipboard.images.length) || clipboard.reading || busy || !!resending}
-            type="submit"
-          >
-            <Send size={13} />
-            <span>{busy ? "发送中…" : "发送"}</span>
-          </button>
-        </div>
-      </div>
-    </div>
-  </form>
+  <ChatComposer
+    bind:this={composerRef}
+    {session}
+    {mode}
+    {role}
+    {failedTask}
+    {busy}
+    {resending}
+    bind:draft
+    bind:draftQuote
+    quoteSender={draftQuote ? resolveQuoteSender(draftQuote.source) : ""}
+    bind:recipients
+    bind:broadcast
+    {clipboard}
+    onsubmit={submit}
+  />
 </section>
 
-<dialog
-  bind:this={dialog}
-  class="modal"
-  onclose={() => {
-    confirmation = "";
-  }}
->
-  <form
-    onsubmit={(e) => {
-      e.preventDefault();
-      if (confirmation !== "YES") return;
-      dialog.close();
-      void submit(true);
-    }}
-  >
-    <div class="modal-header">
-      <div class="row-gap">
-        <Megaphone size={16} />
-        <h3>广播给全体成员</h3>
-      </div>
-      <button
-        type="button"
-        class="icon-btn"
-        aria-label="取消广播"
-        onclick={() => dialog.close()}
-      >
-        <X size={16} />
-      </button>
-    </div>
-    <div class="modal-body">
-      <p class="secondary">
-        当前任务中的所有角色都会同时收到这条消息并据此调整行为。请输入
-        <strong>YES</strong> 确认发送。
-      </p>
-      <div class="field">
-        <label class="field-label" for="broadcast-confirm">确认文字</label>
-        <input
-          id="broadcast-confirm"
-          bind:this={confirmInput}
-          bind:value={confirmation}
-          aria-label="输入 YES 确认广播"
-          placeholder="输入 YES"
-          autocomplete="off"
-        />
-      </div>
-    </div>
-    <div class="modal-footer">
-      <button type="button" onclick={() => dialog.close()}>取消</button>
-      <button class="primary" type="submit" disabled={confirmation !== "YES"}>
-        确认发送
-      </button>
-    </div>
-  </form>
-</dialog>
-
 <style>
-  .draft-quote {
-    display: flex;
-    align-items: start;
-    gap: 0.5rem;
-    min-width: 0;
-  }
-  .draft-quote .message-quote { flex: 1; }
-  .message-quote {
-    margin: 0 0 0.35rem;
-    border-inline-start: 2px solid currentColor;
-    padding-inline-start: 0.6rem;
-    max-height: 8em;
-    overflow: auto;
-    overflow-wrap: anywhere;
-    white-space: pre-wrap;
-    font-size: 0.9em;
-    opacity: 0.8;
-  }
-
-  .composer-bar > .row-gap { margin-inline-start: auto; }
-
   .chat-studio {
     display: flex;
     flex-direction: column;
@@ -811,67 +618,30 @@
     background: var(--bg-canvas);
   }
 
-  .chat-top {
+  .dm-strip {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 12px 18px;
+    gap: 10px;
+    padding: 7px 20px;
     border-bottom: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
+    background: var(--bg-surface-2);
+    font-size: 12px;
     flex-shrink: 0;
   }
 
-  .chat-top-left {
-    display: flex;
-    align-items: center;
-    gap: 11px;
-    min-width: 0;
-  }
-
-  .chat-avatar {
-    width: 32px;
-    height: 32px;
-    border-radius: 9px;
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .chat-avatar[data-role="tech_director"] {
-    background: var(--status-director-soft);
-    color: var(--status-director);
-  }
-
-  .chat-avatar[data-role="quality_gate"] {
-    background: var(--status-info-soft);
-    color: var(--status-info);
-  }
-
-  .chat-avatar[data-role="executor"] {
-    background: var(--status-running-soft);
-    color: var(--status-running);
-  }
-
-  .chat-title-group {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .chat-title-row {
+  .dm-strip-left {
     display: flex;
     align-items: center;
     gap: 7px;
+    color: var(--text-secondary);
+    min-width: 0;
     flex-wrap: wrap;
   }
 
-  .chat-title-row h3 {
-    font-size: 14px;
-    font-weight: 620;
+  .dm-strip-left strong {
+    color: var(--text-primary);
+    font-weight: 600;
   }
 
   .sm-pill {
@@ -879,32 +649,15 @@
     padding: 1px 7px;
   }
 
-  .chat-subtitle {
-    font-size: 12px;
-    color: var(--text-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .chat-top-right {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-
   .brief-active {
     background: var(--accent-soft) !important;
-    color: var(--accent) !important;
+    color: var(--text-primary) !important;
   }
 
-
-  /* Agent Brief Drawer */
   .agent-brief {
-    padding: 12px 18px;
+    padding: 12px 20px;
     border-bottom: 1px solid var(--border-subtle);
-    background: var(--bg-surface-2);
+    background: var(--bg-surface);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -926,7 +679,6 @@
     letter-spacing: 0.04em;
     color: var(--text-muted);
   }
-
 
   .brief-item ul {
     margin: 0;
@@ -950,7 +702,6 @@
     color: var(--text-secondary);
   }
 
-  /* Message Stream */
   .chat-body-wrap {
     position: relative;
     flex: 1;
@@ -959,11 +710,211 @@
     flex-direction: column;
   }
 
+  .chat-stream {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px 0 22px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .date-divider {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 24px 6px;
+    color: var(--text-muted);
+    font-size: 11px;
+  }
+
+  .date-divider::before,
+  .date-divider::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--border-subtle);
+  }
+
+  /* Static Goal / Result / Failed Message Rows (matching ChatMessageRow layout) */
+  .static-msg {
+    position: relative;
+    display: grid;
+    grid-template-columns: 34px minmax(0, 1fr);
+    gap: 12px;
+    padding: 8px 24px;
+    transition: background 0.12s ease;
+  }
+
+  .static-msg.from-user {
+    background: var(--msg-user-bg);
+  }
+
+  .static-msg:hover {
+    background: var(--msg-hover-bg);
+  }
+
+  .static-msg:global(.msg-flash) {
+    animation: static-flash 1.4s ease;
+  }
+
+  @keyframes static-flash {
+    0% {
+      background: var(--accent-soft);
+    }
+    100% {
+      background: transparent;
+    }
+  }
+
+  .static-msg .msg-hover-actions {
+    position: absolute;
+    top: -11px;
+    right: 24px;
+    display: none;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 3px;
+    border-radius: 8px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-sm);
+    z-index: 6;
+  }
+
+  .static-msg:hover .msg-hover-actions,
+  .static-msg:focus-within .msg-hover-actions {
+    display: inline-flex;
+  }
+
+  @media (hover: none) {
+    .static-msg .msg-hover-actions {
+      position: static;
+      display: inline-flex;
+      grid-column: 2;
+      justify-self: start;
+      order: 10;
+      margin-top: 4px;
+      border: 0;
+      box-shadow: none;
+      background: transparent;
+      padding: 0;
+    }
+  }
+
+  .static-msg .msg-gutter {
+    display: flex;
+    justify-content: center;
+    padding-top: 1px;
+  }
+
+  .static-msg .msg-avatar {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    display: grid;
+    place-items: center;
+    font-size: 12px;
+    font-weight: 650;
+    background: var(--role-assistant-soft);
+    color: var(--role-assistant);
+    border: 1px solid color-mix(in srgb, var(--role-assistant) 24%, transparent);
+  }
+
+  .static-msg .msg-avatar[data-role="user"] {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: var(--accent);
+  }
+
+  .static-msg .msg-main {
+    min-width: 0;
+    max-width: 860px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .static-msg .msg-header {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+  }
+
+  .static-msg .msg-sender {
+    font-size: 13.5px;
+    font-weight: 620;
+    color: var(--text-primary);
+  }
+
+  .static-msg .meta-tag {
+    font-size: 10.5px;
+    font-weight: 550;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface-2);
+    color: var(--text-muted);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .static-msg .meta-tag.delivery {
+    background: var(--status-success-soft);
+    color: var(--status-success);
+    border-color: color-mix(in srgb, var(--status-success) 26%, transparent);
+  }
+
+  .static-msg .msg-text {
+    white-space: pre-wrap;
+    font-size: 14px;
+    line-height: 1.62;
+    color: var(--text-primary);
+  }
+
+  .static-msg .delivery-box {
+    padding: 11px 14px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+  }
+
+  .failed-box {
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid color-mix(in srgb, var(--status-danger) 45%, transparent);
+    background: var(--status-danger-soft);
+  }
+
+  .inline-quote {
+    margin: 0 0 6px;
+    padding-left: 8px;
+    border-left: 2px solid var(--border-strong);
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .failed-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--status-danger);
+    margin-top: 2px;
+  }
+
+  /* Task Failure Recovery Block */
+  .failure-wrap {
+    padding: 10px 24px 6px 70px;
+    max-width: 930px;
+  }
+
   .task-failure {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
     gap: 8px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--status-danger-soft);
+    border: 1px solid color-mix(in srgb, var(--status-danger) 30%, transparent);
     font-size: 13px;
     overflow-wrap: anywhere;
   }
@@ -973,242 +924,8 @@
     align-items: center;
     gap: 6px;
     color: var(--status-danger);
-  }
-
-  .chat-stream {
-    flex: 1;
-    overflow-y: auto;
-    padding: 20px 22px;
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-  }
-
-  .msg {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    max-width: min(84%, 720px);
-    align-self: flex-start;
-    min-width: 0;
-  }
-
-  .msg.from-user {
-    align-self: flex-end;
-    align-items: flex-end;
-  }
-
-  .msg.is-tool {
-    width: min(100%, 720px);
-    max-width: min(94%, 760px);
-  }
-
-  .msg-header {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 12px;
-    padding: 0 2px;
-  }
-
-  .msg-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--accent);
-  }
-
-  .msg-dot[data-role="tech_director"] {
-    background: var(--status-director);
-  }
-
-  .msg-dot[data-role="quality_gate"] {
-    background: var(--status-info);
-  }
-
-  .msg-dot[data-role="executor"] {
-    background: var(--status-running);
-  }
-
-  .msg-sender {
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .kind-tag {
-    font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: var(--radius-pill);
     font-weight: 550;
   }
-
-  .kind-tag.handoff {
-    background: var(--status-director-soft);
-    color: var(--status-director);
-  }
-
-  .kind-tag.tool {
-    background: var(--status-info-soft);
-    color: var(--status-info);
-  }
-
-  .msg-time {
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
-  .msg-bubble {
-    padding: 11px 15px;
-    border-radius: 4px 14px 14px 14px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
-    box-shadow: var(--shadow-sm);
-    overflow-wrap: anywhere;
-  }
-
-  .msg.from-user .msg-bubble {
-    border-radius: 14px 4px 14px 14px;
-    background: color-mix(in srgb, var(--accent) 13%, var(--bg-surface));
-    border-color: var(--accent-border);
-  }
-
-  .msg.is-handoff .msg-bubble {
-    border-left: 3px solid var(--status-director);
-  }
-
-  .failed-bubble {
-    border-color: color-mix(in srgb, var(--status-danger) 55%, transparent) !important;
-  }
-
-  .msg-mentions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-    margin-bottom: 6px;
-  }
-
-  .mention-chip {
-    font-size: 11.5px;
-    font-weight: 550;
-    color: var(--accent);
-    background: var(--accent-soft);
-    padding: 1px 7px;
-    border-radius: var(--radius-pill);
-  }
-
-  .msg-text {
-    white-space: pre-wrap;
-    font-size: 13.5px;
-    line-height: 1.65;
-    color: var(--text-primary);
-  }
-
-  /* Tool Accordion Card */
-  .tool-card {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    background: var(--bg-surface);
-    overflow: hidden;
-    width: 100%;
-  }
-
-  .tool-card-head {
-    list-style: none;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 9px 12px;
-    cursor: pointer;
-    user-select: none;
-    color: var(--text-secondary);
-    transition: background 0.14s ease;
-  }
-
-  .tool-card-head::-webkit-details-marker {
-    display: none;
-  }
-
-  .tool-card-head:hover {
-    background: var(--bg-surface-2);
-    color: var(--text-primary);
-  }
-
-  .tool-card-left {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-
-  .tool-card-title {
-    font-family: var(--font-mono);
-    font-size: 12px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .tool-card-chevron {
-    display: flex;
-    flex-shrink: 0;
-    transition: transform 0.16s ease;
-  }
-
-  .tool-card[open] .tool-card-chevron {
-    transform: rotate(180deg);
-  }
-
-  .tool-card-body {
-    border-top: 1px solid var(--border-subtle);
-    background: var(--bg-code);
-    padding: 8px 12px 12px;
-  }
-
-  .msg-actions {
-    display: flex;
-    gap: 4px;
-  }
-
-  .tool-card-body pre {
-    max-height: 320px;
-    overflow-y: auto;
-    font-size: 12px;
-    line-height: 1.6;
-  }
-
-  /* Deliveries */
-  .msg-deliveries {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    padding: 0 2px;
-  }
-
-  .delivery-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
-  .delivery-chip.delivered {
-    color: var(--status-success);
-  }
-
-  .delivery-chip.failed {
-    color: var(--status-danger);
-  }
-
-  .resend-message,
-  .resend-status {
-    white-space: nowrap;
-  }
-
-  /* Empty State */
-
-
 
   .jump-bottom {
     position: absolute;
@@ -1223,109 +940,26 @@
     font-size: 12px;
   }
 
-  /* Composer */
-  .chat-composer {
-    padding: 12px 18px 16px;
-    border-top: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    display: flex;
-    flex-direction: column;
-    gap: 9px;
-    flex-shrink: 0;
-  }
-
-  .recipient-bar {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .recipient-pill {
-    padding: 3px 9px;
-    font-size: 11.5px;
-    border-radius: var(--radius-pill);
-    background: var(--bg-surface-2);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-  }
-
-  .recipient-pill.selected {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-  }
-
-  .recipient-pill.broadcast-pill.selected {
-    background: var(--status-warn-soft);
-    border-color: color-mix(in srgb, var(--status-warn) 40%, transparent);
-    color: var(--status-warn);
-  }
-
-  .composer-box {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    background: var(--bg-input);
-    overflow: hidden;
-    transition: border-color 0.15s ease, box-shadow 0.15s ease;
-  }
-
-  .composer-box:focus-within {
-    border-color: var(--accent-border);
-    box-shadow: 0 0 0 3px var(--accent-soft);
-  }
-
-  .composer-box textarea {
-    border: 0 !important;
-    background: transparent !important;
-    box-shadow: none !important;
-    padding: 10px 12px 6px !important;
-    font-size: 13.5px;
-    min-height: 54px;
-    max-height: 160px;
-    resize: none;
-  }
-
-  .composer-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 6px 10px 8px 12px;
-  }
-
-  .target-hint {
-    font-size: 11.5px;
-    color: var(--text-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .target-hint strong {
-    color: var(--text-secondary);
-    font-weight: 600;
-  }
-
-  .kbd-hint {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
   @media (max-width: 600px) {
-    .chat-stream {
-      padding: 14px 12px;
+    .static-msg {
+      padding: 7px 12px;
+      gap: 9px;
+      grid-template-columns: 28px minmax(0, 1fr);
     }
-    .msg {
-      max-width: 94%;
+    .static-msg .msg-avatar {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      font-size: 11px;
     }
-    .chat-top,
-    .chat-composer {
-      padding-left: 12px;
-      padding-right: 12px;
+    .dm-strip {
+      padding: 7px 12px;
     }
-    .kbd-hint {
-      display: none;
+    .failure-wrap {
+      padding: 8px 12px;
+    }
+    .date-divider {
+      padding: 8px 12px 4px;
     }
   }
 </style>

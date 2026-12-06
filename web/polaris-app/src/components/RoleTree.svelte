@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ShieldCheck, GitFork } from "@lucide/svelte";
+  import { ShieldCheck, GitFork, Hash } from "@lucide/svelte";
   import RoleCard from "./RoleCard.svelte";
   import type {
     AgentId,
@@ -14,13 +14,19 @@
     events,
     messages,
     selected,
+    activeChannel,
+    groupMessageCount = 0,
     onselect,
+    onselectGroup,
   }: {
     nodes: AgentNode[];
     events: Event[];
     messages: ChatMessage[];
     selected: AgentId | null;
+    activeChannel: string;
+    groupMessageCount?: number;
     onselect: (id: AgentId) => void;
+    onselectGroup: () => void;
   } = $props();
 
   const command = $derived(nodes.filter((n) => n.role !== "quality_gate"));
@@ -37,6 +43,7 @@
   <div class="tree-node" class:is-child={depth > 0}>
     <RoleCard
       {node}
+      {nodes}
       {events}
       messageCount={countFor(node.id)}
       selected={selected === node.id}
@@ -53,13 +60,38 @@
 {/snippet}
 
 <div class="role-tree" aria-label="角色组织树">
+  {#if nodes.length > 1 || activeChannel === "all"}
+    <div class="tree-section">
+      <div class="tree-section-head">
+        <span class="tree-section-title">频道</span>
+      </div>
+      <button
+        type="button"
+        class="channel-row"
+        class:selected={activeChannel === "all"}
+        onclick={onselectGroup}
+      >
+        <span class="channel-icon"><Hash size={13} /></span>
+        <div class="channel-body">
+          <div class="channel-top">
+            <strong>全体成员群聊</strong>
+            <span class="muted tabular">{nodes.length} 人</span>
+          </div>
+          {#if groupMessageCount > 0}
+            <span class="channel-sub">{groupMessageCount} 条公开消息</span>
+          {/if}
+        </div>
+      </button>
+    </div>
+  {/if}
+
   <div class="tree-section">
     <div class="tree-section-head">
       <span class="tree-section-title">
-        <GitFork size={13} />
+        <GitFork size={12} />
         <span>指挥树</span>
       </span>
-      <span class="muted tabular">{command.length} 名成员</span>
+      <span class="muted tabular">{command.length}</span>
     </div>
 
     {#if roots.length > 0}
@@ -77,7 +109,7 @@
     <div class="tree-section quality-section">
       <div class="tree-section-head">
         <span class="tree-section-title quality">
-          <ShieldCheck size={13} />
+          <ShieldCheck size={12} />
           <span>独立旁路质检</span>
         </span>
         <span class="muted tabular">{quality.length}</span>
@@ -86,6 +118,7 @@
         {#each quality as node (node.id)}
           <RoleCard
             {node}
+            {nodes}
             {events}
             messageCount={countFor(node.id)}
             selected={selected === node.id}
@@ -101,83 +134,144 @@
   .role-tree {
     display: flex;
     flex-direction: column;
-    gap: 18px;
+    gap: 16px;
   }
 
   .tree-section {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 6px;
   }
 
   .tree-section-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 2px;
+    padding: 0 4px;
   }
 
   .tree-section-title {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    font-size: 11.5px;
+    gap: 5px;
+    font-size: 11px;
     font-weight: 600;
-    letter-spacing: 0.03em;
+    letter-spacing: 0.04em;
     color: var(--text-muted);
     text-transform: uppercase;
   }
 
   .tree-section-title.quality {
-    color: var(--status-info);
+    color: var(--role-qa);
+  }
+
+  .channel-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 8px 9px;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    border: 1px solid transparent;
+    text-align: left;
+    white-space: normal;
+  }
+
+  .channel-row:hover {
+    background: var(--bg-surface);
+    border-color: var(--border-subtle);
+  }
+
+  .channel-row.selected {
+    background: var(--bg-surface-2);
+    border-color: var(--border);
+  }
+
+  .channel-icon {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    background: var(--bg-surface-2);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .channel-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .channel-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .channel-top strong {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .channel-sub {
+    font-size: 11px;
+    color: var(--text-muted);
   }
 
   .tree-roots,
   .quality-list {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 3px;
   }
 
   .tree-node {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 3px;
     position: relative;
     min-width: 0;
   }
 
   .tree-children {
-    margin-left: 14px;
-    padding-left: 14px;
-    border-left: 1.5px solid var(--border);
+    margin-left: 13px;
+    padding-left: 11px;
+    border-left: 1px solid var(--border);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 3px;
     position: relative;
   }
 
   .tree-node.is-child::before {
     content: "";
     position: absolute;
-    left: -14px;
-    top: 22px;
-    width: 14px;
-    height: 1.5px;
+    left: -11px;
+    top: 19px;
+    width: 11px;
+    height: 1px;
     background: var(--border);
   }
 
   .quality-section {
-    padding-top: 14px;
-    border-top: 1px dashed var(--border);
+    padding-top: 12px;
+    border-top: 1px solid var(--border-subtle);
   }
 
   .tree-empty {
-    padding: 20px 14px;
+    padding: 16px 12px;
     text-align: center;
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--text-muted);
     border: 1px dashed var(--border);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-sm);
   }
 </style>

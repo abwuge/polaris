@@ -81,15 +81,28 @@
   .markdown :global(p), .markdown :global(ul), .markdown :global(ol), .markdown :global(pre), .markdown :global(blockquote), .markdown :global(table) { margin: 0.75em 0; }
   .markdown :global(h1), .markdown :global(h2), .markdown :global(h3), .markdown :global(h4), .markdown :global(h5), .markdown :global(h6) { font-size: 1.15em; margin: 1em 0 0.4em; }
   .markdown :global(ul), .markdown :global(ol) { padding-inline-start: 1.6em; }
-  .markdown :global(code) { font-family: var(--font-mono); background: var(--bg-surface-2); }
-  .markdown :global(pre) {
-    padding: 10px 12px;
-    border-radius: var(--radius-sm);
+  .markdown :global(code) {
+    font-family: var(--font-mono);
     background: var(--bg-surface-2);
+    padding: 0.12em 0.38em;
+    border-radius: 4px;
+    font-size: 0.9em;
+  }
+  .markdown :global(pre) {
+    padding: 11px 13px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-code);
+    border: 1px solid var(--border-subtle);
     overflow-x: auto;
   }
-  .markdown :global(blockquote) { border-left: 2px solid var(--border); padding-left: 12px; }
-  .markdown :global(table) { border-collapse: collapse; }
-  .markdown :global(th), .markdown :global(td) { border: 1px solid var(--border); padding: 5px 8px; text-align: left; }
-  .markdown :global(a) { color: var(--accent); text-decoration: underline; }
+  .markdown :global(pre code) {
+    background: transparent;
+    padding: 0;
+    font-size: 12px;
+  }
+  .markdown :global(blockquote) { border-left: 2.5px solid var(--border-strong); padding-left: 12px; color: var(--text-secondary); }
+  .markdown :global(table) { border-collapse: collapse; width: max-content; max-width: 100%; display: block; overflow-x: auto; }
+  .markdown :global(th), .markdown :global(td) { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }
+  .markdown :global(th) { background: var(--bg-surface-2); font-weight: 600; }
+  .markdown :global(a) { color: var(--link-color); text-decoration: underline; text-underline-offset: 2px; }
 </style>
