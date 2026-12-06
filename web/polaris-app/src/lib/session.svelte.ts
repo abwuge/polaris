@@ -43,11 +43,9 @@ export type View = "tasks" | "todos" | "memory" | "settings";
 export type SettingsTab =
   | "models"
   | "execution"
-  | "context"
   | "memory"
-  | "appearance"
-  | "connection"
-  | "plugins";
+  | "plugins"
+  | "connection";
 
 export class Session {
   view = $state<View>("tasks");

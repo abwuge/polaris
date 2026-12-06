@@ -42,10 +42,7 @@
 
 <section class="surface-card settings-card">
   <div class="card-head">
-    <h2>已保存的工作环境</h2>
-    <p class="field-hint">
-      桌面端自动发现并连接本机服务；网页端可填写远程服务的连接地址。
-    </p>
+    <h2>工作环境</h2>
   </div>
 
   <div class="env-list">
@@ -65,8 +62,8 @@
             <div class="row-gap">
               <strong>{p.id === "desktop-local" ? "本机" : p.label}</strong>
               {#if isCurrent}
-                <span class="pill running">
-                  <span class="status-dot running"></span>
+                <span class="pill success">
+                  <span class="status-dot online"></span>
                   已连接
                 </span>
               {/if}

@@ -8,24 +8,36 @@
 
 <section class="surface-card settings-card">
   <div class="card-head">
-    <div>
-      <h2>上下文压缩</h2>
-      <p class="field-hint">
-        GPT 模型优先调用接口级远程压缩；其他模型自动将较早的执行历史整理为摘要。当前目标、验收标准、用户补充与最近步骤始终保留原文。
-      </p>
-    </div>
+    <h2>上下文压缩</h2>
   </div>
 
-  <div class="switch-card">
-    <label class="switch-row">
-      <input type="checkbox" bind:checked={config.enabled} />
-      <div>
+  <div class="setting-rows">
+    <label class="setting-row">
+      <div class="setting-info">
         <strong>自动压缩执行历史</strong>
         <span class="field-hint">
-          长任务运行中自动控制上下文长度，避免溢出与 token 浪费。
+          GPT 模型调用远程压缩，其他模型生成摘要；目标、验收标准与最近步骤保持原文。
         </span>
       </div>
+      <span class="switch-row">
+        <input type="checkbox" bind:checked={config.enabled} />
+      </span>
     </label>
+
+    {#if config.enabled}
+      <div class="setting-row">
+        <div class="setting-info">
+          <label for="ctx-keep-steps"><strong>保留原文的最近步数</strong></label>
+        </div>
+        <input
+          id="ctx-keep-steps"
+          class="compact-num"
+          type="number"
+          min="1"
+          bind:value={config.keep_recent_steps}
+        />
+      </div>
+    {/if}
   </div>
 
   {#if config.enabled}
@@ -33,29 +45,16 @@
       <summary>
         <span class="row-gap">
           <SlidersHorizontal size={14} />
-          <span>触发阈值与保留策略</span>
+          <span>提前压缩阈值</span>
         </span>
         <ChevronDown size={14} />
       </summary>
       <div class="disclosure-body">
-        <div class="field-grid">
-          <OptionalNumber
-            label="提前压缩的历史长度（UTF-8 字节）"
-            bind:value={config.trigger_bytes}
-            placeholder="根据模型接口限制触发"
-          />
-          <div class="field">
-            <label class="field-label" for="ctx-keep-steps">
-              保留原文的最近步数
-            </label>
-            <input
-              id="ctx-keep-steps"
-              type="number"
-              min="1"
-              bind:value={config.keep_recent_steps}
-            />
-          </div>
-        </div>
+        <OptionalNumber
+          label="提前压缩的历史长度（UTF-8 字节）"
+          bind:value={config.trigger_bytes}
+          placeholder="根据模型接口限制触发"
+        />
       </div>
     </details>
   {/if}
@@ -65,34 +64,58 @@
   .settings-card {
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 14px;
   }
 
   .card-head {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 3px;
   }
 
-  .switch-card {
-    padding: 13px 14px;
+  .setting-rows {
+    border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
     background: var(--bg-surface-2);
-    border: 1px solid var(--border-subtle);
+    overflow: hidden;
   }
 
-  .switch-card .switch-row {
-    align-items: flex-start;
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 12px 14px;
+    cursor: pointer;
   }
 
-  .switch-card .switch-row div {
+  .setting-row + .setting-row {
+    border-top: 1px solid var(--border-subtle);
+    cursor: default;
+  }
+
+  .setting-info {
+    flex: 1 1 180px;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 2px;
   }
 
-  .switch-card strong {
-    font-size: 13.5px;
+  .setting-info strong {
+    font-size: 13px;
     font-weight: 600;
+  }
+
+  .compact-num {
+    width: 96px !important;
+    flex-shrink: 0;
+    text-align: center;
+  }
+
+  @media (max-width: 520px) {
+    .setting-row {
+      flex-wrap: wrap;
+    }
   }
 </style>

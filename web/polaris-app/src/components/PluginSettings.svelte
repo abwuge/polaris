@@ -96,63 +96,75 @@
 </script>
 
 <section class="surface-card plugin-section">
-  <h2>已安装的插件</h2>
-  {#each session.plugins as plugin (plugin.manifest.id)}
-    {@const { manifest, config, error } = plugin}
-    <div class="plugin-row">
-      <div class="row-between">
-        <div>
-          <strong>{manifest.name}</strong>
-          <p class="field-hint">{manifest.description}</p>
-        </div>
-        <div class="row-gap">
-          <button class="sm" disabled={busy} onclick={() => toggle(plugin)}>{active(plugin) ? "停用" : "启用"}</button>
-          <button class="sm danger" disabled={busy} onclick={() => remove(manifest.id)}>卸载</button>
-        </div>
-      </div>
-      {#if error}<p class="field-hint">{error}</p>{/if}
-      {#if manifest.settings.length}
-        <form onsubmit={(event) => {
-          event.preventDefault();
-          void apply(async () => {
-            await session.request({ type: "set_plugin_config", id: manifest.id, config: { ...config, ...configs[manifest.id] } });
-            delete configs[manifest.id];
-            await session.request({ type: "list_plugins" });
-          }, "插件设置已保存");
-        }}>
-          {#each manifest.settings as field (field.id)}
-            <label class="field-label" for={manifest.id + "-" + field.id}>{field.label}</label>
-            <input id={manifest.id + "-" + field.id} placeholder={field.placeholder}
-              value={configs[manifest.id]?.[field.id] ?? config[field.id] ?? field.default}
-              oninput={(event) => {
-                configs[manifest.id] = { ...configs[manifest.id], [field.id]: event.currentTarget.value };
-              }} />
-          {/each}
-          <button class="sm" disabled={busy}>保存设置</button>
-        </form>
-      {/if}
-    </div>
-  {/each}
+  <div class="row-between">
+    <h2>已安装的插件</h2>
+    <button class="primary sm" type="button" disabled={busy} onclick={() => packageFile.click()}>
+      {transfer !== null && transfer < 1 ? `正在上传 ${Math.floor(transfer * 100)}%` : busy ? "处理中…" : "安装 ZIP 插件"}
+    </button>
+  </div>
 
-  {#each localOnly as plugin (plugin.id)}
-    <div class="plugin-row row-between">
-      <strong>{plugin.label}</strong>
-      <button class="sm danger" disabled={busy} onclick={() => apply(async () => {
-        removeTransport(plugin.id);
-      }, "插件已卸载")}>卸载</button>
-    </div>
-  {/each}
+  {#if session.plugins.length || localOnly.length}
+    <div class="plugin-list">
+      {#each session.plugins as plugin (plugin.manifest.id)}
+        {@const { manifest, config, error } = plugin}
+        {@const isActive = active(plugin)}
+        <div class="plugin-row">
+          <div class="row-between plugin-head">
+            <div class="plugin-info">
+              <div class="row-gap">
+                <strong>{manifest.name}</strong>
+                <span class="pill sm-pill" class:success={isActive}>
+                  {isActive ? "已启用" : "未启用"}
+                </span>
+              </div>
+              <p class="field-hint">{manifest.description}</p>
+            </div>
+            <div class="row-gap">
+              <button class="sm" disabled={busy} onclick={() => toggle(plugin)}>{isActive ? "停用" : "启用"}</button>
+              <button class="sm danger" disabled={busy} onclick={() => remove(manifest.id)}>卸载</button>
+            </div>
+          </div>
+          {#if error}<p class="plugin-error">{error}</p>{/if}
+          {#if manifest.settings.length}
+            <form class="plugin-form" onsubmit={(event) => {
+              event.preventDefault();
+              void apply(async () => {
+                await session.request({ type: "set_plugin_config", id: manifest.id, config: { ...config, ...configs[manifest.id] } });
+                delete configs[manifest.id];
+                await session.request({ type: "list_plugins" });
+              }, "插件设置已保存");
+            }}>
+              {#each manifest.settings as field (field.id)}
+                <div class="field">
+                  <label class="field-label" for={manifest.id + "-" + field.id}>{field.label}</label>
+                  <input id={manifest.id + "-" + field.id} placeholder={field.placeholder}
+                    value={configs[manifest.id]?.[field.id] ?? config[field.id] ?? field.default}
+                    oninput={(event) => {
+                      configs[manifest.id] = { ...configs[manifest.id], [field.id]: event.currentTarget.value };
+                    }} />
+                </div>
+              {/each}
+              <div>
+                <button class="sm" disabled={busy}>保存设置</button>
+              </div>
+            </form>
+          {/if}
+        </div>
+      {/each}
 
-  {#if !session.plugins.length && !localOnly.length}
-    <p class="field-hint">还没有安装插件。</p>
+      {#each localOnly as plugin (plugin.id)}
+        <div class="plugin-row row-between">
+          <strong>{plugin.label}</strong>
+          <button class="sm danger" disabled={busy} onclick={() => apply(async () => {
+            removeTransport(plugin.id);
+          }, "插件已卸载")}>卸载</button>
+        </div>
+      {/each}
+    </div>
+  {:else}
+    <div class="plugin-empty">尚未安装插件。</div>
   {/if}
 
-  <div class="row-gap">
-    <button class="primary" type="button" disabled={busy} onclick={() => packageFile.click()}>
-      {transfer !== null && transfer < 1 ? `正在上传 ${Math.floor(transfer * 100)}%` : busy ? "处理中…" : "安装插件"}
-    </button>
-    <span class="field-hint">选择 ZIP 插件包</span>
-  </div>
   <input type="file" hidden accept=".zip,application/zip" bind:this={packageFile} onchange={(event) => {
     const file = event.currentTarget.files?.[0];
     event.currentTarget.value = "";
@@ -161,9 +173,32 @@
 </section>
 
 <style>
-  .plugin-section { display: grid; gap: 14px; }
-  .plugin-row { display: grid; gap: 8px; padding-block: 10px; border-bottom: 1px solid var(--border-subtle); }
-  .plugin-row.row-between { display: flex; }
-  form { display: grid; gap: 8px; }
-  form input { flex: 1; min-width: 180px; }
+  .plugin-section { display: flex; flex-direction: column; gap: 14px; }
+  .plugin-list {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface-2);
+    overflow: hidden;
+  }
+  .plugin-row {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+  }
+  .plugin-row + .plugin-row { border-top: 1px solid var(--border-subtle); }
+  .plugin-row.row-between { flex-direction: row; align-items: center; }
+  .plugin-head { align-items: flex-start; flex-wrap: wrap; }
+  .plugin-info { flex: 1; min-width: 180px; display: flex; flex-direction: column; gap: 3px; }
+  .plugin-error { font-size: 12px; color: var(--status-danger); }
+  .plugin-form { display: flex; flex-direction: column; gap: 10px; padding-top: 4px; }
+  .plugin-empty {
+    padding: 24px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--text-muted);
+    border: 1px dashed var(--border);
+    border-radius: var(--radius-md);
+  }
+  .sm-pill { font-size: 10.5px; padding: 1px 7px; }
 </style>

@@ -3,10 +3,9 @@
     Check,
     Sparkles,
     Cpu,
-    Layers,
     BrainCircuit,
-    Palette,
     Plug,
+    Puzzle,
     FolderOpen,
     Trash2,
     ChevronDown,
@@ -15,6 +14,7 @@
     Monitor,
     Sun,
     Moon,
+    RotateCcw,
   } from "@lucide/svelte";
   import type { Session, SettingsTab } from "../lib/session.svelte";
   import type { AppSettings } from "../lib/protocol/generated";
@@ -38,7 +38,7 @@
 
   const tab = $derived(session.settingsTab);
   const effectiveTab = $derived<SettingsTab>(
-    !session.connected && tab !== "appearance" && tab !== "plugins" ? "connection" : tab,
+    !session.connected && tab !== "plugins" ? "connection" : tab,
   );
 
   const item = $derived(
@@ -46,11 +46,15 @@
   );
 
   const availablePlugins = $derived(providerPlugins(session.plugins));
-  const enabledPlugins = $derived(availablePlugins.filter((plugin) =>
-    session.enabledProtocols.some((protocol) => Object.hasOwn(plugin.protocols, protocol)),
-  ));
+  const enabledPlugins = $derived(
+    availablePlugins.filter((plugin) =>
+      session.enabledProtocols.some((protocol) => Object.hasOwn(plugin.protocols, protocol)),
+    ),
+  );
   const editorPlugin = $derived(enabledPlugins.find((plugin) => plugin.id === editorPluginId));
-  const pendingPlugin = $derived(providerPluginFor(session.pendingLogin?.protocol ?? "", enabledPlugins));
+  const pendingPlugin = $derived(
+    providerPluginFor(session.pendingLogin?.protocol ?? "", enabledPlugins),
+  );
 
   $effect(() => {
     const profileId = session.connectionProfileId;
@@ -65,6 +69,14 @@
     }
   });
 
+  const isDirty = $derived.by(() => {
+    if (!draft || !session.settings) return false;
+    return (
+      JSON.stringify($state.snapshot(draft)) !==
+      JSON.stringify($state.snapshot(session.settings))
+    );
+  });
+
   function setTab(next: SettingsTab): void {
     session.settingsTab = next;
   }
@@ -72,16 +84,26 @@
   function choose(id: string): void {
     selected = id;
     const provider = session.providers.find((entry) => entry.profile.id === id);
-    editorPluginId = provider ? providerPluginFor(provider.profile.protocol, enabledPlugins)?.id ?? "" : "";
+    editorPluginId = provider
+      ? (providerPluginFor(provider.profile.protocol, enabledPlugins)?.id ?? "")
+      : "";
+  }
+
+  function discard(): void {
+    if (!session.settings) return;
+    draft = structuredClone($state.snapshot(session.settings));
   }
 
   async function save(): Promise<void> {
     if (!draft) return;
     busy = true;
-    await session.perform(
+    const ok = await session.perform(
       () => session.saveSettings($state.snapshot(draft!)),
       "设置已保存",
     );
+    if (ok && session.settings) {
+      draft = structuredClone($state.snapshot(session.settings));
+    }
     busy = false;
   }
 
@@ -119,18 +141,21 @@
   }
 
   const showSaveFooter = $derived(
-    session.connected && !session.settingsError && Boolean(draft) &&
-      (tab === "models" || tab === "execution" || tab === "context" || tab === "memory"),
+    session.connected &&
+      !session.settingsError &&
+      Boolean(draft) &&
+      isDirty &&
+      (effectiveTab === "models" ||
+        effectiveTab === "execution" ||
+        effectiveTab === "memory"),
   );
 
   const navItems: Array<{ id: SettingsTab; label: string }> = [
     { id: "models", label: "模型与账号" },
-    { id: "execution", label: "任务执行" },
-    { id: "context", label: "上下文压缩" },
-    { id: "memory", label: "记忆策略" },
-    { id: "appearance", label: "外观主题" },
-    { id: "connection", label: "工作环境" },
+    { id: "execution", label: "执行与上下文" },
+    { id: "memory", label: "记忆" },
     { id: "plugins", label: "插件" },
+    { id: "connection", label: "连接与外观" },
   ];
 
   const themeOptions: Array<{ mode: ThemeMode; title: string }> = [
@@ -142,9 +167,7 @@
 
 <div class="settings-studio">
   <header class="settings-header">
-    <div>
-      <h1>设置</h1>
-    </div>
+    <h1>设置</h1>
   </header>
 
   <div class="settings-body">
@@ -160,12 +183,10 @@
             <Sparkles size={15} />
           {:else if nav.id === "execution"}
             <Cpu size={15} />
-          {:else if nav.id === "context"}
-            <Layers size={15} />
           {:else if nav.id === "memory"}
             <BrainCircuit size={15} />
-          {:else if nav.id === "appearance"}
-            <Palette size={15} />
+          {:else if nav.id === "plugins"}
+            <Puzzle size={15} />
           {:else}
             <Plug size={15} />
           {/if}
@@ -177,7 +198,9 @@
     <div class="settings-pane">
       <div class="settings-scroll">
         <div class="settings-stack">
-          {#if tab === "appearance"}
+          {#if effectiveTab === "plugins"}
+            <PluginSettings {session} />
+          {:else if effectiveTab === "connection"}
             <section class="surface-card settings-card">
               <div class="card-head">
                 <h2>外观主题</h2>
@@ -215,9 +238,7 @@
                 {/each}
               </div>
             </section>
-          {:else if tab === "plugins"}
-            <PluginSettings {session} />
-          {:else if tab === "connection" || !session.connected}
+
             <ConnectionSettings {session} />
           {:else if session.settingsError}
             <section class="surface-card settings-card error-recovery">
@@ -229,22 +250,21 @@
                 恢复默认设置会重置模型偏好、任务限额与记忆策略；已有 API 配置、凭据、任务历史与记忆数据均会保留。
               </p>
               <div>
-                <button
-                  class="primary"
-                  disabled={busy}
-                  onclick={restoreDefaults}
-                >
+                <button class="primary" disabled={busy} onclick={restoreDefaults}>
                   恢复默认设置
                 </button>
               </div>
             </section>
-          {:else if tab === "models"}
+          {:else if effectiveTab === "models"}
             {#if draft && session.providers.some((p) => p.ready)}
               <PrimaryModel
                 {session}
-                onSaved={(id) => { if (draft) draft.primary_provider = id; }}
+                onSaved={(id) => {
+                  if (draft) draft.primary_provider = id;
+                }}
               />
             {/if}
+
             <section class="surface-card settings-card">
               <div class="card-head">
                 <h2>模型与账号</h2>
@@ -252,10 +272,15 @@
 
               <div class="setup-actions">
                 {#each enabledPlugins as plugin (plugin.id)}
-                  <plugin.Setup {session} mode="connect" ui={plugin.ui} create={() => {
-                    selected = "";
-                    editorPluginId = plugin.id;
-                  }} />
+                  <plugin.Setup
+                    {session}
+                    mode="connect"
+                    ui={plugin.ui}
+                    create={() => {
+                      selected = "";
+                      editorPluginId = plugin.id;
+                    }}
+                  />
                 {/each}
               </div>
 
@@ -283,8 +308,7 @@
                           <span
                             class="pill sm-pill"
                             class:success={p.account.authorized}
-                            class:warn={p.account.signed_in &&
-                              !p.account.authorized}
+                            class:warn={p.account.signed_in && !p.account.authorized}
                           >
                             {p.account.authorized
                               ? "已授权"
@@ -315,74 +339,83 @@
                     </button>
                   </div>
                 {:else}
-                  <div class="empty-providers">
-                    尚未配置模型连接。
-                  </div>
+                  <div class="empty-providers">尚未配置模型连接。</div>
                 {/each}
               </div>
-
             </section>
 
             {#if editorPlugin}
               {#key `${editorPlugin.id}:${selected}`}
-                <editorPlugin.Editor {session} {item} mode="edit" ui={editorPlugin.ui} onSaved={(id) => {
-                  selected = id;
-                }} />
+                <editorPlugin.Editor
+                  {session}
+                  {item}
+                  mode="edit"
+                  ui={editorPlugin.ui}
+                  onSaved={(id) => {
+                    selected = id;
+                  }}
+                />
               {/key}
             {/if}
+
             {#if draft}
-              <details class="surface-card settings-card disclosure">
-                <summary>高级模型设置 <ChevronDown size={14} /></summary>
-                <div class="field">
-                  <label for="model-preference">选型偏好</label>
-                  <textarea id="model-preference" bind:value={draft.model_preference}
-                    placeholder="例如：常规执行优先低成本，关键验收优先准确"></textarea>
-                </div>
-                <div class="binding-list">
-                  <RoleBinding
-                    label="技术负责人"
-                    description="拆分架构与技术方案指导"
-                    icon="tech_director"
-                    binding={draft.tech_director}
-                    providers={session.providers}
-                    automatic="由主模型选择"
-                  />
-                  <RoleBinding
-                    label="执行者"
-                    description="编码、调试与工具调用"
-                    icon="executor"
-                    binding={draft.executor}
-                    providers={session.providers}
-                    automatic="由主模型选择"
-                  />
-                  <RoleBinding
-                    label="质检负责人"
-                    description="旁路监管偏离与验收核查"
-                    icon="quality_gate"
-                    binding={draft.quality_gate}
-                    providers={session.providers}
-                    automatic="由主模型选择"
-                  />
-                  <RoleBinding
-                    label="记忆反思"
-                    description="提取和修订跨任务经验"
-                    icon="reflection"
-                    binding={draft.memory.reflection}
-                    providers={session.providers}
-                    automatic="由主模型选择"
-                  />
+              <details class="disclosure">
+                <summary>
+                  <span>高级模型与角色覆盖</span>
+                  <ChevronDown size={14} />
+                </summary>
+                <div class="disclosure-body">
+                  <div class="field">
+                    <label class="field-label" for="model-preference">选型偏好</label>
+                    <textarea
+                      id="model-preference"
+                      rows="2"
+                      bind:value={draft.model_preference}
+                      placeholder="例如：常规执行优先低成本，关键验收优先准确"
+                    ></textarea>
+                  </div>
+                  <div class="binding-list">
+                    <RoleBinding
+                      label="技术负责人"
+                      description="拆分架构与技术方案指导"
+                      icon="tech_director"
+                      binding={draft.tech_director}
+                      providers={session.providers}
+                      automatic="由主模型选择"
+                    />
+                    <RoleBinding
+                      label="执行者"
+                      description="编码、调试与工具调用"
+                      icon="executor"
+                      binding={draft.executor}
+                      providers={session.providers}
+                      automatic="由主模型选择"
+                    />
+                    <RoleBinding
+                      label="质检负责人"
+                      description="旁路监管偏离与验收核查"
+                      icon="quality_gate"
+                      binding={draft.quality_gate}
+                      providers={session.providers}
+                      automatic="由主模型选择"
+                    />
+                    <RoleBinding
+                      label="记忆反思"
+                      description="提取和修订跨任务经验"
+                      icon="reflection"
+                      binding={draft.memory.reflection}
+                      providers={session.providers}
+                      automatic="由主模型选择"
+                    />
+                  </div>
                 </div>
               </details>
-
             {/if}
           {:else if draft}
-            {#if tab === "execution"}
+            {#if effectiveTab === "execution"}
               <section class="surface-card settings-card">
                 <div class="card-head">
                   <h2>工作目录</h2>
-                  <p class="field-hint">
-                    启动新任务时的默认项目路径，每次任务也可以单独指定。
-                  </p>
                 </div>
                 <div class="field">
                   <label class="field-label" for="default-ws">
@@ -398,18 +431,19 @@
                 </div>
               </section>
 
+              <ContextSettings bind:config={draft.context} />
 
               <details class="disclosure">
                 <summary>
                   <span class="row-gap">
                     <SlidersHorizontal size={14} />
-                    <span>任务限额</span>
+                    <span>任务限额（默认不限）</span>
                   </span>
                   <ChevronDown size={14} />
                 </summary>
                 <div class="disclosure-body">
                   <p class="field-hint">
-                    默认持续运行直至验收完成或手动停止。填写限额后，达到上限将自动停止继续调用；token 用量以接口返回值为准。
+                    留空表示不限；填写后达到上限将自动停止继续调用。
                   </p>
                   <div class="field-grid">
                     <OptionalNumber
@@ -432,13 +466,13 @@
                   </div>
                 </div>
               </details>
-            {:else if tab === "context"}
-              <ContextSettings bind:config={draft.context} />
             {:else}
               <MemorySettings
                 bind:config={draft.memory}
                 providers={session.providers}
-                embeddingPlugins={session.plugins.filter((plugin) => plugin.enabled && plugin.manifest.kind === "embedding").map((plugin) => plugin.manifest)}
+                embeddingPlugins={session.plugins
+                  .filter((plugin) => plugin.enabled && plugin.manifest.kind === "embedding")
+                  .map((plugin) => plugin.manifest)}
               />
             {/if}
           {:else}
@@ -449,16 +483,17 @@
 
       {#if showSaveFooter}
         <footer class="settings-footer">
-          <span class="muted">修改后点击保存即可同步到 Polaris 服务。</span>
-          <button
-            type="button"
-            class="primary"
-            disabled={busy}
-            onclick={save}
-          >
-            <Check size={15} />
-            <span>{busy ? "正在保存…" : "保存设置"}</span>
-          </button>
+          <span class="dirty-label">有未保存的设置更改</span>
+          <div class="row-gap">
+            <button type="button" class="sm ghost" disabled={busy} onclick={discard}>
+              <RotateCcw size={13} />
+              <span>放弃更改</span>
+            </button>
+            <button type="button" class="primary sm" disabled={busy} onclick={save}>
+              <Check size={14} />
+              <span>{busy ? "正在保存…" : "保存设置"}</span>
+            </button>
+          </div>
         </footer>
       {/if}
     </div>
@@ -475,38 +510,45 @@
   }
 
   .settings-header {
-    padding: 16px 24px;
+    display: flex;
+    align-items: center;
+    min-height: 54px;
+    padding: 10px 24px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     flex-shrink: 0;
   }
 
+  .settings-header h1 {
+    font-size: 16px;
+    font-weight: 640;
+  }
 
   .settings-body {
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: 210px minmax(0, 1fr);
+    grid-template-columns: 196px minmax(0, 1fr);
     overflow: hidden;
   }
 
   .settings-rail {
-    padding: 14px 12px;
+    padding: 12px 10px;
     border-right: 1px solid var(--border-subtle);
     background: var(--bg-rail);
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 3px;
     overflow-y: auto;
   }
 
   .settings-nav-btn {
     justify-content: flex-start;
-    padding: 9px 12px;
+    padding: 8px 11px;
     border: 1px solid transparent;
     background: transparent;
     color: var(--text-secondary);
-    border-radius: 9px;
+    border-radius: 8px;
     font-size: 13px;
   }
 
@@ -533,26 +575,26 @@
   .settings-scroll {
     flex: 1;
     overflow-y: auto;
-    padding: 22px 28px 36px;
+    padding: 20px 26px 36px;
   }
 
   .settings-stack {
-    max-width: 780px;
-    display: flex;
-    flex-direction: column;
-    gap: 18px;
-  }
-
-  .settings-card {
+    max-width: 740px;
     display: flex;
     flex-direction: column;
     gap: 16px;
   }
 
+  .settings-card {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
   .card-head {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 3px;
   }
 
   .settings-footer {
@@ -560,25 +602,32 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 12px 28px;
-    border-top: 1px solid var(--border-subtle);
+    padding: 10px 26px;
+    border-top: 1px solid var(--border);
     background: var(--bg-surface);
+    box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.14);
     flex-shrink: 0;
+  }
+
+  .dirty-label {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    font-weight: 500;
   }
 
   /* Appearance Theme Cards */
   .theme-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 12px;
+    gap: 10px;
   }
 
   .theme-card {
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    padding: 10px;
-    gap: 10px;
+    padding: 9px;
+    gap: 8px;
     border-radius: var(--radius-md);
     background: var(--bg-surface-2);
     border: 1px solid var(--border-subtle);
@@ -587,14 +636,13 @@
   }
 
   .theme-card.active {
-    border-color: var(--accent-border);
-    background: color-mix(in srgb, var(--accent) 8%, var(--bg-surface));
-    box-shadow: 0 0 0 1px var(--accent-soft);
+    border-color: var(--link-color);
+    background: var(--link-soft);
   }
 
   .theme-preview {
-    height: 76px;
-    border-radius: 8px;
+    height: 68px;
+    border-radius: 7px;
     border: 1px solid var(--border);
     display: grid;
     grid-template-columns: 28% 1fr;
@@ -613,30 +661,30 @@
   }
 
   .theme-preview[data-preview="system"] {
-    background: #fafafa;
+    background: #ffffff;
   }
 
   .theme-preview[data-preview="system"] .pv-rail {
-    background: #262626;
+    background: #1b1b1e;
   }
 
   .theme-preview[data-preview="system"] .pv-stage {
-    --bg-surface: #fff;
-    --bg-surface-2: #e8e8e8;
-    --border: #d6d6d6;
-    --accent: #202020;
+    --bg-surface: #ffffff;
+    --bg-surface-2: #e7e8ec;
+    --border: #d6d8df;
+    --link-color: #2563eb;
   }
 
   .pv-stage {
-    padding: 8px;
+    padding: 7px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
   }
 
   .pv-bar {
     background: var(--bg-surface-2);
-    height: 8px;
+    height: 7px;
     border-radius: 3px;
     width: 65%;
   }
@@ -649,21 +697,15 @@
   }
 
   .pv-pill {
-    background: var(--accent);
-    height: 6px;
+    background: var(--link-color);
+    height: 5px;
     width: 34%;
     border-radius: 99px;
     align-self: flex-end;
   }
 
-  .theme-card-foot {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-  }
-
   .theme-card-foot strong {
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 600;
   }
 
@@ -673,9 +715,6 @@
     flex-wrap: wrap;
     gap: 10px;
   }
-
-
-
 
   .provider-list {
     display: flex;
@@ -698,8 +737,8 @@
   }
 
   .provider-card.selected {
-    border-color: var(--accent-border);
-    background: color-mix(in srgb, var(--accent) 8%, var(--bg-surface));
+    border-color: var(--link-color);
+    background: var(--link-soft);
   }
 
   .provider-main {
@@ -708,8 +747,8 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 5px;
-    padding: 13px 14px;
+    gap: 4px;
+    padding: 11px 13px;
     border: 0;
     background: transparent;
     text-align: left;
@@ -758,7 +797,6 @@
     border-radius: var(--radius-md);
   }
 
-
   .binding-list {
     display: flex;
     flex-direction: column;
@@ -769,7 +807,6 @@
     font-family: var(--font-mono);
     font-size: 12.5px !important;
   }
-
 
   .error-recovery {
     border-color: color-mix(in srgb, var(--status-warn) 38%, transparent);
@@ -790,14 +827,17 @@
       overflow-x: auto;
       border-right: 0;
       border-bottom: 1px solid var(--border-subtle);
-      padding: 10px 14px;
+      padding: 8px 12px;
     }
     .settings-scroll {
-      padding: 18px 16px 32px;
+      padding: 16px 14px 28px;
     }
     .settings-footer {
-      padding: 12px 16px;
+      padding: 10px 14px;
     }
+  }
+
+  @media (max-width: 560px) {
     .theme-grid {
       grid-template-columns: 1fr;
     }
