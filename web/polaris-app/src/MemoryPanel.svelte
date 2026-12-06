@@ -21,6 +21,9 @@
     SlidersHorizontal,
     WifiOff,
     ArrowUpRight,
+    Lock,
+    List,
+    Network,
   } from "@lucide/svelte";
   import type {
     AppSettings,
@@ -30,12 +33,16 @@
     MemoryRecord,
   } from "./lib/protocol/generated";
   import MemoryGraph from "./components/MemoryGraph.svelte";
+  import { countMemoryRecalls } from "./lib/memoryGraph";
   import type { SettingsTab } from "./lib/session.svelte";
   import {
     memoryStatuses as statuses,
     jobStatusLabel,
   } from "./lib/i18n";
   import { formatDateTime, shortPath, formatTokens } from "./lib/format";
+
+  const PAGE_SIZE = 40;
+  const GRAPH_NODE_CAP = 60;
 
   let {
     snapshot,
@@ -54,8 +61,12 @@
   } = $props();
 
   let tab = $state<"library" | "changes" | "recall" | "jobs">("library");
+  let libraryView = $state<"list" | "graph">("list");
+  let scopeFilter = $state("all");
+  let statusFilter = $state<"all" | "active" | "tentative" | "conflict" | "locked" | "archived">("all");
+  let sortBy = $state<"updated" | "recalls" | "confidence">("updated");
   let search = $state("");
-  let showArchived = $state(false);
+  let pageLimit = $state(PAGE_SIZE);
   let selectedId = $state("");
   let draft = $state<MemoryRecord | null>(null);
   let paths = $state("");
@@ -65,21 +76,115 @@
   let busy = $state(false);
   let feedbackNote = $state("");
 
-  const records = $derived((snapshot?.records ?? []).filter((record) =>
-    showArchived || !["archived", "deleted"].includes(record.status)
-  ));
-  const matches = $derived.by(() => {
-    const query = search.trim().toLowerCase();
-    if (!query) return null;
-    return new Set(records.filter(({ title, content, scope }) =>
-      `${title} ${content} ${scope}`.toLowerCase().includes(query)
-    ).map(({ id }) => id));
-  });
+  const allRecords = $derived(snapshot?.records ?? []);
+  const recallCounts = $derived(countMemoryRecalls(snapshot?.usages ?? []));
 
-  const current = $derived(snapshot?.records.find((r) => r.id === selectedId));
+  const liveRecords = $derived(
+    allRecords.filter((r) => !["archived", "deleted"].includes(r.status)),
+  );
+
+  const conflictCount = $derived(
+    liveRecords.filter((r) => r.status === "conflict").length,
+  );
+
   const failedJobs = $derived(
     (snapshot?.jobs ?? []).filter((j) => j.status === "failed").length,
   );
+
+  const scopeBuckets = $derived.by(() => {
+    const source = statusFilter === "archived"
+      ? allRecords.filter((r) => ["archived", "deleted"].includes(r.status))
+      : liveRecords;
+    const counts = new Map<string, number>();
+    for (const r of source) {
+      const key = r.scope || "global";
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const items = [...counts.entries()]
+      .sort((a, b) => {
+        if (a[0] === "global") return -1;
+        if (b[0] === "global") return 1;
+        return b[1] - a[1] || a[0].localeCompare(b[0]);
+      })
+      .map(([scope, count]) => ({
+        scope,
+        label: scope === "global" ? "全局规则" : shortPath(scope),
+        count,
+      }));
+    return [{ scope: "all", label: "全部范围", count: source.length }, ...items];
+  });
+
+  const filteredRecords = $derived.by(() => {
+    const q = search.trim().toLowerCase();
+    const list = allRecords.filter((r) => {
+      if (statusFilter === "archived") {
+        if (!["archived", "deleted"].includes(r.status)) return false;
+      } else {
+        if (["archived", "deleted"].includes(r.status)) return false;
+        if (statusFilter === "locked" && !r.locked) return false;
+        if (
+          (statusFilter === "active" ||
+            statusFilter === "tentative" ||
+            statusFilter === "conflict") &&
+          r.status !== statusFilter
+        ) {
+          return false;
+        }
+      }
+      if (scopeFilter !== "all" && (r.scope || "global") !== scopeFilter) {
+        return false;
+      }
+      if (q && !`${r.title} ${r.content} ${r.scope}`.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+
+    return [...list].sort((a, b) => {
+      if (sortBy === "recalls") {
+        const diff = (recallCounts.get(b.id) ?? 0) - (recallCounts.get(a.id) ?? 0);
+        if (diff !== 0) return diff;
+      } else if (sortBy === "confidence") {
+        const diff = b.confidence - a.confidence;
+        if (diff !== 0) return diff;
+      }
+      return (b.updated_at || b.created_at).localeCompare(a.updated_at || a.created_at);
+    });
+  });
+
+  const pagedRecords = $derived(filteredRecords.slice(0, pageLimit));
+
+  const graphRecords = $derived.by(() => {
+    if (filteredRecords.length <= GRAPH_NODE_CAP) return filteredRecords;
+    const ranked = [...filteredRecords].sort((a, b) => {
+      if (a.id === selectedId) return -1;
+      if (b.id === selectedId) return 1;
+      const score = (r: MemoryRecord) =>
+        (recallCounts.get(r.id) ?? 0) * 4 +
+        r.related_ids.length * 2 +
+        (r.status === "conflict" ? 10 : 0) +
+        (r.locked ? 3 : 0) +
+        r.confidence;
+      return score(b) - score(a);
+    });
+    return ranked.slice(0, GRAPH_NODE_CAP);
+  });
+
+  const graphMatches = $derived.by(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return null;
+    return new Set(graphRecords.map((r) => r.id));
+  });
+
+  $effect(() => {
+    scopeFilter;
+    statusFilter;
+    sortBy;
+    search;
+    pageLimit = PAGE_SIZE;
+  });
+
+  const current = $derived(snapshot?.records.find((r) => r.id === selectedId));
 
   function pick(record: MemoryRecord): void {
     selectedId = record.id;
@@ -95,7 +200,10 @@
     draft = {
       id: crypto.randomUUID(),
       version: 0,
-      scope: settings?.default_workspace || "global",
+      scope:
+        scopeFilter !== "all"
+          ? scopeFilter
+          : settings?.default_workspace || "global",
       title: "",
       content: "",
       status: "active",
@@ -238,6 +346,18 @@
                 ? "自动维护已暂停"
                 : "自动维护运行中"}
           </button>
+          {#if conflictCount > 0}
+            <button
+              type="button"
+              class="pill danger status-pill-btn"
+              onclick={() => {
+                tab = "library";
+                statusFilter = "conflict";
+              }}
+            >
+              {conflictCount} 条冲突待核对
+            </button>
+          {/if}
         </div>
       </div>
 
@@ -272,7 +392,7 @@
         >
           <BookOpen size={13} />
           <span>记忆库</span>
-          <span class="tab-num tabular">{snapshot?.records.length ?? 0}</span>
+          <span class="tab-num tabular">{liveRecords.length}</span>
         </button>
         <button
           type="button"
@@ -318,38 +438,250 @@
     </div>
 
     {#if tab === "library"}
-      <div class="library-split" class:has-draft={draft !== null}>
-        <aside class="lib-graph-pane">
+      <div class="library-shell" class:has-draft={draft !== null}>
+        <aside class="scope-rail" aria-label="工作区范围">
+          <div class="scope-rail-title">按范围浏览</div>
+          <div class="scope-list">
+            {#each scopeBuckets as bucket (bucket.scope)}
+              <button
+                type="button"
+                class="scope-item"
+                class:active={scopeFilter === bucket.scope}
+                title={bucket.scope === "all" ? "全部范围" : bucket.scope}
+                onclick={() => (scopeFilter = bucket.scope)}
+              >
+                <span class="scope-name">{bucket.label}</span>
+                <span class="scope-count tabular">{bucket.count}</span>
+              </button>
+            {/each}
+          </div>
+        </aside>
+
+        <section class="lib-main-pane">
           <div class="lib-controls">
-            <div class="search-box">
-              <span class="search-icon"><Search size={13} /></span>
-              <input
-                aria-label="搜索记忆"
-                placeholder="搜索标题、正文或工作区…"
-                bind:value={search}
-              />
+            <div class="lib-controls-left">
+              <div class="search-box lib-search">
+                <span class="search-icon"><Search size={13} /></span>
+                <input
+                  aria-label="搜索记忆"
+                  placeholder="搜索标题、正文或工作区…"
+                  bind:value={search}
+                />
+              </div>
+
+              <select
+                class="compact-select mobile-scope-select"
+                aria-label="筛选工作区"
+                bind:value={scopeFilter}
+              >
+                {#each scopeBuckets as bucket (bucket.scope)}
+                  <option value={bucket.scope}>
+                    {bucket.label} ({bucket.count})
+                  </option>
+                {/each}
+              </select>
+
+              <div class="status-filters" role="group" aria-label="状态筛选">
+                <button
+                  type="button"
+                  class="filter-chip"
+                  class:active={statusFilter === "all"}
+                  onclick={() => (statusFilter = "all")}
+                >
+                  全部
+                </button>
+                {#if conflictCount > 0}
+                  <button
+                    type="button"
+                    class="filter-chip conflict"
+                    class:active={statusFilter === "conflict"}
+                    onclick={() => (statusFilter = "conflict")}
+                  >
+                    冲突 {conflictCount}
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="filter-chip"
+                  class:active={statusFilter === "active"}
+                  onclick={() => (statusFilter = "active")}
+                >
+                  有效
+                </button>
+                <button
+                  type="button"
+                  class="filter-chip"
+                  class:active={statusFilter === "tentative"}
+                  onclick={() => (statusFilter = "tentative")}
+                >
+                  暂定
+                </button>
+                <button
+                  type="button"
+                  class="filter-chip"
+                  class:active={statusFilter === "locked"}
+                  onclick={() => (statusFilter = "locked")}
+                >
+                  已锁定
+                </button>
+                <button
+                  type="button"
+                  class="filter-chip"
+                  class:active={statusFilter === "archived"}
+                  onclick={() => (statusFilter = "archived")}
+                >
+                  归档与删除
+                </button>
+              </div>
             </div>
 
-            <label class="switch-row compact-switch">
-              <input type="checkbox" bind:checked={showArchived} />
-              <span>包含归档与删除</span>
-            </label>
+            <div class="lib-controls-right">
+              <select
+                class="compact-select"
+                aria-label="排序方式"
+                bind:value={sortBy}
+              >
+                <option value="updated">最近更新</option>
+                <option value="recalls">最常召回</option>
+                <option value="confidence">置信度</option>
+              </select>
+
+              <div class="segmented view-toggle" role="tablist" aria-label="记忆视图">
+                <button
+                  type="button"
+                  role="tab"
+                  class:active={libraryView === "list"}
+                  aria-selected={libraryView === "list"}
+                  onclick={() => (libraryView = "list")}
+                >
+                  <List size={13} />
+                  <span>列表</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  class:active={libraryView === "graph"}
+                  aria-selected={libraryView === "graph"}
+                  onclick={() => (libraryView = "graph")}
+                >
+                  <Network size={13} />
+                  <span>图谱</span>
+                </button>
+              </div>
+            </div>
           </div>
 
-          <MemoryGraph
-            {records}
-            usages={snapshot?.usages ?? []}
-            {matches}
-            {selectedId}
-            onSelect={pick}
-          />
-        </aside>
+          {#if libraryView === "list"}
+            <div class="lib-list-scroll">
+              {#if pagedRecords.length > 0}
+                <div class="mem-card-list">
+                  {#each pagedRecords as record (record.id)}
+                    {@const recalls = recallCounts.get(record.id) ?? 0}
+                    <button
+                      type="button"
+                      class="mem-card"
+                      class:selected={selectedId === record.id}
+                      onclick={() => pick(record)}
+                    >
+                      <div class="mem-card-head">
+                        <div class="mem-card-titles">
+                          <strong class="mem-card-title">
+                            {record.title || "无标题"}
+                          </strong>
+                          <span class={`pill sm-pill ${statusTone(record.status)}`}>
+                            {statuses[record.status] ?? record.status}
+                          </span>
+                          {#if record.locked}
+                            <span class="pill sm-pill" title="已锁定">
+                              <Lock size={10} />
+                              锁定
+                            </span>
+                          {/if}
+                        </div>
+                        {#if record.updated_at || record.created_at}
+                          <span class="mem-card-time tabular">
+                            {formatDateTime(record.updated_at || record.created_at)}
+                          </span>
+                        {/if}
+                      </div>
+
+                      {#if record.content}
+                        <p class="mem-card-excerpt">{record.content}</p>
+                      {/if}
+
+                      <div class="mem-card-meta">
+                        <span class="mem-card-scope" title={record.scope}>
+                          {shortPath(record.scope)}
+                        </span>
+                        <span class="tabular">召回 {recalls} 次</span>
+                        <span class="tabular">
+                          置信度 {Math.round(record.confidence * 100)}%
+                        </span>
+                      </div>
+                    </button>
+                  {/each}
+                </div>
+
+                {#if pagedRecords.length < filteredRecords.length}
+                  <div class="load-more">
+                    <button
+                      type="button"
+                      class="sm"
+                      onclick={() => (pageLimit += PAGE_SIZE)}
+                    >
+                      加载更多（已显示 {pagedRecords.length} / {filteredRecords.length} 条）
+                    </button>
+                  </div>
+                {/if}
+              {:else}
+                <div class="list-empty">
+                  {search.trim() || statusFilter !== "all" || scopeFilter !== "all"
+                    ? "当前筛选条件下没有记忆。"
+                    : "记忆库暂无记录。"}
+                </div>
+              {/if}
+            </div>
+          {:else}
+            <div class="graph-host">
+              {#if filteredRecords.length > GRAPH_NODE_CAP}
+                <div class="graph-cap-banner">
+                  <span>
+                    已聚焦当前范围前 {GRAPH_NODE_CAP} 条核心记忆（共 {filteredRecords.length} 条），切回列表可浏览全部。
+                  </span>
+                </div>
+              {/if}
+              <MemoryGraph
+                records={graphRecords}
+                usages={snapshot?.usages ?? []}
+                matches={graphMatches}
+                {selectedId}
+                onSelect={pick}
+              />
+            </div>
+          {/if}
+        </section>
 
         {#if draft}
           <section class="lib-editor-pane" aria-label="记忆详情">
             <div class="inspector-bar">
-              <strong>记忆详情</strong>
-              <button type="button" class="sm" aria-label="关闭记忆详情" title="关闭记忆详情" onclick={() => { draft = null; selectedId = ""; }}>
+              <div class="row-gap">
+                <strong>记忆详情</strong>
+                {#if current}
+                  <span class="pill sm-pill tabular">v{current.version}</span>
+                {:else}
+                  <span class="pill sm-pill accent">新建草稿</span>
+                {/if}
+              </div>
+              <button
+                type="button"
+                class="icon-btn"
+                aria-label="关闭记忆详情"
+                title="关闭记忆详情"
+                onclick={() => {
+                  draft = null;
+                  selectedId = "";
+                }}
+              >
                 <X size={15} />
               </button>
             </div>
@@ -363,6 +695,20 @@
                 </div>
               {/if}
 
+              {#if current && draft.status === "conflict"}
+                <div class="conflict-banner">
+                  <span>此条记忆存在冲突，确认内容后可标记为有效。</span>
+                  <button
+                    type="button"
+                    class="sm"
+                    disabled={busy}
+                    onclick={() => setRecordStatus(current!, "active")}
+                  >
+                    标记有效
+                  </button>
+                </div>
+              {/if}
+
               <div class="editor-head">
                 <input
                   class="editor-title-input"
@@ -370,25 +716,18 @@
                   bind:value={draft.title}
                   placeholder="输入清晰、简洁的记忆标题…"
                 />
-                <div class="row-gap">
-                  {#if current}
-                    <span class="pill tabular">v{current.version}</span>
-                    {#if current.updated_at}
-                      <span class="muted tabular">
-                        更新于 {formatDateTime(current.updated_at)}
-                      </span>
-                    {/if}
-                  {:else}
-                    <span class="pill accent">新建草稿</span>
-                  {/if}
-                </div>
+                {#if current?.updated_at}
+                  <span class="muted tabular">
+                    更新于 {formatDateTime(current.updated_at)}
+                  </span>
+                {/if}
               </div>
 
               <div class="field">
                 <label class="field-label" for="mem-content">正文内容</label>
                 <textarea
                   id="mem-content"
-                  rows="9"
+                  rows="8"
                   bind:value={draft.content}
                   placeholder="记录一条可独立使用的事实或经验，保留适用条件…"
                 ></textarea>
@@ -411,107 +750,46 @@
                     {/each}
                   </select>
                 </div>
-                <div class="field">
-                  <label class="field-label" for="mem-confidence">
-                    置信度
-                    <span class="tabular confidence-val">
-                      {Math.round(draft.confidence * 100)}%
-                    </span>
-                  </label>
-                  <div class="confidence-control">
-                    <input
-                      id="mem-confidence"
-                      type="range"
-                      min="0"
-                      max="1"
-                      step="0.05"
-                      bind:value={draft.confidence}
-                    />
-                    <input
-                      aria-label="置信度数值"
-                      class="confidence-num"
-                      type="number"
-                      min="0"
-                      max="1"
-                      step="0.05"
-                      bind:value={draft.confidence}
-                    />
-                  </div>
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="mem-confidence">
+                  置信度
+                  <span class="tabular confidence-val">
+                    {Math.round(draft.confidence * 100)}%
+                  </span>
+                </label>
+                <div class="confidence-control">
+                  <input
+                    id="mem-confidence"
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.05"
+                    bind:value={draft.confidence}
+                  />
+                  <input
+                    aria-label="置信度数值"
+                    class="confidence-num"
+                    type="number"
+                    min="0"
+                    max="1"
+                    step="0.05"
+                    bind:value={draft.confidence}
+                  />
                 </div>
               </div>
 
               <div class="toggle-strip">
                 <label class="switch-row">
                   <input type="checkbox" bind:checked={draft.locked} />
-                  <span>锁定此条（禁止自动维护修改）</span>
+                  <span>锁定（禁止自动维护修改）</span>
                 </label>
                 <label class="switch-row">
                   <input type="checkbox" bind:checked={draft.inference} />
                   <span>推断内容</span>
                 </label>
               </div>
-
-              <details class="disclosure">
-                <summary>
-                  <span class="row-gap">
-                    <SlidersHorizontal size={14} />
-                    <span>关联、有效期与访问路径</span>
-                  </span>
-                  <ChevronDown size={14} />
-                </summary>
-                <div class="disclosure-body">
-                  <div class="field-grid">
-                    <div class="field">
-                      <label class="field-label" for="mem-scope-reason">
-                        范围依据
-                      </label>
-                      <input
-                        id="mem-scope-reason"
-                        bind:value={draft.scope_reason}
-                      />
-                    </div>
-                    <div class="field">
-                      <label class="field-label" for="mem-valid-until">
-                        失效时间（RFC3339）
-                      </label>
-                      <input
-                        id="mem-valid-until"
-                        value={draft.valid_until || ""}
-                        oninput={(e) => {
-                          if (draft)
-                            draft.valid_until = e.currentTarget.value || null;
-                        }}
-                        placeholder="2026-12-01T00:00:00Z"
-                      />
-                    </div>
-                  </div>
-                  <div class="field">
-                    <label class="field-label" for="mem-relations">
-                      关联 ID（每行一个）
-                    </label>
-                    <textarea
-                      id="mem-relations"
-                      class="mono-field"
-                      rows="3"
-                      bind:value={relations}
-                    ></textarea>
-                  </div>
-                  <div class="field">
-                    <label class="field-label" for="mem-paths">
-                      访问路径 JSON（uri、disclosure、priority）
-                    </label>
-                    <textarea
-                      id="mem-paths"
-                      class="mono-field"
-                      rows="5"
-                      bind:value={paths}
-                    ></textarea>
-                    <span class="field-hint">
-                      别名共享同一正文与子结构；priority 越大越优先召回，80 以上为固定入口。
-                    </span>
-                  </div>
-                </div>
-              </details>
 
               {#if current}
                 <details class="disclosure">
@@ -593,6 +871,65 @@
                   </div>
                 </details>
               {/if}
+
+              <details class="disclosure">
+                <summary>
+                  <span class="row-gap">
+                    <SlidersHorizontal size={14} />
+                    <span>高级：关联、有效期与访问路径</span>
+                  </span>
+                  <ChevronDown size={14} />
+                </summary>
+                <div class="disclosure-body">
+                  <div class="field-grid">
+                    <div class="field">
+                      <label class="field-label" for="mem-scope-reason">
+                        范围依据
+                      </label>
+                      <input
+                        id="mem-scope-reason"
+                        bind:value={draft.scope_reason}
+                      />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="mem-valid-until">
+                        失效时间（RFC3339）
+                      </label>
+                      <input
+                        id="mem-valid-until"
+                        value={draft.valid_until || ""}
+                        oninput={(e) => {
+                          if (draft)
+                            draft.valid_until = e.currentTarget.value || null;
+                        }}
+                        placeholder="2026-12-01T00:00:00Z"
+                      />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="mem-relations">
+                      关联 ID（每行一个）
+                    </label>
+                    <textarea
+                      id="mem-relations"
+                      class="mono-field"
+                      rows="3"
+                      bind:value={relations}
+                    ></textarea>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="mem-paths">
+                      访问路径 JSON（uri、disclosure、priority）
+                    </label>
+                    <textarea
+                      id="mem-paths"
+                      class="mono-field"
+                      rows="5"
+                      bind:value={paths}
+                    ></textarea>
+                  </div>
+                </div>
+              </details>
             </div>
 
             <footer class="editor-footer">
@@ -633,11 +970,11 @@
 
               <button
                 type="button"
-                class="primary"
+                class="primary sm"
                 disabled={busy || !connected || !draft.title.trim()}
                 onclick={save}
               >
-                <Save size={14} />
+                <Save size={13} />
                 <span>{busy ? "正在保存…" : "保存记忆"}</span>
               </button>
             </footer>
@@ -711,7 +1048,7 @@
 
               <details class="disclosure">
                 <summary>
-                  <span>来源与完整变化数据</span>
+                  <span>来源与原始数据</span>
                   <ChevronDown size={14} />
                 </summary>
                 <div class="disclosure-body">
@@ -730,7 +1067,7 @@
           <div class="feedback-bar surface-card">
             <div class="field">
               <label class="field-label" for="recall-note">
-                反馈说明（可选，提交下方评价时附带）
+                反馈说明（提交下方评价时附带）
               </label>
               <input
                 id="recall-note"
@@ -864,9 +1201,7 @@
               {/if}
             </article>
           {:else}
-            <div class="tab-empty">
-              角色调用后可在这里查看召回的记忆片段、置信度与排除原因。
-            </div>
+            <div class="tab-empty">暂无召回记录。</div>
           {/each}
         </div>
       </div>
@@ -886,18 +1221,30 @@
                   >
                     {jobStatusLabel(job.status)}
                   </span>
-                  <strong class="mono">{job.task_id ? `任务 ${job.task_id.slice(0, 8)}` : "记忆巩固"}</strong>
+                  <strong class="mono">
+                    {job.task_id ? `任务 ${job.task_id.slice(0, 8)}` : "记忆巩固"}
+                  </strong>
                   <span class="muted tabular">尝试 {job.attempts} 次</span>
                   {#if job.input_tokens !== null}
-                    <span class="muted tabular">输入 {formatTokens(job.input_tokens)} · 输出 {formatTokens(job.output_tokens ?? 0)}</span>
+                    <span class="muted tabular">
+                      输入 {formatTokens(job.input_tokens)} · 输出 {formatTokens(
+                        job.output_tokens ?? 0,
+                      )}
+                    </span>
                     {#if job.cached_input_tokens !== null}
-                      <span class="muted tabular">缓存命中 {formatTokens(job.cached_input_tokens)}</span>
+                      <span class="muted tabular">
+                        缓存命中 {formatTokens(job.cached_input_tokens)}
+                      </span>
                     {/if}
                   {:else if job.tokens_used && !job.unconfirmed_tokens}
-                    <span class="muted tabular">{formatTokens(job.tokens_used)} tokens</span>
+                    <span class="muted tabular">
+                      {formatTokens(job.tokens_used)} tokens
+                    </span>
                   {/if}
                   {#if job.unconfirmed_tokens}
-                    <span class="muted tabular">未确认预留 {formatTokens(job.unconfirmed_tokens)}</span>
+                    <span class="muted tabular">
+                      未确认预留 {formatTokens(job.unconfirmed_tokens)}
+                    </span>
                   {/if}
                 </div>
                 {#if job.status === "failed"}
@@ -979,25 +1326,31 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
-    padding: 15px 22px;
+    gap: 12px;
+    min-height: 54px;
+    padding: 10px 20px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     flex-shrink: 0;
     flex-wrap: wrap;
   }
 
+  .mem-header h1 {
+    font-size: 16px;
+    font-weight: 640;
+  }
+
   .mem-header-left {
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 12px;
     flex-wrap: wrap;
   }
 
   .mem-badges {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     flex-wrap: wrap;
   }
 
@@ -1010,7 +1363,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 10px 22px;
+    padding: 8px 20px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-rail);
     flex-shrink: 0;
@@ -1031,7 +1384,7 @@
 
   .inline-status {
     font-size: 12.5px;
-    color: var(--accent);
+    color: var(--status-success);
     font-weight: 500;
   }
 
@@ -1039,43 +1392,306 @@
     color: var(--status-danger);
   }
 
-  /* Library Split */
-  .library-split {
+  /* Library 3-pane shell: Scope Rail + Main List/Graph + Optional Editor */
+  .library-shell {
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: 188px minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
     overflow: hidden;
   }
 
-  .library-split.has-draft {
-    grid-template-columns: minmax(0, 1fr) clamp(330px, 39%, 540px);
+  .library-shell.has-draft {
+    grid-template-columns: 188px minmax(0, 1fr) clamp(320px, 36%, 480px);
   }
 
-  .lib-graph-pane {
+  .scope-rail {
     display: flex;
     flex-direction: column;
     min-height: 0;
-    overflow: hidden;
+    border-right: 1px solid var(--border-subtle);
     background: var(--bg-rail);
+    padding: 10px 8px;
+    gap: 6px;
+    overflow-y: auto;
   }
 
-  .lib-controls {
-    padding: 12px;
-    border-bottom: 1px solid var(--border-subtle);
+  .scope-rail-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 2px 8px;
+  }
+
+  .scope-list {
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .scope-item {
+    width: 100%;
+    display: flex;
     align-items: center;
-    gap: 10px;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    text-align: left;
+  }
+
+  .scope-item:hover {
+    background: var(--bg-surface);
+    color: var(--text-primary);
+  }
+
+  .scope-item.active {
+    background: var(--bg-surface-2);
+    border-color: var(--border);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .scope-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .scope-count {
+    font-size: 11px;
+    color: var(--text-muted);
     flex-shrink: 0;
   }
 
-  .lib-controls .search-box { flex: 1 1 180px; max-width: 365px; }
+  .lib-main-pane {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+    background: var(--bg-canvas);
+  }
 
-  .compact-switch {
+  .lib-controls {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .lib-controls-left {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    flex: 1 1 280px;
+    min-width: 0;
+  }
+
+  .lib-controls-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .lib-search {
+    flex: 1 1 180px;
+    max-width: 260px;
+  }
+
+  .compact-select {
+    width: auto !important;
+    padding: 5px 9px !important;
+    font-size: 12px !important;
+    border-radius: var(--radius-xs) !important;
+  }
+
+  .mobile-scope-select {
+    display: none;
+  }
+
+  .status-filters {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .filter-chip {
+    padding: 4px 8px;
+    font-size: 11.5px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+  }
+
+  .filter-chip:hover {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+
+  .filter-chip.active {
+    background: var(--bg-surface-2);
+    border-color: var(--border);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .filter-chip.conflict {
+    color: var(--status-danger);
+  }
+
+  .filter-chip.conflict.active {
+    background: var(--status-danger-soft);
+    border-color: color-mix(in srgb, var(--status-danger) 32%, transparent);
+  }
+
+  .view-toggle {
+    padding: 2px;
+  }
+
+  .view-toggle button {
+    padding: 4px 8px;
     font-size: 12px;
+  }
+
+  /* List View */
+  .lib-list-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px 16px 28px;
+  }
+
+  .mem-card-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .mem-card {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    text-align: left;
+    white-space: normal;
+    transition: border-color 0.14s ease, background 0.14s ease;
+  }
+
+  .mem-card:hover {
+    border-color: var(--border);
+    background: var(--bg-surface-2);
+  }
+
+  .mem-card.selected {
+    border-color: var(--link-color);
+    background: var(--link-soft);
+  }
+
+  .mem-card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .mem-card-titles {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .mem-card-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+  }
+
+  .mem-card-time {
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .mem-card-excerpt {
+    font-size: 12.5px;
+    line-height: 1.55;
     color: var(--text-secondary);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+
+  .mem-card-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .mem-card-scope {
+    font-family: var(--font-mono);
+  }
+
+  .load-more {
+    display: flex;
+    justify-content: center;
+    padding-top: 14px;
+  }
+
+  .list-empty {
+    padding: 48px 20px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--text-muted);
+    border: 1px dashed var(--border);
+    border-radius: var(--radius-md);
+  }
+
+  .graph-host {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .graph-cap-banner {
+    padding: 6px 14px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    background: var(--bg-surface-2);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
   }
 
   .sm-pill {
@@ -1083,35 +1699,35 @@
     padding: 1px 7px;
   }
 
+  /* Editor Drawer */
   .lib-editor-pane {
     display: flex;
     flex-direction: column;
     min-height: 0;
     overflow: hidden;
     border-left: 1px solid var(--border-subtle);
-    background: var(--bg-canvas);
+    background: var(--bg-rail);
   }
 
   .inspector-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 16px;
+    padding: 8px 14px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     font-size: 13px;
+    flex-shrink: 0;
   }
 
   .editor-scroll {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 22px 26px 28px;
+    padding: 16px 18px 24px;
     display: flex;
     flex-direction: column;
-    gap: 18px;
-    max-width: 880px;
-    width: 100%;
+    gap: 14px;
   }
 
   .editor-scroll > * {
@@ -1122,32 +1738,42 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 10px 14px;
-    border-radius: var(--radius-md);
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
     background: var(--status-warn-soft);
-    border: 1px solid color-mix(in srgb, var(--status-warn) 36%, transparent);
     color: var(--status-warn);
-    font-size: 13px;
+    font-size: 12px;
+  }
+
+  .conflict-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--status-danger-soft);
+    color: var(--status-danger);
+    font-size: 12px;
   }
 
   .editor-head {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
   }
 
   .editor-title-input {
     font-family: var(--font-display);
-    font-size: 20px !important;
-    font-weight: 650;
-    letter-spacing: -0.02em;
-    padding: 10px 12px !important;
+    font-size: 16px !important;
+    font-weight: 620;
+    padding: 8px 10px !important;
     background: var(--bg-surface) !important;
   }
 
   .confidence-val {
-    color: var(--accent);
+    color: var(--text-primary);
     margin-left: auto;
   }
 
@@ -1159,11 +1785,11 @@
 
   .confidence-control input[type="range"] {
     flex: 1;
-    accent-color: var(--accent);
+    accent-color: var(--link-color);
   }
 
   .confidence-num {
-    width: 74px !important;
+    width: 72px !important;
     flex-shrink: 0;
     text-align: center;
   }
@@ -1171,26 +1797,26 @@
   .toggle-strip {
     display: flex;
     flex-wrap: wrap;
-    gap: 20px;
-    padding: 12px 14px;
-    border-radius: var(--radius-md);
+    gap: 14px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
   }
 
   .mono-field {
     font-family: var(--font-mono);
-    font-size: 12.5px !important;
+    font-size: 12px !important;
   }
 
   .sub-list {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
   }
 
   .sub-heading {
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
     color: var(--text-muted);
     text-transform: uppercase;
@@ -1198,27 +1824,27 @@
   }
 
   .sub-card {
-    padding: 12px;
-    border-radius: var(--radius-sm);
+    padding: 10px;
+    border-radius: var(--radius-xs);
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
   }
 
   .code-well {
-    padding: 10px 12px;
+    padding: 8px 10px;
     border-radius: var(--radius-xs);
     background: var(--bg-code);
     border: 1px solid var(--border-subtle);
-    max-height: 260px;
+    max-height: 220px;
     overflow: auto;
   }
 
   .rev-content {
-    font-size: 13px;
-    line-height: 1.6;
+    font-size: 12.5px;
+    line-height: 1.55;
     color: var(--text-secondary);
     white-space: pre-wrap;
   }
@@ -1227,8 +1853,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 12px 26px;
+    gap: 10px;
+    padding: 10px 16px;
     border-top: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     flex-shrink: 0;
@@ -1238,15 +1864,15 @@
   .mem-scroll-tab {
     flex: 1;
     overflow-y: auto;
-    padding: 20px 24px 36px;
+    padding: 18px 22px 36px;
   }
 
   .mem-container {
-    max-width: 1040px;
+    max-width: 960px;
     margin: 0 auto;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
   }
 
   .change-card,
@@ -1254,11 +1880,11 @@
   .job-card {
     background: var(--bg-surface);
     border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 16px 18px;
+    border-radius: var(--radius-md);
+    padding: 14px 16px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 10px;
   }
 
   .change-head,
@@ -1267,18 +1893,18 @@
   }
 
   .change-reason {
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--text-secondary);
   }
 
   .diff-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
+    gap: 10px;
   }
 
   .diff-pane {
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-xs);
     border: 1px solid var(--border-subtle);
     background: var(--bg-code);
     overflow: hidden;
@@ -1288,8 +1914,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 6px 10px;
-    font-size: 11.5px;
+    padding: 5px 10px;
+    font-size: 11px;
     font-weight: 600;
     border-bottom: 1px solid var(--border-subtle);
   }
@@ -1305,53 +1931,53 @@
   }
 
   .diff-pane pre {
-    padding: 10px 12px;
-    max-height: 240px;
+    padding: 9px 11px;
+    max-height: 220px;
     overflow: auto;
   }
 
   .feedback-bar {
-    padding: 14px 16px;
+    padding: 12px 14px;
   }
 
   .recall-items {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
   }
 
   .recall-item {
-    padding: 12px 14px;
-    border-radius: var(--radius-md);
+    padding: 11px 13px;
+    border-radius: var(--radius-sm);
     background: var(--bg-surface-2);
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 7px;
   }
 
   .recall-content {
     font-size: 13px;
-    line-height: 1.6;
+    line-height: 1.55;
     color: var(--text-secondary);
     white-space: pre-wrap;
   }
 
   .recall-foot {
     flex-wrap: wrap;
-    padding-top: 4px;
+    padding-top: 2px;
   }
 
   .excluded-row {
     display: flex;
     align-items: baseline;
     gap: 10px;
-    font-size: 12.5px;
-    padding: 4px 0;
+    font-size: 12px;
+    padding: 3px 0;
   }
 
   .job-message {
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--text-secondary);
     line-height: 1.55;
   }
@@ -1362,23 +1988,32 @@
 
   .tab-empty {
     text-align: center;
-    padding: 56px 20px;
+    padding: 48px 20px;
     color: var(--text-muted);
-    font-size: 13.5px;
+    font-size: 13px;
     border: 1px dashed var(--border);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-md);
   }
 
-  @media (max-width: 600px) {
-    .mem-subbar .segmented {
-      flex-wrap: wrap;
+  @media (max-width: 1080px) {
+    .library-shell {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .library-shell.has-draft {
+      grid-template-columns: minmax(0, 1fr) clamp(310px, 42%, 440px);
+    }
+    .scope-rail {
+      display: none;
+    }
+    .mobile-scope-select {
+      display: block;
     }
   }
 
-  @media (max-width: 960px) {
-    .library-split.has-draft {
+  @media (max-width: 820px) {
+    .library-shell.has-draft {
       grid-template-columns: minmax(0, 1fr);
-      grid-template-rows: minmax(0, min(42%, 320px)) minmax(0, 1fr);
+      grid-template-rows: minmax(0, 42%) minmax(0, 1fr);
     }
     .lib-editor-pane {
       border-left: 0;
@@ -1386,6 +2021,20 @@
     }
     .diff-grid {
       grid-template-columns: 1fr;
+    }
+  }
+
+  @media (max-width: 600px) {
+    .mem-header,
+    .mem-subbar {
+      padding-left: 12px;
+      padding-right: 12px;
+    }
+    .mem-subbar .segmented {
+      flex-wrap: wrap;
+    }
+    .mem-scroll-tab {
+      padding: 14px 12px 28px;
     }
   }
 </style>
