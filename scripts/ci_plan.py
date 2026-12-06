@@ -28,6 +28,8 @@ def metadata(manifest):
 
 def discover():
     """Derive local dependencies from Cargo, including build/dev/optional deps."""
+    sdk = (ROOT / "crates/polaris-plugin-sdk/src/plugin_io.rs").read_text()
+    version = int(re.search(r"^pub const VERSION: u32 = (\d+);$", sdk, re.M).group(1))
     roots = sorted((ROOT / "plugins").glob("*/Cargo.toml"))
     packages = {}
     plugin_ids = []
@@ -46,7 +48,7 @@ def discover():
         bins = {t["name"]: t for t in pkg["targets"] if "bin" in t["kind"]}
         requested = [spec["worker"], *spec["extra_binaries"]]
         features = set(spec["features"])
-        if (desc["id"] != name or desc["version"] != 2
+        if (desc["id"] != name or desc["version"] != version
                 or desc["browser_extension"] != (spec["client"] is not None)
                 or not features <= set(pkg["features"])
                 or len(requested) != len(set(requested))
