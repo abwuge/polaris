@@ -2360,10 +2360,11 @@ async fn meaningful_check_is_run_once_and_reused_for_single_file_delivery() {
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();
     assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(work.path()).status().unwrap().success());
-    let command=if cfg!(windows) {
-        "findstr /x done result.txt >nul && echo x>>.git/check-counter"
+    let check = check_result_content(work.path());
+    let command = if cfg!(windows) {
+        format!(r"{check} >nul && echo x>>.git\check-counter")
     } else {
-        "test \"$(cat result.txt)\" = done && printf x >> .git/check-counter"
+        format!("{check} && printf x >> .git/check-counter")
     };
     let root=Script::new(vec![
         edit("result.txt","done"),
