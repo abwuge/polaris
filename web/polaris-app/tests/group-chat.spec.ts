@@ -103,17 +103,21 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
   const assistantView = page.locator('[aria-label="测试助理"]');
   await expect(assistantView).toBeVisible();
 
-  // Initial goal is visible in Assistant primary view and can be quoted
+  // Initial goal is visible in Assistant primary view and can be quoted via right-click menu
   const draftQuote = page.locator('[aria-label="待发送的引用"]');
   const goalRow = assistantView.locator('#chat-message-goal');
   await expect(goalRow).toContainText(runningTask);
-  await goalRow.hover();
-  await goalRow.getByRole('button', { name: '回复', exact: true }).click();
+  await goalRow.click({ button: 'right' });
+  const msgMenu = page.getByRole('menu', { name: '消息操作' });
+  await expect(msgMenu).toBeVisible();
+  const menuBg = await msgMenu.evaluate((el) => getComputedStyle(el).backgroundColor);
+  expect(menuBg).not.toBe('rgba(0, 0, 0, 0)');
+  await msgMenu.getByRole('menuitem', { name: '引用回复' }).click();
   await expect(draftQuote.locator('blockquote')).toHaveText(runningTask);
   await draftQuote.getByRole('button', { name: '移除引用' }).click();
   await expect(draftQuote).toHaveCount(0);
 
-  // Consecutive tool calls are collapsed into a single step group, expandable with text-selection quote
+  // Consecutive tool calls are collapsed into a single step group, expandable with text-selection right-click quote
   const toolGroup = assistantView.locator('details.multi-tool');
   await expect(toolGroup).toBeVisible();
   await toolGroup.locator('> summary').click();
@@ -127,7 +131,9 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
     window.getSelection()!.removeAllRanges();
     window.getSelection()!.addRange(range);
   });
-  await secondTool.getByRole('button', { name: '回复', exact: true }).click();
+  await secondTool.locator('pre').dispatchEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 200 });
+  await expect(msgMenu).toBeVisible();
+  await msgMenu.getByRole('menuitem', { name: '引用所选回复' }).click();
   await expect(draftQuote.locator('blockquote')).toHaveText('tool');
 
   // Enter sends (Shift+Enter inserts newline; IME composition does not send)

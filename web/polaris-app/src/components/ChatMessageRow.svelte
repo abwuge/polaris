@@ -5,9 +5,7 @@
     ShieldCheck,
     Terminal,
     Link,
-    Copy,
     Check,
-    Reply,
     Clock,
     AlertCircle,
     RotateCcw,
@@ -36,14 +34,12 @@
     mode,
     role = null,
     grouped = false,
-    copiedId = "",
     busy = false,
     resending = "",
     resendAttempts = {},
     resendError = null,
     resolveQuoteSender,
-    oncopy,
-    onquote,
+    oncontextmenu,
     onresend,
     onjumpQuote,
     onselectAgent,
@@ -53,14 +49,20 @@
     mode: "assistant" | "group" | "dm";
     role?: AgentId | null;
     grouped?: boolean;
-    copiedId?: string;
     busy?: boolean;
     resending?: string;
     resendAttempts?: Record<string, { id: string; sent: boolean }>;
     resendError?: { key: string; message: string } | null;
     resolveQuoteSender: (source: ChatQuoteSource) => string;
-    oncopy: (id: string, text: string) => void;
-    onquote: (button: HTMLButtonElement, source: ChatQuoteSource, text: string) => void;
+    oncontextmenu: (
+      event: MouseEvent,
+      opts: {
+        id: string;
+        text: string;
+        source: ChatQuoteSource;
+        targetAgent?: AgentId;
+      },
+    ) => void;
     onresend: (message: ChatMessage, recipient: AgentId) => void;
     onjumpQuote: (source: ChatQuoteSource) => void;
     onselectAgent?: (id: AgentId) => void;
@@ -94,6 +96,24 @@
   const failedDeliveries = $derived(deliveries.filter((d) => d.status === "failed"));
   const deliveredCount = $derived(deliveries.filter((d) => d.status === "delivered").length);
   const useCompactSummary = $derived(deliveries.length > 2 && failedDeliveries.length === 0);
+  const menuTargetAgent = $derived.by((): AgentId | undefined => {
+    if (message.kind === "handoff" && message.recipients.length === 1) {
+      return message.recipients[0];
+    }
+    if (mode === "group" && message.sender.type === "role") {
+      return message.sender.role;
+    }
+    return undefined;
+  });
+
+  function handleMenu(event: MouseEvent): void {
+    oncontextmenu(event, {
+      id: message.id,
+      text: message.content,
+      source: { type: "message", message_id: message.id },
+      targetAgent: menuTargetAgent,
+    });
+  }
 </script>
 
 {#snippet quoteBlock(quote: ChatQuote)}
@@ -117,35 +137,8 @@
       class="msg is-handoff delegation-article"
       id={`chat-message-${message.id}`}
       tabindex="-1"
+      oncontextmenu={handleMenu}
     >
-      <div class="msg-hover-actions">
-        <button
-          type="button"
-          class="sm ghost"
-          onclick={() => oncopy(message.id, message.content)}
-        >
-          {#if copiedId === message.id}
-            <Check size={12} /> 已复制
-          {:else}
-            <Copy size={12} /> 复制
-          {/if}
-        </button>
-        <button
-          type="button"
-          class="sm ghost"
-          disabled={busy}
-          onmousedown={(event) => event.preventDefault()}
-          onclick={(event) =>
-            onquote(
-              event.currentTarget,
-              { type: "message", message_id: message.id },
-              message.content,
-            )}
-        >
-          <Reply size={12} /> 回复
-        </button>
-      </div>
-
       <button
         type="button"
         class="delegation-bar"
@@ -178,35 +171,8 @@
     class:grouped
     class:is-handoff={message.kind === "handoff"}
     class:is-delivery={message.kind === "delivery"}
+    oncontextmenu={handleMenu}
   >
-    <div class="msg-hover-actions">
-      <button
-        type="button"
-        class="sm ghost"
-        onclick={() => oncopy(message.id, message.content)}
-      >
-        {#if copiedId === message.id}
-          <Check size={12} /> 已复制
-        {:else}
-          <Copy size={12} /> 复制
-        {/if}
-      </button>
-      <button
-        type="button"
-        class="sm ghost"
-        disabled={busy}
-        onmousedown={(event) => event.preventDefault()}
-        onclick={(event) =>
-          onquote(
-            event.currentTarget,
-            { type: "message", message_id: message.id },
-            message.content,
-          )}
-      >
-        <Reply size={12} /> 回复
-      </button>
-    </div>
-
     <div class="msg-gutter">
       {#if grouped}
         <time class="gutter-time tabular" datetime={message.timestamp}>
@@ -469,41 +435,6 @@
     }
   }
 
-  .msg-hover-actions {
-    position: absolute;
-    top: -11px;
-    right: 24px;
-    display: none;
-    align-items: center;
-    gap: 2px;
-    padding: 2px 3px;
-    border-radius: 8px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border);
-    box-shadow: var(--shadow-sm);
-    z-index: 6;
-  }
-
-  .msg:hover .msg-hover-actions,
-  .msg:focus-within .msg-hover-actions {
-    display: inline-flex;
-  }
-
-  @media (hover: none) {
-    .msg-hover-actions {
-      position: static;
-      display: inline-flex;
-      grid-column: 2;
-      justify-self: start;
-      order: 10;
-      margin-top: 4px;
-      border: 0;
-      box-shadow: none;
-      background: transparent;
-      padding: 0;
-    }
-  }
-
   .msg-gutter {
     display: flex;
     justify-content: center;
@@ -758,11 +689,6 @@
     display: block;
     padding: 0;
     background: transparent !important;
-  }
-
-  .delegation-article .msg-hover-actions {
-    top: -12px;
-    right: 6px;
   }
 
   .delegation-bar {

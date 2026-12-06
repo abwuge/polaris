@@ -5,11 +5,11 @@
     AlertCircle,
     Info,
     Copy,
-    Check,
     Reply,
     RotateCcw,
     Compass,
     Lock,
+    MessageSquare,
   } from "@lucide/svelte";
   import type {
     AgentId,
@@ -87,9 +87,19 @@
   let resendAttempts = $state<Record<string, { id: string; sent: boolean }>>({});
   let resendError = $state<{ key: string; message: string } | null>(null);
   let showBrief = $state(false);
-  let copiedId = $state("");
   let viewport: HTMLDivElement;
   let follow = $state(true);
+
+  let contextMenu = $state<{
+    x: number;
+    y: number;
+    id: string;
+    fullText: string;
+    selectedText: string;
+    source: ChatQuoteSource;
+    targetAgent?: AgentId;
+  } | null>(null);
+  let menuFirstItem = $state<HTMLButtonElement>();
 
   const targets = $derived(
     mode === "dm" && role
@@ -267,41 +277,74 @@
     }
   }
 
-  function quoteMessage(
-    button: HTMLButtonElement,
-    source: ChatQuoteSource,
-    text: string,
+  function openMessageMenu(
+    event: MouseEvent,
+    opts: {
+      id: string;
+      text: string;
+      source: ChatQuoteSource;
+      targetAgent?: AgentId;
+    },
   ): void {
+    event.preventDefault();
+    event.stopPropagation();
+    let selectedText = "";
     const selection = window.getSelection();
     if (selection && !selection.isCollapsed && selection.rangeCount === 1) {
       const range = selection.getRangeAt(0);
-      const content = button
-        .closest("article")
-        ?.querySelectorAll("[data-quote-content]");
-      const selected = selection.toString();
+      const article = (event.currentTarget as HTMLElement | null)?.closest("article");
+      const contentNodes = article?.querySelectorAll("[data-quote-content]");
+      const raw = selection.toString().trim();
       if (
-        selected.trim() &&
-        Array.from(content ?? []).some(
+        raw &&
+        Array.from(contentNodes ?? []).some(
           (element) =>
             element.contains(range.startContainer) &&
             element.contains(range.endContainer),
         )
       ) {
-        text = selected;
+        selectedText = raw;
       }
     }
+    const anchorRect = (event.currentTarget as HTMLElement | null)?.getBoundingClientRect();
+    const rawX =
+      Number.isFinite(event.clientX) && event.clientX > 0
+        ? event.clientX
+        : (anchorRect?.left ?? 16) + 16;
+    const rawY =
+      Number.isFinite(event.clientY) && event.clientY > 0
+        ? event.clientY
+        : (anchorRect?.top ?? 16) + 16;
+    const x = Math.max(8, Math.min(rawX, window.innerWidth - 196));
+    const y = Math.max(8, Math.min(rawY, window.innerHeight - 148));
+    contextMenu = {
+      x,
+      y,
+      id: opts.id,
+      fullText: opts.text,
+      selectedText,
+      source: opts.source,
+      targetAgent: opts.targetAgent,
+    };
+    void tick().then(() => menuFirstItem?.focus());
+  }
+
+  function closeMessageMenu(): void {
+    contextMenu = null;
+  }
+
+  function applyQuote(source: ChatQuoteSource, text: string): void {
     draftQuote = { source, text };
-    selection?.removeAllRanges();
+    window.getSelection()?.removeAllRanges();
+    closeMessageMenu();
     composerRef?.focus();
   }
 
-  async function copyText(id: string, text: string): Promise<void> {
+  async function copyText(text: string): Promise<void> {
+    closeMessageMenu();
     try {
       await navigator.clipboard.writeText(text);
-      copiedId = id;
-      window.setTimeout(() => {
-        if (copiedId === id) copiedId = "";
-      }, 1500);
+      session.notice = "已复制到剪贴板";
     } catch {
       // Clipboard may be unavailable in restricted contexts.
     }
@@ -317,6 +360,24 @@
     ),
   );
 </script>
+
+<svelte:window
+  onpointerdown={(event) => {
+    if (
+      contextMenu &&
+      event.target instanceof Element &&
+      !event.target.closest(".msg-context-menu")
+    ) {
+      closeMessageMenu();
+    }
+  }}
+  onkeydown={(event) => {
+    if (event.key === "Escape" && contextMenu) {
+      event.preventDefault();
+      closeMessageMenu();
+    }
+  }}
+/>
 
 <section class="chat-studio" aria-label={title}>
   {#if mode === "dm" && agentNode}
@@ -391,38 +452,27 @@
       class="chat-stream"
       bind:this={viewport}
       onscroll={() => {
+        if (contextMenu) closeMessageMenu();
         if (!viewport) return;
         follow =
           viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 90;
       }}
     >
       {#if initialMessage || initialImages.length}
-        <article class="msg static-msg from-user" id="chat-message-goal" tabindex="-1">
-          {#if initialMessage}
-            <div class="msg-hover-actions">
-              <button
-                type="button"
-                class="sm ghost"
-                onclick={() => void copyText("initial", initialMessage)}
-              >
-                {#if copiedId === "initial"}
-                  <Check size={12} /> 已复制
-                {:else}
-                  <Copy size={12} /> 复制
-                {/if}
-              </button>
-              <button
-                type="button"
-                class="sm ghost"
-                disabled={busy}
-                onmousedown={(event) => event.preventDefault()}
-                onclick={(event) =>
-                  quoteMessage(event.currentTarget, { type: "goal" }, initialMessage)}
-              >
-                <Reply size={12} /> 回复
-              </button>
-            </div>
-          {/if}
+        <article
+          class="msg static-msg from-user"
+          id="chat-message-goal"
+          tabindex="-1"
+          oncontextmenu={(event) => {
+            if (initialMessage) {
+              openMessageMenu(event, {
+                id: "initial",
+                text: initialMessage,
+                source: { type: "goal" },
+              });
+            }
+          }}
+        >
           <div class="msg-gutter">
             <span class="msg-avatar" data-role="user">你</span>
           </div>
@@ -447,10 +497,7 @@
         {:else if item.type === "tool_group"}
           <ToolStepGroup
             messages={item.messages}
-            {copiedId}
-            {busy}
-            oncopy={(id, text) => void copyText(id, text)}
-            onquote={quoteMessage}
+            oncontextmenu={openMessageMenu}
           />
         {:else}
           <ChatMessageRow
@@ -459,14 +506,12 @@
             {mode}
             {role}
             grouped={item.grouped}
-            {copiedId}
             {busy}
             {resending}
             {resendAttempts}
             {resendError}
             {resolveQuoteSender}
-            oncopy={(id, text) => void copyText(id, text)}
-            onquote={quoteMessage}
+            oncontextmenu={openMessageMenu}
             onresend={(msg, rec) => void resend(msg, rec)}
             onjumpQuote={jumpToQuote}
             {onselectAgent}
@@ -475,30 +520,17 @@
       {/each}
 
       {#if result}
-        <article class="msg static-msg" id="chat-message-result" tabindex="-1">
-          <div class="msg-hover-actions">
-            <button
-              type="button"
-              class="sm ghost"
-              onclick={() => void copyText("result", result)}
-            >
-              {#if copiedId === "result"}
-                <Check size={12} /> 已复制
-              {:else}
-                <Copy size={12} /> 复制
-              {/if}
-            </button>
-            <button
-              type="button"
-              class="sm ghost"
-              disabled={busy}
-              onmousedown={(event) => event.preventDefault()}
-              onclick={(event) =>
-                quoteMessage(event.currentTarget, { type: "result" }, result)}
-            >
-              <Reply size={12} /> 回复
-            </button>
-          </div>
+        <article
+          class="msg static-msg"
+          id="chat-message-result"
+          tabindex="-1"
+          oncontextmenu={(event) =>
+            openMessageMenu(event, {
+              id: "result",
+              text: result,
+              source: { type: "result" },
+            })}
+        >
           <div class="msg-gutter">
             <span class="msg-avatar" data-role="assistant"><Compass size={15} /></span>
           </div>
@@ -608,6 +640,74 @@
     onsubmit={submit}
   />
 </section>
+
+{#if contextMenu}
+  <div
+    class="msg-context-menu"
+    role="menu"
+    aria-label="消息操作"
+    style:left={`${contextMenu.x}px`}
+    style:top={`${contextMenu.y}px`}
+  >
+    {#if contextMenu.selectedText}
+      <button
+        type="button"
+        role="menuitem"
+        bind:this={menuFirstItem}
+        onclick={() => contextMenu && void copyText(contextMenu.selectedText)}
+      >
+        <Copy size={13} />
+        <span>复制所选文字</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        onclick={() => contextMenu && void copyText(contextMenu.fullText)}
+      >
+        <Copy size={13} />
+        <span>复制消息</span>
+      </button>
+    {:else}
+      <button
+        type="button"
+        role="menuitem"
+        bind:this={menuFirstItem}
+        onclick={() => contextMenu && void copyText(contextMenu.fullText)}
+      >
+        <Copy size={13} />
+        <span>复制消息</span>
+      </button>
+    {/if}
+    <button
+      type="button"
+      role="menuitem"
+      disabled={busy}
+      onclick={() =>
+        contextMenu &&
+        applyQuote(
+          contextMenu.source,
+          contextMenu.selectedText || contextMenu.fullText,
+        )}
+    >
+      <Reply size={13} />
+      <span>{contextMenu.selectedText ? "引用所选回复" : "引用回复"}</span>
+    </button>
+    {#if contextMenu.targetAgent && onselectAgent}
+      <button
+        type="button"
+        role="menuitem"
+        onclick={() => {
+          const target = contextMenu?.targetAgent;
+          closeMessageMenu();
+          if (target) onselectAgent?.(target);
+        }}
+      >
+        <MessageSquare size={13} />
+        <span>查看成员会话</span>
+      </button>
+    {/if}
+  </div>
+{/if}
 
 <style>
   .chat-studio {
@@ -766,39 +866,35 @@
     }
   }
 
-  .static-msg .msg-hover-actions {
-    position: absolute;
-    top: -11px;
-    right: 24px;
-    display: none;
-    align-items: center;
-    gap: 2px;
-    padding: 2px 3px;
-    border-radius: 8px;
+  .msg-context-menu {
+    position: fixed;
+    z-index: 120;
+    min-width: 176px;
+    padding: 4px;
+    border-radius: 10px;
     background: var(--bg-surface);
-    border: 1px solid var(--border);
-    box-shadow: var(--shadow-sm);
-    z-index: 6;
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
 
-  .static-msg:hover .msg-hover-actions,
-  .static-msg:focus-within .msg-hover-actions {
-    display: inline-flex;
+  .msg-context-menu button {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 8px;
+    padding: 7px 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-weight: 500;
   }
 
-  @media (hover: none) {
-    .static-msg .msg-hover-actions {
-      position: static;
-      display: inline-flex;
-      grid-column: 2;
-      justify-self: start;
-      order: 10;
-      margin-top: 4px;
-      border: 0;
-      box-shadow: none;
-      background: transparent;
-      padding: 0;
-    }
+  .msg-context-menu button:hover:not(:disabled) {
+    background: var(--bg-surface-2);
   }
 
   .static-msg .msg-gutter {

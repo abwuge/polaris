@@ -1,21 +1,18 @@
 <script lang="ts">
-  import { Terminal, ChevronDown, Copy, Check, Reply } from "@lucide/svelte";
+  import { Terminal, ChevronDown } from "@lucide/svelte";
   import type { ChatMessage, ChatQuoteSource } from "../lib/protocol/generated";
   import { toolSummaryLine } from "../lib/chat";
   import { formatShortTime } from "../lib/format";
 
   let {
     messages,
-    copiedId = "",
-    busy = false,
-    oncopy,
-    onquote,
+    oncontextmenu,
   }: {
     messages: ChatMessage[];
-    copiedId?: string;
-    busy?: boolean;
-    oncopy: (id: string, text: string) => void;
-    onquote: (button: HTMLButtonElement, source: ChatQuoteSource, text: string) => void;
+    oncontextmenu: (
+      event: MouseEvent,
+      opts: { id: string; text: string; source: ChatQuoteSource },
+    ) => void;
   } = $props();
 
   const single = $derived(messages.length === 1 ? messages[0] : null);
@@ -28,6 +25,12 @@
       class="msg is-tool single-tool"
       id={`chat-message-${single.id}`}
       tabindex="-1"
+      oncontextmenu={(event) =>
+        oncontextmenu(event, {
+          id: single.id,
+          text: single.content,
+          source: { type: "message", message_id: single.id },
+        })}
     >
       <details class="tool-card">
         <summary class="tool-card-head">
@@ -45,33 +48,6 @@
           </span>
         </summary>
         <div class="tool-card-body">
-          <div class="tool-step-actions">
-            <button
-              type="button"
-              class="sm ghost"
-              onclick={() => oncopy(single.id, single.content)}
-            >
-              {#if copiedId === single.id}
-                <Check size={12} /> 已复制
-              {:else}
-                <Copy size={12} /> 复制
-              {/if}
-            </button>
-            <button
-              type="button"
-              class="sm ghost"
-              disabled={busy}
-              onmousedown={(event) => event.preventDefault()}
-              onclick={(event) =>
-                onquote(
-                  event.currentTarget,
-                  { type: "message", message_id: single.id },
-                  single.content,
-                )}
-            >
-              <Reply size={12} /> 回复
-            </button>
-          </div>
           <pre data-quote-content>{single.content}</pre>
         </div>
       </details>
@@ -97,6 +73,12 @@
             class="msg is-tool tool-step-item"
             id={`chat-message-${step.id}`}
             tabindex="-1"
+            oncontextmenu={(event) =>
+              oncontextmenu(event, {
+                id: step.id,
+                text: step.content,
+                source: { type: "message", message_id: step.id },
+              })}
           >
             <details class="tool-step-detail">
               <summary class="tool-step-head">
@@ -110,33 +92,6 @@
                 <span class="tool-card-chevron"><ChevronDown size={13} /></span>
               </summary>
               <div class="tool-card-body">
-                <div class="tool-step-actions">
-                  <button
-                    type="button"
-                    class="sm ghost"
-                    onclick={() => oncopy(step.id, step.content)}
-                  >
-                    {#if copiedId === step.id}
-                      <Check size={12} /> 已复制
-                    {:else}
-                      <Copy size={12} /> 复制
-                    {/if}
-                  </button>
-                  <button
-                    type="button"
-                    class="sm ghost"
-                    disabled={busy}
-                    onmousedown={(event) => event.preventDefault()}
-                    onclick={(event) =>
-                      onquote(
-                        event.currentTarget,
-                        { type: "message", message_id: step.id },
-                        step.content,
-                      )}
-                  >
-                    <Reply size={12} /> 回复
-                  </button>
-                </div>
                 <pre data-quote-content>{step.content}</pre>
               </div>
             </details>
@@ -284,14 +239,7 @@
   .tool-card-body {
     border-top: 1px solid var(--border-subtle);
     background: var(--bg-code);
-    padding: 8px 12px 10px;
-  }
-
-  .tool-step-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 4px;
-    margin-bottom: 6px;
+    padding: 10px 12px;
   }
 
   .tool-card-body pre {
