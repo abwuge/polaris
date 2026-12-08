@@ -1097,6 +1097,7 @@ impl Executor {
             ExecutorStep::ListModels { .. } => format!("查询可委派模型\n{}", h.observation),
             ExecutorStep::GenerateImage { filename, intent, .. } => format!("生成图像 {filename}\n{intent}\n\n{}", h.observation),
             ExecutorStep::Conversation { action, .. } => match action {
+                ConversationAction::TracePublication { .. } => "查看该次公开交付的调查记录".into(),
                 ConversationAction::FindActivity { .. } => "查找项目工具记录".into(),
                 ConversationAction::Search { .. } => "搜索对话".into(),
                 ConversationAction::RecordTodo { .. } => format!("登记待办\n{}", h.observation),

@@ -51,6 +51,12 @@ pub enum ConversationAction {
         #[serde(default, skip_serializing_if = "ConversationView::is_transcript")]
         view: ConversationView,
     },
+    TracePublication {
+        task_id: TaskId,
+        report_id: uuid::Uuid,
+        #[serde(default)]
+        cursor: ConversationCursor,
+    },
     FindActivity {
         query: String,
         #[serde(default)]
@@ -95,6 +101,9 @@ impl ConversationAccess<'_> {
                 self.store
                     .search_conversations(self.current, query, *offset, room)
                     .await
+            }
+            ConversationAction::TracePublication { task_id, report_id, cursor } => {
+                self.store.read_project_history(self.current, *task_id, *cursor, room, Some(*report_id)).await
             }
             ConversationAction::FindActivity { query, offset } => {
                 self.store
