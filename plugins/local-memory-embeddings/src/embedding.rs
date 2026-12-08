@@ -58,7 +58,7 @@ impl Embeddings {
         self.state.lock().unwrap().status.clone()
     }
     pub fn key(settings: &LocalConfig) -> String {
-        hash(&format!("e5-480-v1:{}:{}", settings.model_dir, include_str!("model-manifest.json")))
+        hash(&format!("e5-window-weighted-v2:{}:{}", settings.model_dir, include_str!("model-manifest.json")))
     }
 
     pub fn deactivate(&self) {
@@ -444,11 +444,16 @@ fn verify_file(path: &Path, expected: &str) -> bool {
 }
 fn load_model(dir: &Path) -> Result<TextEmbedding, String> {
     let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| e.to_string());
+    let config = read("config.json")?;
+    let metadata: serde_json::Value = serde_json::from_slice(&config).map_err(|e| e.to_string())?;
+    let model_window = metadata["max_position_embeddings"].as_u64()
+        .and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0)
+        .ok_or("invalid model position window")?;
     let model = UserDefinedEmbeddingModel::new(
         read("onnx/model.onnx")?,
         TokenizerFiles {
             tokenizer_file: read("tokenizer.json")?,
-            config_file: read("config.json")?,
+            config_file: config,
             special_tokens_map_file: read("special_tokens_map.json")?,
             tokenizer_config_file: read("tokenizer_config.json")?,
         },
@@ -457,7 +462,7 @@ fn load_model(dir: &Path) -> Result<TextEmbedding, String> {
     TextEmbedding::try_new_from_user_defined(
         model,
         InitOptionsUserDefined::new()
-            .with_max_length(512)
+            .with_max_length(model_window)
             .with_intra_threads(2),
     )
     .map_err(|e| e.to_string())
@@ -469,32 +474,46 @@ fn encode(
     priority: Option<&mpsc::Receiver<Request>>,
 ) -> Result<Encoded, String> {
     let mut tokenizer = model.tokenizer.clone();
+    // Fastembed has already intersected the tokenizer's declared maximum
+    // length with the position-embedding window of this verified model.
+    let window = tokenizer.get_truncation().ok_or("model has no token window")?.max_length;
     tokenizer.with_truncation(None).map_err(|e| e.to_string())?;
     tokenizer.with_padding(None);
+    let prefix = if query { "query: " } else { "passage: " };
+    let overhead = tokenizer.encode(prefix, true).map_err(|e| e.to_string())?.len();
+    let capacity = window.checked_sub(overhead).filter(|&n| n > 0)
+        .ok_or("embedding prefix exceeds model window")?;
+
     let mut chunks = Vec::new();
+    let mut groups = Vec::with_capacity(texts.len());
     for text in texts {
+        let first = chunks.len();
         let encoded = tokenizer.encode(text, false).map_err(|e| e.to_string())?;
-        let ids = encoded.get_ids();
+        let mut ids = encoded.get_ids();
         if ids.is_empty() {
-            chunks.push(if query {
-                "query: ".into()
-            } else {
-                "passage: ".into()
-            });
-            continue;
+            chunks.push((prefix.to_owned(), 0));
         }
-        for ids in ids.chunks(480) {
-            let decoded = tokenizer.decode(ids, true).map_err(|e| e.to_string())?;
-            chunks.push(format!(
-                "{}: {decoded}",
-                if query { "query" } else { "passage" }
-            ));
-            if query {
-                break;
+        while !ids.is_empty() {
+            let mut take = ids.len().min(capacity);
+            // Keep the original decode/encode normalization for short inputs.
+            // Re-encoding a slice can expand it, especially next to a boundary.
+            // Check exactly what ONNX receives, including its special tokens.
+            loop {
+                let decoded = tokenizer.decode(&ids[..take], true).map_err(|e| e.to_string())?;
+                let input = format!("{prefix}{decoded}");
+                let actual = tokenizer.encode(input.as_str(), true).map_err(|e| e.to_string())?.len();
+                if actual <= window {
+                    chunks.push((input, actual.saturating_sub(overhead)));
+                    break;
+                }
+                if take == 1 { return Err("one encoded token cannot fit the model window".into()); }
+                take = take.saturating_sub(actual - window).max(1);
             }
+            ids = &ids[take..];
         }
+        groups.push(first..chunks.len());
     }
-    let mut out = Vec::new();
+    let mut vectors = Vec::with_capacity(chunks.len());
     for batch in chunks.chunks(if query { 4 } else { 1 }) {
         if let Some(priority) = priority {
             while let Ok(request) = priority.try_recv() {
@@ -504,14 +523,58 @@ fn encode(
                 }
             }
         }
-        out.extend(
-            model
-                .embed(batch, Some(4))
-                .map_err(|e| e.to_string())?,
-        );
+        let inputs: Vec<_> = batch.iter().map(|(text, _)| text.as_str()).collect();
+        let output = model.embed(inputs, Some(4)).map_err(|e| e.to_string())?;
+        if output.len() != batch.len() { return Err("embedding model returned the wrong batch length".into()); }
+        vectors.extend(output);
     }
-    Ok(out)
+    if !query { return Ok(vectors); }
+    let mut iter = vectors.into_iter();
+    let mut result = Vec::with_capacity(groups.len());
+    for group in groups {
+        let weights = chunks[group].iter().map(|(_, tokens)| *tokens);
+        result.push(query_vector(&mut iter, weights)?);
+    }
+    Ok(result)
 }
+
+/// Produce exactly one vector per logical query even when the model itself
+/// requires several calls. Padding, special tokens and repeated prefixes
+/// do not give a short tail the same vote as a full window.
+fn query_vector(
+    vectors: &mut impl Iterator<Item = Vec<f32>>,
+    mut weights: impl ExactSizeIterator<Item = usize>,
+) -> Result<Vec<f32>, String> {
+    let first = vectors.next().ok_or("missing query embedding")?;
+    let weight = weights.next().ok_or("missing query segment")?;
+    if weights.len() == 0 { return Ok(first); }
+    let mut sum: Vec<_> = first.iter().map(|v| *v * weight as f32).collect();
+    let mut has_content = weight != 0;
+    for weight in weights {
+        let next = vectors.next().ok_or("missing query embedding")?;
+        if next.len() != sum.len() { return Err("inconsistent embedding dimensions".into()); }
+        for (total, value) in sum.iter_mut().zip(next) { *total += weight as f32 * value; }
+        has_content |= weight != 0;
+    }
+    if !has_content { return Ok(first); }
+    polaris_plugin_sdk::embedding::normalize(sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn logical_queries_weight_the_tail_and_preserve_batch_alignment() {
+        let mut vectors = vec![vec![1.,0.],vec![0.,1.],vec![0.12345,0.87654]].into_iter();
+        let merged = query_vector(&mut vectors, [3,4].into_iter()).unwrap();
+        assert!((merged[0] - 0.6).abs() < 1e-6 && (merged[1] - 0.8).abs() < 1e-6);
+        assert_eq!(query_vector(&mut vectors,[1].into_iter()).unwrap(), [0.12345,0.87654]);
+        assert!(vectors.next().is_none());
+        let mut empty = vec![vec![1.,0.],vec![1.,0.]].into_iter();
+        assert_eq!(query_vector(&mut empty,[0,0].into_iter()).unwrap(),[1.,0.]);
+    }
+}
+
 fn model_endpoint() -> String {
     std::env::var("HF_ENDPOINT")
         .unwrap_or_else(|_| "https://huggingface.co".into())

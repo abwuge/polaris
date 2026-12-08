@@ -4,7 +4,7 @@
   "name": "本地记忆向量模型",
   "description": "在本机生成记忆向量，支持语义召回。",
   "kind": "embedding",
-  "embedding_space": "multilingual-e5-small-pinned-480-v1",
+  "embedding_space": "multilingual-e5-small-window-weighted-v2",
   "settings": [
     {
       "id": "model-dir",
