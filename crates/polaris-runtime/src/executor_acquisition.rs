@@ -5,23 +5,10 @@ use polaris_core::ChatMessage;
 
 impl Executor {
     pub(super) fn acquisition_frame(&self) -> Frame {
-        let need = self
-            .latest_intervention
-            .as_ref()
-            .filter(|(at, _)| {
-                self.active_assignment
-                    .as_ref()
-                    .is_none_or(|(assigned, _)| at >= assigned)
-            })
-            .map(|(_, text)| text.clone())
-            .or_else(|| self.assignment_need.clone())
-            .or_else(|| {
-                self.active_assignment
-                    .as_ref()
-                    .map(|(_, text)| text.clone())
-            })
-            .or_else(|| self.followup.clone())
-            .unwrap_or_else(|| self.goal_text.clone());
+        // The orchestrator assigns the addressed user's message or the child
+        // role's instruction. Prompt wrappers, QA commentary and control-flow
+        // notices guide execution but do not create a new historical question.
+        let need = self.assignment_need.as_ref().unwrap_or(&self.goal_text).clone();
         let mut frame = Frame {
             workspace: self.workspace.clone(),
             background_need: (self.goal_text != need).then(|| self.goal_text.clone()),

@@ -145,6 +145,9 @@ async fn child_forks_without_handoff_and_rechecks_files_and_revoked_sources_afte
             .await
             .unwrap();
     assert_eq!(reads, vec![(child.to_string(), anchor.id.to_string())]);
+    let labeled: i64 = sqlx::query_scalar("SELECT count(*) FROM acquisition_reads WHERE topic!=''")
+        .fetch_one(&store.pool).await.unwrap();
+    assert_eq!(labeled, 0, "Showing evidence does not endorse a shared query alias");
     let other = store
         .queue_task("trace cache eviction".into(), ws, true)
         .await
@@ -428,4 +431,27 @@ async fn followup_compares_older_sources_only_with_full_authorized_delivery() {
         .await
     );
     assert!(project(earlier, "audit socket ownership", need.into(), true).await);
+}
+
+#[tokio::test]
+async fn orchestration_notices_guide_the_model_without_becoming_the_acquisition_need() {
+    struct InspectDemand;
+    #[async_trait::async_trait]
+    impl LlmClient for InspectDemand {
+        async fn complete(&self, req: LlmRequest) -> std::result::Result<LlmResponse,crate::llm::LlmError> {
+            let wire=serde_json::to_string(&req.response_input()).unwrap();
+            assert!(wire.contains("Inspect the failed batch receipt"));
+            FRAME.with(|f| {
+                assert_eq!(f.need,"Verify the long press gesture");
+                assert_eq!(f.background_need.as_deref(),Some("Implement the per-model frontend control"));
+            });
+            Ok(LlmResponse{ text:r#"{"step":"reply","summary":"checked"}"#.into(),replay:None,usage:Default::default() })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut executor = crate::executor::Executor::new(Arc::new(InspectDemand), ModelId::from("test"),
+        dir.path().to_owned(), "Implement the per-model frontend control".into(), vec![]);
+    executor.assignment_need = Some("Verify the long press gesture".into());
+    executor.inject_intervention("Inspect the failed batch receipt before deciding what to do".into());
+    executor.step().await.unwrap();
 }

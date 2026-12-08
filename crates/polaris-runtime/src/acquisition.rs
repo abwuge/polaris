@@ -98,23 +98,26 @@ pub(crate) async fn record_reads(
     task: TaskId,
     agent: AgentId,
     reads: &[(String, String)],
-    need: &str,
+    requested_topic: Option<&str>,
 ) -> Result<()> {
     if reads.is_empty() {
         return Ok(());
     }
-    let (state, _) = store.get_task(task).await?;
-    let goal = store.get_goal(state.goal_id).await?.text;
-    let topic = if need.trim() == goal.trim() {
-        goal.trim()
-    } else {
-        ""
-    };
+    // A successful request proves presentation. Only a deliberate lookup
+    // can label evidence with a new, independently public question.
+    let mut topic = String::new();
+    if let Some(need) = requested_topic {
+        let (state, _) = store.get_task(task).await?;
+        let goal = store.get_goal(state.goal_id).await?.text;
+        if need.trim() == goal.trim() {
+            topic = goal.trim().to_owned();
+        }
+    }
     let mut tx = store.pool.begin().await?;
     for (node, anchor) in reads {
         sqlx::query("INSERT INTO acquisition_reads(task_id,agent_id,node,topic,prompt_anchor) SELECT ?,?,id,?,? FROM acquisitions WHERE id=?
             ON CONFLICT(task_id,agent_id,node,topic) DO UPDATE SET prompt_anchor=excluded.prompt_anchor WHERE acquisition_reads.prompt_anchor!=excluded.prompt_anchor")
-            .bind(task.to_string()).bind(agent.to_string()).bind(topic).bind(anchor).bind(node).execute(&mut *tx).await?;
+            .bind(task.to_string()).bind(agent.to_string()).bind(&topic).bind(anchor).bind(node).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(())

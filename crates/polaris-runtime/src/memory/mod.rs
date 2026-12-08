@@ -1193,12 +1193,12 @@ impl MemoryClient {
         }
         crate::acquisition::accept_files(&proofs);
         if !read_nodes.is_empty() {
-            if let Err(error) = crate::acquisition::record_reads(&self.service.store, self.task_id, self.agent, &read_nodes,&need).await {
+            if let Err(error) = crate::acquisition::record_reads(&self.service.store, self.task_id, self.agent, &read_nodes,lookup.as_ref().map(|_|need.as_str())).await {
                 tracing::warn!(%error, "unable to record shared source reads");
             }
         }
         selected.retain(|item| acquired.memory_versions.get(&item.memory_id) != Some(&item.version));
-        if !selected.is_empty() && !need.is_empty() {
+        if lookup.is_some() && !selected.is_empty() && !need.is_empty() {
             if let Err(error) = crate::acquisition::remember_selection(&self.service, self.task_id, self.agent, &need, &selected).await {
                 tracing::warn!(%error, "unable to remember acquired revisions");
             }
