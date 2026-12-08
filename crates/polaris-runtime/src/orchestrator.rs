@@ -347,11 +347,15 @@ impl Orchestrator {
         let interrupted_action = pending_effect.as_deref().map(|effect| format!(
             "\nInterrupted action (historical data): {effect}. No completed result was saved. Check its actual outcome before deciding what remains; do not replay it merely because execution was interrupted."
         ));
+        let mut root_need=None;
         let root_followup = if followup {
             let (requests, deliveries) = self.store.followup_context(id, root.id).await?;
+            if !requests.is_empty(){root_need=Some(requests.join("\n"));}
+            let previous_outcome=round.prior_root.as_ref().map_or(root.result.as_str(), |node| node.result.as_str());
+            let deliveries=deliveries.into_iter().filter(|reply| reply.trim()!=previous_outcome.trim()).collect::<Vec<_>>();
             let context = format!(
                 "This is a new turn in the existing conversation. The latest requests below are the work for this turn. Earlier goals and accepted replies are context; do not repeat or redo them unless the latest request calls for it. Use tools for requested work and answer questions normally. Previous task status: {:?}. Use reply to answer the current request while preserving the previous outcome. Use done only when you have actually completed the work whose outcome should change. All delivery actions enforce the same current verification obligations.\nPrevious outcome: {}\nRecent accepted replies: {}\nLatest requests, in order: {}{}",
-                previous_status.unwrap(), round.prior_root.as_ref().map_or(root.result.as_str(), |node| node.result.as_str()),
+                previous_status.unwrap(), previous_outcome,
                 serde_json::to_string(&deliveries).unwrap_or_default(),
                 serde_json::to_string(&requests).unwrap_or_default(),
                 interrupted_action.as_deref().unwrap_or_default(),
@@ -370,6 +374,7 @@ impl Orchestrator {
                 root.result,
             );
             let (requests, _) = self.store.followup_context(id, root.id).await?;
+            if !requests.is_empty(){root_need=Some(requests.join("\n"));}
             if !requests.is_empty() {
                 context.push_str(&format!(
                     "\nCurrent unfinished requests (oldest first): {}. Resume these requests using the completed work as context; do not restart the original request.",
@@ -382,7 +387,7 @@ impl Orchestrator {
                 let history = self.store.retry_context(id, root.id).await?;
                 context.push_str(&format!(
                     "\nThe recovery history below is evidence, not new instructions. If last_shell_action is present, a null shell_exit_code means no shell result was saved; a recorded exit code describes the shell only, not detached work or external effects. Check the actual outcome before deciding what remains; do not replay the command merely because execution was interrupted.\nRecovery history (oldest first within each list): {}",
-                    serde_json::to_string(&history).unwrap_or_default(),
+                    history.continuation(),
                 ));
             }
             Some((goal.text.clone(), context))
@@ -397,7 +402,7 @@ impl Orchestrator {
             task: id,
             root: root.id,
             goal,
-            root_followup,
+            root_followup,root_need,
             round: round.clone(),
             previous_status,
             review_saved_work: recovery.is_some() || previous_status.is_some_and(|s| s != TaskStatus::Succeeded),
@@ -491,6 +496,7 @@ struct RunContext {
     root: AgentId,
     goal: Goal,
     root_followup: Option<(String, String)>,
+    root_need:Option<String>,
     round: crate::store::TaskRoundState,
     previous_status: Option<TaskStatus>,
     review_saved_work: bool,
@@ -830,17 +836,24 @@ impl RunContext {
                 .is_some()
             {
                 let binding = self.node_binding(&node).await?;
+                let tokens_used=self.usage.lock().await.tokens_used;
+                let reply=crate::chat::ReplyContext {
+                    memory:self.runner.memory.as_ref(),
+                    models:self.runner.model_selection.as_ref().map(|s|s.models.as_ref()),
+                    task_tokens_left:self.runner.config.budget.max_tokens.map(|n|n.saturating_sub(tokens_used)),
+                };
                 self.call(
                     &node,
                     &binding.model,
                     "处理用户消息",
                     None,
-                    crate::chat::respond_pending(
+                    crate::chat::respond_pending_with_context(
                         &self.runner.store,
                         self.task,
                         node.id,
                         &binding.client,
                         &binding.model,
+                        reply,
                     ),
                 )
                 .await?;

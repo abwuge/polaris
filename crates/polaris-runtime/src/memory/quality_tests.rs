@@ -125,3 +125,87 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
         );
     }
 }
+
+#[tokio::test]
+async fn historical_role_chat_uses_the_addressed_question_and_replans_under_real_pressure() {
+    use polaris_core::{ChatKind,ChatQuote,ChatQuoteSource,ImageAttachment,ImageMime};
+    use crate::chat::{respond_pending_with_context,ReplyContext,UserMessage};
+
+    #[derive(Default)]
+    struct Limited(Mutex<Vec<(String,std::path::PathBuf,LlmRequest)>>);
+    #[async_trait::async_trait]
+    impl LlmClient for Limited {
+        async fn complete(&self,request:LlmRequest)->std::result::Result<LlmResponse,LlmError>{
+            let (need,workspace)=crate::acquisition::FRAME.with(|f|(f.need.clone(),f.workspace.clone()));
+            let bytes=crate::llm::capacity::ObservedContext::base_bytes(&request);
+            self.0.lock().unwrap().push((need,workspace,request));
+            if bytes>14_000 {return Err(LlmError::ContextLength);}
+            Ok(LlmResponse{text:r#"{"reply":"Reviewed the addressed evidence","handoffs":[]}"#.into(),
+                usage:Default::default(),replay:None})
+        }
+    }
+    let (dir,service,_) = setup().await;
+    let project=dir.path().to_str().unwrap();
+    let task=service.store.queue_task("nginx production deployment server".into(),project,true).await.unwrap();
+    let root=service.store.agents(task).await.unwrap().remove(0);
+    let worker=AgentId::new();
+    service.store.put_agent(&AgentNode{id:worker,parent_id:Some(root.id),role:AgentRole::Executor,
+        instruction:"nginx production deployment server".into(),..root.clone()}).await.unwrap();
+    let private_workspace=dir.path().join("worker");
+    std::fs::create_dir(&private_workspace).unwrap();
+    service.store.put_context_state(task,worker,"child-workspace",&json!({"path":private_workspace})).await.unwrap();
+    let mut ids=vec![];
+    for (title,body) in [("popover layout","Verify the bounding rectangle against viewport width."),
+        ("nginx production deployment server","Pin the certificate during remote rollout.")] {
+        let source=service.store.memory_evidence(task,"user_statement",title).await.unwrap();
+        let mut m=record(project,source.id);
+        m.title=title.into();m.content=body.into();m.purpose=Some(MemoryPurpose::UserPreference);m.paths.clear();
+        ids.push(service.store.memory_commit(m,0,"user","fixture").await.unwrap().after.id);
+    }
+    let text=format!("popover layout\n{}END_OF_CAPTURE", "宽".repeat(1200));
+    let quoted=service.store.role_message(task,worker,vec![],ChatKind::Tool,text.clone(),None).await.unwrap();
+    for i in 0..44 {
+        let body=if i%5==0 {format!("popover layout item {i} {}", "x".repeat(3000))}
+            else{format!("nginx production deployment server log {i}")};
+        service.store.role_message(task,worker,vec![],ChatKind::Tool,body,None).await.unwrap();
+    }
+    let message=service.store.submit_user_message(UserMessage{task,id:Uuid::new_v4(),content:"popover layout".into(),
+        recipients:vec![worker],broadcast:false,confirmation:None,private:true,images:vec![],
+        quote:Some(ChatQuote{source:ChatQuoteSource::Message{message_id:quoted.id},text:"END_OF_CAPTURE".into()})}).await.unwrap();
+    let limited=Arc::new(Limited::default());
+    let model:Arc<dyn LlmClient>=limited.clone();
+    let context=||ReplyContext{memory:Some(&service),models:None,task_tokens_left:None};
+    let (sent,_)=respond_pending_with_context(&service.store,task,worker,&model,&ModelId::new("limited"),context()).await.unwrap();
+    assert!(sent);
+    {
+        let calls=limited.0.lock().unwrap();
+        assert!(calls.len()>1);
+        let serialized=|r:&LlmRequest|serde_json::to_string(&r.response_input()).unwrap();
+        assert!(calls[0].2.messages.iter().any(|m|
+            serde_json::from_str::<Value>(&m.content).is_ok_and(|v|v["content"]==text)),
+            "old source was silently clipped");
+        for (need,workspace,req) in calls.iter(){
+            assert_eq!(need,"popover layout");
+            assert_eq!(workspace,&private_workspace);
+            let wire=serialized(req);
+            assert!(wire.contains(&message.id.to_string()) && wire.contains("END_OF_CAPTURE"));
+            assert!(!wire.contains(&ids[1]) && !wire.contains("deployment server log"));
+        }
+        assert!(serialized(&calls[0].2).contains(&ids[0]));
+    }
+    let recovery=service.store.retry_context(task,worker).await.unwrap().continuation();
+    assert_eq!(recovery["history"]["activity"]["first"]["seq"],quoted.seq);
+    assert!(recovery["history"]["activity"]["count"].as_u64().unwrap()>40);
+    assert!(!recovery.to_string().contains("deployment server log 1"));
+    assert_eq!(recovery["requests"][0]["id"],message.id.to_string());
+
+    let image=ImageAttachment{mime:ImageMime::Png,data:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into()};
+    service.store.submit_user_message(UserMessage{task,id:Uuid::new_v4(),content:String::new(),recipients:vec![worker],
+        broadcast:false,confirmation:None,private:true,images:vec![image],quote:None}).await.unwrap();
+    assert!(respond_pending_with_context(&service.store,task,worker,&model,&ModelId::new("limited"),context()).await.unwrap().0);
+    let calls=limited.0.lock().unwrap();
+    let (need,_,last)=calls.last().unwrap();
+    assert!(need.is_empty() && last.has_images());
+    let wire=serde_json::to_string(&last.response_input()).unwrap();
+    assert!(!wire.contains(&ids[0]) && !wire.contains(&ids[1]),"an image-only question reused log text as its search: {wire}");
+}

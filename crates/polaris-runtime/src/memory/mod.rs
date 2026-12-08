@@ -112,6 +112,7 @@ impl RecallProjection {
 pub struct MemoryService {
     pub store: Arc<Store>,
     pub embeddings: Embeddings,
+    pub(crate) acquisition_ready: Arc<tokio::sync::Notify>,
     models: Arc<crate::llm::models::Models>,
 }
 
@@ -121,6 +122,7 @@ impl MemoryService {
             models: Arc::new(crate::llm::models::Models::new(store.clone(), Vec::new())),
             store,
             embeddings: Embeddings::new(home),
+            acquisition_ready:Default::default(),
         })
     }
     pub fn with_models(mut self: Arc<Self>, models: Arc<crate::llm::models::Models>) -> Arc<Self> {
@@ -156,6 +158,9 @@ impl MemoryService {
         workspace: Option<&str>,
         id: Option<&str>,
     ) -> crate::store::Result<MemorySnapshot> {
+        self.snapshot_page(workspace,id,None).await
+    }
+    pub async fn snapshot_page(&self,workspace:Option<&str>,id:Option<&str>,history_limit:Option<u32>)->crate::store::Result<MemorySnapshot>{
         let settings = self.store.load_app_settings().await?.memory.embedding;
         let key = self.embeddings.key(&settings);
         let total: i64 = sqlx::query_scalar(
@@ -171,7 +176,7 @@ impl MemoryService {
                 .await?;
         self.store
             .memory_snapshot(
-                workspace,
+                history_limit,workspace,
                 id,
                 format!(
                     "{} · 已索引 {indexed}/{total} · 重试 {failures}",
@@ -202,6 +207,7 @@ impl MemoryService {
             }
             let _ = sqlx::query("UPDATE memory_dream SET status='failed',message='上次巩固因重启中断' WHERE id=1 AND status='running'")
                 .execute(&this.store.pool).await;
+            let indexing=tokio::spawn(crate::acquisition::maintain(this.clone(),stop.clone()));
             let mut tick = 0u32;
             let mut dreaming: Option<JoinHandle<()>> = None;
             while !stop.as_ref().is_some_and(|stop| *stop.borrow()) {
@@ -254,6 +260,7 @@ impl MemoryService {
                 tick = tick.wrapping_add(1);
                 maintenance_delay(stop.as_mut(), Duration::from_secs(1)).await;
             }
+            let _=indexing.await;
             if let Some(dream) = dreaming {
                 let _ = dream.await;
             }
@@ -834,7 +841,7 @@ fn validity_period(r: &MemoryRecord, now: chrono::DateTime<Utc>) -> Option<Strin
     }
     None
 }
-fn query_words(query: &str) -> Vec<String> {
+pub(crate) fn query_words(query: &str) -> Vec<String> {
     let q = query.to_lowercase();
     let mut words: Vec<String> = q
         .split(|c: char| !c.is_alphanumeric())
@@ -1091,14 +1098,13 @@ impl MemoryClient {
             Ok(data) => data,
             Err(error) => { tracing::warn!(%error, "shared sources unavailable"); Default::default() }
         };
-        let framed_need = crate::acquisition::FRAME.try_with(|frame| frame.need.clone()).ok()
-            .filter(|need| !need.trim().is_empty());
+        let framed_need = crate::acquisition::FRAME.try_with(|frame| frame.need.clone()).ok();
         let need = match &lookup {
             Some(crate::executor::MemoryLookup::Search {query, ..}) => query.clone(),
             _ => framed_need.clone().or_else(|| acquired.need.clone()).unwrap_or_else(|| fallback.clone()),
         };
         let acquired_base = request.messages.len();
-        let mut read_nodes = Vec::new();
+        let mut selected_sources = Vec::new();
         let mut proofs = Vec::new();
         let mut queries = Vec::new();
         if !matches!(lookup, Some(crate::executor::MemoryLookup::Read { .. })) {
@@ -1132,11 +1138,12 @@ impl MemoryClient {
         if let Some(Ok((_,validation,_,_))) = &memory_usage {
             for &index in &validation.source_indices {
                 let source=&acquired.sources[index];
-                request.messages.push(source.message.clone());
-                read_nodes.push(source.node_id.clone());
+                selected_sources.push(source);
                 if let Some(proof)=&source.file_read { proofs.push(proof.clone()); }
             }
         }
+        let read_nodes=crate::acquisition::position_sources(&self.service.store,self.task_id,self.agent,&mut request,&selected_sources).await
+            .map_err(|e|LlmError::Provider(e.to_string()))?;
         match memory_usage {
             None => {
                 history.prompt.apply(&mut request);

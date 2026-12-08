@@ -2,7 +2,7 @@
 
 use crate::verification::{CheckResult, VerificationOutcome, deterministic_outcome};
 use crate::llm::{LlmClient, LlmError, Message, ModelId, Role, TokenUsage};
-use crate::roles::{ask_messages, parse_response, RoleError, RoleResult};
+use crate::roles::{message_request, parse_response, RoleError, RoleResult};
 use polaris_core::{AgentId, Verification, EventSeq, TaskId};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path, sync::Arc};
@@ -161,13 +161,12 @@ impl QualityGate {
             let submission = base.submission(&evidence, &checks, &outputs);
             let mut messages = base.messages.clone();
             messages.push(submission.clone());
-            let request = ask_messages(
-                self.client.as_ref(),
+            let request = self.client.complete(message_request(
                 &self.model,
                 include_str!("../../../prompts/qa.md"),
                 Some(cache_key.clone()),
                 messages,
-            );
+            ));
             let result = if let Some((workspace, task_tokens_left)) = execution {
                 let need = std::iter::once(evidence.goal)
                     .chain(dod.criteria.iter().chain(&dod.checks).map(String::as_str))
