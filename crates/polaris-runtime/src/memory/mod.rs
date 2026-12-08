@@ -31,7 +31,6 @@ pub struct MemoryService {
     pub store: Arc<Store>,
     pub embeddings: Embeddings,
     models: Arc<crate::llm::models::Models>,
-    reflection_session: Arc<tokio::sync::Mutex<Option<reflection::ReflectionSession>>>,
 }
 
 impl MemoryService {
@@ -40,7 +39,6 @@ impl MemoryService {
             models: Arc::new(crate::llm::models::Models::new(store.clone(), Vec::new())),
             store,
             embeddings: Embeddings::new(home),
-            reflection_session: Default::default(),
         })
     }
     pub fn with_models(mut self: Arc<Self>, models: Arc<crate::llm::models::Models>) -> Arc<Self> {
@@ -116,9 +114,9 @@ impl MemoryService {
     ) -> JoinHandle<()> {
         let this = self.clone();
         tokio::spawn(async move {
-            let _ = sqlx::query("UPDATE memory_jobs SET status='pending' WHERE status='running'")
-                .execute(&this.store.pool)
-                .await;
+            if let Err(error) = this.store.recover_reflection_jobs().await {
+                tracing::error!("could not reconcile reflection jobs: {error}");
+            }
             let _ = sqlx::query("UPDATE memory_dream SET status='failed',message='上次巩固因重启中断' WHERE id=1 AND status='running'")
                 .execute(&this.store.pool).await;
             let mut tick = 0u32;
@@ -815,37 +813,6 @@ impl LlmClient for MemoryClient {
             .usage
             .embedding_tokens
             .saturating_add(embedding_tokens);
-        if self.service.enabled_for(self.task_id).await {
-            // The executor persists actual observations separately. Avoid retaining its
-            // redundant action JSON and the auxiliary reflection output as new evidence.
-            let structured =
-                serde_json::from_str::<Value>(reflection::json_response(&response.text)).ok();
-            let is_tool = |value: &Value| matches!(value["step"].as_str(),
-                Some("read" | "inspect" | "edit" | "replace" | "run" | "generate_image"));
-            let tool_only = structured.as_ref().is_some_and(|value| {
-                is_tool(value) || value["steps"].as_array().is_some_and(|steps|
-                    !steps.is_empty() && steps.iter().all(is_tool))
-            });
-            if !tool_only {
-                let text = match structured {
-                    Some(Value::Object(mut fields)) if fields.contains_key("memory_reflection") || fields.contains_key("project_rules") => {
-                        fields.remove("memory_reflection");
-                        fields.remove("project_rules");
-                        Value::Object(fields).to_string()
-                    }
-                    _ => response.text.clone(),
-                };
-                let _ = self
-                    .service
-                    .store
-                    .memory_evidence(
-                        self.task_id,
-                        "agent_statement",
-                        &format!("role={:?}\n{text}", self.role),
-                    )
-                    .await;
-            }
-        }
         Ok(response)
     }
 }

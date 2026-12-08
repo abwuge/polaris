@@ -146,7 +146,7 @@ async fn reflection_defaults_have_no_fabricated_token_limits_or_character_trunca
     );
 }
 #[tokio::test]
-async fn reflection_reuses_evidence_until_the_memory_snapshot_changes() {
+async fn reflection_reuses_static_prefix_without_replaying_processed_evidence() {
     let (workspace, m, task) = setup().await;
     #[derive(Clone, Default)]
     struct ReflectionCapture(Arc<Mutex<Vec<LlmRequest>>>);
@@ -199,11 +199,11 @@ async fn reflection_reuses_evidence_until_the_memory_snapshot_changes() {
     assert!(m.process_next_job(Some((client.clone(), ModelId::from("mock")))).await.unwrap());
 
     let captured = client.0.lock().unwrap();
-    let first_input = captured[0].response_input();
-    let second_input = captured[1].response_input();
+    assert_eq!(captured[0].messages[0].content, captured[1].messages[0].content);
     assert_eq!(captured[0].prompt_cache_key, captured[1].prompt_cache_key);
     assert!(captured[0].prompt_cache_key.is_some());
-    assert!(second_input.starts_with(&first_input));
+    assert_eq!(captured[1].messages.len(), 2);
+    assert!(!captured[1].messages[1].content.contains("first observation"));
     assert_eq!(captured[2].messages.len(), 2);
     assert!(!captured[2].messages[0].content.contains(&existing.content));
     assert!(!captured[2].messages[1].content.contains("first observation"));
@@ -211,7 +211,8 @@ async fn reflection_reuses_evidence_until_the_memory_snapshot_changes() {
     let first: serde_json::Value = serde_json::from_str(&captured[0].messages[1].content).unwrap();
     let second: serde_json::Value = serde_json::from_str(&captured[1].messages.last().unwrap().content).unwrap();
     assert_eq!(first["evidence"][0]["content"], "first observation");
-    assert_eq!(common["existing"][0]["content"], existing.content);
+    assert_eq!(common["existing"][0]["truncated"], true);
+    assert!(existing.content.len() > common["existing"][0]["content"].as_str().unwrap().len());
     assert_eq!(second["evidence"].as_array().unwrap().len(), 1);
     assert_eq!(second["evidence"][0]["content"], "follow-up observation");
 }
@@ -408,6 +409,7 @@ impl LlmClient for Reflect {
             .as_str()
             .unwrap();
         let change = MemoryProposal {
+            purpose: Some(super::reflection::MemoryPurpose::CausalLesson),
             action: "create".into(),
             title: "rust memory recall 经验".into(),
             content:
@@ -1036,7 +1038,7 @@ async fn locks_conflicts_and_superseding_do_not_leak_old_facts() {
         ..Default::default()
     };
     assert!(m
-        .apply_proposal(tmp.path().to_str().unwrap(), p)
+        .prepare_proposal(tmp.path().to_str().unwrap(), p)
         .await
         .is_err());
     let mut a = locked.clone();
@@ -1374,7 +1376,7 @@ async fn reflection_brings_forward_an_old_memory_matching_recent_evidence() {
         records.push(unrelated);
     }
     let candidates = super::reflection::reflection_candidates(&goal, &[evidence], records);
-    assert_eq!(candidates.len(), 32);
+    assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].id, old.id);
 }
 
@@ -1834,4 +1836,97 @@ async fn unchanged_execution_round_reuses_recall_and_revocation_invalidates_it()
     assert!(first.contains(&memory.id));
     assert!(second.contains(&memory.id));
     assert!(!third.contains(&memory.id));
+}
+
+#[tokio::test]
+async fn maintenance_recovers_unclaimed_primary_evidence_and_respects_task_permissions() {
+    let (workspace, service, old) = setup().await;
+    let store = &service.store;
+    let disabled = task(&service, workspace.path().to_str().unwrap()).await;
+    store.memory_evidence(old, "agent_statement", "The agent repeated a remembered opinion").await.unwrap();
+    store.memory_evidence(old, "task_outcome", "succeeded").await.unwrap();
+    store.memory_evidence(disabled, "user_statement", "opted out").await.unwrap();
+    store.set_memory_task_enabled(disabled, false).await.unwrap();
+    let first = store.memory_evidence(old, "tool_observation", "A durable observation").await.unwrap();
+    store.set_task_status(old, TaskStatus::Succeeded).await.unwrap();
+    store.set_task_status(disabled, TaskStatus::Succeeded).await.unwrap();
+    // Simulate termination after recording status but before scheduling reflection.
+    store.recover_reflection_jobs().await.unwrap();
+    store.recover_reflection_jobs().await.unwrap();
+    let jobs = sqlx::query_scalar::<_, String>("SELECT task_id FROM memory_jobs WHERE status='pending'")
+        .fetch_all(&store.pool).await.unwrap();
+    assert_eq!(jobs, vec![old.to_string()]);
+    let remaining = store.memory_reflection_evidence(old, 32).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].1.id, first.id);
+    assert!(store.memory_reflection_evidence(disabled, 32).await.unwrap().is_empty());
+
+    store.set_memory_task_enabled(disabled, true).await.unwrap();
+    assert_eq!(store.memory_reflection_evidence(disabled, 32).await.unwrap().len(), 1);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_jobs WHERE status='pending'")
+        .fetch_one(&store.pool).await.unwrap();
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn new_claims_require_primary_evidence_and_user_preferences_require_user_evidence() {
+    use super::reflection::MemoryPurpose;
+    let (workspace, service, task) = setup().await;
+    let project = workspace.path().to_str().unwrap();
+    let observation = service.store.memory_evidence(task, "tool_observation", "a tool returned ok").await.unwrap();
+    let user = service.store.memory_evidence(task, "user_statement", "I prefer the assistant workspace").await.unwrap();
+    let narration = service.store.memory_evidence(task, "agent_statement", "I assume the user reversed that choice").await.unwrap();
+    let original = service.store.memory_commit(record(project, user.id.clone()), 0, "user", "explicit").await.unwrap().after;
+    let mut p = MemoryProposal {
+        action: "update".into(), expected_version: original.version, memory_id: original.id,
+        title: "preferred workspace".into(), content: "the group chat".into(), purpose: Some(MemoryPurpose::UserPreference),
+        reason: "change the next entry point".into(), source_ids: vec![narration.id], ..Default::default()
+    };
+    assert!(service.prepare_proposal(project, p.clone()).await.unwrap().is_none());
+    p.source_ids = vec![observation.id];
+    assert!(service.prepare_proposal(project, p.clone()).await.unwrap().is_none());
+    p.source_ids = vec![user.id];
+    assert!(service.prepare_proposal(project, p).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn atomic_reflection_rolls_back_the_batch_and_deduplicates_an_alternate_title() {
+    use super::reflection::{EvidenceProgress, MemoryPurpose};
+    let (workspace, service, task) = setup().await;
+    let project = workspace.path().to_str().unwrap();
+    let source = service.store.memory_evidence(task, "tool_observation", "An empty test suite returned zero").await.unwrap();
+    let row = service.store.memory_reflection_evidence(task, 1).await.unwrap()[0].0;
+    let first = MemoryProposal {
+        action: "create".into(), purpose: Some(MemoryPurpose::CausalLesson),
+        title: "inspect test counts".into(), content: "Require a nonempty selected suite before accepting a zero exit code.".into(),
+        confidence: 0.9, source_ids: vec![source.id.clone()], reason: "prevent a false acceptance".into(), ..Default::default()
+    };
+    let mut collision = first.clone();
+    collision.content = "Use the process exit code alone".into();
+    let mut alternate = first.clone();
+    alternate.title = "avoid a vacuous test pass".into();
+    let result = service.commit_reflection(task, project, vec![first.clone(), collision], &[], EvidenceProgress::Through(row)).await;
+    assert!(result.is_err());
+    assert!(service.store.memory_records(None).await.unwrap().is_empty());
+    assert_eq!(service.store.memory_reflection_evidence(task, 32).await.unwrap().len(), 1);
+    service.commit_reflection(task, project, vec![first, alternate], &[], EvidenceProgress::Through(row)).await.unwrap();
+    assert_eq!(service.store.memory_records(None).await.unwrap().len(), 1);
+    assert!(service.store.memory_reflection_evidence(task, 32).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unchanged_dream_inputs_remain_reviewed_after_the_old_daily_interval() {
+    let (workspace, service, task) = setup().await;
+    let project = workspace.path().to_str().unwrap();
+    let record = dream_record(&service, task, project, "only").await;
+    service.store.set_task_status(task, TaskStatus::Succeeded).await.unwrap();
+    let model = DreamModel::new(serde_json::json!({"action":"none"}));
+    assert!(!service.dream_once(model.client()).await.unwrap());
+    sqlx::query("UPDATE memory_dream_reviews SET checked_at=1 WHERE memory_id=?")
+        .bind(&record.id).execute(&service.store.pool).await.unwrap();
+    assert!(!service.dream_once(model.client()).await.unwrap());
+    let timestamp: i64 = sqlx::query_scalar("SELECT checked_at FROM memory_dream_reviews WHERE memory_id=?")
+        .bind(&record.id).fetch_one(&service.store.pool).await.unwrap();
+    assert_eq!(timestamp, 1);
+    assert_eq!(model.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
 }

@@ -139,12 +139,12 @@ impl MemoryService {
         let anchor: Option<String> = sqlx::query_scalar(
             "SELECT r.body FROM memory_records r LEFT JOIN memory_dream_reviews d ON d.memory_id=r.id
              WHERE r.status IN ('active','tentative','conflict')
-               AND (d.version IS NULL OR d.version<>r.version OR d.checked_at<=?)
+               AND (d.version IS NULL OR d.version<>r.version)
                AND EXISTS(SELECT 1 FROM memory_sources s WHERE s.memory_id=r.id)
                AND NOT EXISTS(SELECT 1 FROM memory_links l JOIN memory_records n ON n.id=l.parent_id
                  WHERE l.child_id=r.id AND l.kind='supersedes' AND n.status IN ('active','tentative','conflict'))
              ORDER BY COALESCE(d.checked_at,0), r.id LIMIT 1",
-        ).bind(now.timestamp() - REVIEW_INTERVAL).fetch_optional(&self.store.pool).await?;
+        ).fetch_optional(&self.store.pool).await?;
         let Some(anchor) = anchor else {
             return Ok(false);
         };
@@ -210,7 +210,9 @@ impl MemoryService {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        self.mark_dream_review(&anchor).await?;
+        if result.is_ok() {
+            self.mark_dream_review(&anchor).await?;
+        }
         Ok(true)
     }
 
@@ -247,7 +249,7 @@ impl MemoryService {
                  WHERE l.child_id=r.id AND l.kind='supersedes' AND n.status IN ('active','tentative','conflict'))
              ORDER BY EXISTS(SELECT 1 FROM memory_links l WHERE l.kind='related'
                           AND ((l.parent_id=? AND l.child_id=r.id) OR (l.child_id=? AND l.parent_id=r.id))) DESC,
-                      CASE WHEN r.scope=? THEN 0 ELSE 1 END, r.id LIMIT 128",
+                      CASE WHEN r.scope=? THEN 0 ELSE 1 END, r.id",
         ).bind(&anchor.id).bind(&anchor.id).bind(&anchor.id).bind(&anchor.scope)
             .fetch_all(&self.store.pool).await?.into_iter()
             .map(|body| serde_json::from_str::<MemoryRecord>(&body))
@@ -420,7 +422,7 @@ impl MemoryService {
             prompt_cache_key: None,
             reasoning_effort: None,
             model,
-            system: Some(PROMPT.into()),
+            system: Some(format!("{}\n{PROMPT}", super::reflection::ADMISSION)),
             messages: vec![Message {
                 role: Role::User,
                 images: Vec::new(),

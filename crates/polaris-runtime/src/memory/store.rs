@@ -31,6 +31,15 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_reflection_requests(seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL, reserved_tokens INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER)",
             "CREATE TABLE IF NOT EXISTS memory_live_reflections(job_id TEXT PRIMARY KEY REFERENCES memory_jobs(id) ON DELETE CASCADE, body TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_reflection_consumed(source_id TEXT PRIMARY KEY, task_id TEXT NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS memory_jobs_task_status ON memory_jobs(task_id,status)",
+            "CREATE VIEW IF NOT EXISTS memory_pending_evidence AS
+             SELECT e.rowid AS evidence_row,e.id,e.task_id,e.body,t.status AS task_status
+             FROM memory_evidence e JOIN tasks t ON t.id=e.task_id
+             LEFT JOIN memory_tasks m ON m.task_id=t.id
+             LEFT JOIN memory_reflection_progress p ON p.task_id=t.id
+             WHERE COALESCE(m.enabled,1)=1 AND e.rowid>COALESCE(p.through_row,0)
+             AND e.kind IN ('user_statement','acceptance_result','tool_observation')
+             AND NOT EXISTS(SELECT 1 FROM memory_reflection_consumed c WHERE c.source_id=e.id)",
             "CREATE INDEX IF NOT EXISTS memory_reflection_requests_job ON memory_reflection_requests(job_id)",
             "CREATE TABLE IF NOT EXISTS memory_dream(id INTEGER PRIMARY KEY CHECK(id=1),status TEXT NOT NULL,attempts INTEGER NOT NULL,message TEXT NOT NULL,tokens_used INTEGER NOT NULL,next_run INTEGER NOT NULL,anchor_id TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_dream_clusters(signature TEXT PRIMARY KEY,checked_at INTEGER NOT NULL)",
@@ -93,8 +102,13 @@ impl Store {
         )
     }
     pub async fn set_memory_task_enabled(&self, id: TaskId, enabled: bool) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO memory_tasks VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET enabled=excluded.enabled")
-            .bind(id.to_string()).bind(enabled).execute(&self.pool).await?;
+            .bind(id.to_string()).bind(enabled).execute(&mut *tx).await?;
+        if enabled {
+            Self::enqueue_reflection(&mut tx, Some(id), true).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
     pub async fn memory_records(&self, project: Option<&str>) -> Result<Vec<MemoryRecord>> {
@@ -150,20 +164,7 @@ impl Store {
         reason: &str,
         inputs: &[(String, u32)],
     ) -> Result<MemoryChange> {
-        if record.id.starts_with(CHAT_CORRECTION_PREFIX) && (expected == 0 || actor != "user") {
-            return Err(StoreError::Invalid(
-                "chat corrections are user-protected".into(),
-            ));
-        }
-        validate(&record)?;
-        record.content = self.redact(&record.content).await;
-        record.title = self.redact(&record.title).await;
-        record.scope_reason = self.redact(&record.scope_reason).await;
-        for path in &mut record.paths {
-            path.disclosure = self.redact(&path.disclosure).await;
-            path.uri = self.redact(&path.uri).await;
-        }
-        let reason = self.redact(reason).await;
+        let reason = self.prepare_memory_change(&mut record, expected, actor, reason).await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if !inputs.is_empty() {
             super::dreaming::validate_inputs(&mut tx, inputs).await?;
@@ -185,7 +186,30 @@ impl Store {
         Ok(change)
     }
 
-    async fn write_memory_change(
+    pub(super) async fn prepare_memory_change(
+        &self,
+        record: &mut MemoryRecord,
+        expected: u32,
+        actor: &str,
+        reason: &str,
+    ) -> Result<String> {
+        if record.id.starts_with(CHAT_CORRECTION_PREFIX) && (expected == 0 || actor != "user") {
+            return Err(StoreError::Invalid(
+                "chat corrections are user-protected".into(),
+            ));
+        }
+        validate(record)?;
+        record.content = self.redact(&record.content).await;
+        record.title = self.redact(&record.title).await;
+        record.scope_reason = self.redact(&record.scope_reason).await;
+        for path in &mut record.paths {
+            path.disclosure = self.redact(&path.disclosure).await;
+            path.uri = self.redact(&path.uri).await;
+        }
+        Ok(self.redact(reason).await)
+    }
+
+    pub(super) async fn write_memory_change(
         tx: &mut Transaction<'_, Sqlite>,
         mut record: MemoryRecord,
         expected: u32,
@@ -245,7 +269,7 @@ impl Store {
             // Split records can share evidence. Suppress new uses without
             // blocking revisions of other records that already cite it.
             if actor != "user" {
-                let source=sqlx::query("SELECT e.content_hash,t.workspace FROM memory_evidence e JOIN tasks t ON t.id=e.task_id WHERE e.id=?").bind(id).fetch_optional(&mut **tx).await?;
+                let source=sqlx::query("SELECT e.content_hash,t.workspace FROM memory_evidence e JOIN tasks t ON t.id=e.task_id LEFT JOIN memory_tasks m ON m.task_id=t.id WHERE e.id=? AND COALESCE(m.enabled,1)=1").bind(id).fetch_optional(&mut **tx).await?;
                 let Some(source) = source else {
                     return Err(StoreError::Invalid("source is missing".into()));
                 };
@@ -451,14 +475,19 @@ impl Store {
             truncated: previously_truncated || clean.chars().count() > 16000,
             created_at: Utc::now().to_rfc3339(),
         };
-        sqlx::query("INSERT OR IGNORE INTO memory_evidence VALUES(?,?,?,?,?)")
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let inserted = sqlx::query("INSERT OR IGNORE INTO memory_evidence VALUES(?,?,?,?,?)")
             .bind(&e.id)
             .bind(task.to_string())
             .bind(kind)
             .bind(&e.content_hash)
             .bind(serde_json::to_string(&e)?)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        if inserted.rows_affected() > 0 {
+            Self::enqueue_reflection(&mut tx, Some(task), true).await?;
+        }
+        tx.commit().await?;
         Ok(e)
     }
     pub async fn memory_task_evidence(&self, task: TaskId) -> Result<Vec<MemoryEvidence>> {
@@ -480,23 +509,17 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<(i64, MemoryEvidence)>> {
         let rows = sqlx::query(
-            "SELECT rowid,body FROM memory_evidence WHERE task_id=?
-             AND rowid>COALESCE((SELECT through_row FROM memory_reflection_progress WHERE task_id=?),0)
-             AND kind NOT IN (?,?)
-             AND NOT EXISTS(SELECT 1 FROM memory_reflection_consumed c WHERE c.source_id=memory_evidence.id)
-             ORDER BY rowid LIMIT ?",
+            "SELECT evidence_row,body FROM memory_pending_evidence WHERE task_id=?
+             ORDER BY evidence_row LIMIT ?",
         )
         .bind(task.to_string())
-        .bind(task.to_string())
-        .bind(PROJECT_KIND)
-        .bind(PRIVATE_KIND)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
             .map(|r| {
                 Ok((
-                    r.get("rowid"),
+                    r.get("evidence_row"),
                     serde_json::from_str(r.get::<&str, _>("body"))?,
                 ))
             })
@@ -504,26 +527,49 @@ impl Store {
     }
 
     pub async fn memory_enqueue(&self, task: TaskId) -> Result<()> {
-        if !self.memory_task_enabled(task).await? {
-            return Ok(());
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::enqueue_reflection(&mut tx, Some(task), false).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The evidence cursor owns completion. A job only schedules work on that cursor.
+    pub(super) async fn enqueue_reflection(
+        tx: &mut Transaction<'_, Sqlite>,
+        task: Option<TaskId>,
+        completed_tasks_only: bool,
+    ) -> Result<()> {
+        let task_filter = if task.is_some() { "e.task_id=?" } else { "1" };
+        let sql = format!(
+            "INSERT INTO memory_jobs(id,task_id,status)
+             SELECT e.task_id||':'||MAX(e.evidence_row),e.task_id,'pending'
+             FROM memory_pending_evidence e
+             WHERE {task_filter} AND (NOT ? OR e.task_status NOT IN ('pending','running'))
+             AND NOT EXISTS(SELECT 1 FROM memory_jobs j WHERE j.task_id=e.task_id
+                            AND j.status IN ('pending','running','failed') AND j.id NOT LIKE 'live:%')
+             GROUP BY e.task_id
+             ON CONFLICT(id) DO UPDATE SET status='pending',attempts=0,next_run=0
+             WHERE memory_jobs.status='completed'",
+        );
+        let mut query = sqlx::query(&sql);
+        if let Some(task) = task {
+            query = query.bind(task.to_string());
         }
-        let task = task.to_string();
-        sqlx::query(
-            "INSERT OR IGNORE INTO memory_jobs(id,task_id,status)
-             SELECT e.task_id||':'||MAX(e.rowid),e.task_id,'pending'
-             FROM memory_evidence e LEFT JOIN memory_reflection_progress p ON p.task_id=e.task_id
-             WHERE e.task_id=? AND e.rowid>COALESCE(p.through_row,0)
-             AND e.kind NOT IN (?,?)
-             AND NOT EXISTS(SELECT 1 FROM memory_reflection_consumed c WHERE c.source_id=e.id)
-             GROUP BY e.task_id",
-        )
-        .bind(task)
-        .bind(PROJECT_KIND)
-        .bind(PRIVATE_KIND)
-        .execute(&self.pool)
+        query.bind(completed_tasks_only)
+        .execute(&mut **tx)
         .await?;
         Ok(())
     }
+
+    pub(super) async fn recover_reflection_jobs(&self) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("UPDATE memory_jobs SET status='pending' WHERE status='running'")
+            .execute(&mut *tx).await?;
+        Self::enqueue_reflection(&mut tx, None, true).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn memory_save_usage(&self, usage: &MemoryUsage) -> Result<()> {
         sqlx::query("INSERT INTO memory_working_sets VALUES(?,?,?) ON CONFLICT(task_id,role) DO UPDATE SET body=excluded.body").bind(usage.task_id.to_string()).bind(serde_json::to_value(usage.packet.role)?.as_str().unwrap_or_default()).bind(serde_json::to_string(&usage.packet)?).execute(&self.pool).await?;
         sqlx::query("INSERT INTO memory_usages(id,body) VALUES(?,?)")

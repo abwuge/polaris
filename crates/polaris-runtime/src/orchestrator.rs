@@ -463,10 +463,7 @@ impl Orchestrator {
                 run.save_node(&node).await?;
             }
         }
-        if status != TaskStatus::Pending && run.memory_enabled().await && !replied_only {
-            self.store
-                .memory_evidence(id, "task_outcome", &format!("status={status:?}"))
-                .await?;
+        if status != TaskStatus::Pending && run.memory_enabled().await {
             self.store.memory_enqueue(id).await?;
         }
         let usage = *run.usage.lock().await;
@@ -781,12 +778,6 @@ impl RunContext {
                     .to_owned();
                 self.role_event(node, model, RoleStatus::Completed, summary.clone(), tokens)
                     .await?;
-                if self.memory_enabled().await {
-                    self.runner
-                        .store
-                        .memory_evidence(self.task, "agent_statement", &encoded.to_string())
-                        .await?;
-                }
                 Ok(value)
             }
             Err(e) => {

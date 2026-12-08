@@ -201,7 +201,7 @@ async fn live_reflection_reuses_execution_prefix_and_applies_during_work() {
                     assert!(!instruction.contains("fixture evidence"));
                     json!({"step":"report","current_action":"working","completed":[],"self_assessment":"continue",
                         "memory_reflection":{"checkpoint":checkpoint,"changes":[{
-                            "action":"create","title":"Fixture evidence has limits","content":"Check the fixture files before claiming a result.",
+                            "action":"create","purpose":"causal_lesson","title":"Fixture evidence has limits","content":"Check the fixture files before claiming a result.",
                             "confidence":0.95,"source_ids":[sources[0]["source_id"]],"reason":"verified tool observation"
                         }]}})
                 }
