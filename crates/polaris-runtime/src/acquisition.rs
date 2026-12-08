@@ -292,6 +292,7 @@ pub(crate) async fn remember_tool(
 /// a completed comparison between successive steps of the same assignment.
 struct ActiveDemand {
     need: String,
+    requested_history: bool,
     epoch: i64,
     space: String,
     nodes: Vec<String>,
@@ -366,7 +367,12 @@ pub(crate) async fn prepare(
     .await?;
     let cached = cache.0.lock().ok().and_then(|g| {
         g.as_ref()
-            .filter(|r| r.need == need && r.epoch == epoch && r.space == space)
+            .filter(|r| {
+                r.need == need
+                    && r.requested_history == lookup.is_some()
+                    && r.epoch == epoch
+                    && r.space == space
+            })
             .map(|r| r.nodes.clone())
     });
     let (nodes, selected) = if let Some(ids) = cached {
@@ -397,6 +403,7 @@ pub(crate) async fn prepare(
             &need,
             &nodes,
             &inherited,
+            lookup.is_some(),
         )
         .await;
         result.embedding_tokens = tokens;
@@ -405,6 +412,7 @@ pub(crate) async fn prepare(
             if let Ok(mut saved) = cache.0.lock() {
                 *saved = Some(ActiveDemand {
                     need: need.clone(),
+                    requested_history: lookup.is_some(),
                     epoch,
                     space,
                     nodes: selected.iter().map(|i| nodes[*i].id.clone()).collect(),

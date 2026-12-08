@@ -549,8 +549,8 @@ impl Executor {
         let is_bulk = |entry: &HistoryEntry| matches!(entry.step,
             ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Run { .. } | ExecutorStep::Conversation { .. });
         let total:usize=self.history.iter().filter(|h|is_bulk(h)).map(|h|h.observation.len()).sum();
-        let explicit=self.context.trigger_bytes.is_some_and(|limit|total as u64>=limit);
-        if !explicit && self.tool_room()>0{return Ok(());}
+        // The caller completed the previous assignment. Its bulk observations
+        // can be reopened from the task when the new assignment requires them.
         let mut archive=Vec::new();
         for (index,entry) in self.history.iter_mut().enumerate(){
             if !is_bulk(entry) || entry.truncated{continue;}

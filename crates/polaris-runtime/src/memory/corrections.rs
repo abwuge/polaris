@@ -32,13 +32,9 @@ fn standing_chat_body(content: &str, private: bool) -> Option<&str> {
     }
     // Match a standing directive, not a mere mention of future work or a
     // quotation. Keep the complete user statement as the record's source.
-    // A mixed message can contain examples, unrelated facts or several rules.
-    // The normal business response can quote those separately. The deterministic
-    // path handles only a self-contained declaration.
-    let mut clauses = content.split(['。', '！', '？', '!', '?', '\n']).map(str::trim).filter(|c| !c.is_empty());
-    let clause = clauses.next()?;
-    if clauses.next().is_some() { return None; }
-    let is_standing = {
+    // Keep the full user statement, including preceding corrections and
+    // qualification clauses, when a declarative standing directive is present.
+    content.split(['。','！','？','!','?','\n']).any(|clause| {
         let clause = clause.trim().trim_start_matches("请").trim_start_matches("记住：").trim();
         let lower = clause.to_ascii_lowercase();
         let zh_future = ["以后", "今后", "往后", "从现在起", "每次", "每回"];
@@ -57,8 +53,7 @@ fn standing_chat_body(content: &str, private: bool) -> Option<&str> {
             && ["要", "必须", "不要", "别", "都得", "都先", "默认", "一律"].iter().any(|word| clause.contains(word)))
             || (en_future.iter().any(|marker| lower.starts_with(marker))
                 && ["always ", "never ", "must ", "do not ", "don't ", "make sure "].iter().any(|word| lower.contains(word)))
-    };
-    is_standing.then_some(content)
+    }).then_some(content)
 }
 
 // Keep the authorization scope with the source, independently of record edits

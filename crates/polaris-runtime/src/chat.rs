@@ -49,7 +49,7 @@ impl RecoveryContext {
             let content=if m.kind==ChatKind::Tool {
                 // The first line from the executor names the operation. An unstructured
                 // tool blob remains available by reference instead of replaying its log.
-                m.content.split_once('\n').map(|(operation,_)|operation)
+                m.content.lines().next()
             } else {Some(m.content.as_str())};
             serde_json::json!({"id":m.id,"kind":m.kind,"cursor":cursor(m),"content":content,
                 "source_bytes":m.content.len()})

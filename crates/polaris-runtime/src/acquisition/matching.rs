@@ -36,6 +36,33 @@ fn centered(x: &[f32], mean: &[f32]) -> Vec<f32> {
     v
 }
 
+/// A need can be the best match in its own short candidate list while
+/// remaining ordinary background language from the source's perspective.
+/// Compare against other source owners, without counting aliases of this
+/// observation as independent neighbors. The median is robust to a dense
+/// family of near-duplicate topics and does not impose a result-count cap.
+fn above_source_background(node: &Node, similarity: f32, corpus: &[&&Node]) -> bool {
+    let mut neighbors = BTreeMap::<&str, f32>::new();
+    for other in corpus
+        .iter()
+        .filter(|other| other.id != node.id && other.vector.len() == node.vector.len())
+    {
+        let sim = dot(&node.vector, &other.vector);
+        neighbors
+            .entry(&other.id)
+            .and_modify(|n| *n = n.max(sim))
+            .or_insert(sim);
+    }
+    let mut background: Vec<_> = neighbors.into_values().collect();
+    if background.is_empty() {
+        return false;
+    }
+    background.sort_unstable_by(f32::total_cmp);
+    let middle = background.len() / 2;
+    let typical = (background[middle] + background[(background.len() - 1) / 2]) / 2.;
+    similarity > typical
+}
+
 struct Hit {
     index: usize,
     specified: bool,
@@ -56,6 +83,7 @@ pub(super) async fn select(
     need: &str,
     nodes: &[Node],
     inherited: &BTreeSet<String>,
+    requested_history: bool,
 ) -> (Vec<usize>, u32, bool) {
     let terms = words(need);
     if nodes.is_empty() || terms.is_empty() {
@@ -169,11 +197,11 @@ pub(super) async fn select(
             // In a dense domain, require agreement of raw semantic similarity
             // with either distinctive wording or the corpus-centered direction.
             let semantic = informative
-                && (with_vectors.len() == 1
-                    || specific
-                        && (boundary.is_some_and(|b| raw > b)
-                            || Some(raw) == strongest_raw
-                                && (local == strongest_local || lex > 0. && lex == strongest_lex)));
+                && specific
+                && (boundary.is_some_and(|b| raw > b)
+                    || Some(raw) == strongest_raw
+                        && (local == strongest_local || lex > 0. && lex == strongest_lex))
+                && above_source_background(unique[label], raw, &with_vectors);
             for (i, node) in &by_label[label] {
                 let exact = need.trim().eq_ignore_ascii_case(label.trim())
                     || (!label.trim().is_empty() && need.contains(label.trim()));
@@ -181,7 +209,12 @@ pub(super) async fn select(
                     .sources
                     .iter()
                     .any(|s| matches!(s,Source::File(f) if need.contains(&f.path)));
-                if exact || specified || lexical_only || semantic {
+                // With no independent background, an already used family
+                // source or an explicit request supplies the missing intent.
+                let witnessed = with_vectors.len() == 1
+                    && informative
+                    && (requested_history || inherited.contains(&node.id));
+                if exact || specified || lexical_only || semantic || witnessed {
                     found.push(Hit {
                         index: *i,
                         specified,
