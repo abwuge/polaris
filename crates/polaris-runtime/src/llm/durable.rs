@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+#[cfg(test)]
 pub(crate) fn scoped(inner: Arc<dyn LlmClient>, store: Arc<Store>, task: TaskId, agent: AgentId) -> Arc<dyn LlmClient> {
     scoped_with_budget(inner, store, task, agent, None, None)
 }
@@ -171,11 +172,15 @@ impl LlmClient for Client {
                 .chain(self.inner.output_token_ceiling(&request.model)).min();
             let expected = measured.map_or(1, |sample| sample.output.max(1)).min(ceiling.unwrap_or(u32::MAX));
             let account = self.allowance.clone().unwrap_or_else(||super::allowance::TaskAllowance::new(remaining.unwrap()));
-            if input.saturating_add(u64::from(expected.max(1))) > account.available(remaining) {
+            let media = super::needs_media_count(&logical, replay);
+            if media || input.saturating_add(u64::from(expected.max(1))) > account.available(remaining) {
                 let mut count_request = request.clone();
                 if state.replay.is_some() { count_request.replay = state.replay.clone(); }
-                if let Some(provider_bound) = self.inner.input_token_bound(&count_request).await {
-                    input = input.min(provider_bound);
+                let bound = self.inner.input_token_bound(&count_request).await;
+                if media {
+                    input = bound.ok_or_else(|| LlmError::Provider("任务含图像或其他媒体输入，当前连接无法事前核算其 token，模型请求尚未发送。".into()))?;
+                } else if let Some(bound) = bound {
+                    input = input.min(bound);
                 }
             }
             let grant = account.reserve(remaining, input, expected, ceiling).await?;
@@ -209,7 +214,7 @@ impl LlmClient for Client {
         tracing::info!(task_id=%self.task, agent_id=%self.agent, stream, revision=state.revision,
             prefix_items=common, previous_items=previous_len, input_items=state.logical_hashes.len(),
             input_hash=%logical_hash, "durable model request");
-        request.replay = state.replay.clone();
+        request.replay = state.replay.clone().or(request.replay);
         let result = self.dispatch(request,reservation).await;
         match result {
             Ok(response) => {
@@ -285,6 +290,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn media_requires_provider_bound_even_when_its_url_and_replay_are_short() {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        struct Media { bound: Option<u64>, calls: AtomicUsize, counts: AtomicUsize }
+        #[async_trait::async_trait] impl LlmClient for Media {
+            async fn input_token_bound(&self,_:&LlmRequest)->Option<u64> {
+                self.counts.fetch_add(1,Ordering::Relaxed);
+                self.bound
+            }
+            async fn complete(&self,r:LlmRequest)->Result<LlmResponse,LlmError> {
+                self.calls.fetch_add(1,Ordering::Relaxed);
+                assert_eq!(r.max_tokens,Some(30));
+                Ok(LlmResponse{text:"ok".into(),usage:TokenUsage{input_tokens:970,output_tokens:2,..Default::default()},replay:None})
+            }
+        }
+        let dir=tempfile::tempdir().unwrap();
+        let store=Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        let task=store.queue_task("media".into(),".",false).await.unwrap();
+        let agent=AgentId::new();
+        let img=json!({"type":"input_image","image_url":"file:img"});
+        for hidden in [false,true] {
+            let logical=if hidden {vec![json!({"role":"user","content":"image in native replay"})]}else{vec![img.clone()]};
+            let replay=hidden.then(||ReplayHistory{scope:"fixture".into(),parameters:json!({}),logical_input:logical.clone(),input:vec![img.clone()],sent_len:1});
+            for (bound,send) in [(None,false),(Some(1100),false),(Some(970),true)] {
+                let provider=Arc::new(Media{bound,calls:AtomicUsize::new(0),counts:AtomicUsize::new(0)});
+                let client=scoped_with_budget(provider.clone(),store.clone(),task,agent,Some(super::super::allowance::TaskAllowance::new(1000)),None);
+                let request=LlmRequest{replay:replay.clone(),context_items:logical.clone(),model:"model".into(),system:None,messages:vec![],reasoning_effort:None,temperature:None,prompt_cache_key:None,max_tokens:None};
+                assert_eq!(client.complete(request).await.is_ok(),send);
+                assert_eq!(provider.counts.load(Ordering::Relaxed),1);
+                assert_eq!(provider.calls.load(Ordering::Relaxed),usize::from(send));
+            }
+        }
+    }
     #[test]
     fn measured_budget_accounts_for_native_replay_and_explicit_output_ceiling() {
         let sample = RequestUsage {

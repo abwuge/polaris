@@ -319,13 +319,14 @@ impl RunContext {
         // obtained from the role's durable transcript and control projection.
         let client = binding.client.execution_session().unwrap_or_else(|| binding.client.clone());
         let output_ceiling = self.output_ceiling(node, &binding.model).await;
-        let context_client = crate::llm::retry::scoped(binding.client.clone(), self.task, node.id);
+        let context_client = binding.client.clone();
         // Remote compact has no output ceiling. With a task allowance, generate
         // an ordinary text summary through the same reservation mechanism.
         let context_client = if self.allowance.is_some() {
             crate::llm::durable::scoped_with_budget(
                 context_client, self.runner.store.clone(), self.task, node.id, self.allowance.clone(), output_ceiling)
         } else { context_client };
+        let context_client = crate::llm::retry::scoped(context_client, self.task, node.id);
         let mut executor = Executor::new(
             self.runner.scoped_client(self.task, node, client, self.allowance.clone(), output_ceiling),
             binding.model.clone(), workspace.clone(), goal.clone(),
