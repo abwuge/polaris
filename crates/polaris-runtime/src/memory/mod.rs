@@ -13,7 +13,6 @@ use crate::{
 };
 use chrono::Utc;
 use embedding::{cosine, Embeddings};
-pub(crate) use live_reflection::LIVE_REFLECTION_OBSERVATIONS;
 use polaris_core::*;
 pub use reflection::MemoryProposal;
 use serde_json::{json, Map, Value};

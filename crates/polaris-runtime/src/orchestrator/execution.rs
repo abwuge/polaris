@@ -413,7 +413,7 @@ impl RunContext {
                     .await?;
                     let reflection = match &self.runner.memory {
                         Some(memory) => {
-                            if let Some(observations) = executor.take_evidence_observations(crate::memory::LIVE_REFLECTION_OBSERVATIONS) {
+                            if let Some(observations) = executor.take_evidence_observations() {
                                 memory.prepare_live_reflection(self.task, node, observations).await
                                     .unwrap_or_else(|error| {
                                         tracing::warn!(%error, "could not prepare live reflection");

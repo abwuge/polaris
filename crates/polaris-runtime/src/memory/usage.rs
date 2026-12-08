@@ -112,21 +112,13 @@ impl Store {
             created_at: usage.created_at.clone(),
             excluded: usage.excluded.clone(),
         };
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO memory_usages(id,body) VALUES(?,?)")
             .bind(&usage.id)
             .bind(serde_json::to_string(&receipt)?)
-            .execute(&mut *tx)
+            .execute(&self.pool)
             .await?;
-        // Feedback remains explainable even when its receipt leaves the recent window.
-        sqlx::query(
-            "DELETE FROM memory_usages WHERE seq <=
-            (SELECT seq FROM memory_usages ORDER BY seq DESC LIMIT 1 OFFSET 4096)
-            AND NOT EXISTS(SELECT 1 FROM memory_feedback f WHERE f.usage_id=memory_usages.id)",
-        )
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
+        // A receipt is the immutable audit/feedback address of a particular
+        // request. UI paging and later unrelated calls do not revoke it.
         Ok(())
     }
 

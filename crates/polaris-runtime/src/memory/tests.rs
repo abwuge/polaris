@@ -417,6 +417,9 @@ impl LlmClient for Reflect {
         let change = MemoryProposal {
             purpose: Some(MemoryPurpose::CausalLesson),
             action: "create".into(),
+            evidence_quote: "cargo check succeeded".into(),
+            consequence_quote: "required executed cases".into(),
+            future_action: "Before accepting a cargo check, examine the executed cases.".into(),
             title: "rust memory recall 经验".into(),
             content:
                 "情境：Rust 验证；做法：cargo check；结果：已实际通过；限制：当前任务仍需实际验收。"
@@ -428,6 +431,9 @@ impl LlmClient for Reflect {
             ..Default::default()
         };
         let independent = MemoryProposal {
+            evidence_quote: "isolated directory preserved the workspace".into(),
+            consequence_quote: "no tracked files changed".into(),
+            future_action: "Run verification in an isolated directory.".into(),
             title: "使用独立临时目录".into(),
             content: "在临时目录运行检查，避免污染工作区。".into(),
             ..change.clone()
@@ -757,7 +763,7 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
 async fn autonomous_learning_cross_task_correction_changes_next_prompt() {
     let (tmp, m, t) = setup().await;
     m.store
-        .memory_evidence(t, "tool_observation", "cargo check succeeded")
+        .memory_evidence(t, "tool_observation", "cargo check succeeded; required executed cases; isolated directory preserved the workspace; no tracked files changed")
         .await
         .unwrap();
     m.store.memory_enqueue(t).await.unwrap();
@@ -1074,13 +1080,13 @@ async fn provenance_is_retained_beyond_context_summary_and_deletion_is_project_s
         .await
         .unwrap()
         .after;
-    assert_eq!(r.source_ids.len(), 64);
+    assert_eq!(r.source_ids.len(), 70);
     assert_eq!(m.store.memory_source_ids(&r.id).await.unwrap().len(), 70);
     let usage = m
         .compose(t, AgentRole::Executor, "rust memory recall")
         .await
         .unwrap();
-    assert!(usage.packet.items[0].source_ids.len() <= 4);
+    assert!(usage.packet.items[0].source_ids.iter().all(|id| ids.contains(id)));
     let mut deleted = r.clone();
     deleted.status = "deleted".into();
     m.store
@@ -1394,7 +1400,7 @@ impl LlmClient for DreamModel {
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(request.max_tokens, Some(900));
+        assert!(request.max_tokens.is_none());
         let entries: serde_json::Value =
             serde_json::from_str(&request.messages[0].content).unwrap();
         assert_eq!(entries.as_array().unwrap().len(), 2);
@@ -1912,11 +1918,11 @@ async fn atomic_reflection_rolls_back_the_batch_and_deduplicates_an_alternate_ti
     let row = service.store.memory_reflection_evidence(task, 1).await.unwrap()[0].0;
     let first = MemoryProposal {
         action: "create".into(), purpose: Some(MemoryPurpose::CausalLesson),
-        title: "inspect test counts".into(), content: "Require a nonempty selected suite before accepting a zero exit code.".into(),
+        consequence_quote: "returned zero".into(), future_action: "Inspect the executed test count".into(), evidence_quote: "empty test suite".into(), title: "inspect test counts".into(), content: "Require a nonempty selected suite before accepting a zero exit code.".into(),
         confidence: 0.9, source_ids: vec![source.id.clone()], reason: "prevent a false acceptance".into(), ..Default::default()
     };
     let mut collision = first.clone();
-    collision.content = "Use the process exit code alone".into();
+    collision.future_action = "Use the process exit code alone".into();
     let mut alternate = first.clone();
     alternate.title = "avoid a vacuous test pass".into();
     let result = service.commit_reflection(task, project, vec![first.clone(), collision], &[], EvidenceProgress::Through(row)).await;
@@ -1961,7 +1967,7 @@ async fn reviewed_archive_requires_independent_evidence_or_restoration_for_new_c
     use super::reflection::{EvidenceProgress, MemoryPurpose};
     let (workspace, service, task) = setup().await;
     let project = workspace.path().to_str().unwrap();
-    let evidence = service.store.memory_evidence(task, "tool_observation", "first outcome").await.unwrap();
+    let evidence = service.store.memory_evidence(task, "tool_observation", "first outcome and a separate consequence, then an independently confirmed boundary").await.unwrap();
     let independent = service.store.memory_evidence(task, "tool_observation", "another independent outcome").await.unwrap();
     let current = service.store.memory_commit(record(project, evidence.id.clone()), 0, "user", "first decision").await.unwrap().after;
     let mut archived = current.clone();
@@ -1969,7 +1975,7 @@ async fn reviewed_archive_requires_independent_evidence_or_restoration_for_new_c
     let archived = service.store.memory_commit(archived, current.version, "memory-governance", "reviewed and archived").await.unwrap().after;
     let mut claim = MemoryProposal {
         action: "create".into(), purpose: Some(MemoryPurpose::CausalLesson),
-        title: "different title".into(), content: "a paraphrase".into(),
+        consequence_quote: "separate consequence".into(), future_action: "Verify the next condition".into(), evidence_quote: "first outcome".into(), title: "different title".into(), content: "a paraphrase".into(),
         source_ids: vec![evidence.id.clone()], confidence: 0.9, reason: "future verification".into(),
         ..Default::default()
     };
@@ -1987,9 +1993,15 @@ async fn reviewed_archive_requires_independent_evidence_or_restoration_for_new_c
     let mut expired = restored;
     expired.status = "archived".into();
     service.store.memory_commit(expired, version, "agent", "automatic expiry").await.unwrap();
+    claim.distinct_from = service.store.memory_records(None).await.unwrap().into_iter().map(|r| r.id).collect();
     claim.source_ids = vec![evidence.id];
+    claim.evidence_quote = "separate consequence".into();
+    claim.consequence_quote = "independently confirmed boundary".into();
     claim.title = "a different consequence".into();
     claim.content = "another actionable lesson".into();
     save(claim).await.unwrap();
     assert_eq!(service.store.memory_records(None).await.unwrap().len(), 3);
 }
+
+#[path = "maintenance_tests.rs"]
+mod maintenance_tests;

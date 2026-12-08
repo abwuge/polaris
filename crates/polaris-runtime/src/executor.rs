@@ -1048,7 +1048,12 @@ impl Executor {
         }
     }
 
-    pub(crate) fn take_evidence_observations(&mut self, count: usize) -> Option<Vec<(usize, String)>> {
+    pub(crate) fn take_evidence_observations(&mut self) -> Option<Vec<(usize, String)>> {
+        // A report or acceptance check is a natural point to reuse the business
+        // model's reasoning. Ordinary reads remain available to the durable queue.
+        if !self.history.last().is_some_and(|last| matches!(
+            last.step, ExecutorStep::Report { .. } | ExecutorStep::Run { required: true, .. }
+        )) { return None; }
         let mut seen = std::collections::HashSet::new();
         let observations: Vec<_> = self.history.iter().enumerate()
             .filter_map(|(index, entry)| {
@@ -1056,9 +1061,8 @@ impl Executor {
                 let id = entry.evidence_id.as_ref()?;
                 (step > self.observations_delivered_through && seen.insert(id)).then(|| (step, id.clone()))
             })
-            .take(count)
             .collect();
-        if observations.len() < count {
+        if observations.is_empty() {
             return None;
         }
         self.observations_delivered_through = observations.last().unwrap().0;

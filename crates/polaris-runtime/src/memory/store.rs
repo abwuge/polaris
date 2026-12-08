@@ -29,6 +29,8 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_blocked_sources(content_hash TEXT PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS memory_budget(day TEXT PRIMARY KEY,tokens INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_jobs(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', tokens_used INTEGER NOT NULL DEFAULT 0, next_run INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS memory_reflection_pages(task_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, next_char INTEGER NOT NULL, page_bytes INTEGER NOT NULL, capacity_key TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS memory_claim_witnesses(memory_id TEXT NOT NULL,source_id TEXT NOT NULL,start_char INTEGER NOT NULL,end_char INTEGER NOT NULL,PRIMARY KEY(memory_id,source_id,start_char,end_char))",
             "CREATE TABLE IF NOT EXISTS memory_reflection_progress(task_id TEXT PRIMARY KEY, through_row INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_reflection_requests(seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL, reserved_tokens INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER)",
             "CREATE TABLE IF NOT EXISTS memory_live_reflections(job_id TEXT PRIMARY KEY REFERENCES memory_jobs(id) ON DELETE CASCADE, body TEXT NOT NULL)",
@@ -203,6 +205,9 @@ impl Store {
         validate(record)?;
         record.content = self.redact(&record.content).await;
         record.title = self.redact(&record.title).await;
+        if let Some(locator) = &mut record.source_locator {
+            *locator = self.redact(locator).await;
+        }
         record.scope_reason = self.redact(&record.scope_reason).await;
         for path in &mut record.paths {
             path.disclosure = self.redact(&path.disclosure).await;
@@ -297,8 +302,8 @@ impl Store {
                 .execute(&mut **tx)
                 .await?;
         }
-        // Records/context carry a bounded source summary; the complete source chain is independent.
-        record.source_ids = sources.iter().rev().take(64).cloned().collect();
+        // Source membership is authoritative even after a record acquires many revisions.
+        record.source_ids = sources.iter().rev().cloned().collect();
         record.version = expected + 1;
         record.updated_at = Utc::now().to_rfc3339();
         record.created_at = before
@@ -478,9 +483,9 @@ impl Store {
             id,
             task_id: task,
             kind: kind.into(),
-            content: clean.chars().take(16000).collect(),
+            content: clean.to_owned(),
             content_hash: digest,
-            truncated: previously_truncated || clean.chars().count() > 16000,
+            truncated: previously_truncated,
             created_at: Utc::now().to_rfc3339(),
         };
         let inserted = sqlx::query("INSERT OR IGNORE INTO memory_evidence VALUES(?,?,?,?,?)")
@@ -498,7 +503,7 @@ impl Store {
     }
     pub async fn memory_task_evidence(&self, task: TaskId) -> Result<Vec<MemoryEvidence>> {
         let bodies: Vec<String> = sqlx::query_scalar(
-            "SELECT body FROM memory_evidence WHERE task_id=? ORDER BY rowid DESC LIMIT 100",
+            "SELECT body FROM memory_evidence WHERE task_id=? ORDER BY rowid DESC",
         )
         .bind(task.to_string())
         .fetch_all(&self.pool)
@@ -509,6 +514,7 @@ impl Store {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) async fn memory_reflection_evidence(
         &self,
         task: TaskId,
@@ -723,11 +729,8 @@ impl Store {
 }
 fn validate(r: &MemoryRecord) -> Result<()> {
     if r.id.is_empty()
-        || r.id.len() > 128
         || r.scope.is_empty()
         || r.title.trim().is_empty()
-        || r.title.len() > 1024
-        || r.content.len() > 64000
         || !r.confidence.is_finite()
         || !(0.0..=1.0).contains(&r.confidence)
         || !["active", "tentative", "conflict", "archived", "deleted"].contains(&r.status.as_str())
@@ -736,9 +739,7 @@ fn validate(r: &MemoryRecord) -> Result<()> {
     }
     if r.paths
         .iter()
-        .any(|p| p.uri.is_empty() || p.uri.len() > 2048 || p.disclosure.len() > 4096)
-        || r.scope_reason.len() > 8000
-        || r.scope.len() > 4096
+        .any(|p| p.uri.is_empty())
     {
         return Err(StoreError::Invalid("invalid memory metadata".into()));
     }
@@ -749,13 +750,6 @@ fn validate(r: &MemoryRecord) -> Result<()> {
         if chrono::DateTime::parse_from_rfc3339(d).is_err() {
             return Err(StoreError::Invalid("invalid validity date".into()));
         }
-    }
-    if r.paths.len() > 32
-        || r.source_ids.len() > 4096
-        || r.related_ids.len() > 64
-        || r.supersedes.len() > 64
-    {
-        return Err(StoreError::Invalid("too many memory relations".into()));
     }
     Ok(())
 }

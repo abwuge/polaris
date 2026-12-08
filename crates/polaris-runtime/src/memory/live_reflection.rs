@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-pub(crate) const LIVE_REFLECTION_OBSERVATIONS: usize = 8;
-const LIVE_REFLECTION_MAX_CHANGES: usize = 3;
 
 pub(crate) struct LiveReflection {
     checkpoint: String,
@@ -52,9 +50,9 @@ Observations: {}"#,
         let output: LiveOutput =
             serde_json::from_value(value.get("memory_reflection")?.clone()).ok()?;
         if output.checkpoint != self.checkpoint
-            || output.changes.len() > LIVE_REFLECTION_MAX_CHANGES
             || output.changes.iter().any(|change| {
                 change.action != "create"
+                    || !change.distinct_from.is_empty()
                     || !change.supersedes.is_empty() || !change.related_ids.is_empty()
                     || change.expected_version != 0
                     || change.source_ids.is_empty()

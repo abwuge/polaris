@@ -1,6 +1,6 @@
 //! Idle, evidence-grounded consolidation over small groups of existing memories.
 use super::{
-    context_excerpt, cosine, lexical_score, query_words, reflection::json_response, valid,
+    cosine, lexical_score, query_words, reflection::json_response, valid,
     MemoryService,
 };
 use crate::{
@@ -21,11 +21,8 @@ const PROMPT: &str = r#"Review this small cluster of existing Polaris memories a
 Use {"action":"relate","target":"record ID","other":"record ID","reason":"why the evidence makes the two memories useful together"} for a specific useful association.
 Use the same fields with action "merge" only for exact semantic duplicates with matching applicability. The target text remains verbatim and the other record is superseded with its provenance preserved.
 Use the same fields with action "conflict" when evidence supports incompatible claims under the same conditions and the contradiction is unresolved. Explain the conflict in reason.
-Use {"action":"generalize","support":["record IDs"],"source_ids":["evidence IDs from each supporting record"],"title":"specific title","content":"one standalone practical rule and its conditions","reason":"independent observations and how they support this inference"} for a common rule confirmed by independent historical tasks. A global rule requires independently verified evidence from multiple workspaces. Retain the applicability and caveats. Exclude project names, identifiers, paths, credentials, private specifics and incidental details from cross-workspace rules. Recurrence and similarity alone are insufficient. Do not fabricate source IDs or increase certainty based on recall frequency. Keep concrete supporting records intact."#;
+Use {"action":"generalize","support":["record IDs"],"source_ids":["evidence IDs from each supporting record"],"title":"specific title","content":"one standalone practical rule and its conditions","reason":"independent observations and how they support this inference"} for a common rule confirmed by independent historical tasks. A global rule requires independently verified evidence from multiple workspaces. Retain the applicability and caveats. Exclude project names, identifiers, paths, credentials, private specifics and incidental details from cross-workspace rules. Recurrence and similarity alone are insufficient. Do not fabricate source IDs or increase certainty based on recall frequency. Keep concrete supporting records intact. An anchor is reviewed once. Set continue_review=true only if another related revision is necessary to resolve a specific remaining question; otherwise stop. Omitted or truncated witness text never proves a condition outside the visible passage."#;
 
-const COOLDOWN: i64 = 600;
-const REVIEW_INTERVAL: i64 = 86_400;
-const OUTPUT_CAP: u32 = 900;
 
 #[derive(Serialize)]
 struct Witness {
@@ -140,6 +137,8 @@ impl MemoryService {
             "SELECT r.body FROM memory_records r LEFT JOIN memory_dream_reviews d ON d.memory_id=r.id
              WHERE r.status IN ('active','tentative','conflict')
                AND (d.version IS NULL OR d.version<>r.version)
+               AND NOT EXISTS(SELECT 1 FROM memory_revisions v WHERE v.memory_id=r.id AND v.version=r.version
+                 AND json_extract(v.body,'$.actor')='dreaming' AND json_extract(v.body,'$.record.inference')=1)
                AND EXISTS(SELECT 1 FROM memory_sources s WHERE s.memory_id=r.id)
                AND NOT EXISTS(SELECT 1 FROM memory_links l JOIN memory_records n ON n.id=l.parent_id
                  WHERE l.child_id=r.id AND l.kind='supersedes' AND n.status IN ('active','tentative','conflict'))
@@ -149,7 +148,7 @@ impl MemoryService {
             return Ok(false);
         };
         let anchor: MemoryRecord = serde_json::from_str(&anchor)?;
-        let (records, entries) = self.dream_cluster(&anchor, &settings).await?;
+        let (records, entries, more_peers) = self.dream_cluster(&anchor, &settings).await?;
         if entries.len() < 2 {
             self.mark_dream_review(&anchor).await?;
             return Ok(false);
@@ -162,10 +161,9 @@ impl MemoryService {
             return Ok(false);
         }
         let reviewed: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM memory_dream_clusters WHERE signature=? AND checked_at>?)",
+            "SELECT EXISTS(SELECT 1 FROM memory_dream_clusters WHERE signature=?)",
         )
         .bind(&signature)
-        .bind(now.timestamp() - REVIEW_INTERVAL)
         .fetch_one(&mut *tx)
         .await?;
         if reviewed {
@@ -178,14 +176,15 @@ impl MemoryService {
             "INSERT INTO memory_dream VALUES(1,'running',1,'正在核对历史证据',0,?,?)
              ON CONFLICT(id) DO UPDATE SET status='running',attempts=attempts+1,message=excluded.message,tokens_used=0,next_run=excluded.next_run,anchor_id=excluded.anchor_id
              WHERE status<>'running' AND next_run<=?",
-        ).bind(now.timestamp()+COOLDOWN).bind(&anchor.id).bind(now.timestamp()).execute(&mut *tx).await?;
+        ).bind(now.timestamp()).bind(&anchor.id).bind(now.timestamp()).execute(&mut *tx).await?;
         if started.rows_affected() == 0 {
             return Ok(false);
         }
         tx.commit().await?;
 
+        let mut continue_review = false;
         let result = self
-            .resolve_dream(&settings, model, &records, entries, &inputs)
+            .resolve_dream(&settings, model, &records, entries, &inputs, &mut continue_review)
             .await;
         let (status, message) = match result {
             Ok(true) => ("completed", "已根据历史证据更新记忆".into()),
@@ -194,23 +193,20 @@ impl MemoryService {
         };
         let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
         if result.is_ok() {
-            sqlx::query("DELETE FROM memory_dream_clusters WHERE checked_at<=?")
-                .bind(now.timestamp() - REVIEW_INTERVAL)
-                .execute(&mut *tx)
-                .await?;
             sqlx::query("INSERT OR REPLACE INTO memory_dream_clusters VALUES(?,?)")
                 .bind(&signature)
                 .bind(now.timestamp())
                 .execute(&mut *tx)
                 .await?;
         }
-        sqlx::query("UPDATE memory_dream SET status=?,message=? WHERE id=1")
+        sqlx::query("UPDATE memory_dream SET status=?,message=?,next_run=? WHERE id=1")
             .bind(status)
             .bind(message)
+            .bind(if result.is_ok() { now.timestamp() } else { now.timestamp().saturating_add(settings.reflection_timeout_secs as i64) })
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        if result.is_ok() {
+        if result.is_ok() && (!continue_review || !more_peers) {
             self.mark_dream_review(&anchor).await?;
         }
         Ok(true)
@@ -233,17 +229,19 @@ impl MemoryService {
         &self,
         anchor: &MemoryRecord,
         settings: &MemorySettings,
-    ) -> Result<(Vec<MemoryRecord>, Vec<Entry>)> {
+    ) -> Result<(Vec<MemoryRecord>, Vec<Entry>, bool)> {
         let now = Utc::now();
         let Some(entry) = self.dream_entry(anchor).await? else {
-            return Ok((vec![], vec![]));
+            return Ok((vec![], vec![], false));
         };
         if valid(anchor, now).is_some() {
-            return Ok((vec![], vec![]));
+            return Ok((vec![], vec![], false));
         }
         let pool = sqlx::query_scalar::<_, String>(
             "SELECT r.body FROM memory_records r
              WHERE r.id<>? AND r.status IN ('active','tentative','conflict')
+               AND NOT EXISTS(SELECT 1 FROM memory_revisions v WHERE v.memory_id=r.id AND v.version=r.version
+                 AND json_extract(v.body,'$.actor')='dreaming' AND json_extract(v.body,'$.record.inference')=1)
                AND EXISTS(SELECT 1 FROM memory_sources s WHERE s.memory_id=r.id)
                AND NOT EXISTS(SELECT 1 FROM memory_links l JOIN memory_records n ON n.id=l.parent_id
                  WHERE l.child_id=r.id AND l.kind='supersedes' AND n.status IN ('active','tentative','conflict'))
@@ -262,7 +260,7 @@ impl MemoryService {
         let anchor_text = format!(
             "{} {}",
             anchor.title,
-            context_excerpt(&anchor.content, 1000)
+            anchor.content
         )
         .to_lowercase();
         let mut ranked = Vec::new();
@@ -273,7 +271,7 @@ impl MemoryService {
             let text = format!(
                 "{} {}",
                 record.title,
-                context_excerpt(&record.content, 1000)
+                record.content
             )
             .to_lowercase();
             let lexical = lexical_score(&anchor_words, &text)
@@ -307,16 +305,23 @@ impl MemoryService {
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
         let mut records = vec![anchor.clone()];
         let mut entries = vec![entry];
-        for (record, _) in ranked.into_iter().take(12) {
+        let mut peers = ranked.into_iter().peekable();
+        for (record, _) in peers.by_ref() {
+            // Relate/merge/conflict compare two complete revisions. Process
+            // further peer pairs on later idle passes without re-billing this pair.
+            let mut pair = [(&anchor.id, anchor.version), (&record.id, record.version)];
+            pair.sort_unstable();
+            let signature = super::hash(&serde_json::to_string(&pair)?);
+            let seen: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_dream_clusters WHERE signature=?)")
+                .bind(signature).fetch_one(&self.store.pool).await?;
+            if seen { continue; }
             if let Some(entry) = self.dream_entry(&record).await? {
                 records.push(record);
                 entries.push(entry);
-            }
-            if entries.len() == 6 {
                 break;
             }
         }
-        Ok((records, entries))
+        Ok((records, entries, peers.peek().is_some()))
     }
 
     async fn dream_vectors(
@@ -339,16 +344,7 @@ impl MemoryService {
         for row in rows {
             let bytes: Vec<u8> = row.get("vector");
             let vectors = vectors.entry(row.get("memory_id")).or_default();
-            if vectors.len() < 4 {
-                vectors.push(
-                    bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|bytes| f32::from_le_bytes(*bytes))
-                        .collect(),
-                );
-            }
+            vectors.push(bytes.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes)).collect());
         }
         Ok(vectors)
     }
@@ -362,7 +358,7 @@ impl MemoryService {
                AND NOT EXISTS(SELECT 1 FROM memory_sources h JOIN memory_evidence x ON x.id=h.source_id
                   LEFT JOIN memory_tasks opt ON opt.task_id=x.task_id LEFT JOIN tasks history ON history.id=x.task_id
                   WHERE h.memory_id=s.memory_id AND (opt.enabled=0 OR history.id IS NULL))
-             ORDER BY e.kind='acceptance_result' DESC, e.rowid DESC LIMIT 3",
+             ORDER BY e.kind='acceptance_result' DESC, e.rowid DESC",
         ).bind(&record.id).fetch_all(&self.store.pool).await?;
         if rows.is_empty() {
             return Ok(None);
@@ -370,9 +366,24 @@ impl MemoryService {
         let mut sources = Vec::new();
         for row in rows {
             let mut evidence: MemoryEvidence = serde_json::from_str(row.get("body"))?;
-            let excerpt = context_excerpt(&self.store.redact(&evidence.content).await, 600);
-            evidence.truncated |= excerpt != evidence.content;
-            evidence.content = excerpt;
+            // Prefer the exact observation which established this claim. Legacy
+            // records use the most relevant source paragraph, retaining its ID
+            // and incompleteness; inferred generalizations require direct witnesses.
+            if let Some(text) = super::reflection::witnessed_text(&evidence) {
+                let spans: Vec<(usize,usize)> = sqlx::query_as::<_,(i64,i64)>("SELECT start_char,end_char FROM memory_claim_witnesses WHERE memory_id=? AND source_id=? ORDER BY start_char")
+                    .bind(&record.id).bind(&evidence.id).fetch_all(&self.store.pool).await?.into_iter().map(|(s,e)|(s as usize,e as usize)).collect();
+                let mut pieces: Vec<String> = spans.into_iter().map(|(start,end)| super::retrieval::passage(&text,start,end)).collect();
+                if pieces.is_empty() {
+                    let words = query_words(&format!("{} {}",record.title,record.content));
+                    if let Some(paragraph) = text.split("\n\n").filter(|p|!p.trim().is_empty())
+                        .max_by(|a,b| lexical_score(&words,&a.to_lowercase()).total_cmp(&lexical_score(&words,&b.to_lowercase()))) {
+                        pieces.push(paragraph.to_string());
+                    }
+                }
+                let excerpt = pieces.join("\n");
+                evidence.truncated |= excerpt != text;
+                evidence.content = self.store.redact(&excerpt).await;
+            }
             sources.push(Witness {
                 evidence,
                 workspace: super::scope(row.get("workspace")),
@@ -380,14 +391,12 @@ impl MemoryService {
         }
         let title = self.store.redact(&record.title).await;
         let content = self.store.redact(&record.content).await;
-        let title_preview = context_excerpt(&title, 150);
-        let content_preview = context_excerpt(&content, 1200);
         Ok(Some(Entry {
             id: record.id.clone(),
             scope: record.scope.clone(),
-            truncated: title_preview != title || content_preview != content,
-            title: title_preview,
-            content: content_preview,
+            truncated: false,
+            title,
+            content,
             status: record.status.clone(),
             inference: record.inference,
             locked: record.locked,
@@ -402,8 +411,9 @@ impl MemoryService {
         settings: &MemorySettings,
         model: Option<(Arc<dyn LlmClient>, ModelId)>,
         records: &[MemoryRecord],
-        entries: Vec<Entry>,
+        mut entries: Vec<Entry>,
         inputs: &[(String, u32)],
+        continue_review: &mut bool,
     ) -> Result<bool> {
         let model = match model {
             Some(model) => model,
@@ -417,7 +427,8 @@ impl MemoryService {
             }
         };
         let (client, model) = model;
-        let request = LlmRequest { replay: None,
+        let (limits, _) = self.maintenance_limits(None, settings, &model.0).await?;
+        let mut request = LlmRequest { replay: None,
             context_items: vec![],
             prompt_cache_key: None,
             reasoning_effort: None,
@@ -429,12 +440,36 @@ impl MemoryService {
                 content: serde_json::to_string(&entries)?,
             }],
             temperature: None,
-            max_tokens: Some(OUTPUT_CAP),
+            max_tokens: settings.reflection_max_tokens,
         };
-        let (answer, _) = self
-            .memory_completion(None, settings, client, request)
-            .await?;
-        let decision: Decision = serde_json::from_str(json_response(&answer))?;
+        let configured_bytes = self.store.load_app_settings().await?.context.trigger_bytes;
+        let answer = loop {
+            let within_user_budget = configured_bytes.is_none_or(|limit| request.messages[0].content.len() as u64 <= limit);
+            let within_model_budget = limits.is_none() || crate::llm::capacity::Room::for_request(&request, limits, None, None).bytes > 0;
+            if within_user_budget && within_model_budget {
+                match self.memory_completion(None, settings, client.clone(), request.clone()).await {
+                    Ok((answer,_)) => break answer,
+                    Err(StoreError::Invalid(detail)) if detail == super::reflection::CONTEXT_REJECTED => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            // Keep both claim texts and their provenance. A rejected window
+            // progressively narrows the longest witness; missing material never
+            // counts as supporting evidence for a new inference.
+            let widest = entries.iter_mut().flat_map(|entry| entry.sources.iter_mut())
+                .max_by_key(|w| w.evidence.content.len());
+            let Some(w) = widest.filter(|w| !w.evidence.content.is_empty()) else {
+                return Err(StoreError::Invalid("insufficient context to compare both complete memory revisions".into()));
+            };
+            let mut n = w.evidence.content.len()/2;
+            while !w.evidence.content.is_char_boundary(n) { n -= 1; }
+            w.evidence.content.truncate(n);
+            w.evidence.truncated=true;
+            request.messages[0].content=serde_json::to_string(&entries)?;
+        };
+        let response: serde_json::Value=serde_json::from_str(json_response(&answer))?;
+        *continue_review=response["continue_review"].as_bool().unwrap_or(false);
+        let decision: Decision = serde_json::from_value(response)?;
         let find = |id: &str| {
             records
                 .iter()
@@ -465,7 +500,7 @@ impl MemoryService {
                     for witness in entry
                         .sources
                         .iter()
-                        .filter(|w| selected.contains(&w.evidence.id))
+                        .filter(|w| !w.evidence.content.is_empty() && selected.contains(&w.evidence.id))
                     {
                         tasks.insert(witness.evidence.task_id);
                         evidence.insert(&witness.evidence.id, witness);
@@ -497,6 +532,8 @@ impl MemoryService {
                     record.scope = "global".into();
                 }
                 record.id = Uuid::new_v4().to_string();
+                record.purpose = Some(polaris_core::MemoryPurpose::CausalLesson);
+                record.source_locator = None;
                 record.title = title;
                 record.content = content;
                 record.status = "tentative".into();
@@ -604,7 +641,7 @@ impl MemoryService {
                             ));
                         }
                         record.id = Uuid::new_v4().to_string();
-                        record.title = format!("分歧：{}", context_excerpt(&target.title, 140));
+                        record.title = format!("分歧：{}", target.title);
                         record.content = format!(
                             "{}：{}\n{}：{}\n分歧依据：{reason}",
                             target.title, target.content, other.title, other.content

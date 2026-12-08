@@ -190,19 +190,20 @@ async fn live_reflection_reuses_execution_prefix_and_applies_during_work() {
                 calls.len() - 1
             };
             let output = match index {
-                0..=7 => json!({"step":"read","file":format!("observation-{index}"),"intent":"verify fixture"}),
+                0..=6 => json!({"step":"read","file":format!("observation-{index}"),"intent":"verify fixture"}),
+                7 => json!({"step":"report","current_action":"summarize evidence","completed":[],"self_assessment":"continue"}),
                 8 => {
                     let instruction = &request.messages.last().unwrap().content;
                     let checkpoint = instruction.split_whitespace().nth(2).unwrap().trim_end_matches('.');
                     let sources: Value = serde_json::from_str(
                         instruction.rsplit_once("Observations: ").unwrap().1,
                     ).unwrap();
-                    assert_eq!(sources.as_array().unwrap().len(), 8);
+                    assert_eq!(sources.as_array().unwrap().len(), 7);
                     assert!(!instruction.contains("fixture evidence"));
                     json!({"step":"report","current_action":"working","completed":[],"self_assessment":"continue",
                         "memory_reflection":{"checkpoint":checkpoint,"changes":[{
                             "action":"create","purpose":"causal_lesson","title":"Fixture evidence has limits","content":"Check the fixture files before claiming a result.",
-                            "confidence":0.95,"source_ids":[sources[0]["source_id"]],"reason":"verified tool observation"
+                            "confidence":0.95,"source_ids":[sources[0]["source_id"],sources[1]["source_id"]],"evidence_quote":"fixture evidence 0","consequence_quote":"fixture evidence 1","future_action":"Check the verification fixture before relying on its result.","reason":"verified tool observation"
                         }]}})
                 }
                 9 => {
