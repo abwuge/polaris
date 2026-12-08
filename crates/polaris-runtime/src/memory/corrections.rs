@@ -27,12 +27,18 @@ fn standing_chat_body(content: &str, private: bool) -> Option<&str> {
         return (!body.is_empty()).then_some(body);
     }
     // Do not infer consent to reuse private messages from a future-tense request.
-    if private || content.chars().count() > 1000 || content.contains("```") {
+    if private || content.contains("```") {
         return None;
     }
     // Match a standing directive, not a mere mention of future work or a
     // quotation. Keep the complete user statement as the record's source.
-    content.split(['。', '！', '？', '!', '?', '\n']).any(|clause| {
+    // A mixed message can contain examples, unrelated facts or several rules.
+    // The normal business response can quote those separately. The deterministic
+    // path handles only a self-contained declaration.
+    let mut clauses = content.split(['。', '！', '？', '!', '?', '\n']).map(str::trim).filter(|c| !c.is_empty());
+    let clause = clauses.next()?;
+    if clauses.next().is_some() { return None; }
+    let is_standing = {
         let clause = clause.trim().trim_start_matches("请").trim_start_matches("记住：").trim();
         let lower = clause.to_ascii_lowercase();
         let zh_future = ["以后", "今后", "往后", "从现在起", "每次", "每回"];
@@ -51,7 +57,8 @@ fn standing_chat_body(content: &str, private: bool) -> Option<&str> {
             && ["要", "必须", "不要", "别", "都得", "都先", "默认", "一律"].iter().any(|word| clause.contains(word)))
             || (en_future.iter().any(|marker| lower.starts_with(marker))
                 && ["always ", "never ", "must ", "do not ", "don't ", "make sure "].iter().any(|word| lower.contains(word)))
-    }).then_some(content)
+    };
+    is_standing.then_some(content)
 }
 
 // Keep the authorization scope with the source, independently of record edits
@@ -88,15 +95,8 @@ impl Store {
         task: TaskId,
         role: AgentId,
         source: Uuid,
-        quote: &str,
-        rule: &str,
+        candidates: &[(&str, &str)],
     ) -> Result<bool> {
-        let quote = quote.trim();
-        let rule = rule.trim();
-        if quote.is_empty() || quote.chars().count() > 2000 ||
-            rule.is_empty() || rule.chars().count() > 512 {
-            return Ok(false);
-        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let is_root: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM agent_nodes WHERE id=? AND task_id=?
@@ -111,13 +111,26 @@ impl Store {
         let message: ChatMessage = serde_json::from_str(&raw)?;
         if message.id != source || message.task_id != task || message.private
             || message.sender != ChatSender::User || message.kind != ChatKind::Message
-            || !message.recipients.contains(&role) || !message.content.contains(quote) {
+            || !message.recipients.contains(&role) {
             return Ok(false);
         }
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE id=?)")
             .bind(source.to_string()).fetch_one(&mut *tx).await?;
         if exists { return Ok(false); }
-        let content = format!("{rule}\nOriginal user wording: {quote}");
+        // One source statement owns one evidence record. Retain all distinct,
+        // grounded clauses in source order, including qualifications.
+        let mut parts = Vec::new();
+        for &(quote, rule) in candidates {
+            let (quote,rule) = (quote.trim(),rule.trim());
+            if quote.is_empty() || rule.is_empty() { continue; }
+            if let Some(start) = message.content.find(quote) {
+                parts.push((start,quote,rule));
+            }
+        }
+        parts.sort();
+        parts.dedup_by(|a,b|a.1==b.1);
+        if parts.is_empty() { return Ok(false); }
+        let content = parts.iter().map(|(_,quote,rule)|format!("Original user wording: {quote}\nRetrieval description: {rule}")).collect::<Vec<_>>().join("\n\n");
         self.ingest_chat_correction_body(&mut tx, &message, &content).await?;
         let saved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE id=? AND kind=?)")
             .bind(source.to_string()).bind(PROJECT_KIND).fetch_one(&mut *tx).await?;

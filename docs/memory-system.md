@@ -64,7 +64,7 @@
 
 ## 本地模型
 
-默认 FastEmbed **7.1.0**、ONNX Runtime CPU、两个 CPU 推理线程。模型为 [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small)，固定 revision `614241f622f53c4eeff9890bdc4f31cfecc418b3`。输入使用 `query:` / `passage:` 前缀，Mean pooling 后 L2 归一化，输出 384 维。长文按同一 tokenizer 分成最多 480 tokens 的片段，再加前缀，模型上限 512 tokens。片段向量关联到记忆 ID，在记录层汇总相似度。
+默认 FastEmbed **7.1.0**、ONNX Runtime CPU、两个 CPU 推理线程。模型为 [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small)，固定 revision `614241f622f53c4eeff9890bdc4f31cfecc418b3`。输入使用 `query:` / `passage:` 前缀，Mean pooling 后 L2 归一化，输出 384 维。模型文件和 tokenizer 声明的窗口为 512 个 token。插件扣除前缀与特殊符号后切段，再以实际 tokenizer 验证每段。长期记忆片段向量关联到记忆 ID，在记录层汇总相似度。长问题的各段按有效 token 数加权并归一化为一个向量。不同编码策略使用独立的索引空间。
 
 模型运行在本地向量插件的专用阻塞线程，插件共享一个实例。查询队列优先，后台编码在每个片段之间检查查询。SQLite 保存 float32 向量；按范围过滤后精确计算相似度，不需要独立向量数据库。内容、模型配置、固定 revision 和分段策略共同确定缓存空间，模型配置变化会补建新空间，不混用向量。
 
@@ -120,7 +120,7 @@ cargo run --release --locked -p polaris-api-models --example memory-smoke
 cargo build --release --locked -p polaris-runtime --example memory_bench
 cargo build --release --locked --manifest-path plugins/local-memory-embeddings/Cargo.toml
 POLARIS_MEMORY_PLUGIN="$PWD/plugins/local-memory-embeddings/target/release/polaris-local-memory-embeddings" \
-POLARIS_MEMORY_SPACE=multilingual-e5-small-pinned-480-v1 \
+POLARIS_MEMORY_SPACE=multilingual-e5-small-window-weighted-v2 \
 POLARIS_MEMORY_PLUGIN_CONFIG='{"model-dir":""}' \
 /usr/bin/time -l target/release/examples/memory_bench
 ```

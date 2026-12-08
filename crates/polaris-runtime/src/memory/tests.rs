@@ -1729,7 +1729,7 @@ async fn ordinary_execution_captures_natural_correction_without_extra_model_call
     let workspace = tmp.path().to_str().unwrap();
     let origin = service.store.queue_task("本机部署".into(), workspace, true).await.unwrap();
     let root = service.store.agents(origin).await.unwrap().remove(0);
-    let original = "以后你直接替换更新即可";
+    let original = "以后你直接替换更新即可，保留回滚材料";
     let rule = "本机部署直接替换更新并核验";
     let source = Uuid::new_v4();
     let private = Uuid::new_v4();
@@ -1752,7 +1752,8 @@ async fn ordinary_execution_captures_natural_correction_without_extra_model_call
                 {"message_id":source, "quote":original,"rule":rule},
                 {"message_id":private, "quote":"以后私下处理琥珀","rule":"leak private"},
                 {"message_id":ordinary, "quote":"fabricated quote","rule":"false rule"},
-                {"message_id":Uuid::new_v4(),"quote":"fabricated","rule":"false rule"}
+                {"message_id":Uuid::new_v4(),"quote":"fabricated","rule":"false rule"},
+                {"message_id":source,"quote":"保留回滚材料","rule":"保存可恢复的原版本"}
             ]
         }).to_string(),
         calls: Mutex::new(vec![]),
@@ -1764,6 +1765,7 @@ async fn ordinary_execution_captures_natural_correction_without_extra_model_call
     assert!(received.contains(original) && received.contains(&source.to_string()));
     let saved = service.store.memory_record(&format!("chat-correction:{source}")).await.unwrap();
     assert!(saved.content.contains(rule) && saved.content.contains(original));
+    assert!(saved.content.contains("保存可恢复的原版本"));
     assert_eq!(saved.source_ids, [source.to_string()]);
     assert!(service.store.memory_record(&format!("chat-correction:{private}")).await.is_err());
     assert!(service.store.memory_record(&format!("chat-correction:{ordinary}")).await.is_err());
