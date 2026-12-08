@@ -91,7 +91,7 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
                     events: &[],
                 },
                 &[],
-                Some((&workspace, Some(40000))),
+                Some(crate::qa::ReviewContext{workspace:&workspace, task_tokens_left:Some(40000), information_need:"popover layout", accepted:None}),
             )
             .await
             .unwrap();
@@ -208,4 +208,24 @@ async fn historical_role_chat_uses_the_addressed_question_and_replans_under_real
     assert!(need.is_empty() && last.has_images());
     let wire=serde_json::to_string(&last.response_input()).unwrap();
     assert!(!wire.contains(&ids[0]) && !wire.contains(&ids[1]),"an image-only question reused log text as its search: {wire}");
+}
+
+#[tokio::test]
+async fn only_a_prior_public_delivery_by_the_reviewed_role_closes_its_evidence() {
+    use polaris_core::ChatKind;
+    let (_workspace,service,task)=setup().await;
+    let subject=AgentId::new();
+    let other=AgentId::new();
+    let store=&service.store;
+    let before=store.role_message(task,subject,vec![],ChatKind::Tool,"previous work".into(),None).await.unwrap();
+    store.role_message(task,subject,vec![],ChatKind::Reply,"progress".into(),None).await.unwrap();
+    store.role_message(task,other,vec![],ChatKind::Delivery,"another role finished".into(),None).await.unwrap();
+    let directed=store.role_message(task,subject,vec![other],ChatKind::Delivery,"private audience".into(),None).await.unwrap();
+    assert!(store.accepted_delivery_before(task,subject,directed.seq).await.unwrap().is_none());
+    let delivery=store.role_message(task,subject,vec![],ChatKind::Delivery,"accepted result".into(),None).await.unwrap();
+    let after=store.role_message(task,subject,vec![],ChatKind::Tool,"current work".into(),None).await.unwrap();
+    assert!(store.accepted_delivery_before(task,subject,before.seq).await.unwrap().is_none());
+    let boundary=store.accepted_delivery_before(task,subject,after.seq).await.unwrap().unwrap();
+    assert_eq!(boundary.id,delivery.id);
+    assert_eq!(store.recent_tool_output(task,subject,boundary.seq).await.unwrap(),vec!["current work"]);
 }

@@ -18,6 +18,13 @@ pub struct AcceptanceEvidence<'a> {
     pub events: &'a [polaris_core::Event],
 }
 
+pub(crate) struct ReviewContext<'a> {
+    pub workspace: &'a Path,
+    pub task_tokens_left: Option<u64>,
+    pub information_need: &'a str,
+    pub accepted: Option<&'a polaris_core::ChatMessage>,
+}
+
 pub struct QualityGate {
     client: Arc<dyn LlmClient>,
     model: ModelId,
@@ -29,6 +36,8 @@ pub struct QualityGate {
 #[derive(Default, Serialize, Deserialize)]
 struct ReviewHistory {
     messages: Vec<Message>,
+    #[serde(default)]
+    accepted_boundary: Option<uuid::Uuid>,
     #[serde(default)]
     task: Option<TaskId>,
     subject: Option<AgentId>,
@@ -75,7 +84,7 @@ impl QualityGate {
         task_id: TaskId,
         evidence: AcceptanceEvidence<'_>,
         check_results: &[CheckResult],
-        execution: Option<(&Path, Option<u64>)>,
+        execution: Option<ReviewContext<'_>>,
     ) -> RoleResult<VerificationOutcome> {
         let dod = evidence.dod;
         let deterministic = deterministic_outcome(dod, check_results);
@@ -111,6 +120,11 @@ impl QualityGate {
         } else {
             (self.cache_key.clone(), None)
         };
+        let accepted = execution.as_ref().and_then(|context|context.accepted);
+        let boundary = accepted.map(|message|message.id);
+        if history.accepted_boundary != boundary {
+            *history=ReviewHistory::default();
+        }
         let evidence_signature = crate::util::hash(
             &serde_json::json!({
                 "subject":evidence.subject, "goal":evidence.goal, "dod":dod,
@@ -158,7 +172,7 @@ impl QualityGate {
             });
         let (submission, parsed, usage) = loop {
             let base = if fresh { &empty } else { &*history };
-            let submission = base.submission(&evidence, &checks, &outputs);
+            let submission = base.submission(&evidence, &checks, &outputs, accepted);
             let mut messages = base.messages.clone();
             messages.push(submission.clone());
             let request = self.client.complete(message_request(
@@ -167,15 +181,15 @@ impl QualityGate {
                 Some(cache_key.clone()),
                 messages,
             ));
-            let result = if let Some((workspace, task_tokens_left)) = execution {
-                let need = std::iter::once(evidence.goal)
+            let result = if let Some(context) = &execution {
+                let need = std::iter::once(context.information_need)
                     .chain(dod.criteria.iter().chain(&dod.checks).map(String::as_str))
                     .collect::<Vec<_>>()
                     .join("\n");
                 let frame = crate::acquisition::Frame {
-                    workspace: workspace.to_owned(),
+                    workspace: context.workspace.to_owned(),
                     need,
-                    task_tokens_left,
+                    task_tokens_left:context.task_tokens_left,
                     ..Default::default()
                 };
                 crate::acquisition::FRAME.scope(frame, request).await
@@ -201,6 +215,7 @@ impl QualityGate {
         if fresh {
             *history = ReviewHistory::default();
         }
+        history.accepted_boundary = boundary;
         history.task = Some(task_id);
         history.messages.extend([submission, verdict]);
         history.subject = evidence.subject;
@@ -244,6 +259,7 @@ impl ReviewHistory {
         evidence: &AcceptanceEvidence<'_>,
         checks: &[(String, serde_json::Value)],
         outputs: &[(String, serde_json::Value)],
+        accepted: Option<&polaris_core::ChatMessage>,
     ) -> Message {
         let new_subject = self.messages.is_empty();
         let last_event = if new_subject { None } else { self.last_event };
@@ -278,6 +294,11 @@ impl ReviewHistory {
             "new_tool_output_excerpts": outputs[overlap..].iter().map(encode).collect::<Vec<_>>(),
             "check_results": checks.iter().map(encode).collect::<Vec<_>>(),
         });
+        if let Some(message) = accepted.filter(|_|new_subject) {
+            update["previously_accepted_delivery"] = serde_json::json!({
+                "id":message.id,"seq":message.seq,"observed_at":message.timestamp,"historical_answer":message.content,
+            });
+        }
         if new_subject || self.goal != evidence.goal {
             update["goal"] = evidence.goal.into();
         }

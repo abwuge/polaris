@@ -337,6 +337,21 @@ impl Store {
             .collect()
     }
 
+    /// A completed public delivery closes that role's earlier verification
+    /// history. A chat reply or another member's report cannot close it.
+    pub(crate) async fn accepted_delivery_before(
+        &self, task: TaskId, role: AgentId, through: u64,
+    ) -> Result<Option<ChatMessage>> {
+        let body: Option<String> = sqlx::query_scalar(
+            "SELECT body FROM chat_messages WHERE task_id=? AND seq<=?
+             AND json_extract(body,'$.kind')='delivery' AND json_extract(body,'$.sender.role')=?
+             AND coalesce(json_extract(body,'$.private'),0)=0 AND json_extract(body,'$.reply_to') IS NULL
+             AND coalesce(json_array_length(body,'$.recipients'),0)=0 ORDER BY seq DESC LIMIT 1"
+        ).bind(task.to_string()).bind(i64::try_from(through).unwrap_or(i64::MAX))
+            .bind(role.to_string()).fetch_optional(&self.pool).await?;
+        body.map(|text|serde_json::from_str(&text).map_err(Into::into)).transpose()
+    }
+
     pub(crate) async fn recent_tool_output(
         &self,
         task: TaskId,

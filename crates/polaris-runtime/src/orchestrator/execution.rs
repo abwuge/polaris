@@ -554,9 +554,16 @@ impl RunContext {
                         || control.review.operations.has_effect() || evidence.is_some();
                     tracing::info!(task_id=%self.task, agent_id=%node.id, ?review_reasons,
                         checks=review_verification.checks.len(), "delivery verification requirements");
+                    let accepted = if is_root && self.root_followup.is_some() {
+                        self.runner.store.accepted_delivery_before(self.task, node.id, self.chat_start).await?
+                    } else { None };
+                    // Reopen unfinished evidence from the same assignment. A
+                    // completed public delivery is an authoritative boundary.
+                    let evidence_after = if review_saved_work {
+                        accepted.as_ref().map_or(0, |message| message.seq)
+                    } else { self.chat_start };
                     let mut tool_output = self.runner.store
-                        .recent_tool_output(self.task, node.id, if review_saved_work { 0 } else { self.chat_start })
-                        .await?;
+                        .recent_tool_output(self.task, node.id, evidence_after).await?;
                     if !artifacts.is_empty() {
                         let validated: Vec<_> = artifacts.iter().map(|a| serde_json::json!({
                             "name":a.reference.name,"mime":a.reference.mime,"size_bytes":a.reference.size_bytes,"sha256":a.reference.sha256
@@ -673,13 +680,17 @@ impl RunContext {
                         let current_turn = is_root && (self.previous_status == Some(TaskStatus::Succeeded) || answer_status.is_some());
                         let guidance = self.runner.store.review_guidance(
                             self.task, node.id, user_seq,
-                            if current_turn { self.chat_start } else { 0 },
+                            if current_turn { self.chat_start } else { accepted.as_ref().map_or(0,|m|m.seq) },
                         ).await?;
                         // Review the current request, not an already accepted goal.
                         // Private addressed guidance stays inside the addressed role.
                         let assignment = if is_root {
                             self.root_followup.as_ref().map_or(self.goal.text.as_str(), |(original, _)| original.as_str())
                         } else { node.instruction.as_str() };
+                        let addressed: Vec<_> = guidance.iter().filter_map(|m|m["content"].as_str()).collect();
+                        let information_need = if addressed.is_empty() && !current_turn {
+                            assignment.to_owned()
+                        } else { addressed.join("\n") };
                         let mut review_goal = if current_turn {
                             format!("Review only the current public addressed requests below. Earlier accepted work is context, not a new acceptance criterion. Do not require it to be repeated.\nCurrent requests: {}", serde_json::to_string(&guidance).unwrap_or_default())
                         } else {
@@ -709,7 +720,7 @@ impl RunContext {
                                         events: &execution_events,
                                     },
                                     &check_results,
-                                    Some((&workspace, review_tokens_left)),
+                                    Some(crate::qa::ReviewContext{workspace:&workspace, task_tokens_left:review_tokens_left, information_need:&information_need, accepted:accepted.as_ref()}),
                                 ),
                             )
                             .await?
