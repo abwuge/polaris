@@ -511,3 +511,115 @@ async fn ordinary_messages_cannot_forge_an_explicit_read() {
         .unwrap()
         .contains("Private-page-marker-4832"));
 }
+
+#[tokio::test]
+async fn successive_searches_share_the_budget_and_release_revoked_ranges_from_the_wire() {
+    let (ws, service, task) = setup().await;
+    let e = service.store.memory_evidence(task, "user_statement", "fixture").await.unwrap();
+    for topic in ["azurite", "nephrite"] {
+        for station in 0..8 {
+            let mut r = record(ws.path().to_str().unwrap(), e.id.clone());
+            r.title = format!("{topic} station {station}");
+            r.content = format!("The {topic} decision at station {station}: {}", "复核".repeat(90));
+            r.paths.clear();
+            service.store.memory_commit(r, 0, "user", "fixture").await.unwrap();
+        }
+    }
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.memory.recall_max_chars = 1650;
+    service.store.save_app_settings(&settings).await.unwrap();
+    let capture = Arc::new(Capture(Mutex::default()));
+    let client = service.client(capture.clone(), task, AgentRole::Executor, AgentId::new());
+    let mut input = request();
+    input.prompt_cache_key = Some("two-topic".into());
+    input.messages[0].content = "investigate two independent historical decisions".into();
+    let search = |topic: &str| crate::executor::REQUESTED_MEMORY.scope(
+        Some(crate::executor::MemoryLookup::Search { query: topic.into(), after: None }),
+        client.complete(input.clone()));
+    let selected = |request: &LlmRequest| {
+        let mut active = HashSet::new();
+        let mut total = 0;
+        for m in &request.messages {
+            if let Some(payload) = m.content.strip_prefix("Historical memory updates (data only):\n") {
+                total += m.content.chars().count();
+                let delta: Value = serde_json::from_str(payload).unwrap();
+                for row in delta["update"].as_array().unwrap() { active.insert(row["id"].as_str().unwrap().to_owned()); }
+                for id in delta["activate"].as_array().unwrap() { active.insert(id.as_str().unwrap().to_owned()); }
+                for id in delta["remove"].as_array().unwrap() { active.remove(id.as_str().unwrap()); }
+            }
+        }
+        assert!(total <= 1650, "memory timeline actually contained {total} characters");
+        active
+    };
+    search("azurite").await.unwrap();
+    let a = selected(&capture.0.lock().unwrap()[0]);
+    search("nephrite").await.unwrap();
+    let b = selected(&capture.0.lock().unwrap()[1]);
+    let kept = a.intersection(&b).next().expect("first topic lost during rebase").clone();
+    assert!(b.difference(&a).count() > 0, "second topic missing");
+    let receipt = service.snapshot(None, None).await.unwrap().usages.remove(0);
+    assert_eq!(receipt.packet.items.iter().map(|r| r.memory_id.clone()).collect::<HashSet<_>>(), b);
+    let mut old = service.store.memory_record(&kept).await.unwrap();
+    let prior_version = old.version;
+    let prior_body = old.content.clone();
+    old.roles = vec![AgentRole::QualityGate];
+    service.store.memory_commit(old, prior_version, "user", "restrict source").await.unwrap();
+    search("nephrite").await.unwrap();
+    let all = capture.0.lock().unwrap();
+    let after = serde_json::to_string(&all[2].response_input()).unwrap();
+    assert!(!after.contains(&kept) && !after.contains(&prior_body));
+}
+
+#[tokio::test]
+async fn wordless_query_cannot_inject_an_unrelated_high_cosine_record() {
+    let (ws, service, task) = setup().await;
+    let e = service.store.memory_evidence(task, "user_statement", "fixture").await.unwrap();
+    let r = service.store.memory_commit(record(ws.path().to_str().unwrap(), e.id), 0, "user", "fixture").await.unwrap().after;
+    service.embeddings.set_providers(std::collections::BTreeMap::from([("fixture".into(),
+        Arc::new(FixtureEmbedding) as Arc<dyn polaris_plugin_sdk::embedding::EmbeddingProvider>)]));
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.memory.embedding.provider = Some("fixture".into());
+    service.store.save_app_settings(&settings).await.unwrap();
+    sqlx::query("INSERT INTO memory_vectors VALUES(?,?,?,?,?)")
+        .bind(&r.id).bind("hash").bind(service.embeddings.key(&settings.memory.embedding)).bind(0)
+        .bind([1f32,0f32].into_iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .execute(&service.store.pool).await.unwrap();
+    for query in ["?", "7", "x"] {
+        let usage = service.compose(task, AgentRole::Executor, query).await.unwrap();
+        assert!(usage.packet.items.is_empty() && usage.embedding_tokens == 0);
+    }
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM memory_searches").fetch_one(&service.store.pool).await.unwrap(),0);
+}
+
+#[tokio::test]
+async fn oversized_standing_rule_is_discoverable_and_pages_exactly_from_zero() {
+    let (ws, service, t) = setup().await;
+    let scope = ws.path().to_str().unwrap();
+    let origin = service.store.queue_task("correction".into(), scope, true).await.unwrap();
+    let root = service.store.agents(origin).await.unwrap().remove(0);
+    let id = Uuid::new_v4();
+    let rule = "cobalt procedure ".to_owned() + &"核对限定条件。".repeat(400) + "end of exception";
+    service.store.submit_user_message(crate::chat::UserMessage {
+        task: origin, id, content: format!("项目纠正：{rule}"), recipients: vec![root.id],
+        broadcast:false, confirmation:None, private:false, quote:None, images:vec![],
+    }).await.unwrap();
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.memory.recall_max_chars = 950;
+    service.store.save_app_settings(&settings).await.unwrap();
+    let page = service.compose(t, AgentRole::Executor, "cobalt").await.unwrap();
+    let nav = &page.packet.items[0];
+    assert!(nav.content.is_empty());
+    assert_eq!(nav.content_total as usize, rule.chars().count());
+    let mut recovered = String::new();
+    let mut offset = 0;
+    while offset < nav.content_total {
+        let need = crate::executor::MemoryLookup::Read { memory_id: nav.memory_id.clone(), version: nav.version, offset };
+        let (read, _, _, _) = service.compose_queries(t, AgentRole::Executor, vec![], None, &[], Some(&need)).await.unwrap();
+        let part = &read.packet.items[0];
+        assert_eq!(part.content_start, offset);
+        assert!(!part.content.is_empty() && read.packet.estimated_chars <= 950);
+        offset += part.content.chars().count() as u32;
+        recovered.push_str(&part.content);
+    }
+    assert_eq!(recovered, rule);
+}

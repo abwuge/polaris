@@ -1947,7 +1947,7 @@ async fn unchanged_dream_inputs_remain_reviewed_after_the_old_daily_interval() {
 impl MemoryService {
     async fn compose_search_page(&self, task: TaskId, role: AgentRole, query: &str, after: Option<String>) -> crate::store::Result<MemoryUsage> {
         let need = crate::executor::MemoryLookup::Search { query: query.into(), after };
-        self.compose_queries(task, role, vec![("显式查询",query,4000)], HashSet::new(), &[], Some(&need))
+        self.compose_queries(task, role, vec![("显式查询",query,4000)], None, &[], Some(&need))
             .await.map(|(usage, _, _, _)| usage)
     }
 }
