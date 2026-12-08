@@ -10,6 +10,7 @@ const PUBLIC_ACTIVITY: &str = "FROM chat_messages m
       AND coalesce(mt.enabled,1)=1
       AND json_extract(m.body,'$.kind')='tool'
       AND coalesce(json_extract(m.body,'$.private'),0)=0
+      AND json_array_length(m.body,'$.recipients')=0
       AND json_extract(m.body,'$.reply_to') IS NULL";
 
 impl Store {
@@ -136,6 +137,17 @@ mod tests {
             )
             .await
             .unwrap();
+        let directed = store
+            .role_message(
+                source,
+                AgentId::new(),
+                vec![AgentId::new()],
+                ChatKind::Tool,
+                "proof directed".into(),
+                None,
+            )
+            .await
+            .unwrap();
         let private = store
             .role_message(
                 source,
@@ -164,7 +176,7 @@ mod tests {
                 current,
                 child,
                 "inherited-activity",
-                &[a.id, b.id, private.id, a.id],
+                &[a.id, b.id, private.id, directed.id, a.id],
             )
             .await
             .unwrap();
@@ -179,7 +191,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(text.matches("proof alpha").count(), 1);
-        assert!(!text.contains("proof foreign") && !text.contains("proof private"));
+        assert!(
+            !text.contains("proof foreign")
+                && !text.contains("proof private")
+                && !text.contains("proof directed")
+        );
         assert!(store
             .inherited_activity(current, &[])
             .await
@@ -219,6 +235,7 @@ mod tests {
             wire.contains("proof alpha")
                 && !wire.contains("proof foreign")
                 && !wire.contains("proof private")
+                && !wire.contains("proof directed")
         );
         store.set_memory_task_enabled(source, false).await.unwrap();
         assert!(store

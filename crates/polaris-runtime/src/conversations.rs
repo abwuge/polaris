@@ -34,7 +34,11 @@ pub enum ConversationAction {
         #[serde(default)]
         include_activity: bool,
     },
-    FindActivity { query: String, #[serde(default)] offset: u32 },
+    FindActivity {
+        query: String,
+        #[serde(default)]
+        offset: u32,
+    },
     RecordTodo {
         id: uuid::Uuid,
         title: String,
@@ -66,7 +70,9 @@ impl ConversationAccess<'_> {
                     .await
             }
             ConversationAction::FindActivity { query, offset } => {
-                self.store.find_project_activity(self.current, query, *offset).await
+                self.store
+                    .find_project_activity(self.current, query, *offset)
+                    .await
             }
             ConversationAction::Read {
                 task_id,
@@ -77,15 +83,27 @@ impl ConversationAccess<'_> {
                     .read_conversation(*task_id, *cursor, *include_activity)
                     .await
             }
-            ConversationAction::RecordTodo { id, title, description, message_id } => {
+            ConversationAction::RecordTodo {
+                id,
+                title,
+                description,
+                message_id,
+            } => {
                 let (_, workspace) = self.store.get_task(self.current).await?;
-                let todo = self.store.create_project_todo(polaris_core::ProjectTodo {
-                    id: *id, workspace,
-                    title: self.store.redact(title).await,
-                    description: self.store.redact(description).await,
-                    source: Some(polaris_core::TodoSource { task_id: self.current, message_id: *message_id }),
-                    closed: false,
-                }).await?;
+                let todo = self
+                    .store
+                    .create_project_todo(polaris_core::ProjectTodo {
+                        id: *id,
+                        workspace,
+                        title: self.store.redact(title).await,
+                        description: self.store.redact(description).await,
+                        source: Some(polaris_core::TodoSource {
+                            task_id: self.current,
+                            message_id: *message_id,
+                        }),
+                        closed: false,
+                    })
+                    .await?;
                 Ok(json!({"status": "recorded", "todo": todo}))
             }
             ConversationAction::Send {
@@ -120,6 +138,15 @@ impl ConversationAccess<'_> {
     }
 }
 
+// Conversation tools may read public history across workspaces. Directed tool
+// output and replies to a private source belong to the original exchange.
+const PUBLIC_TRANSCRIPT: &str = "coalesce(json_extract(m.body, '$.private'), 0)=0
+    AND (json_extract(m.body, '$.kind')!='tool' OR json_array_length(m.body, '$.recipients')=0)
+    AND NOT EXISTS (SELECT 1 FROM chat_messages parent
+        WHERE parent.task_id=m.task_id AND parent.id=json_extract(m.body, '$.reply_to')
+          AND (json_extract(parent.body, '$.private')=1
+            OR (json_extract(parent.body, '$.kind')='tool' AND json_array_length(parent.body, '$.recipients')>0)))";
+
 impl Store {
     pub(crate) async fn search_conversations(
         &self,
@@ -127,26 +154,24 @@ impl Store {
         query: &str,
         offset: u32,
     ) -> Result<Value> {
-        let rows = sqlx::query(
+        let sql = format!(
             "SELECT t.id, t.workspace, t.status, t.updated_at, substr(g.text, 1, 500) AS title
              FROM tasks t JOIN goals g ON g.id=t.goal_id
              WHERE t.id!=?1 AND (
                  ?2='' OR instr(lower(g.text), lower(?2))>0 OR instr(lower(t.workspace), lower(?2))>0
                  OR EXISTS (SELECT 1 FROM chat_messages m WHERE m.task_id=t.id
                             AND instr(lower(json_extract(m.body, '$.content')), lower(?2))>0
-                            AND coalesce(json_extract(m.body, '$.private'), 0)=0
-                            AND NOT EXISTS (SELECT 1 FROM chat_messages parent
-                                WHERE parent.task_id=m.task_id AND parent.id=json_extract(m.body, '$.reply_to')
-                                    AND json_extract(parent.body, '$.private')=1))
+                            AND {PUBLIC_TRANSCRIPT})
              )
-             ORDER BY t.updated_at DESC, t.id DESC LIMIT ?3 OFFSET ?4",
-        )
-        .bind(current.to_string())
-        .bind(query.trim())
-        .bind((PAGE_SIZE + 1) as i64)
-        .bind(i64::from(offset))
-        .fetch_all(&self.pool)
-        .await?;
+             ORDER BY t.updated_at DESC, t.id DESC LIMIT ?3 OFFSET ?4"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(current.to_string())
+            .bind(query.trim())
+            .bind((PAGE_SIZE + 1) as i64)
+            .bind(i64::from(offset))
+            .fetch_all(&self.pool)
+            .await?;
         let next_offset = (rows.len() > PAGE_SIZE).then(|| offset.saturating_add(PAGE_SIZE as u32));
         let mut conversations = Vec::new();
         for row in rows.iter().take(PAGE_SIZE) {
@@ -171,7 +196,7 @@ impl Store {
         let members: Vec<_> = self.agents(task).await?.into_iter().map(|node| {
             json!({"id": node.id, "title": node.title, "role": node.role, "status": node.status})
         }).collect();
-        let rows: Vec<(i64, String)> = sqlx::query_as(
+        let sql = format!(
             "SELECT 0, json_object('seq', 0, 'kind', 'original_request', 'content', g.text)
              FROM goals g WHERE g.id=?1 AND ?2<=0
              UNION ALL
@@ -181,19 +206,17 @@ impl Store {
              ))
              FROM chat_messages m WHERE m.task_id=?3 AND m.seq>=?2
                  AND (?5 OR json_extract(m.body, '$.kind')!='tool')
-                 AND coalesce(json_extract(m.body, '$.private'), 0)=0
-                 AND NOT EXISTS (SELECT 1 FROM chat_messages parent
-                     WHERE parent.task_id=m.task_id AND parent.id=json_extract(m.body, '$.reply_to')
-                         AND json_extract(parent.body, '$.private')=1)
-             ORDER BY 1 LIMIT ?4",
-        )
-        .bind(state.goal_id.0.to_string())
-        .bind(cursor.seq)
-        .bind(task.to_string())
-        .bind((PAGE_SIZE + 1) as i64)
-        .bind(include_activity)
-        .fetch_all(&self.pool)
-        .await?;
+                 AND {PUBLIC_TRANSCRIPT}
+             ORDER BY 1 LIMIT ?4"
+        );
+        let rows: Vec<(i64, String)> = sqlx::query_as(&sql)
+            .bind(state.goal_id.0.to_string())
+            .bind(cursor.seq)
+            .bind(task.to_string())
+            .bind((PAGE_SIZE + 1) as i64)
+            .bind(include_activity)
+            .fetch_all(&self.pool)
+            .await?;
         let mut messages = Vec::new();
         let mut next = None;
         let mut remaining = PAGE_BYTES;
@@ -275,6 +298,33 @@ mod tests {
             )
             .await
             .unwrap();
+        let directed = store
+            .role_message(
+                target,
+                AgentId::new(),
+                vec![AgentId::new()],
+                ChatKind::Tool,
+                "Directed sentinel".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .role_message(
+                target,
+                AgentId::new(),
+                vec![],
+                ChatKind::Tool,
+                "Directed reply sentinel".into(),
+                Some(directed.id),
+            )
+            .await
+            .unwrap();
+        let hidden = store
+            .search_conversations(current, "Directed", 0)
+            .await
+            .unwrap();
+        assert!(hidden["conversations"].as_array().unwrap().is_empty());
         let found = store
             .search_conversations(current, "Unique marker", 0)
             .await
