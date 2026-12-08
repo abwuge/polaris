@@ -79,7 +79,6 @@ struct Hit {
 /// a relevant primary source. No fixed number of hits is required.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum SearchScope {
-    Automatic,
     Explicit,
     NamedTask,
 }
@@ -243,9 +242,7 @@ pub(super) async fn select(
                     .any(|s| matches!(s,Source::File(f) if need.contains(&f.path)));
                 // With no independent background, an already used family
                 // source or an explicit request supplies the missing intent.
-                let witnessed = with_vectors.len() == 1
-                    && informative
-                    && (scope != SearchScope::Automatic || inherited.contains(&node.id));
+                let witnessed = with_vectors.len() == 1 && informative;
                 if exact
                     || specified
                     || lexical_only

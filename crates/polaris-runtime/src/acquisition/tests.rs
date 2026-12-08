@@ -4,7 +4,7 @@ use polaris_core::{AgentNode, AgentRole, AgentStatus, ChatKind};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
-struct Capture(Mutex<Vec<String>>);
+struct Capture(Mutex<Vec<String>>, Option<String>);
 #[async_trait::async_trait]
 impl LlmClient for Capture {
     async fn complete(
@@ -12,9 +12,15 @@ impl LlmClient for Capture {
         request: LlmRequest,
     ) -> std::result::Result<LlmResponse, crate::llm::LlmError> {
         let wire = serde_json::to_string(&request.response_input()).unwrap();
-        self.0.lock().unwrap().push(wire);
+        let mut captured = self.0.lock().unwrap();
+        let text = if captured.is_empty() {
+            self.1.as_ref().map(|need| serde_json::json!({"step":"recall","intent":"read relevant historical evidence","need":{"lookup":"search","query":need,"after":null}}).to_string())
+        } else {
+            None
+        };
+        captured.push(wire);
         Ok(LlmResponse {
-            text: r#"{"step":"reply","summary":"done"}"#.into(),
+            text: text.unwrap_or_else(|| r#"{"step":"reply","summary":"done"}"#.into()),
             replay: None,
             usage: TokenUsage::default(),
         })
@@ -27,7 +33,7 @@ async fn ask(
     workspace: &std::path::Path,
     need: &str,
 ) -> String {
-    let capture = Arc::new(Capture::default());
+    let capture = Arc::new(Capture(Mutex::default(), Some(need.into())));
     let client = service.client(capture.clone(), task, AgentRole::Executor, role);
     let mut executor = crate::executor::Executor::new(
         client,
@@ -37,6 +43,7 @@ async fn ask(
         vec![],
     )
     .with_durable_context(service.store.clone(), task, role);
+    executor.step().await.unwrap();
     executor.step().await.unwrap();
     let wire = capture.0.lock().unwrap().last().unwrap().clone();
     wire
@@ -107,6 +114,18 @@ async fn child_forks_without_handoff_and_rechecks_files_and_revoked_sources_afte
             .await
             .unwrap();
     }
+    // The ordinary first request has no speculative original, even for an
+    // exact match in its ancestor. The deliberate lookup below opens it.
+    let ordinary = Arc::new(Capture::default());
+    let mut ordinary_executor = crate::executor::Executor::new(
+        service.client(ordinary.clone(), task, AgentRole::Executor, child),
+        ModelId::from("test"), dir.path().to_owned(), "trace cache eviction".into(), vec![],
+    );
+    ordinary_executor.step().await.unwrap();
+    assert!(!ordinary.0.lock().unwrap()[0].contains(text));
+    let passive_reads: i64 = sqlx::query_scalar("SELECT count(*) FROM acquisition_reads")
+        .fetch_one(&store.pool).await.unwrap();
+    assert_eq!(passive_reads, 0);
     assert!(
         ask(&service, task, child, dir.path(), "trace cache eviction")
             .await
@@ -117,28 +136,10 @@ async fn child_forks_without_handoff_and_rechecks_files_and_revoked_sources_afte
             .await
             .contains(text)
     );
-    // The same role appends work after its already acquired prefix, without
-    // republishing the file in a second position on the Responses wire.
-    let captured = Arc::new(Capture::default());
-    let client = service.client(captured.clone(), task, AgentRole::Executor, child);
-    let mut executor = crate::executor::Executor::new(
-        client,
-        ModelId::from("test"),
-        dir.path().into(),
-        "trace cache eviction".into(),
-        vec![],
-    )
-    .with_durable_context(store.clone(), task, child);
-    executor.step().await.unwrap();
-    executor.step().await.unwrap();
-    {
-        let requests = captured.0.lock().unwrap();
-        let first: Vec<serde_json::Value> = serde_json::from_str(&requests[0]).unwrap();
-        let second: Vec<serde_json::Value> = serde_json::from_str(&requests[1]).unwrap();
-        assert!(requests[0].contains(text));
-        assert!(second.starts_with(&first));
-        assert_eq!(requests[1].matches(text).count(), 1);
-    }
+    // Repeated deliberate lookups keep one copy per request, rather than
+    // adding multiple copies for the same authorized origin.
+    let wire = ask(&service, task, child, dir.path(), "trace cache eviction").await;
+    assert_eq!(wire.matches(text).count(), 1);
     let reads: Vec<(String, String)> =
         sqlx::query_as("SELECT agent_id,node FROM acquisition_reads")
             .fetch_all(&store.pool)
@@ -147,7 +148,7 @@ async fn child_forks_without_handoff_and_rechecks_files_and_revoked_sources_afte
     assert_eq!(reads, vec![(child.to_string(), anchor.id.to_string())]);
     let labeled: i64 = sqlx::query_scalar("SELECT count(*) FROM acquisition_reads WHERE topic!=''")
         .fetch_one(&store.pool).await.unwrap();
-    assert_eq!(labeled, 0, "Showing evidence does not endorse a shared query alias");
+    assert_eq!(labeled, 1, "Only the deliberate public lookup registers a shared query alias");
     let other = store
         .queue_task("trace cache eviction".into(), ws, true)
         .await

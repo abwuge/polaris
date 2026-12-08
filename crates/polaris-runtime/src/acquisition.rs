@@ -366,12 +366,19 @@ pub(crate) async fn prepare(
     if need.trim().is_empty() || matches!(lookup, Some(MemoryLookup::Read { .. })) {
         return Ok(result);
     }
+    let owners = referenced_conversations(&need);
+    // Release policy: ordinary business requests must not pay for speculative
+    // historical tool/file projections. A typed recall or an explicit
+    // conversation reference is a real demand; parent handoffs remain valid.
+    if lookup.is_none() && owners.is_empty() {
+        append_nominated(service, task, &mut result, nominated).await?;
+        return Ok(result);
+    }
     let background = FRAME
         .try_with(|f| f.background_need.clone())
         .ok()
         .flatten()
         .filter(|b| !b.trim().is_empty() && b.trim() != need.trim() && lookup.is_none());
-    let owners = referenced_conversations(&need);
     let space = service.embeddings.key(&settings.memory.embedding);
     let epoch: i64 = sqlx::query_scalar(
         "SELECT coalesce((SELECT revision FROM acquisition_epochs WHERE workspace=?),0)",
@@ -423,10 +430,8 @@ pub(crate) async fn prepare(
             &inherited,
             if !owners.is_empty() {
                 matching::SearchScope::NamedTask
-            } else if lookup.is_some() {
-                matching::SearchScope::Explicit
             } else {
-                matching::SearchScope::Automatic
+                matching::SearchScope::Explicit
             },
             background.as_deref(),
         )
@@ -505,6 +510,16 @@ pub(crate) async fn prepare(
             }
         }
     }
+    append_nominated(service, task, &mut result, nominated).await?;
+    Ok(result)
+}
+
+async fn append_nominated(
+    service: &MemoryService,
+    task: TaskId,
+    result: &mut Acquired,
+    nominated: Vec<uuid::Uuid>,
+) -> Result<()> {
     // An explicit handoff uses exactly the same resolver and authority checks.
     for id in nominated {
         if result.known_source_ids.contains(&id.to_string())
@@ -523,7 +538,7 @@ pub(crate) async fn prepare(
                 message:evidence_message(serde_json::json!({"message_id":id,"observed_at":msg.timestamp,"historical_result":msg.content}))});
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 struct AnswerCoverage {
