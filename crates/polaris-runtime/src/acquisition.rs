@@ -737,7 +737,7 @@ pub(crate) fn file_digest(s: &str) -> Option<[u8; 32]> {
     if s.len() != out.len() * 2 {
         return None;
     }
-    for (byte, pair) in out.iter_mut().zip(s.as_bytes().chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(s.as_bytes().as_chunks::<2>().0) {
         *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     Some(out)
