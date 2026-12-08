@@ -313,19 +313,18 @@ impl Store {
         role: AgentId,
         after: u64,
     ) -> Result<Vec<String>> {
-        let mut outputs: Vec<String> = sqlx::query_scalar(
-            "SELECT substr(json_extract(body, '$.content'), 1, 2000)
+        let outputs = sqlx::query_scalar(
+            "SELECT json_extract(body, '$.content')
              FROM chat_messages
              WHERE task_id=? AND seq>? AND json_extract(body, '$.kind')='tool'
                AND json_extract(body, '$.sender.role')=?
-             ORDER BY seq DESC LIMIT 8",
+             ORDER BY seq ASC",
         )
         .bind(task.0.to_string())
         .bind(after as i64)
         .bind(role.0.to_string())
         .fetch_all(&self.pool)
         .await?;
-        outputs.reverse();
         Ok(outputs)
     }
 
@@ -1193,7 +1192,7 @@ pub async fn respond_pending(
         .mark_chat_processing(message.id, role)
         .await
         .map_err(|e| crate::roles::RoleError::new(e.to_string()))?;
-    let result = crate::roles::ask_messages::<ChatReply>(
+    let result = crate::roles::ask_messages(
         client.as_ref(),
         model,
         concat!(
@@ -1203,7 +1202,9 @@ pub async fn respond_pending(
         Some(format!("polaris:chat:{role}")),
         messages,
     )
-    .await;
+    .await
+    .map_err(|error| crate::roles::RoleError::new(error.to_string()))
+    .and_then(crate::roles::parse_response::<ChatReply>);
     finish_chat_response(
         store,
         &message,

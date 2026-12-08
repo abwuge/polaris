@@ -602,7 +602,7 @@ impl RunContext {
                         if let Some(outcome) = control.review.outcome.clone() {
                             Some(outcome)
                         } else {
-                        let mut execution_events: Vec<_> = self
+                        let execution_events: Vec<_> = self
                             .runner
                             .store
                             .events_after(self.task, self.event_start)
@@ -618,10 +618,6 @@ impl RunContext {
                                     )
                             })
                             .collect();
-                        if execution_events.len() > 80 {
-                            let start = execution_events.len() - 80;
-                            execution_events.drain(..start);
-                        }
                         // The runtime runs mandatory deterministic checks, not the QA role.
                         // A check that was explicitly run on the current revision is reused.
                         for cmd in &review_verification.checks {
@@ -682,13 +678,16 @@ impl RunContext {
                         current_reasons.sort();
                         current_reasons.dedup();
                         review_goal.push_str(&format!("\nRequired independent review scope: {}", current_reasons.join("; ")));
+                        let tokens_used = self.usage.lock().await.tokens_used;
+                        let review_tokens_left = self.runner.config.budget.max_tokens
+                            .map(|limit| limit.saturating_sub(tokens_used));
                         self
                             .call(
                                 &quality,
                                 &binding.model,
                                 "独立核对当前交付与实际证据",
                                 Some(stop),
-                                qa.evaluate(
+                                qa.evaluate_at(
                                     self.task,
                                     crate::qa::AcceptanceEvidence {
                                         subject: Some(node.id),
@@ -700,6 +699,7 @@ impl RunContext {
                                         events: &execution_events,
                                     },
                                     &check_results,
+                                    Some((&workspace, review_tokens_left)),
                                 ),
                             )
                             .await?

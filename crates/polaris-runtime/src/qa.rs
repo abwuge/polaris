@@ -1,14 +1,12 @@
 //! Optional independent semantic reviewer. It never runs check commands.
 
 use crate::verification::{CheckResult, VerificationOutcome, deterministic_outcome};
-use crate::llm::{LlmClient, Message, ModelId, Role, TokenUsage};
-use crate::roles::{ask_messages, RoleError, RoleResult};
+use crate::llm::{LlmClient, LlmError, Message, ModelId, Role, TokenUsage};
+use crate::roles::{ask_messages, parse_response, RoleError, RoleResult};
 use polaris_core::{AgentId, Verification, EventSeq, TaskId};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc};
 use tokio::sync::Mutex;
-
-const REVIEW_HISTORY_BYTES: usize = 384_000;
 
 pub struct AcceptanceEvidence<'a> {
     pub subject: Option<AgentId>,
@@ -31,10 +29,12 @@ pub struct QualityGate {
 #[derive(Default, Serialize, Deserialize)]
 struct ReviewHistory {
     messages: Vec<Message>,
-    bytes: usize,
+    #[serde(default)]
+    task: Option<TaskId>,
     subject: Option<AgentId>,
     last_event: Option<EventSeq>,
-    last_tool_output: Vec<String>,
+    #[serde(default)]
+    last_output_ids: Vec<String>,
     goal: String,
     evidence_ids: HashSet<String>,
     last_verdict: Option<(String, VerificationOutcome)>,
@@ -66,28 +66,59 @@ impl QualityGate {
         evidence: AcceptanceEvidence<'_>,
         check_results: &[CheckResult],
     ) -> RoleResult<VerificationOutcome> {
+        self.evaluate_at(task_id, evidence, check_results, None)
+            .await
+    }
+
+    pub(crate) async fn evaluate_at(
+        &self,
+        task_id: TaskId,
+        evidence: AcceptanceEvidence<'_>,
+        check_results: &[CheckResult],
+        execution: Option<(&Path, Option<u64>)>,
+    ) -> RoleResult<VerificationOutcome> {
         let dod = evidence.dod;
         let deterministic = deterministic_outcome(dod, check_results);
         if !deterministic.missing_checks.is_empty() {
-            return Err(RoleError::new("semantic review requires current deterministic checks"));
+            return Err(RoleError::new(
+                "semantic review requires current deterministic checks",
+            ));
         }
         if !deterministic.passed {
             return Ok((deterministic, TokenUsage::default()));
         }
         // Only semantic model requests share the review timeline.
         let mut history = self.history.lock().await;
-        let subject = evidence.subject.map_or_else(|| "none".into(), |id| id.to_string());
+        let subject = evidence
+            .subject
+            .map_or_else(|| "none".into(), |id| id.to_string());
         let stream = format!("review:{subject}");
-        let cache_key = if let Some((store, quality)) = &self.chat {
-            *history = store.context_state(task_id, *quality, &stream).await
-                .map_err(|error| RoleError::new(error.to_string()))?.unwrap_or_default();
-            format!("polaris:quality:{quality}:{subject}")
-        } else { self.cache_key.clone() };
-        let evidence_signature = crate::util::hash(&serde_json::json!({
-            "subject":evidence.subject, "goal":evidence.goal, "dod":dod,
-            "proposal":evidence.proposal, "workspace":evidence.workspace_changes,
-            "output":evidence.tool_output, "events":evidence.events, "checks":check_results,
-        }).to_string());
+        let (cache_key, trigger) = if let Some((store, quality)) = &self.chat {
+            *history = store
+                .context_state(task_id, *quality, &stream)
+                .await
+                .map_err(|error| RoleError::new(error.to_string()))?
+                .unwrap_or_default();
+            let context = store
+                .load_app_settings()
+                .await
+                .map_err(|error| RoleError::new(error.to_string()))?
+                .context;
+            (
+                format!("polaris:quality:{quality}:{subject}"),
+                context.trigger_bytes.filter(|_| context.enabled),
+            )
+        } else {
+            (self.cache_key.clone(), None)
+        };
+        let evidence_signature = crate::util::hash(
+            &serde_json::json!({
+                "subject":evidence.subject, "goal":evidence.goal, "dod":dod,
+                "proposal":evidence.proposal, "workspace":evidence.workspace_changes,
+                "output":evidence.tool_output, "events":evidence.events, "checks":check_results,
+            })
+            .to_string(),
+        );
         if self.chat.is_some() {
             if let Some((signature, verdict)) = &history.last_verdict {
                 if signature == &evidence_signature {
@@ -95,38 +126,144 @@ impl QualityGate {
                 }
             }
         }
-        let checks: Vec<_> = check_results.iter().map(|check| {
-            let mut value = serde_json::to_value(check).expect("check result is serializable");
-            let payload = value.to_string();
-            let id = format!("check:{}", crate::util::hash(&payload));
-            value["evidence_id"] = id.clone().into();
-            (id, value, payload.len())
-        }).collect();
-        let outputs: Vec<_> = evidence.tool_output.iter().map(|output| {
-            let id = format!("output:{}", crate::util::hash(output));
-            (id.clone(), serde_json::json!({"evidence_id": id, "excerpt": output}), output.len())
-        }).collect();
-        // A different execution subject has a different authorization scope.
-        // Never retain another role's full review history just for caching.
-        if history.bytes >= REVIEW_HISTORY_BYTES || history.subject != evidence.subject
-        {
+        let checks: Vec<_> = check_results
+            .iter()
+            .map(|check| {
+                let mut value = serde_json::to_value(check).expect("check result is serializable");
+                let payload = value.to_string();
+                let id = format!("check:{}", crate::util::hash(&payload));
+                value["evidence_id"] = id.clone().into();
+                (id, value)
+            })
+            .collect();
+        let outputs: Vec<_> = evidence
+            .tool_output
+            .iter()
+            .map(|output| {
+                let id = format!("output:{}", crate::util::hash(output));
+                (
+                    id.clone(),
+                    serde_json::json!({"evidence_id": id, "excerpt": output}),
+                )
+            })
+            .collect();
+        let empty = ReviewHistory::default();
+        let mut fresh = history.subject != evidence.subject
+            || history.task.is_some_and(|task| task != task_id)
+            || trigger.is_some_and(|limit| {
+                serde_json::to_vec(&history.messages)
+                    .expect("messages are serializable")
+                    .len() as u64
+                    >= limit
+            });
+        let (submission, parsed, usage) = loop {
+            let base = if fresh { &empty } else { &*history };
+            let submission = base.submission(&evidence, &checks, &outputs);
+            let mut messages = base.messages.clone();
+            messages.push(submission.clone());
+            let request = ask_messages(
+                self.client.as_ref(),
+                &self.model,
+                include_str!("../../../prompts/qa.md"),
+                Some(cache_key.clone()),
+                messages,
+            );
+            let result = if let Some((workspace, task_tokens_left)) = execution {
+                let need = std::iter::once(evidence.goal)
+                    .chain(dod.criteria.iter().chain(&dod.checks).map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let frame = crate::acquisition::Frame {
+                    workspace: workspace.to_owned(),
+                    need,
+                    task_tokens_left,
+                    ..Default::default()
+                };
+                crate::acquisition::FRAME.scope(frame, request).await
+            } else {
+                request.await
+            };
+            match result {
+                Ok(response) => {
+                    let (parsed, usage) = parse_response::<ParsedOutcome>(response)?;
+                    break (submission, parsed, usage);
+                }
+                // The delta only makes sense alongside its accepted prefix. Rebuild every
+                // current receipt, including earlier observations, when the prefix no longer fits.
+                Err(LlmError::ContextLength) if !base.messages.is_empty() => fresh = true,
+                Err(error) => return Err(RoleError::new(error.to_string())),
+            }
+        };
+        let verdict = Message {
+            role: Role::Assistant,
+            images: Vec::new(),
+            content: serde_json::to_string(&parsed).expect("review outcome is serializable"),
+        };
+        if fresh {
             *history = ReviewHistory::default();
         }
-        let new_subject = history.messages.is_empty() || history.subject != evidence.subject;
-        let last_event = if new_subject { None } else { history.last_event };
+        history.task = Some(task_id);
+        history.messages.extend([submission, verdict]);
+        history.subject = evidence.subject;
+        history.goal = evidence.goal.to_owned();
+        history.last_event = evidence
+            .events
+            .last()
+            .map(|event| event.seq)
+            .or(history.last_event);
+        history.last_output_ids = outputs.iter().map(|(id, _)| id.clone()).collect();
+        history
+            .evidence_ids
+            .extend(checks.into_iter().chain(outputs).map(|(id, _)| id));
+        let outcome = VerificationOutcome {
+            passed: parsed.passed,
+            independent_reviewed: true,
+            missing_checks: Vec::new(),
+            reason: parsed.reason,
+            criteria: if dod.criteria.is_empty() {
+                parsed.criteria
+            } else {
+                dod.criteria.clone()
+            },
+            failed_checks: Vec::new(),
+            check_results: check_results.to_vec(),
+        };
+        history.last_verdict = Some((evidence_signature, outcome.clone()));
+        if let Some((store, quality)) = &self.chat {
+            store
+                .put_context_state(task_id, *quality, &stream, &*history)
+                .await
+                .map_err(|error| RoleError::new(error.to_string()))?;
+        }
+        Ok((outcome, usage))
+    }
+}
+
+impl ReviewHistory {
+    fn submission(
+        &self,
+        evidence: &AcceptanceEvidence<'_>,
+        checks: &[(String, serde_json::Value)],
+        outputs: &[(String, serde_json::Value)],
+    ) -> Message {
+        let new_subject = self.messages.is_empty();
+        let last_event = if new_subject { None } else { self.last_event };
         let new_events: Vec<_> = evidence
             .events
             .iter()
             .filter(|event| last_event.is_none_or(|last_seq| event.seq > last_seq))
             .collect();
-        let previous_output = if new_subject { &[][..] } else { &history.last_tool_output };
-        let overlap = (0..=previous_output.len().min(evidence.tool_output.len()))
+        let previous_output = &self.last_output_ids;
+        let overlap = (0..=previous_output.len().min(outputs.len()))
             .rev()
-            .find(|&count| previous_output[previous_output.len() - count..]
-                == evidence.tool_output[..count])
+            .find(|&count| {
+                previous_output[previous_output.len() - count..]
+                    .iter()
+                    .eq(outputs[..count].iter().map(|(id, _)| id))
+            })
             .unwrap_or(0);
-        let encode = |(id, value, _): &(String, serde_json::Value, usize)| {
-            if history.evidence_ids.contains(id) {
+        let encode = |(id, value): &(String, serde_json::Value)| {
+            if self.evidence_ids.contains(id) {
                 serde_json::json!({"evidence_id": id})
             } else {
                 value.clone()
@@ -135,58 +272,21 @@ impl QualityGate {
         let mut update = serde_json::json!({
             "review_subject": evidence.subject,
             "new_review_subject": new_subject,
-            "dod": dod,
+            "dod": evidence.dod,
             "executor_summary": evidence.proposal,
             "workspace_evidence": evidence.workspace_changes,
             "new_execution_events": new_events,
             "new_tool_output_excerpts": outputs[overlap..].iter().map(encode).collect::<Vec<_>>(),
             "check_results": checks.iter().map(encode).collect::<Vec<_>>(),
         });
-        if new_subject || history.goal != evidence.goal {
+        if new_subject || self.goal != evidence.goal {
             update["goal"] = evidence.goal.into();
         }
-        let submission = Message {
+        Message {
             role: Role::User,
             images: Vec::new(),
             content: update.to_string(),
-        };
-        let mut messages = history.messages.clone();
-        messages.push(submission.clone());
-        let (parsed, usage): (ParsedOutcome, _) = ask_messages(
-            self.client.as_ref(),
-            &self.model,
-            include_str!("../../../prompts/qa.md"),
-            Some(cache_key),
-            messages,
-        )
-        .await?;
-        let verdict = Message {
-            role: Role::Assistant,
-            images: Vec::new(),
-            content: serde_json::to_string(&parsed).expect("review outcome is serializable"),
-        };
-        history.bytes += submission.content.len() + verdict.content.len();
-        history.messages.extend([submission, verdict]);
-        history.subject = evidence.subject;
-        history.goal = evidence.goal.to_owned();
-        history.last_event = evidence.events.last().map(|event| event.seq).or(last_event);
-        history.last_tool_output = evidence.tool_output.to_vec();
-        history.evidence_ids.extend(checks.into_iter().chain(outputs).map(|(id, _, _)| id));
-        let outcome = VerificationOutcome {
-            passed: parsed.passed,
-            independent_reviewed: true,
-            missing_checks: Vec::new(),
-            reason: parsed.reason,
-            criteria: if dod.criteria.is_empty() { parsed.criteria } else { dod.criteria.clone() },
-            failed_checks: Vec::new(),
-            check_results: check_results.to_vec(),
-        };
-        history.last_verdict = Some((evidence_signature, outcome.clone()));
-        if let Some((store, quality)) = &self.chat {
-            store.put_context_state(task_id, *quality, &stream, &*history).await
-                .map_err(|error| RoleError::new(error.to_string()))?;
         }
-        Ok((outcome, usage))
     }
 }
 
@@ -279,6 +379,122 @@ mod tests {
             original["new_tool_output_excerpts"][0]
         );
         assert_eq!(independent["new_tool_output_excerpts"][1]["excerpt"], "integrated");
+    }
+
+    #[tokio::test]
+    async fn exhausted_history_reopens_with_all_current_receipts_and_no_output_cap() {
+        #[derive(Default)]
+        struct Bounded(std::sync::Mutex<Vec<LlmRequest>>);
+        #[async_trait::async_trait]
+        impl LlmClient for Bounded {
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                assert!(request.max_tokens.is_none());
+                let bytes: usize = request.messages.iter().map(|m| m.content.len()).sum();
+                self.0.lock().unwrap().push(request);
+                if bytes > 11_000 {
+                    return Err(LlmError::ContextLength);
+                }
+                Ok(LlmResponse {
+                    replay: None,
+                    text: r#"{"passed":true,"reason":"Reviewed"}"#.into(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+        let client = Arc::new(Bounded::default());
+        let gate = QualityGate::new(client.clone(), ModelId::new("finite-window"));
+        let task = TaskId::new();
+        let subject = Some(AgentId::new());
+        let dod = Verification {
+            criteria: vec!["viewport".into()],
+            checks: vec!["layout-test".into()],
+        };
+        let check = CheckResult {
+            command: "layout-test".into(),
+            exit_code: 0,
+            stdout: "verified widths".into(),
+            stderr: String::new(),
+            truncated: false,
+        };
+        let events: Vec<_> = (1..=2)
+            .map(|seq| polaris_core::Event {
+                seq: EventSeq(seq),
+                task_id: task,
+                agent_id: subject,
+                timestamp: chrono::Utc::now(),
+                kind: polaris_core::EventKind::TaskTitleChanged {
+                    title: format!("observation {seq}"),
+                },
+                executor_intent: None,
+            })
+            .collect();
+        let outputs = ["observed width 13px".into(), "observed width 15px".into()];
+        let first = "first offer ".repeat(550);
+        let second = "revised offer ".repeat(500);
+        for (index, proposal) in [&first, &second].into_iter().enumerate() {
+            gate.evaluate(
+                task,
+                AcceptanceEvidence {
+                    subject,
+                    goal: "Check popover",
+                    dod: &dod,
+                    proposal,
+                    workspace_changes: Some("style.css"),
+                    tool_output: &outputs[..=index],
+                    events: &events[..=index],
+                },
+                std::slice::from_ref(&check),
+            )
+            .await
+            .unwrap();
+        }
+        {
+            let requests = client.0.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            let parse = |request: &LlmRequest| {
+                serde_json::from_str::<serde_json::Value>(&request.messages.last().unwrap().content)
+                    .unwrap()
+            };
+            let rejected = parse(&requests[1]);
+            assert!(rejected.get("goal").is_none());
+            assert!(rejected["check_results"][0].get("stdout").is_none());
+            assert_eq!(
+                rejected["new_execution_events"].as_array().unwrap().len(),
+                1
+            );
+            assert_eq!(requests[2].messages.len(), 1);
+            let fresh = parse(&requests[2]);
+            assert_eq!(fresh["goal"], "Check popover");
+            assert_eq!(fresh["dod"]["criteria"][0], "viewport");
+            assert_eq!(fresh["executor_summary"], second);
+            assert_eq!(fresh["workspace_evidence"], "style.css");
+            assert_eq!(fresh["new_execution_events"].as_array().unwrap().len(), 2);
+            assert_eq!(fresh["new_tool_output_excerpts"][0]["excerpt"], outputs[0]);
+            assert_eq!(fresh["new_tool_output_excerpts"][1]["excerpt"], outputs[1]);
+            assert_eq!(fresh["check_results"][0]["stdout"], "verified widths");
+            assert!(!requests[2].messages[0].content.contains(&first));
+
+            // A single complete submission that cannot fit surfaces the provider error exactly once.
+        }
+        let too_long = "wide".repeat(4000);
+        let error = gate
+            .evaluate(
+                TaskId::new(),
+                AcceptanceEvidence {
+                    subject,
+                    goal: "new task",
+                    dod: &dod,
+                    proposal: &too_long,
+                    workspace_changes: None,
+                    tool_output: &[],
+                    events: &[],
+                },
+                &[check],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, LlmError::ContextLength.to_string());
+        assert_eq!(client.0.lock().unwrap().len(), 4);
     }
 
     #[tokio::test]

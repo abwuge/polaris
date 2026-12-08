@@ -13,6 +13,7 @@ pub(crate) struct ExecOutput {
     pub(crate) exit_code: i32,
     pub(crate) stdout: String,
     pub(crate) stderr: String,
+    pub(crate) truncated: bool,
 }
 
 #[cfg(unix)]
@@ -85,23 +86,24 @@ async fn run_with_timeout(
         let stdout_task = tokio::spawn(async move {
             match stdout_pipe {
                 Some(pipe) => read_bounded(pipe, MAX_OUTPUT_BYTES).await,
-                None => Ok(String::new()),
+                None => Ok((String::new(), false)),
             }
         });
         let stderr_task = tokio::spawn(async move {
             match stderr_pipe {
                 Some(pipe) => read_bounded(pipe, MAX_OUTPUT_BYTES).await,
-                None => Ok(String::new()),
+                None => Ok((String::new(), false)),
             }
         });
 
         let status = child.wait().await?;
-        let stdout = stdout_task.await.unwrap_or_else(|_| Ok(String::new()))?;
-        let stderr = stderr_task.await.unwrap_or_else(|_| Ok(String::new()))?;
+        let (stdout, stdout_truncated) = stdout_task.await.map_err(io::Error::other)??;
+        let (stderr, stderr_truncated) = stderr_task.await.map_err(io::Error::other)??;
         Ok::<_, io::Error>(ExecOutput {
             exit_code: status.code().unwrap_or(-1),
             stdout,
             stderr,
+            truncated: stdout_truncated || stderr_truncated,
         })
     };
 
@@ -123,7 +125,7 @@ async fn run_with_timeout(
     }
 }
 
-async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> io::Result<String> {
+async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> io::Result<(String, bool)> {
     let mut kept = Vec::new();
     let mut truncated = false;
     let mut buf = [0u8; 8192];
@@ -147,7 +149,7 @@ async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> io::
     if truncated {
         text.push_str("\n... (output truncated)");
     }
-    Ok(text)
+    Ok((text, truncated))
 }
 
 #[cfg(test)]

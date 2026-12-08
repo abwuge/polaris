@@ -129,8 +129,8 @@ impl CheckResult {
     pub(crate) fn from_output(command: &str, out: &crate::command::ExecOutput) -> Self {
         Self {
             command: command.to_owned(), exit_code: out.exit_code,
-            stdout: tail(&out.stdout, 4000), stderr: tail(&out.stderr, 4000),
-            truncated: out.stdout.len() > 4000 || out.stderr.len() > 4000,
+            stdout: out.stdout.clone(), stderr: out.stderr.clone(),
+            truncated: out.truncated,
         }
     }
 }
@@ -141,7 +141,7 @@ pub(crate) fn deterministic_outcome(dod: &Verification, checks: &[CheckResult]) 
     let failed_checks: Vec<_> = checks.iter().filter(|check| check.exit_code != 0)
         .map(|check| FailedCheck {
             command: check.command.clone(), exit_code: check.exit_code,
-            tail: tail(&format!("{}\n{}", check.stdout, check.stderr), 4000),
+            tail: format!("{}\n{}", check.stdout, check.stderr),
         }).collect();
     let missing_checks: Vec<_> = dod.checks.iter().filter(|command|
         !checks.iter().any(|result| &result.command == *command)
@@ -166,15 +166,4 @@ impl VerificationOutcome {
     pub(crate) fn hard_failure(&self) -> bool {
         !self.failed_checks.is_empty() || !self.missing_checks.is_empty()
     }
-}
-
-fn tail(s: &str, n: usize) -> String {
-    if s.len() <= n {
-        return s.to_owned();
-    }
-    let mut start = s.len() - n;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    s[start..].to_owned()
 }

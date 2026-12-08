@@ -1096,9 +1096,11 @@ impl MemoryClient {
             Ok(data) => data,
             Err(error) => { tracing::warn!(%error, "shared sources unavailable"); Default::default() }
         };
+        let framed_need = crate::acquisition::FRAME.try_with(|frame| frame.need.clone()).ok()
+            .filter(|need| !need.trim().is_empty());
         let need = match &lookup {
             Some(crate::executor::MemoryLookup::Search {query, ..}) => query.clone(),
-            _ => acquired.need.clone().unwrap_or_else(|| fallback.clone()),
+            _ => framed_need.clone().or_else(|| acquired.need.clone()).unwrap_or_else(|| fallback.clone()),
         };
         let acquired_base = request.messages.len();
         let mut read_nodes = Vec::new();
@@ -1109,7 +1111,7 @@ impl MemoryClient {
             queries.push((label,need.as_str()));
             // Outside a typed executor frame keep both the assignment and the
             // newest observation. A tool result does not replace the question.
-            if lookup.is_none() && crate::acquisition::FRAME.try_with(|f|f.need.trim().is_empty()).unwrap_or(true) && need != fallback {
+            if lookup.is_none() && framed_need.is_none() && need != fallback {
                 queries.push(("角色任务",fallback.as_str()));
             }
         }

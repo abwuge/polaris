@@ -2005,3 +2005,6 @@ async fn reviewed_archive_requires_independent_evidence_or_restoration_for_new_c
 
 #[path = "maintenance_tests.rs"]
 mod maintenance_tests;
+
+#[path = "quality_tests.rs"]
+mod quality_tests;
