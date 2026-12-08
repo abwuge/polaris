@@ -1,6 +1,7 @@
 //! Project-visible tool receipts already live in chat_messages. Branches keep
 //! only message IDs, and resolve them with current visibility on each request.
 use super::*;
+#[cfg(test)]
 use uuid::Uuid;
 
 const PUBLIC_ACTIVITY: &str = "FROM chat_messages m
@@ -24,72 +25,49 @@ impl Store {
         current: TaskId,
         query: &str,
         offset: u32,
+        room: usize,
     ) -> Result<Value> {
         let query = query.trim();
         if query.is_empty() || !self.activity_enabled(current).await? {
             return Ok(json!({"matches":[],"next_offset":null}));
         }
-        let sql = format!("SELECT m.id,m.seq,m.task_id,json_extract(m.body,'$.timestamp') AS at,
-            substr(json_extract(m.body,'$.content'),max(1,instr(lower(json_extract(m.body,'$.content')),lower(?2))-100),600) AS excerpt
-            {PUBLIC_ACTIVITY} AND instr(lower(json_extract(m.body,'$.content')),lower(?2))>0
-            ORDER BY at DESC,m.id LIMIT ?3 OFFSET ?4");
-        let rows = sqlx::query(&sql)
+        let sql=format!("SELECT m.id,m.seq,m.task_id,json_extract(m.body,'$.timestamp') AS at,
+            json_extract(m.body,'$.content') AS content {PUBLIC_ACTIVITY} AND instr(lower(json_extract(m.body,'$.content')),lower(?2))>0
+            ORDER BY at DESC,m.id LIMIT -1 OFFSET ?3");
+        let mut rows = sqlx::query(&sql)
             .bind(current.to_string())
             .bind(query)
-            .bind((PAGE_SIZE + 1) as i64)
             .bind(i64::from(offset))
-            .fetch_all(&self.pool)
-            .await?;
+            .fetch(&self.pool);
         let mut matches = Vec::new();
-        for row in rows.iter().take(PAGE_SIZE) {
-            matches.push(json!({"id":row.get::<String,_>("id"),"task_id":row.get::<String,_>("task_id"),
-                "cursor":{"seq":row.get::<i64,_>("seq"),"offset":0},"observed_at":row.get::<String,_>("at"),
-                "excerpt":self.redact(row.get("excerpt")).await}));
-        }
-        Ok(
-            json!({"matches":matches,"next_offset":(rows.len()>PAGE_SIZE).then(||offset.saturating_add(PAGE_SIZE as u32))}),
-        )
-    }
-
-    pub(crate) async fn inherited_activity(
-        &self,
-        current: TaskId,
-        ids: &[Uuid],
-    ) -> Result<Option<String>> {
-        if ids.is_empty() || !self.activity_enabled(current).await? {
-            return Ok(None);
-        }
-        let sql = format!(
-            "SELECT m.id,m.seq,m.task_id,json_extract(m.body,'$.timestamp') AS at,
-            substr(json_extract(m.body,'$.content'),1,?3) AS excerpt,
-            length(cast(json_extract(m.body,'$.content') AS blob)) AS bytes
-            {PUBLIC_ACTIVITY} AND m.id IN (SELECT value FROM json_each(?2))"
-        );
-        let rows = sqlx::query(&sql)
-            .bind(current.to_string())
-            .bind(serde_json::to_string(&ids)?)
-            .bind(PAGE_BYTES as i64)
-            .fetch_all(&self.pool)
-            .await?;
-        let mut by_id: std::collections::HashMap<String, _> =
-            rows.into_iter().map(|r| (r.get("id"), r)).collect();
-        let mut remaining = PAGE_BYTES;
-        let mut observations = Vec::new();
-        for id in ids {
-            let Some(row) = by_id.remove(&id.to_string()) else {
-                continue;
-            };
-            let text = self.redact(row.get("excerpt")).await;
-            let excerpt = crate::executor::truncate(&text, remaining);
-            if excerpt.is_empty() {
+        let mut next = None;
+        let mut remaining = room;
+        while let Some(row) = rows.try_next().await? {
+            let content: String = row.get("content");
+            let line = content
+                .lines()
+                .find(|s| s.to_lowercase().contains(&query.to_lowercase()))
+                .unwrap_or(query);
+            let mut item = json!({"id":row.get::<String,_>("id"),"task_id":row.get::<String,_>("task_id"),
+                "cursor":{"seq":row.get::<i64,_>("seq"),"offset":0},"observed_at":row.get::<String,_>("at"),"excerpt":""});
+            let fixed = item.to_string().len();
+            if fixed >= remaining {
+                if matches.is_empty() {
+                    return Err(crate::store::StoreError::Invalid(
+                        "可用上下文不足以容纳一个来源引用".into(),
+                    ));
+                }
+                next = Some(u64::from(offset) + matches.len() as u64);
                 break;
             }
-            remaining -= excerpt.len();
-            observations.push(json!({"id":id,"task_id":row.get::<String,_>("task_id"),
-                "seq":row.get::<i64,_>("seq"),"observed_at":row.get::<String,_>("at"),
-                "historical_tool_output":excerpt,"partial":excerpt.len() < row.get::<i64,_>("bytes") as usize}));
+            item["excerpt"] = json!(
+                self.redact(crate::executor::truncate(line, remaining - fixed))
+                    .await
+            );
+            remaining = remaining.saturating_sub(item.to_string().len());
+            matches.push(item);
         }
-        Ok((!observations.is_empty()).then(|| format!("Public tool observations supplied by the delegating role. Verify mutable facts in this workspace before acting.\n{}",json!(observations))))
+        Ok(json!({"matches":matches,"next_offset":next}))
     }
 }
 
@@ -167,7 +145,7 @@ mod tests {
         .await
         .unwrap();
         let matches = store
-            .find_project_activity(current, "proof", 0)
+            .find_project_activity(current, "proof", 0, usize::MAX)
             .await
             .unwrap();
         assert_eq!(matches["matches"].as_array().unwrap().len(), 1);
@@ -185,22 +163,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let text = store
-            .inherited_activity(current, &ids)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(text.matches("proof alpha").count(), 1);
-        assert!(
-            !text.contains("proof foreign")
-                && !text.contains("proof private")
-                && !text.contains("proof directed")
-        );
-        assert!(store
-            .inherited_activity(current, &[])
-            .await
-            .unwrap()
-            .is_none());
         use crate::llm::{LlmClient, LlmError, LlmRequest, LlmResponse, ModelId, TokenUsage};
         use std::sync::{Arc, Mutex};
         struct Capture(Mutex<Vec<LlmRequest>>);
@@ -221,7 +183,12 @@ mod tests {
         let store = Arc::new(store);
         let capture = Arc::new(Capture(Mutex::new(vec![])));
         let mut executor = crate::executor::Executor::new(
-            capture.clone(),
+            crate::memory::MemoryService::new(store.clone(), dir.path().to_path_buf()).client(
+                capture.clone(),
+                current,
+                polaris_core::AgentRole::Executor,
+                child,
+            ),
             ModelId::from("test"),
             dir.path().to_owned(),
             "review source".into(),
@@ -238,11 +205,6 @@ mod tests {
                 && !wire.contains("proof directed")
         );
         store.set_memory_task_enabled(source, false).await.unwrap();
-        assert!(store
-            .inherited_activity(current, &ids)
-            .await
-            .unwrap()
-            .is_none());
         executor.step().await.unwrap();
         let wire = serde_json::to_string(&capture.0.lock().unwrap()[1].response_input()).unwrap();
         assert!(!wire.contains("proof alpha"));

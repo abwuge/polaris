@@ -24,8 +24,10 @@ pub(crate) trait StepExtension: Send + Sync {
     fn result(&self, response: &str) -> Option<serde_json::Value>;
 }
 
+#[path = "executor_acquisition.rs"]
+mod acquisition_support;
+
 const EXECUTOR_SYSTEM: &str = include_str!("../../../prompts/executor.md");
-const MAX_FILE_OBSERVATIONS: usize = 128;
 
 // Only structured file I/O takes this guard. A shared guard also serializes
 // edits through filesystem aliases; shell commands and other writers do not take it.
@@ -116,6 +118,8 @@ impl MemoryLookup {
     }
 }
 
+fn zero_offset(n:&usize)->bool{*n==0}
+
 /// One unit of Executor work proposed by the model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
@@ -132,10 +136,18 @@ pub enum ExecutorStep {
     },
     Read {
         file: String,
+        #[serde(default,skip_serializing_if="zero_offset")]
+        offset:usize,
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        max_bytes:Option<usize>,
         intent: String,
     },
     /// Workspace-only inspection without running an arbitrary shell.
     Inspect {
+        #[serde(default,skip_serializing_if="zero_offset")]
+        offset:usize,
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        max_bytes:Option<usize>,
         path: String,
         pattern: Option<String>,
         intent: String,
@@ -314,12 +326,20 @@ pub struct Executor {
     active_assignment: Option<(usize, String)>,
     latest_intervention: Option<(usize, String)>,
     inherited_activity_ids: Vec<uuid::Uuid>,
+    pub(crate) task_tokens_left: Option<u64>,
+    pub(crate) assignment_need:Option<String>,
+    waiting_need:Option<String>,
+    last_read_total:Option<usize>,
+    pub(crate) model_limits: Option<polaris_core::ModelLimits>,
+    observed_context:Option<crate::llm::capacity::ObservedContext>,
     durable: Option<(Arc<crate::Store>, polaris_core::TaskId, polaris_core::AgentId)>,
 }
 
 /// Logical execution state. Only the transport connection is ephemeral.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ExecutorState {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    assignment_need:Option<String>,
     can_delegate: bool,
     goal_text: String,
     dod: Vec<String>,
@@ -349,6 +369,8 @@ struct ProjectPeerContext {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HistoryEntry {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    read_total:Option<usize>,
     step: ExecutorStep,
     observation: String,
     truncated: bool,
@@ -411,6 +433,7 @@ impl Executor {
             latest_intervention: None,
             durable: None,
             inherited_activity_ids: Vec::new(),
+            task_tokens_left: None,assignment_need:None,waiting_need:None,last_read_total:None,model_limits:None,observed_context:None,
         }
     }
 
@@ -457,6 +480,7 @@ impl Executor {
 
     pub(crate) fn save_state(&self) -> ExecutorState {
         ExecutorState {
+            assignment_need:self.assignment_need.clone(),
             can_delegate: self.can_delegate,
             goal_text: self.goal_text.clone(),
             dod: self.dod.clone(),
@@ -481,12 +505,13 @@ impl Executor {
 
     pub(crate) fn restore_state(&mut self, state: ExecutorState) {
         let ExecutorState {
-            can_delegate, goal_text, dod, workspace, baseline, task_title,
+            assignment_need,can_delegate, goal_text, dod, workspace, baseline, task_title,
             active_assignment, latest_intervention,
             history, file_observations, between_steps, project_peers,
             observations_delivered_through, pending_intervention, followup,
             title_requested, working_summary, archived_steps, compacted_items,
         } = state;
+        self.assignment_need=assignment_need;
         self.can_delegate = can_delegate;
         self.goal_text = goal_text;
         self.dod = dod;
@@ -523,18 +548,22 @@ impl Executor {
         if !self.context.enabled || self.durable.is_none() { return Ok(()); }
         let is_bulk = |entry: &HistoryEntry| matches!(entry.step,
             ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Run { .. } | ExecutorStep::Conversation { .. });
-        let total: usize = self.history.iter().filter(|h| is_bulk(h)).map(|h| h.observation.len()).sum();
-        if total <= 64 * 1024 { return Ok(()); }
-        let mut archive = Vec::new();
-        for (index, entry) in self.history.iter_mut().enumerate() {
-            if !is_bulk(entry) || entry.observation.len() <= 2048 { continue; }
-            let mut tail = entry.observation.len().saturating_sub(768);
-            while !entry.observation.is_char_boundary(tail) { tail += 1; }
-            let compact = format!("{}\n[Completed-turn tool output archived; {} bytes. Retrieve the original conversation activity or re-read the relevant file if needed.]\n{}",
-                truncate(&entry.observation, 768), entry.observation.len(), &entry.observation[tail..]);
-            archive.push(serde_json::json!({"step":self.archived_steps + index + 1,"entry":entry.clone()}));
-            entry.observation = compact;
-            entry.truncated = true;
+        let total:usize=self.history.iter().filter(|h|is_bulk(h)).map(|h|h.observation.len()).sum();
+        let explicit=self.context.trigger_bytes.is_some_and(|limit|total as u64>=limit);
+        if !explicit && self.tool_room()>0{return Ok(());}
+        let mut archive=Vec::new();
+        for (index,entry) in self.history.iter_mut().enumerate(){
+            if !is_bulk(entry) || entry.truncated{continue;}
+            let locator=match (&entry.activity_id,&entry.evidence_id){
+                (Some(id),_)=>format!("[Completed turn; public or directed receipt {id}. Read the original with its current permissions.]"),
+                (None,Some(id))=>format!("[Completed turn; original evidence {id} retained in the task.]"),
+                _=>continue,
+            };
+            if locator.len()>=entry.observation.len(){continue;}
+            archive.push(serde_json::json!({"step":self.archived_steps+index+1,"entry":entry.clone()}));
+            entry.observation=locator;
+            entry.read_total=None;
+            entry.truncated=true;
         }
         if !archive.is_empty() {
             let (store, task, agent) = self.durable.as_ref().expect("durable executor");
@@ -865,20 +894,30 @@ impl Executor {
         let (step, changes) = loop {
             let response = loop {
                 self.persist_context().await?;
-                let mut messages = self.build_messages();
-                if let Some((store, task, _)) = &self.durable {
-                    if let Some(evidence) = store.inherited_activity(*task, &self.inherited_activity_ids).await? {
-                        messages.insert(1, Message { role: Role::User, images: vec![], content: evidence });
-                    }
-                }
+                let messages = self.build_messages();
+                let mut frame=self.acquisition_frame();
+                if waiting{if let Some(need)=&self.waiting_need{frame.need=need.clone();}}else{self.waiting_need=None;}
                 let lookup = self.history.last().and_then(|entry| match &entry.step {
                     ExecutorStep::Recall { need, .. } if entry.observation == PENDING_RECALL
                         && self.active_assignment.as_ref().is_none_or(|(after, _)| *after < self.archived_steps + self.history.len()) =>
                             Some(need.clone()),
                     _ => None,
                 });
-                match REQUESTED_MEMORY.scope(lookup, self.client.complete(self.request(messages))).await {
-                    Ok(response) => break response,
+                let accepted=frame.accepted_files.clone();
+                let request=self.request(messages);
+                let base_bytes=crate::llm::capacity::ObservedContext::base_bytes(&request);
+                let system_hash=crate::util::hash(request.system.as_deref().unwrap_or_default());
+                match crate::acquisition::FRAME.scope(frame,REQUESTED_MEMORY.scope(lookup, self.client.complete(request))).await {
+                    Ok(response) => {
+                        self.observed_context=Some(crate::llm::capacity::ObservedContext{model:self.model.0.clone(),system_hash,base_bytes,input_tokens:response.usage.input_tokens,output_tokens:response.usage.output_tokens,..Default::default()});
+                        let proofs=accepted.lock().map(|mut f|std::mem::take(&mut *f)).unwrap_or_default();
+                        for f in proofs {
+                            if let Ok((path,target))=resolve_workspace_path(&self.workspace,&f.path) {
+                                if let Some(bytes)=crate::acquisition::file_digest(&f.digest) {self.observe_file(path,target,FileVersion::Present(bytes));}
+                            }
+                        }
+                        break response;
+                    }
                     Err(LlmError::ContextLength) if self.context.enabled => {
                         if self.context_client.uses_remote_compaction(&self.model) && compacted_this_step {
                             return Err(LlmError::ContextLength.into());
@@ -927,11 +966,13 @@ impl Executor {
     ) -> Result<StepEvent> {
         self.last_write = None;
         self.last_check = None;
+        self.last_read_total=None;
         if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. }) {
             self.track_workspace().await?;
         }
         let (observation, telemetry_line, truncated) = self.apply_step(&step, conversations).await?;
         self.history.push(HistoryEntry {
+            read_total:self.last_read_total.take(),
             step,
             observation,
             truncated,
@@ -954,6 +995,12 @@ impl Executor {
         self.last_check.take()
     }
 
+    fn tool_room(&self)->usize {
+        let mut limits=self.model_limits;
+        if let Some(left)=self.task_tokens_left {let n=u32::try_from(left).unwrap_or(u32::MAX);let l=limits.get_or_insert_with(Default::default);l.context=Some(l.context.map_or(n,|v|v.min(n)));}
+        crate::llm::capacity::Room::for_request(&self.request(self.build_messages()),limits,None,self.observed_context.as_ref()).bytes as usize
+    }
+
     fn request(&self, messages: Vec<Message>) -> LlmRequest {
         LlmRequest { replay: None,
             context_items: self.compacted_items.clone(),
@@ -972,6 +1019,9 @@ impl Executor {
     }
 
     pub(crate) fn begin_waiting_request(&mut self, context: serde_json::Value) {
+        if let Some(text)=context.pointer("/user_message/content").and_then(|s|s.as_str()){
+            self.waiting_need=Some(text.to_owned());
+        }
         self.append_context(context.to_string());
     }
 
@@ -996,7 +1046,7 @@ impl Executor {
                 format!("{intent}\n委派 {} 个子任务\n{}", tasks.len(), h.observation)
             }
             ExecutorStep::Recall { intent, .. } => format!("查阅历史记忆\n{intent}"),
-            ExecutorStep::Read { file, intent } => {
+            ExecutorStep::Read { file, intent, .. } => {
                 format!("读取 {file}\n{intent}\n\n{}", h.observation)
             }
             ExecutorStep::Inspect { path, intent, .. } => format!("检查 {path}\n{intent}\n\n{}", h.observation),
@@ -1154,11 +1204,18 @@ impl Executor {
             } else {
                 &entry.observation
             };
+            let read_range=match (&entry.step,entry.read_total){
+                (ExecutorStep::Read{offset,..},Some(total)) if entry.truncated=>{
+                    let end=offset.saturating_add(entry.observation.len());
+                    format!(" [bytes {offset}..{end} of {total}; next_offset={}]",if end<total{end.to_string()}else{"end".into()})
+                }
+                _=>String::new(),
+            };
             messages.push(Message {
                 role: Role::User,
                 images: Vec::new(),
                 content: format!(
-                    "step {step}: {}\n{}observation{}: {observation}",
+                    "step {step}: {}\n{}observation{}{read_range}: {observation}",
                     entry.action_json(), entry.activity_id.map(|id| format!("activity_id={id}\n")).unwrap_or_default(),
                     if entry.truncated { " (truncated)" } else { "" },
                 ),
@@ -1169,11 +1226,11 @@ impl Executor {
     }
 
     fn validate_plan(&self, plan: &OperationPlan) -> std::result::Result<(), String> {
-        if plan.steps.is_empty() || plan.steps.len() > 8 {
-            return Err("a decision must contain 1 to 8 operations".into());
+        if plan.steps.is_empty() {
+            return Err("a decision must contain an operation".into());
         }
-        if plan.review_criteria.len() > 16 || plan.review_criteria.iter().any(|c| c.trim().is_empty()) {
-            return Err("review_criteria must contain at most 16 nonempty criteria".into());
+        if plan.review_criteria.iter().any(|c| c.trim().is_empty()) {
+            return Err("review_criteria must contain nonempty criteria".into());
         }
         for step in &plan.steps {
             if plan.steps.len() > 1 && !matches!(step,
@@ -1190,15 +1247,15 @@ impl Executor {
     fn validate_step(&self, step: &ExecutorStep) -> std::result::Result<(), String> {
         match step {
             ExecutorStep::Recall { need, .. } => match need {
-                MemoryLookup::Search { query, .. } if query.trim().is_empty() || query.len() > 4000 =>
-                    return Err("memory search requires a topic of at most 4000 bytes".into()),
+                MemoryLookup::Search { query, .. } if query.trim().is_empty() =>
+                    return Err("memory search requires a nonempty topic".into()),
                 MemoryLookup::Read { memory_id, version, .. } if memory_id.is_empty() || *version == 0 =>
                     return Err("memory read requires an ID and revision from a current search result".into()),
                 _ => {}
             },
             ExecutorStep::Inspect { path, pattern, .. } if path.trim().is_empty()
-                || pattern.as_ref().is_some_and(|p| p.is_empty() || p.len() > 1024) =>
-                return Err("inspect requires a workspace path and an optional nonempty literal search pattern of at most 1024 bytes".into()),
+                || pattern.as_ref().is_some_and(|p| p.is_empty()) =>
+                return Err("inspect requires a workspace path and an optional nonempty literal search pattern".into()),
             ExecutorStep::Replace { old, new, .. } if old.is_empty() || old == new || old.len() + new.len() > 4096 =>
                 return Err("replace needs one nonempty exact match, a different replacement and at most 4096 combined UTF-8 bytes".into()),
             ExecutorStep::Run { command, .. } if command.trim().is_empty() =>
@@ -1241,9 +1298,6 @@ impl Executor {
 
     fn observe_file(&mut self, path: PathBuf, target: PathBuf, version: FileVersion) {
         self.file_observations.retain(|entry| entry.path != path);
-        if self.file_observations.len() == MAX_FILE_OBSERVATIONS {
-            self.file_observations.pop_front();
-        }
         self.file_observations.push_back(FileObservation { path, target, version });
     }
 
@@ -1264,7 +1318,7 @@ impl Executor {
             // current role and source permissions when constructing the next input.
             ExecutorStep::Recall { intent, .. } => Ok((PENDING_RECALL.into(),
                 StepEvent::tool("recall", intent, None, None, None, None, None), false)),
-            ExecutorStep::Read { file, intent } => {
+            ExecutorStep::Read { file, intent,offset,max_bytes } => {
                 let workspace = self.workspace.clone();
                 let requested = file.clone();
                 let read = structured_file_io(move || {
@@ -1289,14 +1343,25 @@ impl Executor {
                     Ok(contents) => (contents, None),
                     Err(error) => (format!("(read failed: {error})"), Some(error.to_string())),
                 };
-                let line = StepEvent::tool("read", intent, Some(file), None, None, None, error);
-                Ok((truncate(&contents, 16000).to_string(), line, contents.len() > 16000))
+                let line = StepEvent::tool("read", intent, Some(file), None, None, None, error.clone());
+                if error.is_some() { return Ok((contents,line,false)); }
+                let Some(rest)=contents.get(*offset..) else {let why="Invalid UTF-8 byte offset";return Ok((why.into(),StepEvent::tool("read",intent,Some(file),None,None,None,Some(why.into())),true))};
+                let bytes=self.tool_room().min(max_bytes.unwrap_or(usize::MAX));
+                let page=truncate(rest,bytes);
+                if !rest.is_empty() && page.is_empty(){
+                    let why="Insufficient room for the next UTF-8 character; narrow the requested scope or free context.";
+                    return Ok((why.into(),StepEvent::tool("read",intent,Some(file),None,None,None,Some(why.into())),true));
+                }
+                self.last_read_total=Some(contents.len());
+                Ok((page.to_owned(),line,*offset!=0 || page.len()<rest.len()))
             }
-            ExecutorStep::Inspect { path, pattern, intent } => {
+            ExecutorStep::Inspect { path, pattern, intent,offset,max_bytes } => {
+                let skip=*offset;
+                let room=self.tool_room().min(max_bytes.unwrap_or(usize::MAX));
                 let workspace = self.workspace.clone();
                 let requested = path.clone();
                 let pattern = pattern.clone();
-                let result = tokio::task::spawn_blocking(move || inspect_workspace(&workspace, &requested, pattern.as_deref()))
+                let result = tokio::task::spawn_blocking(move || inspect_workspace(&workspace, &requested, pattern.as_deref(),skip,room))
                     .await.map_err(io::Error::other)?;
                 let (observation, truncated, error) = match result {
                     Ok((text, truncated)) => (text, truncated, None),
@@ -1411,21 +1476,16 @@ impl Executor {
                 }
                 let line = StepEvent::tool("run", intent, None,
                     Some(command), None, Some(output.exit_code), err_summary(&output));
-                let observation = format!(
-                    "exit={} stdout={} stderr={}",
-                    output.exit_code,
-                    truncate(&output.stdout, 8000),
-                    truncate(&output.stderr, 8000)
-                );
-                Ok((
-                    observation,
-                    line,
-                    output.stdout.len() > 8000 || output.stderr.len() > 8000,
-                ))
+                let room=self.tool_room();
+                let stderr_len=output.stderr.len().min(room/2).max(room.saturating_sub(output.stdout.len()).min(output.stderr.len()));
+                let stdout=truncate(&output.stdout,room.saturating_sub(stderr_len));
+                let stderr=truncate(&output.stderr,room.saturating_sub(stdout.len()));
+                let partial=stdout.len()<output.stdout.len() || stderr.len()<output.stderr.len();
+                Ok((format!("exit={} stdout={} stderr={}",output.exit_code,stdout,stderr),line,partial))
             }
             ExecutorStep::Conversation { action, intent } => {
                 let result = match conversations {
-                    Some(access) => access.execute(action).await.map_err(|error| error.to_string()),
+                    Some(access) => access.execute_with_room(action,self.tool_room()).await.map_err(|error| error.to_string()),
                     None => Err("当前运行环境不提供对话访问".into()),
                 };
                 let line = StepEvent::tool("conversation", intent, None, None, None, None, result.as_ref().err().cloned());
@@ -1457,70 +1517,57 @@ impl Executor {
     }
 }
 
-fn inspect_workspace(workspace: &Path, requested: &str, pattern: Option<&str>) -> io::Result<(String, bool)> {
-    const MAX_OUTPUT: usize = 16000;
-    const MAX_FILES: usize = 2000;
-    const MAX_FILE_BYTES: u64 = 512 * 1024;
-    const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
-    let root = workspace.canonicalize()?;
-    let path = if requested == "." { root.clone() } else { resolve_workspace_path(workspace, requested)?.1 };
-    let mut output = String::new();
-    let mut truncated = false;
-    fn append(output: &mut String, truncated: &mut bool, line: &str) -> bool {
-        if output.len().saturating_add(line.len()+1) > MAX_OUTPUT {
-            *truncated = true;
-            false
-        } else {
-            output.push_str(line);
-            output.push('\n');
-            true
+fn inspect_workspace(workspace:&Path,requested:&str,pattern:Option<&str>,offset:usize,room:usize)->io::Result<(String,bool)>{
+    use std::io::BufRead;
+    let root=workspace.canonicalize()?;
+    let path=if requested=="."{root.clone()}else{resolve_workspace_path(workspace,requested)?.1};
+    let relative=|p:&Path|p.strip_prefix(&root).unwrap_or(p).display().to_string();
+    let mut output=String::new();
+    let mut count=0usize;
+    let mut partial=false;
+    let mut add=|line:&str|{
+        count+=1;
+        if count<=offset{return true;}
+        let available=room.saturating_sub(output.len());
+        if line.len().saturating_add(1)>available {
+            if output.is_empty() && available>0{output.push_str(truncate(line,available));}
+            partial=true;return false;
         }
-    }
-    let relative = |path: &Path| path.strip_prefix(&root).unwrap_or(path).display().to_string();
-    if let Some(pattern) = pattern {
-        let mut total = 0;
-        let mut count = 0;
-        let mut walker = ignore::WalkBuilder::new(&path);
-        walker.hidden(false).require_git(false).follow_links(false).max_depth(Some(24))
-            .filter_entry(|entry| entry.file_name() != ".git");
-        for entry in walker.build() {
-            let entry = entry.map_err(io::Error::other)?;
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) { continue; }
-            count += 1;
-            let name = relative(entry.path());
-            if count > MAX_FILES || total >= MAX_READ_BYTES { truncated = true; break; }
-            if name.contains(pattern) && !append(&mut output, &mut truncated, &format!("path: {name}")) { break; }
-            let metadata = std::fs::symlink_metadata(entry.path())?;
-            if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES { continue; }
-            let file = std::fs::File::open(entry.path())?;
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            file.take(MAX_FILE_BYTES+1).read_to_end(&mut bytes)?;
-            total += bytes.len() as u64;
-            if bytes.len() as u64 > MAX_FILE_BYTES { continue; }
-            let Ok(text) = std::str::from_utf8(&bytes) else { continue };
-            for (index, line) in text.lines().enumerate() {
-                if line.contains(pattern) && !append(&mut output, &mut truncated, &format!("{name}:{}:{}", index+1, truncate(line, 512))) {
-                    break;
-                }
+        output.push_str(line);output.push('\n');true
+    };
+    if let Some(pattern)=pattern{
+        let mut walker=ignore::WalkBuilder::new(&path);
+        walker.hidden(false).require_git(false).follow_links(false).sort_by_file_path(|a,b|a.cmp(b)).filter_entry(|e|e.file_name()!=".git");
+        'scan:for entry in walker.build(){
+            let entry=entry.map_err(io::Error::other)?;
+            if !entry.file_type().is_some_and(|kind|kind.is_file()){continue;}
+            let name=relative(entry.path());
+            if name.contains(pattern) && !add(&format!("path: {name}")){break;}
+            let mut reader=std::io::BufReader::new(std::fs::File::open(entry.path())?);
+            if reader.fill_buf()?.contains(&0){continue;}
+            let mut line=Vec::new();
+            let mut n=0;
+            loop{
+                line.clear();
+                if reader.read_until(b'\n',&mut line)?==0{break;}
+                let Ok(text)=std::str::from_utf8(&line) else{break};
+                n+=1;
+                if text.contains(pattern) && !add(&format!("{name}:{n}:{}",text.trim_end_matches(['\r','\n']))){break 'scan;}
             }
-            if truncated || output.len() >= MAX_OUTPUT.saturating_sub(1024) { truncated = true; break; }
         }
-    } else if path.is_dir() {
-        let mut entries = std::fs::read_dir(&path)?.take(MAX_FILES+1).collect::<io::Result<Vec<_>>>()?;
-        if entries.len() > MAX_FILES { entries.truncate(MAX_FILES); truncated = true; }
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let kind = entry.file_type()?;
-            let name = format!("{}{}", relative(&entry.path()), if kind.is_dir() { "/" } else { "" });
-            if !append(&mut output, &mut truncated, &name) { break; }
+    }else if path.is_dir(){
+        let mut entries=std::fs::read_dir(&path)?.collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry|entry.file_name());
+        for entry in entries{
+            let suffix=if entry.file_type()?.is_dir(){"/"}else{""};
+            if !add(&format!("{}{suffix}",relative(&entry.path()))){break;}
         }
-    } else {
-        let metadata = std::fs::metadata(&path)?;
-        append(&mut output, &mut truncated, &format!("{}: {} bytes", relative(&path), metadata.len()));
-    }
-    if output.is_empty() { output.push_str("(no matching entries)"); }
-    Ok((output, truncated))
+    }else{add(&format!("{}: {} bytes",relative(&path),std::fs::metadata(path)?.len()));}
+    if partial{
+        let next=if count==offset+1 && !output.is_empty(){count}else{count.saturating_sub(1)};
+        output.push_str(&format!("\n[Additional results: repeat inspect with offset {next}; use read for a full matching line.]"));
+    }else if output.is_empty(){output.push_str("(no matching entries)");}
+    Ok((output,partial))
 }
 
 fn err_summary(o: &ExecOutput) -> Option<String> {
@@ -1531,7 +1578,7 @@ fn err_summary(o: &ExecOutput) -> Option<String> {
     }
 }
 
-fn resolve_workspace_path(workspace: &Path, file: &str) -> io::Result<(PathBuf, PathBuf)> {
+pub(crate) fn resolve_workspace_path(workspace: &Path, file: &str) -> io::Result<(PathBuf, PathBuf)> {
     use std::path::Component;
 
     let rel = std::path::Path::new(file);
@@ -1884,6 +1931,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_preserves_multibyte_ranges_and_reports_end_of_file() {
+        let workspace = tempfile::tempdir().unwrap();
+        let content = format!("{}tail", "证据".repeat(4000));
+        std::fs::write(workspace.path().join("facts.txt"), &content).unwrap();
+        let mut executor = executor(Scripted::new(vec![]), workspace.path());
+        let read = |offset,max_bytes| ExecutorStep::Read {
+            file: "facts.txt".to_owned(), intent: "check original text".to_owned(), offset, max_bytes,
+        };
+        executor.execute_step(read(0,None),None).await.unwrap();
+        assert_eq!(executor.history.last().unwrap().observation,content);
+        executor.execute_step(read(0,Some(16001)),None).await.unwrap();
+        let first = executor.history.last().unwrap().observation.clone();
+        assert!(executor.build_messages().last().unwrap().content.contains(&format!("next_offset={}]",first.len())));
+        executor.execute_step(read(first.len(),None),None).await.unwrap();
+        assert_eq!(first+&executor.history.last().unwrap().observation,content);
+        assert!(executor.build_messages().last().unwrap().content.contains("next_offset=end]"));
+        executor.execute_step(read(1,None),None).await.unwrap();
+        assert!(executor.history.last().unwrap().read_total.is_none());
+    }
+
+    #[tokio::test]
     async fn new_steps_append_responses_items_before_variable_guidance() {
         let workspace = tempfile::tempdir().unwrap();
         let client = Scripted::new(vec![
@@ -1972,8 +2040,9 @@ mod tests {
         );
         for i in 0..3 {
             executor.history.push(HistoryEntry {
+                read_total:None,
                 step: ExecutorStep::Read {
-                    file: format!("file{i}"),
+                    file: format!("file{i}"),offset:0,max_bytes:None,
                     intent: "read".into(),
                 },
                 observation: format!("{}末尾关键证据{i}", "结果".repeat(1000)),
@@ -1994,7 +2063,7 @@ mod tests {
         std::fs::write(&path, "base").unwrap();
         let mut a = executor(Scripted::new(vec![]), dir.path());
         let mut b = executor(Scripted::new(vec![]), dir.path());
-        let read = ExecutorStep::Read { file: "config.txt".into(), intent: "observe file".into() };
+        let read = ExecutorStep::Read { file: "config.txt".into(),offset:0,max_bytes:None,intent: "observe file".into() };
         let edit = |contents: &str| ExecutorStep::Edit {
             file: "config.txt".into(), contents: contents.into(), intent: "update file".into(),
         };
@@ -2113,6 +2182,7 @@ mod tests {
             .with_context(Default::default(), remote.clone());
         ex.model = ModelId::from("gpt-6.1-sol");
         ex.history[0] = HistoryEntry {
+            read_total:None,
             step: ExecutorStep::Delegate {
                 tasks: vec![DelegatedTask {
                     resume_agent: None,

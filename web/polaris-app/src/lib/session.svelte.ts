@@ -92,6 +92,12 @@ export class Session {
   #generation = 0;
   #catalogRevision = 0;
   #memoryId: string | null = null;
+  memoryHistoryRows = $state(0);
+  memoryPageRows(): number {
+    const style=window.getComputedStyle(document.documentElement);
+    const line=Number.parseFloat(style.lineHeight)||Number.parseFloat(style.fontSize);
+    return Math.max(1,Math.ceil(window.innerHeight/line));
+  }
   #chatRefresh: { task: string; again: boolean } | null = null;
   #reconnectTimer = 0;
   #reconnectAttempts = 0;
@@ -419,10 +425,13 @@ export class Session {
       // Background badge refresh should not surface an error toast.
     }
   }
-  async refreshMemory(id?: string): Promise<void> {
+  async refreshMemory(id?: string,more=false): Promise<void> {
+    if (!this.memoryHistoryRows) this.memoryHistoryRows=this.memoryPageRows();
+    if (more) this.memoryHistoryRows+=this.memoryPageRows();
     this.#memoryId = id ?? null;
     await this.request({
       type: "get_memories",
+      history_limit: this.memoryHistoryRows,
       workspace: null,
       memory_id: this.#memoryId,
     });

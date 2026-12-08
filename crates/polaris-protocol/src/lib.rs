@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.40";
+pub const PROTOCOL_VERSION: &str = "0.41";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +146,9 @@ pub enum Command {
 
     // ---- Memory (autonomous by default, always editable) ----
     GetMemories {
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        #[ts(optional)]
+        history_limit:Option<u32>,
         workspace: Option<String>,
         memory_id: Option<String>,
     },

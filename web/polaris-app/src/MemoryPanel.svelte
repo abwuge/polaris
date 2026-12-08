@@ -42,15 +42,14 @@
   } from "./lib/i18n";
   import { formatDateTime, shortPath, formatTokens } from "./lib/format";
 
-  const PAGE_SIZE = 40;
-  const GRAPH_NODE_CAP = 60;
+
 
   let {
     snapshot,
     settings,
     connected,
     request,
-    refresh,
+    refresh,historyRows,pageRows,
     onOpenSettings,
     onBack,
   }: {
@@ -58,7 +57,9 @@
     settings: AppSettings | null;
     connected: boolean;
     request: (command: Command) => Promise<ServerEvent>;
-    refresh: (id?: string) => Promise<void>;
+    refresh: (id?: string, more?:boolean) => Promise<void>;
+    historyRows:number;
+    pageRows:number;
     onOpenSettings?: (tab: SettingsTab) => void;
     onBack?: () => void;
   } = $props();
@@ -69,7 +70,7 @@
   let statusFilter = $state<"all" | "active" | "tentative" | "conflict" | "locked" | "archived">("all");
   let sortBy = $state<"updated" | "recalls" | "confidence">("updated");
   let search = $state("");
-  let pageLimit = $state(PAGE_SIZE);
+  let pageLimit = $state(0);
   let selectedId = $state("");
   let draft = $state<MemoryRecord | null>(null);
   let paths = $state("");
@@ -158,7 +159,7 @@
   const pagedRecords = $derived(filteredRecords.slice(0, pageLimit));
 
   const graphRecords = $derived.by(() => {
-    if (filteredRecords.length <= GRAPH_NODE_CAP) return filteredRecords;
+    if (filteredRecords.length <= pageLimit) return filteredRecords;
     const ranked = [...filteredRecords].sort((a, b) => {
       if (a.id === selectedId) return -1;
       if (b.id === selectedId) return 1;
@@ -170,7 +171,7 @@
         r.confidence;
       return score(b) - score(a);
     });
-    return ranked.slice(0, GRAPH_NODE_CAP);
+    return ranked.slice(0, pageLimit);
   });
 
   const graphMatches = $derived.by(() => {
@@ -184,7 +185,7 @@
     statusFilter;
     sortBy;
     search;
-    pageLimit = PAGE_SIZE;
+    pageLimit = pageRows;
   });
 
   const current = $derived(snapshot?.records.find((r) => r.id === selectedId));
@@ -373,6 +374,9 @@
       </div>
 
       <div class="row-gap">
+        {#if snapshot && historyRows>0 && (tab==="changes" ? snapshot.changes.length>=historyRows : tab==="recall" ? snapshot.usages.length>=historyRows : tab==="jobs" ? snapshot.jobs.filter(j=>j.id!=="dreaming").length>=historyRows : selectedId && Math.max(snapshot.evidence.length,snapshot.revisions.length)>=historyRows)}
+          <button type="button" class="sm" disabled={!connected || busy} onclick={()=>refresh(selectedId || undefined,true)}>加载更早记录</button>
+        {/if}
         <button
           type="button"
           class="sm"
@@ -658,7 +662,7 @@
                     <button
                       type="button"
                       class="sm"
-                      onclick={() => (pageLimit += PAGE_SIZE)}
+                      onclick={() => (pageLimit += pageRows)}
                     >
                       加载更多（已显示 {pagedRecords.length} / {filteredRecords.length} 条）
                     </button>
@@ -674,10 +678,10 @@
             </div>
           {:else}
             <div class="graph-host">
-              {#if filteredRecords.length > GRAPH_NODE_CAP}
+              {#if filteredRecords.length > pageLimit}
                 <div class="graph-cap-banner">
                   <span>
-                    已聚焦当前范围前 {GRAPH_NODE_CAP} 条核心记忆（共 {filteredRecords.length} 条），切回列表可浏览全部。
+                    显示 {graphRecords.length} / {filteredRecords.length} 条记忆。 <button class="sm" type="button" onclick={() => (pageLimit += pageRows)}>显示更多节点</button>
                   </span>
                 </div>
               {/if}

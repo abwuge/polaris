@@ -29,6 +29,11 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_blocked_sources(content_hash TEXT PRIMARY KEY)",
             "CREATE TABLE IF NOT EXISTS memory_budget(day TEXT PRIMARY KEY,tokens INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_jobs(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', tokens_used INTEGER NOT NULL DEFAULT 0, next_run INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS memory_job_revision(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL)",
+            "INSERT OR IGNORE INTO memory_job_revision VALUES(1,0)",
+            "CREATE TRIGGER IF NOT EXISTS memory_jobs_insert AFTER INSERT ON memory_jobs BEGIN UPDATE memory_job_revision SET revision=revision+1 WHERE id=1; END",
+            "CREATE TRIGGER IF NOT EXISTS memory_jobs_update AFTER UPDATE ON memory_jobs BEGIN UPDATE memory_job_revision SET revision=revision+1 WHERE id=1; END",
+            "CREATE TRIGGER IF NOT EXISTS memory_jobs_delete AFTER DELETE ON memory_jobs BEGIN UPDATE memory_job_revision SET revision=revision+1 WHERE id=1; END",
             "CREATE TABLE IF NOT EXISTS memory_reflection_pages(task_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, next_char INTEGER NOT NULL, page_bytes INTEGER NOT NULL, capacity_key TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_claim_witnesses(memory_id TEXT NOT NULL,source_id TEXT NOT NULL,start_char INTEGER NOT NULL,end_char INTEGER NOT NULL,PRIMARY KEY(memory_id,source_id,start_char,end_char))",
             "CREATE TABLE IF NOT EXISTS memory_reflection_progress(task_id TEXT PRIMARY KEY, through_row INTEGER NOT NULL)",
@@ -77,7 +82,7 @@ impl Store {
         let u: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq),0) FROM memory_usages")
             .fetch_one(&self.pool)
             .await?;
-        let j:Vec<String>=sqlx::query_scalar("SELECT id||status||attempts||tokens_used FROM memory_jobs ORDER BY rowid DESC LIMIT 50").fetch_all(&self.pool).await?;
+        let j:i64=sqlx::query_scalar("SELECT revision FROM memory_job_revision WHERE id=1").fetch_one(&self.pool).await?;
         let vectors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_vectors")
             .fetch_one(&self.pool)
             .await?;
@@ -91,7 +96,7 @@ impl Store {
         .await?;
         Ok(format!(
             "{c}:{u}:{vectors}:{failures}:{}:{}",
-            j.join(":"),
+            j,
             dreaming.unwrap_or_default()
         ))
     }
@@ -618,44 +623,29 @@ impl Store {
         Ok(())
     }
     pub async fn memory_snapshot(
-        &self,
+        &self,history_limit:Option<u32>,
         project: Option<&str>,
         id: Option<&str>,
         index_status: String,
     ) -> Result<MemorySnapshot> {
+        let limit=history_limit.map(i64::from).unwrap_or(-1);
         let records = self.memory_records(project).await?;
         let revisions = if let Some(id) = id {
-            sqlx::query("SELECT body FROM memory_revisions WHERE memory_id=? ORDER BY version DESC")
-                .bind(id)
+            sqlx::query("SELECT body FROM memory_revisions WHERE memory_id=? ORDER BY version DESC LIMIT ?")
+                .bind(id).bind(limit)
                 .fetch_all(&self.pool)
                 .await?
         } else {
             vec![]
         };
-        let changes = sqlx::query("SELECT body FROM memory_changes ORDER BY seq DESC LIMIT 100")
+        let changes = sqlx::query("SELECT body FROM memory_changes ORDER BY seq DESC LIMIT ?").bind(limit)
             .fetch_all(&self.pool)
             .await?;
-        let usages = self.usage_history(project).await?;
+        let usages = self.usage_history(project,limit).await?;
         let evidence = if let Some(id) = id {
-            match self.memory_record(id).await {
-                Ok(rec) => {
-                    let mut evidence = Vec::new();
-                    for id in self.memory_source_ids(&rec.id).await?.into_iter().take(100) {
-                        if let Some(b) = sqlx::query_scalar::<_, String>(
-                            "SELECT body FROM memory_evidence WHERE id=?",
-                        )
-                        .bind(id)
-                        .fetch_optional(&self.pool)
-                        .await?
-                        {
-                            evidence.push(serde_json::from_str(&b)?);
-                        }
-                    }
-                    evidence
-                }
-                Err(StoreError::NotFound(_)) => vec![],
-                Err(error) => return Err(error),
-            }
+            let rows:Vec<String>=sqlx::query_scalar("SELECT e.body FROM memory_sources s JOIN memory_evidence e ON e.id=s.source_id WHERE s.memory_id=? ORDER BY e.rowid DESC LIMIT ?")
+                .bind(id).bind(limit).fetch_all(&self.pool).await?;
+            rows.into_iter().map(|s|serde_json::from_str(&s)).collect::<std::result::Result<Vec<MemoryEvidence>,_>>()?
         } else {
             vec![]
         };
@@ -665,10 +655,10 @@ impl Store {
                 SUM(r.output_tokens) AS output_tokens,
                 SUM(r.cached_tokens) AS cached_tokens,
                 COALESCE(SUM(CASE WHEN r.input_tokens IS NULL THEN r.reserved_tokens END),0) AS unconfirmed_tokens
-             FROM (SELECT rowid,* FROM memory_jobs ORDER BY rowid DESC LIMIT 50) j
+             FROM (SELECT rowid,* FROM memory_jobs ORDER BY rowid DESC LIMIT ?) j
              LEFT JOIN memory_reflection_requests r ON j.id=r.job_id
              GROUP BY j.rowid ORDER BY j.rowid DESC",
-        )
+        ).bind(limit)
             .fetch_all(&self.pool)
             .await?
             .iter()

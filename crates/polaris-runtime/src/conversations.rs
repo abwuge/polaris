@@ -9,13 +9,14 @@ use crate::Store;
 #[path = "activity.rs"]
 mod activity;
 
-const PAGE_SIZE: usize = 8;
-const PAGE_BYTES: usize = 8_000;
+use futures_util::TryStreamExt;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct ConversationCursor {
-    seq: i64,
-    offset: usize,
+    pub(crate) seq: i64,
+    pub(crate) offset: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,20 +59,30 @@ pub(crate) type ChatDispatch = dyn Fn(TaskId) + Send + Sync;
 pub(crate) struct ConversationAccess<'a> {
     pub store: &'a Store,
     pub current: TaskId,
+    pub agent: AgentId,
     pub dispatch: Option<&'a ChatDispatch>,
 }
 
 impl ConversationAccess<'_> {
+    #[cfg(test)]
     pub async fn execute(&self, action: &ConversationAction) -> Result<Value> {
+        self.execute_with_room(action, usize::MAX).await
+    }
+
+    pub async fn execute_with_room(
+        &self,
+        action: &ConversationAction,
+        room: usize,
+    ) -> Result<Value> {
         match action {
             ConversationAction::Search { query, offset } => {
                 self.store
-                    .search_conversations(self.current, query, *offset)
+                    .search_conversations(self.current, query, *offset, room)
                     .await
             }
             ConversationAction::FindActivity { query, offset } => {
                 self.store
-                    .find_project_activity(self.current, query, *offset)
+                    .find_project_activity(self.current, query, *offset, room)
                     .await
             }
             ConversationAction::Read {
@@ -80,7 +91,13 @@ impl ConversationAccess<'_> {
                 include_activity,
             } => {
                 self.store
-                    .read_conversation(*task_id, *cursor, *include_activity)
+                    .read_conversation(
+                        *task_id,
+                        *cursor,
+                        *include_activity,
+                        room,
+                        (*task_id == self.current).then_some(self.agent),
+                    )
                     .await
             }
             ConversationAction::RecordTodo {
@@ -153,9 +170,10 @@ impl Store {
         current: TaskId,
         query: &str,
         offset: u32,
+        room: usize,
     ) -> Result<Value> {
         let sql = format!(
-            "SELECT t.id, t.workspace, t.status, t.updated_at, substr(g.text, 1, 500) AS title
+            "SELECT t.id, t.workspace, t.status, t.updated_at, g.text AS title
              FROM tasks t JOIN goals g ON g.id=t.goal_id
              WHERE t.id!=?1 AND (
                  ?2='' OR instr(lower(g.text), lower(?2))>0 OR instr(lower(t.workspace), lower(?2))>0
@@ -163,25 +181,33 @@ impl Store {
                             AND instr(lower(json_extract(m.body, '$.content')), lower(?2))>0
                             AND {PUBLIC_TRANSCRIPT})
              )
-             ORDER BY t.updated_at DESC, t.id DESC LIMIT ?3 OFFSET ?4"
+             ORDER BY t.updated_at DESC, t.id DESC LIMIT -1 OFFSET ?3"
         );
-        let rows = sqlx::query(&sql)
+        let mut rows = sqlx::query(&sql)
             .bind(current.to_string())
             .bind(query.trim())
-            .bind((PAGE_SIZE + 1) as i64)
             .bind(i64::from(offset))
-            .fetch_all(&self.pool)
-            .await?;
-        let next_offset = (rows.len() > PAGE_SIZE).then(|| offset.saturating_add(PAGE_SIZE as u32));
+            .fetch(&self.pool);
+        let mut next_offset = None;
+        let mut remaining = room;
         let mut conversations = Vec::new();
-        for row in rows.iter().take(PAGE_SIZE) {
-            conversations.push(json!({
-                "task_id": row.get::<&str, _>("id"),
-                "title": self.redact(row.get("title")).await,
-                "workspace": row.get::<&str, _>("workspace"),
-                "status": row.get::<&str, _>("status"),
-                "updated_at": row.get::<&str, _>("updated_at"),
-            }));
+        while let Some(row) = rows.try_next().await? {
+            let title = self.redact(row.get("title")).await;
+            let item = json!({
+                "task_id":row.get::<&str,_>("id"),"title":title.lines().next().unwrap_or_default(),
+                "workspace":row.get::<&str,_>("workspace"),"status":row.get::<&str,_>("status"),"updated_at":row.get::<&str,_>("updated_at")
+            });
+            if item.to_string().len() > remaining && !conversations.is_empty() {
+                next_offset = Some(u64::from(offset) + conversations.len() as u64);
+                break;
+            }
+            if item.to_string().len() > remaining {
+                return Err(StoreError::Invalid(
+                    "上下文不足以容纳一个会话搜索结果，请缩小查询".into(),
+                ));
+            }
+            remaining = remaining.saturating_sub(item.to_string().len());
+            conversations.push(item);
         }
         Ok(json!({"conversations": conversations, "next_offset": next_offset}))
     }
@@ -191,6 +217,8 @@ impl Store {
         task: TaskId,
         cursor: ConversationCursor,
         include_activity: bool,
+        room: usize,
+        owner: Option<AgentId>,
     ) -> Result<Value> {
         let (state, _) = self.get_task(task).await?;
         let members: Vec<_> = self.agents(task).await?.into_iter().map(|node| {
@@ -205,24 +233,32 @@ impl Store {
                  FROM chat_deliveries d WHERE d.message_id=m.id
              ))
              FROM chat_messages m WHERE m.task_id=?3 AND m.seq>=?2
-                 AND (?5 OR json_extract(m.body, '$.kind')!='tool')
-                 AND {PUBLIC_TRANSCRIPT}
-             ORDER BY 1 LIMIT ?4"
+                 AND (?4 OR json_extract(m.body, '$.kind')!='tool')
+                 AND (({PUBLIC_TRANSCRIPT}) OR (?5 IS NOT NULL AND (
+                     json_extract(m.body, '$.sender.role')=?5 OR
+                     EXISTS (SELECT 1 FROM json_each(m.body, '$.recipients') r WHERE r.value=?5))))
+             ORDER BY 1"
         );
-        let rows: Vec<(i64, String)> = sqlx::query_as(&sql)
+        let mut rows = sqlx::query_as::<_, (i64, String)>(&sql)
             .bind(state.goal_id.0.to_string())
             .bind(cursor.seq)
             .bind(task.to_string())
-            .bind((PAGE_SIZE + 1) as i64)
             .bind(include_activity)
-            .fetch_all(&self.pool)
-            .await?;
+            .bind(owner.map(|role| role.to_string()))
+            .fetch(&self.pool);
         let mut messages = Vec::new();
         let mut next = None;
-        let mut remaining = PAGE_BYTES;
-        for (seq, body) in rows {
-            if messages.len() == PAGE_SIZE || remaining == 0 {
-                next = Some(ConversationCursor { seq, offset: 0 });
+        let mut remaining = room.min(cursor.max_bytes.unwrap_or(usize::MAX));
+        while let Some((seq, body)) = rows.try_next().await? {
+            if remaining == 0 {
+                if messages.is_empty() {
+                    return Err(StoreError::Invalid("可用对话分页空间为零".into()));
+                }
+                next = Some(ConversationCursor {
+                    seq,
+                    offset: 0,
+                    ..cursor
+                });
                 break;
             }
             let mut message: Value = serde_json::from_str(&body)?;
@@ -235,7 +271,16 @@ impl Store {
                 .ok_or_else(|| StoreError::Invalid("无效的对话分页位置".into()))?;
             let excerpt = crate::executor::truncate(content, remaining);
             if excerpt.is_empty() && !content.is_empty() {
-                next = Some(ConversationCursor { seq, offset });
+                if messages.is_empty() {
+                    return Err(StoreError::Invalid(
+                        "可用空间不足以容纳下一个 UTF-8 字符".into(),
+                    ));
+                }
+                next = Some(ConversationCursor {
+                    seq,
+                    offset,
+                    ..cursor
+                });
                 break;
             }
             let end = offset + excerpt.len();
@@ -243,7 +288,11 @@ impl Store {
             message["content"] = json!(excerpt);
             messages.push(message);
             if end < text.len() {
-                next = Some(ConversationCursor { seq, offset: end });
+                next = Some(ConversationCursor {
+                    seq,
+                    offset: end,
+                    ..cursor
+                });
                 break;
             }
         }
@@ -286,7 +335,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let content = format!("Unique marker {}", "测试".repeat(PAGE_BYTES));
+        let content = format!("Unique marker {}", "测试".repeat(8000));
         store
             .role_message(
                 target,
@@ -298,11 +347,12 @@ mod tests {
             )
             .await
             .unwrap();
+        let recipient = AgentId::new();
         let directed = store
             .role_message(
                 target,
                 AgentId::new(),
-                vec![AgentId::new()],
+                vec![recipient],
                 ChatKind::Tool,
                 "Directed sentinel".into(),
                 None,
@@ -320,13 +370,39 @@ mod tests {
             )
             .await
             .unwrap();
+        let own = store
+            .read_conversation(
+                target,
+                ConversationCursor::default(),
+                true,
+                usize::MAX,
+                Some(recipient),
+            )
+            .await
+            .unwrap();
+        assert!(own["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"] == "Directed sentinel"));
+        let other = store
+            .read_conversation(
+                target,
+                ConversationCursor::default(),
+                true,
+                usize::MAX,
+                Some(AgentId::new()),
+            )
+            .await
+            .unwrap();
+        assert!(!other.to_string().contains("Directed sentinel"));
         let hidden = store
-            .search_conversations(current, "Directed", 0)
+            .search_conversations(current, "Directed", 0, usize::MAX)
             .await
             .unwrap();
         assert!(hidden["conversations"].as_array().unwrap().is_empty());
         let found = store
-            .search_conversations(current, "Unique marker", 0)
+            .search_conversations(current, "Unique marker", 0, usize::MAX)
             .await
             .unwrap();
         let rows = found["conversations"].as_array().unwrap();
@@ -335,14 +411,23 @@ mod tests {
         assert_eq!(rows[0]["workspace"], "/two");
 
         let page = store
-            .read_conversation(target, ConversationCursor::default(), false)
+            .read_conversation(
+                target,
+                ConversationCursor::default(),
+                false,
+                usize::MAX,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(page["messages"].as_array().unwrap().len(), 1);
         let mut cursor = ConversationCursor::default();
         let mut reassembled = String::new();
         loop {
-            let page = store.read_conversation(target, cursor, true).await.unwrap();
+            let page = store
+                .read_conversation(target, cursor, true, 8000, None)
+                .await
+                .unwrap();
             for item in page["messages"].as_array().unwrap() {
                 if item["kind"] == "tool" {
                     reassembled.push_str(item["content"].as_str().unwrap());

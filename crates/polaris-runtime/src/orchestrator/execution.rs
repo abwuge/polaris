@@ -327,6 +327,9 @@ impl RunContext {
             crate::llm::retry::scoped(binding.client.clone(), self.task, node.id))
         .with_agent(node.id)
         .with_durable_context(self.runner.store.clone(), self.task, node.id);
+        if let Some(selection)=&self.runner.model_selection {
+            executor.model_limits=selection.models.limits_for(self.task,node.role,&binding.model.0).await;
+        }
         if node.parent_id.is_some() {
             let ids = self.runner.store.context_state(self.task,node.id,"inherited-activity").await?.unwrap_or_default();
             executor.inherit_activity(ids);
@@ -352,6 +355,10 @@ impl RunContext {
         } else if let Some((_, context)) = followup {
             executor = executor.with_followup(context.clone());
         }
+        if is_root {
+            if let Some(need)=&self.root_need{executor.assignment_need=Some(need.clone());}
+            else if followup.is_some() && executor.assignment_need.is_none(){executor.assignment_need=Some(goal.clone());}
+        }else{executor.assignment_need=Some(node.instruction.clone());}
         if is_root {
             executor.configure_visual_tool(binding.client.clone(), artifact_staging.clone(), !same_assignment);
         }
@@ -387,6 +394,7 @@ impl RunContext {
         let conversations = crate::conversations::ConversationAccess {
             store: &self.runner.store,
             current: self.task,
+            agent: node.id,
             dispatch: self.runner.chat_dispatch.as_deref(),
         };
         self.commit_execution(node.id, &executor, &control).await?;
@@ -434,6 +442,8 @@ impl RunContext {
                             }
                             self.check_request_admission()?;
                         }
+                        executor.task_tokens_left=self.runner.config.budget.max_tokens;
+                        if let Some(left)=&mut executor.task_tokens_left { *left=left.saturating_sub(self.usage.lock().await.tokens_used); }
                         Ok(executor.decide_step(reflection.as_ref().map(|r| r as &dyn crate::executor::StepExtension)).await)
                     }).await;
                     let (plan, changes) = match decision {
@@ -896,11 +906,11 @@ impl RunContext {
         let statuses: Vec<_> = children.iter().map(|child| {
             let last_check = decisions.iter().rev()
                 .find(|decision| decision.agent_id == child.id && decision.applies_at > self.event_start)
-                .map(|decision| decision.rationale.chars().take(2000).collect::<String>());
+                .map(|decision| decision.rationale.as_str());
             serde_json::json!({
                 "id": child.id, "title": child.title, "status": child.status,
                 "latest_rejection": last_check,
-                "result": child.result.chars().take(1000).collect::<String>(),
+                "result": child.result,
             })
         }).collect();
         let (context, label) = match trigger {
@@ -925,7 +935,7 @@ impl RunContext {
         };
         executor.begin_waiting_request(context);
         let conversations = crate::conversations::ConversationAccess {
-            store: &self.runner.store, current: self.task,
+            store: &self.runner.store, current: self.task, agent: parent.id,
             dispatch: self.runner.chat_dispatch.as_deref(),
         };
         loop {
@@ -933,6 +943,8 @@ impl RunContext {
             self.check_request_admission()?;
             self.role_event(parent, &model, RoleStatus::Running, label.into(), TokenUsage::default()).await?;
             let decision = self.wait(Some(&stop), async {
+                executor.task_tokens_left=self.runner.config.budget.max_tokens;
+                if let Some(left)=&mut executor.task_tokens_left { *left=left.saturating_sub(self.usage.lock().await.tokens_used); }
                 executor.decide_during_delegation().await.map_err(OrchestratorError::Role)
             }).await;
             let usage = match &decision {
@@ -1171,7 +1183,12 @@ impl RunContext {
         self.emit(node.id, event.kind, event.intent).await?;
         if let Some((kind, text)) = executor.latest_chat().filter(|_| waiting || node.id != self.root || completion.is_none()) {
             let message = self.runner.store.role_message(self.task, node.id, node.parent_id.into_iter().collect(), kind, text, None).await?;
-            if message.kind == ChatKind::Tool { executor.set_latest_activity_id(message.id); }
+            if message.kind == ChatKind::Tool {
+                executor.set_latest_activity_id(message.id);
+                if let Some(memory)=&self.runner.memory {
+                    if let Err(error)=executor.publish_acquisition(memory,&message).await {tracing::warn!(%error,"could not register tool evidence");}
+                }
+            }
         }
         if let Some((tasks, _)) = delegation {
             let workspace = executor.workspace();
@@ -1244,16 +1261,11 @@ impl RunContext {
                     format!("Continue your previous assignment using the current role's durable history. Prior outcome: {}\nNew assignment: {}",
                         previous.result, task.instruction)
                 } else {
-                let activity = self.runner.store.retry_context(self.task, id).await?.activity;
-                let recent = activity.iter().rev().take(6).rev().map(|message| {
-                    message.content.chars().take(1000).collect::<String>()
-                }).collect::<Vec<_>>().join("\n");
-                format!(
-                    "Continue your previous assignment using the current parent workspace. Prior instruction (historical): {}\nPrior outcome: {}\nRecent activity (historical, verify against current files): {}\nNew assignment: {}",
-                    previous.instruction.chars().take(3000).collect::<String>(),
-                    previous.result.chars().take(3000).collect::<String>(),
-                    recent, task.instruction,
-                )
+                    let history = self.runner.store.retry_context(self.task, id).await?.continuation();
+                    format!(
+                        "Continue from your previous assignment in the current workspace. Prior instruction: {}\nPrior outcome: {}\nRecoverable role history: {}\nNew assignment: {}",
+                        previous.instruction, previous.result, history, task.instruction,
+                    )
                 }
             } else { task.instruction };
             let retained = if previous.as_ref().is_some_and(|node| node.status != AgentStatus::Succeeded) {
@@ -1323,7 +1335,7 @@ impl RunContext {
                 if !children.is_empty() && !self.runner.updating.load(Ordering::SeqCst) {
                     if let Some(notices) = &notices {
                         let _ = notices.send(WaitingTrigger::ChildFailed {
-                            id: node.id, title: node.title, result: node.result.chars().take(4000).collect(),
+                            id: node.id, title: node.title, result: node.result,
                         });
                     }
                 }

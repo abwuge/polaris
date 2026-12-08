@@ -4,6 +4,7 @@ mod artifacts;
 mod command;
 pub mod executor;
 pub mod llm;
+pub(crate) mod acquisition;
 pub mod memory;
 pub mod orchestrator;
 pub mod util;

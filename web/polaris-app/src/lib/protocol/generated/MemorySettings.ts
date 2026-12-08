@@ -4,6 +4,6 @@ import type { RoleSettings } from "./RoleSettings";
 
 export type MemorySettings = { enabled: boolean, maintenance_paused: boolean, reflection: RoleSettings,
 /**
- * Serialized character budget for one recall, including provenance.
+ * Optional user ceiling on serialized recall. The model and available input govern by default.
  */
-recall_max_chars: number, reflection_max_tokens: number | null, reflection_daily_tokens: number | null, reflection_timeout_secs: number, embedding: EmbeddingSettings, };
+recall_max_chars: number | null, reflection_max_tokens: number | null, reflection_daily_tokens: number | null, reflection_timeout_secs: number, embedding: EmbeddingSettings, };

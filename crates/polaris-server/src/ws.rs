@@ -694,11 +694,11 @@ pub async fn handle_text_connection(
                 }
             }
             Command::GetMemories {
-                workspace,
+                history_limit,workspace,
                 memory_id,
             } => match state
                 .memory
-                .snapshot(workspace.as_deref(), memory_id.as_deref())
+                .snapshot_page(workspace.as_deref(), memory_id.as_deref(),history_limit)
                 .await
             {
                 Ok(snapshot) => {
@@ -1447,12 +1447,13 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
             state.store.mark_chat_processing(message.id, role).await?;
             match tokio::time::timeout(
                 std::time::Duration::from_secs(90),
-                polaris_runtime::chat::respond_pending(
+                polaris_runtime::chat::respond_pending_with_context(
                     &state.store,
                     task,
                     role,
                     &selected.client,
                     &selected.model,
+                    polaris_runtime::chat::ReplyContext {memory:Some(&state.memory),models:Some(models),task_tokens_left:None},
                 ),
             )
             .await
@@ -3458,6 +3459,7 @@ mod memory_protocol_tests {
             ServerEvent::HelloAccepted { .. }
         ));
         let r = MemoryRecord {
+            purpose:None,source_locator:None,
             id: Uuid::new_v4().to_string(),
             version: 0,
             scope: "global".into(),
@@ -3527,7 +3529,7 @@ mod memory_protocol_tests {
             &mut rx,
             6,
             Command::GetMemories {
-                workspace: None,
+                history_limit:None,workspace: None,
                 memory_id: Some(r.id),
             },
         )

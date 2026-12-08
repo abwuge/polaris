@@ -122,13 +122,13 @@ impl Store {
         Ok(())
     }
 
-    pub(super) async fn usage_history(&self, project: Option<&str>) -> Result<Vec<MemoryUsage>> {
+    pub(super) async fn usage_history(&self, project: Option<&str>,limit:i64) -> Result<Vec<MemoryUsage>> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT body FROM memory_usages
-            WHERE ? IS NULL OR json_extract(body,'$.packet.scope')=? ORDER BY seq DESC LIMIT 100",
+            WHERE ? IS NULL OR json_extract(body,'$.packet.scope')=? ORDER BY seq DESC LIMIT ?",
         )
         .bind(project)
-        .bind(project.map(super::scope))
+        .bind(project.map(super::scope)).bind(limit)
         .fetch_all(&self.pool)
         .await?;
         let receipts = rows

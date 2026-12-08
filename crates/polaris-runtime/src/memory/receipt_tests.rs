@@ -60,7 +60,7 @@ async fn receipt_restores_the_exact_utf8_range_after_source_revision_and_restart
     assert_eq!(unchanged.version, version + 1);
     let reopened = Store::open(dir.path().join("test.db")).await.unwrap();
     let history = reopened
-        .usage_history(Some(dir.path().to_str().unwrap()))
+        .usage_history(Some(dir.path().to_str().unwrap()),-1)
         .await
         .unwrap();
     let restored = history.iter().find(|u| u.id == usage.id).unwrap();
@@ -69,7 +69,7 @@ async fn receipt_restores_the_exact_utf8_range_after_source_revision_and_restart
         serde_json::to_value(usage).unwrap()
     );
     assert!(reopened
-        .usage_history(Some("/another-project"))
+        .usage_history(Some("/another-project"),-1)
         .await
         .unwrap()
         .is_empty());
