@@ -166,6 +166,11 @@ impl Embeddings {
         texts: Vec<String>,
         query: bool,
     ) -> Result<(Encoded, u32), String> {
+        // The provider contract supplies usage only after dispatch. Cached query
+        // vectors cost nothing; a cache miss can still use lexical/source lookup.
+        if crate::acquisition::FRAME.try_with(|f| f.task_tokens_left.is_some()).unwrap_or(false) {
+            return Err("任务额度下无法预先核算新的向量调用".into());
+        }
         let count = texts.len();
         let result = selection.provider.as_ref().ok_or("向量 Provider 不可用")?
             .embed(EmbeddingRequest { texts, query }).await?;

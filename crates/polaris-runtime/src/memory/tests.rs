@@ -985,6 +985,13 @@ async fn remote_embedding_checks_wire_contract_indices_and_dimensions() {
         .await
         .unwrap();
     assert_eq!(cached, (vec![vec![0.6, 0.8]], 0));
+    let frame = crate::acquisition::Frame { task_tokens_left: Some(100), ..Default::default() };
+    crate::acquisition::FRAME.scope(frame, async {
+        let hit = embeddings.embed_billed(&s, vec!["c".into()], true).await.unwrap();
+        assert_eq!(hit, (vec![vec![0.6, 0.8]], 0));
+        let miss = embeddings.embed_billed(&s, vec!["new".into()], true).await.unwrap_err();
+        assert!(miss.contains("额度"));
+    }).await;
     let invalid = embeddings
         .embed(&s, vec!["a".into(), "b".into()], false)
         .await;

@@ -304,6 +304,14 @@ async fn setup(
     technical: Arc<dyn LlmClient>,
     quality: Arc<dyn LlmClient>,
 ) -> (Orchestrator, Arc<Store>) {
+    setup_with_allowance(work, db, root, worker, technical, quality, Some(10000)).await
+}
+
+async fn setup_with_allowance(
+    work: &tempfile::TempDir, db: &tempfile::TempDir, root: Arc<dyn LlmClient>,
+    worker: Arc<dyn LlmClient>, technical: Arc<dyn LlmClient>, quality: Arc<dyn LlmClient>,
+    max_tokens: Option<u64>,
+) -> (Orchestrator, Arc<Store>) {
     let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
     let runner = Orchestrator::new(
         store.clone(),
@@ -311,7 +319,7 @@ async fn setup(
             workspace: work.path().into(),
             budget: Budget {
                 max_steps: Some(50),
-                max_tokens: Some(10000),
+                max_tokens,
                 max_wall_clock_secs: Some(15),
             },
             context: ContextSettings::default(),
@@ -2297,7 +2305,7 @@ async fn native_image_tool_delivers_actual_bytes_without_quality_gate() {
     let db=tempfile::tempdir().unwrap();
     let root=Arc::new(Visual(AtomicUsize::new(0)));
     let quality=Script::new(vec![]);
-    let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let (runner,store)=setup_with_allowance(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone(),None).await;
     let task=runner.prepare("Generate a product concept image".into()).await.unwrap();
     let report=runner.run_prepared(task).await.unwrap();
     assert_eq!(report.status,TaskStatus::Succeeded);
@@ -2310,6 +2318,28 @@ async fn native_image_tool_delivers_actual_bytes_without_quality_gate() {
     assert!(eof);
     assert_eq!(data,PNG);
     assert!(!messages.iter().any(|m|m.content.contains(PNG)));
+}
+
+#[tokio::test]
+async fn finite_allowance_does_not_dispatch_unbounded_image_generation() {
+    struct Visual;
+    #[async_trait]
+    impl LlmClient for Visual {
+        fn supports_image_generation(&self) -> bool { true }
+        async fn generate_image(&self, _: ImageGenerationRequest) -> Result<GeneratedImage,LlmError> {
+            panic!("unbounded image generation was sent")
+        }
+        async fn complete(&self, req: LlmRequest) -> Result<LlmResponse,LlmError> {
+            assert!(req.messages.iter().any(|m| m.content.contains("no enforceable provider token ceiling")));
+            Ok(response(json!({"step":"reply","summary":"图像服务无法在该额度下计量。"})))
+        }
+    }
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let (runner, store) = setup(&work, &db, Arc::new(Visual), Script::new(vec![]), Script::new(vec![]), Script::new(vec![])).await;
+    let task = runner.prepare("Can the image tool run under this allowance?".into()).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
+    assert!(store.chat_messages(task).await.unwrap().iter().any(|m| m.content.contains("无法在该额度下计量")));
 }
 
 #[tokio::test]

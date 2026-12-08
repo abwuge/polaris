@@ -318,13 +318,20 @@ impl RunContext {
         // The transport can be discarded at any time. All prompt state is
         // obtained from the role's durable transcript and control projection.
         let client = binding.client.execution_session().unwrap_or_else(|| binding.client.clone());
+        let output_ceiling = self.output_ceiling(node, &binding.model).await;
+        let context_client = crate::llm::retry::scoped(binding.client.clone(), self.task, node.id);
+        // Remote compact has no output ceiling. With a task allowance, generate
+        // an ordinary text summary through the same reservation mechanism.
+        let context_client = if self.allowance.is_some() {
+            crate::llm::durable::scoped_with_budget(
+                context_client, self.runner.store.clone(), self.task, node.id, self.allowance.clone(), output_ceiling)
+        } else { context_client };
         let mut executor = Executor::new(
-            self.runner.scoped_client(self.task, node, client, self.allowance.clone(), self.output_ceiling(node, &binding.model).await),
+            self.runner.scoped_client(self.task, node, client, self.allowance.clone(), output_ceiling),
             binding.model.clone(), workspace.clone(), goal.clone(),
             node.verification.as_ref().map(|v| v.criteria.clone()).unwrap_or_default(),
         )
-        .with_context(self.runner.config.context.clone(),
-            crate::llm::retry::scoped(binding.client.clone(), self.task, node.id))
+        .with_context(self.runner.config.context.clone(), context_client)
         .with_agent(node.id)
         .with_durable_context(self.runner.store.clone(), self.task, node.id);
         if let Some(selection)=&self.runner.model_selection {
@@ -366,7 +373,7 @@ impl RunContext {
             }
         }
         if is_root {
-            executor.configure_visual_tool(binding.client.clone(), artifact_staging.clone(), !same_assignment);
+            executor.configure_visual_tool(binding.client.clone(), artifact_staging.clone(), !same_assignment, self.allowance.is_some());
         }
         if is_root && !same_assignment {
             executor.append_context(format!("For a requested file or visual deliverable, create the actual files in this turn's private output directory (create it when needed): {}. Use deliver with the files; never send local filesystem links. Existing files in the workspace can also be delivered. PNG, JPEG and WebP render inline; other formats are downloadable.", artifact_staging.display()));

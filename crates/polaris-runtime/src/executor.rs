@@ -689,7 +689,13 @@ impl Executor {
         });
     }
 
-    pub(crate) fn configure_visual_tool(&mut self, client: Arc<dyn LlmClient>, staging: PathBuf, announce: bool) {
+    pub(crate) fn configure_visual_tool(&mut self, client: Arc<dyn LlmClient>, staging: PathBuf, announce: bool, finite_budget: bool) {
+        if finite_budget && client.supports_image_generation() {
+            if announce {
+                self.append_context("Native image generation has no enforceable provider token ceiling for this task's allowance. Use an appropriate local visual tool if it can fulfill the requested deliverable.".into());
+            }
+            return;
+        }
         if client.supports_image_generation() {
             self.visual_tool = Some((client, staging));
             if announce {
@@ -1527,7 +1533,9 @@ impl Executor {
                         }
                     }
                 } else {
-                    Err("当前连接没有原生图像工具".to_owned())
+                    Err(if self.task_tokens_left.is_some() {
+                        "当前任务额度无法预先约束图像生成的 token 用量".to_owned()
+                    } else { "当前连接没有原生图像工具".to_owned() })
                 };
                 let line = StepEvent::tool("generate_image", intent, Some(filename), None, None, None, result.as_ref().err().cloned());
                 Ok((result.unwrap_or_else(|error| format!("Image generation failed: {error}. No new file was delivered.")), line, false))
