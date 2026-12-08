@@ -367,11 +367,10 @@ impl RunContext {
             if let Some(need)=&self.root_need{executor.assignment_need=Some(need.clone());}
             else if followup.is_some() && executor.assignment_need.is_none(){executor.assignment_need=Some(goal.clone());}
         }else{executor.assignment_need=Some(node.instruction.clone());}
-        if node.parent_id.is_some() && !has_saved && self.runner.memory.is_some() {
-            if self.runner.store.ancestor_sources(self.task,node.id,None,usize::MAX,true).await
+        if node.parent_id.is_some() && !has_saved && self.runner.memory.is_some()
+            && self.runner.store.ancestor_sources(self.task,node.id,None,usize::MAX,true).await
                 .is_ok_and(|p|p["available"]==true) {
-                executor.append_context(r#"Your parent already investigated sources. If that can save work on this assignment, request {"step":"conversation","action":"ancestor_sources","intent":"what evidence you need"}; open a chosen result with conversation.read view=observation, or continue directly."#.into());
-            }
+            executor.append_context(r#"Your parent already investigated sources. If that can save work on this assignment, request {"step":"conversation","action":"ancestor_sources","intent":"what evidence you need"}; open a chosen result with conversation.read view=observation, or continue directly."#.into());
         }
         if is_root {
             executor.configure_visual_tool(binding.client.clone(), artifact_staging.clone(), !same_assignment, self.allowance.is_some());
