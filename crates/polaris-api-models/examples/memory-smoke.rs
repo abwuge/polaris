@@ -52,7 +52,7 @@ async fn smoke() -> anyhow::Result<()> {
     let task = create_task(&store, temp.path().to_str().unwrap(), TaskStatus::Succeeded).await?;
     store.memory_evidence(task, "user_statement", "用户明确约定：在这个 Rust 工作区，验收必须运行 cargo test --workspace。此偏好持续适用，后续任务请直接遵守，避免只检查单个 crate。").await?;
     store.memory_enqueue(task).await?;
-    service.process_next_job(None).await?;
+    service.process_next_job(Some((client.clone(), model.clone()))).await?;
     let snapshot = service.snapshot(None, None).await?;
     anyhow::ensure!(
         snapshot.jobs.iter().all(|j| j.status == "completed"),

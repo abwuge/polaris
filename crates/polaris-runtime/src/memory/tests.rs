@@ -1883,9 +1883,17 @@ async fn new_claims_require_primary_evidence_and_user_preferences_require_user_e
         reason: "change the next entry point".into(), source_ids: vec![narration.id], ..Default::default()
     };
     assert!(service.prepare_proposal(project, p.clone()).await.unwrap().is_none());
-    p.source_ids = vec![observation.id];
+    p.source_ids = vec![observation.id.clone()];
     assert!(service.prepare_proposal(project, p.clone()).await.unwrap().is_none());
     p.source_ids = vec![user.id];
+    assert!(service.prepare_proposal(project, p.clone()).await.unwrap().is_some());
+    p.purpose = Some(MemoryPurpose::SourceNavigation);
+    p.source_ids = vec![observation.id];
+    p.content = "Check the observed identifier in verifier.rs".into();
+    p.source_locator = "verifier.rs".into();
+    assert!(service.prepare_proposal(project, p.clone()).await.unwrap().is_none());
+    let located = service.store.memory_evidence(task, "tool_observation", "Found the preflight in verifier.rs").await.unwrap();
+    p.source_ids = vec![located.id];
     assert!(service.prepare_proposal(project, p).await.unwrap().is_some());
 }
 

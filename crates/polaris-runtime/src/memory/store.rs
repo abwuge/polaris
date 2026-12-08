@@ -21,6 +21,7 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_revisions(memory_id TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(memory_id,version))",
             "CREATE TABLE IF NOT EXISTS memory_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, body TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_sources(memory_id TEXT NOT NULL,source_id TEXT NOT NULL,PRIMARY KEY(memory_id,source_id))",
+            "CREATE INDEX IF NOT EXISTS memory_sources_evidence ON memory_sources(source_id,memory_id)",
             "CREATE TABLE IF NOT EXISTS memory_links(parent_id TEXT NOT NULL,child_id TEXT NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(parent_id,child_id,kind))",
             "CREATE TABLE IF NOT EXISTS memory_paths(uri TEXT PRIMARY KEY, memory_id TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_evidence(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL, content_hash TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(task_id,kind,content_hash))",
