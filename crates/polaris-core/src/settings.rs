@@ -35,8 +35,19 @@ pub enum ReasoningEffort {
     Ultra,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ModelLimits {
+    pub context: Option<u32>,
+    pub input: Option<u32>,
+    pub output: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ModelOption {
+    /// Advertised combined context, independent input limit and output capacity, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limits: Option<ModelLimits>,
     pub id: String,
     pub name: String,
     pub capabilities: Option<String>,

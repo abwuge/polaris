@@ -339,7 +339,7 @@ impl models::ModelProvider for ListedModels {
         };
         Ok(entries
             .into_iter()
-            .map(|(id, name)| ModelOption {
+            .map(|(id, name)| ModelOption { limits: None,
                 id: id.into(),
                 name: name.into(),
                 capabilities: None,

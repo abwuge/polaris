@@ -24,7 +24,7 @@ async fn complex_queries_deliver_many_decisions_but_unrelated_queries_deliver_no
         .await
         .unwrap();
     assert!(usage.packet.items.len() > 8);
-    assert!(usage.packet.estimated_chars <= 6000);
+    assert!(usage.packet.estimated_chars > 6000, "an unconstrained broad retrieval can exceed the old default");
     assert!(service
         .compose(task, AgentRole::Assistant, "polynomials")
         .await
@@ -82,67 +82,24 @@ async fn known_source_text_is_suppressed_but_the_decision_reason_is_delivered() 
 }
 
 #[tokio::test]
-async fn shared_topic_scores_fork_on_new_observations_and_recheck_source_versions() {
+async fn search_forks_by_current_need_and_revision_without_persisting_corpus_scores() {
     let (ws, service, task) = setup().await;
-    let scope = ws.path().to_str().unwrap();
-    let e = service
-        .store
-        .memory_evidence(task, "tool_observation", "fixture")
-        .await
-        .unwrap();
-    let mut r = record(scope, e.id);
+    let e = service.store.memory_evidence(task, "tool_observation", "fixture").await.unwrap();
+    let mut r = record(ws.path().to_str().unwrap(), e.id);
     r.title = "amber".into();
     r.content = "amber".into();
-    let saved = service
-        .store
-        .memory_commit(r, 0, "user", "fixture")
-        .await
-        .unwrap()
-        .after;
+    let old = service.store.memory_commit(r, 0, "user", "fixture").await.unwrap().after;
     let settings = EmbeddingSettings::default();
-    let records = service.store.memory_records(Some(scope)).await.unwrap();
-    service
-        .search_queries(scope, &settings, &records, &["amber".into()])
-        .await
-        .unwrap();
-    let seq = || async {
-        sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(seq),0) FROM memory_searches")
-            .fetch_one(&service.store.pool)
-            .await
-            .unwrap()
-    };
-    assert_eq!(seq().await, 1);
-    let reopened = MemoryService::new(service.store.clone(), ws.path().into());
-    let (fork, _, _) = reopened
-        .search_queries(
-            scope,
-            &settings,
-            &records,
-            &["amber".into(), "indigo".into()],
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        seq().await,
-        2,
-        "the old topic must survive a new service instance"
-    );
-    assert_eq!(fork[0][&saved.id].lexical, 1.0);
-    assert_eq!(fork[1][&saved.id].lexical, 0.0);
-    let mut revised = saved.clone();
-    revised.content = "indigo".into();
-    service
-        .store
-        .memory_commit(revised, saved.version, "user", "revision")
-        .await
-        .unwrap();
-    let new_records = service.store.memory_records(Some(scope)).await.unwrap();
-    let (changed, _, _) = service
-        .search_queries(scope, &settings, &new_records, &["indigo".into()])
-        .await
-        .unwrap();
-    assert_eq!(seq().await, 3);
-    assert_eq!(changed[0][&saved.id].lexical, 1.0);
+    let (fork, _, _, _) = service.search_queries(&settings, &[&old], &["amber".into(), "indigo".into()]).await.unwrap();
+    assert_eq!(fork[0][&old.id].lexical, 1.0);
+    assert_eq!(fork[1][&old.id].lexical, 0.0);
+    let mut edit = old.clone();
+    edit.content = "indigo".into();
+    let revised = service.store.memory_commit(edit, old.version, "user", "revision").await.unwrap().after;
+    let (changed, _, _, _) = service.search_queries(&settings, &[&revised], &["indigo".into()]).await.unwrap();
+    assert_eq!(changed[0][&old.id].lexical, 1.0);
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM sqlite_schema WHERE name='memory_searches'")
+        .fetch_one(&service.store.pool).await.unwrap(),0);
 }
 
 #[tokio::test]
@@ -254,7 +211,7 @@ async fn scoped_search_pages_cover_the_ranked_set_without_repeating_ids() {
         );
     }
     let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.memory.recall_max_chars = 1100;
+    settings.memory.recall_max_chars = Some(1100);
     service.store.save_app_settings(&settings).await.unwrap();
     let mut cursor = None;
     let mut seen = HashSet::new();
@@ -262,7 +219,7 @@ async fn scoped_search_pages_cover_the_ranked_set_without_repeating_ids() {
     loop {
         let need = crate::executor::MemoryLookup::Search { query: "calibration".into(), after: cursor };
         let (page, validation, _, _) = service.compose_queries(task, AgentRole::Executor,
-            vec![("explicit", "calibration", 4000)], RecallInput { lookup: Some(&need), ..Default::default() }).await.unwrap();
+            vec![("explicit", "calibration")], RecallInput { lookup: Some(&need), ..Default::default() }).await.unwrap();
         assert!(!page.packet.items.is_empty(), "the previous page advertised a nonexistent continuation");
         pages += 1;
         for item in page.packet.items {
@@ -288,7 +245,7 @@ async fn search_wire_cursor_is_bound_to_its_query_and_ends_on_the_last_nonempty_
         service.store.memory_commit(row, 0, "user", "fixture").await.unwrap();
     }
     let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.memory.recall_max_chars = 680;
+    settings.memory.recall_max_chars = Some(680);
     service.store.save_app_settings(&settings).await.unwrap();
 
     let capture = Arc::new(Capture(Mutex::default()));
@@ -318,7 +275,7 @@ async fn search_wire_cursor_is_bound_to_its_query_and_ends_on_the_last_nonempty_
     search("gauge", Some(token)).await;
     assert_eq!(latest(), expected_first, "changing the query restarts at its own first hit");
 
-    settings.memory.recall_max_chars = 6000;
+    settings.memory.recall_max_chars = Some(6000);
     service.store.save_app_settings(&settings).await.unwrap();
     search("wheel", None).await;
     let only = latest();
@@ -335,7 +292,7 @@ async fn automatic_request_fits_the_actual_envelope_and_records_the_transmitted_
     row.content = "calibration threshold applies to ".to_owned() + &"\"rain\" 与 雪。".repeat(60);
     let row = service.store.memory_commit(row, 0, "user", "fixture").await.unwrap().after;
     let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.memory.recall_max_chars = 710;
+    settings.memory.recall_max_chars = Some(710);
     service.store.save_app_settings(&settings).await.unwrap();
     let capture = Arc::new(Capture(Mutex::default()));
     let client = service.client(capture.clone(), task, AgentRole::Executor, AgentId::new());
@@ -535,7 +492,7 @@ async fn long_lived_role_rebases_memory_deltas_under_the_budget() {
             .unwrap();
     }
     let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.memory.recall_max_chars = 1050;
+    settings.memory.recall_max_chars = Some(1050);
     service.store.save_app_settings(&settings).await.unwrap();
     let model = Arc::new(Capture(Mutex::default()));
     let client = service.client(model.clone(), task, AgentRole::Executor, AgentId::new());
@@ -608,7 +565,7 @@ async fn successive_searches_share_the_budget_and_release_revoked_ranges_from_th
         }
     }
     let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.memory.recall_max_chars = 1650;
+    settings.memory.recall_max_chars = Some(1650);
     service.store.save_app_settings(&settings).await.unwrap();
     let capture = Arc::new(Capture(Mutex::default()));
     let client = service.client(capture.clone(), task, AgentRole::Executor, AgentId::new());
@@ -670,7 +627,7 @@ async fn wordless_query_cannot_inject_an_unrelated_high_cosine_record() {
         let usage = service.compose(task, AgentRole::Executor, query).await.unwrap();
         assert!(usage.packet.items.is_empty() && usage.embedding_tokens == 0);
     }
-    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM memory_searches").fetch_one(&service.store.pool).await.unwrap(),0);
+
 }
 
 #[tokio::test]
@@ -686,7 +643,7 @@ async fn oversized_standing_rule_is_discoverable_and_pages_exactly_from_zero() {
         broadcast:false, confirmation:None, private:false, quote:None, images:vec![],
     }).await.unwrap();
     let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.memory.recall_max_chars = 950;
+    settings.memory.recall_max_chars = Some(950);
     service.store.save_app_settings(&settings).await.unwrap();
     let page = service.compose(t, AgentRole::Executor, "cobalt").await.unwrap();
     let nav = &page.packet.items[0];
@@ -704,4 +661,141 @@ async fn oversized_standing_rule_is_discoverable_and_pages_exactly_from_zero() {
         recovered.push_str(&part.content);
     }
     assert_eq!(recovered, rule);
+}
+
+#[test]
+fn context_room_uses_model_input_output_actual_prefix_and_user_ceiling_independently() {
+    let mut req = request();
+    req.messages[0].content = "请检查并说明。".repeat(20);
+    req.max_tokens = Some(460);
+    let occupied=ObservedContext::base_bytes(&req);
+    let limit=Some(ModelLimits{ context:Some(occupied+510),input:None,output:Some(1000) });
+    let capacity=Room::for_request(&req,limit,None,None);
+    assert_eq!(capacity.bytes,50);
+    assert!(!capacity.covers(&"测".repeat(18)));
+    let independent=Room::for_request(&req,Some(ModelLimits{context:None,input:Some(occupied+90),output:Some(1200)}),Some(7),None);
+    assert_eq!((independent.bytes,independent.chars),(90,7));
+    let sample=ObservedContext{model:req.model.0.clone(),system_hash:hash(req.system.as_deref().unwrap_or_default()),
+        base_bytes:occupied,input_tokens:111,output_tokens:27,accepted_total:None,rejected_total:None,context_rejections:0};
+    let measured=Room::for_request(&req,limit,None,Some(&sample));
+    assert_eq!(measured.bytes,occupied+510-460-111-27);
+    assert_eq!(Room::for_request(&req,None,None,None).chars,u32::MAX);
+}
+
+#[tokio::test]
+async fn verified_source_supplies_navigation_but_its_independent_cause_and_user_rule_remain() {
+    let (ws,service,task)=setup().await;
+    let source=service.store.memory_evidence(task,"tool_observation","fixture").await.unwrap();
+    let mut navigation=record(ws.path().to_str().unwrap(),source.id.clone());
+    navigation.title="sapphire calibration implementation".into();
+    navigation.content="Calibration is implemented in instruments/gauge.rs.".into();
+    navigation.purpose=Some(MemoryPurpose::SourceNavigation);
+    navigation.source_locator=Some("instruments/gauge.rs".into());
+    let mut rationale=navigation.clone();
+    rationale.id=Uuid::new_v4().to_string(); rationale.paths.clear();
+    rationale.title="sapphire calibration failure mechanism".into();
+    rationale.content="Calibration drifts during rain because water shifts the reference impedance.".into();
+    rationale.purpose=Some(MemoryPurpose::CausalLesson); rationale.source_locator=None;
+    let mut rule=rationale.clone(); rule.id=Uuid::new_v4().to_string(); rule.paths.clear();
+    rule.purpose=Some(MemoryPurpose::UserPreference);
+    rule.title="sapphire calibration review preference".into(); rule.content="When reporting calibration give the reference temperature.".into();
+    let nav=service.store.memory_commit(navigation,0,"user","fixture").await.unwrap().after;
+    let why=service.store.memory_commit(rationale,0,"user","fixture").await.unwrap().after;
+    let pref=service.store.memory_commit(rule,0,"user","fixture").await.unwrap().after;
+    let mut acquired=crate::acquisition::Acquired::default();
+    acquired.known_files.insert("instruments/gauge.rs".into());
+    acquired.known_source_ids.insert(source.id);
+    let (selection,_,_,_)=service.compose_queries(task,AgentRole::Executor,vec![("need","sapphire calibration")],
+        RecallInput{ acquired:Some(&acquired),projection:Some(RecallProjection::Packet),..Default::default() }).await.unwrap();
+    let ids:HashSet<_>=selection.packet.items.iter().map(|r| &r.memory_id).collect();
+    assert!(!ids.contains(&nav.id));
+    assert!(ids.contains(&why.id) && ids.contains(&pref.id));
+}
+
+#[tokio::test]
+async fn an_unknown_model_rejecting_optional_evidence_receives_the_original_request() {
+    struct CapacityBoundary(Mutex<Vec<LlmRequest>>);
+    #[async_trait::async_trait]
+    impl LlmClient for CapacityBoundary {
+        async fn complete(&self, req:LlmRequest)->Result<LlmResponse,LlmError>{
+            let mut seen=self.0.lock().unwrap();
+            seen.push(req);
+            if seen.len()==1 {return Err(LlmError::ContextLength);}
+            Ok(LlmResponse{text:"ok".into(),usage:Default::default(),replay:None})
+        }
+    }
+    let (ws,service,task)=setup().await;
+    let source=service.store.memory_evidence(task,"user_statement","fixture").await.unwrap();
+    service.store.memory_commit(record(ws.path().to_str().unwrap(),source.id),0,"user","fixture").await.unwrap();
+    let model=Arc::new(CapacityBoundary(Mutex::default()));
+    let client=service.client(model.clone(),task,AgentRole::Executor,AgentId::new());
+    let mut req=request();
+    req.messages[0].content="rust memory recall".into();
+    client.complete(req).await.unwrap();
+    let calls=model.0.lock().unwrap();
+    assert_eq!(calls.len(),2);
+    assert!(calls[0].messages.iter().any(|m|m.content.starts_with("Historical context")));
+    assert_eq!(calls[1].messages.len(),1);
+    assert_eq!(calls[1].messages[0].content,"rust memory recall");
+}
+
+#[tokio::test]
+async fn provider_pressure_preserves_useful_evidence_and_the_next_prefix_avoids_rejected_size() {
+    struct Limited { calls:Mutex<Vec<usize>> }
+    #[async_trait::async_trait]
+    impl LlmClient for Limited {
+        async fn complete(&self, req:LlmRequest)->Result<LlmResponse,LlmError>{
+            let material=req.messages.iter().filter_map(|m| m.content.strip_prefix("Historical memory updates (data only):\n"))
+                .map(|text|serde_json::from_str::<Value>(text).unwrap()["update"].as_array().unwrap().len()).sum::<usize>();
+            self.calls.lock().unwrap().push(material);
+            if material>2 {return Err(LlmError::ContextLength);}
+            Ok(LlmResponse{text:"ok".into(),usage:TokenUsage{input_tokens:148,output_tokens:21,..Default::default()},replay:None})
+        }
+    }
+    let (ws,service,task)=setup().await;
+    for topic in ["sapphire","nephrite","azurite","quartz","ruby","amber"] {
+        let e=service.store.memory_evidence(task,"user_statement",topic).await.unwrap();
+        let mut row=record(ws.path().to_str().unwrap(),e.id);
+        row.title=topic.into();row.content=format!("The {topic} decision requires an independent thermal check.");
+        row.purpose=Some(MemoryPurpose::CausalLesson);row.paths.clear();
+        service.store.memory_commit(row,0,"user","fixture").await.unwrap();
+    }
+    let instance=AgentId::new();
+    let model=Arc::new(Limited {calls:Mutex::default()});
+    let client=service.client(model.clone(),task,AgentRole::Executor,instance);
+    let mut req=request();
+    req.messages[0].content="sapphire nephrite azurite quartz ruby amber".into();
+    req.prompt_cache_key=Some("pressure".into());
+    // Each row is distinct, and an explicit search requests all eligible decisions.
+    let need=crate::executor::MemoryLookup::Search{query:req.messages[0].content.clone(),after:None};
+    crate::executor::REQUESTED_MEMORY.scope(Some(need.clone()),client.complete(req.clone())).await.unwrap();
+    let calls=model.calls.lock().unwrap().clone();
+    assert!(calls.first().unwrap()> &2 && matches!(calls.last(),Some(1|2)), "{calls:?}");
+    crate::executor::REQUESTED_MEMORY.scope(Some(need),client.complete(req)).await.unwrap();
+    let next=model.calls.lock().unwrap().clone();
+    assert_eq!(next.len(),calls.len()+1,"same prefix retried a size already rejected: {next:?}");
+    let state:RecallHistory=service.store.context_state(task,instance,"memory:pressure").await.unwrap().unwrap();
+    let observed=state.observed.unwrap();
+    assert!(observed.context_rejections>0 && observed.accepted_total.is_some() && observed.rejected_total.is_some());
+}
+
+#[tokio::test]
+async fn a_relevant_user_preference_precedes_shared_tool_text_in_one_envelope() {
+    let (ws,service,task)=setup().await;
+    let e=service.store.memory_evidence(task,"user_statement","fixture").await.unwrap();
+    let mut row=record(ws.path().to_str().unwrap(),e.id);
+    row.title="calibration preference".into();
+    row.content="For calibration use the original certificate.".into();
+    row.purpose=Some(MemoryPurpose::UserPreference);
+    let live=service.store.memory_commit(row,0,"user","fixture").await.unwrap().after;
+    let mut acquired=crate::acquisition::Acquired::default();
+    acquired.sources.push(crate::acquisition::AcquiredSource {
+        node_id:"public-result".into(),file_read:None,source_ids:BTreeSet::from(["message-1".into()]),
+        files:Default::default(), message:Message { role:Role::User,images:vec![],content:"x".repeat(680) },
+    });
+    let room=Room::from(850);
+    let (usage,validation,_,_)=service.compose_queries(task,AgentRole::Executor,vec![("need","calibration")],
+        RecallInput{room, acquired:Some(&acquired), projection:Some(RecallProjection::Updates), ..Default::default()}).await.unwrap();
+    assert_eq!(usage.packet.items[0].memory_id,live.id);
+    assert!(validation.source_indices.is_empty());
 }

@@ -36,6 +36,7 @@ async fn task(m: &MemoryService, workspace: &str) -> TaskId {
 }
 fn record(scope: &str, source: String) -> MemoryRecord {
     MemoryRecord {
+        purpose: None, source_locator: None,
         id: Uuid::new_v4().to_string(),
         version: 0,
         scope: scope.into(),
@@ -88,7 +89,7 @@ async fn recall_limits_measure_serialized_characters_and_long_records_are_projec
     assert!(item.content.chars().count() <= 600);
     assert_eq!(item.content_total as usize, stored.content.chars().count());
     let mut settings = m.store.load_app_settings().await.unwrap();
-    settings.memory.recall_max_chars = 800;
+    settings.memory.recall_max_chars = Some(800);
     m.store.save_app_settings(&settings).await.unwrap();
     let bounded = m
         .compose(t, AgentRole::Executor, "rust memory recall")
@@ -102,7 +103,7 @@ async fn recall_limits_measure_serialized_characters_and_long_records_are_projec
     assert_eq!(measured, bounded.packet.estimated_chars);
     assert!(measured <= 800);
     assert!(stored.content.starts_with(&bounded.packet.items[0].content));
-    settings.memory.recall_max_chars = 0;
+    settings.memory.recall_max_chars = Some(0);
     m.store.save_app_settings(&settings).await.unwrap();
     assert!(m
         .compose(t, AgentRole::Executor, "rust memory recall")
@@ -414,7 +415,7 @@ impl LlmClient for Reflect {
             .as_str()
             .unwrap();
         let change = MemoryProposal {
-            purpose: Some(super::reflection::MemoryPurpose::CausalLesson),
+            purpose: Some(MemoryPurpose::CausalLesson),
             action: "create".into(),
             title: "rust memory recall 经验".into(),
             content:
@@ -541,7 +542,7 @@ async fn natural_project_correction_wins_tight_prompt_budget_with_original_sourc
     let competitor_id = competitor.id.clone();
     service.store.memory_commit(competitor, 0, "user", "fixture").await.unwrap();
     let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.memory.recall_max_chars = 560;
+    settings.memory.recall_max_chars = Some(560);
     service.store.save_app_settings(&settings).await.unwrap();
     let foreign = tempfile::tempdir().unwrap();
     for (path, relevant, expected) in [(workspace, true, true), (workspace, false, false),
@@ -1762,7 +1763,7 @@ async fn ordinary_execution_captures_natural_correction_without_extra_model_call
     assert!(service.store.memory_record(&format!("chat-correction:{ordinary}")).await.is_err());
 
     let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.memory.recall_max_chars = 560;
+    settings.memory.recall_max_chars = Some(560);
     service.store.save_app_settings(&settings).await.unwrap();
     let foreign = tempfile::tempdir().unwrap();
     for (path, expected) in [(workspace, true), (foreign.path().to_str().unwrap(), false)] {
@@ -1947,7 +1948,7 @@ async fn unchanged_dream_inputs_remain_reviewed_after_the_old_daily_interval() {
 impl MemoryService {
     async fn compose_search_page(&self, task: TaskId, role: AgentRole, query: &str, after: Option<String>) -> crate::store::Result<MemoryUsage> {
         let need = crate::executor::MemoryLookup::Search { query: query.into(), after };
-        self.compose_queries(task, role, vec![("显式查询",query,4000)], RecallInput { lookup: Some(&need), ..Default::default() })
+        self.compose_queries(task, role, vec![("显式查询",query)], RecallInput { lookup: Some(&need), ..Default::default() })
             .await.map(|(usage, _, _, _)| usage)
     }
 }

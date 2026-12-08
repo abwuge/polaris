@@ -10,7 +10,7 @@ const settings: AppSettings = {
   context: { enabled: true, trigger_bytes: null, keep_recent_steps: 6 },
   memory: {
     enabled: true, maintenance_paused: false, reflection: roles,
-    recall_max_chars: 6000, reflection_max_tokens: null, reflection_daily_tokens: null,
+    recall_max_chars: null, reflection_max_tokens: null, reflection_daily_tokens: null,
     reflection_timeout_secs: 60,
     embedding: { provider: null, remote: { credential_id: '', endpoint: '', model: '' } },
   },

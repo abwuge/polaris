@@ -26,8 +26,8 @@ pub struct MemorySettings {
     pub enabled: bool,
     pub maintenance_paused: bool,
     pub reflection: RoleSettings,
-    /// Serialized character budget for one recall, including provenance.
-    pub recall_max_chars: u32,
+    /// Optional user ceiling on serialized recall. The model and available input govern by default.
+    pub recall_max_chars: Option<u32>,
     #[serde(deserialize_with = "crate::settings::required_option")]
     pub reflection_max_tokens: Option<u32>,
     #[serde(deserialize_with = "crate::settings::required_option")]
@@ -41,7 +41,7 @@ impl Default for MemorySettings {
             enabled: true,
             maintenance_paused: false,
             reflection: RoleSettings::default(),
-            recall_max_chars: 6000,
+            recall_max_chars: None,
             reflection_max_tokens: None,
             reflection_daily_tokens: None,
             reflection_timeout_secs: 90,
@@ -70,8 +70,23 @@ pub struct MemoryPath {
     pub priority: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryPurpose {
+    UserPreference,
+    DesignDecision,
+    CausalLesson,
+    SourceNavigation,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct MemoryRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub purpose: Option<MemoryPurpose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_locator: Option<String>,
     pub id: String,
     pub version: u32,
     /// global or the canonical workspace path.

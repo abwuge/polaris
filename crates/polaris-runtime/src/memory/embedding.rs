@@ -4,7 +4,7 @@ use polaris_core::{EmbeddingSettings, RemoteEmbeddingSettings};
 use polaris_plugin_sdk::embedding::{EmbeddingBatch, EmbeddingProvider, EmbeddingRequest};
 pub use polaris_plugin_sdk::embedding::{cosine, normalize};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -31,7 +31,7 @@ struct State {
     selection: Option<Selection>,
     status: String,
     dimensions: Option<usize>,
-    query_vectors: VecDeque<(String, Vec<f32>)>,
+    query_vectors: BTreeMap<String, Vec<f32>>,
 }
 
 #[derive(Clone)]
@@ -203,7 +203,10 @@ impl Embeddings {
         selection: &Selection,
         texts: Vec<String>,
     ) -> Result<(Encoded, u32), String> {
-        const MAX_QUERY_VECTORS: usize = 128;
+        // Reuse just the active query batch and the model-specific empty
+        // baseline used by semantic acquisition. Durable knowledge lives in
+        // source references; an unrelated batch releases the previous vectors.
+        let active: BTreeSet<_> = texts.iter().map(|t| hash(t)).chain([hash("")]).collect();
         let mut vectors = vec![Vec::new(); texts.len()];
         let mut missing = Vec::new();
         let mut requests = Vec::new();
@@ -212,12 +215,11 @@ impl Embeddings {
             if state.selection.as_ref().is_none_or(|s| !s.same(selection)) {
                 return Err("embedding provider changed during request".into());
             }
+            state.query_vectors.retain(|id,_| active.contains(id));
             for (index, text) in texts.into_iter().enumerate() {
                 let digest = hash(&text);
-                if let Some(position) = state.query_vectors.iter().position(|(id, _)| id == &digest) {
-                    let hit = state.query_vectors.remove(position).unwrap();
-                    vectors[index] = hit.1.clone();
-                    state.query_vectors.push_back(hit);
+                if let Some(hit) = state.query_vectors.get(&digest) {
+                    vectors[index] = hit.clone();
                 } else {
                     missing.push((index, digest));
                     requests.push(text);
@@ -230,11 +232,10 @@ impl Embeddings {
         if state.selection.as_ref().is_none_or(|s| !s.same(selection)) {
             return Err("embedding provider changed during request".into());
         }
+        state.query_vectors.retain(|id,_| active.contains(id));
         for ((index, digest), vector) in missing.into_iter().zip(encoded) {
             vectors[index] = vector.clone();
-            state.query_vectors.retain(|(id, _)| id != &digest);
-            if state.query_vectors.len() == MAX_QUERY_VECTORS { state.query_vectors.pop_front(); }
-            state.query_vectors.push_back((digest, vector));
+            state.query_vectors.insert(digest, vector);
         }
         Ok((vectors, tokens))
     }

@@ -440,6 +440,9 @@ impl ChatGptAuth {
         #[derive(Deserialize)]
         struct Entry {
             slug: String,
+            context_window: Option<u32>,
+            max_output_tokens: Option<u32>,
+            effective_context_window_percent: Option<u32>,
             display_name: String,
             visibility: String,
             supported_reasoning_levels: Option<Vec<Level>>,
@@ -459,6 +462,11 @@ impl ChatGptAuth {
             .into_iter()
             .filter(|m| m.visibility == "list")
             .map(|m| ModelOption {
+                limits: m.context_window.map(|total| polaris_core::ModelLimits {
+                    context: Some((u64::from(total) * u64::from(m.effective_context_window_percent.unwrap_or(100).min(100)) / 100) as u32),
+                    input: None,
+                    output: m.max_output_tokens,
+                }),
                 id: m.slug,
                 name: m.display_name,
                 capabilities: None,

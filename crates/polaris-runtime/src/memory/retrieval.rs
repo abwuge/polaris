@@ -1,258 +1,158 @@
-//! Reusable search work is a query/record-version pair. Role decisions, feedback,
-//! text, prompt history and permission grants never enter the shared cache.
+//! Candidate discovery is transient. Reusable evidence is keyed by immutable
+//! source identity in acquisition, not by an entire scored corpus per query.
 use super::{lexical_score, query_words, MemoryService};
 use crate::store::Result;
-use crate::util::hash;
-use polaris_core::{EmbeddingSettings, MemoryRecord};
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use polaris_core::{EmbeddingSettings, MemoryPurpose, MemoryRecord};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-const PASSAGE_CHARS: usize = 600;
-// Resource limits apply only to the reusable index. A larger query can still
-// search and deliver results normally.
-const CACHE_QUERIES: i64 = 64;
-const MAX_CACHE_BYTES: usize = 256 * 1024;
-const SEARCH_FORMAT: u32 = 3;
-
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default)]
 pub(super) struct Match {
     pub lexical: f32,
     pub semantic: f32,
     pub start: usize,
     pub end: usize,
-    matched: Vec<u16>,
+    pub matched: Vec<usize>,
     pub entrance: f32,
-    version: u32,
     indexed: bool,
 }
 
 type Scores = HashMap<String, Match>;
-impl crate::Store {
-    async fn cached_search(&self, key: &str) -> Result<Scores> {
-        let body: Option<String> =
-            sqlx::query_scalar("SELECT result FROM memory_searches WHERE key=?")
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(body
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default())
-    }
-
-    async fn save_search(&self, key: &str, scores: &Scores) -> Result<()> {
-        let encoded = serde_json::to_string(scores)?;
-        if encoded.len() > MAX_CACHE_BYTES {
-            return Ok(());
-        }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("INSERT OR REPLACE INTO memory_searches(key,result) VALUES(?,?)")
-            .bind(key)
-            .bind(encoded)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "DELETE FROM memory_searches WHERE seq <=
-            (SELECT seq FROM memory_searches ORDER BY seq DESC LIMIT 1 OFFSET ?)",
-        )
-        .bind(CACHE_QUERIES)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-}
+pub(super) type Vectors = HashMap<String, Vec<f32>>;
 
 fn search_text(record: &MemoryRecord, words: &[String]) -> Match {
     let title = lexical_score(words, &record.title.to_lowercase());
-    let entrance = record
-        .paths
-        .iter()
-        .filter(|p| {
-            !p.disclosure.is_empty() && lexical_score(words, &p.disclosure.to_lowercase()) > 0.2
-        })
-        .map(|p| p.priority.clamp(0, 100) as f32 / 100.0)
-        .fold(0.0, f32::max);
-    let mut best = Match {
-        version: record.version,
-        entrance,
-        ..Default::default()
-    };
-    if record.content.chars().take(PASSAGE_CHARS + 1).count() <= PASSAGE_CHARS {
-        best.lexical = title.max(lexical_score(words, &record.content.to_lowercase()));
-        best.end = record.content.chars().count();
-        return best;
-    }
+    let entrance = record.paths.iter().filter(|p| !p.disclosure.is_empty() &&
+        lexical_score(words, &p.disclosure.to_lowercase()) > 0.2)
+        .map(|p| p.priority.clamp(0, 100) as f32 / 100.0).fold(0.0, f32::max);
+    let mut best = Match { entrance, ..Default::default() };
+    // A reviewed decision/lesson is one knowledge unit with its qualifications.
+    // For imported material choose an actual paragraph or sentence.
+    let intact = matches!(record.purpose, Some(MemoryPurpose::UserPreference |
+        MemoryPurpose::DesignDecision | MemoryPurpose::CausalLesson));
     let mut offset = 0;
-    let mut start = 0;
-    let mut chars = 0;
-    // Keep adjacent lines of one causal episode together. For a single long
-    // paragraph the hard limit guarantees bounded lexical exposure and payload.
-    for (i, c) in record.content.char_indices() {
-        chars += 1;
-        let end = i + c.len_utf8();
-        if chars < PASSAGE_CHARS
-            && end != record.content.len()
-            && !(chars >= PASSAGE_CHARS / 2 && matches!(c, '\n' | '。' | '!' | '?' | '.'))
-        {
-            continue;
+    let mut prior = None;
+    let mut cuts = Vec::new();
+    if !intact {
+        for (i, c) in record.content.char_indices() {
+            if let Some(p) = prior {
+                let script_boundary = char::is_alphanumeric(p) && c.is_alphanumeric()
+                    && char::is_ascii(&p) != c.is_ascii();
+                let sentence_end = matches!(p,'\n'|'。'|'！'|'？'|'!'|'?') ||
+                    (p == '.' && !c.is_alphanumeric()) || (p == '.' && !c.is_ascii());
+                if script_boundary || sentence_end { cuts.push(i); }
+            }
+            prior=Some(c);
         }
-        let score = lexical_score(words, &record.content[offset..end].to_lowercase());
-        if best.end == 0 || score > best.lexical {
-            best.lexical = score;
-            best.start = start;
-            best.end = start + chars;
-        }
-        start += chars;
-        offset = end;
-        chars = 0;
     }
-    best.lexical = best.lexical.max(title);
+    cuts.push(record.content.len());
+    let mut byte_start = 0;
+    for stop in cuts {
+        let part=&record.content[byte_start..stop];
+        let end=offset + part.chars().count();
+        let score=lexical_score(words,&part.to_lowercase());
+        if best.end == 0 || score>best.lexical { best.start=offset;best.end=end;best.lexical=score; }
+        offset=end;byte_start=stop;
+    }
+    best.lexical = title.max(best.lexical);
+    let evidence = format!("{} {}",record.title,passage(&record.content,best.start,best.end)).to_lowercase();
+    best.matched = words.iter().enumerate().filter(|(_,w)| evidence.contains(w.as_str())).map(|(i,_)| i).collect();
     best
 }
 
 impl MemoryService {
-    /// Each shared query contributes an independently reusable prefix. New role
-    /// observations add another query and only changed record versions are scored.
+    /// Score eligible source records for unmet needs. Vector reads are keyed to
+    /// this candidate set; a failed plugin yields lexical discovery immediately.
     pub(super) async fn search_queries(
-        &self,
-        project: &str,
-        settings: &EmbeddingSettings,
-        records: &[MemoryRecord],
-        texts: &[String],
-    ) -> Result<(Vec<Scores>, u32, bool)> {
-        if texts.is_empty() {
-            return Ok((Vec::new(), 0, true));
-        }
-        let space = self.embeddings.key(settings);
-        let available = self.embeddings.available(settings);
-        let indexed: HashSet<String> = if available {
-            sqlx::query_scalar("SELECT DISTINCT v.memory_id FROM memory_vectors v JOIN memory_records r ON r.id=v.memory_id WHERE v.model_key=? AND r.scope IN (?, 'global') AND r.status IN ('active','tentative','conflict')")
-                .bind(&space).bind(project).fetch_all(&self.store.pool).await?.into_iter().collect()
-        } else {
-            HashSet::new()
-        };
-        let mut results = Vec::new();
-        let mut keys = Vec::new();
-        let mut missing = Vec::new();
-        let mut queries_to_embed = Vec::new();
-        let mut need_vectors = HashSet::new();
-        for (index, text) in texts.iter().enumerate() {
-            let key = hash(&serde_json::to_string(&(
-                SEARCH_FORMAT,
-                project,
-                &space,
-                text,
-            ))?);
-            let scores = self.store.cached_search(&key).await?;
-            let changed: Vec<_> = records
-                .iter()
-                .filter(|r| {
-                    matches!(r.status.as_str(), "active" | "tentative" | "conflict")
-                        && !scores.get(&r.id).is_some_and(|s| {
-                            s.version == r.version && s.indexed == indexed.contains(&r.id)
-                        })
-                })
-                .collect();
-            let needed: Vec<_> = changed
-                .iter()
-                .filter(|r| indexed.contains(&r.id))
-                .map(|r| r.id.as_str())
-                .collect();
-            if !needed.is_empty() {
-                queries_to_embed.push(index);
-            }
-            need_vectors.extend(needed);
-            keys.push(key);
-            results.push(scores);
-            missing.push(changed);
-        }
-        let mut tokens = 0;
-        let mut query_vectors = HashMap::new();
-        let mut vectors: HashMap<String, Vec<Vec<f32>>> = HashMap::new();
-        if !queries_to_embed.is_empty() {
-            let inputs = queries_to_embed.iter().map(|i| texts[*i].clone()).collect();
-            if let Ok(Ok((encoded, billed))) = tokio::time::timeout(
-                std::time::Duration::from_millis(350),
-                self.embeddings.embed_billed(settings, inputs, true),
-            )
-            .await
-            {
-                tokens = billed;
-                if space == self.embeddings.key(settings) {
-                    query_vectors.extend(queries_to_embed.into_iter().zip(encoded));
-                    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as("SELECT memory_id, vector FROM memory_vectors WHERE model_key=? AND memory_id IN (SELECT value FROM json_each(?))")
-                        .bind(&space).bind(serde_json::to_string(&need_vectors)?).fetch_all(&self.store.pool).await?;
-                    for (id, bytes) in rows {
-                        vectors.entry(id).or_default().push(
-                            bytes
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .map(|b| f32::from_le_bytes(*b))
-                                .collect(),
-                        );
-                    }
-                }
-            }
-        }
-        let current: HashSet<&str> = records
-            .iter()
-            .filter(|r| matches!(r.status.as_str(), "active" | "tentative" | "conflict"))
-            .map(|r| r.id.as_str())
-            .collect();
+        &self, settings: &EmbeddingSettings, records: &[&MemoryRecord], texts: &[String],
+    ) -> Result<(Vec<Scores>, u32, bool, Vectors)> {
+        let mut docs = Vectors::new();
+        let mut billed = 0;
+        let mut encoded = Vec::new();
         let mut complete = true;
-        for (i, changed) in missing.into_iter().enumerate() {
-            if changed.is_empty() && results[i].len() == current.len() {
-                continue;
-            }
-            let scores = &mut results[i];
-            scores.retain(|id, _| current.contains(id.as_str()));
-            let words = query_words(&texts[i]);
-            for record in changed {
-                let mut found = search_text(record, &words);
-                let evidence = format!(
-                    "{} {}",
-                    record.title,
-                    passage(&record.content, found.start, found.end)
-                )
-                .to_lowercase();
-                found.matched = words
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, w)| evidence.contains(w.as_str()))
-                    .map(|(i, _)| i as u16)
-                    .collect();
-                if let Some((q, chunks)) = query_vectors.get(&i).zip(vectors.get(&record.id)) {
-                    // One pair of votes per record. More chunks cannot win a
-                    // best-of-N lottery for the vector-only part of the ranking.
-                    let (sum, n) = chunks
-                        .iter()
-                        .filter_map(|v| super::cosine(q, v))
-                        .fold((0.0, 0usize), |(s, n), v| (s + v, n + 1));
-                    if n > 0 {
-                        found.semantic = sum / n as f32;
-                        found.indexed = true;
+        if !texts.is_empty() && !records.is_empty() && self.embeddings.available(settings) {
+            let space = self.embeddings.key(settings);
+            let ids = serde_json::to_string(&records.iter().map(|r| &r.id).collect::<Vec<_>>())?;
+            let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+                "SELECT memory_id,vector FROM memory_vectors WHERE model_key=? AND memory_id IN (SELECT value FROM json_each(?))")
+                .bind(&space).bind(ids).fetch_all(&self.store.pool).await?;
+            if !rows.is_empty() {
+                match tokio::time::timeout(std::time::Duration::from_millis(350),
+                    self.embeddings.embed_billed(settings, texts.to_vec(), true)).await {
+                    Ok(Ok((queries, tokens))) if self.embeddings.key(settings) == space => {
+                        encoded = queries;
+                        billed = tokens;
+                        for (id, bytes) in rows {
+                            let data = docs.entry(id).or_insert_with(|| vec![0.; bytes.len()/4]);
+                            if data.len() * 4 == bytes.len() {
+                                for (target, value) in data.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                                    *target += f32::from_le_bytes(*value);
+                                }
+                            }
+                        }
                     }
+                    _ => complete = false,
                 }
-                scores.insert(record.id.clone(), found);
-            }
-            if scores
-                .iter()
-                .any(|(id, found)| indexed.contains(id) && !found.indexed)
-            {
-                // Use lexical results now and retry the unavailable vector work
-                // on the next request, including an unchanged role input.
-                complete = false;
-                continue;
-            }
-            if let Err(error) = self.store.save_search(&keys[i], scores).await {
-                tracing::warn!(%error, "could not persist reusable memory search");
             }
         }
-        Ok((results, tokens, complete))
+        let mut results = Vec::with_capacity(texts.len());
+        for (i, query) in texts.iter().enumerate() {
+            let words = query_words(query);
+            let mut found = HashMap::new();
+            for r in records {
+                let mut m = search_text(r, &words);
+                if let Some(value) = encoded.get(i).zip(docs.get(&r.id)).and_then(|(q,v)| super::cosine(q,v)) {
+                    m.semantic = value; m.indexed = true;
+                }
+                found.insert(r.id.clone(), m);
+            }
+            results.push(found);
+        }
+        Ok((results, billed, complete, docs))
     }
 }
 
+pub(super) fn covered_source(record: &MemoryRecord, files: &BTreeSet<String>, sources: &BTreeSet<String>) -> bool {
+    if record.purpose != Some(MemoryPurpose::SourceNavigation) { return false; }
+    let same_source = !record.source_ids.is_empty() && record.source_ids.iter().all(|s| sources.contains(s));
+    same_source || record.source_locator.as_ref().is_some_and(|locator| {
+        let path = locator.split_once('#').map_or(locator.as_str(), |(path, _)| path);
+        files.contains(path.strip_prefix("./").unwrap_or(path))
+    })
+}
+
+/// Semantic duplicate suppression requires shared provenance and purpose. A
+/// different number/condition or a different cause in one source is retained.
+pub(super) fn same_claim(a: &MemoryRecord, b: &MemoryRecord, vectors: &Vectors) -> bool {
+    if a.purpose != b.purpose || a.status != b.status || a.valid_from != b.valid_from ||
+        a.valid_until != b.valid_until || !a.source_ids.iter().any(|s| b.source_ids.contains(s)) { return false; }
+    let words = |s: &str| -> BTreeSet<String> { query_words(s).into_iter().collect() };
+    let aw = words(&a.content);
+    let bw = words(&b.content);
+    if aw.is_empty() || bw.is_empty() { return false; }
+    let qualifiers = |s: &str| -> Vec<String> {
+        let text=s.to_lowercase();
+        let mut keys:Vec<_> = text.split(|c:char| !c.is_alphanumeric()).filter(|w| w.chars().any(char::is_numeric))
+            .map(str::to_owned).collect();
+        for q in ["not", "never", "unless", "except", "without", "only", "不能", "不应", "仅", "除非", "禁止"] {
+            if text.contains(q) { keys.push(q.to_owned()); }
+        }
+        keys.sort(); keys.dedup(); keys
+    };
+    if qualifiers(&a.content) != qualifiers(&b.content) {return false;}
+    let overlap=aw.intersection(&bw).count() as f32 / aw.union(&bw).count() as f32;
+    let semantic=vectors.get(&a.id).zip(vectors.get(&b.id)).and_then(|(x,y)|super::cosine(x,y));
+    overlap >= 0.9 || (overlap >= 0.35 && semantic.is_some_and(|v| v >= 0.97))
+}
+
+/// Stop a preview at a lexical boundary. Exact reads may address any Unicode
+/// offset, including in a long path or identifier.
+pub(super) fn preview_end(chars: &[char], room: usize) -> usize {
+    if room >= chars.len() { return chars.len(); }
+    (1..=room).rev().find(|&end| {
+        let (c, next)=(chars[end-1],chars[end]);
+        !c.is_ascii_alphanumeric() || !next.is_ascii_alphanumeric()
+    }).unwrap_or(0)
+}
 pub(super) fn passage(text: &str, start: usize, end: usize) -> String {
     text.chars()
         .skip(start)
@@ -290,7 +190,7 @@ pub(super) fn calibrate(
         .filter(|(id, _)| eligible.contains(id.as_str()))
     {
         for &i in &found.matched {
-            df[usize::from(i)] += 1;
+            df[i] += 1;
         }
         if found.indexed {
             cosines.push(found.semantic);
@@ -312,7 +212,7 @@ pub(super) fn calibrate(
             .matched
             .iter()
             .map(|&i| {
-                ((population + 1.0) / (df[usize::from(i)] as f32 + 0.5))
+                ((population + 1.0) / (df[i] as f32 + 0.5))
                     .ln()
                     .max(0.0)
             })
@@ -322,7 +222,7 @@ pub(super) fn calibrate(
             && found
                 .matched
                 .iter()
-                .any(|i| words[usize::from(*i)].chars().count() >= 3);
+                .any(|i| words[*i].chars().count() >= 3);
         // A lone incidental word in a long request is common. A complete
         // short query or several terms identifying a small part of this corpus
         // can justify unsolicited memory. Explicit search can be broader.

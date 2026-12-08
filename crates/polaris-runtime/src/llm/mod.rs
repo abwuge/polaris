@@ -1,5 +1,6 @@
 //! Runtime request orchestration and shared model contracts.
 pub mod models;
+pub(crate) mod capacity;
 pub(crate) mod retry;
 pub(crate) mod durable;
 pub use polaris_plugin_sdk::llm::*;
@@ -20,6 +21,10 @@ impl PromptHistory {
 
     pub(crate) fn added_chars(&self) -> usize {
         self.entries.iter().map(|(_, message)| message.content.chars().count()).sum()
+    }
+
+    pub(crate) fn added_bytes(&self) -> usize {
+        self.entries.iter().map(|(_, message)| message.content.len()).sum()
     }
 
     pub(crate) fn same_input(&self, request: &LlmRequest) -> bool {

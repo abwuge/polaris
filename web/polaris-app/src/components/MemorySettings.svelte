@@ -142,10 +142,12 @@
   </summary>
   <div class="disclosure-body">
     <div class="field-grid">
-      <div class="field">
-        <label class="field-label" for="mem-chars">单次召回字符预算</label>
-        <input id="mem-chars" type="number" min="0" required bind:value={config.recall_max_chars} />
-      </div>
+      <OptionalNumber
+        label="召回字符上限"
+        min={0}
+        bind:value={config.recall_max_chars}
+        placeholder="按当前模型和可用上下文"
+      />
       <OptionalNumber
         label="单次输出 token 上限"
         bind:value={config.reflection_max_tokens}

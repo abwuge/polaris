@@ -97,6 +97,7 @@ async fn main() -> anyhow::Result<()> {
         .memory_evidence(task, "tool_observation", "cargo test: all tests passed")
         .await?;
     let record = MemoryRecord {
+        purpose: Some(polaris_core::MemoryPurpose::CausalLesson), source_locator: None,
         id: uuid::Uuid::new_v4().to_string(), version: 0,
         scope: home.to_string_lossy().into_owned(),
         title: "Rust 验收经验".into(), content: "情境：Rust 项目验收。做法：运行 cargo test。结果：实际测试通过。限制：只通过编译不能代替测试。".into(),

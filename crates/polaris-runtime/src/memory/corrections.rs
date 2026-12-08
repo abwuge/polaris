@@ -211,6 +211,7 @@ impl Store {
             .execute(&mut **tx)
             .await?;
         let record = MemoryRecord {
+            purpose: Some(polaris_core::MemoryPurpose::UserPreference), source_locator: None,
             id: record_id,
             version: 0,
             scope: project,

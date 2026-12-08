@@ -404,7 +404,7 @@ mod tests {
         }
 
         async fn models(&self, _: &ProviderProfile) -> Result<Vec<ModelOption>> {
-            Ok(vec![ModelOption {
+            Ok(vec![ModelOption { limits: None,
                 id: "gpt-6-luna".into(),
                 name: "Worker".into(),
                 capabilities: None,
@@ -453,7 +453,7 @@ mod tests {
             async fn client(&self, _: &ProviderProfile) -> Result<Arc<dyn LlmClient>> { Ok(Arc::new(Planner)) }
             async fn models(&self, profile: &ProviderProfile) -> Result<Vec<ModelOption>> {
                 self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![ModelOption { id: profile.default_model.clone(), name: "Model".into(),
+                Ok(vec![ModelOption { limits: None, id: profile.default_model.clone(), name: "Model".into(),
                     capabilities: None, cost_hint: None, reasoning_efforts: None }])
             }
         }

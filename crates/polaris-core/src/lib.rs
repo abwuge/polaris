@@ -16,7 +16,7 @@ pub use decision::{Decision, DecisionId, DeviationLevel, InterventionLevel};
 pub use event::{AgentRole, Event, EventKind, EventSeq, RecordedUsage, RoleStatus, ToolCall};
 pub use goal::{Verification, Goal, GoalId};
 pub use settings::{
-    AppSettings, ContextSettings, ModelOption, ProviderAccount, ProviderProfile, ReasoningEffort, RoleSettings,
+    AppSettings, ContextSettings, ModelLimits, ModelOption, ProviderAccount, ProviderProfile, ReasoningEffort, RoleSettings,
 };
 pub use task::{TaskId, TaskState, TaskStatus};
 

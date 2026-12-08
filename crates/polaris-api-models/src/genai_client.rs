@@ -520,7 +520,14 @@ impl polaris_plugin_sdk::llm::models::ModelProvider for ApiProvider {
             {
                 continue;
             }
+            let tokens = |key: &str| item.get(key)?.as_u64()?.try_into().ok().filter(|n: &u32| *n > 0);
+            let limits = polaris_core::ModelLimits {
+                context: tokens("context_length").or_else(|| tokens("context_window")),
+                input: tokens("inputTokenLimit").or_else(|| tokens("max_input_tokens")),
+                output: tokens("outputTokenLimit").or_else(|| tokens("max_output_tokens")),
+            };
             result.push(polaris_core::ModelOption {
+                limits: (limits != polaris_core::ModelLimits::default()).then_some(limits),
                 id: id.into(),
                 name: item["display_name"]
                     .as_str()

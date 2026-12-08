@@ -151,6 +151,44 @@ impl Models {
         Ok(models)
     }
 
+    /// Capacity belongs to a model on a particular connection. Reuse an
+    /// already-discovered inventory; never infer limits from its display name.
+    pub(crate) async fn limits_for(
+        &self, task: polaris_core::TaskId, role: polaris_core::AgentRole, model: &str,
+    ) -> Option<polaris_core::ModelLimits> {
+        if self.providers.read().unwrap().is_empty() { return None; }
+        let profile = if let Some(plan) = self.store.task_model_plan(task).await.ok().flatten() {
+            plan.role(role).profile_id.clone()
+        } else {
+            let app = self.store.load_app_settings().await.ok()?;
+            let binding = match role {
+                polaris_core::AgentRole::Executor => Some(&app.executor),
+                polaris_core::AgentRole::TechDirector => Some(&app.tech_director),
+                polaris_core::AgentRole::QualityGate => Some(&app.quality_gate),
+                polaris_core::AgentRole::Assistant => None,
+            };
+            match binding.filter(|binding| !binding.profile_id.is_empty()) {
+                Some(binding) => binding.profile_id.clone(),
+                None => self.primary(&app).await.ok()?.id,
+            }
+        };
+        self.limits_for_profile(&profile, model).await
+    }
+
+    pub(crate) async fn limits_for_profile(&self, profile: &str, model: &str) -> Option<polaris_core::ModelLimits> {
+        let find = |inventory: &[(ProviderProfile, Vec<ModelOption>)]| {
+            inventory.iter().find(|(p, _)| p.id == profile)?.1.iter()
+                .find(|option| option.id == model)?.limits
+        };
+        {
+            let inventory = self.inventory.lock().await;
+            if let Some(inventory) = inventory.as_ref().filter(|i| i.generation == self.inventory_generation.load(Ordering::Acquire)) {
+                return find(&inventory.models);
+            }
+        }
+        find(&self.discover().await.ok()?)
+    }
+
     pub(crate) async fn delegation_models(&self) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {
         let mut models = self.discover().await?;
         models.retain(|(_, options)| !options.is_empty());
