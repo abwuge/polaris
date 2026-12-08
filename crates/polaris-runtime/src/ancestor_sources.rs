@@ -61,26 +61,51 @@ impl Store {
         let mut entries = Vec::new();
         let mut used = page.to_string().len();
         let mut last = None;
-        while let Some(row) = rows.try_next().await? {
-            let kind: String = row.get("kind");
-            if kind == "message"
-                && crate::util::hash(row.get::<&str, _>("content")) != row.get::<&str, _>("digest")
-            {
-                continue;
-            }
-            if availability_only {
-                return Ok(json!({"available":true}));
-            }
-            let mut item = json!({"investigated":row.get::<String,_>("topic"), "task_id":row.get::<String,_>("task_id"),
-                "cursor":{"seq":row.get::<i64,_>("seq"), "offset":row.get::<Option<i64>,_>("start").unwrap_or(0)}});
-            if kind == "file" {
-                item["historical_file"] = json!(row.get::<String, _>("path"));
-            }
-            let cursor = BranchCursor {
-                node: row.get("node"),
-                source: row.get("idx"),
+        let mut pending = None;
+        loop {
+            // Look ahead to the next *visible* source. A terminal record uses
+            // the existing null marker; revoked or stale records are skipped.
+            let next = loop {
+                let Some(row) = rows.try_next().await? else {
+                    break None;
+                };
+                let kind: String = row.get("kind");
+                if kind == "message"
+                    && crate::util::hash(row.get::<&str, _>("content"))
+                        != row.get::<&str, _>("digest")
+                {
+                    continue;
+                }
+                if availability_only {
+                    return Ok(json!({"available":true}));
+                }
+                let topic = self.redact(row.get("topic")).await;
+                let mut item = json!({"investigated":topic,"task_id":row.get::<String,_>("task_id"),
+                    "cursor":{"seq":row.get::<i64,_>("seq"), "offset":row.get::<Option<i64>,_>("start").unwrap_or(0)}});
+                if kind == "file" {
+                    item["historical_file"] = json!(self.redact(row.get("path")).await);
+                }
+                break Some((
+                    item,
+                    BranchCursor {
+                        node: row.get("node"),
+                        source: row.get("idx"),
+                    },
+                ));
             };
-            let cursor_len = serde_json::to_string(&cursor)?.len();
+            let follows = next.is_some();
+            let Some((mut item, cursor)) = std::mem::replace(&mut pending, next) else {
+                if follows {
+                    continue;
+                } else {
+                    break;
+                }
+            };
+            let cursor_len = if follows {
+                serde_json::to_string(&cursor)?.len()
+            } else {
+                "null".len()
+            };
             let fits = |val: &Value| {
                 used.saturating_add(
                     val.to_string().len() + usize::from(!entries.is_empty()) + cursor_len
@@ -102,6 +127,9 @@ impl Store {
             used += item.to_string().len() + usize::from(!entries.is_empty());
             entries.push(item);
             last = Some(cursor);
+            if !follows {
+                break;
+            }
         }
         page["sources"] = json!(entries);
         Ok(page)
@@ -228,5 +256,50 @@ mod tests {
         let remaining = access.execute(&lookup(None)).await.unwrap();
         assert_eq!(remaining["sources"].as_array().unwrap().len(), 1);
         assert_eq!(remaining["sources"][0]["cursor"]["seq"], ids[2].1);
+        // A sole final row exactly fits including escaped strings; its topic
+        // and historical pathname must use today's credential redaction.
+        let key = "sk-testonlynotarealcredential";
+        let topic = format!(
+            "定位 {q}引号{q} 和换行{newline}{key}",
+            q = char::from(34),
+            newline = char::from(10)
+        );
+        let path = format!("目录/{key}/quoted\\\".txt");
+        let anchor = sqlx::query_scalar::<_, String>(
+            "SELECT anchor FROM acquisitions WHERE json_extract(sources,'$[0].id')=?",
+        )
+        .bind(ids[2].0.to_string())
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        let refs = json!([{"source":"file","path":path,"digest":crate::util::hash("selected historical file")}]);
+        sqlx::query("UPDATE acquisitions SET topic=?,sources=? WHERE anchor=?")
+            .bind(&topic)
+            .bind(refs.to_string())
+            .bind(&anchor)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let one = access.execute(&lookup(None)).await.unwrap();
+        assert_eq!(
+            one["sources"][0]["investigated"],
+            store.redact(&topic).await
+        );
+        assert_eq!(
+            one["sources"][0]["historical_file"],
+            store.redact(&path).await
+        );
+        assert!(!one.to_string().contains(key));
+        assert!(one["next"].is_null());
+        let exact = access
+            .execute_with_room(&lookup(None), one.to_string().len())
+            .await
+            .unwrap();
+        assert_eq!(exact, one);
+        let smaller = access
+            .execute_with_room(&lookup(None), one.to_string().len() - 1)
+            .await
+            .unwrap();
+        assert!(smaller["sources"][0].get("investigated").is_none());
     }
 }
