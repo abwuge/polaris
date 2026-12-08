@@ -76,6 +76,7 @@ pub(super) async fn nodes(
     task: TaskId,
     settings: &EmbeddingSettings,
     ids: Option<&[String]>,
+    need: &str,
 ) -> Result<Vec<Node>> {
     let key = service.embeddings.key(settings);
     let (labels, vector, joins) = if ids.is_some() {
@@ -92,9 +93,9 @@ pub(super) async fn nodes(
              WHERE r.topic!='' AND coalesce(consent.enabled,1)=1 AND owner.workspace=(SELECT workspace FROM tasks WHERE id=?2)","v.vector","LEFT JOIN acquisition_vectors v ON v.topic=l.topic AND v.space=?1")
     };
     let sql=format!("WITH labels(id,topic) AS ({labels})
-        SELECT n.id,l.topic,n.sources,{vector} AS vector,
+        SELECT n.id,n.task_id AS owner, g.text=?4 AS same_original_question,l.topic,n.sources,{vector} AS vector,
         (n.anchor IS NULL OR json_array_length(m.body,'$.recipients')=0) AS public
-        FROM acquisitions n JOIN labels l ON l.id=n.id {joins} JOIN tasks t ON n.task_id=t.id LEFT JOIN memory_tasks mt ON mt.task_id=t.id
+        FROM acquisitions n JOIN labels l ON l.id=n.id {joins} JOIN tasks t ON n.task_id=t.id JOIN goals g ON g.id=t.goal_id LEFT JOIN memory_tasks mt ON mt.task_id=t.id
         LEFT JOIN chat_messages m ON m.id=n.anchor WHERE t.workspace=(SELECT workspace FROM tasks WHERE id=?2)
         AND coalesce(mt.enabled,1)=1 AND (n.anchor IS NULL OR
              (m.task_id=t.id AND coalesce(json_extract(m.body,'$.private'),0)=0 AND json_extract(m.body,'$.reply_to') IS NULL
@@ -106,13 +107,20 @@ pub(super) async fn nodes(
             return Ok(vec![]);
         }
         query = query.bind(serde_json::to_string(ids)?);
+    } else {
+        query = query.bind(Option::<String>::None);
     }
-    let rows = query.fetch_all(&service.store.pool).await?;
+    let rows = query
+        .bind(need.trim())
+        .fetch_all(&service.store.pool)
+        .await?;
     rows.into_iter()
         .map(|r| {
             let bytes = r.get::<Option<Vec<u8>>, _>("vector").unwrap_or_default();
             Ok(Node {
                 id: r.get("id"),
+                owner: r.get("owner"),
+                same_original_question: r.get("same_original_question"),
                 topic: r.get("topic"),
                 sources: serde_json::from_str(&r.get::<String, _>("sources"))?,
                 public: r.get("public"),

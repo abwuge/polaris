@@ -42,12 +42,14 @@ enum Source {
     },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Frame {
     pub workspace: PathBuf,
     pub need: String,
+    pub background_need: Option<String>,
     pub task_tokens_left: Option<u64>,
     pub seen: BTreeSet<String>,
+    pub follows_delivery: bool,
     pub files: Vec<FileRead>,
     pub accepted_files: std::sync::Arc<std::sync::Mutex<Vec<FileRead>>>,
     pub nominated: Vec<uuid::Uuid>,
@@ -77,6 +79,8 @@ pub(crate) struct AcquiredSource {
 
 struct Node {
     id: String,
+    owner: String,
+    same_original_question: bool,
     topic: String,
     sources: Vec<Source>,
     vector: Vec<f32>,
@@ -293,6 +297,7 @@ pub(crate) async fn remember_tool(
 struct ActiveDemand {
     need: String,
     requested_history: bool,
+    background: Option<String>,
     epoch: i64,
     space: String,
     nodes: Vec<String>,
@@ -358,6 +363,12 @@ pub(crate) async fn prepare(
     if need.trim().is_empty() || matches!(lookup, Some(MemoryLookup::Read { .. })) {
         return Ok(result);
     }
+    let background = FRAME
+        .try_with(|f| f.background_need.clone())
+        .ok()
+        .flatten()
+        .filter(|b| !b.trim().is_empty() && b.trim() != need.trim() && lookup.is_none());
+    let owners = referenced_conversations(&need);
     let space = service.embeddings.key(&settings.memory.embedding);
     let epoch: i64 = sqlx::query_scalar(
         "SELECT coalesce((SELECT revision FROM acquisition_epochs WHERE workspace=?),0)",
@@ -369,6 +380,7 @@ pub(crate) async fn prepare(
         g.as_ref()
             .filter(|r| {
                 r.need == need
+                    && r.background == background
                     && r.requested_history == lookup.is_some()
                     && r.epoch == epoch
                     && r.space == space
@@ -377,7 +389,8 @@ pub(crate) async fn prepare(
     });
     let (nodes, selected) = if let Some(ids) = cached {
         // Resolving by primary key still enforces today's workspace and visibility.
-        let nodes = index::nodes(service, task, &settings.memory.embedding, Some(&ids)).await?;
+        let nodes =
+            index::nodes(service, task, &settings.memory.embedding, Some(&ids), &need).await?;
         let order: BTreeMap<_, _> = nodes
             .iter()
             .enumerate()
@@ -390,7 +403,9 @@ pub(crate) async fn prepare(
         (nodes, selected)
     } else {
         let inherited = index::branch_prefix(&service.store, task, agent).await?;
-        let mut nodes = index::nodes(service, task, &settings.memory.embedding, None).await?;
+        let mut nodes =
+            index::nodes(service, task, &settings.memory.embedding, None, &need).await?;
+        nodes.retain(|n| owners.is_empty() || owners.contains(&n.owner));
         nodes.retain(|n| {
             n.public
                 || n.sources
@@ -403,7 +418,14 @@ pub(crate) async fn prepare(
             &need,
             &nodes,
             &inherited,
-            lookup.is_some(),
+            if !owners.is_empty() {
+                matching::SearchScope::NamedTask
+            } else if lookup.is_some() {
+                matching::SearchScope::Explicit
+            } else {
+                matching::SearchScope::Automatic
+            },
+            background.as_deref(),
         )
         .await;
         result.embedding_tokens = tokens;
@@ -413,6 +435,7 @@ pub(crate) async fn prepare(
                 *saved = Some(ActiveDemand {
                     need: need.clone(),
                     requested_history: lookup.is_some(),
+                    background,
                     epoch,
                     space,
                     nodes: selected.iter().map(|i| nodes[*i].id.clone()).collect(),
@@ -421,6 +444,21 @@ pub(crate) async fn prepare(
         }
         (nodes, selected)
     };
+    // Compare only against a published answer actually present in this business request.
+    // Explicit historical reads and later observations remain independent evidence.
+    let visible_delivery =
+        if lookup.is_none() && FRAME.try_with(|f| f.follows_delivery).unwrap_or(false) {
+            service
+                .store
+                .delivered_in_request(task, agent, request)
+                .await?
+        } else {
+            None
+        };
+    let covered = visible_delivery.as_ref().map(|message| {
+        result.known_source_ids.insert(message.id.to_string());
+        AnswerCoverage::new(&need, message)
+    });
     let mut visited = BTreeSet::new();
     let mut delivered = BTreeSet::new();
     let mut remaining = room;
@@ -445,6 +483,7 @@ pub(crate) async fn prepare(
                     workspace: &dir,
                     need: &need,
                     known: &result,
+                    covered: covered.as_ref(),
                 },
                 node,
                 source,
@@ -484,12 +523,64 @@ pub(crate) async fn prepare(
     Ok(result)
 }
 
+struct AnswerCoverage {
+    at: chrono::DateTime<chrono::Utc>,
+    addressed: BTreeSet<String>,
+    missing: BTreeSet<String>,
+}
+
+impl AnswerCoverage {
+    fn new(need: &str, delivery: &ChatMessage) -> Self {
+        let terms = matching::words(need);
+        let body = matching::words(&delivery.content);
+        Self {
+            at: delivery.timestamp,
+            addressed: terms.intersection(&body).cloned().collect(),
+            missing: terms.difference(&body).cloned().collect(),
+        }
+    }
+
+    fn covers(&self, observed: chrono::DateTime<chrono::Utc>, topic: &str, passage: &str) -> bool {
+        if observed > self.at || self.addressed.is_empty() {
+            return false;
+        }
+        let topic = matching::words(topic);
+        if self.addressed.is_disjoint(&topic) || !self.missing.is_disjoint(&topic) {
+            return false;
+        }
+        // The candidate concerns an already answered aspect. Keep a historical
+        // witness if its text mentions any additional part of the current demand.
+        self.missing.is_disjoint(&matching::words(passage))
+    }
+}
+
+/// A conversation URI identifies an owner. It can narrow a search but cannot
+/// grant access to a task or message absent from the authorized candidate set.
+fn referenced_conversations(need: &str) -> BTreeSet<String> {
+    ["polaris://conversation/", "#conversation/"]
+        .into_iter()
+        .flat_map(|prefix| {
+            need.match_indices(prefix).filter_map(move |(offset, _)| {
+                let tail = need.get(offset + prefix.len()..)?;
+                let id = tail.get(..36)?;
+                if tail[36..].starts_with(|c: char| {
+                    c.is_ascii_alphanumeric() || matches!(c, '?' | '#' | '/' | '-')
+                }) {
+                    return None;
+                }
+                uuid::Uuid::parse_str(id).ok().map(|id| id.to_string())
+            })
+        })
+        .collect()
+}
+
 struct Projection<'a> {
     store: &'a Store,
     task: TaskId,
     workspace: &'a std::path::Path,
     need: &'a str,
     known: &'a Acquired,
+    covered: Option<&'a AnswerCoverage>,
 }
 async fn project_source(
     projection: &Projection<'_>,
@@ -503,6 +594,7 @@ async fn project_source(
         workspace,
         need,
         known,
+        covered,
     } = *projection;
     if room.ceiling() == 0 {
         return Ok(None);
@@ -527,6 +619,28 @@ async fn project_source(
                     "read_current_range":"Use read with file, offset and optional max_bytes if these contents are needed."})
             } else {
                 let Some(bytes) = index::current_file(workspace, file).await else {
+                    // A past read still locates historical evidence even when
+                    // the receiving checkout cannot establish the old bytes.
+                    // Only an addressed owning task or a repeated original
+                    // question justifies surfacing this historical locator.
+                    if node.public
+                        && (node.same_original_question
+                            || referenced_conversations(need).contains(&node.owner))
+                    {
+                        if let Some(original) = index::public_message(store, task, &node.id).await?
+                        {
+                            let locator = serde_json::json!({"historical_file_receipt":original.id,"source_task":original.task_id,
+                                "observed_at":original.timestamp,"path":file.path,"current_bytes_verified":false,
+                                "cursor":{"seq":original.seq,"offset":0},"read_with":"conversation.read; include_activity=true"});
+                            return Ok(Some(AcquiredSource {
+                                node_id: node.id.clone(),
+                                file_read: None,
+                                files: BTreeSet::new(),
+                                source_ids: BTreeSet::new(),
+                                message: evidence_message(locator),
+                            }));
+                        }
+                    }
                     return Ok(None);
                 };
                 let Ok(full) = std::str::from_utf8(&bytes) else {
@@ -568,6 +682,12 @@ async fn project_source(
             let Some(text) = redacted.get(*start..*end) else {
                 return Ok(None);
             };
+            if !need.contains(id.as_str())
+                && !need.contains(&m.task_id.to_string())
+                && covered.is_some_and(|answer| answer.covers(m.timestamp, &node.topic, text))
+            {
+                return Ok(None);
+            }
             let complete = *start == 0 && *end == m.content.len();
             let mut value = serde_json::json!({"message_id":id,"source_task":m.task_id,"observed_at":m.timestamp,"kind":m.kind,"range":[start,end],"historical_result":text});
             if !room.covers(&serde_json::to_string(&evidence_message(value.clone()))?) {

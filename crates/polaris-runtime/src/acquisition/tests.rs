@@ -169,6 +169,19 @@ async fn child_forks_without_handoff_and_rechecks_files_and_revoked_sources_afte
     )
     .await
     .contains(text));
+    let historical = ask(
+        &reopened,
+        other,
+        AgentId::new(),
+        dir.path(),
+        &format!("Trace cache eviction in polaris://conversation/{task}"),
+    )
+    .await;
+    assert!(
+        historical.contains("current_bytes_verified")
+            && historical.contains(&anchor.id.to_string())
+    );
+    assert!(!historical.contains(text));
     std::fs::write(dir.path().join("policy.toml"), text).unwrap();
     store.set_memory_task_enabled(task, false).await.unwrap();
     assert!(!ask(

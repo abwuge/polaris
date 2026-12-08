@@ -910,7 +910,13 @@ impl Executor {
                 self.persist_context().await?;
                 let messages = self.build_messages();
                 let mut frame=self.acquisition_frame();
-                if waiting{if let Some(need)=&self.waiting_need{frame.need=need.clone();}}else{self.waiting_need=None;}
+                if waiting {
+                    if let Some(need)=&self.waiting_need {
+                        if need!=&frame.need {
+                            frame.background_need=Some(std::mem::replace(&mut frame.need,need.clone()));
+                        }
+                    }
+                } else { self.waiting_need=None; }
                 let lookup = self.history.last().and_then(|entry| match &entry.step {
                     ExecutorStep::Recall { need, .. } if entry.observation == PENDING_RECALL
                         && self.active_assignment.as_ref().is_none_or(|(after, _)| *after < self.archived_steps + self.history.len()) =>

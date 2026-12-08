@@ -24,7 +24,9 @@ impl Executor {
             .unwrap_or_else(|| self.goal_text.clone());
         let mut frame = Frame {
             workspace: self.workspace.clone(),
+            background_need: (self.goal_text != need).then(|| self.goal_text.clone()),
             need,
+            follows_delivery: self.followup.is_some() || self.active_assignment.is_some(),
             task_tokens_left: self.task_tokens_left,
             nominated: self.inherited_activity_ids.clone(),
             ..Frame::default()

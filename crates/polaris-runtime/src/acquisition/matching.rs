@@ -1,7 +1,7 @@
 use super::*;
 use polaris_core::EmbeddingSettings;
 
-fn words(text: &str) -> BTreeSet<String> {
+pub(super) fn words(text: &str) -> BTreeSet<String> {
     let text = text.to_lowercase();
     let mut out = BTreeSet::new();
     for word in text
@@ -77,13 +77,21 @@ struct Hit {
 /// Calibrate the language of original observations separately from suggested
 /// memory reading lists. A library of derivative questions must not wash out
 /// a relevant primary source. No fixed number of hits is required.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum SearchScope {
+    Automatic,
+    Explicit,
+    NamedTask,
+}
+
 pub(super) async fn select(
     service: &MemoryService,
     settings: &EmbeddingSettings,
     need: &str,
     nodes: &[Node],
     inherited: &BTreeSet<String>,
-    requested_history: bool,
+    scope: SearchScope,
+    background: Option<&str>,
 ) -> (Vec<usize>, u32, bool) {
     let terms = words(need);
     if nodes.is_empty() || terms.is_empty() {
@@ -91,10 +99,15 @@ pub(super) async fn select(
     }
     let use_vectors =
         nodes.iter().any(|n| !n.vector.is_empty()) && service.embeddings.available(settings);
+    let mut questions = vec![need.to_owned(), String::new()];
+    if let Some(goal) = background {
+        questions.push(goal.to_owned());
+        questions.push(format!("{goal}\n{need}"));
+    }
     let (vectors, tokens) = if use_vectors {
         service
             .embeddings
-            .embed_billed(settings, vec![need.to_owned(), String::new()], true)
+            .embed_billed(settings, questions, true)
             .await
             .unwrap_or_default()
     } else {
@@ -137,6 +150,13 @@ pub(super) async fn select(
                 *out += val / with_vectors.len() as f32;
             }
         }
+        let conditioned = vectors.get(2).zip(vectors.get(3));
+        let best_conditioned = conditioned.and_then(|(_, pair)| {
+            with_vectors
+                .iter()
+                .map(|node| dot(pair, &node.vector))
+                .max_by(f32::total_cmp)
+        });
         let cq = centered(query, &mean);
         let cn = centered(null, &mean);
         let mut evidence = Vec::new();
@@ -202,6 +222,18 @@ pub(super) async fn select(
                     || Some(raw) == strongest_raw
                         && (local == strongest_local || lex > 0. && lex == strongest_lex))
                 && above_source_background(unique[label], raw, &with_vectors);
+            // A short continuation may omit an entity established by its
+            // original task. Use the combined question to resolve that
+            // ambiguity only if the new request supplies positive evidence
+            // beyond the old assignment on its own.
+            let contextual = informative
+                && conditioned.is_some_and(|(original, pair)| {
+                    let node = unique[label];
+                    let match_score = dot(pair, &node.vector);
+                    Some(match_score) == best_conditioned
+                        && match_score > dot(original, &node.vector)
+                        && above_source_background(node, match_score, &with_vectors)
+                });
             for (i, node) in &by_label[label] {
                 let exact = need.trim().eq_ignore_ascii_case(label.trim())
                     || (!label.trim().is_empty() && need.contains(label.trim()));
@@ -213,14 +245,21 @@ pub(super) async fn select(
                 // source or an explicit request supplies the missing intent.
                 let witnessed = with_vectors.len() == 1
                     && informative
-                    && (requested_history || inherited.contains(&node.id));
-                if exact || specified || lexical_only || semantic || witnessed {
+                    && (scope != SearchScope::Automatic || inherited.contains(&node.id));
+                if exact
+                    || specified
+                    || lexical_only
+                    || semantic
+                    || contextual
+                    || witnessed
+                    || scope == SearchScope::NamedTask && informative && Some(raw) == strongest_raw
+                {
                     found.push(Hit {
                         index: *i,
                         specified,
                         exact,
                         inherited: inherited.contains(&node.id),
-                        distinct: semantic,
+                        distinct: semantic || contextual,
                         lexical: lex,
                         raw,
                         local,
