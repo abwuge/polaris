@@ -40,6 +40,9 @@ pub trait EmbeddingProvider: Send + Sync {
     fn space(&self) -> String;
     fn generation(&self) -> u64 { 0 }
     fn available(&self) -> bool { true }
+    /// A capability declaration for all batches on this provider generation.
+    /// It must not execute inference or generate a bill.
+    async fn guarantees_zero_tokens(&self) -> bool { false }
     async fn prepare(&self, _retry: bool) -> Result<String, String> { Ok("ready".into()) }
     async fn deactivate(&self) {}
     async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingBatch, String>;
@@ -56,6 +59,10 @@ impl EmbeddingProvider for WorkerEmbedding {
     fn space(&self) -> String { self.space.clone() }
     fn generation(&self) -> u64 { Arc::as_ptr(&self.worker) as usize as u64 }
     fn available(&self) -> bool { self.worker.is_alive() }
+    async fn guarantees_zero_tokens(&self) -> bool {
+        // Older workers have not declared a billing contract.
+        self.worker.call("guarantees_zero_tokens", ()).await.unwrap_or(false)
+    }
     async fn prepare(&self, retry: bool) -> Result<String, String> {
         self.worker.call_with_timeout("prepare", retry, Duration::from_secs(2)).await.map_err(|e| e.to_string())
     }

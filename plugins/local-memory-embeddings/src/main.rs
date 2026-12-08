@@ -20,6 +20,7 @@ async fn main() -> Result<()> {
         async move {
             Ok(match method.as_str() {
                 "describe" => json!([plugin_io::VERSION, "local-memory-embeddings"]),
+                "guarantees_zero_tokens" => json!(true),
                 "configure" => {
                     let payload: PluginConfiguration = serde_json::from_value(data)?;
                     let next = embedding::LocalConfig {

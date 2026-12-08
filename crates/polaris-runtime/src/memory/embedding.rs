@@ -31,6 +31,7 @@ struct State {
     selection: Option<Selection>,
     status: String,
     dimensions: Option<usize>,
+    zero_token_cost: Arc<tokio::sync::OnceCell<bool>>,
     query_vectors: BTreeMap<String, Vec<f32>>,
 }
 
@@ -166,14 +167,23 @@ impl Embeddings {
         texts: Vec<String>,
         query: bool,
     ) -> Result<(Encoded, u32), String> {
-        // The provider contract supplies usage only after dispatch. Cached query
-        // vectors cost nothing; a cache miss can still use lexical/source lookup.
+        let provider = selection.provider.as_ref().ok_or("向量 Provider 不可用")?;
         if crate::acquisition::FRAME.try_with(|f| f.task_tokens_left.is_some()).unwrap_or(false) {
-            return Err("任务额度下无法预先核算新的向量调用".into());
+            // A finite task can still use a local zero-billing encoder. Ask once
+            // per selected generation, only when an uncached batch needs it.
+            let declared = {
+                let state = self.state.lock().unwrap();
+                if state.selection.as_ref().is_none_or(|s| !s.same(selection)) {
+                    return Err("embedding provider changed during request".into());
+                }
+                state.zero_token_cost.clone()
+            };
+            if !*declared.get_or_init(|| provider.guarantees_zero_tokens()).await {
+                return Err("任务额度下无法预先核算新的向量调用".into());
+            }
         }
         let count = texts.len();
-        let result = selection.provider.as_ref().ok_or("向量 Provider 不可用")?
-            .embed(EmbeddingRequest { texts, query }).await?;
+        let result = provider.embed(EmbeddingRequest { texts, query }).await?;
         if (query && result.vectors.len() != count) || result.vectors.len() < count {
             return Err("embedding response count does not match input".into());
         }
@@ -288,5 +298,39 @@ impl EmbeddingProvider for RemoteProvider {
             .unwrap_or_else(|| texts.iter().map(|s| s.len() as u64).sum())
             .min(u32::MAX as u64) as u32;
         Ok(EmbeddingBatch { vectors, tokens })
+    }
+}
+
+#[cfg(test)]
+mod declared_cost_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Meter { declarations: AtomicUsize }
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for Meter {
+        fn space(&self) -> String { "declared-zero".into() }
+        async fn guarantees_zero_tokens(&self) -> bool {
+            self.declarations.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        async fn embed(&self, req: EmbeddingRequest) -> Result<EmbeddingBatch, String> {
+            Ok(EmbeddingBatch { vectors: vec![vec![1.];req.texts.len()], tokens: 0 })
+        }
+    }
+
+    #[tokio::test]
+    async fn even_zero_remaining_supports_declared_free_cold_batches() {
+        let subject = Embeddings::new(PathBuf::new());
+        let meter = Arc::new(Meter { declarations: AtomicUsize::new(0) });
+        let settings = EmbeddingSettings { provider:Some("fixture".into()),..Default::default() };
+        subject.set_providers(BTreeMap::from([("fixture".into(), meter.clone() as Arc<dyn EmbeddingProvider>)]));
+        let frame = crate::acquisition::Frame { task_tokens_left:Some(0), ..Default::default() };
+        crate::acquisition::FRAME.scope(frame, async {
+            for query in ["one","two"] {
+                assert_eq!(subject.embed_billed(&settings,vec![query.into()],true).await.unwrap(),(vec![vec![1.]],0));
+            }
+        }).await;
+        assert_eq!(meter.declarations.load(Ordering::SeqCst),1);
     }
 }
