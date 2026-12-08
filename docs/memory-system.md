@@ -152,3 +152,9 @@ POLARIS_MEMORY_PLUGIN_CONFIG='{"model-dir":""}' \
 中文查询与验收经验相似度为 0.9114（单个语义正例，不能当作检索准确率评估）。首次联网运行包含已有断点继续下载，模型就绪约 858 秒；它受当时网络影响，不是纯冷启动性能。下载与文件校验已完成，后续无需重复下载。
 
 小记忆库短查询已达到 p95 ≤ 500 ms 的首轮目标。批量长文、冷启动和十万条完整记忆的端到端延迟不受这一结果覆盖；本地 embedding 短查询计算较轻，但模型加载与运行仍占用明显内存。后台并发数字只测索引推理竞争，没有声称真实在线四角色任务的总体吞吐已验证。真实反思验证覆盖一次明确用户约定及纠错案例，不能当作长期提炼质量评估。Linux/Windows 二进制和更大正文库的实际运行仍须分别验证。
+
+### Reopening the work behind a publication
+
+A role that needs an earlier task's decisions can use the existing conversation read action with `view: "publications"`. The source task owns its dated replies and deliveries. Reading the normal transcript remains available when the role needs user instructions or individual exchanges. The publication view uses the requesting task's workspace and both tasks' current memory permissions. It has no background extraction, summary database or per-turn selection call.
+
+A nonempty publication page that has room includes an optional `trace_publication` action. Given a task and publication ID it reopens the same author's public tool intentions between that publication and its preceding public report. The sequence numbers lead back to the original observations. A tool intention establishes what the author investigated. A consumer that needs the outcome reads the actual observation and checks its scope. The page itself does not establish that all preceding work supported a particular claim. Page cursors honor the actual response budget and caller-selected byte range; replying to the role's current request takes priority over offering the trace action.

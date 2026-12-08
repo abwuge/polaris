@@ -142,7 +142,18 @@ impl Store {
             }
             break;
         }
+        let has_publications = report.is_none() && !messages.is_empty();
         page["messages"] = Value::Array(messages);
+        if has_publications {
+            // This action is discoverable only after the role has actually
+            // obtained a report. An optional hint never displaces its evidence.
+            let hint = json!({"action":"trace_publication","task_id":task,
+                "report_id":"use a returned message id","returns":"the author's tool intentions before that publication; read the original observation to check a claim"});
+            let extra = ",\"trace\":".len() + hint.to_string().len();
+            if page.to_string().len().saturating_add(extra) <= room {
+                page["trace"] = hint;
+            }
+        }
         Ok(page)
     }
 }
@@ -215,6 +226,14 @@ mod tests {
         assert_eq!(whole["messages"][0]["id"], correction.id.to_string());
         assert_eq!(whole["messages"][1]["content"], original);
         assert_eq!(whole["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(whole["trace"]["action"], "trace_publication");
+        let mut no_hint = whole.clone();
+        no_hint.as_object_mut().unwrap().remove("trace");
+        let exact = oral
+            .execute_with_room(&action(Default::default()), no_hint.to_string().len())
+            .await
+            .unwrap();
+        assert_eq!(exact, no_hint);
         let ceiling = whole.to_string().len() / 3;
         let mut cursor = ConversationCursor {
             max_bytes: Some(ceiling),
@@ -240,6 +259,7 @@ mod tests {
             store.set_memory_task_enabled(source, false).await.unwrap();
             let revoked = oral.execute(&action(cursor)).await.unwrap();
             assert_eq!(revoked["messages"], json!([]));
+            assert!(revoked.get("trace").is_none());
             store.set_memory_task_enabled(source, true).await.unwrap();
         }
         assert_eq!(restored[&first.id.to_string()], original);
