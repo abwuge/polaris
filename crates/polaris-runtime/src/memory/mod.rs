@@ -36,6 +36,14 @@ struct HistoryValidation {
     unavailable_read: bool,
 }
 
+#[derive(Default)]
+struct RecallInput<'a> {
+    prior: Option<&'a RecallHistory>,
+    visible_context: &'a [&'a str],
+    lookup: Option<&'a crate::executor::MemoryLookup>,
+    projection: Option<RecallProjection>,
+}
+
 enum RecallProjection {
     Packet,
     Updates,
@@ -320,8 +328,7 @@ impl MemoryService {
             task,
             role,
             vec![("查询", query, 1800)],
-            None,
-            &[], None, None,
+            RecallInput::default(),
         )
         .await
         .map(|(usage, _, _, _)| usage)
@@ -332,11 +339,9 @@ impl MemoryService {
         task: TaskId,
         role: AgentRole,
         queries: Vec<(&str, &str, usize)>,
-        prior: Option<&RecallHistory>,
-        visible_context: &[&str],
-        lookup: Option<&crate::executor::MemoryLookup>,
-        projection: Option<RecallProjection>,
+        input: RecallInput<'_>,
     ) -> crate::store::Result<(MemoryUsage, HistoryValidation, chrono::DateTime<Utc>, u32)> {
+        let RecallInput { prior, visible_context, lookup, projection } = input;
         let mut previous_ids: HashSet<String> = prior.into_iter().flat_map(|h| h.known.keys().cloned()).collect();
         let settings = self.store.load_app_settings().await?.memory;
         let (_, workspace) = self.store.get_task(task).await?;
@@ -952,7 +957,13 @@ impl LlmClient for MemoryClient {
         } else {
             let prior = (!history.prompt.needs_reset(&request)).then_some(&history);
             let projection = if execution { RecallProjection::Updates } else { RecallProjection::Packet };
-            Some(self.service.compose_queries(self.task_id, self.role, queries, prior, &visible, lookup.as_ref(), Some(projection)).await)
+            let input = RecallInput {
+                prior,
+                visible_context: &visible,
+                lookup: lookup.as_ref(),
+                projection: Some(projection),
+            };
+            Some(self.service.compose_queries(self.task_id, self.role, queries, input).await)
         };
         let embedding_tokens = memory_usage.as_ref().and_then(|result| result.as_ref().ok())
             .map(|(usage, _, _, _)| usage.embedding_tokens).unwrap_or(0);

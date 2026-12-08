@@ -262,7 +262,7 @@ async fn scoped_search_pages_cover_the_ranked_set_without_repeating_ids() {
     loop {
         let need = crate::executor::MemoryLookup::Search { query: "calibration".into(), after: cursor };
         let (page, validation, _, _) = service.compose_queries(task, AgentRole::Executor,
-            vec![("explicit", "calibration", 4000)], None, &[], Some(&need), None).await.unwrap();
+            vec![("explicit", "calibration", 4000)], RecallInput { lookup: Some(&need), ..Default::default() }).await.unwrap();
         assert!(!page.packet.items.is_empty(), "the previous page advertised a nonexistent continuation");
         pages += 1;
         for item in page.packet.items {
@@ -696,7 +696,7 @@ async fn oversized_standing_rule_is_discoverable_and_pages_exactly_from_zero() {
     let mut offset = 0;
     while offset < nav.content_total {
         let need = crate::executor::MemoryLookup::Read { memory_id: nav.memory_id.clone(), version: nav.version, offset };
-        let (read, _, _, _) = service.compose_queries(t, AgentRole::Executor, vec![], None, &[], Some(&need), None).await.unwrap();
+        let (read, _, _, _) = service.compose_queries(t, AgentRole::Executor, vec![], RecallInput { lookup: Some(&need), ..Default::default() }).await.unwrap();
         let part = &read.packet.items[0];
         assert_eq!(part.content_start, offset);
         assert!(!part.content.is_empty() && read.packet.estimated_chars <= 950);
