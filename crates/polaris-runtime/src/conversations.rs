@@ -27,6 +27,7 @@ pub enum ConversationView {
     #[default]
     Transcript,
     Publications,
+    Observation,
 }
 
 impl ConversationView {
@@ -103,7 +104,7 @@ impl ConversationAccess<'_> {
                     .await
             }
             ConversationAction::TracePublication { task_id, report_id, cursor } => {
-                self.store.read_project_history(self.current, *task_id, *cursor, room, Some(*report_id)).await
+                self.store.read_project_history(self.current, *task_id, *cursor, room, publications::HistorySource::Investigation(*report_id)).await
             }
             ConversationAction::FindActivity { query, offset } => {
                 self.store
@@ -117,7 +118,10 @@ impl ConversationAccess<'_> {
                 view,
             } => {
                 if *view == ConversationView::Publications {
-                    return self.store.read_publications(self.current, *task_id, *cursor, room).await;
+                    return self.store.read_project_history(self.current, *task_id, *cursor, room, publications::HistorySource::Publications).await;
+                }
+                if *view == ConversationView::Observation {
+                    return self.store.read_project_history(self.current, *task_id, *cursor, room, publications::HistorySource::Observation(self.agent)).await;
                 }
                 self.store
                     .read_conversation(

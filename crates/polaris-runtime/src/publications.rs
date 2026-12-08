@@ -11,18 +11,31 @@ const VISIBLE_REPORTS: &str = "SELECT m.id,m.seq,m.task_id,json_extract(m.body,'
       AND coalesce(json_extract(m.body,'$.private'),0)=0 AND json_array_length(m.body,'$.recipients')=0
       AND json_extract(m.body,'$.reply_to') IS NULL";
 
-impl Store {
-    pub(super) async fn read_publications(
-        &self,
-        current: TaskId,
-        task: TaskId,
-        cursor: ConversationCursor,
-        room: usize,
-    ) -> Result<Value> {
-        self.read_project_history(current, task, cursor, room, None)
-            .await
-    }
+// A tool receipt can refer to results originally read from another task.
+// Evaluate dependencies in this same SQL read, including referrals of referrals.
+const VISIBLE_ORIGINS: &str = "NOT EXISTS (
+    WITH RECURSIVE refs(id) AS (
+        SELECT m.id UNION
+        SELECT json_extract(j.value,'$.id') FROM refs r JOIN acquisitions n ON n.anchor=r.id,
+            json_each(n.sources) j WHERE json_extract(j.value,'$.source')='message'
+    )
+    SELECT 1 FROM refs r LEFT JOIN chat_messages origin ON origin.id=r.id
+    LEFT JOIN tasks t ON t.id=origin.task_id
+    LEFT JOIN memory_tasks consent ON consent.task_id=t.id
+    WHERE r.id!=m.id AND (origin.id IS NULL OR coalesce(consent.enabled,1)=0
+        OR coalesce((SELECT enabled FROM memory_tasks WHERE task_id=?1),1)=0
+        OR t.workspace!=(SELECT workspace FROM tasks WHERE id=?1)
+        OR coalesce(json_extract(origin.body,'$.private'),0)!=0
+        OR json_array_length(origin.body,'$.recipients')!=0
+        OR json_extract(origin.body,'$.reply_to') IS NOT NULL))";
 
+pub(super) enum HistorySource {
+    Publications,
+    Investigation(uuid::Uuid),
+    Observation(AgentId),
+}
+
+impl Store {
     /// A publication names a source task and a point in an author's investigation.
     /// Its tool list is computed from existing records. It implies chronology,
     /// not that every operation succeeded or supported the published conclusion.
@@ -32,27 +45,32 @@ impl Store {
         task: TaskId,
         cursor: ConversationCursor,
         room: usize,
-        report: Option<uuid::Uuid>,
+        source: HistorySource,
     ) -> Result<Value> {
         let room = room.min(cursor.max_bytes.unwrap_or(usize::MAX));
         let mut page = json!({"task_id":task,"view":"publications","messages":[],"next":null});
-        if let Some(id) = report {
+        if let HistorySource::Investigation(id) = source {
             page["view"] = json!("investigation");
             page["report_id"] = json!(id);
+            page["open_view"] = json!("observation");
+        } else if matches!(source, HistorySource::Observation(_)) {
+            page["view"] = json!("observation");
         }
         let mut used = page.to_string().len();
         if used > room {
             return Err(StoreError::Invalid("上下文不足以容纳公开交付分页".into()));
         }
-        if !self.load_app_settings().await?.memory.enabled {
+        let own_observation = current == task && matches!(source, HistorySource::Observation(_));
+        if !own_observation && !self.load_app_settings().await?.memory.enabled {
             return Ok(page);
         }
         // A linked reply may derive from a directed exchange. Only original,
         // stand-alone public role statements enter this optional project view.
-        let statement = if report.is_some() {
-            // Never render a directed/private tool intent, including file reads
-            // that can be acquired elsewhere under the file's own identity.
-            format!("WITH reports AS ({VISIBLE_REPORTS}), anchor AS (SELECT * FROM reports WHERE id=?4)
+        let statement = match source {
+            HistorySource::Investigation(_) => {
+                // Never render a directed/private tool intent, including file reads
+                // that can be acquired elsewhere under the file's own identity.
+                format!("WITH reports AS ({VISIBLE_REPORTS}), anchor AS (SELECT * FROM reports WHERE id=?4)
                 SELECT m.id,m.seq,json_extract(m.body,'$.timestamp') AS at,a.agent_id AS role,
                        'activity_intent' AS kind,a.topic AS content
                 FROM anchor JOIN acquisitions a ON a.task_id=anchor.task_id AND a.agent_id=anchor.role
@@ -63,22 +81,42 @@ impl Store {
                   AND json_extract(m.body,'$.sender.role')=anchor.role
                   AND coalesce(json_extract(m.body,'$.private'),0)=0
                   AND json_array_length(m.body,'$.recipients')=0 AND json_extract(m.body,'$.reply_to') IS NULL
-                ORDER BY m.seq DESC")
-        } else {
-            format!(
-                "WITH reports AS ({VISIBLE_REPORTS})
+                AND {VISIBLE_ORIGINS} ORDER BY m.seq DESC")
+            }
+            HistorySource::Publications => {
+                format!(
+                    "WITH reports AS ({VISIBLE_REPORTS})
                 SELECT r.id,r.seq,r.at,r.role,r.kind,json_extract(m.body,'$.content') AS content
                 FROM reports r JOIN chat_messages m ON m.id=r.id
                 WHERE (?3=0 OR r.seq<=?3) ORDER BY r.seq DESC"
-            )
+                )
+            }
+            HistorySource::Observation(_) => {
+                // Within a task an observation belongs to its own exchange. A
+                // cross-task lookup is shared project evidence and needs live consent.
+                format!("SELECT m.id,m.seq,json_extract(m.body,'$.timestamp') AS at,
+                json_extract(m.body,'$.sender.role') AS role,json_extract(m.body,'$.kind') AS kind,
+                json_extract(m.body,'$.content') AS content
+                FROM chat_messages m JOIN tasks t ON t.id=m.task_id JOIN tasks reader ON reader.id=?1
+                LEFT JOIN memory_tasks owner ON owner.task_id=t.id LEFT JOIN memory_tasks consumer ON consumer.task_id=reader.id
+                WHERE t.id=?2 AND m.seq=?3 AND json_extract(m.body,'$.kind') IN ('tool','delivery','reply') AND {VISIBLE_ORIGINS}
+                AND json_extract(m.body,'$.sender.type')='role' AND (
+                    (reader.id=t.id AND (({PUBLIC_TRANSCRIPT}) OR json_extract(m.body,'$.sender.role')=?4 OR
+                        EXISTS(SELECT 1 FROM json_each(m.body,'$.recipients') r WHERE r.value=?4)))
+                    OR (reader.id!=t.id AND t.workspace=reader.workspace AND coalesce(owner.enabled,1)=1
+                        AND coalesce(consumer.enabled,1)=1 AND coalesce(json_extract(m.body,'$.private'),0)=0
+                        AND json_array_length(m.body,'$.recipients')=0 AND json_extract(m.body,'$.reply_to') IS NULL))")
+            }
         };
         let mut query = sqlx::query(&statement)
             .bind(current.to_string())
             .bind(task.to_string())
             .bind(cursor.seq);
-        if let Some(id) = report {
-            query = query.bind(id.to_string());
-        }
+        query = match source {
+            HistorySource::Investigation(id) => query.bind(id.to_string()),
+            HistorySource::Observation(actor) => query.bind(actor.to_string()),
+            HistorySource::Publications => query,
+        };
         let mut rows = query.fetch(&self.pool);
         let mut pending = rows.try_next().await?;
         let mut messages = Vec::new();
@@ -142,7 +180,8 @@ impl Store {
             }
             break;
         }
-        let has_publications = report.is_none() && !messages.is_empty();
+        let has_publications =
+            matches!(source, HistorySource::Publications) && !messages.is_empty();
         page["messages"] = Value::Array(messages);
         if has_publications {
             // This action is discoverable only after the role has actually
@@ -280,11 +319,10 @@ mod tests {
             oral.execute(&action(Default::default())).await.unwrap()["messages"],
             json!([])
         );
-        assert!(
-            oral.execute_with_room(&action(Default::default()), 1)
-                .await
-                .is_err()
-        );
+        assert!(oral
+            .execute_with_room(&action(Default::default()), 1)
+            .await
+            .is_err());
     }
 }
 
@@ -398,27 +436,21 @@ mod investigation_window_tests {
             agent: sibling,
             dispatch: None,
         };
-        assert!(
-            crossing.execute(&action).await.unwrap()["messages"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(crossing.execute(&action).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         store.set_memory_task_enabled(owner, false).await.unwrap();
-        assert!(
-            access.execute(&action).await.unwrap()["messages"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(access.execute(&action).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         store.set_memory_task_enabled(owner, true).await.unwrap();
         store.set_memory_task_enabled(reader, false).await.unwrap();
-        assert!(
-            access.execute(&action).await.unwrap()["messages"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(access.execute(&action).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         store.set_memory_task_enabled(reader, true).await.unwrap();
         sqlx::query(
             "UPDATE chat_messages SET body=json_set(body,'$.private',json('true')) WHERE id=?",
@@ -427,11 +459,185 @@ mod investigation_window_tests {
         .execute(&store.pool)
         .await
         .unwrap();
-        assert!(
-            access.execute(&action).await.unwrap()["messages"]
-                .as_array()
-                .unwrap()
-                .is_empty()
+        assert!(access.execute(&action).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use polaris_core::ChatKind;
+
+    #[tokio::test]
+    async fn exact_sources_enforce_serialized_room_and_transitive_origin_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).await.unwrap();
+        let current = store
+            .queue_task("child".into(), "/same", true)
+            .await
+            .unwrap();
+        let owner = store
+            .queue_task("historical".into(), "/same", true)
+            .await
+            .unwrap();
+        let other = store
+            .queue_task("elsewhere".into(), "/different", true)
+            .await
+            .unwrap();
+        let actor = AgentId::new();
+        let peer = AgentId::new();
+        let raw = "🙂汉字\\\"\n".repeat(90);
+        let observation = store
+            .role_message(owner, actor, vec![], ChatKind::Tool, raw.clone(), None)
+            .await
+            .unwrap();
+        let receipt = store
+            .role_message(
+                current,
+                peer,
+                vec![],
+                ChatKind::Tool,
+                "parent acquisition".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        let chain = store
+            .role_message(
+                current,
+                peer,
+                vec![],
+                ChatKind::Tool,
+                "next referral".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        for (anchor, origin) in [(&receipt, &observation), (&chain, &receipt)] {
+            let sources = json!([{"source":"message","id":origin.id.to_string()}]);
+            sqlx::query("INSERT INTO acquisitions(id,task_id,agent_id,topic,sources,anchor) VALUES(?1,?2,?3,'declared source',?4,?1)")
+                .bind(anchor.id.to_string()).bind(current.to_string()).bind(peer.to_string()).bind(sources.to_string())
+                .execute(&store.pool).await.unwrap();
+        }
+        store
+            .role_message(
+                owner,
+                actor,
+                vec![],
+                ChatKind::Tool,
+                "later, unrelated".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        let directed = store
+            .role_message(
+                current,
+                peer,
+                vec![peer],
+                ChatKind::Tool,
+                "peer only".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        let eligible = ConversationAccess {
+            store: &store,
+            current,
+            agent: actor,
+            dispatch: None,
+        };
+        let open = |task, seq, offset| ConversationAction::Read {
+            task_id: task,
+            view: ConversationView::Observation,
+            include_activity: true,
+            cursor: ConversationCursor {
+                seq,
+                offset,
+                max_bytes: None,
+            },
+        };
+        let whole = eligible
+            .execute(&open(owner, observation.seq as i64, 0))
+            .await
+            .unwrap();
+        assert_eq!(whole["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(whole["messages"][0]["content"], raw);
+        assert!(whole["next"].is_null());
+        let max = whole.to_string().len() / 3;
+        let mut offset = 0;
+        let mut restored = String::new();
+        loop {
+            let page = eligible
+                .execute_with_room(&open(owner, observation.seq as i64, offset), max)
+                .await
+                .unwrap();
+            assert!(page.to_string().len() <= max);
+            restored.push_str(page["messages"][0]["content"].as_str().unwrap());
+            if page["next"].is_null() {
+                break;
+            }
+            let next: ConversationCursor = serde_json::from_value(page["next"].clone()).unwrap();
+            assert!(next.offset > offset);
+            assert_eq!(next.seq as u64, observation.seq);
+            offset = next.offset;
+        }
+        assert_eq!(restored, raw);
+        assert!(eligible
+            .execute(&open(current, directed.seq as i64, 0))
+            .await
+            .unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            eligible
+                .execute(&open(current, chain.seq as i64, 0))
+                .await
+                .unwrap()["messages"][0]["content"],
+            "next referral"
+        );
+        let foreign = ConversationAccess {
+            store: &store,
+            current: other,
+            agent: actor,
+            dispatch: None,
+        };
+        assert!(foreign
+            .execute(&open(owner, observation.seq as i64, 0))
+            .await
+            .unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        sqlx::query("INSERT INTO memory_tasks(task_id,enabled) VALUES(?,0) ON CONFLICT(task_id) DO UPDATE SET enabled=0").bind(owner.to_string()).execute(&store.pool).await.unwrap();
+        for (task, seq) in [
+            (current, chain.seq),
+            (current, receipt.seq),
+            (owner, observation.seq),
+        ] {
+            assert!(
+                eligible.execute(&open(task, seq as i64, 0)).await.unwrap()["messages"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let owning = ConversationAccess {
+            store: &store,
+            current,
+            agent: peer,
+            dispatch: None,
+        };
+        assert_eq!(
+            owning
+                .execute(&open(current, directed.seq as i64, 0))
+                .await
+                .unwrap()["messages"][0]["content"],
+            "peer only"
         );
     }
 }

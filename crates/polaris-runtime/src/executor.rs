@@ -577,7 +577,7 @@ impl Executor {
             if !is_bulk(entry) { continue; }
             let Some(id) = entry.activity_id else { continue };
             let Some(seq) = positions.get(&id.to_string()) else { continue };
-            let locator=format!("[Completed turn; reopen receipt {id} with conversation.read task_id={task}, include_activity=true, cursor.seq={seq}, cursor.offset=0.]");
+            let locator=format!("[Completed turn; reopen receipt {id} with conversation.read task_id={task}, view=observation, include_activity=true, cursor.seq={seq}, cursor.offset=0.]");
             if entry.observation == locator || (!entry.truncated && locator.len() >= entry.observation.len()) { continue; }
             replaced_bytes += entry.observation.len();
             archive.push(serde_json::json!({"step":self.archived_steps+index+1,"entry":entry.clone()}));

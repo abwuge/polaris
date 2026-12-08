@@ -83,7 +83,7 @@ impl Executor {
                 continue;
             };
             let hint = |seq| {
-                format!(" [Reopen the saved tool result with conversation.read task_id={task}, include_activity=true, cursor.seq={seq}, cursor.offset=0.]")
+                format!(" [Reopen the saved tool result with conversation.read task_id={task}, view=observation, include_activity=true, cursor.seq={seq}, cursor.offset=0.]")
             };
             let original = hint(seq);
             if original.len() >= size {
@@ -157,7 +157,7 @@ impl Executor {
                         .await
                         .map_err(crate::store::StoreError::from)?;
                 let Some(seq) = seq else { continue };
-                format!(" [Read the original using conversation.read task_id={task}, include_activity=true, cursor.seq={seq}.]")
+                format!(" [Read the original using conversation.read task_id={task}, view=observation, include_activity=true, cursor.seq={seq}.]")
             };
             let retained = truncate(&entry.observation, size / 2);
             if retained.len() + hint.len()
