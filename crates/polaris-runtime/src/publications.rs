@@ -13,7 +13,7 @@ const VISIBLE_REPORTS: &str = "SELECT m.id,m.seq,m.task_id,json_extract(m.body,'
 
 // A tool receipt can refer to results originally read from another task.
 // Evaluate dependencies in this same SQL read, including referrals of referrals.
-const VISIBLE_ORIGINS: &str = "NOT EXISTS (
+pub(super) const VISIBLE_ORIGINS: &str = "NOT EXISTS (
     WITH RECURSIVE refs(id) AS (
         SELECT m.id UNION
         SELECT json_extract(j.value,'$.id') FROM refs r JOIN acquisitions n ON n.anchor=r.id,

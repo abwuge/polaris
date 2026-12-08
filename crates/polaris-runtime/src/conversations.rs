@@ -8,6 +8,9 @@ use crate::Store;
 
 #[path = "activity.rs"]
 mod activity;
+#[path = "ancestor_sources.rs"]
+mod ancestor_sources;
+pub use ancestor_sources::BranchCursor;
 #[path = "publications.rs"]
 mod publications;
 
@@ -52,6 +55,7 @@ pub enum ConversationAction {
         #[serde(default, skip_serializing_if = "ConversationView::is_transcript")]
         view: ConversationView,
     },
+    AncestorSources { #[serde(default)] after: Option<BranchCursor> },
     TracePublication {
         task_id: TaskId,
         report_id: uuid::Uuid,
@@ -103,6 +107,7 @@ impl ConversationAccess<'_> {
                     .search_conversations(self.current, query, *offset, room)
                     .await
             }
+            ConversationAction::AncestorSources { after } => self.store.ancestor_sources(self.current,self.agent,after.as_ref(),room,false).await,
             ConversationAction::TracePublication { task_id, report_id, cursor } => {
                 self.store.read_project_history(self.current, *task_id, *cursor, room, publications::HistorySource::Investigation(*report_id)).await
             }
