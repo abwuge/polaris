@@ -552,21 +552,34 @@ impl Executor {
     }
 
     pub(crate) async fn retire_completed_observations(&mut self) -> Result<()> {
-        if !self.context.enabled || self.durable.is_none() { return Ok(()); }
+        let Some((store, task, agent)) = &self.durable else { return Ok(()) };
+        if !self.context.enabled { return Ok(()) }
         let is_bulk = |entry: &HistoryEntry| matches!(entry.step,
             ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Run { .. } | ExecutorStep::Conversation { .. });
-        let total:usize=self.history.iter().filter(|h|is_bulk(h)).map(|h|h.observation.len()).sum();
-        // The caller completed the previous assignment. Its bulk observations
-        // can be reopened from the task when the new assignment requires them.
+        let ids: Vec<_> = self.history.iter().filter(|entry| is_bulk(entry)).filter_map(|entry| entry.activity_id).collect();
+        if ids.is_empty() { return Ok(()) }
+        // A completed assignment can refer to its own receipts by stable identity.
+        // Resolve only their positions, without loading bodies or interpreting
+        // placeholder text. Same-task conversation.read enforces visibility again.
+        let positions: std::collections::HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+            "SELECT id,seq FROM chat_messages WHERE task_id=? AND json_extract(body,'$.sender.role')=?
+             AND json_extract(body,'$.kind')='tool' AND id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(task.to_string())
+        .bind(agent.to_string())
+        .bind(serde_json::json!(ids).to_string())
+        .fetch_all(&store.pool)
+        .await.map_err(crate::store::StoreError::from)?
+        .into_iter().collect();
         let mut archive=Vec::new();
+        let mut replaced_bytes = 0usize;
         for (index,entry) in self.history.iter_mut().enumerate(){
-            if !is_bulk(entry){continue;}
-            let locator=match (&entry.activity_id,&entry.evidence_id){
-                (Some(id),_)=>format!("[Completed turn; public or directed receipt {id}. Read the original with its current permissions.]"),
-                (None,Some(id))=>format!("[Completed turn; original evidence {id} retained in the task.]"),
-                _=>continue,
-            };
-            if locator.len()>=entry.observation.len(){continue;}
+            if !is_bulk(entry) { continue; }
+            let Some(id) = entry.activity_id else { continue };
+            let Some(seq) = positions.get(&id.to_string()) else { continue };
+            let locator=format!("[Completed turn; reopen receipt {id} with conversation.read task_id={task}, include_activity=true, cursor.seq={seq}, cursor.offset=0.]");
+            if entry.observation == locator || (!entry.truncated && locator.len() >= entry.observation.len()) { continue; }
+            replaced_bytes += entry.observation.len();
             archive.push(serde_json::json!({"step":self.archived_steps+index+1,"entry":entry.clone()}));
             entry.observation=locator;
             entry.recovery_hint=None;
@@ -574,9 +587,8 @@ impl Executor {
             entry.truncated=true;
         }
         if !archive.is_empty() {
-            let (store, task, agent) = self.durable.as_ref().expect("durable executor");
             store.context_transition(*task, *agent, "executor", "completed_turn_projection", &archive, &self.save_state()).await?;
-            tracing::info!(task_id=%task, agent_id=%agent, archived=archive.len(), prior_tool_bytes=total,
+            tracing::info!(task_id=%task, agent_id=%agent, archived=archive.len(), prior_tool_bytes=replaced_bytes,
                 "retired completed-turn tool output");
         }
         Ok(())
@@ -1968,6 +1980,35 @@ mod tests {
             1
         );
         assert!(messages.last().unwrap().content.contains("Current peer"));
+    }
+
+    #[tokio::test]
+    async fn completed_receipt_cursor_resolves_only_the_authors_own_observations() {
+        use polaris_core::{AgentId, ChatKind};
+        let dir=tempfile::tempdir().unwrap();
+        let store=Arc::new(crate::Store::open(dir.path().join("store.db")).await.unwrap());
+        let task=store.queue_task("receipt verification".into(),dir.path().to_str().unwrap(),true).await.unwrap();
+        let actor=store.agents(task).await.unwrap()[0].id;
+        let peer=AgentId::new();
+        let good=store.role_message(task,actor,vec![actor],ChatKind::Tool,"owned source text".into(),None).await.unwrap();
+        let bad=store.role_message(task,peer,vec![peer],ChatKind::Tool,"never expose other role".into(),None).await.unwrap();
+        let script=Scripted::new(vec![]);
+        let mut ex=Executor::new(script,"fixture".into(),dir.path().into(),"goal".into(),vec![])
+            .with_agent(actor).with_durable_context(store.clone(),task,actor);
+        for id in [good.id,bad.id] {
+            ex.history.push(HistoryEntry{
+                step:ExecutorStep::Inspect{path:".".into(),pattern:None,offset:0,max_bytes:None,intent:"original".into()},
+                observation:format!("[Completed turn; public or directed receipt {id}. Read the original with its current permissions.]"),
+                activity_id:Some(id),evidence_id:None,read_total:None,recovery_hint:None,truncated:true,delegation_announced:false,
+            });
+        }
+        ex.retire_completed_observations().await.unwrap();
+        assert!(ex.history[0].observation.contains(&format!("cursor.seq={},",good.seq)));
+        assert!(!ex.history[1].observation.contains("cursor.seq="));
+        assert!(!ex.history[1].observation.contains("never expose other role"));
+        let already_upgraded=ex.history[0].observation.clone();
+        ex.retire_completed_observations().await.unwrap();
+        assert_eq!(ex.history[0].observation,already_upgraded);
     }
 
     #[tokio::test]
