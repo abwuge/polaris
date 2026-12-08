@@ -401,8 +401,9 @@ impl Orchestrator {
         let latest_event = self.store.last_event_seq(id).await?;
         let chat_start = round.chat_start;
         let record_goal = !followup && recovery.is_none();
+        let delegated_in_flight = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         let (allowance, billed) = if let Some(limit) = self.config.budget.max_tokens {
-            let (ledger, initial) = crate::llm::allowance::TaskAllowance::persisted(limit, self.store.clone(), id).await?;
+            let (ledger, initial) = crate::llm::allowance::TaskAllowance::persisted(limit, self.store.clone(), id, delegated_in_flight.clone()).await?;
             (Some(ledger), initial)
         } else { (None, 0) };
         let run = Arc::new(RunContext {
@@ -421,7 +422,7 @@ impl Orchestrator {
             event_start: round.event_start,
             chat_start,
             chat_lock: Mutex::new(()),
-            delegated_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            delegated_in_flight,
             qa_node: Mutex::new(None),
             reviewer: OnceCell::new(),
             role_clients: Mutex::new(HashMap::new()),
@@ -520,7 +521,7 @@ struct RunContext {
     event_start: EventSeq,
     chat_start: u64,
     chat_lock: Mutex<()>,
-    delegated_in_flight: std::sync::Mutex<std::collections::HashSet<AgentId>>,
+    delegated_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<AgentId>>>,
     qa_node: Mutex<Option<AgentNode>>,
     reviewer: OnceCell<crate::qa::QualityGate>,
     role_clients: Mutex<HashMap<AgentRole, Arc<OnceCell<RoleClient>>>>,

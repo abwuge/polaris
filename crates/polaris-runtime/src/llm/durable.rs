@@ -173,14 +173,18 @@ impl LlmClient for Client {
             let expected = measured.map_or(1, |sample| sample.output.max(1)).min(ceiling.unwrap_or(u32::MAX));
             let account = self.allowance.clone().unwrap_or_else(||super::allowance::TaskAllowance::new(remaining.unwrap()));
             let media = super::needs_media_count(&logical, replay);
-            if media || input.saturating_add(u64::from(expected.max(1))) > account.available(remaining) {
+            // While a delegation is outstanding, its caller and its children
+            // can need the balance independently. A cancelled send retains its
+            // full quote. Prefer the provider count over holding UTF-8 bytes.
+            let shared = !same_input && account.has_delegated_work();
+            if media || shared || input.saturating_add(u64::from(expected.max(1))) > account.available(remaining) {
                 let mut count_request = request.clone();
                 if state.replay.is_some() { count_request.replay = state.replay.clone(); }
                 let bound = self.inner.input_token_bound(&count_request).await;
                 if media {
                     input = bound.ok_or_else(|| LlmError::Provider("任务含图像或其他媒体输入，当前连接无法事前核算其 token，模型请求尚未发送。".into()))?;
                 } else if let Some(bound) = bound {
-                    input = input.min(bound);
+                    input = bound;
                 }
             }
             let grant = account.reserve(remaining, input, expected, ceiling).await?;

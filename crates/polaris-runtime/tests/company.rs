@@ -1244,6 +1244,15 @@ async fn stopping_one_child_preserves_its_edits_without_merging_or_stopping_sibl
         sibling.resume.notify_one();
         assert_eq!(tokio::time::timeout(Duration::from_secs(5), run).await.unwrap()
             .unwrap().unwrap().status, TaskStatus::Succeeded);
+        // The stopped future reached the provider before cancellation. Its
+        // complete 7 input + 3 output allowance is held across a DB reopen.
+        let ledger = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(db.path().join("test.db")).read_only(true)
+        ).await.unwrap();
+        let unknown: Vec<i64> = sqlx::query_scalar(
+            "SELECT tokens FROM task_request_costs WHERE task_id=? AND state='sent_or_unknown'"
+        ).bind(task.to_string()).fetch_all(&ledger).await.unwrap();
+        assert_eq!(unknown, vec![10]);
         assert!(!work.path().join("stopped.txt").exists());
         assert_eq!(std::fs::read_to_string(work.path().join("sibling.txt")).unwrap(), "saved");
 

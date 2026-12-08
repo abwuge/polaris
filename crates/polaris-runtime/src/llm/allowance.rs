@@ -7,6 +7,7 @@ use tokio::sync::Notify;
 pub(crate) struct TaskAllowance {
     limit: u64,
     persistent: Option<(Arc<crate::Store>, polaris_core::TaskId)>,
+    delegated: Arc<Mutex<std::collections::HashSet<polaris_core::AgentId>>>,
     state: Mutex<Balance>,
     changed: Notify,
 }
@@ -29,6 +30,7 @@ impl TaskAllowance {
         Arc::new(Self {
             limit,
             persistent: None,
+            delegated: Default::default(),
             state: Mutex::default(),
             changed: Notify::new(),
         })
@@ -41,6 +43,7 @@ impl TaskAllowance {
         limit: u64,
         store: Arc<crate::Store>,
         task: polaris_core::TaskId,
+        delegated: Arc<Mutex<std::collections::HashSet<polaris_core::AgentId>>>,
     ) -> crate::store::Result<(Arc<Self>, u64)> {
         let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
         let id = task.to_string();
@@ -70,6 +73,7 @@ impl TaskAllowance {
             Arc::new(Self {
                 limit,
                 persistent: Some((store, task)),
+                delegated,
                 state: Mutex::new(Balance {
                     billed: used,
                     reserved: 0,
@@ -78,6 +82,10 @@ impl TaskAllowance {
             }),
             initial,
         ))
+    }
+
+    pub(crate) fn has_delegated_work(&self) -> bool {
+        !self.delegated.lock().unwrap().is_empty()
     }
 
     pub(crate) fn available(&self, caller_left: Option<u64>) -> u64 {
@@ -243,10 +251,10 @@ mod tests {
         let task = a.queue_task("work".into(), ".", false).await.unwrap();
         a.put_progress(task, 0, 295240, 0, 0).await.unwrap();
         let b = Arc::new(crate::Store::open(&path).await.unwrap());
-        let (first, paid) = TaskAllowance::persisted(365240, a.clone(), task)
+        let (first, paid) = TaskAllowance::persisted(365240, a.clone(), task, Default::default())
             .await
             .unwrap();
-        let (second, _) = TaskAllowance::persisted(365240, b, task).await.unwrap();
+        let (second, _) = TaskAllowance::persisted(365240, b, task, Default::default()).await.unwrap();
         assert_eq!(paid, 295240);
         let (mut left, mut right) = (
             first.reserve(None, 62122, 1, None).await.unwrap(),
@@ -255,12 +263,12 @@ mod tests {
         let (l, r) = tokio::join!(left.mark_sending(), right.mark_sending());
         assert_ne!(l.is_ok(), r.is_ok());
         drop((left, right)); // one transport started, no receipt arrived
-        let (after, paid) = TaskAllowance::persisted(365240, a.clone(), task)
+        let (after, paid) = TaskAllowance::persisted(365240, a.clone(), task, Default::default())
             .await
             .unwrap();
         assert_eq!(paid, 295240);
         assert_eq!(after.available(None), 0);
-        let (increased, _) = TaskAllowance::persisted(435240, a.clone(), task)
+        let (increased, _) = TaskAllowance::persisted(435240, a.clone(), task, Default::default())
             .await
             .unwrap();
         let mut grant = increased.reserve(None, 61916, 1, None).await.unwrap();
@@ -277,7 +285,7 @@ mod tests {
             }))
             .await
             .unwrap();
-        let (again, billed) = TaskAllowance::persisted(435240, a, task).await.unwrap();
+        let (again, billed) = TaskAllowance::persisted(435240, a, task, Default::default()).await.unwrap();
         assert_eq!(billed, 295240 + 61916 + 132);
         assert_eq!(again.available(None), 70000 - 61916 - 132);
     }
