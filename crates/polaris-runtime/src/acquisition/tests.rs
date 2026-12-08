@@ -281,3 +281,151 @@ async fn history_reads_preserve_original_ranges_and_do_not_grant_a_private_origi
     .await
     .contains("WITNESS"));
 }
+
+#[tokio::test]
+async fn followup_compares_older_sources_only_with_full_authorized_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("test.db")).await.unwrap();
+    let workspace = dir.path().to_str().unwrap();
+    let task = store
+        .queue_task("check migration".into(), workspace, true)
+        .await
+        .unwrap();
+    let source_task = store
+        .queue_task("inspect server".into(), workspace, true)
+        .await
+        .unwrap();
+    let agent = AgentId::new();
+    let colleague = AgentId::new();
+    let earlier = store
+        .role_message(
+            source_task,
+            colleague,
+            vec![],
+            ChatKind::Tool,
+            "server was healthy; witness code M483".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let delivery = store
+        .role_message(
+            task,
+            agent,
+            vec![],
+            ChatKind::Delivery,
+            "The server retained its process and its health check passed.".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let fresh = store
+        .role_message(
+            source_task,
+            colleague,
+            vec![],
+            ChatKind::Tool,
+            "server witness now reports a different process".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let request = |body: String| {
+        crate::roles::message_request(
+            &ModelId::from("test"),
+            "",
+            None,
+            vec![Message {
+                role: Role::User,
+                images: vec![],
+                content: body,
+            }],
+        )
+    };
+    let partial = request("The server retained its process".into());
+    assert!(store
+        .delivered_in_request(task, agent, &partial)
+        .await
+        .unwrap()
+        .is_none());
+    let full =
+        request(serde_json::json!({"id":delivery.id,"content":delivery.content}).to_string());
+    assert!(store
+        .delivered_in_request(task, colleague, &full)
+        .await
+        .unwrap()
+        .is_none());
+    let delivered = store
+        .delivered_in_request(task, agent, &full)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivered.id, delivery.id);
+
+    let known = Acquired::default();
+    let need = "did the server retain its process";
+    let project = |msg: ChatMessage, topic: &'static str, need: String, seen: bool| {
+        let store = &store;
+        let workspace = dir.path();
+        let delivered = &delivered;
+        let known = &known;
+        async move {
+            let node = Node {
+                id: msg.id.to_string(),
+                owner: msg.task_id.to_string(),
+                same_original_question: false,
+                topic: topic.into(),
+                sources: vec![],
+                vector: vec![],
+                public: true,
+            };
+            let source = Source::Message {
+                id: msg.id.to_string(),
+                digest: hash(&msg.content),
+                start: 0,
+                end: msg.content.len(),
+            };
+            let coverage = seen.then(|| AnswerCoverage::new(&need, delivered));
+            project_source(
+                &Projection {
+                    store,
+                    task,
+                    workspace,
+                    need: &need,
+                    known,
+                    covered: coverage.as_ref(),
+                },
+                &node,
+                &source,
+                crate::llm::capacity::Room::default(),
+            )
+            .await
+            .unwrap()
+            .is_some()
+        }
+    };
+    assert!(!project(earlier.clone(), "inspect server", need.into(), true).await);
+    assert!(project(earlier.clone(), "inspect server", need.into(), false).await);
+    assert!(project(fresh, "inspect server", need.into(), true).await);
+    // Explicitly named sources, corroborating details absent from the answer,
+    // and matches which need semantic disambiguation remain independently readable.
+    assert!(
+        project(
+            earlier.clone(),
+            "inspect server",
+            format!("{need} {}", earlier.id),
+            true
+        )
+        .await
+    );
+    assert!(
+        project(
+            earlier.clone(),
+            "inspect server",
+            "server witness M483".into(),
+            true
+        )
+        .await
+    );
+    assert!(project(earlier, "audit socket ownership", need.into(), true).await);
+}
