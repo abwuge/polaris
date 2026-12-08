@@ -1296,11 +1296,11 @@ pub async fn respond_pending_with_context(
             }
             Err(error @ LlmError::TaskBudget { remaining, embedding_tokens, .. }) => {
                 spent.embedding_tokens = spent.embedding_tokens.saturating_add(embedding_tokens);
-                if remaining == 0 || optional_bytes == 0 { break Err(crate::roles::RoleError {message: error.to_string(), usage: spent}); }
+                if remaining == 0 || optional_bytes == 0 { break Err(crate::roles::RoleError::from_model(error, spent)); }
                 byte_budget = 0;
             }
             Err(LlmError::ContextLength) if optional_bytes>0 => byte_budget=optional_bytes/2,
-            Err(error)=>break Err(crate::roles::RoleError {message: error.to_string(), usage: spent}),
+            Err(error)=>break Err(crate::roles::RoleError::from_model(error, spent)),
         }
     };
     finish_chat_response(

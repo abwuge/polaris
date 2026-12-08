@@ -46,6 +46,10 @@ impl LlmClient for Client {
         .await
     }
 
+    fn output_token_ceiling(&self, model: &super::ModelId) -> Option<u32> { self.inner.output_token_ceiling(model) }
+    async fn input_token_bound(&self, request: &LlmRequest) -> Option<u64> {
+        self.inner.input_token_bound(request).await
+    }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         retry(RECOVERY_WINDOW, Some((self.task, self.agent)), || {
             self.inner.complete(request.clone())

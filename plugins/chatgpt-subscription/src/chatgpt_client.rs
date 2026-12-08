@@ -65,6 +65,11 @@ impl LlmClient for ChatGptClient {
         )
         .await
     }
+    async fn input_token_bound(&self, request: &LlmRequest) -> Option<u64> {
+        let token = self.auth.access_token(&self.provider_id).await.ok()?;
+        polaris_responses::responses::input_token_bound(&self.http, "https://api.openai.com/v1", Some(&token), &self.provider_id, request).await
+    }
+
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         let token = self
             .auth

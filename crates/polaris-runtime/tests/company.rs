@@ -279,9 +279,20 @@ impl LlmClient for Quality {
         }
     }
 }
+struct MeteredFixture(Arc<dyn LlmClient>);
+#[async_trait]
+impl LlmClient for MeteredFixture {
+    // Every text response constructed by this suite bills seven input tokens
+    // independent of its text. The test provider can state that contract.
+    async fn input_token_bound(&self, _: &LlmRequest) -> Option<u64> { Some(7) }
+    fn output_token_ceiling(&self, _: &ModelId) -> Option<u32> { Some(3) }
+    async fn complete(&self, req: LlmRequest) -> Result<LlmResponse,LlmError> { self.0.complete(req).await }
+    fn supports_image_generation(&self) -> bool { self.0.supports_image_generation() }
+    async fn generate_image(&self, req: polaris_runtime::llm::ImageGenerationRequest) -> Result<polaris_runtime::llm::GeneratedImage,LlmError> { self.0.generate_image(req).await }
+}
 fn binding(client: Arc<dyn LlmClient>, model: &str) -> RoleClient {
     RoleClient {
-        client,
+        client: Arc::new(MeteredFixture(client)),
         model: model.into(),
     }
 }

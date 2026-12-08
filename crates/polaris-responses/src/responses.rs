@@ -6,6 +6,28 @@ use serde_json::{json, Value};
 /// Optional provider-specific classification, before generic transport handling.
 pub type ErrorMapper = Option<fn(&Value) -> Option<LlmError>>;
 
+/// Count the same effective replay items that a Responses generation would
+/// send. The counter describes input, whereas inference can add generation
+/// framing. Budget the serialized non-input parameter envelope separately,
+/// using a byte allowance instead of a fitted token-count multiplier.
+pub async fn input_token_bound(
+    http: &reqwest::Client, endpoint: &str, token: Option<&str>, scope: &str, request: &LlmRequest,
+) -> Option<u64> {
+    let (history, _) = prepare_replay(endpoint, scope, request);
+    let mut body = json!({"model":request.model.0,"input":history.input});
+    if let Some(reasoning) = history.parameters.get("reasoning") { body["reasoning"] = reasoning.clone(); }
+    let mut outbound = http.post(format!("{}/responses/input_tokens", endpoint.trim_end_matches('/'))).json(&body);
+    if let Some(token) = token { outbound = outbound.bearer_auth(token); }
+    let response = outbound.send().await.ok()?.error_for_status().ok()?.json::<Value>().await.ok()?;
+    if response["object"] != "response.input_tokens" { return None; }
+    let count = response["input_tokens"].as_u64()?;
+    // The completion cap itself is added only after admission. Reserve enough
+    // bytes for its largest representable wire form, including the field name.
+    let mut envelope = history.parameters;
+    envelope["max_output_tokens"] = u32::MAX.into();
+    Some(count.saturating_add(serde_json::to_vec(&envelope).ok()?.len() as u64))
+}
+
 pub async fn complete(
     http: &reqwest::Client,
     endpoint: &str,
@@ -184,7 +206,9 @@ impl ResponseStream {
             Some("response.failed") => return Err(response_error(&event["response"]["error"], self.error_mapper)),
             Some("error") => return Err(response_error(event.get("error").unwrap_or(event), self.error_mapper)),
             Some("response.incomplete") => {
-                return Err(LlmError::Parse("模型生成未完成，请重试".into()))
+                return Err(LlmError::Incomplete { usage: event["response"]["usage"].as_object()
+                    .filter(|u| u.get("input_tokens").is_some_and(|v|v.is_u64()) && u.get("output_tokens").is_some_and(|v|v.is_u64()))
+                    .map(|_|super::responses_usage(&event["response"]["usage"])) })
             }
             _ => {}
         }

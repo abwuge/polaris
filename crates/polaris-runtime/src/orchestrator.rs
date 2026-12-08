@@ -259,9 +259,11 @@ impl Orchestrator {
         task: TaskId,
         node: &AgentNode,
         inner: Arc<dyn LlmClient>,
+        allowance: Option<Arc<crate::llm::allowance::TaskAllowance>>,
+        output_ceiling: Option<u32>,
     ) -> Arc<dyn LlmClient> {
         let inner = crate::llm::retry::scoped(inner, task, node.id);
-        let inner = crate::llm::durable::scoped(inner, self.store.clone(), task, node.id);
+        let inner = crate::llm::durable::scoped_with_budget(inner, self.store.clone(), task, node.id, allowance, output_ceiling);
         let inner = self
             .memory
             .as_ref()
@@ -407,6 +409,7 @@ impl Orchestrator {
             previous_status,
             review_saved_work: recovery.is_some() || previous_status.is_some_and(|s| s != TaskStatus::Succeeded),
             started: Instant::now(),
+            allowance: self.config.budget.max_tokens.map(crate::llm::allowance::TaskAllowance::new),
             usage: Mutex::new(BudgetUsage::default()),
             events: Mutex::new(Telemetry::new(id, latest_event)),
             event_start: round.event_start,
@@ -439,6 +442,7 @@ impl Orchestrator {
             Ok(completion) => completion.preserved_status.unwrap_or(TaskStatus::Succeeded),
             Err(OrchestratorError::Cancelled) => TaskStatus::Aborted,
             Err(OrchestratorError::PausedForUpdate) => TaskStatus::Pending,
+            Err(OrchestratorError::Role(error)) if error.budget_blocked => TaskStatus::Halted,
             Err(OrchestratorError::BudgetExhausted | OrchestratorError::Blocked(_)) => TaskStatus::Halted,
             Err(_) => TaskStatus::Failed,
         };
@@ -480,6 +484,7 @@ impl Orchestrator {
             verification: run.last_verification.lock().await.clone(),
         };
         match result {
+            Err(OrchestratorError::Role(error)) if error.budget_blocked => Ok(report),
             Err(
                 e @ (OrchestratorError::Store(_)
                 | OrchestratorError::Workspace(_)
@@ -501,6 +506,7 @@ struct RunContext {
     previous_status: Option<TaskStatus>,
     review_saved_work: bool,
     started: Instant,
+    allowance: Option<Arc<crate::llm::allowance::TaskAllowance>>,
     usage: Mutex<BudgetUsage>,
     events: Mutex<Telemetry>,
     event_start: EventSeq,
@@ -515,6 +521,17 @@ struct RunContext {
     last_verification: Mutex<Option<VerificationOutcome>>,
 }
 impl RunContext {
+    async fn output_ceiling(&self, node: &AgentNode, model: &ModelId) -> Option<u32> {
+        self.allowance.as_ref()?;
+        let selection = self.runner.model_selection.as_ref()?;
+        let limits = if let Some(binding) = &node.model_binding {
+            selection.models.limits_for_profile(&binding.profile_id, &model.0).await
+        } else {
+            selection.models.limits_for(self.task, node.role, &model.0).await
+        };
+        limits.and_then(|limit| limit.output)
+    }
+
     async fn binding(&self, role: AgentRole) -> Result<RoleClient> {
         let Some(selection) = &self.runner.model_selection else {
             return Ok(self.runner.binding(role).clone());
@@ -851,7 +868,7 @@ impl RunContext {
                         &self.runner.store,
                         self.task,
                         node.id,
-                        &crate::llm::durable::scoped(binding.client.clone(), self.runner.store.clone(), self.task, node.id),
+                        &crate::llm::durable::scoped_with_budget(binding.client.clone(), self.runner.store.clone(), self.task, node.id, self.allowance.clone(), self.output_ceiling(&node, &binding.model).await),
                         &binding.model,
                         reply,
                     ),

@@ -119,8 +119,8 @@ impl Executor {
     /// A connection with no declared context window can reject a single
     /// recent tool result before there is any older history to compact.
     /// Reproject only recoverable observations, never instructions or checks.
-    pub(super) async fn reduce_tool_observation(&mut self) -> Result<bool> {
-        let Some((store, task, _)) = &self.durable else {
+    pub(super) async fn reduce_tool_observation(&mut self, shortfall: Option<usize>) -> Result<bool> {
+        let Some((store, task, agent)) = &self.durable else {
             return Ok(false);
         };
         let mut candidates: Vec<_> = self
@@ -129,6 +129,7 @@ impl Executor {
             .enumerate()
             .filter(|(_, entry)| {
                 !entry.observation.is_empty()
+                    && !(shortfall.is_some() && matches!(entry.step, ExecutorStep::Run { required:true, .. }))
                     && (matches!(entry.step, ExecutorStep::Read { .. })
                         && entry.read_total.is_some()
                         || matches!(
@@ -149,17 +150,14 @@ impl Executor {
                     serde_json::to_string(file).unwrap_or_default()
                 )
             } else {
-                let seq: Option<i64> =
-                    sqlx::query_scalar("SELECT seq FROM chat_messages WHERE id=? AND task_id=?")
-                        .bind(entry.activity_id.unwrap().to_string())
-                        .bind(task.to_string())
-                        .fetch_optional(&store.pool)
-                        .await
-                        .map_err(crate::store::StoreError::from)?;
+                let seq = saved_observation_seq(store, *task, *agent, entry).await?;
                 let Some(seq) = seq else { continue };
                 format!(" [Read the original using conversation.read task_id={task}, view=observation, include_activity=true, cursor.seq={seq}.]")
             };
-            let retained = truncate(&entry.observation, size / 2);
+            let bytes = shortfall.map_or(size / 2, |missing| {
+                size.saturating_sub(missing).saturating_sub(hint.len()).saturating_sub(" (truncated)".len())
+            });
+            let retained = truncate(&entry.observation, bytes);
             if retained.len() + hint.len()
                 >= size + entry.recovery_hint.as_ref().map_or(0, String::len)
             {

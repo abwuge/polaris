@@ -319,7 +319,7 @@ impl RunContext {
         // obtained from the role's durable transcript and control projection.
         let client = binding.client.execution_session().unwrap_or_else(|| binding.client.clone());
         let mut executor = Executor::new(
-            self.runner.scoped_client(self.task, node, client),
+            self.runner.scoped_client(self.task, node, client, self.allowance.clone(), self.output_ceiling(node, &binding.model).await),
             binding.model.clone(), workspace.clone(), goal.clone(),
             node.verification.as_ref().map(|v| v.criteria.clone()).unwrap_or_default(),
         )
@@ -682,7 +682,7 @@ impl RunContext {
                             let client = binding.client.execution_session()
                                 .unwrap_or_else(|| binding.client.clone());
                             QualityGate::new(
-                                self.runner.scoped_client(self.task, &quality, client),
+                                self.runner.scoped_client(self.task, &quality, client, self.allowance.clone(), self.output_ceiling(&quality, &binding.model).await),
                                 binding.model.clone(),
                             ).with_chat(self.runner.store.clone(), quality.id)
                         }).await;

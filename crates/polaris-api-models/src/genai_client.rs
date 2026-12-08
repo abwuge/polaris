@@ -183,6 +183,13 @@ impl LlmClient for GenaiClient {
         )
         .await
     }
+    async fn input_token_bound(&self, request: &LlmRequest) -> Option<u64> {
+        if self.protocol != "openai" { return None; }
+        let target = self.inner.resolve_service_target(ModelIden::new(AdapterKind::OpenAIResp, request.model.0.clone())).await.ok()?;
+        let token = target.auth.single_key_value().ok();
+        polaris_responses::responses::input_token_bound(&self.http, target.endpoint.base_url(), token.as_deref(), &self.replay_scope, request).await
+    }
+
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         if self.protocol == "openai" {
             let target = self

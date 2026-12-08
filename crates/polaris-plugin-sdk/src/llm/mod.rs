@@ -34,11 +34,13 @@ pub enum LlmError {
     Provider(String),
     #[error("{0}")]
     Parse(String),
+    #[error("模型回复未完整生成，当前操作未执行。")]
+    Incomplete { usage: Option<TokenUsage> },
 }
 
 fn budget_message(remaining: u64, input: Option<u64>, output: u32) -> String {
     match input {
-        Some(input) => format!("任务剩余 {remaining} token。按最近同模型请求实测用量估算，本次完整输入约 {input}、输出约 {output} token。请求尚未发送。"),
+        Some(input) => format!("任务剩余 {remaining} token。本次完整输入需按其已计费用量或保守的请求大小预留 {input}，并为输出预留 {output} token。可通过原件游标读取较小范围。请求尚未发送。"),
         None => format!("任务剩余 {remaining} token，当前没有可用于模型调用的余额。请求尚未发送。"),
     }
 }
@@ -247,6 +249,15 @@ pub trait LlmClient: Send + Sync {
     async fn generate_image(&self, _request: ImageGenerationRequest) -> Result<GeneratedImage, LlmError> {
         Err(LlmError::Provider("当前连接未提供原生图像生成工具".into()))
     }
+
+    /// Optional provider-specific preflight for the effective input. Return a
+    /// conservative token allowance including transport framing, or None when
+    /// the binding has no trusted count. No generation may be issued here.
+    async fn input_token_bound(&self, _request: &LlmRequest) -> Option<u64> { None }
+
+    /// A provider exposing a deterministic ceiling can allow concurrent use of
+    /// a finite task budget even without a model discovery inventory.
+    fn output_token_ceiling(&self, _model: &ModelId) -> Option<u32> { None }
 
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError>;
     async fn compact(&self, _request: LlmRequest) -> Result<CompactResponse, LlmError> {

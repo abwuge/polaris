@@ -9,10 +9,19 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub(crate) fn scoped(inner: Arc<dyn LlmClient>, store: Arc<Store>, task: TaskId, agent: AgentId) -> Arc<dyn LlmClient> {
-    Arc::new(Client { inner, store, task, agent })
+    scoped_with_budget(inner, store, task, agent, None, None)
+}
+
+pub(crate) fn scoped_with_budget(
+    inner: Arc<dyn LlmClient>, store: Arc<Store>, task: TaskId, agent: AgentId,
+    allowance: Option<Arc<super::allowance::TaskAllowance>>, output_ceiling: Option<u32>,
+) -> Arc<dyn LlmClient> {
+    Arc::new(Client { inner, store, task, agent, allowance, output_ceiling })
 }
 
 struct Client {
+    allowance: Option<Arc<super::allowance::TaskAllowance>>,
+    output_ceiling: Option<u32>,
     inner: Arc<dyn LlmClient>,
     store: Arc<Store>,
     task: TaskId,
@@ -41,6 +50,23 @@ struct RequestUsage {
 }
 
 impl RequestUsage {
+    #[cfg(test)]
+    fn estimate(&self, bytes: u64, appends_to_replay: bool) -> u64 {
+        let scaled = |bytes: u64| {
+            let tokens =
+                (u128::from(bytes) * u128::from(self.input)).div_ceil(u128::from(self.bytes));
+            u64::try_from(tokens).unwrap_or(u64::MAX)
+        };
+        if appends_to_replay {
+            // The previous completion becomes part of the next provider input.
+            (u64::from(self.input) + u64::from(self.output))
+                .saturating_add(scaled(bytes.saturating_sub(self.bytes)))
+        } else {
+            scaled(bytes)
+        }
+    }
+
+    #[cfg(test)]
     fn check(
         &self,
         remaining: u64,
@@ -51,18 +77,7 @@ impl RequestUsage {
         if self.bytes == 0 || self.input == 0 {
             return Ok(());
         }
-        let scaled = |bytes: u64| {
-            let tokens =
-                (u128::from(bytes) * u128::from(self.input)).div_ceil(u128::from(self.bytes));
-            u64::try_from(tokens).unwrap_or(u64::MAX)
-        };
-        let input = if appends_to_replay {
-            // The previous completion becomes part of the next provider input.
-            (u64::from(self.input) + u64::from(self.output))
-                .saturating_add(scaled(bytes.saturating_sub(self.bytes)))
-        } else {
-            scaled(bytes)
-        };
+        let input = self.estimate(bytes, appends_to_replay);
         let output = max_output.map_or(self.output, |limit| self.output.min(limit));
         if input.saturating_add(u64::from(output)) > remaining {
             return Err(LlmError::TaskBudget {
@@ -92,36 +107,76 @@ fn storage(error: crate::store::StoreError) -> LlmError {
 #[async_trait::async_trait]
 impl LlmClient for Client {
     async fn complete(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        let Some(key) = &request.prompt_cache_key else {
-            return self.inner.complete(request).await;
+        let stream = request.prompt_cache_key.as_ref().map(|key| format!("model:{key}"));
+        let mut state: Timeline = if let Some(stream) = &stream {
+            self.store.context_state(self.task, self.agent, stream).await.map_err(storage)?.unwrap_or_default()
+        } else {
+            Timeline::default()
         };
-        let stream = format!("model:{key}");
-        let mut state: Timeline = self.store.context_state(self.task, self.agent, &stream)
-            .await.map_err(storage)?.unwrap_or_default();
         let logical = request.response_input();
         let serialized = serde_json::to_string(&logical).expect("serialize context items");
         let bytes = serialized.len() as u64;
         let system_hash = crate::util::hash(request.system.as_deref().unwrap_or_default());
         let binding = self.inner.execution_identity();
         let model = request.model.0.clone();
-        if let Some(remaining) = crate::acquisition::FRAME
-            .try_with(|frame| frame.task_tokens_left)
-            .ok()
-            .flatten()
-        {
-            if remaining == 0 {
-                return Err(LlmError::TaskBudget { remaining, input: None, output: 0, embedding_tokens: 0 });
+        let remaining = crate::acquisition::FRAME.try_with(|frame| frame.task_tokens_left).ok().flatten();
+        // No cache key and the first request for a new role/QA stream still spend
+        // the same task allowance. A cold packet uses a conservative UTF-8 byte
+        // proxy; changed content must never inherit a prior token-density estimate.
+        let mut reservation = None;
+        if self.allowance.is_some() || remaining.is_some() {
+            let measured = state.measured.as_ref().filter(|prior| prior.input > 0 && prior.bytes > 0
+                && prior.model == model && prior.system_hash == system_hash && prior.binding == binding);
+            let replay = state.replay.as_ref().or(request.replay.as_ref()).filter(|prev| logical.starts_with(&prev.logical_input));
+            // A response/input-token ratio is not an upper bound, including for a
+            // fresh reviewer sharing the business model. Reuse an actual billed
+            // count only for byte-identical per-item history on this stream/binding.
+            // Changed packets use the full physical UTF-8 input as a conservative
+            // text allowance. Input bytes are a proxy, never a billed token figure.
+            let same_input = measured.is_some() && state.logical_hashes.len() == logical.len()
+                && state.logical_hashes.iter().zip(&logical)
+                    .all(|(prior, item)| prior == &hash(std::slice::from_ref(item)));
+            let mut input = if let Some(sample) = measured.filter(|_| same_input) {
+                u64::from(sample.input)
+            } else if let Some(prev) = replay {
+                let reused = if logical.len() == prev.logical_input.len() { prev.sent_len } else { prev.input.len() };
+                let physical = prev.input.get(..reused).unwrap_or(&prev.input);
+                let suffix = &logical[prev.logical_input.len()..];
+                let body_bytes = serde_json::to_vec(physical).map_or(u64::MAX, |v| v.len() as u64)
+                    .saturating_add(serde_json::to_vec(suffix).map_or(u64::MAX, |v| v.len() as u64));
+                // For a true append, its already charged provider input/output is
+                // known. All newly appended bytes are conservatively available
+                // for tokenization; unrelated replacement packets never inherit it.
+                if let Some(sample) = measured.filter(|_| !suffix.is_empty()) {
+                    (u64::from(sample.input) + u64::from(sample.output))
+                        .saturating_add(serde_json::to_vec(suffix).map_or(u64::MAX,|v|v.len() as u64))
+                        .min(body_bytes)
+                } else { body_bytes }
+            } else { bytes };
+            let ceiling = request.max_tokens.into_iter().chain(self.output_ceiling)
+                .chain(self.inner.output_token_ceiling(&request.model)).min();
+            let expected = measured.map_or(1, |sample| sample.output.max(1)).min(ceiling.unwrap_or(u32::MAX));
+            let account = self.allowance.clone().unwrap_or_else(||super::allowance::TaskAllowance::new(remaining.unwrap()));
+            if input.saturating_add(u64::from(expected.max(1))) > account.available(remaining) {
+                let mut count_request = request.clone();
+                if state.replay.is_some() { count_request.replay = state.replay.clone(); }
+                if let Some(provider_bound) = self.inner.input_token_bound(&count_request).await {
+                    input = input.min(provider_bound);
+                }
             }
-            if let Some(measured) = state.measured.as_ref().filter(|prior| {
-                prior.model == model && prior.system_hash == system_hash && prior.binding == binding
-            }) {
-                let appends = state.replay.as_ref().is_some_and(|previous| {
-                    logical.len() > previous.logical_input.len()
-                        && logical.starts_with(&previous.logical_input)
-                });
-                measured.check(remaining, bytes, appends, request.max_tokens)?;
+            let grant = account.reserve(remaining, input, expected, ceiling).await?;
+            // Preserve provider defaults when its advertised maximum already fits.
+            // A task-selected cap is transmitted only when it constrains the reply.
+            if ceiling.is_none_or(|declared| grant.output_limit < declared) {
+                request.max_tokens = Some(grant.output_limit);
             }
+            reservation = Some(grant);
         }
+        let Some(stream) = stream else {
+            let result = self.inner.complete(request).await;
+            if let Some(grant) = reservation { grant.finish(&result); }
+            return result;
+        };
         // The journal holds the actual logical input deltas; the replay
         // holds the provider's committed prefix. Only hashes are needed here
         // to find the next logical delta, not a third copy of the transcript.
@@ -144,6 +199,7 @@ impl LlmClient for Client {
             input_hash=%logical_hash, "durable model request");
         request.replay = state.replay.clone();
         let result = self.inner.complete(request).await;
+        if let Some(grant) = reservation { grant.finish(&result); }
         match result {
             Ok(response) => {
                 if response.replay.as_ref().is_some_and(|history| history.sent_len > history.input.len()) {

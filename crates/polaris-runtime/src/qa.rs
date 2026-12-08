@@ -171,9 +171,23 @@ impl QualityGate {
                     >= limit
             });
         let mut spent = TokenUsage::default();
+        let mut by_reference = false;
+        let mut opened = HashSet::new();
         let (submission, parsed, usage) = loop {
             let base = if fresh { &empty } else { &*history };
-            let submission = base.submission(&evidence, &checks, &outputs, accepted);
+            let mut submission = base.submission(&evidence, &checks, &outputs, accepted);
+            if by_reference {
+                let mut update: serde_json::Value = serde_json::from_str(&submission.content).expect("generated QA submission");
+                for item in update["new_tool_output_excerpts"].as_array_mut().expect("receipt list") {
+                    let Some(id) = item["evidence_id"].as_str() else { continue };
+                    let Some(text) = item["excerpt"].as_str() else { continue };
+                    if !opened.contains(id) {
+                        *item = serde_json::json!({"evidence_id":id, "source_bytes":text.len(), "operation":text.lines().next().unwrap_or_default()});
+                    }
+                }
+                update["available_evidence"] = "Some authorized tool receipts are represented by their ID and operation. If a missing body is necessary for acceptance, return {\"open_evidence\":[\"evidence_id\"]} before deciding. Operation labels never prove an omitted result. Other original criteria and check results still apply.".into();
+                submission.content = update.to_string();
+            }
             let mut messages = base.messages.clone();
             messages.push(submission.clone());
             let request = self.client.complete(message_request(
@@ -199,6 +213,25 @@ impl QualityGate {
             };
             match result {
                 Ok(mut response) => {
+                    if by_reference {
+                        let (decision, usage) = parse_response::<ReviewDecision>(response)?;
+                        spent.add(usage);
+                        match decision {
+                            ReviewDecision::Verdict(verdict) => break (submission, verdict, spent),
+                            ReviewDecision::Open { open_evidence } => {
+                                let before = opened.len();
+                                for id in open_evidence {
+                                    if outputs.iter().any(|(known, _)| *known == id) {
+                                        opened.insert(id);
+                                    }
+                                }
+                                if opened.len() == before {
+                                    return Err(RoleError {message:"Independent review requested no new available evidence.".into(), usage:spent, budget_blocked:false});
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     response.usage.add(spent);
                     let (parsed, usage) = parse_response::<ParsedOutcome>(response)?;
                     break (submission, parsed, usage);
@@ -207,13 +240,13 @@ impl QualityGate {
                 // current receipt, including earlier observations, when the prefix no longer fits.
                 Err(error @ LlmError::TaskBudget { remaining, embedding_tokens, .. }) => {
                     spent.embedding_tokens = spent.embedding_tokens.saturating_add(embedding_tokens);
-                    if remaining == 0 || base.messages.is_empty() {
-                        return Err(RoleError { message: error.to_string(), usage: spent });
-                    }
-                    fresh = true;
+                    if remaining == 0 { return Err(RoleError::from_model(error, spent)); }
+                    if !base.messages.is_empty() { fresh = true; }
+                    else if !by_reference && !outputs.is_empty() { by_reference = true; }
+                    else { return Err(RoleError::from_model(error, spent)); }
                 }
                 Err(LlmError::ContextLength) if !base.messages.is_empty() => fresh = true,
-                Err(error) => return Err(RoleError { message: error.to_string(), usage: spent }),
+                Err(error) => return Err(RoleError::from_model(error, spent)),
             }
         };
         let verdict = Message {
@@ -234,10 +267,12 @@ impl QualityGate {
             .last()
             .map(|event| event.seq)
             .or(history.last_event);
-        history.last_output_ids = outputs.iter().map(|(id, _)| id.clone()).collect();
+        // A receipt only listed by reference was never seen in this review's
+        // prompt history. A later revision must still be able to reopen it.
+        history.last_output_ids = if by_reference { Vec::new() } else { outputs.iter().map(|(id, _)| id.clone()).collect() };
         history
             .evidence_ids
-            .extend(checks.into_iter().chain(outputs).map(|(id, _)| id));
+            .extend(checks.into_iter().chain(outputs.into_iter().filter(|(id, _)| !by_reference || opened.contains(id))).map(|(id, _)| id));
         let outcome = VerificationOutcome {
             passed: parsed.passed,
             independent_reviewed: true,
@@ -317,6 +352,13 @@ impl ReviewHistory {
             content: update.to_string(),
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReviewDecision {
+    Open { open_evidence: Vec<String> },
+    Verdict(ParsedOutcome),
 }
 
 #[derive(Deserialize, Serialize)]

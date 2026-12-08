@@ -957,14 +957,18 @@ impl Executor {
                         }
                         break response;
                     }
-                    Err(error @ LlmError::TaskBudget { remaining, embedding_tokens, .. }) => {
+                    Err(error @ LlmError::TaskBudget { remaining, input, output, embedding_tokens }) => {
                         self.pending_usage.embedding_tokens = self.pending_usage.embedding_tokens.saturating_add(embedding_tokens);
-                        if remaining == 0 || !self.project_saved_tool_observation().await? {
-                            return Err(error.into());
+                        if remaining == 0 { return Err(error.into()); }
+                        if !self.project_saved_tool_observation().await? {
+                            let shortfall = input.unwrap_or(remaining).saturating_add(u64::from(output)).saturating_sub(remaining);
+                            if !self.reduce_tool_observation(Some(usize::try_from(shortfall).unwrap_or(usize::MAX))).await? {
+                                return Err(error.into());
+                            }
                         }
                     }
                     Err(LlmError::ContextLength) if self.context.enabled => {
-                        if self.reduce_tool_observation().await? {
+                        if self.reduce_tool_observation(None).await? {
                             continue;
                         }
                         if self.context_client.uses_remote_compaction(&self.model) && compacted_this_step {
@@ -974,6 +978,10 @@ impl Executor {
                             return Err(LlmError::ContextLength.into());
                         }
                         compacted_this_step = true;
+                    }
+                    Err(error @ LlmError::Incomplete { usage: Some(billed) }) => {
+                        self.pending_usage.add(billed);
+                        return Err(error.into());
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -1085,7 +1093,9 @@ impl Executor {
         match result {
             Ok((ModelDecision::Plan(plan), _)) => Ok((WaitingAction::Plan(plan), usage)),
             Ok((ModelDecision::Reply(reply), _)) => Ok((WaitingAction::Reply(reply), usage)),
-            Err(error) => Err(crate::roles::RoleError { message: error.to_string(), usage }),
+            Err(ExecutorError::Llm(error @ LlmError::Incomplete { .. })) => Err(crate::roles::RoleError { message: error.to_string(), usage, budget_blocked:false }),
+            Err(ExecutorError::Llm(error)) => Err(crate::roles::RoleError::from_model(error, usage)),
+            Err(error) => Err(crate::roles::RoleError { message: error.to_string(), usage, budget_blocked: false }),
         }
     }
 
@@ -2111,7 +2121,9 @@ mod tests {
         assert!(!executor.project_saved_tool_observation().await.unwrap());
         executor.history[0].activity_id = original;
         executor.append_context("QA requires exact results before release".into());
-        executor.task_tokens_left = Some(50_000);
+        // Establish the full-packet measurement without a token ceiling;
+        // the following resumed request exercises the explicit tight allowance.
+        executor.task_tokens_left = None;
         executor.decide_step(None).await.unwrap();
         let persisted = executor.save_state();
         let mut resumed = Executor::new(

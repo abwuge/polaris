@@ -36,6 +36,12 @@ impl LlmClient for ReasoningClient {
         Some(Arc::new(Self { inner: self.inner.execution_session()?, effort: self.effort }))
     }
 
+    fn output_token_ceiling(&self, model: &super::ModelId) -> Option<u32> { self.inner.output_token_ceiling(model) }
+    async fn input_token_bound(&self, request: &LlmRequest) -> Option<u64> {
+        let mut request = request.clone();
+        request.reasoning_effort = Some(self.effort);
+        self.inner.input_token_bound(&request).await
+    }
     async fn complete(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
         request.reasoning_effort = Some(self.effort);
         self.inner.complete(request).await
