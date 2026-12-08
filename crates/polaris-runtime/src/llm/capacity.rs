@@ -46,14 +46,16 @@ impl Room {
             serde_json::to_vec(&r.input).map_or(0, |b| b.len())
                 .saturating_sub(serde_json::to_vec(&r.logical_input).map_or(0, |b| b.len()))
         }).unwrap_or_default();
-        let input = observed.filter(|o| o.input_tokens > 0 && o.model == request.model.0 &&
-            o.system_hash == crate::util::hash(request.system.as_deref().unwrap_or_default()))
-            .map(|o| o.input_tokens.saturating_add(o.output_tokens).saturating_add(input.saturating_sub(o.base_bytes)))
+        let compatible = observed.filter(|o| o.input_tokens > 0 && o.model == request.model.0 &&
+            o.system_hash == crate::util::hash(request.system.as_deref().unwrap_or_default()));
+        let input = compatible.map(|o| o.input_tokens.saturating_add(o.output_tokens).saturating_add(input.saturating_sub(o.base_bytes)))
             .unwrap_or_else(|| input.saturating_add(u32::try_from(replay).unwrap_or(u32::MAX)));
-        // With no response cap from the caller or provider, use measured output
-        // from this role/model, or allow a first response as large as its input.
-        let reserve = request.max_tokens.or(limits.output)
-            .unwrap_or_else(|| observed.map(|o| o.output_tokens).filter(|n| *n > 0).unwrap_or(input.max(1)));
+        // A published output maximum is a ceiling, not the expected reply
+        // size. Honor an explicit response contract or the last comparable
+        // completion. With neither, reserve an answer the size of this input.
+        let expected = request.max_tokens.or_else(|| compatible.map(|o|o.output_tokens).filter(|n|*n>0))
+            .unwrap_or(input.max(1));
+        let reserve = limits.output.map_or(expected, |limit|limit.min(expected));
         let combined = limits.context.map(|n| n.saturating_sub(reserve));
         let max_input = combined.into_iter().chain(limits.input).min();
         if let Some(max) = max_input { room.bytes = max.saturating_sub(input); }

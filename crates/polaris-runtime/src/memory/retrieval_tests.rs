@@ -712,6 +712,22 @@ async fn verified_source_supplies_navigation_but_its_independent_cause_and_user_
     assert!(ids.contains(&why.id) && ids.contains(&pref.id));
 }
 
+#[test]
+fn a_provider_output_maximum_does_not_consume_the_whole_window_for_short_replies() {
+    let mut req=request();
+    req.max_tokens=None;
+    let measured=crate::llm::capacity::ObservedContext {
+        model:req.model.0.clone(), system_hash:crate::util::hash(req.system.as_deref().unwrap_or_default()),
+        base_bytes:crate::llm::capacity::ObservedContext::base_bytes(&req),
+        input_tokens:200, output_tokens:20,..Default::default()
+    };
+    let limits=polaris_core::ModelLimits{context:Some(1000),input:Some(1000),output:Some(1000)};
+    let available=crate::llm::capacity::Room::for_request(&req,Some(limits),None,Some(&measured));
+    assert_eq!(available.bytes,760);
+    req.max_tokens=Some(700);
+    assert_eq!(crate::llm::capacity::Room::for_request(&req,Some(limits),None,Some(&measured)).bytes,80);
+}
+
 #[tokio::test]
 async fn an_unknown_model_rejecting_optional_evidence_receives_the_original_request() {
     struct CapacityBoundary(Mutex<Vec<LlmRequest>>);
