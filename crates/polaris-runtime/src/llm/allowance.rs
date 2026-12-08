@@ -4,9 +4,9 @@ use super::LlmError;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-#[derive(Debug)]
 pub(crate) struct TaskAllowance {
     limit: u64,
+    persistent: Option<(Arc<crate::Store>, polaris_core::TaskId)>,
     state: Mutex<Balance>,
     changed: Notify,
 }
@@ -20,17 +20,72 @@ struct Balance {
 pub(crate) struct Reservation {
     owner: Arc<TaskAllowance>,
     tokens: u64,
+    attempt: Option<String>,
     pub output_limit: u32,
 }
 
 impl TaskAllowance {
     pub(crate) fn new(limit: u64) -> Arc<Self> {
-        Arc::new(Self { limit, state: Mutex::default(), changed: Notify::new() })
+        Arc::new(Self {
+            limit,
+            persistent: None,
+            state: Mutex::default(),
+            changed: Notify::new(),
+        })
+    }
+
+    /// Old databases have a persisted task total and per-request durable
+    /// receipts but no pre-dispatch reservations. Seed once; subsequent
+    /// restarts use the transactionally updated ledger.
+    pub(crate) async fn persisted(
+        limit: u64,
+        store: Arc<crate::Store>,
+        task: polaris_core::TaskId,
+    ) -> crate::store::Result<(Arc<Self>, u64)> {
+        let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let id = task.to_string();
+        // Previous releases and an intervening unlimited run can add receipts
+        // outside this ledger. Bring the known cumulative total forward, without
+        // ever releasing an uncertain attempt or adding the same bill twice.
+        {
+            let recorded:i64=sqlx::query_scalar("SELECT COALESCE(SUM(tokens),0) FROM task_request_costs WHERE task_id=? AND state='billed'")
+                .bind(&id).fetch_one(&mut *tx).await?;
+            let progress: i64 = sqlx::query_scalar(
+                "SELECT COALESCE((SELECT tokens_used FROM task_progress WHERE task_id=?),0)",
+            )
+            .bind(&id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let receipts: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(COALESCE(json_extract(body,'$.usage.input_tokens'),0) + COALESCE(json_extract(body,'$.usage.output_tokens'),0) + COALESCE(json_extract(body,'$.usage.embedding_tokens'),0)),0) FROM context_events WHERE task_id=? AND kind='response' AND stream LIKE 'model:%'")
+                .bind(&id).fetch_one(&mut *tx).await?;
+            sqlx::query("INSERT INTO task_request_costs(task_id,attempt,state,tokens) VALUES(?,'prior','billed',?) ON CONFLICT(task_id,attempt) DO UPDATE SET tokens=tokens+excluded.tokens")
+                .bind(&id).bind(progress.max(receipts).saturating_sub(recorded).max(0)).execute(&mut *tx).await?;
+        }
+        let (billed,held):(i64,i64)=sqlx::query_as("SELECT COALESCE(SUM(CASE WHEN state='billed' THEN tokens ELSE 0 END),0),COALESCE(SUM(CASE WHEN state!='billed' THEN tokens ELSE 0 END),0) FROM task_request_costs WHERE task_id=?")
+            .bind(&id).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        let initial = u64::try_from(billed).unwrap_or(u64::MAX);
+        let used = initial.saturating_add(u64::try_from(held).unwrap_or(u64::MAX));
+        Ok((
+            Arc::new(Self {
+                limit,
+                persistent: Some((store, task)),
+                state: Mutex::new(Balance {
+                    billed: used,
+                    reserved: 0,
+                }),
+                changed: Notify::new(),
+            }),
+            initial,
+        ))
     }
 
     pub(crate) fn available(&self, caller_left: Option<u64>) -> u64 {
         let state = self.state.lock().unwrap();
-        self.limit.saturating_sub(state.billed).min(caller_left.unwrap_or(u64::MAX)).saturating_sub(state.reserved)
+        self.limit
+            .saturating_sub(state.billed)
+            .min(caller_left.unwrap_or(u64::MAX))
+            .saturating_sub(state.reserved)
     }
 
     pub(crate) async fn reserve(
@@ -48,20 +103,31 @@ impl TaskAllowance {
                 let mut state = self.state.lock().unwrap();
                 // Caller accounting also includes operations outside text completions
                 // (e.g. embeddings). Its bill and this ledger overlap: never add them.
-                let remaining = self.limit.saturating_sub(state.billed)
+                let remaining = self
+                    .limit
+                    .saturating_sub(state.billed)
                     .min(caller_left.unwrap_or(u64::MAX));
                 let minimum = input.saturating_add(u64::from(expected_output.max(1)));
                 let available = remaining.saturating_sub(state.reserved);
                 if minimum <= available {
-                    let output_limit = output_limit.unwrap_or(u32::MAX)
+                    let output_limit = output_limit
+                        .unwrap_or(u32::MAX)
                         .min(u32::try_from(available - input).unwrap_or(u32::MAX));
                     let tokens = input.saturating_add(u64::from(output_limit));
                     state.reserved = state.reserved.saturating_add(tokens);
-                    return Ok(Reservation { owner: self.clone(), tokens, output_limit });
+                    return Ok(Reservation {
+                        owner: self.clone(),
+                        tokens,
+                        attempt: None,
+                        output_limit,
+                    });
                 }
                 if minimum > remaining || state.reserved == 0 {
                     return Err(LlmError::TaskBudget {
-                        remaining, input: Some(input), output: expected_output, embedding_tokens: 0,
+                        remaining,
+                        input: Some(input),
+                        output: expected_output,
+                        embedding_tokens: 0,
                     });
                 }
             }
@@ -73,17 +139,71 @@ impl TaskAllowance {
 }
 
 impl Reservation {
-    pub fn finish(self, result: &Result<super::LlmResponse, super::LlmError>) {
-        match result {
-            Ok(response) => self.settle(response.usage.total()),
-            Err(super::LlmError::Incomplete { usage: Some(usage) }) => self.settle(usage.total()),
-            // The provider acknowledged generation but omitted usage. Its
-            // reserved allowance remains unavailable for this task run.
-            Err(super::LlmError::Incomplete { usage: None }) => {
-                self.owner.state.lock().unwrap().billed += self.tokens;
-            }
-            Err(_) => {}
+    /// Insert the full possible fee immediately before invoking the transport.
+    /// A process kill or dropped future leaves this row held. It is not a bill.
+    pub async fn mark_sending(&mut self) -> Result<(), LlmError> {
+        let Some((store, task)) = &self.owner.persistent else {
+            return Ok(());
+        };
+        let attempt = uuid::Uuid::new_v4().to_string();
+        let amount = i64::try_from(self.tokens).map_err(|_| {
+            LlmError::Provider("Requested reservation exceeds ledger range.".into())
+        })?;
+        let limit = i64::try_from(self.owner.limit).unwrap_or(i64::MAX);
+        let mut tx = store
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(ledger_error)?;
+        let used: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(tokens),0) FROM task_request_costs WHERE task_id=?",
+        )
+        .bind(task.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(ledger_error)?;
+        if amount > limit.saturating_sub(used) {
+            return Err(LlmError::TaskBudget {
+                remaining: limit.saturating_sub(used).max(0) as u64,
+                input: Some(self.tokens - u64::from(self.output_limit)),
+                output: self.output_limit,
+                embedding_tokens: 0,
+            });
         }
+        sqlx::query("INSERT INTO task_request_costs(task_id,attempt,state,tokens) VALUES(?,?,'sent_or_unknown',?)")
+            .bind(task.to_string()).bind(&attempt).bind(amount).execute(&mut *tx).await.map_err(ledger_error)?;
+        tx.commit().await.map_err(ledger_error)?;
+        self.attempt = Some(attempt);
+        Ok(())
+    }
+
+    pub async fn finish(
+        mut self,
+        result: &Result<super::LlmResponse, super::LlmError>,
+    ) -> Result<(), LlmError> {
+        let usage = match result {
+            Ok(response) => Some(response.usage),
+            Err(LlmError::Incomplete { usage }) => *usage,
+            Err(_) => None,
+        };
+        if let Some(usage) = usage.filter(|u| u.input_tokens > 0) {
+            if let (Some((store, task)), Some(attempt)) = (&self.owner.persistent, &self.attempt) {
+                let updated=sqlx::query("UPDATE task_request_costs SET tokens=?,state='billed' WHERE task_id=? AND attempt=? AND state='sent_or_unknown'")
+                    .bind(i64::from(usage.total())).bind(task.to_string()).bind(attempt).execute(&store.pool).await.map_err(ledger_error)?;
+                if updated.rows_affected() != 1 {
+                    return Err(LlmError::Provider(
+                        "Cannot settle this model request reservation.".into(),
+                    ));
+                }
+            }
+            self.attempt = None;
+            self.settle(usage.total());
+        } else if self.attempt.is_none()
+            && matches!(result, Err(LlmError::Incomplete { usage: None }))
+        {
+            self.owner.state.lock().unwrap().billed += self.tokens;
+        }
+        Ok(())
     }
 
     pub fn settle(self, billed: u32) {
@@ -96,16 +216,71 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut state = self.owner.state.lock().unwrap();
+        if self.attempt.is_some() {
+            // No authoritative usage returned after dispatch/cancellation. Keep
+            // that money unavailable here as well as in the persistent ledger.
+            state.billed = state.billed.saturating_add(self.tokens);
+        }
         state.reserved -= self.tokens;
         drop(state);
         self.owner.changed.notify_waiters();
     }
 }
 
+fn ledger_error(error: sqlx::Error) -> LlmError {
+    LlmError::Provider(format!("模型额度账本不可用：{error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn separate_connections_hold_unknown_fees_and_settle_once_after_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let a = Arc::new(crate::Store::open(&path).await.unwrap());
+        let task = a.queue_task("work".into(), ".", false).await.unwrap();
+        a.put_progress(task, 0, 295240, 0, 0).await.unwrap();
+        let b = Arc::new(crate::Store::open(&path).await.unwrap());
+        let (first, paid) = TaskAllowance::persisted(365240, a.clone(), task)
+            .await
+            .unwrap();
+        let (second, _) = TaskAllowance::persisted(365240, b, task).await.unwrap();
+        assert_eq!(paid, 295240);
+        let (mut left, mut right) = (
+            first.reserve(None, 62122, 1, None).await.unwrap(),
+            second.reserve(None, 62122, 1, None).await.unwrap(),
+        );
+        let (l, r) = tokio::join!(left.mark_sending(), right.mark_sending());
+        assert_ne!(l.is_ok(), r.is_ok());
+        drop((left, right)); // one transport started, no receipt arrived
+        let (after, paid) = TaskAllowance::persisted(365240, a.clone(), task)
+            .await
+            .unwrap();
+        assert_eq!(paid, 295240);
+        assert_eq!(after.available(None), 0);
+        let (increased, _) = TaskAllowance::persisted(435240, a.clone(), task)
+            .await
+            .unwrap();
+        let mut grant = increased.reserve(None, 61916, 1, None).await.unwrap();
+        grant.mark_sending().await.unwrap();
+        grant
+            .finish(&Ok(super::super::LlmResponse {
+                text: String::new(),
+                usage: super::super::TokenUsage {
+                    input_tokens: 61916,
+                    output_tokens: 132,
+                    ..Default::default()
+                },
+                replay: None,
+            }))
+            .await
+            .unwrap();
+        let (again, billed) = TaskAllowance::persisted(435240, a, task).await.unwrap();
+        assert_eq!(billed, 295240 + 61916 + 132);
+        assert_eq!(again.available(None), 70000 - 61916 - 132);
+    }
     #[tokio::test]
     async fn siblings_wait_for_settlement_and_cancelled_requests_release_their_claim() {
         let limit = TaskAllowance::new(100);
@@ -119,6 +294,9 @@ mod tests {
         let retry = limit.reserve(Some(100), 45, 1, None).await.unwrap();
         assert_eq!(retry.output_limit, 3);
         retry.settle(46);
-        assert!(matches!(limit.reserve(None, 2, 1, None).await, Err(LlmError::TaskBudget { remaining: 2, .. })));
+        assert!(matches!(
+            limit.reserve(None, 2, 1, None).await,
+            Err(LlmError::TaskBudget { remaining: 2, .. })
+        ));
     }
 }

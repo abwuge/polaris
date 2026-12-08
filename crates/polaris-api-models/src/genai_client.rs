@@ -27,6 +27,7 @@ use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUs
 
 pub struct GenaiClient {
     inner: Client,
+    bounded: Client,
     protocol: String,
     execution_identity: u64,
     replay_scope: String,
@@ -86,6 +87,8 @@ impl GenaiClient {
             },
         );
 
+        let bounded = Client::builder().with_service_target_resolver(resolver.clone())
+            .with_reqwest(polaris_responses::single_attempt_http().clone()).build();
         let client = Client::builder()
             .with_service_target_resolver(resolver)
             .with_web_config(genai::WebConfig {
@@ -96,7 +99,7 @@ impl GenaiClient {
             .build();
 
         Ok(Self {
-            inner: client,
+            inner: client, bounded,
             protocol: profile.protocol.clone(),
             execution_identity,
             replay_scope: profile.id.clone(),
@@ -149,7 +152,7 @@ impl LlmClient for GenaiClient {
     fn execution_session(&self) -> Option<std::sync::Arc<dyn LlmClient>> {
         (self.protocol == "openai").then(|| {
             std::sync::Arc::new(Self {
-                inner: self.inner.clone(),
+                inner: self.inner.clone(), bounded: self.bounded.clone(),
                 protocol: self.protocol.clone(),
                 execution_identity: self.execution_identity,
                 replay_scope: self.replay_scope.clone(),
@@ -240,9 +243,10 @@ impl LlmClient for GenaiClient {
         }
 
         let model = request.model.0.as_str();
-        let response = self
-            .inner
-            .exec_chat_stream(model, chat_req, Some(&options))
+        let client = if polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.try_with(|_|()).is_ok() {
+            &self.bounded
+        } else { &self.inner };
+        let response = client.exec_chat_stream(model, chat_req, Some(&options))
             .await
             .map_err(|error| visual_provider_error(error, has_images))?;
         let mut stream = response.stream;

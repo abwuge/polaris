@@ -36,6 +36,7 @@ impl LlmClient for ReasoningClient {
         Some(Arc::new(Self { inner: self.inner.execution_session()?, effort: self.effort }))
     }
 
+    fn supports_single_dispatch(&self) -> bool { self.inner.supports_single_dispatch() }
     fn output_token_ceiling(&self, model: &super::ModelId) -> Option<u32> { self.inner.output_token_ceiling(model) }
     async fn input_token_bound(&self, request: &LlmRequest) -> Option<u64> {
         let mut request = request.clone();

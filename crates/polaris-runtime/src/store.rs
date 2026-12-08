@@ -263,6 +263,11 @@ impl Store {
                 confidence REAL NOT NULL,
                 created_at TEXT NOT NULL
             )",
+            "CREATE TABLE IF NOT EXISTS task_request_costs (
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                attempt TEXT NOT NULL, state TEXT NOT NULL, tokens INTEGER NOT NULL CHECK(tokens >= 0),
+                PRIMARY KEY(task_id,attempt)
+            )",
             "CREATE TABLE IF NOT EXISTS task_progress (
                 task_id TEXT PRIMARY KEY,
                 steps INTEGER NOT NULL,

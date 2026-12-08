@@ -1,5 +1,5 @@
 //! Durable provider boundary. Memory and chat composition happen before this
-//! client; network retries happen after it. Only successful responses advance
+//! client; each runtime network retry re-enters it. Only successful responses advance
 //! the provider replay prefix, independently of sockets or executor lifetimes.
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, ReplayHistory};
 use crate::Store;
@@ -104,6 +104,17 @@ fn storage(error: crate::store::StoreError) -> LlmError {
     LlmError::Provider(format!("持久化模型上下文失败：{error}"))
 }
 
+impl Client {
+    async fn dispatch(&self, request:LlmRequest, mut reservation:Option<super::allowance::Reservation>) -> Result<LlmResponse,LlmError> {
+        if let Some(grant)=&mut reservation { grant.mark_sending().await?; }
+        let result=if reservation.is_some() {
+            polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.scope((),self.inner.complete(request)).await
+        } else { self.inner.complete(request).await };
+        if let Some(grant)=reservation { grant.finish(&result).await?; }
+        result
+    }
+}
+
 #[async_trait::async_trait]
 impl LlmClient for Client {
     async fn complete(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
@@ -125,6 +136,9 @@ impl LlmClient for Client {
         // proxy; changed content must never inherit a prior token-density estimate.
         let mut reservation = None;
         if self.allowance.is_some() || remaining.is_some() {
+            if !self.inner.supports_single_dispatch() {
+                return Err(LlmError::Provider("当前模型连接未声明可以逐次核算发送；请在有限任务额度下选择支持该能力的连接。本次请求尚未发送。".into()));
+            }
             let measured = state.measured.as_ref().filter(|prior| prior.input > 0 && prior.bytes > 0
                 && prior.model == model && prior.system_hash == system_hash && prior.binding == binding);
             let replay = state.replay.as_ref().or(request.replay.as_ref()).filter(|prev| logical.starts_with(&prev.logical_input));
@@ -173,9 +187,7 @@ impl LlmClient for Client {
             reservation = Some(grant);
         }
         let Some(stream) = stream else {
-            let result = self.inner.complete(request).await;
-            if let Some(grant) = reservation { grant.finish(&result); }
-            return result;
+            return self.dispatch(request,reservation).await;
         };
         // The journal holds the actual logical input deltas; the replay
         // holds the provider's committed prefix. Only hashes are needed here
@@ -198,8 +210,7 @@ impl LlmClient for Client {
             prefix_items=common, previous_items=previous_len, input_items=state.logical_hashes.len(),
             input_hash=%logical_hash, "durable model request");
         request.replay = state.replay.clone();
-        let result = self.inner.complete(request).await;
-        if let Some(grant) = reservation { grant.finish(&result); }
+        let result = self.dispatch(request,reservation).await;
         match result {
             Ok(response) => {
                 if response.replay.as_ref().is_some_and(|history| history.sent_len > history.input.len()) {

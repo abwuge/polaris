@@ -262,8 +262,10 @@ impl Orchestrator {
         allowance: Option<Arc<crate::llm::allowance::TaskAllowance>>,
         output_ceiling: Option<u32>,
     ) -> Arc<dyn LlmClient> {
-        let inner = crate::llm::retry::scoped(inner, task, node.id);
         let inner = crate::llm::durable::scoped_with_budget(inner, self.store.clone(), task, node.id, allowance, output_ceiling);
+        // A retransmission is a separate prospective bill and must cross the
+        // same durable pre-dispatch boundary as the first attempt.
+        let inner = crate::llm::retry::scoped(inner, task, node.id);
         let inner = self
             .memory
             .as_ref()
@@ -399,6 +401,10 @@ impl Orchestrator {
         let latest_event = self.store.last_event_seq(id).await?;
         let chat_start = round.chat_start;
         let record_goal = !followup && recovery.is_none();
+        let (allowance, billed) = if let Some(limit) = self.config.budget.max_tokens {
+            let (ledger, initial) = crate::llm::allowance::TaskAllowance::persisted(limit, self.store.clone(), id).await?;
+            (Some(ledger), initial)
+        } else { (None, 0) };
         let run = Arc::new(RunContext {
             runner: self.clone(),
             task: id,
@@ -409,8 +415,8 @@ impl Orchestrator {
             previous_status,
             review_saved_work: recovery.is_some() || previous_status.is_some_and(|s| s != TaskStatus::Succeeded),
             started: Instant::now(),
-            allowance: self.config.budget.max_tokens.map(crate::llm::allowance::TaskAllowance::new),
-            usage: Mutex::new(BudgetUsage::default()),
+            allowance,
+            usage: Mutex::new(BudgetUsage{tokens_used:billed,..Default::default()}),
             events: Mutex::new(Telemetry::new(id, latest_event)),
             event_start: round.event_start,
             chat_start,
@@ -475,7 +481,9 @@ impl Orchestrator {
         if status != TaskStatus::Pending && run.memory_enabled().await {
             self.store.memory_enqueue(id).await?;
         }
-        let usage = *run.usage.lock().await;
+        let mut usage = *run.usage.lock().await;
+        // Reports describe this invocation; the ledger enforces the lifetime task grant.
+        usage.tokens_used = usage.tokens_used.saturating_sub(billed);
         let report = RunReport {
             task_id: id,
             status,
@@ -556,10 +564,15 @@ impl RunContext {
                 let plan = self.automatic_plan.get_or_try_init(|| async {
                     let workspace = self.runner.config.workspace.to_string_lossy();
                     let use_memory = self.memory_enabled().await;
+                    let mut planner = self.runner.config.assistant.clone();
+                    if self.allowance.is_some() {
+                        planner.client = crate::llm::durable::scoped_with_budget(
+                            planner.client, self.runner.store.clone(), self.task, self.root, self.allowance.clone(), None);
+                    }
                     let selected = self.wait(None, async {
                         selection.models.choose(
                             &selection.settings, &selection.primary,
-                            &self.runner.config.assistant, &self.goal,
+                            &planner, &self.goal,
                             use_memory.then_some(workspace.as_ref()),
                             &["executor", "tech_director", "quality_gate"],
                         ).await.map_err(|e| RoleError::new(e.to_string()).into())

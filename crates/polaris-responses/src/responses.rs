@@ -36,6 +36,11 @@ pub async fn complete(
     request: LlmRequest,
     error_mapper: ErrorMapper,
 ) -> Result<LlmResponse, LlmError> {
+    // A redirected or transparently retried POST can be an additional paid
+    // generation. Only the runtime can reserve a second bounded attempt.
+    let http = if polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.try_with(|_| ()).is_ok() {
+        super::single_attempt_http()
+    } else { http };
     let has_images = request.has_images();
     let (mut history, _) = prepare_replay(endpoint, scope, &request);
     let mut body = history.parameters.clone();

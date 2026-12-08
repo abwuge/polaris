@@ -115,6 +115,11 @@ impl Client {
 
 #[async_trait]
 impl LlmClient for Client {
+    fn supports_single_dispatch(&self) -> bool { self.binding.single_dispatch }
+    async fn input_token_bound(&self, request: &LlmRequest) -> Option<u64> {
+        if !self.binding.single_dispatch { return None }
+        self.request::<Option<u64>>("input_bound", request.clone()).await.ok().flatten()
+    }
     fn supports_image_generation(&self) -> bool { self.binding.image_generation }
     async fn generate_image(&self, request: polaris_plugin_sdk::llm::ImageGenerationRequest)
         -> Result<polaris_plugin_sdk::llm::GeneratedImage, LlmError> {
@@ -138,7 +143,9 @@ impl LlmClient for Client {
         }) as Arc<dyn LlmClient>)
     }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        self.request("complete", request).await
+        let bounded = polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.try_with(|_|()).is_ok();
+        let method = if bounded { "complete_single" } else { "complete" };
+        self.request(method, request).await
     }
     async fn compact(&self, request: LlmRequest) -> Result<CompactResponse, LlmError> {
         self.request("compact", request).await

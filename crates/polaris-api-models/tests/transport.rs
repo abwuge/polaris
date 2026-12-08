@@ -787,3 +787,23 @@ async fn unsupported_images_return_an_actionable_error() {
     assert!(!error.contains("test-secret-in-response"));
     worker.await.unwrap();
 }
+
+#[tokio::test]
+async fn bounded_websocket_does_not_resubmit_after_server_accepts_without_a_receipt() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = executor_client(listener.local_addr().unwrap());
+    let worker = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        ws_request(&mut ws).await;
+        ws.close(None).await.unwrap();
+        listener
+    });
+    let mut request = request();
+    request.prompt_cache_key = Some("bounded-interruption".into());
+    let result=tokio::time::timeout(std::time::Duration::from_secs(3),
+        polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.scope((),client.complete(request))).await.unwrap();
+    assert!(matches!(result, Err(LlmError::Transient { .. })));
+    let listener=worker.await.unwrap();
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+}

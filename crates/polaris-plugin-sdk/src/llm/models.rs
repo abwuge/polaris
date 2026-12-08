@@ -9,6 +9,8 @@ pub struct ModelBinding {
     pub sessions: bool,
     pub remote_compaction: bool,
     pub image_generation: bool,
+    #[serde(default)]
+    pub single_dispatch: bool,
 }
 
 pub struct AccountLogin {

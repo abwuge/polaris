@@ -24,6 +24,16 @@ pub fn http_client() -> reqwest::Client {
         .expect("HTTP client")
 }
 
+/// A bounded inference may not transparently submit another POST. The runtime
+/// obtains a new durable reservation for each retry.
+pub fn single_attempt_http() -> &'static reqwest::Client {
+        static SINGLE: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        SINGLE.get_or_init(|| reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(300)).build().expect("bounded HTTP client"))
+}
+
 pub fn http_error(status: u16) -> String {
     match status {
         401 => "API 认证失败，请检查密钥".into(),

@@ -63,7 +63,7 @@ async fn main() -> Result<()> {
                 "model_binding" => {
                     let profile: ProviderProfile = serde_json::from_value(data)?;
                     let client = provider.client(&profile).await?;
-                    json!(ModelBinding { identity: client.execution_identity(), sessions: client.execution_session().is_some(), remote_compaction: client.uses_remote_compaction(&ModelId::new(profile.default_model.clone())), image_generation: client.supports_image_generation() })
+                    json!(ModelBinding { single_dispatch: true, identity: client.execution_identity(), sessions: client.execution_session().is_some(), remote_compaction: client.uses_remote_compaction(&ModelId::new(profile.default_model.clone())), image_generation: client.supports_image_generation() })
                 }
                 "open_session" => {
                     let (id, profile, identity): (Uuid, ProviderProfile, Option<u64>) = serde_json::from_value(data)?;
@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
                     let client = provider.client(&profile).await?;
                     json!(client.generate_image(request).await)
                 }
-                "complete" | "compact" => {
+                "complete" | "complete_single" | "input_bound" | "compact" => {
                     let (profile, session, request): (ProviderProfile, Option<Uuid>, LlmRequest) =
                         serde_json::from_value(data)?;
                     let client = match session {
@@ -97,7 +97,11 @@ async fn main() -> Result<()> {
                         }
                         None => provider.client(&profile).await?,
                     };
-                    if method == "compact" {
+                    if method == "input_bound" {
+                        json!(Ok::<Option<u64>,LlmError>(client.input_token_bound(&request).await))
+                    } else if method == "complete_single" {
+                        json!(SINGLE_ACCOUNTED_SEND.scope((), client.complete(request)).await)
+                    } else if method == "compact" {
                         json!(client.compact(request).await)
                     } else {
                         json!(client.complete(request).await)

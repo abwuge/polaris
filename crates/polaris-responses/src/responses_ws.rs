@@ -147,6 +147,9 @@ impl Session {
                         self.connection = Some(IdleConnection::new(connection));
                         return Ok(response);
                     }
+                    Err(ExchangeError::Reconnect) if polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.try_with(|_|()).is_ok() => {
+                        return Err(LlmError::transient(TransientKind::Connection));
+                    }
                     Err(ExchangeError::Reconnect) => {
                         tracing::debug!(
                             "responses websocket reopening after transport interruption"

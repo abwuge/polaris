@@ -7,6 +7,10 @@
 
 pub mod models;
 
+// An uncertain, already-sent inference must not reconnect/reissue on the
+// same token reservation. Handshake-only fallback is still safe.
+tokio::task_local! { pub static SINGLE_ACCOUNTED_SEND: (); }
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -250,6 +254,9 @@ pub trait LlmClient: Send + Sync {
         Err(LlmError::Provider("当前连接未提供原生图像生成工具".into()))
     }
 
+    /// An in-process implementation must issue at most one paid request in
+    /// SINGLE_ACCOUNTED_SEND scope. An RPC bridge must negotiate this with its worker.
+    fn supports_single_dispatch(&self) -> bool { true }
     /// Optional provider-specific preflight for the effective input. Return a
     /// conservative token allowance including transport framing, or None when
     /// the binding has no trusted count. No generation may be issued here.
