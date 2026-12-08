@@ -202,6 +202,14 @@ const PUBLIC_TRANSCRIPT: &str = "coalesce(json_extract(m.body, '$.private'), 0)=
           AND (json_extract(parent.body, '$.private')=1
             OR (json_extract(parent.body, '$.kind')='tool' AND json_array_length(parent.body, '$.recipients')>0)))";
 
+fn page_envelope_size(page: &Value, room: usize) -> Result<usize> {
+    let size = page.to_string().len();
+    if size > room {
+        return Err(StoreError::Invalid(format!("对话分页元数据需要 {size} 字节，当前可用 {room} 字节")));
+    }
+    Ok(size)
+}
+
 impl Store {
     pub(crate) async fn search_conversations(
         &self,
@@ -263,7 +271,7 @@ impl Store {
             json!({"id": node.id, "title": node.title, "role": node.role, "status": node.status})
         }).collect();
         let sql = format!(
-            "SELECT 0, json_object('seq', 0, 'kind', 'original_request', 'content', g.text)
+            "SELECT 0 AS seq, json_object('seq', 0, 'kind', 'original_request', 'content', g.text) AS message
              FROM goals g WHERE g.id=?1 AND ?2<=0
              UNION ALL
              SELECT m.seq, json_set(m.body, '$.deliveries', (
@@ -277,67 +285,94 @@ impl Store {
                      EXISTS (SELECT 1 FROM json_each(m.body, '$.recipients') r WHERE r.value=?5))))
              ORDER BY 1"
         );
-        let mut rows = sqlx::query_as::<_, (i64, String)>(&sql)
+        let rows = sqlx::query(&sql)
             .bind(state.goal_id.0.to_string())
             .bind(cursor.seq)
             .bind(task.to_string())
             .bind(include_activity)
             .bind(owner.map(|role| role.to_string()))
             .fetch(&self.pool);
+        let page = json!({"task_id":task,"status":state.status,"members":members,"messages":[],"next":null});
+        self.conversation_page(page, cursor, room, rows, |row| {
+            Ok(serde_json::from_str(row.get("message"))?)
+        }).await
+    }
+
+    /// Page a stream in its query order. Charge the envelope, message metadata,
+    /// escaped content and actual continuation cursor to the same byte budget.
+    async fn conversation_page(
+        &self, mut page: Value, cursor: ConversationCursor, room: usize,
+        mut rows: futures_util::stream::BoxStream<'_, std::result::Result<sqlx::sqlite::SqliteRow, sqlx::Error>>,
+        decode: impl Fn(sqlx::sqlite::SqliteRow) -> Result<Value>,
+    ) -> Result<Value> {
+        let room = room.min(cursor.max_bytes.unwrap_or(usize::MAX));
+        let mut used = page_envelope_size(&page, room)?;
+        let mut pending = rows.try_next().await?;
         let mut messages = Vec::new();
-        let mut next = None;
-        let mut remaining = room.min(cursor.max_bytes.unwrap_or(usize::MAX));
-        while let Some((seq, body)) = rows.try_next().await? {
-            if remaining == 0 {
-                if messages.is_empty() {
-                    return Err(StoreError::Invalid("可用对话分页空间为零".into()));
-                }
-                next = Some(ConversationCursor {
-                    seq,
-                    offset: 0,
-                    ..cursor
-                });
-                break;
-            }
-            let mut message: Value = serde_json::from_str(&body)?;
-            let text = self
-                .redact(message["content"].as_str().unwrap_or_default())
-                .await;
-            let offset = if seq == cursor.seq { cursor.offset } else { 0 };
-            let content = text
-                .get(offset..)
+        while let Some(row) = pending {
+            let seq: i64 = row.get("seq");
+            let start = if seq == cursor.seq { cursor.offset } else { 0 };
+            let mut item = decode(row)?;
+            let text = self.redact(item["content"].as_str().unwrap_or_default()).await;
+            let rest = text.get(start..)
                 .ok_or_else(|| StoreError::Invalid("无效的对话分页位置".into()))?;
-            let excerpt = crate::executor::truncate(content, remaining);
-            if excerpt.is_empty() && !content.is_empty() {
-                if messages.is_empty() {
-                    return Err(StoreError::Invalid(
-                        "可用空间不足以容纳下一个 UTF-8 字符".into(),
-                    ));
-                }
-                next = Some(ConversationCursor {
+            item["content"] = json!("");
+            let item_base = item.to_string().len() + usize::from(!messages.is_empty());
+            let next = |seq, offset| {
+                json!(ConversationCursor {
                     seq,
                     offset,
                     ..cursor
-                });
-                break;
+                })
+            };
+            pending = rows.try_next().await?;
+            let following = pending
+                .as_ref()
+                .map_or(Value::Null, |r| next(r.get("seq"), 0));
+            let size = |fragment: &str, resume: &Value| -> usize {
+                // Both empty content quotes and the null next value are already counted.
+                used + item_base + serde_json::to_string(fragment).expect("string JSON").len() - 2
+                    + resume.to_string().len()
+                    - "null".len()
+            };
+            if rest.len() <= room.saturating_sub(used) && size(rest, &following) <= room {
+                item["content"] = json!(rest);
+                used += item.to_string().len() + usize::from(!messages.is_empty());
+                messages.push(item);
+                page["next"] = following;
+                continue;
             }
-            let end = offset + excerpt.len();
-            remaining -= excerpt.len();
-            message["content"] = json!(excerpt);
-            messages.push(message);
-            if end < text.len() {
-                next = Some(ConversationCursor {
-                    seq,
-                    offset: end,
-                    ..cursor
-                });
-                break;
+            // Find the largest serialized UTF-8 fragment that fits together
+            // with a real continuation in this message. An EOF cursor would
+            // duplicate a finished message solely to encode the following row.
+            let (mut lo, mut hi) = (0, rest.len().saturating_sub(1).min(room.saturating_sub(used)));
+            while lo < hi {
+                let candidate = lo + (hi - lo).div_ceil(2);
+                let fragment = crate::executor::truncate(rest, candidate);
+                if size(fragment, &next(seq, start + fragment.len())) <= room {
+                    lo = candidate;
+                } else {
+                    hi = candidate - 1;
+                }
             }
+            let fragment = crate::executor::truncate(rest, lo);
+            if fragment.is_empty() {
+                if messages.is_empty() {
+                    return Err(StoreError::Invalid(
+                        "可用空间不足以容纳该消息的元数据、续读位置及正文".into(),
+                    ));
+                }
+            } else {
+                item["content"] = json!(fragment);
+                messages.push(item);
+                page["next"] = next(seq, start + fragment.len());
+            }
+            break;
         }
-        Ok(
-            json!({"task_id": task, "status": state.status, "members": members, "messages": messages, "next": next}),
-        )
+        page["messages"] = Value::Array(messages);
+        Ok(page)
     }
+
 }
 
 #[cfg(test)]
@@ -373,7 +408,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let content = format!("Unique marker {}", "测试".repeat(8000));
+        let content = format!("Unique marker {}", "测🙂\n\"\\\u{0001}".repeat(8000));
         store
             .role_message(
                 target,
@@ -466,6 +501,7 @@ mod tests {
                 .read_conversation(target, cursor, true, 8000, None)
                 .await
                 .unwrap();
+            assert!(page.to_string().len() <= 8000);
             for item in page["messages"].as_array().unwrap() {
                 if item["kind"] == "tool" {
                     reassembled.push_str(item["content"].as_str().unwrap());

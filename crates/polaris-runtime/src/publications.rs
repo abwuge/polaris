@@ -56,12 +56,9 @@ impl Store {
         } else if matches!(source, HistorySource::Observation(_)) {
             page["view"] = json!("observation");
         }
-        let mut used = page.to_string().len();
-        if used > room {
-            return Err(StoreError::Invalid("上下文不足以容纳公开交付分页".into()));
-        }
         let own_observation = current == task && matches!(source, HistorySource::Observation(_));
         if !own_observation && !self.load_app_settings().await?.memory.enabled {
+            page_envelope_size(&page, room)?;
             return Ok(page);
         }
         // A linked reply may derive from a directed exchange. Only original,
@@ -117,72 +114,12 @@ impl Store {
             HistorySource::Observation(actor) => query.bind(actor.to_string()),
             HistorySource::Publications => query,
         };
-        let mut rows = query.fetch(&self.pool);
-        let mut pending = rows.try_next().await?;
-        let mut messages = Vec::new();
-        while let Some(row) = pending {
-            let seq: i64 = row.get("seq");
-            let start = if seq == cursor.seq { cursor.offset } else { 0 };
-            let text = self.redact(row.get("content")).await;
-            let rest = text
-                .get(start..)
-                .ok_or_else(|| StoreError::Invalid("无效的公开交付分页位置".into()))?;
-            let mut item = json!({"id":row.get::<String,_>("id"),"seq":seq,"timestamp":row.get::<String,_>("at"),
-                "role":row.get::<String,_>("role"),"kind":row.get::<String,_>("kind"),"content":""});
-            let item_base = item.to_string().len() + usize::from(!messages.is_empty());
-            let next = |seq, offset| {
-                json!(ConversationCursor {
-                    seq,
-                    offset,
-                    ..cursor
-                })
-            };
-            pending = rows.try_next().await?;
-            let following = pending
-                .as_ref()
-                .map_or(Value::Null, |r| next(r.get("seq"), 0));
-            let size = |fragment: &str, resume: &Value| -> usize {
-                // Both empty content quotes and the null next value are already counted.
-                used + item_base + serde_json::to_string(fragment).expect("string JSON").len() - 2
-                    + resume.to_string().len()
-                    - "null".len()
-            };
-            if rest.len() <= room.saturating_sub(used) && size(rest, &following) <= room {
-                item["content"] = json!(rest);
-                used += item.to_string().len() + usize::from(!messages.is_empty());
-                messages.push(item);
-                page["next"] = following;
-                continue;
-            }
-            // Find the largest serialized UTF-8 fragment that fits together
-            // with its exact resume cursor. Long reports stay reopenable.
-            let (mut lo, mut hi) = (0, rest.len().min(room.saturating_sub(used)));
-            while lo < hi {
-                let candidate = lo + (hi - lo).div_ceil(2);
-                let fragment = crate::executor::truncate(rest, candidate);
-                if size(fragment, &next(seq, start + fragment.len())) <= room {
-                    lo = candidate;
-                } else {
-                    hi = candidate - 1;
-                }
-            }
-            let fragment = crate::executor::truncate(rest, lo);
-            if fragment.is_empty() {
-                if messages.is_empty() {
-                    return Err(StoreError::Invalid(
-                        "可用空间不足以容纳公开交付的来源和内容".into(),
-                    ));
-                }
-            } else {
-                item["content"] = json!(fragment);
-                messages.push(item);
-                page["next"] = next(seq, start + fragment.len());
-            }
-            break;
-        }
-        let has_publications =
-            matches!(source, HistorySource::Publications) && !messages.is_empty();
-        page["messages"] = Value::Array(messages);
+        let mut page = self.conversation_page(page, cursor, room, query.fetch(&self.pool), |row| {
+            Ok(json!({"id":row.get::<String,_>("id"),"seq":row.get::<i64,_>("seq"),"timestamp":row.get::<String,_>("at"),
+                "role":row.get::<String,_>("role"),"kind":row.get::<String,_>("kind"),"content":row.get::<String,_>("content")}))
+        }).await?;
+        let has_publications = matches!(source, HistorySource::Publications)
+            && page["messages"].as_array().is_some_and(|messages| !messages.is_empty());
         if has_publications {
             // This action is discoverable only after the role has actually
             // obtained a report. An optional hint never displaces its evidence.
