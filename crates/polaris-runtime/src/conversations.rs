@@ -210,6 +210,72 @@ fn page_envelope_size(page: &Value, room: usize) -> Result<usize> {
     Ok(size)
 }
 
+/// Search and activity results resume at row offsets. A clipped activity
+/// excerpt still points to its complete source; a conversation title is atomic.
+struct OffsetPage {
+    field: &'static str,
+    value: Value,
+    used: usize,
+    room: usize,
+    offset: u32,
+    items: Vec<Value>,
+}
+
+impl OffsetPage {
+    fn new(field: &'static str, offset: u32, room: usize) -> Result<Self> {
+        let value = json!({(field): [], "next_offset": null});
+        Ok(Self { field, used: page_envelope_size(&value, room)?, value, room, offset, items: Vec::new() })
+    }
+
+    fn push(&mut self, mut item: Value, excerpt: Option<String>, has_more: bool) -> Result<bool> {
+        let next = if has_more { json!(u64::from(self.offset) + self.items.len() as u64 + 1) } else { Value::Null };
+        let overhead = self.used + usize::from(!self.items.is_empty()) + item.to_string().len()
+            + next.to_string().len() - "null".len();
+        if overhead > self.room {
+            if self.items.is_empty() {
+                return Err(StoreError::Invalid(format!("当前空间 {} 字节不足以容纳一个搜索结果，需要 {overhead} 字节", self.room)));
+            }
+            return Ok(false);
+        }
+        if let Some(excerpt) = excerpt {
+            let available = self.room - overhead;
+            let part = if excerpt.len() <= available && escaped_bytes(&excerpt) <= available {
+                &excerpt
+            } else {
+                fitting_prefix(&excerpt, available, |s| escaped_bytes(s) <= available)
+            };
+            item["excerpt"] = json!(part);
+        }
+        self.used += usize::from(!self.items.is_empty()) + item.to_string().len();
+        self.items.push(item);
+        self.value["next_offset"] = next;
+        Ok(true)
+    }
+
+    fn finish(mut self) -> Value {
+        self.value[self.field] = Value::Array(self.items);
+        self.value
+    }
+}
+
+fn escaped_bytes(text: &str) -> usize {
+    serde_json::to_string(text).expect("serialize string").len() - 2
+}
+
+/// Largest UTF-8 prefix fitting a monotone wire-size predicate.
+fn fitting_prefix(text: &str, limit: usize, fits: impl Fn(&str) -> bool) -> &str {
+    let (mut lo, mut hi) = (0, text.len().min(limit));
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits(crate::executor::truncate(text, mid)) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    crate::executor::truncate(text, lo)
+}
+
 impl Store {
     pub(crate) async fn search_conversations(
         &self,
@@ -234,28 +300,18 @@ impl Store {
             .bind(query.trim())
             .bind(i64::from(offset))
             .fetch(&self.pool);
-        let mut next_offset = None;
-        let mut remaining = room;
-        let mut conversations = Vec::new();
-        while let Some(row) = rows.try_next().await? {
+        let mut page = OffsetPage::new("conversations", offset, room)?;
+        let mut pending = rows.try_next().await?;
+        while let Some(row) = pending {
             let title = self.redact(row.get("title")).await;
             let item = json!({
                 "task_id":row.get::<&str,_>("id"),"title":title.lines().next().unwrap_or_default(),
                 "workspace":row.get::<&str,_>("workspace"),"status":row.get::<&str,_>("status"),"updated_at":row.get::<&str,_>("updated_at")
             });
-            if item.to_string().len() > remaining && !conversations.is_empty() {
-                next_offset = Some(u64::from(offset) + conversations.len() as u64);
-                break;
-            }
-            if item.to_string().len() > remaining {
-                return Err(StoreError::Invalid(
-                    "上下文不足以容纳一个会话搜索结果，请缩小查询".into(),
-                ));
-            }
-            remaining = remaining.saturating_sub(item.to_string().len());
-            conversations.push(item);
+            pending = rows.try_next().await?;
+            if !page.push(item, None, pending.is_some())? { break; }
         }
-        Ok(json!({"conversations": conversations, "next_offset": next_offset}))
+        Ok(page.finish())
     }
 
     pub(crate) async fn read_conversation(
@@ -331,7 +387,7 @@ impl Store {
                 .map_or(Value::Null, |r| next(r.get("seq"), 0));
             let size = |fragment: &str, resume: &Value| -> usize {
                 // Both empty content quotes and the null next value are already counted.
-                used + item_base + serde_json::to_string(fragment).expect("string JSON").len() - 2
+                used + item_base + escaped_bytes(fragment)
                     + resume.to_string().len()
                     - "null".len()
             };
@@ -345,17 +401,8 @@ impl Store {
             // Find the largest serialized UTF-8 fragment that fits together
             // with a real continuation in this message. An EOF cursor would
             // duplicate a finished message solely to encode the following row.
-            let (mut lo, mut hi) = (0, rest.len().saturating_sub(1).min(room.saturating_sub(used)));
-            while lo < hi {
-                let candidate = lo + (hi - lo).div_ceil(2);
-                let fragment = crate::executor::truncate(rest, candidate);
-                if size(fragment, &next(seq, start + fragment.len())) <= room {
-                    lo = candidate;
-                } else {
-                    hi = candidate - 1;
-                }
-            }
-            let fragment = crate::executor::truncate(rest, lo);
+            let limit = rest.len().saturating_sub(1).min(room.saturating_sub(used));
+            let fragment = fitting_prefix(rest, limit, |s| size(s, &next(seq, start + s.len())) <= room);
             if fragment.is_empty() {
                 if messages.is_empty() {
                     return Err(StoreError::Invalid(
@@ -513,5 +560,29 @@ mod tests {
             cursor = serde_json::from_value(Value::Object(next.clone())).unwrap();
         }
         assert_eq!(reassembled, content);
+    }
+}
+
+#[cfg(test)]
+mod offset_wire_tests {
+    use super::*;
+
+    #[test]
+    fn offset_pages_count_envelope_escaped_excerpt_and_final_cursor() {
+        let raw = "🧪\\\n\"\u{0001}".repeat(100);
+        let item = json!({"id":"one","excerpt":""});
+        let reference = json!({"matches":[item],"next_offset":10}).to_string().len();
+        let mut page = OffsetPage::new("matches",9,reference + 19).unwrap();
+        assert!(page.push(item.clone(),Some(raw.clone()),true).unwrap());
+        assert!(!page.push(item.clone(),Some(raw.clone()),false).unwrap());
+        let result = page.finish();
+        assert_eq!(result["next_offset"],10);
+        assert!(result.to_string().len()<=reference+19);
+        let fragment=result["matches"][0]["excerpt"].as_str().unwrap();
+        assert!(!fragment.is_empty() && raw.starts_with(fragment));
+        let mut final_page=OffsetPage::new("matches",10,reference + 19).unwrap();
+        assert!(final_page.push(item,Some(raw),false).unwrap());
+        assert_eq!(final_page.finish()["next_offset"],Value::Null);
+        assert!(OffsetPage::new("matches",0,1).is_err());
     }
 }

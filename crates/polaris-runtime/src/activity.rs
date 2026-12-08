@@ -28,8 +28,9 @@ impl Store {
         room: usize,
     ) -> Result<Value> {
         let query = query.trim();
+        let mut page = OffsetPage::new("matches", offset, room)?;
         if query.is_empty() || !self.activity_enabled(current).await? {
-            return Ok(json!({"matches":[],"next_offset":null}));
+            return Ok(page.finish());
         }
         let sql=format!("SELECT m.id,m.seq,m.task_id,json_extract(m.body,'$.timestamp') AS at,
             json_extract(m.body,'$.content') AS content {PUBLIC_ACTIVITY} AND instr(lower(json_extract(m.body,'$.content')),lower(?2))>0
@@ -39,35 +40,20 @@ impl Store {
             .bind(query)
             .bind(i64::from(offset))
             .fetch(&self.pool);
-        let mut matches = Vec::new();
-        let mut next = None;
-        let mut remaining = room;
-        while let Some(row) = rows.try_next().await? {
+        let mut pending = rows.try_next().await?;
+        while let Some(row) = pending {
             let content: String = row.get("content");
             let line = content
                 .lines()
                 .find(|s| s.to_lowercase().contains(&query.to_lowercase()))
                 .unwrap_or(query);
-            let mut item = json!({"id":row.get::<String,_>("id"),"task_id":row.get::<String,_>("task_id"),
+            let item = json!({"id":row.get::<String,_>("id"),"task_id":row.get::<String,_>("task_id"),
                 "cursor":{"seq":row.get::<i64,_>("seq"),"offset":0},"observed_at":row.get::<String,_>("at"),"excerpt":""});
-            let fixed = item.to_string().len();
-            if fixed >= remaining {
-                if matches.is_empty() {
-                    return Err(crate::store::StoreError::Invalid(
-                        "可用上下文不足以容纳一个来源引用".into(),
-                    ));
-                }
-                next = Some(u64::from(offset) + matches.len() as u64);
-                break;
-            }
-            item["excerpt"] = json!(
-                self.redact(crate::executor::truncate(line, remaining - fixed))
-                    .await
-            );
-            remaining = remaining.saturating_sub(item.to_string().len());
-            matches.push(item);
+            let excerpt = self.redact(line).await;
+            pending = rows.try_next().await?;
+            if !page.push(item, Some(excerpt), pending.is_some())? { break; }
         }
-        Ok(json!({"matches":matches,"next_offset":next}))
+        Ok(page.finish())
     }
 }
 
