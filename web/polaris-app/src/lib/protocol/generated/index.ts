@@ -36,7 +36,6 @@ export * from "./ImageMime";
 export * from "./InterventionLevel";
 export * from "./MemoryChange";
 export * from "./MemoryEvidence";
-export * from "./MemoryExclusion";
 export * from "./MemoryJob";
 export * from "./MemoryPath";
 export * from "./MemoryRecord";

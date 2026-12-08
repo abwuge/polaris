@@ -26,9 +26,8 @@ pub struct MemorySettings {
     pub enabled: bool,
     pub maintenance_paused: bool,
     pub reflection: RoleSettings,
-    pub max_items: u32,
-    #[serde(deserialize_with = "crate::settings::required_option")]
-    pub recall_max_chars: Option<u32>,
+    /// Serialized character budget for one recall, including provenance.
+    pub recall_max_chars: u32,
     #[serde(deserialize_with = "crate::settings::required_option")]
     pub reflection_max_tokens: Option<u32>,
     #[serde(deserialize_with = "crate::settings::required_option")]
@@ -42,8 +41,7 @@ impl Default for MemorySettings {
             enabled: true,
             maintenance_paused: false,
             reflection: RoleSettings::default(),
-            max_items: 8,
-            recall_max_chars: None,
+            recall_max_chars: 6000,
             reflection_max_tokens: None,
             reflection_daily_tokens: None,
             reflection_timeout_secs: 90,
@@ -125,6 +123,9 @@ pub struct ContextItem {
     pub version: u32,
     pub title: String,
     pub content: String,
+    /// Unicode character offsets into this immutable revision.
+    pub content_start: u32,
+    pub content_total: u32,
     pub confidence: f32,
     pub status: String,
     pub source_ids: Vec<String>,
@@ -141,18 +142,12 @@ pub struct ContextPacket {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
-pub struct MemoryExclusion {
-    pub memory_id: String,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct MemoryUsage {
     pub id: String,
     pub task_id: TaskId,
     pub embedding_tokens: u32,
     pub packet: ContextPacket,
-    pub excluded: Vec<MemoryExclusion>,
+    pub excluded: std::collections::BTreeMap<String, u32>,
     pub created_at: String,
 }
 

@@ -669,7 +669,8 @@ impl Store {
             "DELETE FROM memory_reflection_progress WHERE task_id = ?",
             "DELETE FROM memory_reflection_consumed WHERE task_id = ?",
             "DELETE FROM memory_jobs WHERE task_id = ?",
-            "DELETE FROM memory_working_sets WHERE task_id = ?",
+            "DELETE FROM memory_feedback WHERE usage_id IN (SELECT id FROM memory_usages WHERE json_extract(body,'$.task_id')=?)",
+            "DELETE FROM memory_usages WHERE json_extract(body,'$.task_id')=?",
             "DELETE FROM memory_tasks WHERE task_id = ?",
             "DELETE FROM tasks WHERE id = ?",
         ] {

@@ -18,6 +18,14 @@ impl PromptHistory {
             || !Self::hashes(request).starts_with(&self.base_hashes)
     }
 
+    pub(crate) fn added_chars(&self) -> usize {
+        self.entries.iter().map(|(_, message)| message.content.chars().count()).sum()
+    }
+
+    pub(crate) fn same_input(&self, request: &LlmRequest) -> bool {
+        self.base_hashes.len() == request.messages.len() && !self.needs_reset(request)
+    }
+
     fn context_hash(request: &LlmRequest) -> String {
         crate::util::hash(&serde_json::to_string(&request.context_items).expect("serialize context items"))
     }

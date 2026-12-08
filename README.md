@@ -32,7 +32,7 @@ cargo build --release --locked --bin polaris-ui --bin polaris-server
 open -n target/release/Polaris.app
 ```
 
-`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态，客户端通过生成的协议类型通信。当前协议为 0.39，客户端与服务端一起更新。
+`web/polaris-app` 是 Svelte/TypeScript UI，桌面 WebView 和静态网页共用构建产物。`polaris-server` 持有持久数据和运行状态，客户端通过生成的协议类型通信。当前协议为 0.40，客户端与服务端一起更新。
 
 ## CI 与发布
 
@@ -56,7 +56,7 @@ open -n target/release/Polaris.app
 
 数据默认位于 `~/.polaris`。API 密钥和 OAuth 凭据保存在该目录的私有 `credentials/<id>` 文件中，使用统一的 value/secrets 结构，不使用系统钥匙串。
 
-本开发阶段仅支持当前协议与数据格式。升级至协议 0.39 / 插件 RPC 3 时，请同时更新服务端与客户端，卸载旧版插件目录后重新安装当前 ZIP，重置不符合当前结构的设置，并在安全位置备份不符合当前格式的旧凭据文件后重新授权/填写 API 密钥。不要删除任务或记忆数据库。不可读取的凭据存储会使脱敏失败关闭，直到旧凭据文件移出凭据目录或被重新配置。
+当前客户端和服务端使用协议 0.40，插件继续使用 RPC 3。升级带有旧记忆库的安装时，应停服备份数据库，在副本转换召回记录和记忆设置，核对历史版本引用，再一起替换数据库、服务端与客户端。保留原始任务、证据与插件凭据。
 
 ```sh
 ./scripts/build-web.sh

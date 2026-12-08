@@ -143,20 +143,9 @@
   <div class="disclosure-body">
     <div class="field-grid">
       <div class="field">
-        <label class="field-label" for="mem-max-items">最多召回条数</label>
-        <input
-          id="mem-max-items"
-          type="number"
-          min="0"
-          max="32"
-          bind:value={config.max_items}
-        />
+        <label class="field-label" for="mem-chars">单次召回字符预算</label>
+        <input id="mem-chars" type="number" min="0" required bind:value={config.recall_max_chars} />
       </div>
-      <OptionalNumber
-        label="召回材料字符上限"
-        min={0}
-        bind:value={config.recall_max_chars}
-      />
       <OptionalNumber
         label="单次输出 token 上限"
         bind:value={config.reflection_max_tokens}

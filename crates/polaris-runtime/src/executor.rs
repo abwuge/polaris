@@ -84,6 +84,38 @@ pub enum ExecutorError {
 
 pub type Result<T> = std::result::Result<T, ExecutorError>;
 
+/// Search a decision topic, or page the exact revision of an earlier hit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "lookup", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemoryLookup {
+    Search { query: String, #[serde(default)] after: Option<String> },
+    Read { memory_id: String, version: u32, #[serde(default)] offset: u32 },
+}
+
+// A request-local typed capability. It is set only while an executor makes
+// its next model call after a recall step. Chat guidance, tools and provider
+// wire formats cannot manufacture it by echoing JSON into a message.
+tokio::task_local! {
+    pub(crate) static REQUESTED_MEMORY: Option<MemoryLookup>;
+}
+
+const PENDING_RECALL: &str = "Scoped lookup requested; eligible results follow in the memory context. An empty result means no accessible match or page.";
+
+impl MemoryLookup {
+    pub(crate) fn id(&self) -> Option<&str> {
+        match self { Self::Read { memory_id, .. } => Some(memory_id), _ => None }
+    }
+    pub(crate) fn page(&self, id: &str, revision: u32) -> Option<usize> {
+        match self {
+            Self::Read { memory_id, version, offset } if memory_id == id && *version == revision => Some(*offset as usize),
+            _ => None,
+        }
+    }
+    pub(crate) fn after(&self) -> Option<&str> {
+        match self { Self::Search { after, .. } => after.as_deref(), _ => None }
+    }
+}
+
 /// One unit of Executor work proposed by the model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
@@ -92,6 +124,10 @@ pub enum ExecutorStep {
         tasks: Vec<DelegatedTask>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         integration_checks: Vec<String>,
+        intent: String,
+    },
+    Recall {
+        need: MemoryLookup,
         intent: String,
     },
     Read {
@@ -201,6 +237,9 @@ pub struct DelegatedTask {
     /// Reassign an existing finished direct child instead of creating a duplicate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_agent: Option<polaris_core::AgentId>,
+    /// Public tool messages requested as evidence by this branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activity_ids: Vec<uuid::Uuid>,
     pub title: String,
     pub instruction: String,
     pub role: DelegatedRole,
@@ -228,9 +267,6 @@ pub(crate) struct OperationPlan {
     pub steps: Vec<ExecutorStep>,
     pub review_criteria: Vec<String>,
 }
-    /// Public tool messages requested as evidence by this branch.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub activity_ids: Vec<uuid::Uuid>,
 
 enum ModelDecision {
     Plan(OperationPlan),
@@ -277,6 +313,7 @@ pub struct Executor {
     compacted_items: Vec<serde_json::Value>,
     active_assignment: Option<(usize, String)>,
     latest_intervention: Option<(usize, String)>,
+    inherited_activity_ids: Vec<uuid::Uuid>,
     durable: Option<(Arc<crate::Store>, polaris_core::TaskId, polaris_core::AgentId)>,
 }
 
@@ -304,7 +341,6 @@ pub(crate) struct ExecutorState {
     compacted_items: Vec<serde_json::Value>,
 }
 
-    inherited_activity_ids: Vec<uuid::Uuid>,
 #[derive(Clone, Serialize, Deserialize)]
 struct ProjectPeerContext {
     peers: Vec<crate::project_peers::ProjectPeer>,
@@ -318,6 +354,8 @@ struct HistoryEntry {
     truncated: bool,
     delegation_announced: bool,
     evidence_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity_id: Option<uuid::Uuid>,
 }
 
 impl HistoryEntry {
@@ -345,8 +383,6 @@ impl Executor {
             can_delegate: false,
             context_client: client.clone(),
             visual_tool: None,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    activity_id: Option<uuid::Uuid>,
             model_inventory: None,
             last_write: None,
             last_check: None,
@@ -374,8 +410,11 @@ impl Executor {
             active_assignment: None,
             latest_intervention: None,
             durable: None,
+            inherited_activity_ids: Vec::new(),
         }
     }
+
+    pub(crate) fn inherit_activity(&mut self, ids: Vec<uuid::Uuid>) { self.inherited_activity_ids = ids; }
 
     pub(crate) fn with_agent(mut self, id: polaris_core::AgentId) -> Self {
         self.prompt_cache_key = format!("polaris:execution:{id}");
@@ -401,11 +440,8 @@ impl Executor {
     }
 
     pub(crate) fn take_task_title(&mut self) -> Option<String> {
-            inherited_activity_ids: Vec::new(),
         self.task_title.take()
     }
-
-    pub(crate) fn inherit_activity(&mut self, ids: Vec<uuid::Uuid>) { self.inherited_activity_ids = ids; }
 
     pub(crate) fn with_durable_context(mut self, store: Arc<crate::Store>, task: polaris_core::TaskId, agent: polaris_core::AgentId) -> Self {
         self.durable = Some((store, task, agent));
@@ -476,6 +512,9 @@ impl Executor {
 
     pub(crate) fn start_assignment(&mut self) {
         self.baseline = None;
+        if let Some(entry) = self.history.last_mut().filter(|entry| matches!(entry.step, ExecutorStep::Recall { .. })) {
+            entry.observation = "The previous assignment's historical lookup is closed.".into();
+        }
         self.latest_intervention = None;
         self.pending_intervention = None;
     }
@@ -677,6 +716,7 @@ impl Executor {
                 }
                 let step = h.action_json();
                 let name = match &h.step {
+                    ExecutorStep::Recall { .. } => Some("polaris_recall"),
                     ExecutorStep::Read { .. } => Some("polaris_read"),
                     ExecutorStep::Inspect { .. } => Some("polaris_inspect"),
                     ExecutorStep::Edit { .. } => Some("polaris_edit"),
@@ -831,7 +871,13 @@ impl Executor {
                         messages.insert(1, Message { role: Role::User, images: vec![], content: evidence });
                     }
                 }
-                match self.client.complete(self.request(messages)).await {
+                let lookup = self.history.last().and_then(|entry| match &entry.step {
+                    ExecutorStep::Recall { need, .. } if entry.observation == PENDING_RECALL
+                        && self.active_assignment.as_ref().is_none_or(|(after, _)| *after < self.archived_steps + self.history.len()) =>
+                            Some(need.clone()),
+                    _ => None,
+                });
+                match REQUESTED_MEMORY.scope(lookup, self.client.complete(self.request(messages))).await {
                     Ok(response) => break response,
                     Err(LlmError::ContextLength) if self.context.enabled => {
                         if self.context_client.uses_remote_compaction(&self.model) && compacted_this_step {
@@ -891,6 +937,7 @@ impl Executor {
             truncated,
             delegation_announced: false,
             evidence_id: None,
+            activity_id: None,
         });
         Ok(telemetry_line)
     }
@@ -919,7 +966,6 @@ impl Executor {
             max_tokens: None,
         }
     }
-            activity_id: None,
 
     pub(crate) fn model(&self) -> &ModelId {
         &self.model
@@ -949,6 +995,7 @@ impl Executor {
             ExecutorStep::Delegate { tasks, intent, .. } => {
                 format!("{intent}\n委派 {} 个子任务\n{}", tasks.len(), h.observation)
             }
+            ExecutorStep::Recall { intent, .. } => format!("查阅历史记忆\n{intent}"),
             ExecutorStep::Read { file, intent } => {
                 format!("读取 {file}\n{intent}\n\n{}", h.observation)
             }
@@ -962,6 +1009,7 @@ impl Executor {
             ExecutorStep::ListModels { .. } => format!("查询可委派模型\n{}", h.observation),
             ExecutorStep::GenerateImage { filename, intent, .. } => format!("生成图像 {filename}\n{intent}\n\n{}", h.observation),
             ExecutorStep::Conversation { action, .. } => match action {
+                ConversationAction::FindActivity { .. } => "查找项目工具记录".into(),
                 ConversationAction::Search { .. } => "搜索对话".into(),
                 ConversationAction::RecordTodo { .. } => format!("登记待办\n{}", h.observation),
                 ConversationAction::Read { task_id, .. } => format!("读取对话 {task_id}"),
@@ -990,8 +1038,11 @@ impl Executor {
         Some((kind, content))
     }
 
+    pub(crate) fn set_latest_activity_id(&mut self, id: uuid::Uuid) {
+        if let Some(entry) = self.history.last_mut() { entry.activity_id = Some(id); }
+    }
+
     pub(crate) fn set_latest_evidence_id(&mut self, id: String) {
-                ConversationAction::FindActivity { .. } => "查找项目工具记录".into(),
         if let Some(entry) = self.history.last_mut() {
             entry.evidence_id = Some(id);
         }
@@ -1020,10 +1071,6 @@ impl Executor {
             _ => None,
         }
     }
-    pub(crate) fn set_latest_activity_id(&mut self, id: uuid::Uuid) {
-        if let Some(entry) = self.history.last_mut() { entry.activity_id = Some(id); }
-    }
-
 
     pub(crate) fn delivery_files(&self) -> Option<&[String]> {
         match &self.history.last()?.step {
@@ -1138,6 +1185,13 @@ impl Executor {
 
     fn validate_step(&self, step: &ExecutorStep) -> std::result::Result<(), String> {
         match step {
+            ExecutorStep::Recall { need, .. } => match need {
+                MemoryLookup::Search { query, .. } if query.trim().is_empty() || query.len() > 4000 =>
+                    return Err("memory search requires a topic of at most 4000 bytes".into()),
+                MemoryLookup::Read { memory_id, version, .. } if memory_id.is_empty() || *version == 0 =>
+                    return Err("memory read requires an ID and revision from a current search result".into()),
+                _ => {}
+            },
             ExecutorStep::Inspect { path, pattern, .. } if path.trim().is_empty()
                 || pattern.as_ref().is_some_and(|p| p.is_empty() || p.len() > 1024) =>
                 return Err("inspect requires a workspace path and an optional nonempty literal search pattern of at most 1024 bytes".into()),
@@ -1202,6 +1256,10 @@ impl Executor {
                 Ok(("子任务待执行".into(), StepEvent::report((self.archived_steps+self.history.len()+1) as u64,
                     intent, Vec::new(), "delegating"), false))
             }
+            // Persist the request only. The memory wrapper resolves it with the
+            // current role and source permissions when constructing the next input.
+            ExecutorStep::Recall { intent, .. } => Ok((PENDING_RECALL.into(),
+                StepEvent::tool("recall", intent, None, None, None, None, None), false)),
             ExecutorStep::Read { file, intent } => {
                 let workspace = self.workspace.clone();
                 let requested = file.clone();
@@ -1918,6 +1976,7 @@ mod tests {
                 truncated: false,
                 delegation_announced: false,
             evidence_id: None,
+            activity_id: None,
             });
         }
         executor.inject_intervention("保留用户补充".into());
@@ -1958,7 +2017,6 @@ mod tests {
         ]);
         let summaries = Scripted::new(vec![response("file0/file1 的事实摘要", 40)]);
         let mut executor = executor(business.clone(), temp.path())
-            activity_id: None,
             .with_context(polaris_core::ContextSettings::default(), summaries.clone());
         let line = executor.step().await.unwrap();
         assert!(matches!(line.kind, EventKind::SelfReport { step: 4, .. }));
@@ -2054,6 +2112,7 @@ mod tests {
             step: ExecutorStep::Delegate {
                 tasks: vec![DelegatedTask {
                     resume_agent: None,
+                    activity_ids: vec![],
                     model: None,
                     title: "worker".into(),
                     instruction: "do work".into(),
@@ -2070,6 +2129,7 @@ mod tests {
             truncated: false,
             delegation_announced: false,
             evidence_id: None,
+            activity_id: None,
         };
         ex.step().await.unwrap();
         let compactions = remote.compactions.lock().unwrap();
@@ -2094,7 +2154,6 @@ mod tests {
             "Original request".into(),
             Vec::new(),
         );
-                    activity_ids: vec![],
         executor.request_task_title(false, None);
         executor.step().await.unwrap();
         assert_eq!(executor.take_task_title().as_deref(), Some("Initial title"));
@@ -2111,7 +2170,6 @@ mod tests {
         assert!(next.last().unwrap()["content"].as_str().unwrap().contains("Initial title"));
         assert!(requests[1].messages[0].content.contains("## Goal\nOriginal request"));
     }
-            activity_id: None,
 
     #[test]
     fn optional_task_title_accepts_plain_localized_text_without_affecting_action() {

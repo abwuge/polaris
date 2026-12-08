@@ -1,3 +1,5 @@
+#[path = "receipt_tests.rs"]
+mod receipt_tests;
 use super::*;
 use crate::llm::{ModelId, TokenUsage};
 use std::sync::Mutex;
@@ -62,7 +64,7 @@ fn record(scope: &str, source: String) -> MemoryRecord {
 }
 
 #[tokio::test]
-async fn recall_limits_measure_serialized_characters_and_defaults_preserve_full_records() {
+async fn recall_limits_measure_serialized_characters_and_long_records_are_projected() {
     let (tmp, m, t) = setup().await;
     let evidence = m
         .store
@@ -81,9 +83,12 @@ async fn recall_limits_measure_serialized_characters_and_defaults_preserve_full_
         .compose(t, AgentRole::Executor, "rust memory recall")
         .await
         .unwrap();
-    assert_eq!(full.packet.items[0].content, stored.content);
+    let item = &full.packet.items[0];
+    assert!(stored.content.starts_with(&item.content));
+    assert!(item.content.chars().count() <= 600);
+    assert_eq!(item.content_total as usize, stored.content.chars().count());
     let mut settings = m.store.load_app_settings().await.unwrap();
-    settings.memory.recall_max_chars = Some(800);
+    settings.memory.recall_max_chars = 800;
     m.store.save_app_settings(&settings).await.unwrap();
     let bounded = m
         .compose(t, AgentRole::Executor, "rust memory recall")
@@ -97,7 +102,7 @@ async fn recall_limits_measure_serialized_characters_and_defaults_preserve_full_
     assert_eq!(measured, bounded.packet.estimated_chars);
     assert!(measured <= 800);
     assert!(stored.content.starts_with(&bounded.packet.items[0].content));
-    settings.memory.recall_max_chars = Some(0);
+    settings.memory.recall_max_chars = 0;
     m.store.save_app_settings(&settings).await.unwrap();
     assert!(m
         .compose(t, AgentRole::Executor, "rust memory recall")
@@ -273,7 +278,7 @@ async fn versions_aliases_tombstones_and_restore_are_atomic() {
         .unwrap()
         .after;
     let linked = m
-        .compose(t, AgentRole::Executor, "rust memory recall")
+        .compose_search_page(t, AgentRole::Executor, "rust memory recall", None)
         .await
         .unwrap();
     assert!(linked
@@ -304,7 +309,7 @@ async fn versions_aliases_tombstones_and_restore_are_atomic() {
     assert_eq!(restored.after.status, "active");
     assert_eq!(restored.after.version, 4);
     let after_restore = m
-        .compose(t, AgentRole::Executor, "rust memory recall")
+        .compose_search_page(t, AgentRole::Executor, "rust memory recall", None)
         .await
         .unwrap();
     assert!(after_restore
@@ -342,7 +347,7 @@ async fn recall_isolated_valid_uncertain_and_responds_to_feedback() {
         .after;
     let mut expired = record(tmp.path().to_str().unwrap(), e.id.clone());
     expired.valid_until = Some("2020-01-01T00:00:00Z".into());
-    let expired = m
+    m
         .store
         .memory_commit(expired, 0, "agent", "旧经验")
         .await
@@ -356,6 +361,7 @@ async fn recall_isolated_valid_uncertain_and_responds_to_feedback() {
         .unwrap();
     let mut quality_only = record(tmp.path().to_str().unwrap(), e.id);
     quality_only.roles = vec![AgentRole::QualityGate];
+    quality_only.content = "Quality checks require independent receipts.".into();
     m.store
         .memory_commit(quality_only, 0, "agent", "角色隔离")
         .await
@@ -366,7 +372,7 @@ async fn recall_isolated_valid_uncertain_and_responds_to_feedback() {
         .unwrap();
     assert_eq!(u.packet.items.len(), 1);
     assert_eq!(u.packet.items[0].status, "tentative");
-    assert!(u.excluded.iter().any(|x| x.memory_id == expired.id));
+    assert!(u.excluded.get("已过期").is_some_and(|&count| count > 0));
     m.store
         .memory_usage_feedback(&u.id, &base.id, "inapplicable", "本次不适用")
         .await
@@ -508,7 +514,7 @@ async fn standing_project_correction_reaches_only_authorized_later_requests() {
 }
 
 #[tokio::test]
-async fn natural_project_correction_wins_single_recall_slot_with_original_source() {
+async fn natural_project_correction_wins_tight_prompt_budget_with_original_source() {
     let (tmp, service, _) = setup().await;
     let workspace = tmp.path().to_str().unwrap();
     let origin = service.store.queue_task("交付反馈".into(), workspace, true).await.unwrap();
@@ -536,7 +542,7 @@ async fn natural_project_correction_wins_single_recall_slot_with_original_source
     let competitor_id = competitor.id.clone();
     service.store.memory_commit(competitor, 0, "user", "fixture").await.unwrap();
     let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.memory.max_items = 1;
+    settings.memory.recall_max_chars = 560;
     service.store.save_app_settings(&settings).await.unwrap();
     let foreign = tempfile::tempdir().unwrap();
     for (path, relevant, expected) in [(workspace, true, true), (workspace, false, false),
@@ -587,9 +593,6 @@ async fn repeated_user_correction_reaches_next_project_request() {
 #[tokio::test]
 async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     let (tmp, service, task) = setup().await;
-    let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.memory.max_items = 1;
-    service.store.save_app_settings(&settings).await.unwrap();
     let source = service
         .store
         .memory_evidence(task, "tool_observation", "fixture")
@@ -669,7 +672,7 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     request.messages.push(Message {
         role: Role::User,
         images: Vec::new(),
-        content: "Continue after archiving violet".into(),
+        content: "amber".into(),
     });
     client.complete(request.clone()).await.unwrap();
 
@@ -722,7 +725,7 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     assert_eq!(replaced["remove"], serde_json::json!([violet_id]));
     assert_eq!(
         delta(&amended)["update"],
-        serde_json::json!([{"id": amber_id, "confidence": 0.95f32}]),
+        serde_json::json!([{"id": amber_id, "confidence": 0.95f32, "version": 2}]),
     );
     assert_eq!(delta(&reactivated)["update"], serde_json::json!([]));
     assert_eq!(
@@ -1317,7 +1320,7 @@ async fn associations_stop_at_two_hops_and_respect_role_visibility() {
     }
 
     let usage = service
-        .compose(task, AgentRole::Executor, "thermometer")
+        .compose_search_page(task, AgentRole::Executor, "thermometer", None)
         .await
         .unwrap();
     assert!(usage
@@ -1340,7 +1343,7 @@ async fn associations_stop_at_two_hops_and_respect_role_visibility() {
         .await
         .unwrap();
     let usage = service
-        .compose(task, AgentRole::Executor, "thermometer")
+        .compose_search_page(task, AgentRole::Executor, "thermometer", None)
         .await
         .unwrap();
     assert!(!usage
@@ -1760,7 +1763,7 @@ async fn ordinary_execution_captures_natural_correction_without_extra_model_call
     assert!(service.store.memory_record(&format!("chat-correction:{ordinary}")).await.is_err());
 
     let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.memory.max_items = 1;
+    settings.memory.recall_max_chars = 560;
     service.store.save_app_settings(&settings).await.unwrap();
     let foreign = tempfile::tempdir().unwrap();
     for (path, expected) in [(workspace, true), (foreign.path().to_str().unwrap(), false)] {
@@ -1808,7 +1811,7 @@ impl polaris_plugin_sdk::embedding::EmbeddingProvider for FixtureEmbedding {
 }
 
 #[tokio::test]
-async fn unchanged_execution_round_reuses_recall_and_revocation_invalidates_it() {
+async fn unchanged_execution_reuses_recall_but_observations_and_revocations_invalidate_it() {
     let (tmp, service, task) = setup().await;
     service.store.begin_task_round(task, None).await.unwrap();
     let evidence = service.store.memory_evidence(task, "tool_observation", "fixture").await.unwrap();
@@ -1819,20 +1822,23 @@ async fn unchanged_execution_round_reuses_recall_and_revocation_invalidates_it()
     let mut input = request();
     input.prompt_cache_key = Some("round-reuse".into());
     client.complete(input.clone()).await.unwrap();
-    input.messages.push(Message { role: Role::User, images: vec![], content: "tool result".into() });
+
     client.complete(input.clone()).await.unwrap();
     let count = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_usages")
         .fetch_one(&service.store.pool).await.unwrap() };
     assert_eq!(count().await, 1);
+    input.messages.push(Message { role: Role::User, images: vec![], content: "new tool observation".into() });
+    client.complete(input.clone()).await.unwrap();
+    assert_eq!(count().await, 2);
     let mut revoked = memory.clone();
     revoked.status = "deleted".into();
     service.store.memory_commit(revoked, memory.version, "user", "revocation").await.unwrap();
     client.complete(input).await.unwrap();
-    assert_eq!(count().await, 2);
+    assert_eq!(count().await, 3);
     let requests = capture.0.lock().unwrap();
     let first = serde_json::to_string(&requests[0].response_input()).unwrap();
     let second = serde_json::to_string(&requests[1].response_input()).unwrap();
-    let third = serde_json::to_string(&requests[2].response_input()).unwrap();
+    let third = serde_json::to_string(&requests[3].response_input()).unwrap();
     assert!(first.contains(&memory.id));
     assert!(second.contains(&memory.id));
     assert!(!third.contains(&memory.id));
@@ -1938,3 +1944,14 @@ async fn unchanged_dream_inputs_remain_reviewed_after_the_old_daily_interval() {
     assert_eq!(timestamp, 1);
     assert_eq!(model.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
+
+impl MemoryService {
+    async fn compose_search_page(&self, task: TaskId, role: AgentRole, query: &str, after: Option<String>) -> crate::store::Result<MemoryUsage> {
+        let need = crate::executor::MemoryLookup::Search { query: query.into(), after };
+        self.compose_queries(task, role, vec![("显式查询",query,4000)], HashSet::new(), &[], Some(&need))
+            .await.map(|(usage, _, _, _)| usage)
+    }
+}
+
+#[path = "retrieval_tests.rs"]
+mod retrieval_tests;

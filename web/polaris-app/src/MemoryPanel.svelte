@@ -1214,17 +1214,17 @@
                 {/each}
               </div>
 
-              {#if u.excluded.length > 0}
+              {#if Object.keys(u.excluded).length > 0}
                 <details class="disclosure">
                   <summary>
-                    <span>排除原因（{u.excluded.length}）</span>
+                    <span>排除原因</span>
                     <ChevronDown size={14} />
                   </summary>
                   <div class="disclosure-body">
-                    {#each u.excluded as e}
+                    {#each Object.entries(u.excluded) as [reason, count]}
                       <div class="excluded-row">
-                        <code>{e.memory_id}</code>
-                        <span class="secondary">{e.reason}</span>
+                        <span>{reason}</span>
+                        <span class="secondary">{count} 条</span>
                       </div>
                     {/each}
                   </div>

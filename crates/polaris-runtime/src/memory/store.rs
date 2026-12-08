@@ -18,6 +18,7 @@ impl Store {
         for sql in [
             "CREATE TABLE IF NOT EXISTS memory_records(id TEXT PRIMARY KEY, scope TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS memory_scope ON memory_records(scope,status)",
+            "CREATE INDEX IF NOT EXISTS memory_expiry ON memory_records(julianday(json_extract(body,'$.valid_until'))) WHERE status IN ('active','tentative','conflict') AND json_extract(body,'$.valid_until') IS NOT NULL",
             "CREATE TABLE IF NOT EXISTS memory_revisions(memory_id TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(memory_id,version))",
             "CREATE TABLE IF NOT EXISTS memory_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, body TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_sources(memory_id TEXT NOT NULL,source_id TEXT NOT NULL,PRIMARY KEY(memory_id,source_id))",
@@ -45,7 +46,7 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_dream(id INTEGER PRIMARY KEY CHECK(id=1),status TEXT NOT NULL,attempts INTEGER NOT NULL,message TEXT NOT NULL,tokens_used INTEGER NOT NULL,next_run INTEGER NOT NULL,anchor_id TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_dream_clusters(signature TEXT PRIMARY KEY,checked_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_dream_reviews(memory_id TEXT PRIMARY KEY,version INTEGER NOT NULL,checked_at INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS memory_working_sets(task_id TEXT NOT NULL,role TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(task_id,role))",
+            "CREATE TABLE IF NOT EXISTS memory_searches(seq INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, result TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_usages(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,body TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_vectors(memory_id TEXT NOT NULL, content_hash TEXT NOT NULL, model_key TEXT NOT NULL, chunk INTEGER NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(memory_id,model_key,chunk))",
             "CREATE TABLE IF NOT EXISTS memory_index_failures(memory_id TEXT NOT NULL,model_key TEXT NOT NULL,next_run INTEGER NOT NULL,PRIMARY KEY(memory_id,model_key))",
@@ -401,9 +402,6 @@ impl Store {
                 .execute(&mut **tx)
                 .await?;
         }
-        sqlx::query("DELETE FROM memory_working_sets")
-            .execute(&mut **tx)
-            .await?;
         Ok(change)
     }
     pub async fn memory_undo(&self, change_id: &str, expected: u32) -> Result<MemoryChange> {
@@ -465,7 +463,16 @@ impl Store {
             ));
         }
         let clean = self.redact(content).await;
-        let digest = hash(&clean);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let evidence = Self::insert_evidence(&mut tx, task, kind, &clean, previously_truncated).await?;
+        tx.commit().await?;
+        Ok(evidence)
+    }
+
+    async fn insert_evidence(
+        tx: &mut Transaction<'_, Sqlite>, task: TaskId, kind: &str, clean: &str, previously_truncated: bool,
+    ) -> Result<MemoryEvidence> {
+        let digest = hash(clean);
         let id = hash(&format!("{task}:{kind}:{digest}"));
         let e = MemoryEvidence {
             id,
@@ -476,19 +483,17 @@ impl Store {
             truncated: previously_truncated || clean.chars().count() > 16000,
             created_at: Utc::now().to_rfc3339(),
         };
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let inserted = sqlx::query("INSERT OR IGNORE INTO memory_evidence VALUES(?,?,?,?,?)")
             .bind(&e.id)
             .bind(task.to_string())
             .bind(kind)
             .bind(&e.content_hash)
             .bind(serde_json::to_string(&e)?)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         if inserted.rows_affected() > 0 {
-            Self::enqueue_reflection(&mut tx, Some(task), true).await?;
+            Self::enqueue_reflection(tx, Some(task), true).await?;
         }
-        tx.commit().await?;
         Ok(e)
     }
     pub async fn memory_task_evidence(&self, task: TaskId) -> Result<Vec<MemoryEvidence>> {
@@ -571,15 +576,6 @@ impl Store {
         Ok(())
     }
 
-    pub async fn memory_save_usage(&self, usage: &MemoryUsage) -> Result<()> {
-        sqlx::query("INSERT INTO memory_working_sets VALUES(?,?,?) ON CONFLICT(task_id,role) DO UPDATE SET body=excluded.body").bind(usage.task_id.to_string()).bind(serde_json::to_value(usage.packet.role)?.as_str().unwrap_or_default()).bind(serde_json::to_string(&usage.packet)?).execute(&self.pool).await?;
-        sqlx::query("INSERT INTO memory_usages(id,body) VALUES(?,?)")
-            .bind(&usage.id)
-            .bind(serde_json::to_string(usage)?)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
     pub async fn memory_usage_feedback(
         &self,
         usage_id: &str,
@@ -590,35 +586,30 @@ impl Store {
         if !["correct", "inapplicable", "error"].contains(&kind) {
             return Err(StoreError::Invalid("invalid memory feedback".into()));
         }
-        let body: String = sqlx::query_scalar("SELECT body FROM memory_usages WHERE id=?")
-            .bind(usage_id)
-            .fetch_one(&self.pool)
-            .await?;
-        let usage: MemoryUsage = serde_json::from_str(&body)?;
-        if !usage.packet.items.iter().any(|i| i.memory_id == memory_id) {
-            return Err(StoreError::Invalid(
-                "memory was not used in this call".into(),
-            ));
-        }
+        let note = self.redact(note.trim()).await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (task, version) = Self::usage_item_revision(&mut tx, usage_id, memory_id).await?;
         sqlx::query("INSERT INTO memory_feedback VALUES(?,?,?,?) ON CONFLICT(usage_id,memory_id) DO UPDATE SET kind=excluded.kind,note=excluded.note")
-            .bind(usage_id).bind(memory_id).bind(kind).bind(self.redact(note).await).execute(&self.pool).await?;
+            .bind(usage_id).bind(memory_id).bind(kind).bind(&note).execute(&mut *tx).await?;
         if kind == "error" {
-            let mut r = self.memory_record(memory_id).await?;
-            let v = r.version;
-            r.status = "conflict".into();
-            r.confidence = r.confidence.min(0.5);
-            self.memory_commit(r, v, "user", "用户指出内容错误，等待自主纠错")
-                .await?;
+            // A complaint about an older projection cannot revive a deleted claim
+            // or override a subsequent correction. Keep the feedback on its receipt.
+            let body: Option<String> = sqlx::query_scalar(
+                "SELECT body FROM memory_records WHERE id=? AND version=? AND status IN ('active','tentative','conflict')")
+                .bind(memory_id).bind(version).fetch_optional(&mut *tx).await?;
+            if let Some(body) = body {
+                let mut record: MemoryRecord = serde_json::from_str(&body)?;
+                if !note.is_empty() && record.roles.is_empty() && !memory_id.starts_with(CHAT_CORRECTION_PREFIX) {
+                    let evidence = format!("User correction of {memory_id}@{version}: {note}");
+                    Self::insert_evidence(&mut tx, task, "user_statement", &evidence, false).await?;
+                }
+                record.status = "conflict".into();
+                record.confidence = record.confidence.min(0.5);
+                Self::write_memory_change(&mut tx, record, version, "user", "用户指出此版本内容错误".into()).await?;
+            }
         }
-        self.memory_evidence(
-            usage.task_id,
-            "user_statement",
-            &format!(
-                "Recall feedback: memory={memory_id}, usage={usage_id}, kind={kind}, note={note}"
-            ),
-        )
-        .await?;
-        self.memory_enqueue(usage.task_id).await
+        tx.commit().await?;
+        Ok(())
     }
     pub async fn memory_snapshot(
         &self,
@@ -638,9 +629,7 @@ impl Store {
         let changes = sqlx::query("SELECT body FROM memory_changes ORDER BY seq DESC LIMIT 100")
             .fetch_all(&self.pool)
             .await?;
-        let usages = sqlx::query("SELECT body FROM memory_usages ORDER BY seq DESC LIMIT 100")
-            .fetch_all(&self.pool)
-            .await?;
+        let usages = self.usage_history(project).await?;
         let evidence = if let Some(id) = id {
             match self.memory_record(id).await {
                 Ok(rec) => {
@@ -725,10 +714,7 @@ impl Store {
                 .iter()
                 .map(|r| serde_json::from_str(r.get::<&str, _>("body")))
                 .collect::<std::result::Result<_, _>>()?,
-            usages: usages
-                .iter()
-                .map(|r| serde_json::from_str(r.get::<&str, _>("body")))
-                .collect::<std::result::Result<_, _>>()?,
+            usages,
             evidence,
             jobs,
             index_status,
