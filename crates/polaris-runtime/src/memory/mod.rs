@@ -730,26 +730,29 @@ impl RecallHistory {
             old.get("version") != Some(&hash(&item.version.to_string())) &&
                 old.get("content") != Some(&hash(&json!(&item.content).to_string()))
         }));
-        if validation.reset || replaced_text || self.prompt.needs_reset(request) {
+        let budget = budget as usize;
+        let mut used = self.prompt.added_chars();
+        // A lower budget also applies when this turn produces no delta.
+        if validation.reset || replaced_text || self.prompt.needs_reset(request) || used > budget {
             *self = Self::default();
+            used = 0;
         }
         let cursor = validation.search_cursor;
         let unavailable = validation.unavailable_read;
         let explicit = lookup.is_some();
-        if let Some(mut update) = self.delta(&items, &cursor, explicit, unavailable) {
-            let old_chars = self.prompt.added_chars();
-            if old_chars > 0 && old_chars + update.chars().count() > budget as usize {
-                // Rebase once onto the still-visible selection. Otherwise a
-                // sequence of bounded packets could replay unbounded dead text.
+        let mut update = self.delta(&items, &cursor, explicit, unavailable);
+        if used > 0 && update.as_ref().is_some_and(|text| text.chars().count() > budget - used) {
+            // Rebase onto the current authorized selection, dropping prior deltas.
+            *self = Self::default();
+            update = self.delta(&items, &cursor, explicit, unavailable);
+        }
+        if let Some(text) = update {
+            // Even an empty search or failed read has a nonempty wire envelope.
+            if text.chars().count() <= budget {
+                self.prompt.record(request, text);
+            } else {
                 *self = Self::default();
-                if let Some(rebased) = self.delta(&items, &cursor, explicit, unavailable) {
-                    update = rebased;
-                } else {
-                    self.prompt.apply(request);
-                    return;
-                }
             }
-            self.prompt.record(request, update);
         }
         self.prompt.apply(request);
     }
@@ -830,8 +833,13 @@ impl LlmClient for MemoryClient {
             .chain(request.context_items.iter().filter_map(|item| item["output"].as_str())).collect();
         let stream = request.prompt_cache_key.as_ref().map(|key| format!("memory:{key}"));
         let mut history: RecallHistory = match &stream {
-            Some(stream) => self.service.store.context_state(self.task_id, self.agent, stream)
-                .await.map_err(|error| LlmError::Provider(error.to_string()))?.unwrap_or_default(),
+            Some(stream) => match self.service.store.context_state(self.task_id, self.agent, stream).await {
+                Ok(history) => history.unwrap_or_default(),
+                // This stream is a rebuildable prompt projection. A stale format
+                // must never replay its content or block the underlying task.
+                Err(crate::store::StoreError::Json(_)) => RecallHistory::default(),
+                Err(error) => return Err(LlmError::Provider(error.to_string())),
+            },
             None => RecallHistory::default(),
         };
         let revision = if execution { self.recall_revision(&request.model.0, &history).await.ok() } else { None };
