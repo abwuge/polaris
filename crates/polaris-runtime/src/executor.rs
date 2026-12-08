@@ -228,6 +228,9 @@ pub(crate) struct OperationPlan {
     pub steps: Vec<ExecutorStep>,
     pub review_criteria: Vec<String>,
 }
+    /// Public tool messages requested as evidence by this branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activity_ids: Vec<uuid::Uuid>,
 
 enum ModelDecision {
     Plan(OperationPlan),
@@ -301,6 +304,7 @@ pub(crate) struct ExecutorState {
     compacted_items: Vec<serde_json::Value>,
 }
 
+    inherited_activity_ids: Vec<uuid::Uuid>,
 #[derive(Clone, Serialize, Deserialize)]
 struct ProjectPeerContext {
     peers: Vec<crate::project_peers::ProjectPeer>,
@@ -341,6 +345,8 @@ impl Executor {
             can_delegate: false,
             context_client: client.clone(),
             visual_tool: None,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity_id: Option<uuid::Uuid>,
             model_inventory: None,
             last_write: None,
             last_check: None,
@@ -395,8 +401,11 @@ impl Executor {
     }
 
     pub(crate) fn take_task_title(&mut self) -> Option<String> {
+            inherited_activity_ids: Vec::new(),
         self.task_title.take()
     }
+
+    pub(crate) fn inherit_activity(&mut self, ids: Vec<uuid::Uuid>) { self.inherited_activity_ids = ids; }
 
     pub(crate) fn with_durable_context(mut self, store: Arc<crate::Store>, task: polaris_core::TaskId, agent: polaris_core::AgentId) -> Self {
         self.durable = Some((store, task, agent));
@@ -816,7 +825,12 @@ impl Executor {
         let (step, changes) = loop {
             let response = loop {
                 self.persist_context().await?;
-                let messages = self.build_messages();
+                let mut messages = self.build_messages();
+                if let Some((store, task, _)) = &self.durable {
+                    if let Some(evidence) = store.inherited_activity(*task, &self.inherited_activity_ids).await? {
+                        messages.insert(1, Message { role: Role::User, images: vec![], content: evidence });
+                    }
+                }
                 match self.client.complete(self.request(messages)).await {
                     Ok(response) => break response,
                     Err(LlmError::ContextLength) if self.context.enabled => {
@@ -905,6 +919,7 @@ impl Executor {
             max_tokens: None,
         }
     }
+            activity_id: None,
 
     pub(crate) fn model(&self) -> &ModelId {
         &self.model
@@ -976,6 +991,7 @@ impl Executor {
     }
 
     pub(crate) fn set_latest_evidence_id(&mut self, id: String) {
+                ConversationAction::FindActivity { .. } => "查找项目工具记录".into(),
         if let Some(entry) = self.history.last_mut() {
             entry.evidence_id = Some(id);
         }
@@ -1004,6 +1020,10 @@ impl Executor {
             _ => None,
         }
     }
+    pub(crate) fn set_latest_activity_id(&mut self, id: uuid::Uuid) {
+        if let Some(entry) = self.history.last_mut() { entry.activity_id = Some(id); }
+    }
+
 
     pub(crate) fn delivery_files(&self) -> Option<&[String]> {
         match &self.history.last()?.step {
@@ -1087,8 +1107,8 @@ impl Executor {
                 role: Role::User,
                 images: Vec::new(),
                 content: format!(
-                    "step {step}: {}\nobservation{}: {observation}",
-                    entry.action_json(),
+                    "step {step}: {}\n{}observation{}: {observation}",
+                    entry.action_json(), entry.activity_id.map(|id| format!("activity_id={id}\n")).unwrap_or_default(),
                     if entry.truncated { " (truncated)" } else { "" },
                 ),
             });
@@ -1938,6 +1958,7 @@ mod tests {
         ]);
         let summaries = Scripted::new(vec![response("file0/file1 的事实摘要", 40)]);
         let mut executor = executor(business.clone(), temp.path())
+            activity_id: None,
             .with_context(polaris_core::ContextSettings::default(), summaries.clone());
         let line = executor.step().await.unwrap();
         assert!(matches!(line.kind, EventKind::SelfReport { step: 4, .. }));
@@ -2073,6 +2094,7 @@ mod tests {
             "Original request".into(),
             Vec::new(),
         );
+                    activity_ids: vec![],
         executor.request_task_title(false, None);
         executor.step().await.unwrap();
         assert_eq!(executor.take_task_title().as_deref(), Some("Initial title"));
@@ -2089,6 +2111,7 @@ mod tests {
         assert!(next.last().unwrap()["content"].as_str().unwrap().contains("Initial title"));
         assert!(requests[1].messages[0].content.contains("## Goal\nOriginal request"));
     }
+            activity_id: None,
 
     #[test]
     fn optional_task_title_accepts_plain_localized_text_without_affecting_action() {

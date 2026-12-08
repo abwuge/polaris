@@ -6,6 +6,9 @@ use sqlx::Row;
 use crate::store::{Result, StoreError};
 use crate::Store;
 
+#[path = "activity.rs"]
+mod activity;
+
 const PAGE_SIZE: usize = 8;
 const PAGE_BYTES: usize = 8_000;
 
@@ -31,6 +34,7 @@ pub enum ConversationAction {
         #[serde(default)]
         include_activity: bool,
     },
+    FindActivity { query: String, #[serde(default)] offset: u32 },
     RecordTodo {
         id: uuid::Uuid,
         title: String,
@@ -60,6 +64,9 @@ impl ConversationAccess<'_> {
                 self.store
                     .search_conversations(self.current, query, *offset)
                     .await
+            }
+            ConversationAction::FindActivity { query, offset } => {
+                self.store.find_project_activity(self.current, query, *offset).await
             }
             ConversationAction::Read {
                 task_id,

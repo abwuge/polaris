@@ -327,6 +327,10 @@ impl RunContext {
             crate::llm::retry::scoped(binding.client.clone(), self.task, node.id))
         .with_agent(node.id)
         .with_durable_context(self.runner.store.clone(), self.task, node.id);
+        if node.parent_id.is_some() {
+            let ids = self.runner.store.context_state(self.task,node.id,"inherited-activity").await?.unwrap_or_default();
+            executor.inherit_activity(ids);
+        }
         if node.role != AgentRole::Executor { executor = executor.as_controller(); }
         executor = executor.with_conversations();
         let request_title = is_root && !self.review_saved_work;
@@ -1166,7 +1170,8 @@ impl RunContext {
         self.role_event(node, executor.model(), RoleStatus::Completed, "执行步骤完成".into(), usage).await?;
         self.emit(node.id, event.kind, event.intent).await?;
         if let Some((kind, text)) = executor.latest_chat().filter(|_| waiting || node.id != self.root || completion.is_none()) {
-            self.runner.store.role_message(self.task, node.id, node.parent_id.into_iter().collect(), kind, text, None).await?;
+            let message = self.runner.store.role_message(self.task, node.id, node.parent_id.into_iter().collect(), kind, text, None).await?;
+            if message.kind == ChatKind::Tool { executor.set_latest_activity_id(message.id); }
         }
         if let Some((tasks, _)) = delegation {
             let workspace = executor.workspace();
@@ -1273,6 +1278,9 @@ impl RunContext {
                 result: format!("工作副本：{}", checkout.path().display()),
             };
             self.save_node(&node).await?;
+            if previous.is_some() || !task.activity_ids.is_empty() {
+                self.runner.store.put_context_state(self.task, id, "inherited-activity", &task.activity_ids).await?;
+            }
             checkout.retain_if_interrupted();
             if previous.is_some() {
                 self.runner.store.restore_role_deliveries(self.task, node.id).await?;
