@@ -153,8 +153,12 @@ POLARIS_MEMORY_PLUGIN_CONFIG='{"model-dir":""}' \
 
 小记忆库短查询已达到 p95 ≤ 500 ms 的首轮目标。批量长文、冷启动和十万条完整记忆的端到端延迟不受这一结果覆盖；本地 embedding 短查询计算较轻，但模型加载与运行仍占用明显内存。后台并发数字只测索引推理竞争，没有声称真实在线四角色任务的总体吞吐已验证。真实反思验证覆盖一次明确用户约定及纠错案例，不能当作长期提炼质量评估。Linux/Windows 二进制和更大正文库的实际运行仍须分别验证。
 
-### Reopening the work behind a publication
+### 按来源复用已完成的调查
 
-A role that needs an earlier task's decisions can use the existing conversation read action with `view: "publications"`. The source task owns its dated replies and deliveries. Reading the normal transcript remains available when the role needs user instructions or individual exchanges. The publication view uses the requesting task's workspace and both tasks' current memory permissions. It has no background extraction, summary database or per-turn selection call.
+角色需要以往工作时，可以用 conversation.read 的 publications 视图读取某个任务自己公开的原始交付。结果按发表时间倒序排列。需要原用户指示或失败前后的事件时，可以继续浏览普通时间线。公开交付没有独立的摘要库。项目级复用同时检查来源及接收任务的许可。
 
-A nonempty publication page that has room includes an optional `trace_publication` action. Given a task and publication ID it reopens the same author's public tool intentions between that publication and its preceding public report. A role can open one tool result with `conversation.read`, `view: "observation"` and its returned sequence as the cursor. The page contains only that observation and can be continued at the returned UTF-8 offset. An originating role can reopen its own result after a completed turn. Across tasks, the source must still be public and both tasks must still allow reuse in the same project. A tool intention establishes what the author investigated. A consumer that needs the outcome reads the actual observation and checks its scope. The page itself does not establish that all preceding work supported a particular claim. Page cursors honor the actual response budget and caller-selected byte range; replying to the role's current request takes priority over offering the trace action.
+角色打开过报告后，有足够空间的返回页会附带 trace_publication 操作。它列出同一作者在上次发表后、这次发表前实际登记的公开工具目的。工具目的可帮助选择待核实的原件。用 conversation.read 的 observation 视图，传入所选任务、序号和 UTF-8 偏移，即可只读该结果。超过当页空间时跟随 next 续读。精确读取会重新检查当时可见的来源及其引用链，再应用当前脱敏规则。
+
+首次收到委派时，若祖先角色确有可共享的来源，子角色会收到一次按需获取提示。conversation 的 ancestor_sources 操作根据该角色的祖先链返回调查目的、文件位置或源任务及序号。目录不带正文，同任务下兄弟的独立支线不会互相并入。子角色可以打开部分来源、查当前工作区，或直接继续自己的任务。原任务里某个工作副本的文件回执只描述当时那次读取。
+
+普通时间线、公开交付、单份原件的游标，以及对话和活动搜索页，都按实际序列化返回计量，包括元数据、JSON 转义和续读标记。用户主动指定的最大页字节和调用时实际可用的空间共同约束单页。两者都不限定整个任务累计可取得多少来源。
