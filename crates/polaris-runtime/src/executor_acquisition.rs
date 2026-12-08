@@ -49,6 +49,66 @@ impl Executor {
         frame
     }
 
+    /// A connection with no declared context window can reject a single
+    /// recent tool result before there is any older history to compact.
+    /// Reproject only recoverable observations, never instructions or checks.
+    pub(super) async fn reduce_tool_observation(&mut self) -> Result<bool> {
+        let Some((store, task, _)) = &self.durable else {
+            return Ok(false);
+        };
+        let mut candidates: Vec<_> = self
+            .history
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                !entry.observation.is_empty()
+                    && (matches!(entry.step, ExecutorStep::Read { .. })
+                        && entry.read_total.is_some()
+                        || matches!(
+                            entry.step,
+                            ExecutorStep::Inspect { .. } | ExecutorStep::Run { .. }
+                        ) && entry.activity_id.is_some())
+            })
+            .map(|(i, entry)| (entry.observation.len(), i))
+            .collect();
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        for (size, index) in candidates {
+            let entry = &self.history[index];
+            let hint = if let Some(hint) = &entry.recovery_hint {
+                hint.clone()
+            } else if let ExecutorStep::Read { file, .. } = &entry.step {
+                format!(
+                    " [Use read on {} at next_offset for further bytes.]",
+                    serde_json::to_string(file).unwrap_or_default()
+                )
+            } else {
+                let seq: Option<i64> =
+                    sqlx::query_scalar("SELECT seq FROM chat_messages WHERE id=? AND task_id=?")
+                        .bind(entry.activity_id.unwrap().to_string())
+                        .bind(task.to_string())
+                        .fetch_optional(&store.pool)
+                        .await
+                        .map_err(crate::store::StoreError::from)?;
+                let Some(seq) = seq else { continue };
+                format!(" [Read the original using conversation.read task_id={task}, include_activity=true, cursor.seq={seq}.]")
+            };
+            let retained = truncate(&entry.observation, size / 2);
+            if retained.len() + hint.len()
+                >= size + entry.recovery_hint.as_ref().map_or(0, String::len)
+            {
+                continue;
+            }
+            let retained = retained.to_owned();
+            let entry = &mut self.history[index];
+            entry.observation = retained;
+            entry.truncated = true;
+            entry.recovery_hint = Some(hint);
+            self.context_changed = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn publish_acquisition(
         &self,
         service: &MemoryService,

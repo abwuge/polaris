@@ -371,6 +371,8 @@ struct ProjectPeerContext {
 struct HistoryEntry {
     #[serde(default,skip_serializing_if="Option::is_none")]
     read_total:Option<usize>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    recovery_hint: Option<String>,
     step: ExecutorStep,
     observation: String,
     truncated: bool,
@@ -553,7 +555,7 @@ impl Executor {
         // can be reopened from the task when the new assignment requires them.
         let mut archive=Vec::new();
         for (index,entry) in self.history.iter_mut().enumerate(){
-            if !is_bulk(entry) || entry.truncated{continue;}
+            if !is_bulk(entry){continue;}
             let locator=match (&entry.activity_id,&entry.evidence_id){
                 (Some(id),_)=>format!("[Completed turn; public or directed receipt {id}. Read the original with its current permissions.]"),
                 (None,Some(id))=>format!("[Completed turn; original evidence {id} retained in the task.]"),
@@ -562,6 +564,7 @@ impl Executor {
             if locator.len()>=entry.observation.len(){continue;}
             archive.push(serde_json::json!({"step":self.archived_steps+index+1,"entry":entry.clone()}));
             entry.observation=locator;
+            entry.recovery_hint=None;
             entry.read_total=None;
             entry.truncated=true;
         }
@@ -881,6 +884,17 @@ impl Executor {
         {
             compacted_this_step = self.compact_history().await?;
         }
+        if let Some(remaining)=self.task_tokens_left {
+            let measured=self.observed_context.as_ref().map_or(0,|o|u64::from(o.input_tokens)+u64::from(o.output_tokens));
+            let mut status=format!("Task-wide allowance remaining: {remaining} tokens, including further evidence, verification and user delivery.");
+            if measured!=0 {
+                status.push_str(&format!(" The preceding model request used {measured}."));
+                if remaining.saturating_sub(measured)<measured {
+                    status.push_str(" After another request of that size the budget would not cover a second equivalent call. If work is ready, submit it with its actual checks now; if incomplete, accurately report the remaining work.");
+                }
+            }
+            self.append_context(status);
+        }
         if let Some(intervention) = self.pending_intervention.take() {
             let instruction = format!("## Supervisor intervention (act on this NOW)\n{intervention}");
             self.latest_intervention = Some((self.archived_steps + self.history.len(), instruction.clone()));
@@ -919,6 +933,9 @@ impl Executor {
                         break response;
                     }
                     Err(LlmError::ContextLength) if self.context.enabled => {
+                        if self.reduce_tool_observation().await? {
+                            continue;
+                        }
                         if self.context_client.uses_remote_compaction(&self.model) && compacted_this_step {
                             return Err(LlmError::ContextLength.into());
                         }
@@ -973,6 +990,7 @@ impl Executor {
         let (observation, telemetry_line, truncated) = self.apply_step(&step, conversations).await?;
         self.history.push(HistoryEntry {
             read_total:self.last_read_total.take(),
+            recovery_hint:None,
             step,
             observation,
             truncated,
@@ -1204,6 +1222,7 @@ impl Executor {
             } else {
                 &entry.observation
             };
+            let hint=entry.recovery_hint.as_deref().unwrap_or_default();
             let read_range=match (&entry.step,entry.read_total){
                 (ExecutorStep::Read{offset,..},Some(total)) if entry.truncated=>{
                     let end=offset.saturating_add(entry.observation.len());
@@ -1215,7 +1234,7 @@ impl Executor {
                 role: Role::User,
                 images: Vec::new(),
                 content: format!(
-                    "step {step}: {}\n{}observation{}{read_range}: {observation}",
+                    "step {step}: {}\n{}observation{}{read_range}{hint}: {observation}",
                     entry.action_json(), entry.activity_id.map(|id| format!("activity_id={id}\n")).unwrap_or_default(),
                     if entry.truncated { " (truncated)" } else { "" },
                 ),
@@ -1931,6 +1950,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn actual_context_rejection_reopens_one_recent_tool_even_without_older_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::Store::open(dir.path().join("state.db")).await.unwrap());
+        let task = store.queue_task("Check a large file".into(),dir.path().to_str().unwrap(),true).await.unwrap();
+        let role=store.agents(task).await.unwrap()[0].id;
+        let raw="测量".repeat(6000);
+        std::fs::write(dir.path().join("capture.txt"),&raw).unwrap();
+        let script = Scripted::new(vec![Err(LlmError::ContextLength),response(r#"{"step":"reply","summary":"inspect remaining bytes"}"#,3)]);
+        let mut executor=Executor::new(script.clone(),ModelId::from("fixture"),dir.path().into(),"Check a large file".into(),vec![])
+            .with_durable_context(store,task,role);
+        executor.execute_step(ExecutorStep::Read{file:"capture.txt".into(),offset:0,max_bytes:None,intent:"inspect original".into()},None).await.unwrap();
+        executor.step().await.unwrap();
+        let calls=script.requests.lock().unwrap();
+        assert!(calls[0].messages.last().unwrap().content.contains(&raw));
+        let replanned=&calls[1].messages.last().unwrap().content;
+        assert!(!replanned.contains(&raw));
+        assert!(replanned.contains("next_offset=18000") && replanned.contains("of 36000"));
+        assert!(calls[1].messages[0].content.contains("Check a large file"));
+    }
+
+    #[tokio::test]
     async fn read_preserves_multibyte_ranges_and_reports_end_of_file() {
         let workspace = tempfile::tempdir().unwrap();
         let content = format!("{}tail", "证据".repeat(4000));
@@ -2041,6 +2081,7 @@ mod tests {
         for i in 0..3 {
             executor.history.push(HistoryEntry {
                 read_total:None,
+            recovery_hint:None,
                 step: ExecutorStep::Read {
                     file: format!("file{i}"),offset:0,max_bytes:None,
                     intent: "read".into(),
@@ -2183,6 +2224,7 @@ mod tests {
         ex.model = ModelId::from("gpt-6.1-sol");
         ex.history[0] = HistoryEntry {
             read_total:None,
+            recovery_hint:None,
             step: ExecutorStep::Delegate {
                 tasks: vec![DelegatedTask {
                     resume_agent: None,

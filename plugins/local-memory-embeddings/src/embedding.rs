@@ -560,6 +560,13 @@ fn query_vector(
     polaris_plugin_sdk::embedding::normalize(sum)
 }
 
+fn model_endpoint() -> String {
+    std::env::var("HF_ENDPOINT")
+        .unwrap_or_else(|_| "https://huggingface.co".into())
+        .trim_end_matches('/')
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,11 +580,4 @@ mod tests {
         let mut empty = vec![vec![1.,0.],vec![1.,0.]].into_iter();
         assert_eq!(query_vector(&mut empty,[0,0].into_iter()).unwrap(),[1.,0.]);
     }
-}
-
-fn model_endpoint() -> String {
-    std::env::var("HF_ENDPOINT")
-        .unwrap_or_else(|_| "https://huggingface.co".into())
-        .trim_end_matches('/')
-        .into()
 }
