@@ -1708,6 +1708,7 @@ mod tests {
                 task_id: target,
                 cursor: Default::default(),
                 include_activity: true,
+                view: Default::default(),
             })
             .await
             .unwrap();

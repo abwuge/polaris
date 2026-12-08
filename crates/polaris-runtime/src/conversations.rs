@@ -8,6 +8,8 @@ use crate::Store;
 
 #[path = "activity.rs"]
 mod activity;
+#[path = "publications.rs"]
+mod publications;
 
 use futures_util::TryStreamExt;
 
@@ -17,6 +19,18 @@ pub struct ConversationCursor {
     pub(crate) offset: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationView {
+    #[default]
+    Transcript,
+    Publications,
+}
+
+impl ConversationView {
+    fn is_transcript(&self) -> bool { *self == Self::Transcript }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +48,8 @@ pub enum ConversationAction {
         cursor: ConversationCursor,
         #[serde(default)]
         include_activity: bool,
+        #[serde(default, skip_serializing_if = "ConversationView::is_transcript")]
+        view: ConversationView,
     },
     FindActivity {
         query: String,
@@ -89,7 +105,11 @@ impl ConversationAccess<'_> {
                 task_id,
                 cursor,
                 include_activity,
+                view,
             } => {
+                if *view == ConversationView::Publications {
+                    return self.store.read_publications(self.current, *task_id, *cursor, room).await;
+                }
                 self.store
                     .read_conversation(
                         *task_id,
