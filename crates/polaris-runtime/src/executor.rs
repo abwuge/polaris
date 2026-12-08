@@ -332,6 +332,7 @@ pub struct Executor {
     last_read_total:Option<usize>,
     pub(crate) model_limits: Option<polaris_core::ModelLimits>,
     observed_context:Option<crate::llm::capacity::ObservedContext>,
+    last_decision_step: Option<usize>,
     durable: Option<(Arc<crate::Store>, polaris_core::TaskId, polaris_core::AgentId)>,
 }
 
@@ -340,6 +341,8 @@ pub struct Executor {
 pub(crate) struct ExecutorState {
     #[serde(default,skip_serializing_if="Option::is_none")]
     assignment_need:Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_decision_step: Option<usize>,
     can_delegate: bool,
     goal_text: String,
     dod: Vec<String>,
@@ -435,7 +438,7 @@ impl Executor {
             latest_intervention: None,
             durable: None,
             inherited_activity_ids: Vec::new(),
-            task_tokens_left: None,assignment_need:None,waiting_need:None,last_read_total:None,model_limits:None,observed_context:None,
+            task_tokens_left: None,assignment_need:None,waiting_need:None,last_read_total:None,model_limits:None,observed_context:None,last_decision_step:None,
         }
     }
 
@@ -482,6 +485,7 @@ impl Executor {
 
     pub(crate) fn save_state(&self) -> ExecutorState {
         ExecutorState {
+            last_decision_step:self.last_decision_step,
             assignment_need:self.assignment_need.clone(),
             can_delegate: self.can_delegate,
             goal_text: self.goal_text.clone(),
@@ -507,12 +511,13 @@ impl Executor {
 
     pub(crate) fn restore_state(&mut self, state: ExecutorState) {
         let ExecutorState {
-            assignment_need,can_delegate, goal_text, dod, workspace, baseline, task_title,
+            last_decision_step,assignment_need,can_delegate, goal_text, dod, workspace, baseline, task_title,
             active_assignment, latest_intervention,
             history, file_observations, between_steps, project_peers,
             observations_delivered_through, pending_intervention, followup,
             title_requested, working_summary, archived_steps, compacted_items,
         } = state;
+        self.last_decision_step=last_decision_step;
         self.assignment_need=assignment_need;
         self.can_delegate = can_delegate;
         self.goal_text = goal_text;
@@ -910,6 +915,8 @@ impl Executor {
                 self.persist_context().await?;
                 let messages = self.build_messages();
                 let mut frame=self.acquisition_frame();
+                // Repairs and user-triggered compaction can consume tokens inside one decision.
+                frame.task_tokens_left = frame.task_tokens_left.map(|left| left.saturating_sub(u64::from(self.pending_usage.total())));
                 if waiting {
                     if let Some(need)=&self.waiting_need {
                         if need!=&frame.need {
@@ -937,6 +944,12 @@ impl Executor {
                             }
                         }
                         break response;
+                    }
+                    Err(error @ LlmError::TaskBudget { remaining, embedding_tokens, .. }) => {
+                        self.pending_usage.embedding_tokens = self.pending_usage.embedding_tokens.saturating_add(embedding_tokens);
+                        if remaining == 0 || !self.project_saved_tool_observation().await? {
+                            return Err(error.into());
+                        }
                     }
                     Err(LlmError::ContextLength) if self.context.enabled => {
                         if self.reduce_tool_observation().await? {
@@ -979,6 +992,7 @@ impl Executor {
             }
         };
 
+        self.last_decision_step = Some(self.archived_steps + self.history.len());
         Ok((step, changes))
     }
 
@@ -1953,6 +1967,165 @@ mod tests {
             1
         );
         assert!(messages.last().unwrap().content.contains("Current peer"));
+    }
+
+    #[tokio::test]
+    async fn whole_packet_budget_reopens_old_receipt_and_keeps_current_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            crate::Store::open(dir.path().join("budget.db"))
+                .await
+                .unwrap(),
+        );
+        let task = store
+            .queue_task("original goal".into(), dir.path().to_str().unwrap(), true)
+            .await
+            .unwrap();
+        let role = store.agents(task).await.unwrap()[0].id;
+        let script = Scripted::new(vec![
+            response(r#"{"step":"reply","summary":"first"}"#, 10_000),
+            response(r#"{"step":"reply","summary":"projected"}"#, 2_000),
+        ]);
+        let client = crate::llm::durable::scoped(script.clone(), store.clone(), task, role);
+        let mut executor = Executor::new(
+            client.clone(),
+            "fixture".into(),
+            dir.path().into(),
+            "original goal".into(),
+            vec!["acceptance A".into(), "acceptance B".into()],
+        )
+        .with_agent(role)
+        .with_durable_context(store.clone(), task, role);
+        let old = "old multibyte original 旧证据".repeat(4000);
+        let current = "last targeted diff with outcome and cursor";
+        for (step, text) in [
+            (
+                ExecutorStep::Inspect {
+                    offset: 0,
+                    max_bytes: None,
+                    pattern: None,
+                    path: ".".into(),
+                    intent: "initial inspection".into(),
+                },
+                old.as_str(),
+            ),
+            (
+                ExecutorStep::Run {
+                    command: "check".into(),
+                    intent: "required check".into(),
+                    required: true,
+                },
+                "complete acceptance output",
+            ),
+            (
+                ExecutorStep::Inspect {
+                    offset: 0,
+                    max_bytes: None,
+                    pattern: None,
+                    path: ".".into(),
+                    intent: "verify current edit".into(),
+                },
+                current,
+            ),
+        ] {
+            let activity = store
+                .role_message(
+                    task,
+                    role,
+                    vec![],
+                    polaris_core::ChatKind::Tool,
+                    text.into(),
+                    None,
+                )
+                .await
+                .unwrap();
+            executor.history.push(HistoryEntry {
+                activity_id: Some(activity.id),
+                evidence_id: None,
+                read_total: None,
+                recovery_hint: None,
+                step,
+                observation: text.into(),
+                truncated: false,
+                delegation_announced: false,
+            });
+        }
+        // A stale/misattached history ID from another role cannot supply a cursor,
+        // even when its text matches and it belongs to this task.
+        let other = polaris_core::AgentId::new();
+        let wrong = store
+            .role_message(
+                task,
+                other,
+                vec![other],
+                polaris_core::ChatKind::Tool,
+                old.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        let original = executor.history[0].activity_id.replace(wrong.id);
+        assert!(!executor.project_saved_tool_observation().await.unwrap());
+        executor.history[0].activity_id = original;
+        executor.append_context("QA requires exact results before release".into());
+        executor.task_tokens_left = Some(50_000);
+        executor.decide_step(None).await.unwrap();
+        let persisted = executor.save_state();
+        let mut resumed = Executor::new(
+            client,
+            "fixture".into(),
+            dir.path().into(),
+            String::new(),
+            vec![],
+        )
+        .with_agent(role)
+        .with_durable_context(store.clone(), task, role);
+        resumed.restore_state(persisted);
+        resumed.task_tokens_left = Some(8_000);
+        resumed.decide_step(None).await.unwrap();
+        {
+            let wire = script.requests.lock().unwrap();
+            assert_eq!(wire.len(), 2);
+            assert!(wire[0].messages.iter().any(|m| m.content.contains(&old)));
+            let text = wire[1]
+                .messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!text.contains(&old));
+            for required in [
+                "original goal",
+                "acceptance A",
+                "acceptance B",
+                "complete acceptance output",
+                current,
+                "QA requires exact results before release",
+                "cursor.seq=",
+            ] {
+                assert!(text.contains(required));
+            }
+            assert!(resumed
+                .history
+                .last()
+                .unwrap()
+                .recovery_hint
+                .as_ref()
+                .unwrap()
+                .contains("cursor.offset=0"));
+        }
+        // With only protected evidence left, refuse before another provider call.
+        assert_eq!(resumed.take_usage().input_tokens, 2_000);
+        resumed.task_tokens_left = Some(1);
+        let result = resumed.decide_step(None).await;
+        assert!(matches!(
+            result,
+            Err(ExecutorError::Llm(LlmError::TaskBudget {
+                remaining: 1,
+                ..
+            }))
+        ));
+        assert_eq!(script.requests.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

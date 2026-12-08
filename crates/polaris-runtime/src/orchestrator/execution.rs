@@ -453,6 +453,9 @@ impl RunContext {
                             self.charge(tokens, 0).await?;
                             self.role_event(node, &binding.model, RoleStatus::Failed,
                                 crate::util::scrub(&error.to_string()), tokens).await?;
+                            if matches!(error, crate::executor::ExecutorError::Llm(crate::llm::LlmError::TaskBudget { .. })) {
+                                return Err(OrchestratorError::Blocked(error.to_string()));
+                            }
                             return Err(RoleError::new(error.to_string()).into());
                         }
                         Err(error) => {

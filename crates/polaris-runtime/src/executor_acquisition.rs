@@ -18,13 +18,15 @@ impl Executor {
             nominated: self.inherited_activity_ids.clone(),
             ..Frame::default()
         };
-        for entry in self.history.iter().filter(|h| !h.truncated) {
+        for entry in &self.history {
+            if entry.truncated && entry.recovery_hint.is_none() { continue; }
             if let Some(id) = entry.activity_id {
                 frame.seen.insert(id.to_string());
             }
             if let Some(id) = &entry.evidence_id {
                 frame.seen.insert(id.clone());
             }
+            if entry.truncated { continue; }
             if let (ExecutorStep::Read { file, .. }, Some(_)) = (&entry.step, entry.read_total) {
                 frame.files.push(FileRead {
                     path: file.clone(),
@@ -36,6 +38,82 @@ impl Executor {
             }
         }
         frame
+    }
+
+    /// Adjust only archived/reopenable evidence. Keep the latest batch and its
+    /// most recent evidence, required checks, corrections and verification instructions.
+    pub(super) async fn project_saved_tool_observation(&mut self) -> Result<bool> {
+        let Some((store, task, agent)) = &self.durable else {
+            return Ok(false);
+        };
+        let latest = self.history.iter().rposition(|entry| {
+            matches!(
+                entry.step,
+                ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Run { .. }
+            )
+        });
+        let Some(latest) = latest else {
+            return Ok(false);
+        };
+        let before = self.last_decision_step.map_or(latest, |step| {
+            step.saturating_sub(self.archived_steps).min(latest)
+        });
+        let mut candidates: Vec<_> = self.history[..before]
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                !entry.observation.is_empty()
+                    && entry.activity_id.is_some()
+                    && matches!(
+                        entry.step,
+                        ExecutorStep::Read { .. }
+                            | ExecutorStep::Inspect { .. }
+                            | ExecutorStep::Run {
+                                required: false,
+                                ..
+                            }
+                    )
+            })
+            .map(|(i, entry)| (entry.observation.len(), i))
+            .collect();
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        for (size, index) in candidates {
+            let entry = &self.history[index];
+            let Some(seq) = saved_observation_seq(store, *task, *agent, entry).await? else {
+                continue;
+            };
+            let hint = |seq| {
+                format!(" [Reopen the saved tool result with conversation.read task_id={task}, include_activity=true, cursor.seq={seq}, cursor.offset=0.]")
+            };
+            let original = hint(seq);
+            if original.len() >= size {
+                continue;
+            }
+            let recent = &self.history[latest];
+            let recent_hint = if recent.recovery_hint.is_none() {
+                saved_observation_seq(store, *task, *agent, recent)
+                    .await?
+                    .map(hint)
+            } else {
+                None
+            };
+            if original.len() + recent_hint.as_ref().map_or(0, String::len) + " (truncated)".len()
+                >= size
+            {
+                continue;
+            }
+            let entry = &mut self.history[index];
+            entry.observation.clear();
+            entry.truncated = true;
+            entry.read_total = None;
+            entry.recovery_hint = Some(original);
+            if let Some(hint) = recent_hint {
+                self.history[latest].recovery_hint = Some(hint);
+            }
+            self.context_changed = true;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// A connection with no declared context window can reject a single
@@ -174,4 +252,34 @@ impl Executor {
         };
         crate::acquisition::remember_tool(service, message, file_read, history, intent).await
     }
+}
+
+async fn saved_observation_seq(
+    store: &crate::Store,
+    task: polaris_core::TaskId,
+    agent: polaris_core::AgentId,
+    entry: &HistoryEntry,
+) -> Result<Option<i64>> {
+    let Some(id) = entry.activity_id else {
+        return Ok(None);
+    };
+    // Same-task conversation.read authorizes the sender to reopen its own tool
+    // receipt, including directed output. Never substitute a peer's receipt.
+    let original = sqlx::query_as::<_, (i64, String)>(
+        "SELECT seq, json_extract(body,'$.content') FROM chat_messages WHERE task_id=? AND id=?
+         AND json_extract(body,'$.kind')='tool' AND json_extract(body,'$.sender.role')=?",
+    )
+    .bind(task.to_string())
+    .bind(id.to_string())
+    .bind(agent.to_string())
+    .fetch_optional(&store.pool)
+    .await
+    .map_err(crate::store::StoreError::from)?;
+    if let Some((seq, content)) = original {
+        // conversation.read reapplies current redactions.
+        if store.redact(&content).await.contains(&entry.observation) {
+            return Ok(Some(seq));
+        }
+    }
+    Ok(None)
 }

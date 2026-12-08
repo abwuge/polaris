@@ -851,7 +851,7 @@ impl RunContext {
                         &self.runner.store,
                         self.task,
                         node.id,
-                        &binding.client,
+                        &crate::llm::durable::scoped(binding.client.clone(), self.runner.store.clone(), self.task, node.id),
                         &binding.model,
                         reply,
                     ),

@@ -16,6 +16,15 @@ pub enum LlmError {
         "模型上下文已满，无法继续压缩；请缩短目标或最近的工具结果，或在设置中选择更大上下文的模型"
     )]
     ContextLength,
+    /// A local estimate at the assembled request boundary, before provider dispatch.
+    #[error("{}", budget_message(*remaining, *input, *output))]
+    TaskBudget {
+        remaining: u64,
+        input: Option<u64>,
+        output: u32,
+        #[serde(default)]
+        embedding_tokens: u32,
+    },
     #[error("模型服务暂时不可用（{kind}）")]
     Transient {
         kind: TransientKind,
@@ -25,6 +34,13 @@ pub enum LlmError {
     Provider(String),
     #[error("{0}")]
     Parse(String),
+}
+
+fn budget_message(remaining: u64, input: Option<u64>, output: u32) -> String {
+    match input {
+        Some(input) => format!("任务剩余 {remaining} token。按最近同模型请求实测用量估算，本次完整输入约 {input}、输出约 {output} token。请求尚未发送。"),
+        None => format!("任务剩余 {remaining} token，当前没有可用于模型调用的余额。请求尚未发送。"),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

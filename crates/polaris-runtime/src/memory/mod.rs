@@ -1020,6 +1020,7 @@ struct ContextProbe {
 enum AttemptError {
     Model(LlmError),
     TooLarge { optional: u32, total: u32, embedding_tokens: u32 },
+    BudgetWithoutOptional { embedding_tokens: u32 },
 }
 impl From<LlmError> for AttemptError {
     fn from(value: LlmError) -> Self { Self::Model(value) }
@@ -1032,6 +1033,10 @@ impl LlmClient for MemoryClient {
             match self.attempt(request.clone(), &probe).await {
                 Ok(response) => return Ok(response),
                 Err(AttemptError::Model(error)) => return Err(error),
+                Err(AttemptError::BudgetWithoutOptional { embedding_tokens }) => {
+                    probe.max_optional = Some(0);
+                    probe.embedding_tokens = probe.embedding_tokens.saturating_add(embedding_tokens);
+                }
                 Err(AttemptError::TooLarge { optional, total, embedding_tokens }) => {
                     let previous=probe.max_optional.unwrap_or(u32::MAX);
                     if optional==0 || previous==0 { return Err(LlmError::ContextLength); }
@@ -1177,14 +1182,26 @@ impl MemoryClient {
         let model = request.model.0.clone();
         let optional = request.messages.len() > acquired_base;
         let total=ObservedContext::base_bytes(&request);
-        let mut response = match self.inner.complete(request).await {
+        let spent = embedding_tokens.saturating_add(probe.embedding_tokens);
+        let call = self.inner.complete(request);
+        let result = if let Ok(mut frame) = crate::acquisition::FRAME.try_with(Clone::clone) {
+            frame.task_tokens_left = frame.task_tokens_left.map(|left| left.saturating_sub(u64::from(spent)));
+            crate::acquisition::FRAME.scope(frame, call).await
+        } else { call.await };
+        let mut response = match result {
+            Err(LlmError::TaskBudget { remaining, .. }) if remaining > 0 && optional && probe.max_optional != Some(0) => {
+                return Err(AttemptError::BudgetWithoutOptional { embedding_tokens });
+            }
+            Err(LlmError::TaskBudget { remaining, input, output, .. }) => {
+                return Err(LlmError::TaskBudget { remaining, input, output, embedding_tokens: spent }.into());
+            }
             Err(LlmError::ContextLength) if optional => {
                 return Err(AttemptError::TooLarge { optional:total.saturating_sub(base_bytes),total,embedding_tokens });
             }
             result => result?,
         };
         if let Some(stream) = stream {
-            let accepted_total=probe.max_optional.map(|n|base_bytes.saturating_add(n)).or(previous_bound);
+            let accepted_total=probe.max_optional.filter(|_|probe.rejections>0).map(|n|base_bytes.saturating_add(n)).or(previous_bound);
             history.observed = Some(ObservedContext { model, system_hash, base_bytes, input_tokens: response.usage.input_tokens,
                 output_tokens: response.usage.output_tokens, accepted_total,
                 rejected_total:probe.smallest_rejection.or(previous_rejected),context_rejections:previous_rejections.saturating_add(probe.rejections) });

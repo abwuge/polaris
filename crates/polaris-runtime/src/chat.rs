@@ -1277,11 +1277,12 @@ pub async fn respond_pending_with_context(
         byte_budget=byte_budget.min(usize::try_from(remaining).unwrap_or(usize::MAX));
     }
     let allowed_bytes=byte_budget;
+    let mut spent = crate::llm::TokenUsage::default();
     store.mark_chat_processing(message.id,role).await.map_err(|error|crate::roles::RoleError::new(error.to_string()))?;
     let result=loop {
         let (messages, optional_bytes, seen)=submit.messages(&goal_message,&snapshot,byte_budget);
         let frame=crate::acquisition::Frame {workspace:workspace.clone(),need:message.content.clone(),background_need:background_need.clone(),seen, follows_delivery:true,
-            task_tokens_left:context.task_tokens_left,..Default::default()};
+            task_tokens_left:context.task_tokens_left.map(|left|left.saturating_sub(u64::from(spent.total()))),..Default::default()};
         let request=LlmRequest{messages,..base.clone()};
         let wire_bytes=crate::llm::capacity::ObservedContext::base_bytes(&request).saturating_sub(base_bytes) as usize;
         if wire_bytes>allowed_bytes && optional_bytes>0 {
@@ -1289,9 +1290,17 @@ pub async fn respond_pending_with_context(
             continue;
         }
         match crate::acquisition::FRAME.scope(frame,client.complete(request)).await {
-            Ok(response)=>break crate::roles::parse_response::<ChatReply>(response),
+            Ok(mut response)=>{
+                response.usage.add(spent);
+                break crate::roles::parse_response::<ChatReply>(response);
+            }
+            Err(error @ LlmError::TaskBudget { remaining, embedding_tokens, .. }) => {
+                spent.embedding_tokens = spent.embedding_tokens.saturating_add(embedding_tokens);
+                if remaining == 0 || optional_bytes == 0 { break Err(crate::roles::RoleError {message: error.to_string(), usage: spent}); }
+                byte_budget = 0;
+            }
             Err(LlmError::ContextLength) if optional_bytes>0 => byte_budget=optional_bytes/2,
-            Err(error)=>break Err(crate::roles::RoleError::new(error.to_string())),
+            Err(error)=>break Err(crate::roles::RoleError {message: error.to_string(), usage: spent}),
         }
     };
     finish_chat_response(

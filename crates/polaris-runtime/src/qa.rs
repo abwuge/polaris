@@ -170,6 +170,7 @@ impl QualityGate {
                     .len() as u64
                     >= limit
             });
+        let mut spent = TokenUsage::default();
         let (submission, parsed, usage) = loop {
             let base = if fresh { &empty } else { &*history };
             let submission = base.submission(&evidence, &checks, &outputs, accepted);
@@ -189,7 +190,7 @@ impl QualityGate {
                 let frame = crate::acquisition::Frame {
                     workspace: context.workspace.to_owned(),
                     need,
-                    task_tokens_left:context.task_tokens_left,
+                    task_tokens_left:context.task_tokens_left.map(|left|left.saturating_sub(u64::from(spent.total()))),
                     ..Default::default()
                 };
                 crate::acquisition::FRAME.scope(frame, request).await
@@ -197,14 +198,22 @@ impl QualityGate {
                 request.await
             };
             match result {
-                Ok(response) => {
+                Ok(mut response) => {
+                    response.usage.add(spent);
                     let (parsed, usage) = parse_response::<ParsedOutcome>(response)?;
                     break (submission, parsed, usage);
                 }
                 // The delta only makes sense alongside its accepted prefix. Rebuild every
                 // current receipt, including earlier observations, when the prefix no longer fits.
+                Err(error @ LlmError::TaskBudget { remaining, embedding_tokens, .. }) => {
+                    spent.embedding_tokens = spent.embedding_tokens.saturating_add(embedding_tokens);
+                    if remaining == 0 || base.messages.is_empty() {
+                        return Err(RoleError { message: error.to_string(), usage: spent });
+                    }
+                    fresh = true;
+                }
                 Err(LlmError::ContextLength) if !base.messages.is_empty() => fresh = true,
-                Err(error) => return Err(RoleError::new(error.to_string())),
+                Err(error) => return Err(RoleError { message: error.to_string(), usage: spent }),
             }
         };
         let verdict = Message {

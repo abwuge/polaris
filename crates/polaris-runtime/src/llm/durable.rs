@@ -24,6 +24,56 @@ struct Timeline {
     revision: u64,
     logical_hashes: Vec<String>,
     replay: Option<ReplayHistory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    measured: Option<RequestUsage>,
+}
+
+/// The whole composed logical packet, after chat and memory wrappers.
+/// Billed input implicitly includes provider-specific framing and replay.
+#[derive(Serialize, Deserialize)]
+struct RequestUsage {
+    model: String,
+    system_hash: String,
+    binding: Option<u64>,
+    bytes: u64,
+    input: u32,
+    output: u32,
+}
+
+impl RequestUsage {
+    fn check(
+        &self,
+        remaining: u64,
+        bytes: u64,
+        appends_to_replay: bool,
+        max_output: Option<u32>,
+    ) -> Result<(), LlmError> {
+        if self.bytes == 0 || self.input == 0 {
+            return Ok(());
+        }
+        let scaled = |bytes: u64| {
+            let tokens =
+                (u128::from(bytes) * u128::from(self.input)).div_ceil(u128::from(self.bytes));
+            u64::try_from(tokens).unwrap_or(u64::MAX)
+        };
+        let input = if appends_to_replay {
+            // The previous completion becomes part of the next provider input.
+            (u64::from(self.input) + u64::from(self.output))
+                .saturating_add(scaled(bytes.saturating_sub(self.bytes)))
+        } else {
+            scaled(bytes)
+        };
+        let output = max_output.map_or(self.output, |limit| self.output.min(limit));
+        if input.saturating_add(u64::from(output)) > remaining {
+            return Err(LlmError::TaskBudget {
+                remaining,
+                input: Some(input),
+                output,
+                embedding_tokens: 0,
+            });
+        }
+        Ok(())
+    }
 }
 
 fn hash(items: &[Value]) -> String {
@@ -49,6 +99,29 @@ impl LlmClient for Client {
         let mut state: Timeline = self.store.context_state(self.task, self.agent, &stream)
             .await.map_err(storage)?.unwrap_or_default();
         let logical = request.response_input();
+        let serialized = serde_json::to_string(&logical).expect("serialize context items");
+        let bytes = serialized.len() as u64;
+        let system_hash = crate::util::hash(request.system.as_deref().unwrap_or_default());
+        let binding = self.inner.execution_identity();
+        let model = request.model.0.clone();
+        if let Some(remaining) = crate::acquisition::FRAME
+            .try_with(|frame| frame.task_tokens_left)
+            .ok()
+            .flatten()
+        {
+            if remaining == 0 {
+                return Err(LlmError::TaskBudget { remaining, input: None, output: 0, embedding_tokens: 0 });
+            }
+            if let Some(measured) = state.measured.as_ref().filter(|prior| {
+                prior.model == model && prior.system_hash == system_hash && prior.binding == binding
+            }) {
+                let appends = state.replay.as_ref().is_some_and(|previous| {
+                    logical.len() > previous.logical_input.len()
+                        && logical.starts_with(&previous.logical_input)
+                });
+                measured.check(remaining, bytes, appends, request.max_tokens)?;
+            }
+        }
         // The journal holds the actual logical input deltas; the replay
         // holds the provider's committed prefix. Only hashes are needed here
         // to find the next logical delta, not a third copy of the transcript.
@@ -60,7 +133,7 @@ impl LlmClient for Client {
         }
         let change = json!({"prefix_items": common, "items": &logical[common..]});
         state.logical_hashes = hashes;
-        let logical_hash = hash(&logical);
+        let logical_hash = crate::util::hash(&serialized);
         self.store.context_transition(self.task, self.agent, &stream, "request",
             &json!({"revision":state.revision,"input":change,"hash":logical_hash,
                 "model":request.model,"reasoning_effort":request.reasoning_effort,
@@ -86,6 +159,10 @@ impl LlmClient for Client {
                         input_hash=%digest, "provider replay input");
                     json!({"input":change,"hash":digest,"parameters":history.parameters,
                         "output":&history.input[history.sent_len..]})
+                });
+                state.measured = Some(RequestUsage {
+                    model, system_hash, binding, bytes,
+                    input: response.usage.input_tokens, output: response.usage.output_tokens,
                 });
                 state.replay = response.replay.clone();
                 self.store.context_transition(self.task, self.agent, &stream, "response",
@@ -139,6 +216,29 @@ mod tests {
                 }),
             })
         }
+    }
+
+    #[test]
+    fn measured_budget_accounts_for_native_replay_and_explicit_output_ceiling() {
+        let sample = RequestUsage {
+            model: "sample".into(),
+            system_hash: String::new(),
+            binding: None,
+            bytes: 10_000,
+            input: 2_000,
+            output: 100,
+        };
+        assert!(sample.check(2_100, 10_000, false, None).is_ok());
+        assert!(matches!(
+            sample.check(2_200, 10_001, true, None),
+            Err(LlmError::TaskBudget {
+                input: Some(2_101),
+                output: 100,
+                ..
+            })
+        ));
+        assert!(sample.check(2_130, 10_001, true, Some(29)).is_ok());
+        assert!(sample.check(1_100, 5_000, false, None).is_ok());
     }
 
     #[tokio::test]
