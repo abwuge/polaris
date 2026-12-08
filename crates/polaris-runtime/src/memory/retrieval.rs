@@ -13,6 +13,7 @@ pub(super) struct Match {
     pub end: usize,
     pub matched: Vec<usize>,
     pub entrance: f32,
+    title_terms: Vec<usize>,
     indexed: bool,
 }
 
@@ -53,6 +54,8 @@ fn search_text(record: &MemoryRecord, words: &[String]) -> Match {
         if best.end == 0 || score>best.lexical { best.start=offset;best.end=end;best.lexical=score; }
         offset=end;byte_start=stop;
     }
+    let heading = record.title.to_lowercase();
+    best.title_terms = words.iter().enumerate().filter(|(_, w)| heading.contains(w.as_str())).map(|(i, _)| i).collect();
     best.lexical = title.max(best.lexical);
     let evidence = format!("{} {}",record.title,passage(&record.content,best.start,best.end)).to_lowercase();
     best.matched = words.iter().enumerate().filter(|(_,w)| evidence.contains(w.as_str())).map(|(i,_)| i).collect();
@@ -76,9 +79,8 @@ impl MemoryService {
                 "SELECT memory_id,vector FROM memory_vectors WHERE model_key=? AND memory_id IN (SELECT value FROM json_each(?))")
                 .bind(&space).bind(ids).fetch_all(&self.store.pool).await?;
             if !rows.is_empty() {
-                match tokio::time::timeout(std::time::Duration::from_millis(350),
-                    self.embeddings.embed_billed(settings, texts.to_vec(), true)).await {
-                    Ok(Ok((queries, tokens))) if self.embeddings.key(settings) == space => {
+                match self.embeddings.embed_billed(settings, texts.to_vec(), true).await {
+                    Ok((queries, tokens)) if self.embeddings.key(settings) == space => {
                         encoded = queries;
                         billed = tokens;
                         for (id, bytes) in rows {
@@ -206,17 +208,21 @@ pub(super) fn calibrate(
     let (q1, median, q3, highest) = (quantile(1), quantile(2), quantile(3), quantile(4));
     let population = eligible.len() as f32;
     let information = (population + 1.0).ln();
+    let weights: Vec<_> = df.iter().map(|&frequency|
+        ((population + 1.0) / (frequency as f32 + 0.5)).ln().max(0.0)).collect();
+    // A matched fragment must represent the information requested. Summing
+    // raw IDF alone rewards a long assignment for incidental words scattered
+    // through unrelated historical sources. Absent terms cannot identify
+    // one source over another, so compare each hit to the attainable mass.
+    let attainable: f32 = weights.iter().zip(&df).filter(|(_, n)| **n > 0).map(|(w, _)| w).sum();
     for found in scores.values_mut() {
         let count = found.matched.len();
-        let mass: f32 = found
-            .matched
-            .iter()
-            .map(|&i| {
-                ((population + 1.0) / (df[i] as f32 + 0.5))
-                    .ln()
-                    .max(0.0)
-            })
-            .sum();
+        let mass: f32 = found.matched.iter().map(|&i| weights[i]).sum();
+        let topic_anchor = found.title_terms.iter().any(|&i| {
+            let word = &words[i];
+            let identifiable = if word.is_ascii() { word.len() >= 4 } else { word.chars().count() >= 3 };
+            identifiable && weights[i] > information * 0.5
+        });
         let full_match = count == words.len();
         let salient_short_query = count * 3 >= words.len()
             && found
@@ -229,7 +235,8 @@ pub(super) fn calibrate(
         let grounded = count > 0
             && (full_match
                 || salient_short_query
-                || (count >= 2 && mass >= information * 0.5)
+                || (count >= 2 && mass >= information * 0.5
+                    && (explicit || topic_anchor || mass >= attainable * 0.5))
                 || (explicit && mass >= information * 0.5));
         found.lexical = if grounded {
             let specificity = mass / (mass + information);

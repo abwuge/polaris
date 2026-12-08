@@ -799,3 +799,25 @@ async fn a_relevant_user_preference_precedes_shared_tool_text_in_one_envelope() 
     assert_eq!(usage.packet.items[0].memory_id,live.id);
     assert!(validation.source_indices.is_empty());
 }
+
+#[tokio::test]
+async fn different_provenance_alone_cannot_fill_a_satisfied_need() {
+    let (ws, service, task) = setup().await;
+    for index in 0..12 {
+        let evidence = service.store.memory_evidence(task, "tool_observation", &format!("run {index}")).await.unwrap();
+        let mut item = record(ws.path().to_str().unwrap(), evidence.id);
+        item.title = format!("thermometer drift observation {index}");
+        item.content = format!("Thermometer drift was detected in trial {index} at sensor {index}.");
+        item.purpose = Some(MemoryPurpose::CausalLesson);
+        item.paths.clear();
+        service.store.memory_commit(item, 0, "user", "measured drift").await.unwrap();
+    }
+    let capture = Arc::new(Capture(Mutex::default()));
+    let mut request = request();
+    request.messages[0].content = "thermometer drift".into();
+    service.client(capture.clone(),task,AgentRole::Executor,AgentId::new()).complete(request).await.unwrap();
+    let calls = capture.0.lock().unwrap();
+    let output = calls[0].messages.last().unwrap().content.split_once('\n').unwrap().1;
+    let payload: Value = serde_json::from_str(output).unwrap();
+    assert_eq!(payload["items"].as_array().unwrap().len(),1);
+}

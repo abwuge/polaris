@@ -418,13 +418,6 @@ impl MemoryService {
             && !active_ids.contains(&r.id) && (r.roles.is_empty() || r.roles.contains(&role))
             && (!r.id.starts_with(store::CHAT_CORRECTION_PREFIX) || correction_allowed(&r.id))).collect();
         let eligible = eligible_records.iter().map(|r| r.id.as_str()).collect();
-        let checked_at = acquired.and_then(|a| a.memory_checked_at).filter(|_| lookup.is_none());
-        let search_records: Vec<_> = eligible_records.iter().copied().filter(|r| {
-            let Some(at) = checked_at else { return true; };
-            let reused = acquired.is_some_and(|a| a.memory_versions.get(&r.id) == Some(&r.version));
-            !reused && (r.updated_at.parse::<chrono::DateTime<Utc>>().map_or(true, |updated| updated >= at)
-                || r.valid_from.as_ref().and_then(|d| d.parse::<chrono::DateTime<Utc>>().ok()).is_some_and(|start| start >= at))
-        }).collect();
         let source_ids: BTreeSet<_> = eligible_records.iter().flat_map(|r| r.source_ids.iter()).collect();
         let source_kinds: HashMap<String, String> = sqlx::query_as(
             "SELECT id,kind FROM memory_evidence WHERE id IN (SELECT value FROM json_each(?))")
@@ -436,7 +429,7 @@ impl MemoryService {
             let mut kinds = HashSet::new();
             record.source_ids.iter().filter(|id| kinds.insert(source_kinds.get(*id).unwrap_or(id))).cloned().collect::<Vec<_>>()
         };
-        let (mut scores, tokens, complete, vectors) = self.search_queries(&settings.embedding, &search_records, &texts).await?;
+        let (mut scores, tokens, complete, vectors) = self.search_queries(&settings.embedding, &eligible_records, &texts).await?;
         for (found, query) in scores.iter_mut().zip(&texts) {
             retrieval::calibrate(found, query, &eligible, lookup.is_some());
         }
@@ -522,7 +515,7 @@ impl MemoryService {
                 * (0.8 + r.confidence * 0.2);
             let continuing = prior.is_some_and(|h| h.active.iter().any(|p| p.id == r.id)) &&
                 !r.title.trim().is_empty() && texts.iter().any(|q| q.to_lowercase().contains(&r.title.to_lowercase()));
-            let score = if reused && !texts.is_empty() && (score > 0.0 || checked_at.is_some()) { score.max(1.0) }
+            let score = if reused && !texts.is_empty() && score > 0.0 { score.max(1.0) }
                 else if continuing {score.max(0.1)} else {score};
             let reason = format!("段落={lex:.2}（{source}）, 语义={semantic:.2}, 入口={fixed:.2}");
             let end = if reused && best.end == 0 { r.content.chars().count() } else { best.end };
@@ -578,7 +571,7 @@ impl MemoryService {
         let needs_marginal = projection.is_some();
         let mut used_terms = HashSet::new();
         let mut witnesses: Vec<&MemoryRecord> = Vec::new();
-        let mut admitted_sources = HashSet::new();
+        let mut admitted_purposes = HashSet::new();
         let mut available = selection_room;
         // Shared current sources rank ahead of historical descriptions, while
         // directly relevant preferences and durable reasons keep their claim
@@ -642,10 +635,12 @@ impl MemoryService {
             }
             let incremental = &decision_terms[&r.id];
             let repeated_claim = witnesses.iter().any(|other| retrieval::same_claim(other, r, &vectors));
-            let independent = r.purpose.is_some() && r.source_ids.iter().any(|id| !admitted_sources.contains(&(r.purpose, id.as_str())));
-            let reused = acquired.is_some_and(|a| a.memory_versions.get(&r.id) == Some(&r.version));
+            // Another provenance ID for the same satisfied question is not a
+            // new reason to interrupt the business task. Different kinds of
+            // applicable evidence can still complement one another.
+            let independent = r.purpose.is_some_and(|p| !admitted_purposes.contains(&p));
             if direct.is_none() && (repeated_claim || (lookup.is_none() && needs_marginal && !witnesses.is_empty()
-                && incremental.is_subset(&used_terms) && !independent && !reused && !correction_allowed(&r.id))) {
+                && incremental.is_subset(&used_terms) && !independent && !correction_allowed(&r.id))) {
                 *usage.excluded.entry("现有证据已覆盖此项需求".into()).or_default() += 1;
                 continue;
             }
@@ -719,7 +714,7 @@ impl MemoryService {
             available.charge(&encoded);
             witnesses.push(r);
             used_terms.extend(incremental.iter().cloned());
-            admitted_sources.extend(r.source_ids.iter().map(|id| (r.purpose,id.as_str())));
+            admitted_purposes.extend(r.purpose);
             delivered.insert(item.content.trim().to_owned());
             usage.packet.items.push(item);
         }
