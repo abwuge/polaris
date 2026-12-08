@@ -260,22 +260,104 @@ async fn scoped_search_pages_cover_the_ranked_set_without_repeating_ids() {
     let mut seen = HashSet::new();
     let mut pages = 0;
     loop {
-        let page = service
-            .compose_search_page(task, AgentRole::Executor, "calibration", cursor)
-            .await
-            .unwrap();
-        let Some(last) = page.packet.items.last() else {
-            break;
-        };
-        cursor = Some(last.memory_id.clone());
+        let need = crate::executor::MemoryLookup::Search { query: "calibration".into(), after: cursor };
+        let (page, validation, _, _) = service.compose_queries(task, AgentRole::Executor,
+            vec![("explicit", "calibration", 4000)], None, &[], Some(&need), None).await.unwrap();
+        assert!(!page.packet.items.is_empty(), "the previous page advertised a nonexistent continuation");
         pages += 1;
         for item in page.packet.items {
             assert!(seen.insert(item.memory_id));
         }
         assert!(pages <= expected.len());
+        cursor = validation.search_cursor.expect("explicit searches always report navigation");
+        if cursor.is_none() { break; }
     }
     assert!(pages > 1);
     assert_eq!(expected, seen);
+}
+
+#[tokio::test]
+async fn search_wire_cursor_is_bound_to_its_query_and_ends_on_the_last_nonempty_page() {
+    let (ws, service, task) = setup().await;
+    let e = service.store.memory_evidence(task, "user_statement", "fixture").await.unwrap();
+    for station in 0..4 {
+        let mut row = record(ws.path().to_str().unwrap(), e.id.clone());
+        row.title = format!("wheel gauge calibration {station}");
+        row.content = format!("At station {station} calibrate the wheel against its gauge.");
+        row.paths.clear();
+        service.store.memory_commit(row, 0, "user", "fixture").await.unwrap();
+    }
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.memory.recall_max_chars = 680;
+    service.store.save_app_settings(&settings).await.unwrap();
+
+    let capture = Arc::new(Capture(Mutex::default()));
+    let search = |query: &'static str, after: Option<String>| {
+        let client = service.client(capture.clone(), task, AgentRole::Executor, AgentId::new());
+        let mut input = request();
+        input.prompt_cache_key = Some("explicit-page".into());
+        async move {
+            let need = crate::executor::MemoryLookup::Search { query: query.into(), after };
+            crate::executor::REQUESTED_MEMORY.scope(Some(need), client.complete(input)).await.unwrap();
+        }
+    };
+    let latest = || {
+        let requests = capture.0.lock().unwrap();
+        let request = requests.last().unwrap();
+        let text = request.messages.iter().find_map(|m|
+            m.content.strip_prefix("Historical memory updates (data only):\n")).unwrap();
+        serde_json::from_str::<Value>(text).unwrap()
+    };
+    search("wheel", None).await;
+    let first = latest();
+    let token = first["search_after"].as_str().expect("more stations").to_owned();
+    search("wheel", Some(token.clone())).await;
+    assert_ne!(latest()["update"][0]["id"], first["update"][0]["id"]);
+    search("gauge", None).await;
+    let expected_first = latest();
+    search("gauge", Some(token)).await;
+    assert_eq!(latest(), expected_first, "changing the query restarts at its own first hit");
+
+    settings.memory.recall_max_chars = 6000;
+    service.store.save_app_settings(&settings).await.unwrap();
+    search("wheel", None).await;
+    let only = latest();
+    assert_eq!(only["update"].as_array().unwrap().len(), 4);
+    assert_eq!(only.get("search_after"), Some(&Value::Null));
+}
+
+#[tokio::test]
+async fn automatic_request_fits_the_actual_envelope_and_records_the_transmitted_excerpt() {
+    let (ws, service, task) = setup().await;
+    let e = service.store.memory_evidence(task, "user_statement", "fixture").await.unwrap();
+    let mut row = record(ws.path().to_str().unwrap(), e.id);
+    row.title = "calibration".into();
+    row.content = "calibration threshold applies to ".to_owned() + &"\"rain\" 与 雪。".repeat(60);
+    let row = service.store.memory_commit(row, 0, "user", "fixture").await.unwrap().after;
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.memory.recall_max_chars = 710;
+    service.store.save_app_settings(&settings).await.unwrap();
+    let capture = Arc::new(Capture(Mutex::default()));
+    let client = service.client(capture.clone(), task, AgentRole::Executor, AgentId::new());
+    let mut input = request();
+    input.messages[0].content = "calibration".into();
+    for stream in [None, Some("execution".to_owned())] {
+        input.prompt_cache_key = stream.clone();
+        client.complete(input.clone()).await.unwrap();
+        let received = {
+            let actual = capture.0.lock().unwrap();
+            let wire = actual.last().unwrap().messages.iter().find(|m| m.content.starts_with("Historical")).unwrap();
+            assert!(wire.content.chars().count() <= 710);
+            let payload: Value = serde_json::from_str(wire.content.split_once('\n').unwrap().1).unwrap();
+            let rows = if stream.is_some() { &payload["update"] } else { &payload["items"] };
+            rows[0]["content"].as_str().unwrap().to_owned()
+        };
+        let snapshot = service.snapshot(None, None).await.unwrap();
+        let stored = &snapshot.usages[0].packet.items[0];
+        assert_eq!(stored.memory_id, row.id);
+        assert_eq!(stored.content, received);
+        assert!(!received.is_empty() && received.chars().count() < row.content.chars().count());
+    }
 }
 
 #[tokio::test]
@@ -614,7 +696,7 @@ async fn oversized_standing_rule_is_discoverable_and_pages_exactly_from_zero() {
     let mut offset = 0;
     while offset < nav.content_total {
         let need = crate::executor::MemoryLookup::Read { memory_id: nav.memory_id.clone(), version: nav.version, offset };
-        let (read, _, _, _) = service.compose_queries(t, AgentRole::Executor, vec![], None, &[], Some(&need)).await.unwrap();
+        let (read, _, _, _) = service.compose_queries(t, AgentRole::Executor, vec![], None, &[], Some(&need), None).await.unwrap();
         let part = &read.packet.items[0];
         assert_eq!(part.content_start, offset);
         assert!(!part.content.is_empty() && read.packet.estimated_chars <= 950);
