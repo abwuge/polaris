@@ -351,8 +351,7 @@ async fn recall_isolated_valid_uncertain_and_responds_to_feedback() {
         .store
         .memory_commit(expired, 0, "agent", "旧经验")
         .await
-        .unwrap()
-        .after;
+        .unwrap();
     let mut other = record("/other-project", e.id.clone());
     other.content = "never leak other project".into();
     m.store
@@ -1955,3 +1954,41 @@ impl MemoryService {
 
 #[path = "retrieval_tests.rs"]
 mod retrieval_tests;
+
+#[tokio::test]
+async fn reviewed_archive_requires_independent_evidence_or_restoration_for_new_claims() {
+    use super::reflection::{EvidenceProgress, MemoryPurpose};
+    let (workspace, service, task) = setup().await;
+    let project = workspace.path().to_str().unwrap();
+    let evidence = service.store.memory_evidence(task, "tool_observation", "first outcome").await.unwrap();
+    let independent = service.store.memory_evidence(task, "tool_observation", "another independent outcome").await.unwrap();
+    let current = service.store.memory_commit(record(project, evidence.id.clone()), 0, "user", "first decision").await.unwrap().after;
+    let mut archived = current.clone();
+    archived.status = "archived".into();
+    let archived = service.store.memory_commit(archived, current.version, "memory-governance", "reviewed and archived").await.unwrap().after;
+    let mut claim = MemoryProposal {
+        action: "create".into(), purpose: Some(MemoryPurpose::CausalLesson),
+        title: "different title".into(), content: "a paraphrase".into(),
+        source_ids: vec![evidence.id.clone()], confidence: 0.9, reason: "future verification".into(),
+        ..Default::default()
+    };
+    let save = |p| service.commit_reflection(task, project, vec![p], &[], EvidenceProgress::Consumed(&[]));
+    save(claim.clone()).await.unwrap();
+    assert_eq!(service.store.memory_records(None).await.unwrap().len(), 1);
+    claim.source_ids.push(independent.id);
+    save(claim.clone()).await.unwrap();
+    assert_eq!(service.store.memory_records(None).await.unwrap().len(), 2);
+    let mut restored = archived;
+    restored.status = "active".into();
+    let version = restored.version;
+    let restored = service.store.memory_commit(restored, version, "user", "restore").await.unwrap().after;
+    let version = restored.version;
+    let mut expired = restored;
+    expired.status = "archived".into();
+    service.store.memory_commit(expired, version, "agent", "automatic expiry").await.unwrap();
+    claim.source_ids = vec![evidence.id];
+    claim.title = "a different consequence".into();
+    claim.content = "another actionable lesson".into();
+    save(claim).await.unwrap();
+    assert_eq!(service.store.memory_records(None).await.unwrap().len(), 3);
+}

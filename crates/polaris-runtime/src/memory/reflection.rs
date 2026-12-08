@@ -447,9 +447,10 @@ impl MemoryService {
     ) -> Result<()> {
         let mut prepared = Vec::new();
         for proposal in proposals {
+            let direct_sources = proposal.source_ids.clone();
             if let Some((mut record, version, reason)) = self.prepare_proposal(workspace, proposal).await? {
                 let reason = self.store.prepare_memory_change(&mut record, version, "agent", &reason).await?;
-                prepared.push((record, version, reason));
+                prepared.push((record, version, reason, direct_sources));
             }
         }
         let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -463,7 +464,7 @@ impl MemoryService {
         if !enabled {
             return Err(StoreError::Invalid("reflection permission changed".into()));
         }
-        for (record, version, reason) in prepared {
+        for (record, version, reason, direct_sources) in prepared {
             // Recheck only dependencies of the proposed write while the writer lock is held.
             for id in record.supersedes.iter().chain(&record.related_ids) {
                 let snapshot = existing.iter().find(|r| &r.id == id)
@@ -475,7 +476,29 @@ impl MemoryService {
                 }
             }
             if version == 0 {
-                let matches: Vec<String> = sqlx::query_scalar("SELECT body FROM memory_records WHERE scope=? AND (json_extract(body,'$.title')=? OR json_extract(body,'$.content')=?)")
+                // A deliberate archive closes this evidence for automatic re-creation.
+                // Check inside the write transaction so a concurrent archive wins.
+                let closed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                       SELECT 1 FROM memory_sources first JOIN memory_records r ON r.id=first.memory_id
+                       WHERE first.source_id=? AND r.scope=? AND r.status='archived'
+                       AND NOT EXISTS (SELECT 1 FROM json_each(?) ids WHERE NOT EXISTS(
+                         SELECT 1 FROM memory_sources s WHERE s.memory_id=r.id AND s.source_id=ids.value))
+                       AND (SELECT json_extract(v.body,'$.actor') FROM memory_revisions v
+                         LEFT JOIN memory_revisions prev ON prev.memory_id=v.memory_id AND prev.version=v.version-1
+                         WHERE v.memory_id=r.id AND json_extract(v.body,'$.record.status')='archived'
+                         AND COALESCE(json_extract(prev.body,'$.record.status'),'')<>'archived'
+                         ORDER BY v.version DESC LIMIT 1) IN ('user','memory-governance'))",
+                )
+                .bind(&direct_sources[0])
+                .bind(&record.scope)
+                .bind(serde_json::to_string(&direct_sources)?)
+                .fetch_one(&mut *tx)
+                .await?;
+                if closed {
+                    continue;
+                }
+                let matches: Vec<String> = sqlx::query_scalar("SELECT body FROM memory_records WHERE scope=? AND status IN ('active','tentative','conflict') AND (json_extract(body,'$.title')=? OR json_extract(body,'$.content')=?)")
                     .bind(&record.scope).bind(&record.title).bind(&record.content).fetch_all(&mut *tx).await?;
                 let matches = matches.iter().map(|body| serde_json::from_str::<MemoryRecord>(body))
                     .collect::<std::result::Result<Vec<_>,_>>()?;
