@@ -105,7 +105,7 @@ impl LlmClient for Script {
             self.actions.lock().unwrap().pop_front().unwrap_or_else(|| {
                 panic!(
                     "unexpected execution call: {}",
-                    self.calls.lock().unwrap().last().unwrap().messages[0].content
+                    self.calls.lock().unwrap().last().unwrap().messages.iter().map(|m|m.content.as_str()).collect::<Vec<_>>().join("\n")
                 )
             })
         };
@@ -373,6 +373,8 @@ impl models::ModelProvider for ListedModels {
 struct ReviewRoutingModel(Arc<Script>);
 #[async_trait]
 impl LlmClient for ReviewRoutingModel {
+    async fn input_token_bound(&self, _: &LlmRequest) -> Option<u64> { Some(7) }
+    fn output_token_ceiling(&self, _: &ModelId) -> Option<u32> { Some(3) }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse,LlmError> {
         if request.system.as_deref().unwrap_or_default().contains("independent acceptance review") {
             Quality.complete(request).await
@@ -1529,6 +1531,50 @@ async fn recording_nonblocking_todo_keeps_running_and_does_not_waive_checks() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].source.as_ref().unwrap().task_id, report.task_id);
     assert_eq!(store.list_tasks().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn verified_todo_update_is_delivered_while_other_work_waits() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4();
+    let root = Script::new(vec![
+        delegate(vec![subtask("write result", "executor", "write result.txt", &check_file("result.txt"))]),
+        done(),
+    ]);
+    let worker = Arc::new(RepairingWorker {
+        script: Script::new(vec![edit("result.txt", "done"), done()]),
+        entered: Notify::new(),
+        resume: Notify::new(),
+    });
+    let (runner, store) = setup(&work, &db, root.clone(), worker.clone(), root.clone(), Arc::new(Quality)).await;
+    store.create_project_todo(ProjectTodo { id, workspace: work.path().to_str().unwrap().into(),
+        title: "Before".into(), description: "Before".into(), source: None, closed: false }).await.unwrap();
+    let task = prepare_checked_fixture(&runner, &store, "Write result".into(), dod(&[])).await.unwrap();
+    let assistant = store.agents(task).await.unwrap()[0].id;
+    let run = tokio::spawn(async move { runner.run_prepared(task).await });
+    tokio::time::timeout(Duration::from_secs(5), worker.entered.notified()).await.unwrap();
+    {
+        let mut actions = root.actions.lock().unwrap();
+        actions.push_front(json!({"reply":"Updated and read back.","handoffs":[],"complete":true}));
+        actions.push_front(json!({"step":"conversation","action":"update_todo","id":id,
+            "title":"After","description":"Verified","closed":false,"intent":"update requested todo"}));
+    }
+    let message = store.send_user_message(task, uuid::Uuid::new_v4(), "Update the todo now".into(), vec![assistant], false, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if store.chat_messages(task).await.unwrap().iter().any(|m| m.id == message.id && m.deliveries[0].status == DeliveryStatus::Delivered) { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert!(!run.is_finished());
+    assert_eq!(store.get_task(task).await.unwrap().0.status, TaskStatus::Running);
+    let updated = store.project_todo(id).await.unwrap();
+    assert_eq!(updated.title, "After");
+    assert_eq!(updated.description, "Verified");
+    assert!(!work.path().join("result.txt").exists());
+    worker.resume.notify_one();
+    assert_eq!(run.await.unwrap().unwrap().status, TaskStatus::Succeeded);
 }
 
 #[tokio::test]

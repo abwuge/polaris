@@ -29,6 +29,7 @@ mod secrets;
 
 pub mod chat;
 mod conversations;
+pub use conversations::TaskDispatch;
 mod project_peers;
 
 mod todo;

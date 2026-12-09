@@ -27,7 +27,12 @@
   import ChatThread from "./ChatThread.svelte";
   import TaskMemoryToggle from "./TaskMemoryToggle.svelte";
 
-  let { session }: { session: Session } = $props();
+  let { session, onOpen }: { session: Session; onOpen: (id: string) => void } = $props();
+  const ownTask = $derived(session.tasks.find((task) => task.id === session.selected));
+  const parentTask = $derived(session.tasks.find((task) => task.id === ownTask?.owner?.task_id));
+  const ownedTasks = $derived(session.tasks.filter((task) => task.owner?.task_id === session.selected));
+  let showTreeUsage = $state(true);
+  const displayedUsage = $derived(showTreeUsage ? session.progress.subtree_usage : session.progress.recorded_usage);
 
   let activeChannel = $state("assistant");
   let panel = $state<"team" | "activity" | null>(null);
@@ -36,7 +41,7 @@
   let stopRequestedFor = $state<AgentId | null>(null);
 
   const assistant = $derived(rootAssistant(session.agents));
-  const hasTeam = $derived(session.agents.length > 1);
+  const hasTeam = $derived(session.agents.length > 1 || ownedTasks.length > 0);
   const result = $derived(assistant?.status === "succeeded" ? assistant.result : "");
   const deliveredMessage = $derived(
     result && assistant && !session.messages.some((message) => message.kind === "delivery")
@@ -275,6 +280,10 @@
           ></span>
           {taskStatusLabel(session.status)}
         </span>
+        {#if parentTask}
+          <button type="button" class="sm ghost" title={parentTask.title || parentTask.goal_text}
+            onclick={() => onOpen(parentTask.id)}>↖ 父任务</button>
+        {/if}
         <h2 class="ws-goal" title={session.taskTitle || session.goal}>
           {session.taskTitle ||
             session.goal ||
@@ -456,6 +465,8 @@
           {#if panel === "team"}
             <RoleTree
               nodes={session.agents}
+              tasks={ownedTasks}
+              onOpenTask={onOpen}
               events={session.events}
               messages={session.messages}
               selected={activeAgentId}
@@ -491,16 +502,16 @@
                 <span class="metric-label"><Clock size={11} /> 耗时</span>
                 <strong class="metric-value tabular">{formatDuration(session.progress.wall_clock_secs)}</strong>
               </div>
-              <div class="metric-card" title="本轮预算用量，包含可取得的检索开销">
-                <span class="metric-label"><Cpu size={11} /> 本轮用量</span>
-                <strong class="metric-value tabular">{formatTokens(session.progress.tokens_used)} 本轮 tokens</strong>
+              <div class="metric-card" title="本次运行用量，包含可取得的检索开销；继续执行时重新计量">
+                <span class="metric-label"><Cpu size={11} /> 本次运行</span>
+                <strong class="metric-value tabular">{formatTokens(session.progress.tokens_used)} tokens</strong>
               </div>
               <div class="metric-card" title="累计已记录业务模型用量，不等于供应商账单">
-                <span class="metric-label">累计用量</span>
+                <span class="metric-label">{showTreeUsage ? "子树累计" : "本任务累计"}</span>
                 <strong class="metric-value tabular">
                   {formatTokens(
-                    session.progress.recorded_usage.input_tokens +
-                      session.progress.recorded_usage.output_tokens,
+                    displayedUsage.input_tokens +
+                      displayedUsage.output_tokens,
                   )} 累计 tokens
                 </strong>
               </div>
@@ -519,16 +530,20 @@
               </div>
             {/if}
 
+            {#if ownedTasks.length}
+              <button type="button" class="sm ghost" aria-pressed={showTreeUsage}
+                onclick={() => showTreeUsage = !showTreeUsage}>{showTreeUsage ? "仅本任务" : "包含下级任务"}</button>
+            {/if}
             <div class="ws-metrics" aria-label="累计模型用量">
-              <span class="metric-chip tabular">输入 {formatTokens(session.progress.recorded_usage.input_tokens)}</span>
-              <span class="metric-chip tabular">输出 {formatTokens(session.progress.recorded_usage.output_tokens)}</span>
-              <span class="metric-chip tabular">缓存 {formatTokens(session.progress.recorded_usage.cached_input_tokens)}</span>
-              {#if session.progress.recorded_usage.input_tokens_without_cache_breakdown > 0}
+              <span class="metric-chip tabular">输入 {formatTokens(displayedUsage.input_tokens)}</span>
+              <span class="metric-chip tabular">输出 {formatTokens(displayedUsage.output_tokens)}</span>
+              <span class="metric-chip tabular">缓存 {formatTokens(displayedUsage.cached_input_tokens)}</span>
+              {#if displayedUsage.input_tokens_without_cache_breakdown > 0}
                 <span
                   class="metric-chip tabular"
                   title="这些输入没有提供缓存命中量，不能视为未缓存"
                 >
-                  缓存未知 {formatTokens(session.progress.recorded_usage.input_tokens_without_cache_breakdown)}
+                  缓存未知 {formatTokens(displayedUsage.input_tokens_without_cache_breakdown)}
                 </span>
               {/if}
             </div>

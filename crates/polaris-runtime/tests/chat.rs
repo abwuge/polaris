@@ -295,6 +295,13 @@ async fn explicit_handoffs_follow_parent_child_edges_and_do_not_forward_private_
         .clone();
     assert!(prompt.contains("implement bounded instruction"));
     assert!(!prompt.contains("private root discussion"));
+    // A handoff is now a durable addressed request. Settle it before sending
+    // the next request; responding once must not skip the earlier handoff.
+    let handoff = store.chat_messages(t.task).await.unwrap().into_iter()
+        .find(|m|m.kind==ChatKind::Handoff && m.content=="implement bounded instruction").unwrap();
+    assert_eq!(handoff.deliveries[0].status, DeliveryStatus::Processing);
+    let ack: Arc<dyn LlmClient> = capture(json!({"reply":"received","handoffs":[]}));
+    respond_pending(&store,t.task,t.left,&ack,&"mock".into()).await.unwrap();
     let sibling = store
         .send_user_message(
             t.task,

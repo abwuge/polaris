@@ -6,11 +6,15 @@
     AgentNode,
     ChatMessage,
     Event,
+    TaskRow,
   } from "../lib/protocol/generated";
+  import { taskStatusLabel } from "../lib/i18n";
   import { inRole } from "../lib/chat";
 
   let {
     nodes,
+    tasks,
+    onOpenTask,
     events,
     messages,
     selected,
@@ -20,6 +24,8 @@
     onselectGroup,
   }: {
     nodes: AgentNode[];
+    tasks: TaskRow[];
+    onOpenTask: (id: string) => void;
     events: Event[];
     messages: ChatMessage[];
     selected: AgentId | null;
@@ -40,6 +46,7 @@
 
 {#snippet branch(node: AgentNode, depth: number)}
   {@const children = command.filter((n) => n.parent_id === node.id)}
+  {@const independent = tasks.filter((task) => task.owner?.agent_id === node.id)}
   <div class="tree-node" class:is-child={depth > 0}>
     <RoleCard
       {node}
@@ -49,10 +56,21 @@
       selected={selected === node.id}
       onclick={() => onselect(node.id)}
     />
-    {#if children.length > 0}
+    {#if children.length > 0 || independent.length > 0}
       <div class="tree-children">
         {#each children as child (child.id)}
           {@render branch(child, depth + 1)}
+        {/each}
+        {#each independent as task (task.id)}
+          <button type="button" class="channel-row child-task" onclick={() => onOpenTask(task.id)}>
+            <span class="channel-icon"><GitFork size={13} /></span>
+            <div class="channel-body">
+              <div class="channel-top">
+                <strong>{task.title || task.goal_text}</strong>
+                <span class="muted">{taskStatusLabel(task.status)}</span>
+              </div>
+            </div>
+          </button>
         {/each}
       </div>
     {/if}

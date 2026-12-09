@@ -1,4 +1,4 @@
-use polaris_core::{AgentId, TaskId};
+use polaris_core::{AgentId, TaskId, TaskOwner, TaskStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
@@ -22,6 +22,9 @@ pub struct ConversationCursor {
     pub(crate) offset: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_bytes: Option<usize>,
+    /// End of the authorized requested range, inclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) through_seq: Option<i64>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +58,12 @@ pub enum ConversationAction {
         #[serde(default, skip_serializing_if = "ConversationView::is_transcript")]
         view: ConversationView,
     },
+    LocateMessages {
+        task_id: TaskId,
+        query: String,
+        #[serde(default)]
+        offset: u32,
+    },
     AncestorSources { #[serde(default)] after: Option<BranchCursor> },
     TracePublication {
         task_id: TaskId,
@@ -74,6 +83,18 @@ pub enum ConversationAction {
         #[serde(default)]
         message_id: Option<uuid::Uuid>,
     },
+    GetTodo { id: uuid::Uuid },
+    UpdateTodo { id: uuid::Uuid, title: String, description: String, closed: bool },
+    StartTask {
+        request_id: TaskId,
+        goal: String,
+        workspace: String,
+        #[serde(default = "use_memory_default")]
+        use_memory: bool,
+    },
+    OwnedTasks,
+    AwaitTask { task_id: TaskId },
+    StopTask { task_id: TaskId },
     Send {
         task_id: TaskId,
         recipient: Option<AgentId>,
@@ -81,7 +102,13 @@ pub enum ConversationAction {
     },
 }
 
-pub(crate) type ChatDispatch = dyn Fn(TaskId) + Send + Sync;
+fn use_memory_default() -> bool { true }
+
+/// Internal dispatcher, not the public user-submission endpoint.
+#[derive(Clone, Copy, Debug)]
+pub enum TaskDispatch { Wake, Stop }
+
+pub(crate) type ChatDispatch = dyn Fn(TaskId, TaskDispatch) + Send + Sync;
 
 pub(crate) struct ConversationAccess<'a> {
     pub store: &'a Store,
@@ -91,6 +118,13 @@ pub(crate) struct ConversationAccess<'a> {
 }
 
 impl ConversationAccess<'_> {
+    pub(crate) async fn require_owned(&self, task_id: TaskId) -> Result<()> {
+        if self.store.task_owner(task_id).await? != Some(TaskOwner { task_id: self.current, agent_id: self.agent }) {
+            return Err(StoreError::Invalid("只能控制自己创建的独立子任务".into()));
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub async fn execute(&self, action: &ConversationAction) -> Result<Value> {
         self.execute_with_room(action, usize::MAX).await
@@ -107,6 +141,9 @@ impl ConversationAccess<'_> {
                     .search_conversations(self.current, query, *offset, room)
                     .await
             }
+            ConversationAction::LocateMessages { task_id, query, offset } =>
+                self.store.locate_messages(*task_id, (*task_id == self.current).then_some(self.agent),
+                    query, *offset, room).await,
             ConversationAction::AncestorSources { after } => self.store.ancestor_sources(self.current,self.agent,after.as_ref(),room,false).await,
             ConversationAction::TracePublication { task_id, report_id, cursor } => {
                 self.store.read_project_history(self.current, *task_id, *cursor, room, publications::HistorySource::Investigation(*report_id)).await
@@ -128,10 +165,17 @@ impl ConversationAccess<'_> {
                 if *view == ConversationView::Observation {
                     return self.store.read_project_history(self.current, *task_id, *cursor, room, publications::HistorySource::Observation(self.agent)).await;
                 }
+                let mut cursor = *cursor;
+                // A historical first page is bounded independently of the
+                // model's potentially enormous context. The caller can choose
+                // a larger page explicitly or open only a located record.
+                if *task_id != self.current && cursor.max_bytes.is_none() {
+                    cursor.max_bytes = Some(16 * 1024);
+                }
                 self.store
                     .read_conversation(
                         *task_id,
-                        *cursor,
+                        cursor,
                         *include_activity,
                         room,
                         (*task_id == self.current).then_some(self.agent),
@@ -159,7 +203,72 @@ impl ConversationAccess<'_> {
                         closed: false,
                     })
                     .await?;
-                Ok(json!({"status": "recorded", "todo": todo}))
+                let readback = self.store.project_todo(todo.id).await?;
+                if readback != todo { return Err(StoreError::Invalid("待办写入回读不一致".into())); }
+                Ok(json!({"status": "recorded", "todo": readback, "verified":true}))
+            }
+            ConversationAction::GetTodo { id } => {
+                let (_, workspace) = self.store.get_task(self.current).await?;
+                let todo = self.store.project_todos(&workspace).await?.into_iter()
+                    .find(|todo|todo.id==*id).ok_or_else(||StoreError::Invalid("待办不属于当前项目".into()))?;
+                Ok(json!({"todo":todo}))
+            }
+            ConversationAction::UpdateTodo { id, title, description, closed } => {
+                let (_, workspace) = self.store.get_task(self.current).await?;
+                if !self.store.project_todos(&workspace).await?.iter().any(|todo|todo.id==*id) {
+                    return Err(StoreError::Invalid("待办不属于当前项目".into()));
+                }
+                let saved = self.store.update_project_todo(*id, self.store.redact(title).await,
+                    self.store.redact(description).await, *closed).await?;
+                let readback = self.store.project_todo(*id).await?;
+                if readback != saved { return Err(StoreError::Invalid("待办更新回读不一致".into())); }
+                Ok(json!({"status":"updated","todo":readback,"verified":true}))
+            }
+            ConversationAction::StartTask { request_id, goal, workspace, use_memory } => {
+                let dispatch = self.dispatch.ok_or_else(|| StoreError::Invalid("当前环境无法启动独立子任务".into()))?;
+                // An explicit absolute directory avoids silently running in the
+                // parent checkout instead of the role's isolated workspace.
+                let path = std::path::Path::new(workspace);
+                if !path.is_absolute() { return Err(StoreError::Invalid("子任务需要明确的绝对工作目录".into())); }
+                let path = path.canonicalize().map_err(|e| StoreError::Invalid(e.to_string()))?;
+                if !path.is_dir() { return Err(StoreError::Invalid("子任务工作目录不存在".into())); }
+                let owner = TaskOwner { task_id: self.current, agent_id: self.agent };
+                let id = self.store.queue_owned_task(*request_id, owner, self.store.redact(goal).await,
+                    &path.to_string_lossy(), *use_memory).await?;
+                let (task, _) = self.store.get_task(id).await?;
+                if task.status == TaskStatus::Pending { dispatch(id, TaskDispatch::Wake); }
+                Ok(json!({"task_id":id,"owner":owner,"status":task.status}))
+            }
+            ConversationAction::OwnedTasks => {
+                let owner = TaskOwner { task_id: self.current, agent_id: self.agent };
+                let tasks = self.store.owned_tasks(owner).await?;
+                let mut items = Vec::new();
+                for task in tasks {
+                    let title = self.store.task_title(task.id).await?;
+                    items.push(json!({"task_id":task.id,"title":title,"status":task.status}));
+                }
+                let value = json!({"tasks":items});
+                page_envelope_size(&value, room)?;
+                Ok(value)
+            }
+            ConversationAction::AwaitTask { task_id } => {
+                self.require_owned(*task_id).await?;
+                let (task, _) = self.store.get_task(*task_id).await?;
+                let result = self.store.agents(*task_id).await?.into_iter()
+                    .find(|n| n.parent_id.is_none() && n.role == polaris_core::AgentRole::Assistant)
+                    .map(|n| n.result).unwrap_or_default();
+                let mut value = json!({"task_id":task_id,"status":task.status,"result":"","truncated":false});
+                let overhead = page_envelope_size(&value, room)?;
+                let excerpt = fitting_prefix(&result, room.saturating_sub(overhead), |text| escaped_bytes(text) <= room.saturating_sub(overhead));
+                value["result"] = json!(excerpt);
+                value["truncated"] = json!(excerpt.len() != result.len());
+                Ok(value)
+            }
+            ConversationAction::StopTask { task_id } => {
+                self.require_owned(*task_id).await?;
+                let dispatch = self.dispatch.ok_or_else(|| StoreError::Invalid("当前环境无法停止独立子任务".into()))?;
+                dispatch(*task_id, TaskDispatch::Stop);
+                Ok(json!({"task_id":task_id,"status":"stop_requested"}))
             }
             ConversationAction::Send {
                 task_id,
@@ -180,7 +289,7 @@ impl ConversationAccess<'_> {
                     .store
                     .submit_conversation_message(self.current, *task_id, *recipient, content)
                     .await?;
-                dispatch(*task_id);
+                dispatch(*task_id, TaskDispatch::Wake);
                 Ok(json!({
                     "task_id": task_id,
                     "message_id": message.id,
@@ -314,6 +423,42 @@ impl Store {
         Ok(page.finish())
     }
 
+    /// Locate evidence inside a named conversation without reading the rest
+    /// of its transcript. The returned cursor opens exactly one source record.
+    async fn locate_messages(&self, task: TaskId, owner: Option<AgentId>, query: &str, offset: u32, room: usize) -> Result<Value> {
+        let mut page = OffsetPage::new("matches", offset, room)?;
+        if query.trim().is_empty() { return Ok(page.finish()); }
+        let sql = format!(
+            "SELECT '' AS id,0 AS seq,'original_request' AS kind,'{{\"type\":\"user\"}}' AS sender,
+                substr(g.text,max(1,instr(lower(g.text),lower(?2))-120),400) AS excerpt
+             FROM tasks t JOIN goals g ON g.id=t.goal_id WHERE t.id=?1 AND instr(lower(g.text),lower(?2))>0
+             UNION ALL
+             SELECT m.id,m.seq,json_extract(m.body,'$.kind') AS kind,
+             json_extract(m.body,'$.sender') AS sender,
+             substr(json_extract(m.body,'$.content'),
+               max(1,instr(lower(json_extract(m.body,'$.content')),lower(?2))-120),400) AS excerpt
+             FROM chat_messages m WHERE m.task_id=?1
+               AND instr(lower(json_extract(m.body,'$.content')),lower(?2))>0
+               AND (({PUBLIC_TRANSCRIPT}) OR (?3 IS NOT NULL AND (
+                    json_extract(m.body,'$.sender.role')=?3 OR
+                    EXISTS(SELECT 1 FROM json_each(m.body,'$.recipients') r WHERE r.value=?3))))
+             ORDER BY seq LIMIT -1 OFFSET ?4"
+        );
+        let mut rows = sqlx::query(&sql).bind(task.to_string()).bind(query.trim())
+            .bind(owner.map(|r|r.to_string())).bind(i64::from(offset)).fetch(&self.pool);
+        let mut pending = rows.try_next().await?;
+        while let Some(row) = pending {
+            let seq:i64 = row.get("seq");
+            let item = json!({"id":row.get::<String,_>("id"),"task_id":task,"kind":row.get::<String,_>("kind"),
+                "sender":serde_json::from_str::<Value>(row.get("sender"))?,
+                "cursor":{"seq":seq,"offset":0,"through_seq":seq},"excerpt":""});
+            let excerpt = self.redact(row.get("excerpt")).await;
+            pending = rows.try_next().await?;
+            if !page.push(item, Some(excerpt), pending.is_some())? { break; }
+        }
+        Ok(page.finish())
+    }
+
     pub(crate) async fn read_conversation(
         &self,
         task: TaskId,
@@ -334,7 +479,7 @@ impl Store {
                  SELECT json_group_array(json_object('role', json(d.role), 'status', d.status, 'error', d.error))
                  FROM chat_deliveries d WHERE d.message_id=m.id
              ))
-             FROM chat_messages m WHERE m.task_id=?3 AND m.seq>=?2
+             FROM chat_messages m WHERE m.task_id=?3 AND m.seq>=?2 AND (?6 IS NULL OR m.seq<=?6)
                  AND (?4 OR json_extract(m.body, '$.kind')!='tool')
                  AND (({PUBLIC_TRANSCRIPT}) OR (?5 IS NOT NULL AND (
                      json_extract(m.body, '$.sender.role')=?5 OR
@@ -347,6 +492,7 @@ impl Store {
             .bind(task.to_string())
             .bind(include_activity)
             .bind(owner.map(|role| role.to_string()))
+            .bind(cursor.through_seq)
             .fetch(&self.pool);
         let page = json!({"task_id":task,"status":state.status,"members":members,"messages":[],"next":null});
         self.conversation_page(page, cursor, room, rows, |row| {
@@ -427,6 +573,35 @@ mod tests {
     use polaris_core::{ChatKind, Goal, GoalId, TaskState, TaskStatus};
 
     use super::*;
+
+    #[tokio::test]
+    async fn locate_exact_receipt_without_loading_unrelated_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("test.db")).await.unwrap();
+        let task = TaskId::new();
+        let goal = Goal { id: GoalId::new(), text: "Original needle".into() };
+        store.put_goal(&goal).await.unwrap();
+        store.put_task(&TaskState { id: task, goal_id: goal.id, status: TaskStatus::Succeeded }, "/test").await.unwrap();
+        let agent = AgentId::new();
+        store.role_message(task, agent, vec![], ChatKind::Tool, "z".repeat(200_000), None).await.unwrap();
+        let needle = store.role_message(task, agent, vec![], ChatKind::Tool, "Receipt needle: 42".into(), None).await.unwrap();
+        let recipient = AgentId::new();
+        store.role_message(task, agent, vec![recipient], ChatKind::Tool, "Private needle".into(), None).await.unwrap();
+        let located = store.locate_messages(task, None, "needle", 0, 4096).await.unwrap();
+        let matches = located["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0]["kind"], "original_request");
+        assert_eq!(matches[1]["id"], needle.id.to_string());
+        assert!(located.to_string().len() < 4096);
+        for (item, expected) in matches.iter().zip(["Original needle", "Receipt needle: 42"]) {
+            let cursor: ConversationCursor = serde_json::from_value(item["cursor"].clone()).unwrap();
+            let result = store.read_conversation(task, cursor, true, 4096, None).await.unwrap();
+            let messages = result["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0]["content"], expected);
+        }
+        assert_eq!(store.locate_messages(task, Some(recipient), "Private needle", 0, 4096).await.unwrap()["matches"].as_array().unwrap().len(), 1);
+    }
 
     #[tokio::test]
     async fn searches_other_workspaces_and_pages_full_activity() {

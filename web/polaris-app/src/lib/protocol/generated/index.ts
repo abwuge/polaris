@@ -64,6 +64,7 @@ export * from "./RoleSettings";
 export * from "./RoleStatus";
 export * from "./ServerEvent";
 export * from "./TaskId";
+export * from "./TaskOwner";
 export * from "./TaskReasoning";
 export * from "./TaskRow";
 export * from "./TaskState";

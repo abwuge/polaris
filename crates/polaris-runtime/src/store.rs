@@ -83,6 +83,10 @@ pub struct TaskRoundState {
     pub prior_root: Option<AgentNode>,
     pub event_start: EventSeq,
     pub chat_start: u64,
+    #[serde(default)]
+    pub budget: Option<polaris_core::Budget>,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
 }
 
 /// Notifications contain committed facts, not independently mutable state.
@@ -395,6 +399,41 @@ impl Store {
         ids.into_iter().map(|id| parse_uuid(&id).map(TaskId)).collect()
     }
 
+    pub async fn task_root(&self, task: TaskId) -> Result<TaskId> {
+        let id: String = sqlx::query_scalar(
+            "WITH RECURSIVE ancestors(id) AS (SELECT id FROM tasks WHERE id=? UNION ALL
+             SELECT o.owner_task_id FROM task_owners o JOIN ancestors a ON o.task_id=a.id)
+             SELECT id FROM ancestors WHERE NOT EXISTS(SELECT 1 FROM task_owners WHERE task_id=ancestors.id)",
+        ).bind(task.to_string()).fetch_one(&self.pool).await?;
+        Ok(TaskId(parse_uuid(&id)?))
+    }
+
+    /// Resolve the root's active grant once when an execution is admitted.
+    /// Descendants do not receive a fresh allowance merely by opening a task.
+    pub async fn active_tree_round(&self, task: TaskId) -> Result<Option<TaskRoundState>> {
+        self.task_round(self.task_root(task).await?).await
+    }
+
+    pub async fn save_round_budget(&self, task: TaskId, round: &TaskRoundState) -> Result<()> {
+        sqlx::query("UPDATE task_rounds SET body=? WHERE task_id=? AND json_extract(body,'$.id')=?")
+            .bind(serde_json::to_string(round)?).bind(task.to_string()).bind(round.id.to_string())
+            .execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Cooperative non-token limits apply to the tree's active round, not
+    /// to each independent task as a new grant.
+    pub async fn tree_round_steps(&self, task: TaskId, started: DateTime<Utc>) -> Result<u64> {
+        let root = self.task_root(task).await?;
+        let steps: i64 = sqlx::query_scalar(
+            "WITH RECURSIVE tree(id) AS (SELECT id FROM tasks WHERE id=? UNION ALL
+             SELECT o.task_id FROM task_owners o JOIN tree ON o.owner_task_id=tree.id)
+             SELECT COALESCE(SUM(p.steps),0) FROM tree JOIN task_progress p ON p.task_id=tree.id
+             WHERE p.updated_at>=?",
+        ).bind(root.to_string()).bind(started.to_rfc3339()).fetch_one(&self.pool).await?;
+        Ok(steps.max(0) as u64)
+    }
+
     pub async fn owned_tasks(&self, owner: TaskOwner) -> Result<Vec<TaskState>> {
         let rows = sqlx::query("SELECT t.id,t.goal_id,t.status FROM tasks t JOIN task_owners o ON t.id=o.task_id WHERE o.owner_task_id=? AND o.owner_agent_id=? ORDER BY t.created_at,t.id")
             .bind(owner.task_id.to_string()).bind(owner.agent_id.to_string()).fetch_all(&self.pool).await?;
@@ -643,7 +682,8 @@ impl Store {
         let chat: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq),0) FROM chat_messages WHERE task_id=?")
             .bind(task.to_string()).fetch_one(&mut *tx).await?;
         let round = TaskRoundState { id: Uuid::new_v4(), previous_status: previous,
-            prior_root, event_start: EventSeq(event as u64), chat_start: chat as u64 };
+            prior_root, event_start: EventSeq(event as u64), chat_start: chat as u64,
+            budget: None, started_at: Some(Utc::now()) };
         sqlx::query("INSERT INTO task_rounds(task_id,body) VALUES(?,?)
                      ON CONFLICT(task_id) DO UPDATE SET body=excluded.body")
             .bind(task.to_string()).bind(serde_json::to_string(&round)?).execute(&mut *tx).await?;
@@ -1030,11 +1070,24 @@ impl Store {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT kind_json FROM events WHERE task_id=? AND seq<=?
              AND json_extract(kind_json,'$.type')='role_activity'"
-        ).bind(task.to_string()).bind(through.0 as i64).fetch_all(&self.pool).await?;
+        ).bind(task.to_string()).bind(through.0.min(i64::MAX as u64) as i64).fetch_all(&self.pool).await?;
         let mut usage = polaris_core::RecordedUsage::default();
         for row in rows {
             usage.observe(&serde_json::from_str(&row)?);
         }
+        Ok(usage)
+    }
+
+    pub async fn subtree_recorded_usage(&self, task: TaskId, through: EventSeq) -> Result<polaris_core::RecordedUsage> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "WITH RECURSIVE tree(id) AS (SELECT id FROM tasks WHERE id=? UNION ALL
+             SELECT o.task_id FROM task_owners o JOIN tree ON o.owner_task_id=tree.id)
+             SELECT e.kind_json FROM tree JOIN events e ON e.task_id=tree.id
+             WHERE json_extract(e.kind_json,'$.type')='role_activity'
+               AND (e.task_id!=? OR e.seq<=?)",
+        ).bind(task.to_string()).bind(task.to_string()).bind(through.0.min(i64::MAX as u64) as i64).fetch_all(&self.pool).await?;
+        let mut usage = polaris_core::RecordedUsage::default();
+        for row in rows { usage.observe(&serde_json::from_str(&row)?); }
         Ok(usage)
     }
 

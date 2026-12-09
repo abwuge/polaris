@@ -150,14 +150,26 @@
     }
   });
 
+  const rootTasks = $derived(session.tasks.filter((task) => !task.owner));
+  const selectedRoot = $derived.by(() => {
+    let id = session.selected;
+    let current = session.tasks.find((task) => task.id === id);
+    const seen = new Set<string>();
+    while (current?.owner && !seen.has(current.id)) {
+      seen.add(current.id);
+      id = current.owner.task_id;
+      current = session.tasks.find((task) => task.id === id);
+    }
+    return id;
+  });
   const filteredTasks = $derived(
     taskQuery.trim()
-      ? session.tasks.filter((t) =>
+      ? rootTasks.filter((t) =>
           `${t.title ?? ""} ${t.goal_text} ${t.workspace}`
             .toLowerCase()
             .includes(taskQuery.trim().toLowerCase()),
         )
-      : session.tasks,
+      : rootTasks,
   );
 
   $effect(() => {
@@ -397,11 +409,11 @@
       </nav>
     </div>
 
-    {#if session.tasks.length}
+    {#if rootTasks.length}
       <div class="sidebar-section-header">最近任务</div>
     {/if}
 
-    {#if session.tasks.length > 4}
+    {#if rootTasks.length > 4}
       <div class="sidebar-search">
         <div class="search-box">
           <span class="search-icon"><Search size={13} /></span>
@@ -419,7 +431,7 @@
         <div class="task-row" role="listitem">
           <button
             class="task-item"
-            class:selected={session.view === "tasks" && session.selected === task.id}
+            class:selected={session.view === "tasks" && selectedRoot === task.id}
             onclick={() => selectTask(task.id)}
             oncontextmenu={(event) => openTaskMenu(task, event)}
           >
@@ -558,7 +570,7 @@
         onBack={closeFullStage}
       />
     {:else}
-      <TaskView {session} />
+      <TaskView {session} onOpen={selectTask} />
     {/if}
   </main>
 </div>

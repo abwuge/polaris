@@ -219,7 +219,7 @@ impl Orchestrator {
         self.memory = Some(memory);
         self
     }
-    pub fn with_chat_dispatch(mut self, dispatch: impl Fn(TaskId) + Send + Sync + 'static) -> Self {
+    pub fn with_chat_dispatch(mut self, dispatch: impl Fn(TaskId, crate::TaskDispatch) + Send + Sync + 'static) -> Self {
         self.chat_dispatch = Some(Arc::new(dispatch));
         self
     }
@@ -327,10 +327,20 @@ impl Orchestrator {
 
     async fn run_round(&self, id: TaskId, requested_previous: Option<TaskStatus>, recovery: Option<Recovery>) -> Result<RunReport> {
         let stored_round = self.store.task_round(id).await?;
-        let round = match stored_round {
+        let mut round = match stored_round {
             Some(round) if recovery.is_some() || requested_previous == round.previous_status => round,
             _ => self.store.begin_task_round(id, requested_previous).await?,
         };
+        let root_scope = self.store.task_root(id).await?;
+        let mut runner = self.clone();
+        let tree_round = if root_scope == id { None } else { self.store.task_round(root_scope).await? };
+        if let Some(grant) = tree_round.as_ref().and_then(|r| r.budget) {
+            runner.config.budget = grant;
+        }
+        round.budget = Some(runner.config.budget);
+        if root_scope == id || round.started_at.is_none() { round.started_at = Some(chrono::Utc::now()); }
+        self.store.save_round_budget(id, &round).await?;
+        let tree_started = tree_round.as_ref().and_then(|r|r.started_at).or(round.started_at);
         let previous_status = round.previous_status;
         let followup = previous_status.is_some();
         let (task, _) = self.store.get_task(id).await?;
@@ -402,13 +412,15 @@ impl Orchestrator {
         let chat_start = round.chat_start;
         let record_goal = !followup && recovery.is_none();
         let delegated_in_flight = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-        let (allowance, billed) = if let Some(limit) = self.config.budget.max_tokens {
+        let (allowance, billed) = if let Some(limit) = runner.config.budget.max_tokens {
             let (ledger, initial) = crate::llm::allowance::TaskAllowance::persisted(limit, self.store.clone(), id, delegated_in_flight.clone()).await?;
             (Some(ledger), initial)
         } else { (None, 0) };
         let run = Arc::new(RunContext {
-            runner: self.clone(),
+            runner,
             task: id,
+            tree_started,
+            initial_billed: billed,
             root: root.id,
             goal,
             root_followup,root_need,
@@ -507,6 +519,8 @@ impl Orchestrator {
 struct RunContext {
     runner: Orchestrator,
     task: TaskId,
+    tree_started: Option<chrono::DateTime<chrono::Utc>>,
+    initial_billed: u64,
     root: AgentId,
     goal: Goal,
     root_followup: Option<(String, String)>,
@@ -681,8 +695,24 @@ impl RunContext {
         }
         let mut usage = self.usage.lock().await;
         usage.wall_clock_secs = self.started.elapsed().as_secs();
-        if usage.exhausted(&self.runner.config.budget) {
+        let budget = self.runner.config.budget;
+        if usage.exhausted(&budget) {
             return Err(OrchestratorError::BudgetExhausted);
+        }
+        let local_steps = usage.steps;
+        drop(usage);
+        if let Some(started) = self.tree_started {
+            if budget.max_wall_clock_secs.is_some_and(|limit|
+                (chrono::Utc::now()-started).num_seconds().max(0) as u64 >= limit)
+            {
+                return Err(OrchestratorError::BudgetExhausted);
+            }
+            if let Some(limit) = budget.max_steps {
+                // All admitted roles use the same progress projection. The
+                // bound is cooperative at action boundaries, like cancellation.
+                let total = self.runner.store.tree_round_steps(self.task, started).await?;
+                if total.max(local_steps) >= limit { return Err(OrchestratorError::BudgetExhausted); }
+            }
         }
         Ok(())
     }
@@ -696,7 +726,7 @@ impl RunContext {
             .put_progress(
                 self.task,
                 usage.steps,
-                usage.tokens_used,
+                usage.tokens_used.saturating_sub(self.initial_billed),
                 usage.wall_clock_secs,
                 usage.pct_of(&self.runner.config.budget),
             )

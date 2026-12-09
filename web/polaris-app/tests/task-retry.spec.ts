@@ -10,7 +10,7 @@ for (const canResume of [true, false]) {
         return { type: 'task_snapshot', title: null, task_id: command.task_id,
           recent_events: [], models: [], agents: [], messages: [], use_memory: true,
           decisions: [], can_resume: canResume, status: 'failed', goal_text: runningTask,
-          progress: { steps: 1, tokens_used: 10, wall_clock_secs: 1, pct_used: 0, recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 } } };
+          progress: { steps: 1, tokens_used: 10, wall_clock_secs: 1, pct_used: 0, recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 }, subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 } } };
       }
       if (command.type === 'retry_task' || command.type === 'resume_task') {
         sent.push(command);
@@ -36,7 +36,7 @@ test('paused work retains interrupted messages, lifetime metering and same-task 
           sender:{type:'user'},recipients:['root'],kind:'message',content:'Keep this request on resume.',
           reply_to:null,quote:null,private:false,deliveries:[{role:'root',status:'interrupted',error:'执行中断'}] }],
         progress: { steps: 1, tokens_used: 10, wall_clock_secs: 1, pct_used: 0,
-          recorded_usage: { metered_events: 5, input_tokens: 100, output_tokens: 20, cached_input_tokens: 50, input_tokens_without_cache_breakdown: 10 } } };
+          recorded_usage: { metered_events: 5, input_tokens: 100, output_tokens: 20, cached_input_tokens: 50, input_tokens_without_cache_breakdown: 10 }, subtree_usage: { metered_events: 5, input_tokens: 100, output_tokens: 20, cached_input_tokens: 50, input_tokens_without_cache_breakdown: 10 } } };
     }
     if (command.type === 'resume_task') {
       sent.push(command);

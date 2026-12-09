@@ -13,7 +13,10 @@ fn pending_effect(step: &crate::executor::ExecutorStep) -> Option<String> {
         ExecutorStep::Delegate { tasks, intent, .. } => Some(format!("delegate {} tasks; intent: {intent}", tasks.len())),
         ExecutorStep::Conversation {
             action: crate::conversations::ConversationAction::Send { .. }
-                | crate::conversations::ConversationAction::RecordTodo { .. },
+                | crate::conversations::ConversationAction::RecordTodo { .. }
+                | crate::conversations::ConversationAction::UpdateTodo { .. }
+                | crate::conversations::ConversationAction::StartTask { .. }
+                | crate::conversations::ConversationAction::StopTask { .. },
             intent,
         } => Some(format!("conversation action; intent: {intent}")),
         _ => None,
@@ -90,7 +93,10 @@ impl ReviewProgress {
         if matches!(step, ExecutorStep::Run { required: false, .. } | ExecutorStep::Edit { .. }
             | ExecutorStep::Replace { .. } | ExecutorStep::Delegate { .. }
             | ExecutorStep::Conversation { action: crate::conversations::ConversationAction::Send { .. }
-                | crate::conversations::ConversationAction::RecordTodo { .. }, .. })
+                | crate::conversations::ConversationAction::RecordTodo { .. }
+                | crate::conversations::ConversationAction::UpdateTodo { .. }
+                | crate::conversations::ConversationAction::StartTask { .. }
+                | crate::conversations::ConversationAction::StopTask { .. }, .. })
         {
             self.acceptance_checks.clear();
             self.checked_revision = None;
@@ -231,6 +237,16 @@ impl RunContext {
             let result = if cancelled && !(node.id == self.root && result.is_ok()) {
                 Err(OrchestratorError::Cancelled)
             } else { result };
+            if result.is_err() && !matches!(&result, Err(OrchestratorError::PausedForUpdate)) {
+                if let Some(dispatch) = &self.runner.chat_dispatch {
+                    let owner = TaskOwner { task_id: self.task, agent_id: node.id };
+                    for child in self.runner.store.owned_tasks(owner).await? {
+                        if matches!(child.status, TaskStatus::Pending | TaskStatus::Running) {
+                            dispatch(child.id, crate::TaskDispatch::Stop);
+                        }
+                    }
+                }
+            }
             match &result {
                 Ok(completion) if node.id == self.root && completion.preserved_status.is_some() => {
                     node = previous_node;
@@ -501,6 +517,29 @@ impl RunContext {
                     if executor.last_step_blocked() {
                         return Err(OrchestratorError::Blocked(summary));
                     }
+                    // Independent execution is part of the creating role's
+                    // work, not a detached top-level task. Let it finish while
+                    // servicing messages, then require a fresh completion decision.
+                    let owner = TaskOwner { task_id: self.task, agent_id: node.id };
+                    let mut active_child = self.runner.store.owned_tasks(owner).await?.into_iter()
+                        .find(|child| matches!(child.status, TaskStatus::Pending | TaskStatus::Running));
+                    if is_root && active_child.is_none() {
+                        for id in self.runner.store.task_subtree(self.task).await?.into_iter().filter(|id|*id!=self.task) {
+                            let (child, _) = self.runner.store.get_task(id).await?;
+                            if matches!(child.status, TaskStatus::Pending | TaskStatus::Running) {
+                                active_child = Some(child);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(child) = active_child {
+                        control.review.clear_proposal();
+                        self.commit_execution(node.id, &executor, &control).await?;
+                        let status = Box::pin(self.wait_owned_task(node, &mut executor, user_seq, &mut control, child.id, false)).await?;
+                        executor.inject_intervention(format!("Independent child {} ended with status {:?}. Inspect its actual result (await_task for your own child, or the conversation evidence for a descendant) and verify that the original goal is satisfied before delivery.", child.id, status));
+                        self.commit_execution(node.id, &executor, &control).await?;
+                        continue;
+                    }
                     let answer_status = if executor.preserves_previous_outcome() && is_root { self.previous_status } else { None };
                     // Response disposition controls only whether an earlier task
                     // outcome is preserved. All terminal forms share the same
@@ -646,12 +685,17 @@ impl RunContext {
                             .into_iter()
                             .filter(|e| {
                                 e.agent_id.is_some_and(|id| review_roles.contains(&id))
-                                    && !matches!(
-                                        e.kind,
-                                        EventKind::RoleActivity { .. }
-                                            | EventKind::AgentChanged { .. }
-                                            | EventKind::ExecutorExited { .. }
-                                    )
+                                    && !matches!(e.kind, EventKind::RoleActivity { .. } | EventKind::ExecutorExited { .. })
+                                    && !(e.agent_id == Some(node.id) && matches!(e.kind, EventKind::AgentChanged { .. }))
+                            })
+                            .map(|mut event| {
+                                // Status transitions are original merge/order evidence;
+                                // no need to duplicate role instructions or reports.
+                                if let EventKind::AgentChanged { node } = &mut event.kind {
+                                    node.instruction.clear();
+                                    node.result.clear();
+                                }
+                                event
                             })
                             .collect();
                         // The runtime runs mandatory deterministic checks, not the QA role.
@@ -824,16 +868,30 @@ impl RunContext {
         started_at_user_seq: u64,
         control: &mut ExecutionControl,
     ) -> Result<String> {
-        let mut ready = self.runner.store.chat_ready.subscribe();
-        let (notice_tx, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        let (notice_tx, notices) = tokio::sync::mpsc::unbounded_channel();
         let delegation = self.delegate(parent, workspace, tasks, Some(notice_tx));
-        tokio::pin!(delegation);
+        self.wait_with_chat(parent, executor, started_at_user_seq, control, delegation, notices).await
+    }
+
+    /// Waiting for a dependency never creates a second execution loop.
+    /// Both ordinary delegation and independent child tasks use this scheduler.
+    async fn wait_with_chat<T, F: Future<Output = Result<T>>>(
+        self: &Arc<Self>,
+        parent: &AgentNode,
+        executor: &mut Executor,
+        started_at_user_seq: u64,
+        control: &mut ExecutionControl,
+        work: F,
+        mut notices: tokio::sync::mpsc::UnboundedReceiver<WaitingTrigger>,
+    ) -> Result<T> {
+        let mut ready = self.runner.store.chat_ready.subscribe();
+        tokio::pin!(work);
         let mut handled_through = started_at_user_seq;
         let mut watchdog = tokio::time::interval(Duration::from_secs(15));
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if self.runner.updating.load(Ordering::SeqCst) {
-                return delegation.await;
+                return work.await;
             }
             let pending = async {
                 loop {
@@ -859,7 +917,7 @@ impl RunContext {
             };
             let trigger = tokio::select! {
                 biased;
-                result = &mut delegation => return result,
+                result = &mut work => return result,
                 message = pending => WaitingTrigger::Addressed(message?),
                 Some(notice) = notices.recv() => notice,
                 _ = watchdog.tick() => {
@@ -875,7 +933,7 @@ impl RunContext {
             let reply = self.work_during_delegation(parent, executor, &trigger, control);
             tokio::pin!(reply);
             tokio::select! {
-                result = &mut delegation => {
+                result = &mut work => {
                     let result = result?;
                     match reply.await {
                         Ok(()) | Err(OrchestratorError::PausedForUpdate) => return Ok(result),
@@ -884,11 +942,45 @@ impl RunContext {
                 }
                 result = &mut reply => match result {
                     Ok(()) => {}
-                    Err(OrchestratorError::PausedForUpdate) => return delegation.await,
+                    Err(OrchestratorError::PausedForUpdate) => return work.await,
                     Err(error) => return Err(error),
                 },
             }
         }
+    }
+
+    async fn wait_owned_task(
+        self: &Arc<Self>, parent: &AgentNode, executor: &mut Executor,
+        user_seq: u64, control: &mut ExecutionControl, task: TaskId, waiting: bool,
+    ) -> Result<TaskStatus> {
+        let stop = self.runner.active_roles.token(parent.id).expect("waiting owner is active");
+        let mut updates = self.runner.store.subscribe_updates();
+        let work = async {
+            loop {
+                self.check_request_admission()?;
+                self.check_budget().await?;
+                if stop.is_cancelled() { return Err(OrchestratorError::Cancelled); }
+                let (row, _) = self.runner.store.get_task(task).await?;
+                if !matches!(row.status, TaskStatus::Pending | TaskStatus::Running) {
+                    return Ok(row.status);
+                }
+                // Event driven status reads; timeout only checks cancellation
+                // and graceful update, not the model.
+                let _ = tokio::time::timeout(Duration::from_millis(500), updates.recv()).await;
+            }
+        };
+        let mut owner = parent.clone();
+        if !waiting {
+            owner.status = AgentStatus::Waiting;
+            self.save_node(&owner).await?;
+        }
+        let (_notice_tx, notices) = tokio::sync::mpsc::unbounded_channel();
+        let result = Box::pin(self.wait_with_chat(&owner, executor, user_seq, control, work, notices)).await?;
+        if !waiting {
+            owner.status = AgentStatus::Running;
+            self.save_node(&owner).await?;
+        }
+        Ok(result)
     }
 
     async fn work_during_delegation(
@@ -968,6 +1060,8 @@ impl RunContext {
             store: &self.runner.store, current: self.task, agent: parent.id,
             dispatch: self.runner.chat_dispatch.as_deref(),
         };
+        let mut verified_native = false;
+        let mut independent = true;
         loop {
             self.check_budget().await?;
             self.check_request_admission()?;
@@ -992,7 +1086,7 @@ impl RunContext {
                     match plan.steps.as_slice() {
                         [ExecutorStep::Done { summary } | ExecutorStep::Reply { summary }] => {
                             control.review.add_review_criteria(plan.review_criteria);
-                            Some(crate::chat::ChatReply::text(summary.clone()))
+                            Some(crate::chat::ChatReply::completed(summary.clone()))
                         }
                         [ExecutorStep::Deliver { .. }] => {
                             executor.begin_waiting_request(serde_json::json!({
@@ -1002,9 +1096,26 @@ impl RunContext {
                         }
                         [ExecutorStep::Blocked { reason }] => Some(crate::chat::ChatReply::blocked(reason.clone())),
                         _ => {
+                            use crate::conversations::ConversationAction;
+                            let native = matches!(plan.steps.as_slice(), [ExecutorStep::Conversation {
+                                action: ConversationAction::UpdateTodo { .. } | ConversationAction::RecordTodo { .. }, .. }]);
+                            let read_only = plan.steps.iter().all(|step| matches!(step,
+                                ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } |
+                                ExecutorStep::Recall { .. } | ExecutorStep::Report { .. } |
+                                ExecutorStep::ListModels { .. } | ExecutorStep::Conversation {
+                                    action: ConversationAction::GetTodo { .. } | ConversationAction::Read { .. } |
+                                        ConversationAction::LocateMessages { .. } | ConversationAction::Search { .. } |
+                                        ConversationAction::OwnedTasks | ConversationAction::FindActivity { .. }, .. }));
                             let user_seq = self.request_revision(parent).await?;
                             self.execute_plan(parent, executor, plan, control, &conversations,
                                 &stop, user_seq, usage, true).await?;
+                            if native {
+                                let verified = executor.verified_native_mutation();
+                                verified_native |= verified;
+                                independent &= verified;
+                            } else {
+                                independent &= read_only;
+                            }
                             continue;
                         }
                     }
@@ -1020,6 +1131,7 @@ impl RunContext {
                     WaitingTrigger::Addressed(message) => {
                         crate::chat::acknowledge_execution_request(
                             &self.runner.store, message, parent, &active, reply,
+                            independent && verified_native,
                             |id| self.runner.active_roles.stop(id, Some(parent.id)),
                         ).await?;
                     }
@@ -1146,6 +1258,13 @@ impl RunContext {
         let interruptible = matches!(step, ExecutorStep::Run { .. } | ExecutorStep::GenerateImage { .. });
         if matches!(step, ExecutorStep::ListModels { .. }) {
             executor.set_delegation_models(self.wait(Some(stop), self.delegation_models()).await?);
+        }
+        if let ExecutorStep::Conversation { action: crate::conversations::ConversationAction::AwaitTask { task_id }, .. } = &step {
+            // Invalid ownership is returned as a normal tool error; never wait
+            // for another role's task or create a cyclic wait.
+            if conversations.require_owned(*task_id).await.is_ok() {
+                Box::pin(self.wait_owned_task(node, executor, user_seq, control, *task_id, waiting)).await?;
+            }
         }
         let action = executor.execute_step(step, Some(conversations));
         let result = if interruptible {

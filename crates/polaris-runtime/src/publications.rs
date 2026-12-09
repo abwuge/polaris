@@ -494,7 +494,7 @@ mod observation_tests {
             cursor: ConversationCursor {
                 seq,
                 offset,
-                max_bytes: None,
+                max_bytes: None, through_seq: None,
             },
         };
         let whole = eligible

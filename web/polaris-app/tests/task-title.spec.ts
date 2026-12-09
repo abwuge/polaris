@@ -12,7 +12,7 @@ test('task title replaces the fallback without changing the selected conversatio
       if (command.type === 'subscribe_task') subscription = socket;
       if (command.type === 'list_tasks') {
         return { type: 'task_list', tasks: [{
-          id: taskId, goal_text: runningTask, title: savedTitle,
+          id: taskId, owner: null, goal_text: runningTask, title: savedTitle,
           status: 'running', workspace: '/workspace/layout',
         }] };
       }

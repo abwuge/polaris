@@ -1047,6 +1047,16 @@ impl Executor {
         Ok(telemetry_line)
     }
 
+    /// A completed native mutation has its own transaction and read-back,
+    /// so it does not depend on a future workspace merge.
+    pub(crate) fn verified_native_mutation(&self) -> bool {
+        self.history.last().is_some_and(|entry| matches!(entry.step,
+            ExecutorStep::Conversation { action: ConversationAction::UpdateTodo { .. }
+                | ConversationAction::RecordTodo { .. }, .. })
+            && serde_json::from_str::<serde_json::Value>(&entry.observation)
+                .is_ok_and(|receipt|receipt["verified"] == true))
+    }
+
     pub(crate) fn last_step_is_write(&self) -> bool {
         self.history.last().is_some_and(|entry| matches!(entry.step, ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. }))
     }
@@ -1129,9 +1139,16 @@ impl Executor {
                 ConversationAction::TracePublication { .. } => "查看该次公开交付的调查记录".into(),
                 ConversationAction::FindActivity { .. } => "查找项目工具记录".into(),
                 ConversationAction::Search { .. } => "搜索对话".into(),
+                ConversationAction::LocateMessages { task_id, .. } => format!("定位对话 {task_id} 的相关消息"),
+                ConversationAction::GetTodo { .. } => format!("读取待办\n{}", h.observation),
+                ConversationAction::UpdateTodo { .. } => format!("更新待办并回读\n{}", h.observation),
                 ConversationAction::RecordTodo { .. } => format!("登记待办\n{}", h.observation),
                 ConversationAction::Read { task_id, .. } => format!("读取对话 {task_id}"),
                 ConversationAction::Send { task_id, .. } => format!("向对话 {task_id} 投递消息"),
+                ConversationAction::StartTask { .. } => format!("创建独立子任务\n{}", h.observation),
+                ConversationAction::OwnedTasks => format!("查看所属子任务\n{}", h.observation),
+                ConversationAction::AwaitTask { task_id } => format!("等待子任务 {task_id}\n{}", h.observation),
+                ConversationAction::StopTask { task_id } => format!("请求停止子任务 {task_id}\n{}", h.observation),
             },
             ExecutorStep::Report {
                 current_action,
@@ -1557,6 +1574,8 @@ impl Executor {
             }
             ExecutorStep::Conversation { action, intent } => {
                 let result = match conversations {
+                    _ if !self.can_delegate && matches!(action, ConversationAction::StartTask { .. }) =>
+                        Err("只有负责人可以创建独立子任务".into()),
                     Some(access) => access.execute_with_room(action,self.tool_room()).await.map_err(|error| error.to_string()),
                     None => Err("当前运行环境不提供对话访问".into()),
                 };

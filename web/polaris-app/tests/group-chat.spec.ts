@@ -73,7 +73,7 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
           agents, messages, use_memory: true, decisions: [], status: 'running', goal_text: runningTask,
           progress: {
             steps: 3, tokens_used: 420, wall_clock_secs: 38, pct_used: 0,
-            recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
+            recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 }, subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
           },
         };
       }

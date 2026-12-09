@@ -17,7 +17,7 @@
   import WorkspacePicker from "./WorkspacePicker.svelte";
   import TaskWorkspace from "./TaskWorkspace.svelte";
 
-  let { session }: { session: Session } = $props();
+  let { session, onOpen }: { session: Session; onOpen: (id: string) => void } = $props();
 
   let goal = $state("");
   const clipboard = new ClipboardImages();
@@ -105,7 +105,7 @@
 
 {#if session.selected}
   {#key session.selected}
-    <TaskWorkspace {session} />
+    <TaskWorkspace {session} {onOpen} />
   {/key}
 {:else}
   <div class="launchpad">

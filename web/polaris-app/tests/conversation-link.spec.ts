@@ -10,7 +10,7 @@ test('copies a conversation link and opens its task after browser reload', async
     command(command) {
       if (command.type === 'list_tasks') {
         return { type: 'task_list', tasks: [{
-          id, title, goal_text: title, status: 'succeeded', workspace: '/workspace/layout',
+          id, owner: null, title, goal_text: title, status: 'succeeded', workspace: '/workspace/layout',
         }] };
       }
       if (command.type === 'get_task_snapshot') {
@@ -19,7 +19,7 @@ test('copies a conversation link and opens its task after browser reload', async
           type: 'task_snapshot', task_id: command.task_id, title, goal_text: title,
           status: 'succeeded', agents: [], messages: [], recent_events: [], models: [],
           use_memory: false, decisions: [],
-          progress: { steps: 0, tokens_used: 0, wall_clock_secs: 0, pct_used: 0, recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 } },
+          progress: { steps: 0, tokens_used: 0, wall_clock_secs: 0, pct_used: 0, recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 }, subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 } },
         };
       }
     },

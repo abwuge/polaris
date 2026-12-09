@@ -626,10 +626,10 @@ pub async fn handle_text_connection(
                 }
             }
             Command::StopTask { task_id } => {
-                if let Some(cancel) = state.pool.get(task_id).await {
-                    cancel.cancel();
+                match stop_task_tree(&state, task_id).await {
+                    Ok(()) => { let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation })); }
+                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
                 }
-                let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
             Command::StopAgent { task_id, agent_id } => {
                 let requested = state.pool.get(task_id).await.is_some_and(|cancel| cancel.stop_agent(agent_id));
@@ -903,6 +903,7 @@ async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
         };
         rows.push(TaskRow {
             id: t.id,
+            owner: store.task_owner(t.id).await?,
             title: store.task_title(t.id).await?,
             goal_text,
             status: t.status,
@@ -946,8 +947,10 @@ async fn build_snapshot(state: &AppState, task_id: TaskId) -> anyhow::Result<Ser
     }).or(stored_title);
     let decisions = store.list_decisions(task_id).await?;
     let (steps, tokens_used, wall_clock_secs, pct_used) = store.get_progress(task_id).await?.unwrap_or_default();
-    let recorded_usage = store.recorded_usage(task_id, recent_events.last().map_or(EventSeq::ZERO, |event| event.seq)).await?;
-    let progress = ProgressView { steps, tokens_used, wall_clock_secs, pct_used, recorded_usage };
+    let through = recent_events.last().map_or(EventSeq::ZERO, |event| event.seq);
+    let recorded_usage = store.recorded_usage(task_id, through).await?;
+    let subtree_usage = store.subtree_recorded_usage(task_id, through).await?;
+    let progress = ProgressView { steps, tokens_used, wall_clock_secs, pct_used, recorded_usage, subtree_usage };
     let models = store
         .task_model_plan(task_id)
         .await?
@@ -1109,10 +1112,15 @@ async fn execute_queued_task(state: &AppState, task: TaskId) -> anyhow::Result<(
     anyhow::ensure!(continuing || state.store.last_event_seq(task).await? == polaris_core::EventSeq::ZERO,
         "待执行任务缺少轮次状态；请在原会话显式继续，不能按新任务启动");
     let (orchestrator, plan) = task_runner(state, workspace, use_memory, selected.as_ref(), continuing && selected.is_some()).await?;
+    // Runner construction can await provider setup. Serialize the final admission
+    // against a stop or service update, rather than starting a cancelled task.
+    let admission = state.pool.maintenance.admission().await;
+    if *admission != Phase::Open || state.store.get_task(task).await?.0.status != TaskStatus::Pending { return Ok(()); }
     state.store.save_task_model_plan(task, &plan).await?;
     state.pool.set_cancel(task, orchestrator.cancel_handle()).await;
     state.store.set_task_status(task, TaskStatus::Running).await?;
     let round = if continuing { TaskRound::Continue } else { TaskRound::Prepared };
+    drop(admission);
     run_task_round(state, task, orchestrator, round).await;
     Ok(())
 }
@@ -1167,7 +1175,17 @@ async fn task_runner(
     let orchestrator = Orchestrator::new(state.store.clone(), cfg)
         .with_memory(state.memory.clone())
         .with_update_signal(state.pool.maintenance.update_signal())
-        .with_chat_dispatch(move |task_id| dispatch_chat(chat_state.clone(), task_id))
+        .with_chat_dispatch(move |task_id, action| match action {
+            polaris_runtime::TaskDispatch::Wake => dispatch_chat(chat_state.clone(), task_id),
+            polaris_runtime::TaskDispatch::Stop => {
+                let state = chat_state.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = stop_task_tree(&state, task_id).await {
+                        warn!(%task_id, %error, "could not stop owned task");
+                    }
+                });
+            }
+        })
         .with_model_selection(state.models.clone(), settings, primary, move |task_id| {
             let _ = model_updates.send(ServerEvent::TaskModelsChanged { task_id });
         });
@@ -1203,16 +1221,30 @@ async fn stream_task_updates(
     let (current, _) = store.get_task(task).await?;
     if !send(ServerEvent::TaskStatusChanged { task_id: task, status: current.status }) { return Ok(()); }
     let mut last_progress = None;
+    let mut subtree = store.task_subtree(task).await?;
+    let mut tree_usage = if subtree.len() == 1 { usage } else { store.subtree_recorded_usage(task, cursor).await? };
     loop {
         let (steps, tokens_used, wall_clock_secs, pct_used) = raw_progress;
-        let progress = ProgressView { steps, tokens_used, wall_clock_secs, pct_used, recorded_usage: usage };
+        let progress = ProgressView { steps, tokens_used, wall_clock_secs, pct_used, recorded_usage: usage, subtree_usage: tree_usage };
         if last_progress.as_ref() != Some(&progress) {
             if !send(ServerEvent::TaskProgress { task_id: task, progress: progress.clone() }) { return Ok(()); }
             last_progress = Some(progress);
         }
         let update = match rx.recv().await {
             Ok(update) if update.task_id() == task => update,
-            Ok(_) => continue,
+            Ok(update) => {
+                // Only usage-bearing descendant events change the parent's
+                // cumulative projection; they are not parent chat messages.
+                if matches!(&update, TaskUpdate::Event(event) if matches!(event.kind,
+                    polaris_core::EventKind::RoleActivity { input_tokens, output_tokens, .. } if input_tokens != 0 || output_tokens != 0))
+                {
+                    if !subtree.contains(&update.task_id()) { subtree = store.task_subtree(task).await?; }
+                    if subtree.contains(&update.task_id()) {
+                        tree_usage = store.subtree_recorded_usage(task, cursor).await?;
+                    }
+                }
+                continue;
+            },
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                 // Re-subscribe before rebuilding from the durable source.
@@ -1221,6 +1253,8 @@ async fn stream_task_updates(
                 if let ServerEvent::TaskSnapshot { recent_events, progress, .. } = &snapshot {
                     cursor = recent_events.last().map_or(EventSeq::ZERO, |event| event.seq);
                     usage = progress.recorded_usage;
+                    tree_usage = progress.subtree_usage;
+                    subtree = store.task_subtree(task).await?;
                     raw_progress = (progress.steps, progress.tokens_used, progress.wall_clock_secs, progress.pct_used);
                 }
                 if !send(snapshot) { return Ok(()); }
@@ -1231,7 +1265,11 @@ async fn stream_task_updates(
         match update {
             TaskUpdate::Event(event) if event.seq > cursor => {
                 cursor = event.seq;
+                let prior = usage;
                 usage.observe(&event.kind);
+                if usage != prior {
+                    tree_usage = if subtree.len() == 1 { usage } else { store.subtree_recorded_usage(task, cursor).await? };
+                }
                 if !send(ServerEvent::TaskEvent { task_id: task, event }) { return Ok(()); }
             }
             TaskUpdate::Decision(decision) => {
@@ -1259,10 +1297,10 @@ async fn run_task_round(
     state.store.publish_status(task, TaskStatus::Running);
     state.broadcast_global(ServerEvent::TasksChanged);
     let result = match round {
-        TaskRound::Prepared => orchestrator.run_prepared(task).await,
-        TaskRound::Followup(previous_status) => orchestrator.run_followup(task, previous_status).await,
-        TaskRound::Retry => orchestrator.run_retry(task).await,
-        TaskRound::Continue => orchestrator.run_continued(task).await,
+        TaskRound::Prepared => Box::pin(orchestrator.run_prepared(task)).await,
+        TaskRound::Followup(previous_status) => Box::pin(orchestrator.run_followup(task, previous_status)).await,
+        TaskRound::Retry => Box::pin(orchestrator.run_retry(task)).await,
+        TaskRound::Continue => Box::pin(orchestrator.run_continued(task)).await,
     };
     match result {
         Ok(report) => info!(?report.status, "task finished {}", report.task_id),
@@ -1284,11 +1322,18 @@ async fn run_task_round(
     state.broadcast_global(ServerEvent::TasksChanged);
     if let Ok((row, _)) = state.store.get_task(task).await {
         state.store.publish_status(task, row.status);
-        state.broadcast_global(ServerEvent::Alert {
-            alert_id: uuid::Uuid::new_v4(),
-            kind: AlertKind::TaskCompleted,
-            payload: serde_json::json!({"task_id":task,"status":row.status}),
-        });
+        if state.store.task_owner(task).await.is_ok_and(|owner| owner.is_none()) {
+            state.broadcast_global(ServerEvent::Alert {
+                alert_id: uuid::Uuid::new_v4(),
+                kind: AlertKind::TaskCompleted,
+                payload: serde_json::json!({"task_id":task,"status":row.status}),
+            });
+        }
+        // Failed/cancelled parents may not leave independent executions running.
+        // A Pending round is a graceful-update handoff, not a cancellation.
+        if matches!(row.status, TaskStatus::Aborted | TaskStatus::Failed) {
+            let _ = stop_task_tree(state, task).await;
+        }
     }
     // An update timeout may reopen admission just before this round records
     // Pending. Recheck after persisting the round, not just at the drain scan.
@@ -1352,9 +1397,10 @@ async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, r
 
 pub fn dispatch_chat(state: AppState, task_id: TaskId) {
     tokio::spawn(async move {
-        if state.store.get_task(task_id).await.is_ok_and(|(task, _)| {
-            !matches!(task.status, TaskStatus::Pending | TaskStatus::Running)
-        }) {
+        let Ok((task, _)) = state.store.get_task(task_id).await else { return; };
+        if task.status == TaskStatus::Pending {
+            schedule_queued_task(state, task_id);
+        } else if task.status != TaskStatus::Running {
             let admission = state.pool.maintenance.admission().await;
             if *admission == Phase::Open {
                 let _activity = state.pool.maintenance.activity();
@@ -1363,6 +1409,23 @@ pub fn dispatch_chat(state: AppState, task_id: TaskId) {
             }
         }
     });
+}
+
+/// Stop pending descendants before they can be admitted; running tasks use the
+/// same cooperative cancellation path as ordinary user-created tasks.
+async fn stop_task_tree(state: &AppState, task: TaskId) -> anyhow::Result<()> {
+    let _admission = state.pool.maintenance.admission().await;
+    for id in state.store.task_subtree(task).await? {
+        let (row, _) = state.store.get_task(id).await?;
+        if row.status == TaskStatus::Pending {
+            state.store.finish_task_and_pending_chat(id, TaskStatus::Aborted).await?;
+            state.store.publish_status(id, TaskStatus::Aborted);
+        } else if row.status == TaskStatus::Running {
+            if let Some(cancel) = state.pool.get(id).await { cancel.cancel(); }
+        }
+    }
+    state.broadcast_global(ServerEvent::TasksChanged);
+    Ok(())
 }
 
 async fn handle_followup(state: &AppState, task_id: TaskId) {
@@ -3236,6 +3299,126 @@ mod memory_protocol_tests {
                 _ => panic!("unexpected coordination step {owner}/{turn}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn native_owned_task_runs_and_waits_without_becoming_user_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Clone)]
+        struct OwnedModel {
+            workspace: String,
+            request_id: TaskId,
+            parent_turn: Arc<AtomicUsize>,
+            child_turn: Arc<AtomicUsize>,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            todo: Uuid,
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for OwnedModel {
+            fn protocols(&self) -> Vec<&str> { vec!["owned-test"] }
+            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> { Ok(Arc::new(self.clone())) }
+        }
+        #[async_trait::async_trait]
+        impl LlmClient for OwnedModel {
+            async fn input_token_bound(&self, _: &LlmRequest) -> Option<u64> { Some(7) }
+            fn output_token_ceiling(&self, _: &polaris_runtime::llm::ModelId) -> Option<u32> { Some(3) }
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                let action = if request.system.as_deref().unwrap_or_default().contains("independent acceptance review") {
+                    json!({"passed":true,"reason":"Verified fixture receipts."})
+                } else if request.messages[0].content.contains("OWNED_CHILD_MARKER") && !request.messages[0].content.contains("OWNED_PARENT_MARKER") {
+                    match self.child_turn.fetch_add(1, Ordering::SeqCst) {
+                        0 => {
+                            self.entered.notify_one();
+                            self.release.notified().await;
+                            json!({"step":"edit","file":"child.txt","contents":"native child result","intent":"write result"})
+                        },
+                        1 => json!({"step":"done","summary":"native child result"}),
+                        n => panic!("unexpected owned child step {n}"),
+                    }
+                } else {
+                    match self.parent_turn.fetch_add(1, Ordering::SeqCst) {
+                        0 => json!({"step":"conversation","action":"start_task","request_id":self.request_id,"goal":"OWNED_CHILD_MARKER","workspace":self.workspace,"use_memory":false,"intent":"start independent child"}),
+                        1 => {
+                            let id = request.messages.iter().find_map(|m| {
+                                let (_, text) = m.content.split_once("\nobservation: ")?;
+                                let receipt:Value = serde_json::from_str(text).ok()?;
+                                receipt.get("owner")?;
+                                receipt.get("task_id").cloned()
+                            }).expect("missing actual child receipt");
+                            json!({"step":"conversation","action":"await_task","task_id":id,"intent":"await child result"})
+                        },
+                        2 => json!({"step":"conversation","action":"update_todo","id":self.todo,"title":"Updated during wait","description":"Verified","closed":false,"intent":"update user todo"}),
+                        3 => json!({"reply":"Todo updated.","handoffs":[],"complete":true}),
+                        4 => json!({"step":"read","file":"child.txt","intent":"verify child bytes"}),
+                        5 => json!({"step":"done","summary":"owned child verified"}),
+                        n => panic!("unexpected owned parent step {n}"),
+                    }
+                };
+                Ok(LlmResponse { replay:None,text:action.to_string(),usage:TokenUsage{input_tokens:7,output_tokens:3,..Default::default()} })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        let model = OwnedModel {
+            workspace: workspace.to_string_lossy().into(),
+            request_id:TaskId::new(),
+            parent_turn:Default::default(),child_turn:Default::default(),
+            entered:Default::default(),release:Default::default(),todo:Uuid::new_v4(),
+        };
+        store.put_provider(&ProviderProfile{id:"owned".into(),name:"Test".into(),protocol:"owned-test".into(),endpoint:String::new(),default_model:"main".into()}).await.unwrap();
+        let mut settings=store.load_app_settings().await.unwrap();
+        settings.primary_provider="owned".into();
+        let role=RoleSettings{profile_id:"owned".into(),model_override:"main".into()};
+        settings.executor=role.clone();
+        settings.tech_director=role.clone();
+        settings.quality_gate=role;
+        store.save_app_settings(&settings).await.unwrap();
+        store.create_project_todo(ProjectTodo{id:model.todo,workspace:model.workspace.clone(),title:"Before".into(),description:"Before".into(),source:None,closed:false}).await.unwrap();
+        let (global_tx, _) = broadcast::channel(32);
+        let state=AppState {
+            plugins:None,
+            models:Arc::new(polaris_runtime::llm::models::Models::new(store.clone(),vec![Arc::new(model.clone())])),
+            memory:polaris_runtime::memory::MemoryService::new(store.clone(),dir.path().into()),
+            store:store.clone(),login:Default::default(),pool:Default::default(),global_tx,
+            token:"test".into(),server_id:Uuid::new_v4(),server_version:"test".into(),
+        };
+        let parent=start_task(&state,(TaskId::new(),"owned-test"),"OWNED_PARENT_MARKER".into(),workspace.clone(),false,InitialImages::Pasted(&[]),None).await.unwrap();
+        timeout(Duration::from_secs(10), model.entered.notified()).await.unwrap();
+        let root=store.agents(parent).await.unwrap()[0].id;
+        let rows=build_task_list(&store).await.unwrap();
+        let child=rows.iter().find(|row|row.owner==Some(polaris_core::TaskOwner{task_id:parent,agent_id:root})).expect("native owned task").id;
+        assert_eq!(rows.iter().filter(|row|row.owner.is_none()).count(),1);
+        timeout(Duration::from_secs(10),async {
+            loop {
+                if model.parent_turn.load(Ordering::SeqCst)>=2 { break; }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let msg=store.send_user_message(parent,Uuid::new_v4(),"Update the todo now".into(),vec![root],false,None).await.unwrap();
+        timeout(Duration::from_secs(10),async {
+            loop {
+                if store.chat_messages(parent).await.unwrap().iter().any(|m|m.id==msg.id&&m.deliveries[0].status==DeliveryStatus::Delivered){break;}
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(store.project_todo(model.todo).await.unwrap().title,"Updated during wait");
+        assert_eq!(store.get_task(child).await.unwrap().0.status,TaskStatus::Running);
+        assert_eq!(store.get_task(parent).await.unwrap().0.status,TaskStatus::Running);
+        model.release.notify_one();
+        timeout(Duration::from_secs(10),async {
+            loop {
+                if store.get_task(parent).await.unwrap().0.status==TaskStatus::Succeeded{break;}
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(store.get_task(child).await.unwrap().0.status,TaskStatus::Succeeded);
+        assert_eq!(std::fs::read_to_string(workspace.join("child.txt")).unwrap(),"native child result");
+        if let ServerEvent::TaskSnapshot{progress,..}=build_snapshot(&state,parent).await.unwrap() {
+            assert!(progress.subtree_usage.input_tokens>progress.recorded_usage.input_tokens);
+        } else { panic!("missing parent snapshot"); }
+        assert_eq!(store.list_tasks().await.unwrap().len(),2);
     }
 
     #[tokio::test]

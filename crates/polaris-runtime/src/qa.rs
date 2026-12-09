@@ -171,7 +171,12 @@ impl QualityGate {
                     >= limit
             });
         let mut spent = TokenUsage::default();
-        let mut by_reference = false;
+        // Small submissions remain direct. Large receipt sets start with
+        // source references, using the same open-evidence protocol as budget
+        // recovery rather than requiring the executor to restate anything.
+        let initial_receipt_room = (64_u64 * 1024)
+            .min(execution.as_ref().and_then(|c|c.task_tokens_left).unwrap_or(u64::MAX));
+        let mut by_reference = evidence.tool_output.iter().map(|text|text.len() as u64).sum::<u64>() > initial_receipt_room;
         let mut opened = HashSet::new();
         let (submission, parsed, usage) = loop {
             let base = if fresh { &empty } else { &*history };
@@ -182,8 +187,22 @@ impl QualityGate {
                     let Some(id) = item["evidence_id"].as_str() else { continue };
                     let Some(text) = item["excerpt"].as_str() else { continue };
                     if !opened.contains(id) {
-                        *item = serde_json::json!({"evidence_id":id, "source_bytes":text.len(), "operation":text.lines().next().unwrap_or_default()});
+                        let original = serde_json::from_str::<serde_json::Value>(text).ok();
+                        let operation = original.as_ref().and_then(|v|v["observation"].as_str())
+                            .unwrap_or(text).lines().next().unwrap_or_default();
+                        let mut reference = serde_json::json!({"evidence_id":id, "source_bytes":text.len(),
+                            "operation":crate::executor::truncate(operation,240)});
+                        if let Some(source) = original {
+                            for field in ["source_message_id","seq","task_id","agent_id","event_seq"] {
+                                if let Some(value)=source.get(field) { reference[field]=value.clone(); }
+                            }
+                        }
+                        *item = reference;
                     }
+                }
+                if !opened.is_empty() {
+                    update["opened_evidence"] = serde_json::json!(outputs.iter()
+                        .filter(|(id,_)|opened.contains(id)).map(|(_,body)|body).collect::<Vec<_>>());
                 }
                 update["available_evidence"] = "Some authorized tool receipts are represented by their ID and operation. If a missing body is necessary for acceptance, return {\"open_evidence\":[\"evidence_id\"]} before deciding. Operation labels never prove an omitted result. Other original criteria and check results still apply.".into();
                 submission.content = update.to_string();
@@ -246,6 +265,7 @@ impl QualityGate {
                     else { return Err(RoleError::from_model(error, spent)); }
                 }
                 Err(LlmError::ContextLength) if !base.messages.is_empty() => fresh = true,
+                Err(LlmError::ContextLength) if !by_reference && !outputs.is_empty() => by_reference = true,
                 Err(error) => return Err(RoleError::from_model(error, spent)),
             }
         };

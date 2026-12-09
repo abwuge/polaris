@@ -36,7 +36,10 @@ impl OperationVerification {
             ExecutorStep::Run { .. } => self.require("opaque shell effects"),
             ExecutorStep::Delegate { .. } => self.require("delegated work and integration"),
             ExecutorStep::Conversation { action: ConversationAction::Send { .. }
-                | ConversationAction::RecordTodo { .. }, .. } => self.require("external state change"),
+                | ConversationAction::RecordTodo { .. }
+                | ConversationAction::UpdateTodo { .. }
+                | ConversationAction::StartTask { .. }
+                | ConversationAction::StopTask { .. }, .. } => self.require("external state change"),
             _ => {}
         }
     }

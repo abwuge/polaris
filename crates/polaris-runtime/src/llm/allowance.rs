@@ -45,12 +45,15 @@ impl TaskAllowance {
         task: polaris_core::TaskId,
         delegated: Arc<Mutex<std::collections::HashSet<polaris_core::AgentId>>>,
     ) -> crate::store::Result<(Arc<Self>, u64)> {
+        let root = store.task_root(task).await?;
+        let tree = store.task_subtree(root).await?;
         let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
         let id = task.to_string();
         // Previous releases and an intervening unlimited run can add receipts
         // outside this ledger. Bring the known cumulative total forward, without
         // ever releasing an uncertain attempt or adding the same bill twice.
-        {
+        for member in tree {
+            let id = member.to_string();
             let recorded:i64=sqlx::query_scalar("SELECT COALESCE(SUM(tokens),0) FROM task_request_costs WHERE task_id=? AND state='billed'")
                 .bind(&id).fetch_one(&mut *tx).await?;
             let progress: i64 = sqlx::query_scalar(
@@ -96,6 +99,13 @@ impl TaskAllowance {
             .saturating_sub(state.reserved)
     }
 
+    async fn tree_available(&self) -> Result<u64, LlmError> {
+        let Some((store, task)) = &self.persistent else { return Ok(self.limit); };
+        let used: i64 = sqlx::query_scalar(TREE_SPENT).bind(task.to_string())
+            .fetch_one(&store.pool).await.map_err(ledger_error)?;
+        Ok(self.limit.saturating_sub(used.max(0) as u64))
+    }
+
     pub(crate) async fn reserve(
         self: &Arc<Self>,
         caller_left: Option<u64>,
@@ -104,6 +114,7 @@ impl TaskAllowance {
         output_limit: Option<u32>,
     ) -> Result<Reservation, LlmError> {
         loop {
+            let tree_available = self.tree_available().await?;
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
@@ -116,7 +127,7 @@ impl TaskAllowance {
                     .saturating_sub(state.billed)
                     .min(caller_left.unwrap_or(u64::MAX));
                 let minimum = input.saturating_add(u64::from(expected_output.max(1)));
-                let available = remaining.saturating_sub(state.reserved);
+                let available = remaining.saturating_sub(state.reserved).min(tree_available);
                 if minimum <= available {
                     let output_limit = output_limit
                         .unwrap_or(u32::MAX)
@@ -132,7 +143,7 @@ impl TaskAllowance {
                 }
                 if minimum > remaining || state.reserved == 0 {
                     return Err(LlmError::TaskBudget {
-                        remaining,
+                        remaining: remaining.min(tree_available),
                         input: Some(input),
                         output: expected_output,
                         embedding_tokens: 0,
@@ -164,7 +175,7 @@ impl Reservation {
             .await
             .map_err(ledger_error)?;
         let used: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(tokens),0) FROM task_request_costs WHERE task_id=?",
+            TREE_SPENT,
         )
         .bind(task.to_string())
         .fetch_one(&mut *tx)
@@ -235,6 +246,17 @@ impl Drop for Reservation {
     }
 }
 
+// Charge each request to its own task. Recursive ownership is only a
+// projection for admission; no duplicate parent ledger rows are written.
+const TREE_SPENT: &str = "WITH RECURSIVE ancestors(id) AS (
+    SELECT id FROM tasks WHERE id=? UNION ALL
+    SELECT o.owner_task_id FROM task_owners o JOIN ancestors a ON o.task_id=a.id
+), tree(id) AS (
+    SELECT id FROM ancestors WHERE NOT EXISTS(SELECT 1 FROM task_owners WHERE task_id=ancestors.id)
+    UNION ALL SELECT o.task_id FROM task_owners o JOIN tree ON o.owner_task_id=tree.id
+)
+SELECT COALESCE(SUM(c.tokens),0) FROM tree JOIN task_request_costs c ON c.task_id=tree.id";
+
 fn ledger_error(error: sqlx::Error) -> LlmError {
     LlmError::Provider(format!("模型额度账本不可用：{error}"))
 }
@@ -242,6 +264,43 @@ fn ledger_error(error: sqlx::Error) -> LlmError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn owned_task_reservations_share_the_root_grant_without_duplicate_charges() {
+        use polaris_core::{TaskId, TaskOwner, TaskStatus, AgentStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::Store::open(dir.path().join("tree.db")).await.unwrap());
+        let root = store.queue_task("parent".into(), ".", false).await.unwrap();
+        store.set_task_status(root, TaskStatus::Running).await.unwrap();
+        let mut role = store.agents(root).await.unwrap().remove(0);
+        role.status = AgentStatus::Running;
+        store.put_agent(&role).await.unwrap();
+        let child = store.queue_owned_task(TaskId::new(), TaskOwner { task_id:root,agent_id:role.id },
+            "child".into(), ".", false).await.unwrap();
+        let unrelated = store.queue_task("unrelated".into(), ".", false).await.unwrap();
+        let (parent, _) = TaskAllowance::persisted(1000, store.clone(), root, Default::default()).await.unwrap();
+        let (child_account, _) = TaskAllowance::persisted(1000, store.clone(), child, Default::default()).await.unwrap();
+        let mut first = parent.reserve(None, 400, 100, Some(100)).await.unwrap();
+        first.mark_sending().await.unwrap();
+        assert!(child_account.reserve(None, 501, 1, Some(1)).await.is_err());
+        let mut second = child_account.reserve(None, 400, 100, Some(100)).await.unwrap();
+        second.mark_sending().await.unwrap();
+        assert_eq!(parent.tree_available().await.unwrap(),0);
+        let usage = |input_tokens,output_tokens| Ok(super::super::LlmResponse {
+            text:String::new(),replay:None,usage:super::super::TokenUsage {
+                input_tokens, output_tokens, ..Default::default()
+            },
+        });
+        first.finish(&usage(400,25)).await.unwrap();
+        second.finish(&usage(400,25)).await.unwrap();
+        assert_eq!(parent.tree_available().await.unwrap(),150);
+        assert_eq!(child_account.tree_available().await.unwrap(),150);
+        let (peer, _) = TaskAllowance::persisted(1000, store.clone(), unrelated, Default::default()).await.unwrap();
+        assert_eq!(peer.tree_available().await.unwrap(),1000);
+        let (reopened,own_billed) = TaskAllowance::persisted(1000, store.clone(), child, Default::default()).await.unwrap();
+        assert_eq!(own_billed,425);
+        assert_eq!(reopened.tree_available().await.unwrap(),150);
+    }
 
     #[tokio::test]
     async fn separate_connections_hold_unknown_fees_and_settle_once_after_reopening() {

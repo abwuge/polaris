@@ -408,16 +408,54 @@ impl Store {
     pub(crate) async fn descendant_review_output(
         &self, task: TaskId, subject: AgentId, after: u64,
     ) -> Result<Vec<String>> {
-        let roles = self.review_roles(task, subject).await?;
+        // Resolve the ownership branch first. Independent tasks created by a
+        // sibling are not evidence the current subject is entitled to inspect.
+        let rows: Vec<String> = sqlx::query_scalar(
+            "WITH RECURSIVE branch(id) AS (
+                 SELECT id FROM agent_nodes WHERE task_id=?1 AND id=?2
+                 UNION SELECT a.id FROM agent_nodes a JOIN branch b ON json_extract(a.body,'$.parent_id')=b.id
+                 WHERE a.task_id=?1
+             ), owned(id) AS (
+                 SELECT task_id FROM task_owners WHERE owner_task_id=?1 AND owner_agent_id IN branch
+                 UNION SELECT o.task_id FROM task_owners o JOIN owned p ON o.owner_task_id=p.id
+             )
+             SELECT m.body FROM chat_messages m
+             WHERE m.seq>?3 AND json_extract(m.body,'$.kind')='tool'
+               AND coalesce(json_extract(m.body,'$.private'),0)=0
+               AND NOT EXISTS(SELECT 1 FROM chat_messages p WHERE p.id=json_extract(m.body,'$.reply_to')
+                   AND coalesce(json_extract(p.body,'$.private'),0)=1)
+               AND ((m.task_id=?1 AND json_extract(m.body,'$.sender.role') IN branch
+                     AND json_extract(m.body,'$.sender.role')!=?2)
+                    OR m.task_id IN owned)
+             ORDER BY m.seq"
+        ).bind(task.to_string()).bind(subject.to_string()).bind(after.min(i64::MAX as u64) as i64)
+            .fetch_all(&self.pool).await?;
         let mut output = Vec::new();
-        for message in self.chat_since(task, after, &[]).await? {
+        for body in rows {
+            let message: ChatMessage = serde_json::from_str(&body)?;
             let ChatSender::Role(role) = message.sender else { continue };
-            if role == subject || !roles.contains(&role) || message.private || message.kind != ChatKind::Tool { continue; }
             output.push(serde_json::json!({
                 "source_message_id": message.id, "seq": message.seq,
-                "task_id": task, "agent_id": role, "observation": message.content,
+                "task_id": message.task_id, "agent_id": role, "observation": message.content,
             }).to_string());
         }
+        // Independent task event sequences are local to their task. Carry
+        // the original task ID and sequence as evidence, not as parent events.
+        let events: Vec<String> = sqlx::query_scalar(
+            "WITH RECURSIVE branch(id) AS (
+                 SELECT id FROM agent_nodes WHERE task_id=?1 AND id=?2
+                 UNION SELECT a.id FROM agent_nodes a JOIN branch b ON json_extract(a.body,'$.parent_id')=b.id WHERE a.task_id=?1
+             ), owned(id) AS (
+                 SELECT task_id FROM task_owners WHERE owner_task_id=?1 AND owner_agent_id IN branch
+                 UNION SELECT o.task_id FROM task_owners o JOIN owned p ON o.owner_task_id=p.id
+             )
+             SELECT json_object('task_id',e.task_id,'event_seq',e.seq,'agent_id',a.agent_id,
+                 'timestamp',e.timestamp,'event',json(e.kind_json))
+             FROM events e JOIN event_agents a ON a.task_id=e.task_id AND a.seq=e.seq
+             WHERE e.task_id IN owned AND json_extract(e.kind_json,'$.type')='tool_call'
+             ORDER BY e.timestamp,e.task_id,e.seq"
+        ).bind(task.to_string()).bind(subject.to_string()).fetch_all(&self.pool).await?;
+        output.extend(events);
         Ok(output)
     }
 
@@ -725,6 +763,7 @@ impl Store {
             .filter(|m| (m.seq > after || m.deliveries.iter().any(|d| d.role == role
                 && matches!(d.status, DeliveryStatus::Pending | DeliveryStatus::Processing)))
                 && m.seq <= through && !m.private
+                && !m.deliveries.iter().any(|d| d.role==role && d.status==DeliveryStatus::Delivered)
                 && m.recipients.contains(&role)
                 && (matches!(m.sender, ChatSender::User | ChatSender::Conversation { .. })
                     || m.kind == ChatKind::Handoff))
@@ -844,6 +883,10 @@ impl Store {
                           OR (json_extract(body,'$.kind')='handoff' AND EXISTS (
                               SELECT 1 FROM json_each(body,'$.recipients') WHERE value=json_extract(?, '$')
                           )))
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM task_owners o JOIN tasks child ON child.id=o.task_id
+                   WHERE o.owner_task_id=tasks.id AND child.status IN ('pending','running')
                )
                AND NOT EXISTS(
                    SELECT 1 FROM chat_deliveries d JOIN chat_messages m ON m.id=d.message_id
@@ -1177,6 +1220,9 @@ fn guidance_messages(
 pub(crate) struct ChatReply {
     reply: String,
     handoffs: Vec<Handoff>,
+    /// A final reply for the addressed request, not for the parent assignment.
+    #[serde(default)]
+    complete: bool,
     #[serde(default)]
     stop_children: Vec<AgentId>,
     /// This request cannot be completed in the current context.
@@ -1186,7 +1232,10 @@ pub(crate) struct ChatReply {
 
 impl ChatReply {
     pub(crate) fn text(reply: String) -> Self {
-        Self { reply, handoffs: Vec::new(), stop_children: Vec::new(), blocked_reason: None }
+        Self { reply, handoffs: Vec::new(), complete: false, stop_children: Vec::new(), blocked_reason: None }
+    }
+    pub(crate) fn completed(reply: String) -> Self {
+        Self { complete: true, ..Self::text(reply) }
     }
     pub(crate) fn blocked(reason: String) -> Self {
         Self { blocked_reason: Some(reason.clone()), ..Self::text(reason) }
@@ -1445,9 +1494,12 @@ pub(crate) async fn acknowledge_execution_request(
     node: &AgentNode,
     nodes: &[AgentNode],
     reply: ChatReply,
+    independently_verified: bool,
     stop: impl FnMut(AgentId) -> bool,
 ) -> crate::roles::RoleResult<bool> {
-    finish_chat_response_inner(store, message, node, nodes, true, false,
+    let final_delivery = independently_verified && reply.complete
+        && reply.handoffs.is_empty() && reply.stop_children.is_empty();
+    finish_chat_response_inner(store, message, node, nodes, true, final_delivery,
         Ok((reply, TokenUsage::default())), stop).await
 }
 
@@ -1647,9 +1699,9 @@ mod tests {
         let answered = store.send_user_message(task, Uuid::new_v4(), "What is the child doing?".into(),
             vec![root.id], false, None).await.unwrap();
         let reason = "The memory service refused the write";
-        acknowledge_execution_request(&store, &blocked, &root, &[], ChatReply::blocked(reason.into()), |_| false)
+        acknowledge_execution_request(&store, &blocked, &root, &[], ChatReply::blocked(reason.into()), false, |_| false)
             .await.unwrap();
-        acknowledge_execution_request(&store, &answered, &root, &[], ChatReply::text("The child is running".into()), |_| false)
+        acknowledge_execution_request(&store, &answered, &root, &[], ChatReply::text("The child is running".into()), false, |_| false)
             .await.unwrap();
         let before = store.chat_messages(task).await.unwrap();
         assert_eq!(before.iter().find(|m| m.id == blocked.id).unwrap().deliveries[0].status, DeliveryStatus::Interrupted);
@@ -1713,7 +1765,7 @@ mod tests {
             store: &store,
             current: source,
             agent: root.id,
-            dispatch: Some(&|_| {}),
+            dispatch: Some(&|_, _| {}),
         };
         let queued = access
             .execute(&ConversationAction::Send {
@@ -1795,6 +1847,7 @@ mod tests {
                 root.id,
                 incoming.id,
                 ChatReply {
+                    complete: false,
                     reply: "peer-only reply".into(),
                     handoffs: vec![],
                     stop_children: vec![],
