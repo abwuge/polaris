@@ -18,7 +18,7 @@ pub use goal::{Verification, Goal, GoalId};
 pub use settings::{
     AppSettings, ContextSettings, ModelLimits, ModelOption, ProviderAccount, ProviderProfile, ReasoningEffort, RoleSettings,
 };
-pub use task::{TaskId, TaskState, TaskStatus};
+pub use task::{TaskId, TaskOwner, TaskState, TaskStatus};
 
 pub mod chat;
 pub use chat::*;

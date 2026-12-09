@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use polaris_core::{
     AgentId, AgentNode, AgentRole, AgentStatus, Decision, DecisionId,
     DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId, InterventionLevel, TaskId, TaskState,
-    TaskStatus, ImageAttachment, validate_images,
+    TaskStatus, TaskOwner, ImageAttachment, validate_images,
 };
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -227,6 +227,13 @@ impl Store {
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (goal_id) REFERENCES goals(id)
             )",
+            "CREATE TABLE IF NOT EXISTS task_owners (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                owner_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE RESTRICT,
+                owner_agent_id TEXT NOT NULL REFERENCES agent_nodes(id) ON DELETE RESTRICT,
+                CHECK(task_id != owner_task_id)
+            )",
+            "CREATE INDEX IF NOT EXISTS task_owners_parent ON task_owners(owner_task_id,owner_agent_id)",
             "CREATE TABLE IF NOT EXISTS task_rounds (
                 task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
                 body TEXT NOT NULL
@@ -332,6 +339,66 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(id)
+    }
+
+    /// A child submission and the authenticated creator relation are one
+    /// durable transaction. It is not a user submission with a cosmetic tag.
+    pub async fn queue_owned_task(
+        &self, request: TaskId, owner: TaskOwner, goal: String, workspace: &str, use_memory: bool,
+    ) -> Result<TaskId> {
+        let signature = serde_json::to_string(&("owned-task", owner, &goal, workspace, use_memory))?;
+        let digest = InitialImages::Pasted(&[]).digest(&signature);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(id) = Self::lookup_submission(&mut *tx, request, &digest).await? {
+            tx.commit().await?;
+            return Ok(id);
+        }
+        let creator: Option<(String, String)> = sqlx::query_as(
+            "SELECT t.status,a.body FROM tasks t JOIN agent_nodes a ON a.task_id=t.id WHERE t.id=? AND a.id=?",
+        ).bind(owner.task_id.to_string()).bind(owner.agent_id.to_string())
+            .fetch_optional(&mut *tx).await?;
+        let Some((status, body)) = creator else {
+            return Err(StoreError::Invalid("子任务创建者不属于指定任务".into()));
+        };
+        let creator: AgentNode = serde_json::from_str(&body)?;
+        if status != "running" || !matches!(creator.status, AgentStatus::Running | AgentStatus::Waiting) {
+            return Err(StoreError::Invalid("只有正在执行的角色可以创建独立子任务".into()));
+        }
+        if goal.trim().is_empty() { return Err(StoreError::Invalid("子任务目标不能为空".into())); }
+        let parent_memory: Option<i64> = sqlx::query_scalar("SELECT enabled FROM memory_tasks WHERE task_id=?")
+            .bind(owner.task_id.to_string()).fetch_optional(&mut *tx).await?;
+        let id = TaskId::new();
+        Self::insert_task(&mut tx, id, goal, workspace, use_memory && parent_memory != Some(0), TaskStatus::Pending).await?;
+        sqlx::query("INSERT INTO task_owners(task_id,owner_task_id,owner_agent_id) VALUES(?,?,?)")
+            .bind(id.to_string()).bind(owner.task_id.to_string()).bind(owner.agent_id.to_string())
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO task_submissions(request_id,signature,task_id) VALUES(?,?,?)")
+            .bind(request.to_string()).bind(digest).bind(id.to_string()).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    pub async fn task_owner(&self, task: TaskId) -> Result<Option<TaskOwner>> {
+        let row: Option<(String,String)> = sqlx::query_as(
+            "SELECT owner_task_id,owner_agent_id FROM task_owners WHERE task_id=?",
+        ).bind(task.to_string()).fetch_optional(&self.pool).await?;
+        row.map(|(task,agent)| Ok(TaskOwner{task_id:TaskId(parse_uuid(&task)?),agent_id:AgentId(parse_uuid(&agent)?)})).transpose()
+    }
+
+    /// Includes the requested node. Ownership edges are created with the new
+    /// task, so neither cycles nor a second parent can enter this projection.
+    pub async fn task_subtree(&self, task: TaskId) -> Result<Vec<TaskId>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "WITH RECURSIVE tree(id) AS (SELECT id FROM tasks WHERE id=? UNION ALL
+             SELECT o.task_id FROM task_owners o JOIN tree ON o.owner_task_id=tree.id) SELECT id FROM tree",
+        ).bind(task.to_string()).fetch_all(&self.pool).await?;
+        ids.into_iter().map(|id| parse_uuid(&id).map(TaskId)).collect()
+    }
+
+    pub async fn owned_tasks(&self, owner: TaskOwner) -> Result<Vec<TaskState>> {
+        let rows = sqlx::query("SELECT t.id,t.goal_id,t.status FROM tasks t JOIN task_owners o ON t.id=o.task_id WHERE o.owner_task_id=? AND o.owner_agent_id=? ORDER BY t.created_at,t.id")
+            .bind(owner.task_id.to_string()).bind(owner.agent_id.to_string()).fetch_all(&self.pool).await?;
+        rows.into_iter().map(|r| Ok(TaskState { id:TaskId(parse_uuid(r.get("id"))?),goal_id:GoalId(parse_uuid(r.get("goal_id"))?),status:parse_task_status(r.get("status"))? })).collect()
     }
 
     /// Look up the accepted task for a submission without creating a task.
@@ -643,6 +710,11 @@ impl Store {
             TaskStatus::Pending | TaskStatus::Running
         ) {
             return Err(StoreError::Invalid("请先停止任务，再移除对话".into()));
+        }
+        let has_children: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_owners WHERE owner_task_id=?)")
+            .bind(&id).fetch_one(&mut *tx).await?;
+        if has_children {
+            return Err(StoreError::Invalid("请先处理所属子任务，再移除父对话".into()));
         }
         let reflecting: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM memory_jobs WHERE task_id = ? AND status = 'running')",
@@ -1306,5 +1378,56 @@ mod maintenance_queue_tests {
                 .unwrap();
             assert_eq!(count, 0, "unexpected row in {table}");
         }
+    }
+}
+
+#[cfg(test)]
+mod task_ownership_tests {
+    use super::*;
+
+    async fn running(store: &Store, task: TaskId) -> TaskOwner {
+        store.set_task_status(task, TaskStatus::Running).await.unwrap();
+        let mut root = store.agents(task).await.unwrap().remove(0);
+        root.status = AgentStatus::Running;
+        store.put_agent(&root).await.unwrap();
+        TaskOwner { task_id: task, agent_id: root.id }
+    }
+
+    #[tokio::test]
+    async fn owned_tasks_are_atomic_idempotent_and_form_a_durable_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tree.db");
+        let store = Store::open(&path).await.unwrap();
+        let root = store.queue_task("user goal".into(), "/work", false).await.unwrap();
+        let peer = store.queue_task("unrelated".into(), "/work", true).await.unwrap();
+        let owner = running(&store, root).await;
+        let peer_owner = running(&store, peer).await;
+        let request = TaskId::new();
+        let child = store.queue_owned_task(request, owner, "child goal".into(), "/isolated", true).await.unwrap();
+        assert_eq!(store.queue_owned_task(request, owner, "child goal".into(), "/isolated", true).await.unwrap(), child);
+        assert!(store.queue_owned_task(request, peer_owner, "child goal".into(), "/isolated", true).await.is_err());
+        assert!(store.queue_owned_task(TaskId::new(), TaskOwner { task_id: root, agent_id: peer_owner.agent_id }, "invalid owner".into(), "/work", false).await.is_err());
+        assert!(!store.memory_task_enabled(child).await.unwrap());
+        let grand_owner = running(&store, child).await;
+        let grandchild = store.queue_owned_task(TaskId::new(), grand_owner, "grandchild".into(), "/isolated", false).await.unwrap();
+        let tree = store.task_subtree(root).await.unwrap();
+        assert_eq!(tree.len(), 3);
+        assert!(tree.contains(&root) && tree.contains(&child) && tree.contains(&grandchild));
+        assert!(!tree.contains(&peer));
+        assert_eq!(store.owned_tasks(owner).await.unwrap().iter().map(|t|t.id).collect::<Vec<_>>(), vec![child]);
+        store.set_task_status(root, TaskStatus::Succeeded).await.unwrap();
+        assert!(store.delete_task(root).await.is_err());
+        assert!(store.queue_owned_task(TaskId::new(), owner, "closed owner".into(), "/work", false).await.is_err());
+        drop(store);
+        let reopened = Store::open(&path).await.unwrap();
+        assert_eq!(reopened.task_owner(root).await.unwrap(), None);
+        assert_eq!(reopened.task_owner(child).await.unwrap(), Some(owner));
+        assert_eq!(reopened.task_owner(grandchild).await.unwrap(), Some(grand_owner));
+        assert_eq!(reopened.list_tasks().await.unwrap().len(), 4);
+        for t in [grandchild, child, root] {
+            reopened.set_task_status(t, TaskStatus::Succeeded).await.unwrap();
+            reopened.delete_task(t).await.unwrap();
+        }
+        assert_eq!(reopened.list_tasks().await.unwrap().len(), 1);
     }
 }

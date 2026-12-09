@@ -36,6 +36,14 @@ pub enum TaskStatus {
     Aborted,
 }
 
+/// The role that created an independent execution context. User-created tasks
+/// have no owner; a child task's own root assistant still has no role parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TaskOwner {
+    pub task_id: TaskId,
+    pub agent_id: super::AgentId,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct TaskState {
     pub id: TaskId,
