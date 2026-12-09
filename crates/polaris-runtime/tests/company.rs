@@ -1533,73 +1533,315 @@ async fn recording_nonblocking_todo_keeps_running_and_does_not_waive_checks() {
 
 #[tokio::test]
 async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker_finishes() {
+    const RELEASE: &str = "release-42";
+    const STATUS: &str = "status=verified";
+    const EXPECTED: &str = "release-42; status=verified";
+    const ROOT_PREFIX: &str = "Use corrected release: ";
+    const LEAF_PREFIX: &str = "Write exactly to leaf.txt: ";
+
+    fn read(file: &str, intent: &str) -> Value {
+        json!({"step":"read", "file":file, "intent":intent})
+    }
+    fn transcript(task: TaskId) -> Value {
+        json!({"step":"conversation", "action":"read", "task_id":task,
+            "intent":"Read the correction handed off by my parent"})
+    }
+    fn report(action: &str) -> Value {
+        json!({"step":"report", "current_action":action, "completed":[],
+            "self_assessment":"Waiting for the delegated artifact before verifying it"})
+    }
+    fn handoff_from_receipt(request: &LlmRequest, prefix: &str) -> String {
+        request
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| {
+                let (_, observation) = message
+                    .content
+                    .split_once("\nobservation: ")
+                    .or_else(|| message.content.split_once("\nobservation (truncated): "))?;
+                let page: Value = serde_json::from_str(observation).ok()?;
+                page["messages"].as_array()?.iter().find_map(|item| {
+                    (item["kind"] == "handoff")
+                        .then(|| {
+                            item["content"]
+                                .as_str()?
+                                .strip_prefix(prefix)
+                                .map(str::to_owned)
+                        })
+                        .flatten()
+                })
+            })
+            .unwrap_or_else(|| {
+                panic!("missing parent correction in conversation tool receipt: {prefix}")
+            })
+    }
+
+    struct RefiningController(Arc<Script>);
+    #[async_trait]
+    impl LlmClient for RefiningController {
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            let mut answer = self.0.complete(request.clone()).await?;
+            let mut action: Value = serde_json::from_str(&answer.text).unwrap();
+            if let Some(handoff) = action.pointer_mut("/handoffs/0/content") {
+                let release = handoff_from_receipt(&request, ROOT_PREFIX);
+                *handoff = json!(format!("{LEAF_PREFIX}{release}; {STATUS}"));
+                answer.text = action.to_string();
+            }
+            Ok(answer)
+        }
+    }
+
+    // Reuse the blocked second inference. Once it resumes it requests the
+    // transcript, and the next decision derives the write from that receipt.
+    struct FollowingLeaf(RepairingWorker);
+    #[async_trait]
+    impl LlmClient for FollowingLeaf {
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            if self.0.script.calls.lock().unwrap().len() == 2 {
+                let content = handoff_from_receipt(&request, LEAF_PREFIX);
+                self.0
+                    .script
+                    .actions
+                    .lock()
+                    .unwrap()
+                    .push_front(edit("leaf.txt", &content));
+            }
+            self.0.complete(request).await
+        }
+    }
+
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
+    for (file, value) in [
+        ("policy.txt", "stale"),
+        ("format.txt", "stale"),
+        ("expected-leaf.txt", EXPECTED),
+    ] {
+        std::fs::write(work.path().join(file), value).unwrap();
+    }
+    let check = if cfg!(windows) {
+        "fc.exe /b leaf.txt expected-leaf.txt"
+    } else {
+        "cmp -s leaf.txt expected-leaf.txt"
+    };
+    let verify = |intent| json!({"step":"run", "command":check, "required":true, "intent":intent});
     let root = Script::new(vec![
-        delegate(vec![subtask("technical owner", "technical", "implement subsystem", SUCCESS_COMMAND)]),
+        delegate(vec![subtask(
+            "technical owner",
+            "technical",
+            "Integrate leaf.txt",
+            check,
+        )]),
+        read("leaf.txt", "Root reads the integrated artifact"),
+        verify("Root checks the integrated bytes"),
         done(),
     ]);
     let technical = Script::new(vec![
-        delegate(vec![subtask("blocked leaf", "executor", "write leaf.txt", &check_file("leaf.txt"))]),
+        delegate(vec![subtask(
+            "blocked leaf",
+            "executor",
+            "Produce leaf.txt from the corrected instruction",
+            check,
+        )]),
+        read("leaf.txt", "Technical owner reads the integrated artifact"),
+        verify("Technical owner checks the integrated bytes"),
         done(),
     ]);
-    let leaf = Arc::new(RepairingWorker {
-        script: Script::new(vec![edit("leaf.txt", "done"), done()]),
+    let leaf = Arc::new(FollowingLeaf(RepairingWorker {
+        script: Script::new(vec![report("Waiting for the corrected release"), done()]),
         entered: Notify::new(),
         resume: Notify::new(),
-    });
-    let (runner, store) = setup(&work, &db, root.clone(), leaf.clone(), technical.clone(), Arc::new(Quality)).await;
-    let task = runner.prepare("Implement subsystem and follow user instructions".into()).await.unwrap();
+    }));
+    let (runner, store) = setup(
+        &work,
+        &db,
+        root.clone(),
+        leaf.clone(),
+        Arc::new(RefiningController(technical.clone())),
+        Arc::new(Quality),
+    )
+    .await;
+    let task = runner
+        .prepare("Integrate the corrected release artifact and follow user instructions".into())
+        .await
+        .unwrap();
+    leaf.0
+        .script
+        .actions
+        .lock()
+        .unwrap()
+        .insert(1, transcript(task));
     let root_id = store.agents(task).await.unwrap()[0].id;
     let run = tokio::spawn(async move { runner.run_prepared(task).await });
-    tokio::time::timeout(Duration::from_secs(5), leaf.entered.notified()).await.unwrap();
+    let timeout = Duration::from_secs(5);
+    tokio::time::timeout(timeout, leaf.0.entered.notified())
+        .await
+        .expect("leaf must reach the gate");
     let nodes = store.agents(task).await.unwrap();
-    let technical_id = nodes.iter().find(|n| n.title == "technical owner").unwrap().id;
-    let leaf_id = nodes.iter().find(|n| n.title == "blocked leaf").unwrap().id;
-    assert_eq!(store.agent(task, root_id).await.unwrap().status, AgentStatus::Waiting);
-    assert_eq!(store.agent(task, technical_id).await.unwrap().status, AgentStatus::Waiting);
+    let technical_id = nodes
+        .iter()
+        .find(|node| node.parent_id == Some(root_id))
+        .unwrap()
+        .id;
+    let leaf_id = nodes
+        .iter()
+        .find(|node| node.parent_id == Some(technical_id))
+        .unwrap()
+        .id;
+    for id in [root_id, technical_id] {
+        assert_eq!(
+            store.agent(task, id).await.unwrap().status,
+            AgentStatus::Waiting
+        );
+    }
 
-    let todo_id = uuid::Uuid::new_v4();
-    let root_message_id = uuid::Uuid::new_v4();
-    {
-        let mut actions = root.actions.lock().unwrap();
-        actions.push_front(json!({"reply":"Recorded the todo and verified its returned record.","handoffs":[]}));
-        actions.push_front(json!({"step":"conversation","action":"record_todo","id":todo_id,
-            "title":"Verified waiting work","description":"Keep this follow-up","message_id":root_message_id,
-            "intent":"Persist the user's follow-up now"}));
-    }
-    {
-        let mut actions = technical.actions.lock().unwrap();
-        actions.push_front(json!({"reply":"Wrote and read the marker while the leaf was running.","handoffs":[]}));
-        actions.push_front(json!({"step":"read","file":"technical.txt","intent":"Read back the requested file"}));
-        actions.push_front(edit("technical.txt","verified before leaf completed"));
-    }
-    let root_message = store.send_user_message(task, root_message_id,
-        "Record a project todo now and check its returned record.".into(), vec![root_id], false, None).await.unwrap();
-    let technical_message = store.send_user_message(task, uuid::Uuid::new_v4(),
-        "Create and read back technical.txt now.".into(), vec![technical_id], false, None).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let messages = store.chat_messages(task).await.unwrap();
-            if [root_message.id, technical_message.id].iter().all(|id| messages.iter().any(|m|
-                m.kind == ChatKind::Reply && m.reply_to == Some(*id))) {
-                assert!(messages.iter().any(|m| m.sender == ChatSender::Role(technical_id)
-                    && m.kind == ChatKind::Tool && m.content.contains("verified before leaf completed")));
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    // Role handoffs are transcript guidance, not new addressed user requests.
+    // Trigger each waiting controller with a real user request; the second
+    // request deliberately does not repeat the correction it asks to refine.
+    let mut waiting_requests = Vec::new();
+    let mut handoff_seqs = Vec::new();
+    for (script, sender, recipient, file, observed, progress, guidance, request) in [
+        (&root, root_id, technical_id, "policy.txt", RELEASE, "Release policy verified; awaiting subsystem",
+            format!("{ROOT_PREFIX}{RELEASE}"),
+            "Update the existing policy.txt to release-42, read it back now, and tell the technical owner which release to use."),
+        (&technical, technical_id, leaf_id, "format.txt", STATUS, "Format verified; awaiting corrected leaf",
+            format!("{LEAF_PREFIX}{EXPECTED}"),
+            "Update existing format.txt to status=verified, read it back with the root handoff now, then tell the leaf the exact corrected file content."),
+    ] {
+        let read_intent = "Read the user-requested input while the leaf is blocked";
+        let write_intent = "Update existing input while the leaf is blocked";
+        let mut actions = vec![
+            json!({"step":"replace", "file":file, "old":"stale", "new":observed, "intent":write_intent}),
+            read(file, read_intent),
+        ];
+        if sender == technical_id {
+            actions.push(transcript(task));
         }
-    }).await.unwrap();
-    assert_eq!(store.project_todo(todo_id).await.unwrap().title, "Verified waiting work");
-    assert_eq!(store.agent(task, leaf_id).await.unwrap().status, AgentStatus::Running);
+        let scripted_content = if sender == root_id { guidance.as_str() } else { "derive from receipt" };
+        actions.extend([report(progress), json!({"reply":progress,
+            "handoffs":[{"recipients":[recipient], "content":scripted_content}]})]);
+        {
+            let mut queue = script.actions.lock().unwrap();
+            for action in actions.into_iter().rev() {
+                queue.push_front(action);
+            }
+        }
+        let user = store.send_user_message(task, uuid::Uuid::new_v4(), request.into(), vec![sender], false, None).await.unwrap();
+        let (messages, handoff_seq) = tokio::time::timeout(timeout, async {
+            loop {
+                let messages = store.chat_messages(task).await.unwrap();
+                if let Some(handoff) = messages.iter().find(|msg| msg.kind == ChatKind::Handoff
+                    && msg.sender == ChatSender::Role(sender) && msg.reply_to == Some(user.id)) {
+                    let seq = handoff.seq;
+                    assert_eq!(handoff.recipients, [recipient]);
+                    assert_eq!(handoff.content, guidance);
+                    break (messages, seq);
+                }
+                assert!(!run.is_finished(), "task ended without a handoff from {sender}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("no correction from {sender} while leaf was blocked"));
+        waiting_requests.push((user.id, sender));
+        handoff_seqs.push(handoff_seq);
+        let reply = messages.iter().find(|msg| msg.kind == ChatKind::Reply
+            && msg.sender == ChatSender::Role(sender) && msg.reply_to == Some(user.id)).unwrap();
+        assert!(messages.iter().any(|msg| msg.kind == ChatKind::Tool
+            && msg.sender == ChatSender::Role(sender) && user.seq < msg.seq && msg.seq < reply.seq
+            && msg.content == format!("读取 {file}\n{read_intent}\n\n{observed}")));
+        assert!(reply.seq < handoff_seq);
+        assert!(messages.iter().find(|msg| msg.id == user.id).unwrap().deliveries.iter()
+            .any(|delivery| delivery.role == sender && delivery.status == DeliveryStatus::Processing));
+        let events = store.events_after(task, EventSeq::ZERO).await.unwrap();
+        assert!(events.iter().any(|event| event.agent_id == Some(sender)
+            && matches!(&event.kind, EventKind::SelfReport { current_action, .. } if current_action == progress)));
+        assert!(events.iter().any(|event| event.agent_id == Some(sender)
+            && event.executor_intent.as_deref() == Some(write_intent)
+            && matches!(&event.kind, EventKind::ToolCall(call) if call.file.as_deref() == Some(file) && call.error.is_none())));
+        assert_eq!(store.agent(task, leaf_id).await.unwrap().status, AgentStatus::Running);
+    }
+    assert!(handoff_seqs[0] < handoff_seqs[1]);
+    assert_eq!(leaf.0.script.calls.lock().unwrap().len(), 1);
+    assert!(!work.path().join("leaf.txt").exists());
     assert!(!run.is_finished());
-    leaf.resume.notify_one();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap().status, TaskStatus::Succeeded);
-    assert_eq!(std::fs::read_to_string(work.path().join("technical.txt")).unwrap(), "verified before leaf completed");
-    assert_eq!(std::fs::read_to_string(work.path().join("leaf.txt")).unwrap(), "done");
-    for (script, id) in [(root,root_message.id),(technical,technical_message.id)] {
-        let calls=script.calls.lock().unwrap();
-        assert!(calls.iter().any(|r| r.messages.iter().any(|m| m.content.contains(&id.to_string()))));
+    let before_release = store.last_event_seq(task).await.unwrap();
+
+    leaf.0.resume.notify_one();
+    let result = tokio::time::timeout(timeout, run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.status, TaskStatus::Succeeded);
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("leaf.txt")).unwrap(),
+        EXPECTED
+    );
+
+    let events = store.events_after(task, before_release).await.unwrap();
+    let sequence = |id, description, predicate: &dyn Fn(&Event) -> bool| {
+        events
+            .iter()
+            .find(|event| event.agent_id == Some(id) && predicate(event))
+            .unwrap_or_else(|| panic!("missing {description} receipt for {id}"))
+            .seq
+    };
+    let succeeded = |id| {
+        sequence(
+            id,
+            "successful completion",
+            &|event| matches!(&event.kind, EventKind::AgentChanged { node } if node.status == AgentStatus::Succeeded),
+        )
+    };
+    let wrote = sequence(leaf_id, "corrected file edit", &|event| {
+        matches!(&event.kind,
+        EventKind::ToolCall(call) if call.tool == "edit" && call.file.as_deref() == Some("leaf.txt") && call.error.is_none())
+    });
+    let mut previous = succeeded(leaf_id);
+    assert!(wrote < previous);
+    let messages = store.chat_messages(task).await.unwrap();
+    for (request, sender) in waiting_requests {
+        assert!(messages
+            .iter()
+            .find(|msg| msg.id == request)
+            .unwrap()
+            .deliveries
+            .iter()
+            .any(
+                |delivery| delivery.role == sender && delivery.status == DeliveryStatus::Delivered
+            ));
+    }
+    for (id, read_intent, check_intent) in [
+        (
+            technical_id,
+            "Technical owner reads the integrated artifact",
+            "Technical owner checks the integrated bytes",
+        ),
+        (
+            root_id,
+            "Root reads the integrated artifact",
+            "Root checks the integrated bytes",
+        ),
+    ] {
+        let read = sequence(id, "artifact read", &|event| {
+            event.executor_intent.as_deref() == Some(read_intent)
+                && matches!(&event.kind, EventKind::ToolCall(call) if call.tool == "read"
+                && call.file.as_deref() == Some("leaf.txt") && call.error.is_none())
+        });
+        let checked = sequence(id, "exact content check", &|event| {
+            event.executor_intent.as_deref() == Some(check_intent)
+                && matches!(&event.kind, EventKind::ToolCall(call) if call.tool == "run"
+                && call.command.as_deref() == Some(check) && call.exit_code == Some(0) && call.error.is_none())
+        });
+        let completed = succeeded(id);
+        assert!(
+            previous < read && read < checked && checked < completed,
+            "expected child completion, parent read, exact check and parent completion in order"
+        );
+        assert!(messages.iter().any(|msg| msg.kind == ChatKind::Tool
+            && msg.sender == ChatSender::Role(id)
+            && msg.content == format!("读取 leaf.txt\n{read_intent}\n\n{EXPECTED}")));
+        previous = completed;
     }
 }
 
