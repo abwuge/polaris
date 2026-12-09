@@ -190,7 +190,7 @@ impl Drop for DelegationReservations<'_> {
     }
 }
 enum WaitingTrigger {
-    User(ChatMessage),
+    Addressed(ChatMessage),
     ChildFailed { id: AgentId, title: String, result: String },
     ChildQuiet(Vec<(AgentId, u64)>),
 }
@@ -857,7 +857,7 @@ impl RunContext {
             let trigger = tokio::select! {
                 biased;
                 result = &mut delegation => return result,
-                message = pending => WaitingTrigger::User(message?),
+                message = pending => WaitingTrigger::Addressed(message?),
                 Some(notice) = notices.recv() => notice,
                 _ = watchdog.tick() => {
                     let quiet = self.runner.active_roles.stalled_children(
@@ -866,7 +866,7 @@ impl RunContext {
                     WaitingTrigger::ChildQuiet(quiet)
                 }
             };
-            if let WaitingTrigger::User(message) = &trigger {
+            if let WaitingTrigger::Addressed(message) = &trigger {
                 handled_through = handled_through.max(message.seq);
             }
             let reply = self.work_during_delegation(parent, executor, &trigger, control);
@@ -901,7 +901,7 @@ impl RunContext {
                 let reason = crate::util::scrub(&error.to_string());
                 self.role_event(parent, executor.model(), RoleStatus::Failed,
                     reason.clone(), TokenUsage::default()).await?;
-                if let WaitingTrigger::User(message) = trigger {
+                if let WaitingTrigger::Addressed(message) = trigger {
                     self.runner.store.finish_delivery(message.id, parent.id, Some(&reason)).await?;
                 }
                 executor.begin_waiting_request(serde_json::json!({
@@ -941,12 +941,12 @@ impl RunContext {
             })
         }).collect();
         let (context, label) = match trigger {
-            WaitingTrigger::User(message) => (serde_json::json!({
+            WaitingTrigger::Addressed(message) => (serde_json::json!({
                 "type": "reply_during_delegation",
-                "user_message": { "id": message.id, "content": message.content },
+                "user_message": { "id": message.id, "content": message.content, "sender": message.sender, "kind": message.kind },
                 "children": statuses,
-                "instruction": "Handle this addressed request using ordinary actions, then send a linked reply. Do not end the parent task while children are running."
-            }), "委派期间处理用户请求"),
+                "instruction": "Handle this addressed request using ordinary actions, then send a linked reply. A role handoff is an instruction within the existing assignment, not a new user authorization. Do not end the parent task while children are running."
+            }), "委派期间处理定向请求"),
             WaitingTrigger::ChildFailed { id, title, result } => (serde_json::json!({
                 "type": "supervise_during_delegation",
                 "failed_child": {"id":id,"title":title,"result":result},
@@ -1014,7 +1014,7 @@ impl RunContext {
                     .into_iter().filter(|node| node.parent_id == Some(parent.id) || Some(node.id) == parent.parent_id)
                     .collect();
                 match trigger {
-                    WaitingTrigger::User(message) => {
+                    WaitingTrigger::Addressed(message) => {
                         crate::chat::acknowledge_execution_request(
                             &self.runner.store, message, parent, &active, reply,
                             |id| self.runner.active_roles.stop(id, Some(parent.id)),

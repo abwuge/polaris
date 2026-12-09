@@ -305,6 +305,22 @@ impl Store {
         .await
     }
 
+    /// An explicit role correction uses the same durable addressed-delivery
+    /// queue as a user request. Initial delegation notices remain transcript only.
+    async fn action_handoff(
+        &self, task: TaskId, role: AgentId, recipients: Vec<AgentId>, content: String,
+        reply_to: Option<Uuid>,
+    ) -> ChatMessage {
+        ChatMessage {
+            id: Uuid::new_v4(), seq: 0, task_id: task, timestamp: Utc::now(),
+            sender: ChatSender::Role(role), kind: ChatKind::Handoff,
+            content: self.redact(&content).await, reply_to,
+            deliveries: recipients.iter().copied().collect::<std::collections::HashSet<_>>()
+                .into_iter().map(|role| ChatDelivery { role, status: DeliveryStatus::Pending, error: None }).collect(),
+            recipients, quote: None, images: vec![], private: false, artifacts: vec![],
+        }
+    }
+
     pub async fn chat_messages(&self, task: TaskId) -> Result<Vec<ChatMessage>> {
         self.chat_since(task, 0, &[]).await
     }
@@ -534,7 +550,7 @@ impl Store {
             pending
                 .into_iter()
                 // Peer coordination enters through addressed guidance, not the user-request goal.
-                .filter(|message| !matches!(message.sender, ChatSender::Conversation { .. }))
+                .filter(|message| matches!(message.sender, ChatSender::User))
                 .map(|message| message.content)
                 .collect(),
             previous.into_iter().map(|message| message.content).collect(),
@@ -597,22 +613,8 @@ impl Store {
         }];
         if running {
             for handoff in reply.handoffs {
-                messages.push(ChatMessage {
-                    id: Uuid::new_v4(),
-                    seq: 0,
-                    task_id: task,
-                    timestamp: Utc::now(),
-                    sender: ChatSender::Role(role),
-                    recipients: handoff.recipients,
-                    kind: ChatKind::Handoff,
-                    content: self.redact(&handoff.content).await,
-                    reply_to: Some(original),
-                    quote: None,
-                    images: Vec::new(),
-                    private: false,
-                    artifacts: Vec::new(),
-                    deliveries: vec![],
-                });
+                messages.push(self.action_handoff(task, role, handoff.recipients,
+                    handoff.content, Some(original)).await);
             }
         }
         // A waiting reply is provisional, but a concrete blocker must not be
@@ -631,11 +633,14 @@ impl Store {
             return Ok(());
         }
         let mut ids = vec![original];
+        let mut wake = false;
         for message in messages {
-            ids.push(insert_message(&mut tx, message).await?.id);
+            wake |= !message.deliveries.is_empty();
+            ids.push(insert_message_with_deliveries(&mut tx, message).await?.id);
         }
         tx.commit().await?;
         self.publish_chat(task, ids);
+        if wake { let _ = self.chat_ready.send(task); }
         Ok(())
     }
 
@@ -1471,8 +1476,9 @@ pub(crate) async fn publish_supervision_reply(
     store.role_message(node.task_id, node.id, node.parent_id.into_iter().collect(),
         ChatKind::Reply, reply.reply, None).await?;
     for handoff in reply.handoffs {
-        store.role_message(node.task_id, node.id, handoff.recipients, ChatKind::Handoff,
-            handoff.content, None).await?;
+        let message = store.action_handoff(node.task_id, node.id, handoff.recipients,
+            handoff.content, None).await;
+        store.append_chat(message).await?;
     }
     Ok(())
 }

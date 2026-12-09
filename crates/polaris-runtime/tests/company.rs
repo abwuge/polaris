@@ -1696,61 +1696,57 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
         );
     }
 
-    // Role handoffs are transcript guidance, not new addressed user requests.
-    // Trigger each waiting controller with a real user request; the second
-    // request deliberately does not repeat the correction it asks to refine.
+    // One user request enters the root. The root's durable handoff must wake
+    // the waiting technical controller without another user message.
     let mut waiting_requests = Vec::new();
     let mut handoff_seqs = Vec::new();
-    for (script, sender, recipient, file, observed, progress, guidance, request) in [
+    let roles = [
         (&root, root_id, technical_id, "policy.txt", RELEASE, "Release policy verified; awaiting subsystem",
-            format!("{ROOT_PREFIX}{RELEASE}"),
-            "Update the existing policy.txt to release-42, read it back now, and tell the technical owner which release to use."),
+            format!("{ROOT_PREFIX}{RELEASE}")),
         (&technical, technical_id, leaf_id, "format.txt", STATUS, "Format verified; awaiting corrected leaf",
-            format!("{LEAF_PREFIX}{EXPECTED}"),
-            "Update existing format.txt to status=verified, read it back with the root handoff now, then tell the leaf the exact corrected file content."),
-    ] {
-        let read_intent = "Read the user-requested input while the leaf is blocked";
-        let write_intent = "Update existing input while the leaf is blocked";
+            format!("{LEAF_PREFIX}{EXPECTED}")),
+    ];
+    let read_intent = "Read the user-requested input while the leaf is blocked";
+    let write_intent = "Update existing input while the leaf is blocked";
+    for (script, sender, recipient, file, observed, progress, guidance) in &roles {
         let mut actions = vec![
             json!({"step":"replace", "file":file, "old":"stale", "new":observed, "intent":write_intent}),
             read(file, read_intent),
         ];
-        if sender == technical_id {
-            actions.push(transcript(task));
-        }
-        let scripted_content = if sender == root_id { guidance.as_str() } else { "derive from receipt" };
+        if *sender == technical_id { actions.push(transcript(task)); }
+        let scripted_content = if *sender == root_id { guidance.as_str() } else { "derive from receipt" };
         actions.extend([report(progress), json!({"reply":progress,
             "handoffs":[{"recipients":[recipient], "content":scripted_content}]})]);
-        {
-            let mut queue = script.actions.lock().unwrap();
-            for action in actions.into_iter().rev() {
-                queue.push_front(action);
-            }
-        }
-        let user = store.send_user_message(task, uuid::Uuid::new_v4(), request.into(), vec![sender], false, None).await.unwrap();
-        let (messages, handoff_seq) = tokio::time::timeout(timeout, async {
+        let mut queue = script.actions.lock().unwrap();
+        for action in actions.into_iter().rev() { queue.push_front(action); }
+    }
+    let mut request = store.send_user_message(task, uuid::Uuid::new_v4(),
+        "Update policy.txt to release-42 and read it back now. Hand off the correction to the technical owner, who must update and verify format.txt and direct the leaf.".into(),
+        vec![root_id], false, None).await.unwrap();
+    for (_, sender, recipient, file, observed, progress, guidance) in roles {
+        let (messages, handoff) = tokio::time::timeout(timeout, async {
             loop {
                 let messages = store.chat_messages(task).await.unwrap();
                 if let Some(handoff) = messages.iter().find(|msg| msg.kind == ChatKind::Handoff
-                    && msg.sender == ChatSender::Role(sender) && msg.reply_to == Some(user.id)) {
-                    let seq = handoff.seq;
+                    && msg.sender == ChatSender::Role(sender) && msg.reply_to == Some(request.id)).cloned() {
                     assert_eq!(handoff.recipients, [recipient]);
                     assert_eq!(handoff.content, guidance);
-                    break (messages, seq);
+                    assert!(handoff.deliveries.iter().any(|delivery| delivery.role == recipient));
+                    break (messages, handoff);
                 }
                 assert!(!run.is_finished(), "task ended without a handoff from {sender}");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.unwrap_or_else(|_| panic!("no correction from {sender} while leaf was blocked"));
-        waiting_requests.push((user.id, sender));
-        handoff_seqs.push(handoff_seq);
+        waiting_requests.push((request.id, sender));
+        handoff_seqs.push(handoff.seq);
         let reply = messages.iter().find(|msg| msg.kind == ChatKind::Reply
-            && msg.sender == ChatSender::Role(sender) && msg.reply_to == Some(user.id)).unwrap();
+            && msg.sender == ChatSender::Role(sender) && msg.reply_to == Some(request.id)).unwrap();
         assert!(messages.iter().any(|msg| msg.kind == ChatKind::Tool
-            && msg.sender == ChatSender::Role(sender) && user.seq < msg.seq && msg.seq < reply.seq
+            && msg.sender == ChatSender::Role(sender) && request.seq < msg.seq && msg.seq < reply.seq
             && msg.content == format!("读取 {file}\n{read_intent}\n\n{observed}")));
-        assert!(reply.seq < handoff_seq);
-        assert!(messages.iter().find(|msg| msg.id == user.id).unwrap().deliveries.iter()
+        assert!(reply.seq < handoff.seq);
+        assert!(messages.iter().find(|msg| msg.id == request.id).unwrap().deliveries.iter()
             .any(|delivery| delivery.role == sender && delivery.status == DeliveryStatus::Processing));
         let events = store.events_after(task, EventSeq::ZERO).await.unwrap();
         assert!(events.iter().any(|event| event.agent_id == Some(sender)
@@ -1759,7 +1755,10 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
             && event.executor_intent.as_deref() == Some(write_intent)
             && matches!(&event.kind, EventKind::ToolCall(call) if call.file.as_deref() == Some(file) && call.error.is_none())));
         assert_eq!(store.agent(task, leaf_id).await.unwrap().status, AgentStatus::Running);
+        request = handoff;
     }
+    assert_eq!(store.chat_messages(task).await.unwrap().iter()
+        .filter(|message| message.sender == ChatSender::User).count(), 1);
     assert!(handoff_seqs[0] < handoff_seqs[1]);
     assert_eq!(leaf.0.script.calls.lock().unwrap().len(), 1);
     assert!(!work.path().join("leaf.txt").exists());
