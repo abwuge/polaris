@@ -21,8 +21,6 @@
 
   let goal = $state("");
   const clipboard = new ClipboardImages();
-  let workspace = $state("");
-  let workspaceProfile = $state("");
   let useMemory = $state(true);
   let changingModel = $state(false);
   const reasoningStorageKey = "polaris.task-reasoning";
@@ -71,10 +69,7 @@
   }
   let busy = $state(false);
 
-  const resolvedWorkspace = $derived(
-    (workspaceProfile === session.connectionProfileId && workspace) ||
-      session.tasks[0]?.workspace || session.settings?.default_workspace || "",
-  );
+  const resolvedWorkspace = $derived(session.projectWorkspace);
 
   const canStart = $derived(
     session.ready && !session.updating && Boolean(goal.trim() || clipboard.images.length) && !clipboard.reading && Boolean(resolvedWorkspace) && !busy && !changingModel,
@@ -215,10 +210,7 @@
               <TaskModelMenu {session} bind:busy={changingModel} disabled={busy}
                 {getEffort} onEffortChange={chooseReasoning} />
             {/if}
-            <WorkspacePicker {session} current={resolvedWorkspace} onChoose={(path) => {
-              workspaceProfile = session.connectionProfileId;
-              workspace = path;
-            }} />
+            <WorkspacePicker {session} current={resolvedWorkspace} onChoose={(path) => session.chooseProjectWorkspace(path)} />
             {#if session.settings?.memory.enabled}
               <TaskMemoryToggle enabled={useMemory} disabled={busy} tooltipAlign="start"
                 ontoggle={(enabled) => { useMemory = enabled; }} />

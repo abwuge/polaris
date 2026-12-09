@@ -136,16 +136,11 @@
 
   const todosFocused = $derived(session.view === "todos");
 
-  const activeTodoWorkspace = $derived(
-    session.tasks.find((task) => task.id === session.selected)?.workspace ||
-      session.tasks[0]?.workspace ||
-      session.settings?.default_workspace ||
-      "",
-  );
+  const activeTodoWorkspace = $derived(session.projectWorkspace);
 
   $effect(() => {
     const ws = activeTodoWorkspace;
-    if (session.connected && ws) {
+    if (session.connected) {
       untrack(() => void session.refreshOpenTodos(ws));
     }
   });

@@ -27,15 +27,7 @@
     onOpen: (task: string, message: string | null) => void;
   } = $props();
 
-  let choice = $state<{ profile: string; path: string } | null>(null);
-  const workspace = $derived(
-    choice?.profile === session.connectionProfileId
-      ? choice.path
-      : session.tasks.find((task) => task.id === session.selected)?.workspace ||
-          session.tasks[0]?.workspace ||
-          session.settings?.default_workspace ||
-          "",
-  );
+  const workspace = $derived(session.projectWorkspace);
 
   let todos = $state<ProjectTodo[]>([]);
   let tab = $state<"open" | "closed">("open");
@@ -205,7 +197,7 @@
         current={workspace}
         onChoose={(path) => {
           reset();
-          choice = { profile: session.connectionProfileId, path };
+          session.chooseProjectWorkspace(path);
         }}
       />
       {#if workspace}

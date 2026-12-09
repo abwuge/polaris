@@ -63,6 +63,7 @@ export class Session {
   modelCatalogs = $state<Record<string, ModelCatalog>>({});
   settings = $state<AppSettings | null>(null);
   settingsError = $state("");
+  #workspaceChoice = $state<{ profile: string; path: string } | null>(null);
   tasks = $state<TaskRow[]>([]);
   selected = $state<string | null>(null);
   sourceMessage = $state<string | null>(null);
@@ -104,6 +105,17 @@ export class Session {
   #reconnectAttempts = 0;
   #resuming = false;
   #unconfirmedWork = new Set<UnconfirmedWork>();
+  // Project selection is a user preference, not a side effect of a task
+  // arriving, completing, or being opened. Child/test workspaces stay local
+  // to their tasks.
+  get projectWorkspace(): string {
+    return this.#workspaceChoice?.profile === this.connectionProfileId
+      ? this.#workspaceChoice.path
+      : this.settings?.default_workspace || "";
+  }
+  chooseProjectWorkspace(path: string): void {
+    if (path.trim()) this.#workspaceChoice = { profile: this.connectionProfileId, path: path.trim() };
+  }
   get connected(): boolean {
     return this.connection === "connected";
   }
@@ -417,10 +429,14 @@ export class Session {
     }
   }
   async refreshOpenTodos(workspace: string): Promise<void> {
-    if (!this.client || !workspace) return;
+    if (!this.client || !workspace) {
+      this.openTodoCount = 0;
+      return;
+    }
+    const generation = this.#generation;
     try {
       const result = await this.request({ type: "list_project_todos", workspace });
-      if (result.type === "project_todos") {
+      if (generation === this.#generation && workspace === this.projectWorkspace && result.type === "project_todos") {
         this.openTodoCount = result.todos.filter((todo) => !todo.closed).length;
       }
     } catch {
@@ -498,6 +514,9 @@ export class Session {
         this.pendingLogin = event.pending_login;
         break;
       case "settings":
+        if (this.settings && this.settings.default_workspace !== event.settings.default_workspace) {
+          this.#workspaceChoice = null;
+        }
         this.settings = event.settings;
         this.settingsError = "";
         break;
