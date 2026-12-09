@@ -680,8 +680,7 @@ impl Store {
         original: Uuid,
         reply: ChatReply,
         running: bool,
-        final_delivery: bool,
-        independent_completion: bool,
+        settlement: ReplySettlement,
     ) -> Result<()> {
         let blocked_reason = reply.blocked_reason.clone();
         let mut messages = vec![ChatMessage {
@@ -715,7 +714,7 @@ impl Store {
         };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let claimed=sqlx::query("UPDATE chat_deliveries SET status=?,error=? WHERE message_id=? AND role=? AND status IN ('pending','processing')")
-            .bind(if blocker.is_some() { "interrupted" } else if final_delivery { "delivered" } else { "processing" })
+            .bind(if blocker.is_some() { "interrupted" } else if settlement != ReplySettlement::Deferred { "delivered" } else { "processing" })
             .bind(error)
             .bind(original.to_string()).bind(serde_json::to_string(&role)?).execute(&mut *tx).await?.rows_affected();
         if claimed == 0 {
@@ -730,7 +729,7 @@ impl Store {
             // The verified independent settlement and its linked reply are one
             // atomic fact. Record metadata (never private request/reply text)
             // in the existing durable context journal for independent QA.
-            if independent_completion && final_delivery && blocker.is_none() && saved.kind == ChatKind::Reply {
+            if settlement == ReplySettlement::Independent && blocker.is_none() && saved.kind == ChatKind::Reply {
                 Box::pin(Self::record_independent_completion(&mut tx, task, role, original, &saved)).await?;
             }
         }
@@ -1536,6 +1535,15 @@ impl ReplyInput {
     }
 }
 
+/// Delivery is either final, dependent on the assignment, or independently
+/// verified while the assignment continues. The latter has an atomic receipt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplySettlement {
+    Final,
+    Deferred,
+    Independent,
+}
+
 pub(crate) async fn finish_chat_response(
     store: &Store,
     message: &ChatMessage,
@@ -1545,7 +1553,7 @@ pub(crate) async fn finish_chat_response(
     result: crate::roles::RoleResult<ChatReply>,
     stop: impl FnMut(AgentId) -> bool,
 ) -> crate::roles::RoleResult<bool> {
-    finish_chat_response_inner(store, message, node, nodes, running, true, false, result, stop).await
+    finish_chat_response_inner(store, message, node, nodes, running, ReplySettlement::Final, result, stop).await
 }
 
 pub(crate) async fn acknowledge_execution_request(
@@ -1557,9 +1565,13 @@ pub(crate) async fn acknowledge_execution_request(
     independently_verified: bool,
     stop: impl FnMut(AgentId) -> bool,
 ) -> crate::roles::RoleResult<bool> {
-    let final_delivery = independently_verified && reply.complete
-        && reply.handoffs.is_empty() && reply.stop_children.is_empty();
-    finish_chat_response_inner(store, message, node, nodes, true, final_delivery, final_delivery,
+    let settlement = if independently_verified && reply.complete
+        && reply.handoffs.is_empty() && reply.stop_children.is_empty() {
+        ReplySettlement::Independent
+    } else {
+        ReplySettlement::Deferred
+    };
+    finish_chat_response_inner(store, message, node, nodes, true, settlement,
         Ok((reply, TokenUsage::default())), stop).await
 }
 
@@ -1570,8 +1582,7 @@ async fn finish_chat_response_inner(
     node: &AgentNode,
     nodes: &[AgentNode],
     running: bool,
-    final_delivery: bool,
-    independent_completion: bool,
+    settlement: ReplySettlement,
     result: crate::roles::RoleResult<ChatReply>,
     stop: impl FnMut(AgentId) -> bool,
 ) -> crate::roles::RoleResult<bool> {
@@ -1586,7 +1597,7 @@ async fn finish_chat_response_inner(
             } else {
                 reply.apply_stops(stop);
                 store
-                    .complete_chat_delivery(task, role, message.id, reply, running, final_delivery, independent_completion)
+                    .complete_chat_delivery(task, role, message.id, reply, running, settlement)
                     .await
                     .map_err(|e| e.to_string())
             }
@@ -1915,8 +1926,7 @@ mod tests {
                     blocked_reason: None,
                 },
                 false,
-                true,
-                false,
+                ReplySettlement::Final,
             )
             .await
             .unwrap();
