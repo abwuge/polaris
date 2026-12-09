@@ -997,7 +997,7 @@ impl RunContext {
                             }));
                             None
                         }
-                        [ExecutorStep::Blocked { reason }] => Some(crate::chat::ChatReply::text(reason.clone())),
+                        [ExecutorStep::Blocked { reason }] => Some(crate::chat::ChatReply::blocked(reason.clone())),
                         _ => {
                             let user_seq = self.request_revision(parent).await?;
                             self.execute_plan(parent, executor, plan, control, &conversations,

@@ -615,7 +615,9 @@ impl Store {
                 });
             }
         }
-        let blocker = if final_delivery { blocked_reason.as_deref() } else { None };
+        // A waiting reply is provisional, but a concrete blocker must not be
+        // converted to delivered when the unrelated delegated work completes.
+        let blocker = blocked_reason.as_deref();
         let error = match blocker {
             Some(reason) => Some(self.redact(reason).await),
             None => None,
@@ -1140,7 +1142,7 @@ pub(crate) struct ChatReply {
     handoffs: Vec<Handoff>,
     #[serde(default)]
     stop_children: Vec<AgentId>,
-    /// A historical/read-only chat cannot complete a request that needs tools.
+    /// This request cannot be completed in the current context.
     #[serde(default)]
     blocked_reason: Option<String>,
 }
@@ -1149,6 +1151,10 @@ impl ChatReply {
     pub(crate) fn text(reply: String) -> Self {
         Self { reply, handoffs: Vec::new(), stop_children: Vec::new(), blocked_reason: None }
     }
+    pub(crate) fn blocked(reason: String) -> Self {
+        Self { blocked_reason: Some(reason.clone()), ..Self::text(reason) }
+    }
+
     fn valid_for(&self, node: &AgentNode, nodes: &[AgentNode]) -> bool {
         !self.reply.trim().is_empty()
             && self.blocked_reason.as_ref().is_none_or(|reason| !reason.trim().is_empty())
@@ -1561,6 +1567,35 @@ async fn validate_user_quote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn waiting_action_blocker_survives_later_role_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.sqlite")).await.unwrap();
+        let task = store.queue_task("delegated work".into(), "/work", false).await.unwrap();
+        store.set_task_status(task, TaskStatus::Running).await.unwrap();
+        let root = store.agents(task).await.unwrap().remove(0);
+        let blocked = store.send_user_message(task, Uuid::new_v4(), "Save and verify the record".into(),
+            vec![root.id], false, None).await.unwrap();
+        let answered = store.send_user_message(task, Uuid::new_v4(), "What is the child doing?".into(),
+            vec![root.id], false, None).await.unwrap();
+        let reason = "The memory service refused the write";
+        acknowledge_execution_request(&store, &blocked, &root, &[], ChatReply::blocked(reason.into()), |_| false)
+            .await.unwrap();
+        acknowledge_execution_request(&store, &answered, &root, &[], ChatReply::text("The child is running".into()), |_| false)
+            .await.unwrap();
+        let before = store.chat_messages(task).await.unwrap();
+        assert_eq!(before.iter().find(|m| m.id == blocked.id).unwrap().deliveries[0].status, DeliveryStatus::Interrupted);
+        assert_eq!(before.iter().find(|m| m.id == answered.id).unwrap().deliveries[0].status, DeliveryStatus::Processing);
+
+        store.complete_role_deliveries(task, root.id, answered.seq).await.unwrap();
+        let after = store.chat_messages(task).await.unwrap();
+        let interrupted = &after.iter().find(|m| m.id == blocked.id).unwrap().deliveries[0];
+        assert_eq!(interrupted.status, DeliveryStatus::Interrupted);
+        assert_eq!(interrupted.error.as_deref(), Some(reason));
+        assert!(after.iter().any(|m| m.reply_to == Some(blocked.id) && m.content == reason));
+        assert_eq!(after.iter().find(|m| m.id == answered.id).unwrap().deliveries[0].status, DeliveryStatus::Delivered);
+    }
 
     #[tokio::test]
     async fn conversation_message_is_private_addressed_guidance_and_blocks_stale_completion() {
