@@ -130,6 +130,9 @@ pub struct ToolCall {
     pub lines_changed: Option<u32>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    /// Actual executed run's required-check flag; absent for other/old calls.
+    #[serde(default)]
+    pub required: Option<bool>,
 }
 
 #[cfg(test)]

@@ -225,7 +225,7 @@ impl StepEvent {
         Self {
             kind: EventKind::ToolCall(ToolCall {
                 tool: tool.into(), file: file.map(str::to_owned), command: command.map(str::to_owned),
-                lines_changed, exit_code, error,
+                lines_changed, exit_code, error, required: None,
             }),
             intent: Some(intent.to_owned()),
         }
@@ -1545,8 +1545,9 @@ impl Executor {
                 if *required {
                     self.last_check = Some(crate::verification::CheckResult::from_output(command, &output));
                 }
-                let line = StepEvent::tool("run", intent, None,
+                let mut line = StepEvent::tool("run", intent, None,
                     Some(command), None, Some(output.exit_code), err_summary(&output));
+                if let EventKind::ToolCall(call) = &mut line.kind { call.required = Some(*required); }
                 let room=self.tool_room();
                 let stderr_len=output.stderr.len().min(room/2).max(room.saturating_sub(output.stdout.len()).min(output.stderr.len()));
                 let stdout=truncate(&output.stdout,room.saturating_sub(stderr_len));

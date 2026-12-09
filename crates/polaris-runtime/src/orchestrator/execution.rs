@@ -580,6 +580,8 @@ impl RunContext {
                     } else { self.chat_start };
                     let mut tool_output = self.runner.store
                         .recent_tool_output(self.task, node.id, evidence_after).await?;
+                    tool_output.extend(self.runner.store.descendant_review_output(
+                        self.task, node.id, evidence_after).await?);
                     if !artifacts.is_empty() {
                         let validated: Vec<_> = artifacts.iter().map(|a| serde_json::json!({
                             "name":a.reference.name,"mime":a.reference.mime,"size_bytes":a.reference.size_bytes,"sha256":a.reference.sha256
@@ -635,6 +637,7 @@ impl RunContext {
                         if let Some(outcome) = control.review.outcome.clone() {
                             Some(outcome)
                         } else {
+                        let review_roles = self.runner.store.review_roles(self.task, node.id).await?;
                         let execution_events: Vec<_> = self
                             .runner
                             .store
@@ -642,7 +645,7 @@ impl RunContext {
                             .await?
                             .into_iter()
                             .filter(|e| {
-                                e.agent_id == Some(node.id)
+                                e.agent_id.is_some_and(|id| review_roles.contains(&id))
                                     && !matches!(
                                         e.kind,
                                         EventKind::RoleActivity { .. }

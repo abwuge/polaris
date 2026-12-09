@@ -389,6 +389,38 @@ impl Store {
         Ok(outputs)
     }
 
+    /// QA may inspect the subject and its command descendants, not unrelated
+    /// sibling roles or another conversation. Do not promote private messages.
+    pub(crate) async fn review_roles(&self, task: TaskId, subject: AgentId) -> Result<std::collections::HashSet<AgentId>> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "WITH RECURSIVE branch(id) AS (
+                 SELECT id FROM agent_nodes WHERE task_id=? AND id=?
+                 UNION
+                 SELECT a.id FROM agent_nodes a JOIN branch b ON json_extract(a.body,'$.parent_id')=b.id
+                 WHERE a.task_id=?
+             ) SELECT id FROM branch"
+        ).bind(task.to_string()).bind(subject.to_string()).bind(task.to_string())
+            .fetch_all(&self.pool).await?;
+        ids.into_iter().map(|id| Uuid::parse_str(&id).map(AgentId)
+            .map_err(|e| StoreError::Invalid(e.to_string()))).collect()
+    }
+
+    pub(crate) async fn descendant_review_output(
+        &self, task: TaskId, subject: AgentId, after: u64,
+    ) -> Result<Vec<String>> {
+        let roles = self.review_roles(task, subject).await?;
+        let mut output = Vec::new();
+        for message in self.chat_since(task, after, &[]).await? {
+            let ChatSender::Role(role) = message.sender else { continue };
+            if role == subject || !roles.contains(&role) || message.private || message.kind != ChatKind::Tool { continue; }
+            output.push(serde_json::json!({
+                "source_message_id": message.id, "seq": message.seq,
+                "task_id": task, "agent_id": role, "observation": message.content,
+            }).to_string());
+        }
+        Ok(output)
+    }
+
     pub async fn role_chat(&self, task: TaskId, role: AgentId) -> Result<Vec<ChatMessage>> {
         Ok(self
             .chat_messages(task)
@@ -1573,6 +1605,35 @@ async fn validate_user_quote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn review_observes_nested_receipts_but_not_sibling_or_private_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("review.sqlite")).await.unwrap();
+        let task = store.queue_task("nested review".into(), "/work", false).await.unwrap();
+        let root = store.agents(task).await.unwrap().remove(0);
+        let make = |parent: AgentId, title: &str| AgentNode {
+            id: AgentId::new(), task_id: task, parent_id: Some(parent),
+            role: AgentRole::Executor, model_binding: None, title: title.into(),
+            instruction: String::new(), verification: None, status: AgentStatus::Running,
+            result: String::new(),
+        };
+        let owner = make(root.id, "owner");
+        let leaf = make(owner.id, "leaf");
+        let other = make(root.id, "other");
+        for n in [&owner,&leaf,&other] { store.put_agent(n).await.unwrap(); }
+        store.role_message(task, leaf.id, vec![owner.id], ChatKind::Tool, "leaf check receipt".into(), None).await.unwrap();
+        store.role_message(task, other.id, vec![root.id], ChatKind::Tool, "unrelated sibling receipt".into(), None).await.unwrap();
+        store.send_user_message(task, Uuid::new_v4(), "not a tool receipt".into(), vec![leaf.id], false, None).await.unwrap();
+        let receipts = store.descendant_review_output(task, owner.id, 0).await.unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].contains("leaf check receipt"));
+        assert!(receipts[0].contains(&leaf.id.to_string()));
+        assert!(!receipts[0].contains("unrelated sibling receipt"));
+        assert_eq!(store.descendant_review_output(task, root.id, 0).await.unwrap().len(), 2);
+        assert_eq!(store.review_roles(task, owner.id).await.unwrap(),
+            [owner.id, leaf.id].into_iter().collect());
+    }
 
     #[tokio::test]
     async fn waiting_action_blocker_survives_later_role_delivery() {

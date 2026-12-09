@@ -1830,7 +1830,7 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
         let checked = sequence(id, "exact content check", &|event| {
             event.executor_intent.as_deref() == Some(check_intent)
                 && matches!(&event.kind, EventKind::ToolCall(call) if call.tool == "run"
-                && call.command.as_deref() == Some(check) && call.exit_code == Some(0) && call.error.is_none())
+                && call.command.as_deref() == Some(check) && call.exit_code == Some(0) && call.required == Some(true) && call.error.is_none())
         });
         let completed = succeeded(id);
         assert!(
@@ -2145,7 +2145,7 @@ async fn continuation_without_state_uses_only_visible_role_history_and_shell_eve
     }).await.unwrap();
     let shell = |command: &str, exit_code| EventKind::ToolCall(ToolCall {
         tool: "run".into(), command: Some(command.into()), file: None, lines_changed: None,
-        exit_code, error: None,
+        exit_code, error: None, required: None,
     });
     for (seq, agent, kind) in [
         (64, root, shell("detached-restart-fixture", Some(0))),
