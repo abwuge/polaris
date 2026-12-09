@@ -228,7 +228,8 @@ impl RunContext {
             node.status = AgentStatus::Running;
             self.save_node(&node).await?;
             let recovery_path = workspace.display().to_string();
-            let result = self.node_inner(&mut node, workspace, &role.stop).await;
+            // Keep the large role execution state off the worker stack.
+            let result = Box::pin(self.node_inner(&mut node, workspace, &role.stop)).await;
             let cancelled = {
                 let mut roles = role.roles.0.lock().unwrap();
                 roles.remove(&node.id);

@@ -456,6 +456,24 @@ impl Store {
              ORDER BY e.timestamp,e.task_id,e.seq"
         ).bind(task.to_string()).bind(subject.to_string()).fetch_all(&self.pool).await?;
         output.extend(events);
+        // Status and time-of-settlement evidence is as important as a tool
+        // receipt. Read the original atomic journal, not an executor claim.
+        let completions: Vec<String> = Box::pin(sqlx::query_scalar(
+            "WITH RECURSIVE branch(id) AS (
+                 SELECT id FROM agent_nodes WHERE task_id=?1 AND id=?2
+                 UNION SELECT a.id FROM agent_nodes a JOIN branch b ON json_extract(a.body,'$.parent_id')=b.id WHERE a.task_id=?1
+             ), owned(id) AS (
+                 SELECT task_id FROM task_owners WHERE owner_task_id=?1 AND owner_agent_id IN branch
+                 UNION SELECT o.task_id FROM task_owners o JOIN owned p ON o.owner_task_id=p.id
+             )
+             SELECT json_set(c.body,'$.journal_seq',c.seq) FROM context_events c
+             WHERE c.stream='chat_delivery' AND c.kind='independent_completion'
+               AND json_extract(c.body,'$.reply_seq')>?3
+               AND ((c.task_id=?1 AND c.agent_id IN branch) OR c.task_id IN owned)
+             ORDER BY c.seq"
+        ).bind(task.to_string()).bind(subject.to_string()).bind(after.min(i64::MAX as u64) as i64)
+            .fetch_all(&self.pool)).await?;
+        output.extend(completions);
         Ok(output)
     }
 
@@ -663,6 +681,7 @@ impl Store {
         reply: ChatReply,
         running: bool,
         final_delivery: bool,
+        independent_completion: bool,
     ) -> Result<()> {
         let blocked_reason = reply.blocked_reason.clone();
         let mut messages = vec![ChatMessage {
@@ -706,11 +725,52 @@ impl Store {
         let mut wake = false;
         for message in messages {
             wake |= !message.deliveries.is_empty();
-            ids.push(insert_message_with_deliveries(&mut tx, message).await?.id);
+            let saved = insert_message_with_deliveries(&mut tx, message).await?;
+            ids.push(saved.id);
+            // The verified independent settlement and its linked reply are one
+            // atomic fact. Record metadata (never private request/reply text)
+            // in the existing durable context journal for independent QA.
+            if independent_completion && final_delivery && blocker.is_none() && saved.kind == ChatKind::Reply {
+                Box::pin(Self::record_independent_completion(&mut tx, task, role, original, &saved)).await?;
+            }
         }
         tx.commit().await?;
         self.publish_chat(task, ids);
         if wake { let _ = self.chat_ready.send(task); }
+        Ok(())
+    }
+
+    async fn record_independent_completion(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, task: TaskId, role: AgentId,
+        original: Uuid, saved: &ChatMessage,
+    ) -> Result<()> {
+        // Derive the receipt from rows in the same transaction, at the
+        // instant the request is actually settled. No model-produced status.
+        let inserted = sqlx::query(
+            "INSERT INTO context_events(task_id,agent_id,stream,kind,body)
+             SELECT m.task_id,a.id,'chat_delivery','independent_completion',
+                json_object('type','independent_request_delivery',
+                    'task_id',m.task_id,'agent_id',a.id,
+                    'request_id',m.id,'request_seq',m.seq,
+                    'reply_id',?1,'reply_seq',?2,'committed_at',?3,
+                    'status','delivered','complete',json('true'),'verified',json('true'),
+                    'owner_status',json_extract(a.body,'$.status'),
+                    'active_owned_tasks',json((SELECT json_group_array(t.id)
+                        FROM task_owners o JOIN tasks t ON t.id=o.task_id
+                        WHERE o.owner_task_id=m.task_id AND o.owner_agent_id=a.id
+                          AND t.status IN ('pending','running'))),
+                    'active_child_agents',json((SELECT json_group_array(child.id)
+                        FROM agent_nodes child WHERE child.task_id=m.task_id
+                          AND json_extract(child.body,'$.parent_id')=a.id
+                          AND json_extract(child.body,'$.status') IN ('pending','running','waiting'))))
+             FROM chat_messages m JOIN agent_nodes a ON a.task_id=m.task_id
+             WHERE m.id=?4 AND m.task_id=?5 AND a.id=?6"
+        ).bind(saved.id.to_string()).bind(saved.seq as i64).bind(Utc::now().to_rfc3339())
+            .bind(original.to_string()).bind(task.to_string()).bind(role.to_string())
+            .execute(&mut **tx).await?;
+        if inserted.rows_affected() != 1 {
+            return Err(StoreError::Invalid("独立请求结算来源不存在".into()));
+        }
         Ok(())
     }
 
@@ -1485,7 +1545,7 @@ pub(crate) async fn finish_chat_response(
     result: crate::roles::RoleResult<ChatReply>,
     stop: impl FnMut(AgentId) -> bool,
 ) -> crate::roles::RoleResult<bool> {
-    finish_chat_response_inner(store, message, node, nodes, running, true, result, stop).await
+    finish_chat_response_inner(store, message, node, nodes, running, true, false, result, stop).await
 }
 
 pub(crate) async fn acknowledge_execution_request(
@@ -1499,7 +1559,7 @@ pub(crate) async fn acknowledge_execution_request(
 ) -> crate::roles::RoleResult<bool> {
     let final_delivery = independently_verified && reply.complete
         && reply.handoffs.is_empty() && reply.stop_children.is_empty();
-    finish_chat_response_inner(store, message, node, nodes, true, final_delivery,
+    finish_chat_response_inner(store, message, node, nodes, true, final_delivery, final_delivery,
         Ok((reply, TokenUsage::default())), stop).await
 }
 
@@ -1511,6 +1571,7 @@ async fn finish_chat_response_inner(
     nodes: &[AgentNode],
     running: bool,
     final_delivery: bool,
+    independent_completion: bool,
     result: crate::roles::RoleResult<ChatReply>,
     stop: impl FnMut(AgentId) -> bool,
 ) -> crate::roles::RoleResult<bool> {
@@ -1525,7 +1586,7 @@ async fn finish_chat_response_inner(
             } else {
                 reply.apply_stops(stop);
                 store
-                    .complete_chat_delivery(task, role, message.id, reply, running, final_delivery)
+                    .complete_chat_delivery(task, role, message.id, reply, running, final_delivery, independent_completion)
                     .await
                     .map_err(|e| e.to_string())
             }
@@ -1855,6 +1916,7 @@ mod tests {
                 },
                 false,
                 true,
+                false,
             )
             .await
             .unwrap();
