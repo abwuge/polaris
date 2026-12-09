@@ -47,7 +47,7 @@ test('paused work retains interrupted messages, lifetime metering and same-task 
   await expect(page.getByText('已中断，继续时恢复', { exact:false })).toBeVisible();
   await page.getByRole('button', { name:'运行详情' }).click();
   await expect(page.getByText('120 累计 tokens')).toBeVisible();
-  await expect(page.getByText('10 本轮 tokens')).toBeVisible();
+  await expect(page.getByText('10 tokens', {exact:true})).toBeVisible();
   await expect(page.getByText('缓存未知 10')).toBeVisible();
   await page.getByRole('button', { name:'继续任务' }).click();
   await expect.poll(() => sent.map(({ type }) => type)).toEqual(['resume_task']);
