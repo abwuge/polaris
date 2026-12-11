@@ -16,7 +16,7 @@
       <div class="setting-info">
         <strong>自动压缩执行历史</strong>
         <span class="field-hint">
-          GPT 模型调用远程压缩，其他模型生成摘要；目标、验收标准与最近步骤保持原文。
+          平时只追加执行历史，接近模型上下文上限才压缩。支持远程压缩的连接使用原生压缩；最近未处理的工具结果保持原文。
         </span>
       </div>
       <span class="switch-row">
@@ -53,7 +53,7 @@
         <OptionalNumber
           label="提前压缩的历史长度（UTF-8 字节）"
           bind:value={config.trigger_bytes}
-          placeholder="根据模型接口限制触发"
+          placeholder="根据模型窗口与实际 token 用量触发"
         />
       </div>
     </details>

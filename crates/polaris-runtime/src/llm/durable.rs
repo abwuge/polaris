@@ -118,6 +118,19 @@ impl Client {
 
 #[async_trait::async_trait]
 impl LlmClient for Client {
+    fn uses_remote_compaction(&self, model: &super::ModelId) -> bool {
+        self.inner.uses_remote_compaction(model)
+    }
+
+    async fn compact(&self, request: LlmRequest) -> Result<super::CompactResponse, LlmError> {
+        // The Responses compact endpoint does not expose an enforceable output
+        // token ceiling. Do not spend beyond a user-specified task allowance.
+        if self.allowance.is_some() || crate::acquisition::FRAME.try_with(|frame| frame.task_tokens_left.is_some()).unwrap_or(false) {
+            return Err(LlmError::Provider("当前任务设定了严格 token 额度，而远程压缩不支持事前限制输出 token；原上下文已保留。".into()));
+        }
+        self.inner.compact(request).await
+    }
+
     async fn complete(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
         let stream = request.prompt_cache_key.as_ref().map(|key| format!("model:{key}"));
         let mut state: Timeline = if let Some(stream) = &stream {

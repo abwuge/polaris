@@ -337,8 +337,9 @@ impl RunContext {
         let client = binding.client.execution_session().unwrap_or_else(|| binding.client.clone());
         let output_ceiling = self.output_ceiling(node, &binding.model).await;
         let context_client = binding.client.clone();
-        // Remote compact has no output ceiling. With a task allowance, generate
-        // an ordinary text summary through the same reservation mechanism.
+        // The budget wrapper must retain the provider's compaction capability.
+        // If a remote compact cannot honor a finite allowance, it fails explicitly
+        // instead of silently falling back to a different compression algorithm.
         let context_client = if self.allowance.is_some() {
             crate::llm::durable::scoped_with_budget(
                 context_client, self.runner.store.clone(), self.task, node.id, self.allowance.clone(), output_ceiling)
@@ -367,9 +368,6 @@ impl RunContext {
             executor.restore_state(saved);
             if !same_assignment {
                 executor.start_assignment();
-                if is_root && self.previous_status == Some(TaskStatus::Succeeded) {
-                    executor.retire_completed_observations().await.map_err(|error| RoleError::new(error.to_string()))?;
-                }
             }
             if let Some((_, context)) = followup {
                 executor.continue_from_state(context.clone());

@@ -75,7 +75,8 @@ pub struct RoleSettings {
 pub struct ContextSettings {
     pub enabled: bool,
     /// Optional proactive trigger measured in serialized history UTF-8 bytes.
-    /// None uses the provider's context-length rejection as the trigger.
+    /// None uses observed provider tokens near the advertised model limit,
+    /// or context-length rejection when no capacity is advertised.
     #[serde(deserialize_with = "required_option")]
     pub trigger_bytes: Option<u64>,
     pub keep_recent_steps: u32,

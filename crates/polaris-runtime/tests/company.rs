@@ -2639,17 +2639,17 @@ async fn finite_allowance_does_not_dispatch_unbounded_image_generation() {
 }
 
 #[tokio::test]
-async fn completed_turn_retires_large_tool_outputs_but_preserves_dialogue_and_activity() {
+async fn completed_turn_preserves_large_tool_outputs_and_appends_followup() {
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();
-    let body=format!("{}CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT{}","a".repeat(5500),"b".repeat(5500));
+    let body=format!("{}CENTER_MARKER_MUST_BE_IN_NEXT_PROMPT{}","a".repeat(5500),"b".repeat(5500));
     std::fs::write(work.path().join("large.txt"),&body).unwrap();
     let mut actions:Vec<_>=(0..7).map(|_| json!({"step":"read","file":"large.txt","intent":"inspect evidence"})).collect();
     actions.push(json!({"step":"reply","summary":"Accepted design: keep collapsible execution status."}));
     actions.push(json!({"step":"reply","summary":"I will keep the discussion focused."}));
     let root=Script::new(actions);
     let quality=Script::new(vec![]);
-    let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality).await;
+    let (runner,store)=setup_with_allowance(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality,None).await;
     let task=runner.prepare("Discuss the design using the evidence.".into()).await.unwrap();
     assert_eq!(runner.run_prepared(task).await.unwrap().status,TaskStatus::Succeeded);
     store.send_user_message(task,uuid::Uuid::new_v4(),"Explain just the interaction.".into(),vec![],false,None).await.unwrap();
@@ -2658,13 +2658,14 @@ async fn completed_turn_retires_large_tool_outputs_but_preserves_dialogue_and_ac
         let calls=root.calls.lock().unwrap();
         let prev=serde_json::to_string(&calls[calls.len()-2].messages).unwrap();
         let next=serde_json::to_string(&calls.last().unwrap().messages).unwrap();
-        assert!(prev.contains("CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT"));
-        assert!(!next.contains("CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT"));
+        assert!(prev.contains("CENTER_MARKER_MUST_BE_IN_NEXT_PROMPT"));
+        assert!(next.contains("CENTER_MARKER_MUST_BE_IN_NEXT_PROMPT"));
         assert!(next.contains("Accepted design: keep collapsible execution status."));
         assert!(next.contains("Explain just the interaction."));
-        assert!(next.len()<prev.len()/2);
+        assert!(next.len()>=prev.len());
+        assert!(calls.last().unwrap().response_input().starts_with(&calls[calls.len()-2].response_input()));
     }
-    assert!(store.chat_messages(task).await.unwrap().iter().any(|m| m.kind==ChatKind::Tool && m.content.contains("CENTER_MARKER_MUST_NOT_BE_IN_NEXT_PROMPT")));
+    assert!(store.chat_messages(task).await.unwrap().iter().any(|m| m.kind==ChatKind::Tool && m.content.contains("CENTER_MARKER_MUST_BE_IN_NEXT_PROMPT")));
 }
 
 #[tokio::test]

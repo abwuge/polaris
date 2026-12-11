@@ -343,6 +343,8 @@ pub(crate) struct ExecutorState {
     assignment_need:Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_decision_step: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_context: Option<crate::llm::capacity::ObservedContext>,
     can_delegate: bool,
     goal_text: String,
     dod: Vec<String>,
@@ -486,6 +488,7 @@ impl Executor {
     pub(crate) fn save_state(&self) -> ExecutorState {
         ExecutorState {
             last_decision_step:self.last_decision_step,
+            observed_context:self.observed_context.clone(),
             assignment_need:self.assignment_need.clone(),
             can_delegate: self.can_delegate,
             goal_text: self.goal_text.clone(),
@@ -511,13 +514,14 @@ impl Executor {
 
     pub(crate) fn restore_state(&mut self, state: ExecutorState) {
         let ExecutorState {
-            last_decision_step,assignment_need,can_delegate, goal_text, dod, workspace, baseline, task_title,
+            last_decision_step,observed_context,assignment_need,can_delegate, goal_text, dod, workspace, baseline, task_title,
             active_assignment, latest_intervention,
             history, file_observations, between_steps, project_peers,
             observations_delivered_through, pending_intervention, followup,
             title_requested, working_summary, archived_steps, compacted_items,
         } = state;
         self.last_decision_step=last_decision_step;
+        self.observed_context=observed_context;
         self.assignment_need=assignment_need;
         self.can_delegate = can_delegate;
         self.goal_text = goal_text;
@@ -549,49 +553,6 @@ impl Executor {
         }
         self.latest_intervention = None;
         self.pending_intervention = None;
-    }
-
-    pub(crate) async fn retire_completed_observations(&mut self) -> Result<()> {
-        let Some((store, task, agent)) = &self.durable else { return Ok(()) };
-        if !self.context.enabled { return Ok(()) }
-        let is_bulk = |entry: &HistoryEntry| matches!(entry.step,
-            ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Run { .. } | ExecutorStep::Conversation { .. });
-        let ids: Vec<_> = self.history.iter().filter(|entry| is_bulk(entry)).filter_map(|entry| entry.activity_id).collect();
-        if ids.is_empty() { return Ok(()) }
-        // A completed assignment can refer to its own receipts by stable identity.
-        // Resolve only their positions, without loading bodies or interpreting
-        // placeholder text. Same-task conversation.read enforces visibility again.
-        let positions: std::collections::HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
-            "SELECT id,seq FROM chat_messages WHERE task_id=? AND json_extract(body,'$.sender.role')=?
-             AND json_extract(body,'$.kind')='tool' AND id IN (SELECT value FROM json_each(?))",
-        )
-        .bind(task.to_string())
-        .bind(agent.to_string())
-        .bind(serde_json::json!(ids).to_string())
-        .fetch_all(&store.pool)
-        .await.map_err(crate::store::StoreError::from)?
-        .into_iter().collect();
-        let mut archive=Vec::new();
-        let mut replaced_bytes = 0usize;
-        for (index,entry) in self.history.iter_mut().enumerate(){
-            if !is_bulk(entry) { continue; }
-            let Some(id) = entry.activity_id else { continue };
-            let Some(seq) = positions.get(&id.to_string()) else { continue };
-            let locator=format!("[Completed turn; reopen receipt {id} with conversation.read task_id={task}, view=observation, include_activity=true, cursor.seq={seq}, cursor.offset=0.]");
-            if entry.observation == locator || (!entry.truncated && locator.len() >= entry.observation.len()) { continue; }
-            replaced_bytes += entry.observation.len();
-            archive.push(serde_json::json!({"step":self.archived_steps+index+1,"entry":entry.clone()}));
-            entry.observation=locator;
-            entry.recovery_hint=None;
-            entry.read_total=None;
-            entry.truncated=true;
-        }
-        if !archive.is_empty() {
-            store.context_transition(*task, *agent, "executor", "completed_turn_projection", &archive, &self.save_state()).await?;
-            tracing::info!(task_id=%task, agent_id=%agent, archived=archive.len(), prior_tool_bytes=replaced_bytes,
-                "retired completed-turn tool output");
-        }
-        Ok(())
     }
 
     pub(crate) fn continue_from_state(&mut self, instruction: String) {
@@ -745,11 +706,42 @@ impl Executor {
         text
     }
 
+    fn compaction_due(&self) -> bool {
+        if !self.context.enabled {
+            return false;
+        }
+        if self.context.trigger_bytes.is_some_and(|threshold| {
+            self.history_text(self.history.len()).len() as u64 >= threshold
+        }) {
+            return true;
+        }
+        let (Some(limits), Some(observed)) = (self.model_limits, self.observed_context.as_ref()) else {
+            return false;
+        };
+        if observed.model != self.model.0
+            || observed.system_hash != crate::util::hash(&self.system)
+            || observed.input_tokens == 0
+        {
+            return false;
+        }
+        // Use actual provider token usage, including the last output that
+        // will become part of the next replay. A small reserve avoids sending
+        // an overfull window to the compaction endpoint itself.
+        let used = u64::from(observed.input_tokens) + u64::from(observed.output_tokens);
+        let limit = limits.input.into_iter().chain(limits.context).min();
+        limit.is_some_and(|limit| used * 10 >= u64::from(limit) * 9)
+    }
+
     async fn compact_history(&mut self) -> Result<bool> {
-        let end = self
-            .history
-            .len()
-            .saturating_sub(self.context.keep_recent_steps as usize);
+        let length = self.history.len();
+        let preferred = length.saturating_sub(self.context.keep_recent_steps as usize);
+        // Preserve all operations from the most recent model decision, even
+        // when it dispatched a batch. A completed tool is not a consumed result.
+        let consumed = self.last_decision_step.map_or(preferred, |step| {
+            step.saturating_sub(self.archived_steps).min(length)
+        });
+        let end = preferred.min(consumed);
+        let end = if end == 0 && consumed > 0 { consumed } else { end };
         if end == 0 {
             return Ok(false);
         }
@@ -786,7 +778,8 @@ impl Executor {
                 if let Some(name) = name {
                     let call_id = format!("polaris_step_{}", self.archived_steps + i + 1);
                     input.push(serde_json::json!({"type":"function_call","call_id":call_id,"name":name,"arguments":step}));
-                    input.push(serde_json::json!({"type":"function_call_output","call_id":call_id,"output":h.observation}));
+                    let observation = self.history_message(i, h).content;
+                    input.push(serde_json::json!({"type":"function_call_output","call_id":call_id,"output":observation}));
                 } else {
                     input.push(serde_json::json!({"role":"assistant","content":step}));
                 }
@@ -852,6 +845,7 @@ impl Executor {
             if index == 0 { self.active_assignment = Some((after, content)); }
             else { self.latest_intervention = Some((after, content)); }
         }
+        self.observed_context = None;
         if let (Some((store, task, agent)), Some(archive)) = (&self.durable, archive) {
             store.context_transition(*task, *agent, "executor", "compaction", &archive, &self.save_state()).await?;
         }
@@ -900,13 +894,6 @@ impl Executor {
         waiting: bool,
     ) -> Result<(ModelDecision, Option<serde_json::Value>)> {
         let mut compacted_this_step = false;
-        if self.context.enabled
-            && self.context.trigger_bytes.is_some_and(|threshold| {
-                self.history_text(self.history.len()).len() as u64 >= threshold
-            })
-        {
-            compacted_this_step = self.compact_history().await?;
-        }
         if let Some(remaining)=self.task_tokens_left {
             let measured=self.observed_context.as_ref().map_or(0,|o|u64::from(o.input_tokens)+u64::from(o.output_tokens));
             let mut status=format!("Task-wide allowance remaining: {remaining} tokens, including further evidence, verification and user delivery.");
@@ -926,6 +913,9 @@ impl Executor {
         let reflection = reflection.filter(|checkpoint| checkpoint.follows(self.archived_steps));
         if let Some(checkpoint) = reflection {
             self.append_context(checkpoint.instruction());
+        }
+        if self.compaction_due() {
+            compacted_this_step = self.compact_history().await?;
         }
         let mut format_repairs = 0;
         let (step, changes) = loop {
@@ -963,24 +953,17 @@ impl Executor {
                         }
                         break response;
                     }
-                    Err(error @ LlmError::TaskBudget { remaining, input, output, embedding_tokens }) => {
+                    Err(error @ LlmError::TaskBudget { embedding_tokens, .. }) => {
                         self.pending_usage.embedding_tokens = self.pending_usage.embedding_tokens.saturating_add(embedding_tokens);
-                        if remaining == 0 { return Err(error.into()); }
-                        if !self.project_saved_tool_observation().await? {
-                            let shortfall = input.unwrap_or(remaining).saturating_add(u64::from(output)).saturating_sub(remaining);
-                            if !self.reduce_tool_observation(Some(usize::try_from(shortfall).unwrap_or(usize::MAX))).await? {
-                                return Err(error.into());
-                            }
-                        }
+                        // A spending ceiling is not permission to silently
+                        // replace already observed tool results.
+                        return Err(error.into());
                     }
                     Err(LlmError::ContextLength) if self.context.enabled => {
-                        if self.reduce_tool_observation(None).await? {
-                            continue;
-                        }
-                        if self.context_client.uses_remote_compaction(&self.model) && compacted_this_step {
-                            return Err(LlmError::ContextLength.into());
-                        }
-                        if !self.compact_history().await? {
+                        // Compact before changing the active history. In
+                        // particular, never trim the evidence to make GPT's
+                        // remote compaction succeed.
+                        if compacted_this_step || !self.compact_history().await? {
                             return Err(LlmError::ContextLength.into());
                         }
                         compacted_this_step = true;
@@ -1248,6 +1231,32 @@ impl Executor {
         ))
     }
 
+    fn history_message(&self, index: usize, entry: &HistoryEntry) -> Message {
+        let step = self.archived_steps + index + 1;
+        let observation = if entry.delegation_announced {
+            "子任务待执行"
+        } else {
+            &entry.observation
+        };
+        let hint=entry.recovery_hint.as_deref().unwrap_or_default();
+        let read_range=match (&entry.step,entry.read_total){
+            (ExecutorStep::Read{offset,..},Some(total)) if entry.truncated=>{
+                let end=offset.saturating_add(entry.observation.len());
+                format!(" [bytes {offset}..{end} of {total}; next_offset={}]",if end<total{end.to_string()}else{"end".into()})
+            }
+            _=>String::new(),
+        };
+        Message {
+            role: Role::User,
+            images: Vec::new(),
+            content: format!(
+                "step {step}: {}\n{}observation{}{read_range}{hint}: {observation}",
+                entry.action_json(), entry.activity_id.map(|id| format!("activity_id={id}\n")).unwrap_or_default(),
+                if entry.truncated { " (truncated)" } else { "" },
+            ),
+        }
+    }
+
     fn build_messages(&self) -> Vec<Message> {
         let mut s = String::new();
         s.push_str("## Goal\n");
@@ -1284,28 +1293,7 @@ impl Executor {
             while let Some((_, message)) = between.next_if(|(after, _)| *after < step) {
                 messages.push(message.clone());
             }
-            let observation = if entry.delegation_announced {
-                "子任务待执行"
-            } else {
-                &entry.observation
-            };
-            let hint=entry.recovery_hint.as_deref().unwrap_or_default();
-            let read_range=match (&entry.step,entry.read_total){
-                (ExecutorStep::Read{offset,..},Some(total)) if entry.truncated=>{
-                    let end=offset.saturating_add(entry.observation.len());
-                    format!(" [bytes {offset}..{end} of {total}; next_offset={}]",if end<total{end.to_string()}else{"end".into()})
-                }
-                _=>String::new(),
-            };
-            messages.push(Message {
-                role: Role::User,
-                images: Vec::new(),
-                content: format!(
-                    "step {step}: {}\n{}observation{}{read_range}{hint}: {observation}",
-                    entry.action_json(), entry.activity_id.map(|id| format!("activity_id={id}\n")).unwrap_or_default(),
-                    if entry.truncated { " (truncated)" } else { "" },
-                ),
-            });
+            messages.push(self.history_message(index, entry));
         }
         messages.extend(between.map(|(_, message)| message.clone()));
         messages
@@ -2022,36 +2010,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completed_receipt_cursor_resolves_only_the_authors_own_observations() {
-        use polaris_core::{AgentId, ChatKind};
-        let dir=tempfile::tempdir().unwrap();
-        let store=Arc::new(crate::Store::open(dir.path().join("store.db")).await.unwrap());
-        let task=store.queue_task("receipt verification".into(),dir.path().to_str().unwrap(),true).await.unwrap();
-        let actor=store.agents(task).await.unwrap()[0].id;
-        let peer=AgentId::new();
-        let good=store.role_message(task,actor,vec![actor],ChatKind::Tool,"owned source text".into(),None).await.unwrap();
-        let bad=store.role_message(task,peer,vec![peer],ChatKind::Tool,"never expose other role".into(),None).await.unwrap();
-        let script=Scripted::new(vec![]);
-        let mut ex=Executor::new(script,"fixture".into(),dir.path().into(),"goal".into(),vec![])
-            .with_agent(actor).with_durable_context(store.clone(),task,actor);
-        for id in [good.id,bad.id] {
-            ex.history.push(HistoryEntry{
-                step:ExecutorStep::Inspect{path:".".into(),pattern:None,offset:0,max_bytes:None,intent:"original".into()},
-                observation:format!("[Completed turn; public or directed receipt {id}. Read the original with its current permissions.]"),
-                activity_id:Some(id),evidence_id:None,read_total:None,recovery_hint:None,truncated:true,delegation_announced:false,
-            });
+    async fn assignment_completion_and_restore_keep_large_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Scripted::new(vec![]);
+        let ex = executor(client.clone(), dir.path());
+        let before = ex.request(ex.build_messages()).response_input();
+        let state = ex.save_state();
+        let mut restored = Executor::new(
+            client, "test".into(), dir.path().into(), String::new(), vec![],
+        );
+        restored.restore_state(state);
+        restored.start_assignment();
+        restored.continue_from_state("New user request".into());
+        let after = restored.request(restored.build_messages()).response_input();
+        assert!(after.starts_with(&before));
+        assert_eq!(restored.history.len(), 3);
+        for (i, entry) in restored.history.iter().enumerate() {
+            assert!(entry.observation.ends_with(&format!("末尾关键证据{i}")));
         }
-        ex.retire_completed_observations().await.unwrap();
-        assert!(ex.history[0].observation.contains(&format!("cursor.seq={},",good.seq)));
-        assert!(!ex.history[1].observation.contains("cursor.seq="));
-        assert!(!ex.history[1].observation.contains("never expose other role"));
-        let already_upgraded=ex.history[0].observation.clone();
-        ex.retire_completed_observations().await.unwrap();
-        assert_eq!(ex.history[0].observation,already_upgraded);
     }
 
     #[tokio::test]
-    async fn whole_packet_budget_reopens_old_receipt_and_keeps_current_evidence() {
+    async fn whole_packet_budget_rejects_without_rewriting_history() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(
             crate::Store::open(dir.path().join("budget.db"))
@@ -2131,23 +2111,6 @@ mod tests {
                 delegation_announced: false,
             });
         }
-        // A stale/misattached history ID from another role cannot supply a cursor,
-        // even when its text matches and it belongs to this task.
-        let other = polaris_core::AgentId::new();
-        let wrong = store
-            .role_message(
-                task,
-                other,
-                vec![other],
-                polaris_core::ChatKind::Tool,
-                old.clone(),
-                None,
-            )
-            .await
-            .unwrap();
-        let original = executor.history[0].activity_id.replace(wrong.id);
-        assert!(!executor.project_saved_tool_observation().await.unwrap());
-        executor.history[0].activity_id = original;
         executor.append_context("QA requires exact results before release".into());
         // Establish the full-packet measurement without a token ceiling;
         // the following resumed request exercises the explicit tight allowance.
@@ -2165,54 +2128,18 @@ mod tests {
         .with_durable_context(store.clone(), task, role);
         resumed.restore_state(persisted);
         resumed.task_tokens_left = Some(8_000);
-        resumed.decide_step(None).await.unwrap();
-        {
-            let wire = script.requests.lock().unwrap();
-            assert_eq!(wire.len(), 2);
-            assert!(wire[0].messages.iter().any(|m| m.content.contains(&old)));
-            let text = wire[1]
-                .messages
-                .iter()
-                .map(|m| m.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(!text.contains(&old));
-            for required in [
-                "original goal",
-                "acceptance A",
-                "acceptance B",
-                "complete acceptance output",
-                current,
-                "QA requires exact results before release",
-                "cursor.seq=",
-            ] {
-                assert!(text.contains(required));
-            }
-            assert!(resumed
-                .history
-                .last()
-                .unwrap()
-                .recovery_hint
-                .as_ref()
-                .unwrap()
-                .contains("cursor.offset=0"));
-        }
-        // With only protected evidence left, refuse before another provider call.
-        assert_eq!(resumed.take_usage().input_tokens, 2_000);
-        resumed.task_tokens_left = Some(1);
-        let result = resumed.decide_step(None).await;
+        let original_history = serde_json::to_value(&resumed.history).unwrap();
         assert!(matches!(
-            result,
-            Err(ExecutorError::Llm(LlmError::TaskBudget {
-                remaining: 1,
-                ..
-            }))
+            resumed.decide_step(None).await,
+            Err(ExecutorError::Llm(LlmError::TaskBudget { remaining: 8_000, .. }))
         ));
-        assert_eq!(script.requests.lock().unwrap().len(), 2);
+        assert_eq!(serde_json::to_value(&resumed.history).unwrap(), original_history);
+        assert_eq!(script.requests.lock().unwrap().len(), 1);
+        assert!(!resumed.take_context_changed());
     }
 
     #[tokio::test]
-    async fn actual_context_rejection_reopens_one_recent_tool_even_without_older_steps() {
+    async fn context_rejection_preserves_unconsumed_tool_when_no_prefix_can_be_compacted() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(crate::Store::open(dir.path().join("state.db")).await.unwrap());
         let task = store.queue_task("Check a large file".into(),dir.path().to_str().unwrap(),true).await.unwrap();
@@ -2223,13 +2150,13 @@ mod tests {
         let mut executor=Executor::new(script.clone(),ModelId::from("fixture"),dir.path().into(),"Check a large file".into(),vec![])
             .with_durable_context(store,task,role);
         executor.execute_step(ExecutorStep::Read{file:"capture.txt".into(),offset:0,max_bytes:None,intent:"inspect original".into()},None).await.unwrap();
-        executor.step().await.unwrap();
+        assert!(matches!(executor.step().await, Err(ExecutorError::Llm(LlmError::ContextLength))));
         let calls=script.requests.lock().unwrap();
+        assert_eq!(calls.len(), 1);
         assert!(calls[0].messages.last().unwrap().content.contains(&raw));
-        let replanned=&calls[1].messages.last().unwrap().content;
-        assert!(!replanned.contains(&raw));
-        assert!(replanned.contains("next_offset=18000") && replanned.contains("of 36000"));
-        assert!(calls[1].messages[0].content.contains("Check a large file"));
+        assert_eq!(executor.history.last().unwrap().observation, raw);
+        assert!(!executor.history.last().unwrap().truncated);
+        assert!(!executor.take_context_changed());
     }
 
     #[tokio::test]
@@ -2288,6 +2215,47 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("new guidance"));
+    }
+
+    #[tokio::test]
+    async fn gpt_compacts_at_measured_threshold_and_preserves_entire_unseen_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let remote = Arc::new(Remote {
+            requests: Mutex::new(vec![]),
+            compactions: Mutex::new(vec![]),
+            reject: false,
+        });
+        let business = Scripted::new(vec![response(r#"{"step":"done","summary":"continue"}"#, 11)]);
+        let mut ex = executor(business.clone(), temp.path())
+            .with_context(Default::default(), remote.clone());
+        ex.model = ModelId::from("gpt-test");
+        ex.model_limits = Some(polaris_core::ModelLimits { context: Some(100_000), ..Default::default() });
+        ex.last_decision_step = Some(1);
+        let observation = crate::llm::capacity::ObservedContext {
+            model: ex.model.0.clone(), system_hash: crate::util::hash(&ex.system),
+            input_tokens: 89_000, output_tokens: 999, ..Default::default()
+        };
+        ex.observed_context = Some(observation);
+        assert!(!ex.compaction_due());
+        ex.observed_context.as_mut().unwrap().output_tokens += 1;
+        assert!(ex.compaction_due());
+        let state = ex.save_state();
+        ex.observed_context = None;
+        ex.restore_state(state);
+        assert!(ex.compaction_due());
+        ex.step().await.unwrap();
+        assert_eq!(remote.compactions.lock().unwrap().len(), 1);
+        let compact = serde_json::to_string(&remote.compactions.lock().unwrap()[0].context_items).unwrap();
+        assert!(compact.contains("末尾关键证据0"));
+        assert!(!compact.contains("末尾关键证据1"));
+        assert!(!compact.contains("末尾关键证据2"));
+        let requests = business.requests.lock().unwrap();
+        let wire = serde_json::to_string(&requests[0].response_input()).unwrap();
+        assert!(wire.contains("opaque"));
+        assert!(wire.contains("末尾关键证据1"));
+        assert!(wire.contains("末尾关键证据2"));
+        assert_eq!(ex.archived_steps, 1);
+        assert!(!ex.compaction_due());
     }
 
     #[tokio::test]
