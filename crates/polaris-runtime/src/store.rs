@@ -841,7 +841,7 @@ impl Store {
         &self, task: TaskId, agent: AgentId, stream: &str,
         kind: &str, event: &E, state: &T,
     ) -> Result<()> {
-        self.commit_context_turn(task, agent, stream, kind, event, state, &Default::default()).await
+        self.commit_context_turn(task, agent, stream, (kind,event), state, &Default::default()).await
     }
 
     pub(crate) async fn context_event<E: serde::Serialize>(&self,task:TaskId,agent:AgentId,
@@ -854,7 +854,7 @@ impl Store {
 
     pub(crate) async fn commit_context_turn<T: serde::Serialize, E: serde::Serialize>(
         &self, task: TaskId, agent: AgentId, stream: &str,
-        kind: &str, event: &E, state: &T, updates: &std::collections::BTreeMap<String, serde_json::Value>,
+        (kind,event): (&str, &E), state: &T, updates: &std::collections::BTreeMap<String, serde_json::Value>,
     ) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO context_events(task_id,agent_id,stream,kind,body) VALUES(?,?,?,?,?)")

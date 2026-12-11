@@ -98,7 +98,7 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
     }
     let calls = reviewer.0.lock().unwrap();
     assert_eq!(calls.len(), 4);
-    for pair in calls.chunks_exact(2) {
+    for pair in calls.as_chunks::<2>().0 {
         assert!(pair[1].2.response_input().starts_with(&pair[0].2.response_input()));
     }
     for (need, dir, req) in calls.iter() {

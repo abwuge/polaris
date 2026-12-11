@@ -337,8 +337,7 @@ pub(crate) async fn prepare(
     request: &LlmRequest,
     lookup: Option<&MemoryLookup>,
     room: crate::llm::capacity::Room,
-    cache: &DemandCache,
-    previous: &[AcquiredSource],
+    (cache, previous): (&DemandCache, &[AcquiredSource]),
 ) -> Result<Acquired> {
     let mut result = Acquired::default();
     let (state, workspace) = service.store.get_task(task).await?;

@@ -1118,7 +1118,7 @@ impl MemoryClient {
         let mut room = Room::for_request(&request, limits, app.memory.recall_max_chars, measured.as_ref());
         if let Some(cap) = history.optional_limit { room.bytes = room.bytes.min(cap); }
         if let Some(cap)=probe.max_optional { room.bytes=room.bytes.min(cap); }
-        let mut acquired = match crate::acquisition::prepare(&self.service, self.task_id, self.agent, &request, lookup.as_ref(),room,&self.demand_cache,&history.sources).await {
+        let mut acquired = match crate::acquisition::prepare(&self.service, self.task_id, self.agent, &request, lookup.as_ref(),room,(&self.demand_cache,&history.sources)).await {
             Ok(data) => data,
             Err(error) => { tracing::warn!(%error, "shared sources unavailable"); Default::default() }
         };
@@ -1215,7 +1215,7 @@ impl MemoryClient {
                 return Err(LlmError::TaskBudget { remaining, input, output, embedding_tokens: spent }.into());
             }
             Err(LlmError::ContextLength) if optional => {
-                return Err(AttemptError::TooLarge { optional:u32::try_from(new_optional).unwrap_or(u32::MAX),total,embedding_tokens });
+                return Err(AttemptError::TooLarge { optional:new_optional,total,embedding_tokens });
             }
             result => result?,
         };

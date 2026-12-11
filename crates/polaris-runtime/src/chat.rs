@@ -1559,10 +1559,10 @@ impl ReplyInput {
         let mut messages=Vec::new();
         if timeline.goal != goal.content { messages.push(goal.clone()); }
         for entry in included {
-            if !seen.contains_key(&entry.id) {
+            seen.entry(entry.id).or_insert_with(|| {
                 messages.push(entry.message.clone());
-                seen.insert(entry.id,entry.digest());
-            }
+                entry.digest()
+            });
         }
         // Role state is mutable; append a new observation of it instead of
         // overwriting any earlier snapshot.

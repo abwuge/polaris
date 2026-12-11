@@ -726,13 +726,12 @@ impl Executor {
             let instruction = format!("## Supervisor intervention (act on this NOW)\n{intervention}");
             self.append_context(instruction);
         }
-        let reflection = reflection;
         if let Some(checkpoint) = reflection {
             self.append_context(checkpoint.instruction());
         }
         let mut format_repairs = 0;
         let (step, changes) = loop {
-            let response = loop {
+            let response = {
                 let batch=self.freeze_input().await?;
                 self.persist_context().await?;
                 let mut frame=self.acquisition_frame();
@@ -769,7 +768,7 @@ impl Executor {
                                 if let Some(bytes)=crate::acquisition::file_digest(&f.digest) {self.observe_file(path,target,FileVersion::Present(bytes));}
                             }
                         }
-                        break response;
+                        response
                     }
                     Err(error @ LlmError::TaskBudget { embedding_tokens, .. }) => {
                         self.pending_usage.embedding_tokens = self.pending_usage.embedding_tokens.saturating_add(embedding_tokens);

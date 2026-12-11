@@ -350,8 +350,8 @@ impl Client {
         state.replay = response.replay.clone();
         state.receipt = Some(Receipt{id:turn.id,text:response.text.clone(),usage:response.usage});
         let updates = turn.updates.lock().unwrap().clone();
-        self.store.commit_context_turn(self.task,self.agent,&stream,"response",
-            &json!({"turn":turn.id,"text":response.text,"provider":actual,"usage":response.usage}), &state,&updates).await.map_err(storage)?;
+        self.store.commit_context_turn(self.task,self.agent,&stream,("response",
+            &json!({"turn":turn.id,"text":response.text,"provider":actual,"usage":response.usage})), &state,&updates).await.map_err(storage)?;
         Ok(response)
     }
 }
