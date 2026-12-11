@@ -26,12 +26,20 @@ impl RuntimePool {
         self.tasks.lock().await.get(&task_id).cloned()
     }
 
-    pub async fn remove(&self, task_id: TaskId) {
+    pub async fn clear_cancel(&self, task_id: TaskId) {
         self.tasks.lock().await.remove(&task_id);
+    }
+
+    pub async fn prune_chat_lock(&self, task_id: TaskId) {
         let mut chats = self.chats.lock().await;
         if chats.get(&task_id).is_some_and(|lock| Arc::strong_count(lock) == 1) {
             chats.remove(&task_id);
         }
+    }
+
+    pub async fn remove(&self, task_id: TaskId) {
+        self.clear_cancel(task_id).await;
+        self.prune_chat_lock(task_id).await;
     }
 
     pub async fn set_cancel(&self, task_id: TaskId, cancel: CancelHandle) {

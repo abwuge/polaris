@@ -100,12 +100,14 @@ impl Store {
     ) -> Result<ChatMessage> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let id = message.id.to_string();
-        let existing: Option<String> = sqlx::query_scalar("SELECT body FROM chat_messages WHERE id=?")
-            .bind(&id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if let Some(body) = existing {
-            let prior: ChatMessage = serde_json::from_str(&body)?;
+        let existing: Option<(i64, String)> =
+            sqlx::query_as("SELECT seq, body FROM chat_messages WHERE id=?")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some((seq, body)) = existing {
+            let mut prior: ChatMessage = serde_json::from_str(&body)?;
+            prior.seq = seq as u64;
             if prior.task_id != message.task_id
                 || prior.content != message.content
                 || prior.recipients != message.recipients
@@ -332,7 +334,7 @@ impl Store {
         pending: &[Uuid],
     ) -> Result<Vec<ChatMessage>> {
         let rows = sqlx::query(
-            "SELECT m.body,
+            "SELECT m.seq, m.body,
                 (SELECT json_group_array(json_object('role', json(d.role), 'status', d.status, 'error', d.error))
                  FROM chat_deliveries d WHERE d.message_id=m.id) AS deliveries
              FROM chat_messages m
@@ -347,6 +349,7 @@ impl Store {
         rows.into_iter()
             .map(|row| {
                 let mut message: ChatMessage = serde_json::from_str(row.get("body"))?;
+                message.seq = row.get::<i64, _>("seq") as u64;
                 message.deliveries = serde_json::from_str(row.get("deliveries"))?;
                 Ok(message)
             })
@@ -358,14 +361,19 @@ impl Store {
     pub(crate) async fn accepted_delivery_before(
         &self, task: TaskId, role: AgentId, through: u64,
     ) -> Result<Option<ChatMessage>> {
-        let body: Option<String> = sqlx::query_scalar(
-            "SELECT body FROM chat_messages WHERE task_id=? AND seq<=?
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT seq, body FROM chat_messages WHERE task_id=? AND seq<=?
              AND json_extract(body,'$.kind')='delivery' AND json_extract(body,'$.sender.role')=?
              AND coalesce(json_extract(body,'$.private'),0)=0 AND json_extract(body,'$.reply_to') IS NULL
              AND coalesce(json_array_length(body,'$.recipients'),0)=0 ORDER BY seq DESC LIMIT 1"
         ).bind(task.to_string()).bind(i64::try_from(through).unwrap_or(i64::MAX))
             .bind(role.to_string()).fetch_optional(&self.pool).await?;
-        body.map(|text|serde_json::from_str(&text).map_err(Into::into)).transpose()
+        row.map(|(seq, text)| {
+            let mut message: ChatMessage = serde_json::from_str(&text)?;
+            message.seq = seq as u64;
+            Ok(message)
+        })
+        .transpose()
     }
 
     pub(crate) async fn recent_tool_output(
@@ -408,31 +416,60 @@ impl Store {
     pub(crate) async fn descendant_review_output(
         &self, task: TaskId, subject: AgentId, after: u64,
     ) -> Result<Vec<String>> {
-        // Resolve the ownership branch first. Independent tasks created by a
+        // Resolve the ownership branch once. Independent tasks created by a
         // sibling are not evidence the current subject is entitled to inspect.
-        let rows: Vec<String> = sqlx::query_scalar(
+        let task_str = task.to_string();
+        let subject_str = subject.to_string();
+        let branch: Vec<String> = sqlx::query_scalar(
             "WITH RECURSIVE branch(id) AS (
                  SELECT id FROM agent_nodes WHERE task_id=?1 AND id=?2
                  UNION SELECT a.id FROM agent_nodes a JOIN branch b ON json_extract(a.body,'$.parent_id')=b.id
                  WHERE a.task_id=?1
-             ), owned(id) AS (
-                 SELECT task_id FROM task_owners WHERE owner_task_id=?1 AND owner_agent_id IN branch
+             )
+             SELECT id FROM branch",
+        )
+        .bind(&task_str)
+        .bind(&subject_str)
+        .fetch_all(&self.pool)
+        .await?;
+        let branch_json = serde_json::to_string(&branch)?;
+        let owned: Vec<String> = sqlx::query_scalar(
+            "WITH RECURSIVE owned(id) AS (
+                 SELECT task_id FROM task_owners WHERE owner_task_id=?1
+                   AND owner_agent_id IN (SELECT value FROM json_each(?2))
                  UNION SELECT o.task_id FROM task_owners o JOIN owned p ON o.owner_task_id=p.id
              )
-             SELECT m.body FROM chat_messages m
+             SELECT id FROM owned",
+        )
+        .bind(&task_str)
+        .bind(&branch_json)
+        .fetch_all(&self.pool)
+        .await?;
+        let owned_json = serde_json::to_string(&owned)?;
+        let after_i64 = after.min(i64::MAX as u64) as i64;
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT m.seq, m.body FROM chat_messages m
              WHERE m.seq>?3 AND json_extract(m.body,'$.kind')='tool'
                AND coalesce(json_extract(m.body,'$.private'),0)=0
                AND NOT EXISTS(SELECT 1 FROM chat_messages p WHERE p.id=json_extract(m.body,'$.reply_to')
                    AND coalesce(json_extract(p.body,'$.private'),0)=1)
-               AND ((m.task_id=?1 AND json_extract(m.body,'$.sender.role') IN branch
+               AND ((m.task_id=?1
+                     AND json_extract(m.body,'$.sender.role') IN (SELECT value FROM json_each(?4))
                      AND json_extract(m.body,'$.sender.role')!=?2)
-                    OR m.task_id IN owned)
-             ORDER BY m.seq"
-        ).bind(task.to_string()).bind(subject.to_string()).bind(after.min(i64::MAX as u64) as i64)
-            .fetch_all(&self.pool).await?;
+                    OR m.task_id IN (SELECT value FROM json_each(?5)))
+             ORDER BY m.seq",
+        )
+        .bind(&task_str)
+        .bind(&subject_str)
+        .bind(after_i64)
+        .bind(&branch_json)
+        .bind(&owned_json)
+        .fetch_all(&self.pool)
+        .await?;
         let mut output = Vec::new();
-        for body in rows {
-            let message: ChatMessage = serde_json::from_str(&body)?;
+        for (seq, body) in rows {
+            let mut message: ChatMessage = serde_json::from_str(&body)?;
+            message.seq = seq as u64;
             let ChatSender::Role(role) = message.sender else { continue };
             output.push(serde_json::json!({
                 "source_message_id": message.id, "seq": message.seq,
@@ -441,38 +478,36 @@ impl Store {
         }
         // Independent task event sequences are local to their task. Carry
         // the original task ID and sequence as evidence, not as parent events.
-        let events: Vec<String> = sqlx::query_scalar(
-            "WITH RECURSIVE branch(id) AS (
-                 SELECT id FROM agent_nodes WHERE task_id=?1 AND id=?2
-                 UNION SELECT a.id FROM agent_nodes a JOIN branch b ON json_extract(a.body,'$.parent_id')=b.id WHERE a.task_id=?1
-             ), owned(id) AS (
-                 SELECT task_id FROM task_owners WHERE owner_task_id=?1 AND owner_agent_id IN branch
-                 UNION SELECT o.task_id FROM task_owners o JOIN owned p ON o.owner_task_id=p.id
-             )
-             SELECT json_object('task_id',e.task_id,'event_seq',e.seq,'agent_id',a.agent_id,
-                 'timestamp',e.timestamp,'event',json(e.kind_json))
-             FROM events e JOIN event_agents a ON a.task_id=e.task_id AND a.seq=e.seq
-             WHERE e.task_id IN owned AND json_extract(e.kind_json,'$.type')='tool_call'
-             ORDER BY e.timestamp,e.task_id,e.seq"
-        ).bind(task.to_string()).bind(subject.to_string()).fetch_all(&self.pool).await?;
-        output.extend(events);
+        if !owned.is_empty() {
+            let events: Vec<String> = sqlx::query_scalar(
+                "SELECT json_object('task_id',e.task_id,'event_seq',e.seq,'agent_id',a.agent_id,
+                     'timestamp',e.timestamp,'event',json(e.kind_json))
+                 FROM events e JOIN event_agents a ON a.task_id=e.task_id AND a.seq=e.seq
+                 WHERE e.task_id IN (SELECT value FROM json_each(?1))
+                   AND json_extract(e.kind_json,'$.type')='tool_call'
+                 ORDER BY e.timestamp,e.task_id,e.seq",
+            )
+            .bind(&owned_json)
+            .fetch_all(&self.pool)
+            .await?;
+            output.extend(events);
+        }
         // Status and time-of-settlement evidence is as important as a tool
         // receipt. Read the original atomic journal, not an executor claim.
         let completions: Vec<String> = Box::pin(sqlx::query_scalar(
-            "WITH RECURSIVE branch(id) AS (
-                 SELECT id FROM agent_nodes WHERE task_id=?1 AND id=?2
-                 UNION SELECT a.id FROM agent_nodes a JOIN branch b ON json_extract(a.body,'$.parent_id')=b.id WHERE a.task_id=?1
-             ), owned(id) AS (
-                 SELECT task_id FROM task_owners WHERE owner_task_id=?1 AND owner_agent_id IN branch
-                 UNION SELECT o.task_id FROM task_owners o JOIN owned p ON o.owner_task_id=p.id
-             )
-             SELECT json_set(c.body,'$.journal_seq',c.seq) FROM context_events c
+            "SELECT json_set(c.body,'$.journal_seq',c.seq) FROM context_events c
              WHERE c.stream='chat_delivery' AND c.kind='independent_completion'
-               AND json_extract(c.body,'$.reply_seq')>?3
-               AND ((c.task_id=?1 AND c.agent_id IN branch) OR c.task_id IN owned)
-             ORDER BY c.seq"
-        ).bind(task.to_string()).bind(subject.to_string()).bind(after.min(i64::MAX as u64) as i64)
-            .fetch_all(&self.pool)).await?;
+               AND json_extract(c.body,'$.reply_seq')>?2
+               AND ((c.task_id=?1 AND c.agent_id IN (SELECT value FROM json_each(?3)))
+                    OR c.task_id IN (SELECT value FROM json_each(?4)))
+             ORDER BY c.seq",
+        )
+        .bind(&task_str)
+        .bind(after_i64)
+        .bind(&branch_json)
+        .bind(&owned_json)
+        .fetch_all(&self.pool))
+        .await?;
         output.extend(completions);
         Ok(output)
     }
@@ -492,8 +527,8 @@ impl Store {
         role: AgentId,
         request: &LlmRequest,
     ) -> Result<Option<ChatMessage>> {
-        let raw: Option<String> = sqlx::query_scalar(
-            "SELECT body FROM chat_messages WHERE task_id=? AND json_extract(body,'$.kind')='delivery'
+        let raw: Option<(i64, String)> = sqlx::query_as(
+            "SELECT seq, body FROM chat_messages WHERE task_id=? AND json_extract(body,'$.kind')='delivery'
              AND (json_extract(body,'$.sender.role')=? OR EXISTS(SELECT 1 FROM json_each(body,'$.recipients') WHERE value=?))
              ORDER BY seq DESC LIMIT 1",
         )
@@ -502,8 +537,9 @@ impl Store {
         .bind(role.to_string())
         .fetch_optional(&self.pool)
         .await?;
-        let Some(raw) = raw else { return Ok(None) };
-        let delivery: ChatMessage = serde_json::from_str(&raw)?;
+        let Some((seq, raw)) = raw else { return Ok(None) };
+        let mut delivery: ChatMessage = serde_json::from_str(&raw)?;
+        delivery.seq = seq as u64;
         if delivery.content.trim().is_empty() {
             return Ok(None);
         }
@@ -543,8 +579,8 @@ impl Store {
         role: AgentId,
         after: u64,
     ) -> Result<Option<ChatMessage>> {
-        let body: Option<String> = sqlx::query_scalar(
-            "SELECT m.body FROM chat_messages m JOIN chat_deliveries d ON d.message_id=m.id
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT m.seq, m.body FROM chat_messages m JOIN chat_deliveries d ON d.message_id=m.id
              WHERE m.task_id=? AND d.role=? AND d.status IN ('pending','processing') AND m.seq>?
              ORDER BY m.seq LIMIT 1",
         )
@@ -553,8 +589,12 @@ impl Store {
         .bind(after as i64)
         .fetch_optional(&self.pool)
         .await?;
-        body.map(|s| serde_json::from_str(&s).map_err(StoreError::from))
-            .transpose()
+        row.map(|(seq, s)| {
+            let mut message: ChatMessage = serde_json::from_str(&s)?;
+            message.seq = seq as u64;
+            Ok(message)
+        })
+        .transpose()
     }
 
     pub(crate) async fn retry_context(&self, task: TaskId, role: AgentId) -> Result<RecoveryContext> {
@@ -1084,11 +1124,6 @@ async fn insert_message(
         .await?
         .last_insert_rowid();
     message.seq = seq as u64;
-    sqlx::query("UPDATE chat_messages SET body=? WHERE id=?")
-        .bind(serde_json::to_string(&message)?)
-        .bind(message.id.to_string())
-        .execute(&mut **tx)
-        .await?;
     Ok(message)
 }
 

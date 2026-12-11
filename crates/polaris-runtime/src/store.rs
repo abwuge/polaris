@@ -28,7 +28,7 @@ pub enum InitialImages<'a> {
 }
 
 impl<'a> InitialImages<'a> {
-    fn digest(self, signature: &str) -> String {
+    pub fn digest(self, signature: &str) -> String {
         match self {
             Self::Pasted(images) if !images.is_empty() => {
                 let mut hash = Sha256::new();
@@ -109,6 +109,16 @@ impl TaskUpdate {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct TaskSummary {
+    pub id: TaskId,
+    pub owner: Option<TaskOwner>,
+    pub title: Option<String>,
+    pub goal_text: String,
+    pub status: TaskStatus,
+    pub workspace: String,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: Pool<Sqlite>,
@@ -116,6 +126,7 @@ pub struct Store {
     pub(crate) secret_cache: Arc<Mutex<SecretCache>>,
     pub(crate) chat_ready: broadcast::Sender<TaskId>,
     updates: broadcast::Sender<TaskUpdate>,
+    title_changed: broadcast::Sender<()>,
     memory_changed: broadcast::Sender<()>,
     memory_work: Arc<Notify>,
 }
@@ -146,6 +157,7 @@ impl Store {
             secret_cache: Arc::new(Mutex::new(SecretCache::default())),
             chat_ready: broadcast::channel(64).0,
             updates: broadcast::channel(1024).0,
+            title_changed: broadcast::channel(64).0,
             memory_changed: broadcast::channel(64).0,
             memory_work: Arc::new(Notify::new()),
         };
@@ -160,6 +172,10 @@ impl Store {
 
     pub fn subscribe_updates(&self) -> broadcast::Receiver<TaskUpdate> {
         self.updates.subscribe()
+    }
+
+    pub fn subscribe_title_changes(&self) -> broadcast::Receiver<()> {
+        self.title_changed.subscribe()
     }
 
     pub fn subscribe_memory_changed(&self) -> broadcast::Receiver<()> {
@@ -475,6 +491,10 @@ impl Store {
         Self::lookup_submission(&self.pool, id, &digest).await
     }
 
+    pub async fn submitted_task_digest(&self, id: TaskId, digest: &str) -> Result<Option<TaskId>> {
+        Self::lookup_submission(&self.pool, id, digest).await
+    }
+
     async fn lookup_submission<'e>(
         executor: impl sqlx::Executor<'e, Database = Sqlite>,
         id: TaskId,
@@ -511,11 +531,36 @@ impl Store {
         images: InitialImages<'_>,
         model_plan: Option<&crate::llm::models::ModelPlan>,
     ) -> Result<TaskId> {
-        validate_images(images.attachments()).map_err(|error| StoreError::Invalid(error.into()))?;
         let digest = images.digest(signature);
+        self.create_submitted_task_with_digest(
+            id,
+            &digest,
+            text,
+            workspace,
+            use_memory,
+            status,
+            images,
+            model_plan,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_submitted_task_with_digest(
+        &self,
+        id: TaskId,
+        digest: &str,
+        text: String,
+        workspace: &str,
+        use_memory: bool,
+        status: TaskStatus,
+        images: InitialImages<'_>,
+        model_plan: Option<&crate::llm::models::ModelPlan>,
+    ) -> Result<TaskId> {
+        validate_images(images.attachments()).map_err(|error| StoreError::Invalid(error.into()))?;
         let images = images.attachments();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(task_id) = Self::lookup_submission(&mut *tx, id, &digest).await? {
+        if let Some(task_id) = Self::lookup_submission(&mut *tx, id, digest).await? {
             tx.commit().await?;
             return Ok(task_id);
         }
@@ -733,6 +778,43 @@ impl Store {
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?)
+    }
+
+    pub async fn list_task_summaries(&self) -> Result<Vec<TaskSummary>> {
+        let rows = sqlx::query(
+            "SELECT t.id, t.status, t.workspace, g.text AS goal_text,
+                    o.owner_task_id, o.owner_agent_id, tt.title
+             FROM tasks t
+             LEFT JOIN goals g ON g.id = t.goal_id
+             LEFT JOIN task_owners o ON o.task_id = t.id
+             LEFT JOIN task_titles tt ON tt.task_id = t.id
+             ORDER BY t.created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let owner = match (
+                r.try_get::<Option<String>, _>("owner_task_id")?,
+                r.try_get::<Option<String>, _>("owner_agent_id")?,
+            ) {
+                (Some(task_id), Some(agent_id)) => Some(TaskOwner {
+                    task_id: TaskId(parse_uuid(&task_id)?),
+                    agent_id: AgentId(parse_uuid(&agent_id)?),
+                }),
+                _ => None,
+            };
+            let goal_text: Option<String> = r.try_get("goal_text")?;
+            out.push(TaskSummary {
+                id: TaskId(parse_uuid(r.get("id"))?),
+                owner,
+                title: r.try_get("title")?,
+                goal_text: goal_text.unwrap_or_else(|| "(unknown goal)".to_string()),
+                status: parse_task_status(r.get("status"))?,
+                workspace: r.get("workspace"),
+            });
+        }
+        Ok(out)
     }
 
     pub async fn list_tasks(&self) -> Result<Vec<(TaskState, String)>> {
@@ -974,6 +1056,7 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
+        let title_updated = matches!(&event.kind, EventKind::TaskTitleChanged { .. });
         if let EventKind::TaskTitleChanged { title } = &event.kind {
             sqlx::query("INSERT INTO task_titles(task_id,title) VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET title=excluded.title")
                 .bind(event.task_id.to_string())
@@ -983,6 +1066,9 @@ impl Store {
         }
         tx.commit().await?;
         let _ = self.updates.send(TaskUpdate::Event(event.clone()));
+        if title_updated {
+            let _ = self.title_changed.send(());
+        }
         Ok(())
     }
 
@@ -1007,11 +1093,14 @@ impl Store {
         task: TaskId,
         id: polaris_core::AgentId,
     ) -> Result<polaris_core::AgentNode> {
-        self.agents(task)
-            .await?
-            .into_iter()
-            .find(|n| n.id == id)
-            .ok_or_else(|| StoreError::NotFound(format!("agent {id}")))
+        let body: Option<String> =
+            sqlx::query_scalar("SELECT body FROM agent_nodes WHERE task_id=? AND id=?")
+                .bind(task.to_string())
+                .bind(id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        let body = body.ok_or_else(|| StoreError::NotFound(format!("agent {id}")))?;
+        serde_json::from_str(&body).map_err(StoreError::from)
     }
 
     pub async fn last_event_seq(&self, task_id: TaskId) -> Result<EventSeq> {
@@ -1159,16 +1248,36 @@ impl Store {
     }
 
     pub async fn subtree_recorded_usage(&self, task: TaskId, through: EventSeq) -> Result<polaris_core::RecordedUsage> {
-        let rows: Vec<String> = sqlx::query_scalar(
+        Ok(self.subtree_usage_and_seqs(task, through).await?.0)
+    }
+
+    pub async fn subtree_usage_and_seqs(
+        &self,
+        task: TaskId,
+        through: EventSeq,
+    ) -> Result<(polaris_core::RecordedUsage, std::collections::HashMap<TaskId, EventSeq>)> {
+        let rows: Vec<(String, i64, String)> = sqlx::query_as(
             "WITH RECURSIVE tree(id) AS (SELECT id FROM tasks WHERE id=? UNION ALL
              SELECT o.task_id FROM task_owners o JOIN tree ON o.owner_task_id=tree.id)
-             SELECT e.kind_json FROM tree JOIN events e ON e.task_id=tree.id
+             SELECT e.task_id, e.seq, e.kind_json FROM tree JOIN events e ON e.task_id=tree.id
              WHERE json_extract(e.kind_json,'$.type')='role_activity'
                AND (e.task_id!=? OR e.seq<=?)",
-        ).bind(task.to_string()).bind(task.to_string()).bind(through.0.min(i64::MAX as u64) as i64).fetch_all(&self.pool).await?;
+        )
+        .bind(task.to_string())
+        .bind(task.to_string())
+        .bind(through.0.min(i64::MAX as u64) as i64)
+        .fetch_all(&self.pool)
+        .await?;
         let mut usage = polaris_core::RecordedUsage::default();
-        for row in rows { usage.observe(&serde_json::from_str(&row)?); }
-        Ok(usage)
+        let mut seqs = std::collections::HashMap::new();
+        for (task_id, seq, row) in rows {
+            usage.observe(&serde_json::from_str(&row)?);
+            let tid = TaskId(parse_uuid(&task_id)?);
+            let seq = EventSeq(seq.max(0) as u64);
+            let entry = seqs.entry(tid).or_insert(EventSeq::ZERO);
+            *entry = (*entry).max(seq);
+        }
+        Ok((usage, seqs))
     }
 
     /// Used by the server for member chat after the execution round has

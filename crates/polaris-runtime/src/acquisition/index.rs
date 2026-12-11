@@ -39,13 +39,17 @@ pub(super) async fn public_message(
     task: TaskId,
     id: &str,
 ) -> Result<Option<ChatMessage>> {
-    let body:Option<String>=sqlx::query_scalar("SELECT m.body FROM chat_messages m JOIN tasks t ON t.id=m.task_id
+    let row: Option<(i64, String)> = sqlx::query_as("SELECT m.seq, m.body FROM chat_messages m JOIN tasks t ON t.id=m.task_id
         LEFT JOIN memory_tasks mt ON mt.task_id=t.id WHERE m.id=? AND t.workspace=(SELECT workspace FROM tasks WHERE id=?)
         AND coalesce(mt.enabled,1)=1 AND coalesce(json_extract(m.body,'$.private'),0)=0
         AND json_array_length(m.body,'$.recipients')=0 AND json_extract(m.body,'$.reply_to') IS NULL")
         .bind(id).bind(task.to_string()).fetch_optional(&store.pool).await?;
-    body.map(|s| serde_json::from_str(&s).map_err(Into::into))
-        .transpose()
+    row.map(|(seq, s)| {
+        let mut msg: ChatMessage = serde_json::from_str(&s)?;
+        msg.seq = seq as u64;
+        Ok(msg)
+    })
+    .transpose()
 }
 
 pub(super) async fn branch_prefix(
@@ -290,7 +294,7 @@ pub(crate) async fn index_history(store: &Store) -> Result<usize> {
     };
     let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
     let db = &mut *tx;
-    let rows=sqlx::query("SELECT m.body,m.id,m.task_id FROM chat_messages m JOIN tasks t ON t.id=m.task_id
+    let rows=sqlx::query("SELECT m.seq,m.body,m.id,m.task_id FROM chat_messages m JOIN tasks t ON t.id=m.task_id
         LEFT JOIN memory_tasks mt ON mt.task_id=t.id WHERE coalesce(mt.enabled,1)=1
         AND json_extract(m.body,'$.kind')='tool' AND json_array_length(m.body,'$.recipients')=0
         AND coalesce(json_extract(m.body,'$.private'),0)=0 AND json_extract(m.body,'$.reply_to') IS NULL
@@ -300,7 +304,8 @@ pub(crate) async fn index_history(store: &Store) -> Result<usize> {
     let mut witnesses = RunWitnesses::default();
     let mut count = 0;
     for row in rows {
-        let m: ChatMessage = serde_json::from_str(row.get::<&str, _>("body"))?;
+        let mut m: ChatMessage = serde_json::from_str(row.get::<&str, _>("body"))?;
+        m.seq = row.get::<i64, _>("seq") as u64;
         let polaris_core::ChatSender::Role(actor) = m.sender else {
             continue;
         };

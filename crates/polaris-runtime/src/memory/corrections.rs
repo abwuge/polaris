@@ -99,11 +99,12 @@ impl Store {
              AND json_type(body,'$.parent_id')='null')"
         ).bind(role.to_string()).bind(task.to_string()).fetch_one(&mut *tx).await?;
         if !is_root { return Ok(false); }
-        let raw: Option<String> = sqlx::query_scalar(
-            "SELECT body FROM chat_messages WHERE id=? AND task_id=?"
+        let raw: Option<(i64, String)> = sqlx::query_as(
+            "SELECT seq, body FROM chat_messages WHERE id=? AND task_id=?"
         ).bind(source.to_string()).bind(task.to_string()).fetch_optional(&mut *tx).await?;
-        let Some(raw) = raw else { return Ok(false); };
-        let message: ChatMessage = serde_json::from_str(&raw)?;
+        let Some((seq, raw)) = raw else { return Ok(false); };
+        let mut message: ChatMessage = serde_json::from_str(&raw)?;
+        message.seq = seq as u64;
         if message.id != source || message.task_id != task || message.private
             || message.sender != ChatSender::User || message.kind != ChatKind::Message
             || !message.recipients.contains(&role) {

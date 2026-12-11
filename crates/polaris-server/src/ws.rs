@@ -1,6 +1,6 @@
 //! WebSocket connection handler.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -177,7 +177,7 @@ pub async fn handle_text_connection(
                     ));
                     // Start pumping global broadcasts to this client.
                     let mut grx = state.global_tx.subscribe();
-                    let mut updates = state.store.subscribe_updates();
+                    let mut titles = state.store.subscribe_title_changes();
                     if *state.pool.maintenance.admission().await != Phase::Open {
                         let _ = out_tx.send((None, ServerEvent::UpdateStatus { updating: true }));
                     }
@@ -190,11 +190,9 @@ pub async fn handle_text_connection(
                                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => ServerEvent::TasksChanged,
                                     Err(_) => break,
                                 },
-                                result = updates.recv() => match result {
-                                    Ok(TaskUpdate::Event(event)) if matches!(event.kind, polaris_core::EventKind::TaskTitleChanged { .. }) => ServerEvent::TasksChanged,
-                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => ServerEvent::TasksChanged,
+                                result = titles.recv() => match result {
+                                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => ServerEvent::TasksChanged,
                                     Err(_) => break,
-                                    _ => continue,
                                 }
                             };
                             if out2.send((None, event)).is_err() { break; }
@@ -894,23 +892,19 @@ fn send_err(
 }
 
 async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
-    let raw = store.list_tasks().await?;
-    let mut rows = Vec::with_capacity(raw.len());
-    for (t, ws) in raw {
-        let goal_text = match store.get_goal(t.goal_id).await {
-            Ok(g) => g.text,
-            Err(_) => "(unknown goal)".to_string(),
-        };
-        rows.push(TaskRow {
-            id: t.id,
-            owner: store.task_owner(t.id).await?,
-            title: store.task_title(t.id).await?,
-            goal_text,
-            status: t.status,
-            workspace: ws,
-        });
-    }
-    Ok(rows)
+    Ok(store
+        .list_task_summaries()
+        .await?
+        .into_iter()
+        .map(|row| TaskRow {
+            id: row.id,
+            owner: row.owner,
+            title: row.title,
+            goal_text: row.goal_text,
+            status: row.status,
+            workspace: row.workspace,
+        })
+        .collect())
 }
 
 async fn build_provider_list(state: &AppState) -> anyhow::Result<Vec<ProviderListItem>> {
@@ -994,6 +988,22 @@ async fn build_snapshot(state: &AppState, task_id: TaskId) -> anyhow::Result<Ser
 #[error("server update cutover")]
 struct Cutover;
 
+async fn check_task_admission(
+    state: &AppState,
+    phase: &Phase,
+    request_id: TaskId,
+    digest: &str,
+) -> anyhow::Result<Option<TaskId>> {
+    if *phase == Phase::Closing {
+        return Err(Cutover.into());
+    }
+    if let Some(task) = state.store.submitted_task_digest(request_id, digest).await? {
+        return Ok(Some(task));
+    }
+    anyhow::ensure!(*phase == Phase::Open, "Polaris 正在更新，请在更新完成后启动任务");
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn start_task(
     state: &AppState,
@@ -1004,16 +1014,13 @@ async fn start_task(
     images: InitialImages<'_>,
     reasoning: Option<TaskReasoning>,
 ) -> anyhow::Result<TaskId> {
-    let admission = state.pool.maintenance.admission().await;
-    if *admission == Phase::Closing {
-        return Err(Cutover.into());
-    }
-    if let Some(task) = state.store.submitted_task_with_images(request_id, signature, images).await? {
+    let digest = images.digest(signature);
+    let mut admission = state.pool.maintenance.admission().await;
+    if let Some(task) = check_task_admission(state, &admission, request_id, &digest).await? {
         return Ok(task);
     }
-    anyhow::ensure!(*admission == Phase::Open, "Polaris 正在更新，请在更新完成后启动任务");
-    drop(admission);
     let selected = if let Some(reasoning) = reasoning {
+        drop(admission);
         let profile = state.models.profile(&reasoning.provider_id).await?;
         let available = state.models.model_options(&profile).await?;
         anyhow::ensure!(
@@ -1021,6 +1028,10 @@ async fn start_task(
                 && model.reasoning_efforts.as_ref().is_some_and(|levels| levels.contains(&reasoning.effort))),
             "当前模型不支持所选思考强度，请重新选择"
         );
+        admission = state.pool.maintenance.admission().await;
+        if let Some(task) = check_task_admission(state, &admission, request_id, &digest).await? {
+            return Ok(task);
+        }
         Some(ModelPlan {
             assistant: RoleSettings {
                 profile_id: profile.id,
@@ -1032,19 +1043,11 @@ async fn start_task(
     } else {
         None
     };
-    let admission = state.pool.maintenance.admission().await;
-    if *admission == Phase::Closing {
-        return Err(Cutover.into());
-    }
-    if let Some(task) = state.store.submitted_task_with_images(request_id, signature, images).await? {
-        return Ok(task);
-    }
-    anyhow::ensure!(*admission == Phase::Open, "Polaris 正在更新，请在更新完成后启动任务");
     let workspace = std::fs::canonicalize(workspace)?;
     let workspace_text = workspace.display().to_string();
     let (orchestrator, initial) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
-    let task_id = state.store.create_submitted_task(
-        request_id, signature, goal_text, &workspace_text, use_memory, TaskStatus::Running, images, Some(&initial),
+    let task_id = state.store.create_submitted_task_with_digest(
+        request_id, &digest, goal_text, &workspace_text, use_memory, TaskStatus::Running, images, Some(&initial),
     ).await?;
     state.pool.set_cancel(task_id, orchestrator.cancel_handle()).await;
     let activity = state.pool.maintenance.activity();
@@ -1053,9 +1056,12 @@ async fn start_task(
     let state = state.clone();
     tokio::spawn(async move {
         let _activity = activity;
-        let lock = state.pool.chat_lock(task_id).await;
-        let _guard = lock.lock().await;
-        run_task_round(&state, task_id, orchestrator, TaskRound::Prepared).await;
+        {
+            let lock = state.pool.chat_lock(task_id).await;
+            let _guard = lock.lock().await;
+            run_task_round(&state, task_id, orchestrator, TaskRound::Prepared).await;
+        }
+        state.pool.prune_chat_lock(task_id).await;
     });
 
     Ok(task_id)
@@ -1079,7 +1085,9 @@ pub async fn restore_queued_work(state: &AppState) -> anyhow::Result<()> {
 }
 
 async fn run_queued_task(state: &AppState, task: TaskId) {
-    if let Err(error) = execute_queued_task(state, task).await {
+    let result = execute_queued_task(state, task).await;
+    state.pool.prune_chat_lock(task).await;
+    if let Err(error) = result {
         let admission = state.pool.maintenance.admission().await;
         if *admission != Phase::Open {
             return;
@@ -1221,8 +1229,13 @@ async fn stream_task_updates(
     let (current, _) = store.get_task(task).await?;
     if !send(ServerEvent::TaskStatusChanged { task_id: task, status: current.status }) { return Ok(()); }
     let mut last_progress = None;
-    let mut subtree = store.task_subtree(task).await?;
-    let mut tree_usage = if subtree.len() == 1 { usage } else { store.subtree_recorded_usage(task, cursor).await? };
+    let mut subtree: HashSet<TaskId> = store.task_subtree(task).await?.into_iter().collect();
+    let mut non_descendants: HashSet<TaskId> = HashSet::new();
+    let (mut tree_usage, mut descendant_seqs) = if subtree.len() == 1 {
+        (usage, HashMap::new())
+    } else {
+        store.subtree_usage_and_seqs(task, cursor).await?
+    };
     loop {
         let (steps, tokens_used, wall_clock_secs, pct_used) = raw_progress;
         let progress = ProgressView { steps, tokens_used, wall_clock_secs, pct_used, recorded_usage: usage, subtree_usage: tree_usage };
@@ -1232,19 +1245,36 @@ async fn stream_task_updates(
         }
         let update = match rx.recv().await {
             Ok(update) if update.task_id() == task => update,
-            Ok(update) => {
+            Ok(TaskUpdate::Event(event))
+                if matches!(
+                    event.kind,
+                    polaris_core::EventKind::RoleActivity { input_tokens, output_tokens, .. }
+                        if input_tokens != 0 || output_tokens != 0
+                ) =>
+            {
                 // Only usage-bearing descendant events change the parent's
                 // cumulative projection; they are not parent chat messages.
-                if matches!(&update, TaskUpdate::Event(event) if matches!(event.kind,
-                    polaris_core::EventKind::RoleActivity { input_tokens, output_tokens, .. } if input_tokens != 0 || output_tokens != 0))
-                {
-                    if !subtree.contains(&update.task_id()) { subtree = store.task_subtree(task).await?; }
-                    if subtree.contains(&update.task_id()) {
-                        tree_usage = store.subtree_recorded_usage(task, cursor).await?;
+                let other = event.task_id;
+                if subtree.contains(&other) {
+                    let seen = descendant_seqs.entry(other).or_insert(EventSeq::ZERO);
+                    if event.seq > *seen {
+                        *seen = event.seq;
+                        tree_usage.observe(&event.kind);
+                    }
+                } else if !non_descendants.contains(&other) {
+                    subtree = store.task_subtree(task).await?.into_iter().collect();
+                    if subtree.contains(&other) {
+                        (tree_usage, descendant_seqs) = store.subtree_usage_and_seqs(task, cursor).await?;
+                    } else {
+                        if non_descendants.len() >= 512 {
+                            non_descendants.clear();
+                        }
+                        non_descendants.insert(other);
                     }
                 }
                 continue;
-            },
+            }
+            Ok(_) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                 // Re-subscribe before rebuilding from the durable source.
@@ -1253,8 +1283,13 @@ async fn stream_task_updates(
                 if let ServerEvent::TaskSnapshot { recent_events, progress, .. } = &snapshot {
                     cursor = recent_events.last().map_or(EventSeq::ZERO, |event| event.seq);
                     usage = progress.recorded_usage;
-                    tree_usage = progress.subtree_usage;
-                    subtree = store.task_subtree(task).await?;
+                    subtree = store.task_subtree(task).await?.into_iter().collect();
+                    non_descendants.clear();
+                    (tree_usage, descendant_seqs) = if subtree.len() == 1 {
+                        (usage, HashMap::new())
+                    } else {
+                        store.subtree_usage_and_seqs(task, cursor).await?
+                    };
                     raw_progress = (progress.steps, progress.tokens_used, progress.wall_clock_secs, progress.pct_used);
                 }
                 if !send(snapshot) { return Ok(()); }
@@ -1265,11 +1300,8 @@ async fn stream_task_updates(
         match update {
             TaskUpdate::Event(event) if event.seq > cursor => {
                 cursor = event.seq;
-                let prior = usage;
                 usage.observe(&event.kind);
-                if usage != prior {
-                    tree_usage = if subtree.len() == 1 { usage } else { store.subtree_recorded_usage(task, cursor).await? };
-                }
+                tree_usage.observe(&event.kind);
                 if !send(ServerEvent::TaskEvent { task_id: task, event }) { return Ok(()); }
             }
             TaskUpdate::Decision(decision) => {
@@ -1319,6 +1351,7 @@ async fn run_task_round(
             }
         }
     }
+    state.pool.clear_cancel(task).await;
     state.broadcast_global(ServerEvent::TasksChanged);
     if let Ok((row, _)) = state.store.get_task(task).await {
         state.store.publish_status(task, row.status);
@@ -1389,8 +1422,11 @@ async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, r
     let state = state.clone();
     tokio::spawn(async move {
         let _activity = activity;
-        let _chat = chat_guard;
-        run_task_round(&state, task, runner, round).await;
+        {
+            let _chat = chat_guard;
+            run_task_round(&state, task, runner, round).await;
+        }
+        state.pool.prune_chat_lock(task).await;
     });
     Ok(task)
 }
@@ -1472,7 +1508,10 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
                 }
             }
         }
-        }
+    }
+    drop(_guard);
+    drop(lock);
+    state.pool.prune_chat_lock(task_id).await;
 }
 
 async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<()> {

@@ -202,26 +202,31 @@ impl Models {
         Ok(models)
     }
 
-    pub async fn role(&self, role: &RoleSettings, primary: &ProviderProfile) -> Result<RoleClient> {
-        let provider = if role.profile_id.is_empty() {
-            primary.clone()
-        } else {
-            self.store
-                .get_provider(&role.profile_id)
-                .await?
-                .context("已选择的模型配置不存在")?
-        };
-        let model = if role.model_override.is_empty() {
+    async fn build_role(&self, provider: &ProviderProfile, model_override: &str) -> Result<RoleClient> {
+        let model = if model_override.is_empty() {
             &provider.default_model
         } else {
-            &role.model_override
+            model_override
         };
         anyhow::ensure!(!model.is_empty(), "请为 {} 选择模型", provider.name);
-        let client = self.provider(&provider.protocol)?.client(&provider).await?;
+        let client = self.provider(&provider.protocol)?.client(provider).await?;
         Ok(RoleClient {
             client,
-            model: ModelId::new(model.clone()),
+            model: ModelId::new(model),
         })
+    }
+
+    pub async fn role(&self, role: &RoleSettings, primary: &ProviderProfile) -> Result<RoleClient> {
+        if role.profile_id.is_empty() {
+            self.build_role(primary, &role.model_override).await
+        } else {
+            let provider = self
+                .store
+                .get_provider(&role.profile_id)
+                .await?
+                .context("已选择的模型配置不存在")?;
+            self.build_role(&provider, &role.model_override).await
+        }
     }
     pub async fn reflection(
         &self,
@@ -255,6 +260,6 @@ impl Models {
 
     pub async fn binding(&self, binding: &RoleSettings) -> Result<RoleClient> {
         let profile = self.profile(&binding.profile_id).await?;
-        self.role(binding, &profile).await
+        self.build_role(&profile, &binding.model_override).await
     }
 }
