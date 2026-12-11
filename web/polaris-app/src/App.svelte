@@ -100,7 +100,6 @@
     deleteError = "";
     const ok = await session.perform(async () => {
       await session.request({ type: "delete_task", task_id: id });
-      await session.request({ type: "list_tasks" });
     }, "对话已移除");
     deleteBusy = false;
     if (ok) deleteDialog.close();

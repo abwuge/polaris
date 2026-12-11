@@ -60,7 +60,6 @@
           key: key.trim(),
         });
       }
-      await session.request({ type: "list_providers" });
     }, "模型配置已保存");
     if (ok) {
       key = "";

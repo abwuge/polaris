@@ -210,14 +210,16 @@
     busy = true;
     error = "";
     try {
+      const taskId = session.selected!;
       await session.request({
         type: "send_message",
-        task_id: session.selected!,
+        task_id: taskId,
         message_id: message.id,
         content: message.content,
         recipients: message.recipients,
         broadcast: message.broadcast,
         confirmation: confirmed ? "YES" : null,
+        ...(mode === "dm" ? { private: true } : {}),
         ...(message.quote ? { quote: message.quote } : {}),
         ...(message.images?.length ? { images: message.images } : {}),
       });
@@ -228,7 +230,9 @@
       recipients = [];
       broadcast = false;
       follow = true;
-      void session.refreshTaskChat(session.selected!);
+      if (!session.messages.some((m) => m.id === message.id)) {
+        void session.refreshTaskChat(taskId);
+      }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
       failed = message;
@@ -264,12 +268,15 @@
         recipients: [recipient],
         broadcast: false,
         confirmation: null,
+        ...(mode === "dm" ? { private: true } : {}),
         ...(message.quote ? { quote: message.quote } : {}),
         ...(message.images?.length ? { images: message.images } : {}),
       });
       resendAttempts[key] = { id, sent: true };
       follow = true;
-      void session.refreshTaskChat(taskId);
+      if (!session.messages.some((m) => m.id === id)) {
+        void session.refreshTaskChat(taskId);
+      }
     } catch (e) {
       resendError = { key, message: e instanceof Error ? e.message : String(e) };
     } finally {

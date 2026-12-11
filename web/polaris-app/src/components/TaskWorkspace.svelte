@@ -134,15 +134,12 @@
         : "group",
   );
 
-  // Only non-root member direct chats send private: true.
-  // The root assistant primary conversation sends public mainline messages so
-  // group chat, project todos, and cross-conversation transcripts stay unified.
-  const chatSession = $derived(
-    chatMode === "dm" ? session.forMemberChat() : session,
-  );
-
   const groupMessages = $derived(
     publicGroupMessages(session.messages, deliveredMessage?.id),
+  );
+
+  const groupMessagesById = $derived(
+    new Map(groupMessages.map((message) => [message.id, message])),
   );
 
   const groupChannels = $derived([
@@ -166,7 +163,7 @@
         conversationKey(message) === activeChannel ||
         (message.reply_to &&
           conversationKey(
-            groupMessages.find((parent) => parent.id === message.reply_to) ?? message,
+            groupMessagesById.get(message.reply_to) ?? message,
           ) === activeChannel),
     );
   });
@@ -182,15 +179,20 @@
       return `全体群聊 · ${session.agents.length} 名成员`;
     }
     if (activeAgentNode) {
-      const latest = session.events
-        .filter((e) => e.agent_id === activeAgentNode.id)
-        .map((e) => e.kind)
-        .filter((k) => k.type === "role_activity")
-        .at(-1);
+      let latestModel = "";
+      let latestSummary = "";
+      for (let i = session.events.length - 1; i >= 0; i--) {
+        const event = session.events[i];
+        if (event.agent_id === activeAgentNode.id && event.kind.type === "role_activity") {
+          latestModel = event.kind.model;
+          latestSummary = event.kind.summary;
+          break;
+        }
+      }
       const parts: string[] = [];
       if (chatMode === "dm") parts.push("成员私聊");
-      if (latest?.type === "role_activity" && latest.model) parts.push(latest.model);
-      if (latest?.type === "role_activity" && latest.summary) parts.push(latest.summary);
+      if (latestModel) parts.push(latestModel);
+      if (latestSummary) parts.push(latestSummary);
       return parts.join(" · ");
     }
     return "";
@@ -409,7 +411,7 @@
       <div class="ws-chat-host">
         {#key activeChannel}
           <ChatThread
-            session={chatSession}
+            {session}
             mode={chatMode}
             role={activeAgentId}
             title={activeTitle}

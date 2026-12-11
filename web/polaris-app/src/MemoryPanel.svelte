@@ -158,20 +158,24 @@
 
   const pagedRecords = $derived(filteredRecords.slice(0, pageLimit));
 
-  const graphRecords = $derived.by(() => {
+  const rankedGraphRecords = $derived.by(() => {
     if (filteredRecords.length <= pageLimit) return filteredRecords;
-    const ranked = [...filteredRecords].sort((a, b) => {
-      if (a.id === selectedId) return -1;
-      if (b.id === selectedId) return 1;
-      const score = (r: MemoryRecord) =>
-        (recallCounts.get(r.id) ?? 0) * 4 +
-        r.related_ids.length * 2 +
-        (r.status === "conflict" ? 10 : 0) +
-        (r.locked ? 3 : 0) +
-        r.confidence;
-      return score(b) - score(a);
-    });
-    return ranked.slice(0, pageLimit);
+    const score = (r: MemoryRecord) =>
+      (recallCounts.get(r.id) ?? 0) * 4 +
+      r.related_ids.length * 2 +
+      (r.status === "conflict" ? 10 : 0) +
+      (r.locked ? 3 : 0) +
+      r.confidence;
+    return [...filteredRecords].sort((a, b) => score(b) - score(a)).slice(0, pageLimit);
+  });
+
+  const graphRecords = $derived.by(() => {
+    if (!selectedId || rankedGraphRecords.some((r) => r.id === selectedId)) {
+      return rankedGraphRecords;
+    }
+    const chosen = filteredRecords.find((r) => r.id === selectedId);
+    if (!chosen) return rankedGraphRecords;
+    return [chosen, ...rankedGraphRecords.slice(0, Math.max(0, pageLimit - 1))];
   });
 
   const graphMatches = $derived.by(() => {

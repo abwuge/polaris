@@ -27,7 +27,20 @@
   } = $props();
 
   const recallCounts = $derived(countMemoryRecalls(usages));
-  const graph = $derived(layoutMemoryGraph(records, recallCounts));
+  let cachedLayoutKey = "";
+  let cachedGraph: ReturnType<typeof layoutMemoryGraph> | null = null;
+  const graph = $derived.by(() => {
+    const key = records
+      .map(
+        (r) =>
+          `${r.id}\0${r.title}\0${r.scope}\0${r.status}\0${r.confidence}\0${r.locked ? 1 : 0}\0${r.related_ids.join(",")}\0${recallCounts.get(r.id) ?? 0}`,
+      )
+      .join("\n");
+    if (cachedGraph && key === cachedLayoutKey) return cachedGraph;
+    cachedLayoutKey = key;
+    cachedGraph = layoutMemoryGraph(records, recallCounts);
+    return cachedGraph;
+  });
 
   const visible = $derived.by(() => {
     if (!matches) return records;

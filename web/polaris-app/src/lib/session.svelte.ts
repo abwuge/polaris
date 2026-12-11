@@ -101,6 +101,7 @@ export class Session {
     return Math.max(1,Math.ceil(window.innerHeight/line));
   }
   #chatRefresh: { task: string; again: boolean } | null = null;
+  #inflight = new Map<string, { promise: Promise<void>; again: boolean }>();
   #reconnectTimer = 0;
   #reconnectAttempts = 0;
   #resuming = false;
@@ -156,6 +157,7 @@ export class Session {
     const generation = ++this.#generation;
     window.clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = 0;
+    this.#inflight.clear();
     this.client?.close();
     this.client = null;
     this.settings = null;
@@ -231,8 +233,38 @@ export class Session {
     ++this.#generation;
     window.clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = 0;
+    this.#inflight.clear();
     this.client?.close();
     this.client = null;
+  }
+  #coalesce(key: string, run: () => Promise<unknown>): Promise<void> {
+    const existing = this.#inflight.get(key);
+    if (existing) {
+      existing.again = true;
+      return existing.promise;
+    }
+    const generation = this.#generation;
+    const entry = { again: false, promise: Promise.resolve() };
+    entry.promise = (async () => {
+      try {
+        do {
+          entry.again = false;
+          await run();
+        } while (entry.again && generation === this.#generation && this.client);
+      } finally {
+        if (this.#inflight.get(key) === entry) this.#inflight.delete(key);
+      }
+    })();
+    this.#inflight.set(key, entry);
+    return entry.promise;
+  }
+  #refreshCommand(command: Extract<Command, { type: "list_tasks" | "list_providers" | "list_plugins" | "get_settings" }>): void {
+    void this.#coalesce(command.type, () => this.request(command)).catch((error) => {
+      if (command.type === "get_settings")
+        this.settingsError =
+          error instanceof Error ? error.message : String(error);
+      this.fail(error);
+    });
   }
   send(command: Command): void {
     void this.request(command).catch((error) => {
@@ -255,21 +287,6 @@ export class Session {
       if (this.#unconfirmedWork.delete(work)) work.reject(error);
     }
   }
-  // A group mention and a private message can have the same recipient.
-  forMemberChat(): Session {
-    return new Proxy(this, {
-      get(session, key) {
-        if (key === "request") {
-          return (command: Command) => session.request(
-            command.type === "send_message" ? { ...command, private: true } : command,
-          );
-        }
-        const value = Reflect.get(session, key, session);
-        return typeof value === "function" ? value.bind(session) : value;
-      },
-    });
-  }
-
   async request(command: Command): Promise<ServerEvent> {
     if (command.type === "start_task" || command.type === "start_project_todo" || command.type === "retry_task" || command.type === "resume_task" || command.type === "send_message") {
       if (this.updating) throw new Error("Polaris 正在更新，请在更新完成后重试");
@@ -290,7 +307,6 @@ export class Session {
     const result = await this.client.request(command, timeout);
     if (command.type === "set_api_key") {
       delete this.modelCatalogs[command.provider_id];
-      this.send({ type: "list_providers" });
     }
     return result;
   }
@@ -443,16 +459,18 @@ export class Session {
       // Background badge refresh should not surface an error toast.
     }
   }
-  async refreshMemory(id?: string,more=false): Promise<void> {
-    if (!this.memoryHistoryRows) this.memoryHistoryRows=this.memoryPageRows();
-    if (more) this.memoryHistoryRows+=this.memoryPageRows();
+  async refreshMemory(id?: string, more = false): Promise<void> {
+    if (!this.memoryHistoryRows) this.memoryHistoryRows = this.memoryPageRows();
+    if (more) this.memoryHistoryRows += this.memoryPageRows();
     this.#memoryId = id ?? null;
-    await this.request({
-      type: "get_memories",
-      history_limit: this.memoryHistoryRows,
-      workspace: null,
-      memory_id: this.#memoryId,
-    });
+    await this.#coalesce("get_memories", () =>
+      this.request({
+        type: "get_memories",
+        history_limit: this.memoryHistoryRows,
+        workspace: null,
+        memory_id: this.#memoryId,
+      }),
+    );
   }
   async saveSettings(settings: AppSettings): Promise<void> {
     await this.request({ type: "save_settings", ...settings });
@@ -524,21 +542,21 @@ export class Session {
         this.plugins = event.plugins;
         break;
       case "plugins_changed":
-        this.send({ type: "list_plugins" });
+        this.#refreshCommand({ type: "list_plugins" });
         break;
       case "providers_changed":
-        this.send({ type: "list_providers" });
+        this.#refreshCommand({ type: "list_providers" });
         break;
       case "settings_changed":
-        this.send({ type: "get_settings" });
+        this.#refreshCommand({ type: "get_settings" });
         break;
       case "tasks_changed":
-        this.send({ type: "list_tasks" });
+        this.#refreshCommand({ type: "list_tasks" });
         break;
       case "task_started":
         this.view = "tasks";
         this.openTask(event.task_id);
-        this.send({ type: "list_tasks" });
+        this.#refreshCommand({ type: "list_tasks" });
         break;
       case "task_snapshot":
         if (this.selected === event.task_id) {
@@ -557,12 +575,23 @@ export class Session {
         }
         break;
       case "task_event":
-        if (this.selected === event.task_id && !this.events.some(e => e.seq === event.event.seq)) {
-          this.events = [...this.events, event.event].sort((a,b) => a.seq-b.seq).slice(-500);
-          if (event.event.kind.type === 'task_title_changed') {
-            this.taskTitle = event.event.kind.title;
-          } else if (event.event.kind.type === 'agent_changed') {
-            const node = event.event.kind.node;
+        if (this.selected === event.task_id) {
+          const incoming = event.event;
+          const last = this.events.at(-1);
+          if (!last || incoming.seq > last.seq) {
+            const next = this.events.length >= 500
+              ? [...this.events.slice(-499), incoming]
+              : [...this.events, incoming];
+            this.events = next;
+          } else if (!this.events.some((e) => e.seq === incoming.seq)) {
+            this.events = [...this.events, incoming].sort((a, b) => a.seq - b.seq).slice(-500);
+          } else {
+            break;
+          }
+          if (incoming.kind.type === 'task_title_changed') {
+            this.taskTitle = incoming.kind.title;
+          } else if (incoming.kind.type === 'agent_changed') {
+            const node = incoming.kind.node;
             const idx = this.agents.findIndex(n => n.id === node.id);
             if (idx >= 0) {
               const next = [...this.agents];
@@ -601,9 +630,22 @@ export class Session {
         break;
       case "task_chat":
         if (this.selected === event.task_id && event.messages.length) {
-          const merged = new Map(this.messages.map(message => [message.id, message]));
-          for (const message of event.messages) merged.set(message.id, message);
-          this.messages = [...merged.values()].sort((a,b) => a.seq-b.seq);
+          let lastSeq = this.messages.at(-1)?.seq ?? -1;
+          let appendOnly = true;
+          for (const message of event.messages) {
+            if (message.seq <= lastSeq) {
+              appendOnly = false;
+              break;
+            }
+            lastSeq = message.seq;
+          }
+          if (appendOnly) {
+            this.messages = [...this.messages, ...event.messages];
+          } else {
+            const merged = new Map(this.messages.map((message) => [message.id, message]));
+            for (const message of event.messages) merged.set(message.id, message);
+            this.messages = [...merged.values()].sort((a, b) => a.seq - b.seq);
+          }
         }
         break;
       case "memory_snapshot":
@@ -620,13 +662,13 @@ export class Session {
         if (event.error) this.fail(event.error);
         else if (event.provider_id) {
           delete this.modelCatalogs[event.provider_id];
-          this.send({ type: "list_providers" });
+          const existing = this.providers.find((p) => p.profile.id === event.provider_id && p.ready);
+          if (existing) void this.refreshModelCatalog(existing);
         }
         break;
       case "alert":
         if (event.kind === "task_completed") {
           this.notice = `任务${taskStatusLabel((event.payload as { status: string }).status)}`;
-          this.send({ type: "list_tasks" });
         }
         break;
     }
