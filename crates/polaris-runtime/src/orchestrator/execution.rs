@@ -337,9 +337,8 @@ impl RunContext {
         let client = binding.client.execution_session().unwrap_or_else(|| binding.client.clone());
         let output_ceiling = self.output_ceiling(node, &binding.model).await;
         let context_client = binding.client.clone();
-        // The budget wrapper must retain the provider's compaction capability.
-        // If a remote compact cannot honor a finite allowance, it fails explicitly
-        // instead of silently falling back to a different compression algorithm.
+        // Non-native summaries use this client. Native compaction runs at the
+        // durable business provider boundary with its original replay and budget.
         let context_client = if self.allowance.is_some() {
             crate::llm::durable::scoped_with_budget(
                 context_client, self.runner.store.clone(), self.task, node.id, self.allowance.clone(), output_ceiling)

@@ -1,12 +1,12 @@
 //! Durable provider boundary. Memory and chat composition happen before this
 //! client; each runtime network retry re-enters it. Only successful responses advance
 //! the provider replay prefix, independently of sockets or executor lifetimes.
-use super::{LlmClient, LlmError, LlmRequest, LlmResponse, ReplayHistory};
+use super::{LlmClient, LlmError, LlmRequest, LlmResponse, ReplayHistory, TokenUsage};
 use crate::Store;
 use polaris_core::{AgentId, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
 #[cfg(test)]
 pub(crate) fn scoped(inner: Arc<dyn LlmClient>, store: Arc<Store>, task: TaskId, agent: AgentId) -> Arc<dyn LlmClient> {
@@ -18,6 +18,34 @@ pub(crate) fn scoped_with_budget(
     allowance: Option<Arc<super::allowance::TaskAllowance>>, output_ceiling: Option<u32>,
 ) -> Arc<dyn LlmClient> {
     Arc::new(Client { inner, store, task, agent, allowance, output_ceiling })
+}
+
+/// One remote compaction opportunity per executor decision. It is evaluated
+/// only at the provider boundary, after the complete logical request has been
+/// composed and its prefix checked against the last committed provider input.
+pub(crate) struct RemoteCompaction {
+    limits: Option<polaris_core::ModelLimits>,
+    trigger_bytes: Option<u64>,
+    pub force: AtomicBool,
+    pub usage: Mutex<Option<TokenUsage>>,
+}
+
+impl RemoteCompaction {
+    pub(crate) fn new(limits: Option<polaris_core::ModelLimits>, trigger_bytes: Option<u64>) -> Self {
+        Self { limits, trigger_bytes, force: AtomicBool::new(false), usage: Mutex::new(None) }
+    }
+
+    fn due(&self, previous: &ReplayHistory, measured: &RequestUsage) -> bool {
+        self.force.load(Ordering::Relaxed)
+            || self.trigger_bytes.is_some_and(|threshold|
+                serde_json::to_vec(&previous.input).is_ok_and(|bytes| bytes.len() as u64 >= threshold))
+            || self.limits.and_then(|limits| limits.input.into_iter().chain(limits.context).min())
+                .is_some_and(|limit| (u64::from(measured.input) + u64::from(measured.output)) * 10 >= u64::from(limit) * 9)
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static REMOTE_COMPACTION: Arc<RemoteCompaction>;
 }
 
 struct Client {
@@ -106,6 +134,72 @@ fn storage(error: crate::store::StoreError) -> LlmError {
 }
 
 impl Client {
+    async fn compact_committed(
+        &self, stream: &str, request: &LlmRequest, logical: &[Value],
+        state: &mut Timeline, ticket: &RemoteCompaction,
+    ) -> Result<(), LlmError> {
+        if ticket.usage.lock().unwrap().is_some() { return Ok(()); }
+        let force = ticket.force.load(Ordering::Relaxed);
+        let compatible = state.replay.as_ref().zip(state.measured.as_ref()).filter(|(previous, measured)| {
+            previous.sent_len <= previous.input.len()
+                && !previous.input.is_empty()
+                && previous.parameters["model"].as_str() == Some(request.model.0.as_str())
+                && previous.parameters["prompt_cache_key"].as_str() == request.prompt_cache_key.as_deref()
+                && measured.model == request.model.0
+                && logical.starts_with(&previous.logical_input)
+        });
+        let Some((previous, measured)) = compatible else {
+            // A changed authorized prefix (e.g. revoked memory) cannot be
+            // compacted from stale history. An already compacted window must
+            // not be compressed again before any subsequent successful call.
+            return if force { Err(LlmError::ContextLength) } else { Ok(()) };
+        };
+        if !ticket.due(previous, measured) { return Ok(()); }
+        let remaining = crate::acquisition::FRAME.try_with(|frame| frame.task_tokens_left).ok().flatten();
+        if self.allowance.is_some() || remaining.is_some() {
+            return Err(LlmError::Provider("当前任务设定了严格 token 额度，而远程压缩不支持事前限制输出 token；原上下文已保留。".into()));
+        }
+
+        // Use the original native replay, including every original message,
+        // assistant output and encrypted reasoning. Never re-encode tool
+        // results, re-insert the system prompt or rebuild a transcript.
+        let response = self.inner.compact(LlmRequest {
+            replay: Some(previous.clone()),
+            context_items: Vec::new(),
+            prompt_cache_key: request.prompt_cache_key.clone(),
+            reasoning_effort: request.reasoning_effort,
+            model: request.model.clone(),
+            system: None,
+            messages: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+        }).await?;
+        *ticket.usage.lock().unwrap() = Some(response.usage);
+        if !response.output.iter().any(|item| item["type"] == "compaction"
+            && item["encrypted_content"].as_str().is_some_and(|content| !content.is_empty())) {
+            return Err(LlmError::Parse("远程压缩缺少有效压缩项，原上下文已保留".into()));
+        }
+        let input_hash = hash(&previous.input);
+        let input_items = previous.input.len();
+        let mut compacted = previous.clone();
+        compacted.sent_len = response.output.len();
+        compacted.input = response.output;
+        // Keep the logical transcript and its prefix mapping unchanged.
+        // Only the provider's active window changes, atomically and durably.
+        state.replay = Some(compacted);
+        state.measured = None;
+        let replay = state.replay.as_ref().unwrap();
+        self.store.context_transition(self.task, self.agent, stream, "compaction",
+            &json!({"input_hash":input_hash,"input_items":input_items,
+                "output":replay.input,"usage":response.usage,
+                "prompt_cache_key":request.prompt_cache_key}), state).await.map_err(storage)?;
+        tracing::info!(task_id=%self.task, agent_id=%self.agent, stream,
+            input_hash=%input_hash, input_items, output_items=replay.input.len(),
+            input_tokens=response.usage.input_tokens, cached_input_tokens=?response.usage.cached_input_tokens,
+            "compacted exact committed provider replay");
+        Ok(())
+    }
+
     async fn dispatch(&self, request:LlmRequest, mut reservation:Option<super::allowance::Reservation>) -> Result<LlmResponse,LlmError> {
         if let Some(grant)=&mut reservation { grant.mark_sending().await?; }
         let result=if reservation.is_some() {
@@ -122,15 +216,6 @@ impl LlmClient for Client {
         self.inner.uses_remote_compaction(model)
     }
 
-    async fn compact(&self, request: LlmRequest) -> Result<super::CompactResponse, LlmError> {
-        // The Responses compact endpoint does not expose an enforceable output
-        // token ceiling. Do not spend beyond a user-specified task allowance.
-        if self.allowance.is_some() || crate::acquisition::FRAME.try_with(|frame| frame.task_tokens_left.is_some()).unwrap_or(false) {
-            return Err(LlmError::Provider("当前任务设定了严格 token 额度，而远程压缩不支持事前限制输出 token；原上下文已保留。".into()));
-        }
-        self.inner.compact(request).await
-    }
-
     async fn complete(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
         let stream = request.prompt_cache_key.as_ref().map(|key| format!("model:{key}"));
         let mut state: Timeline = if let Some(stream) = &stream {
@@ -139,6 +224,13 @@ impl LlmClient for Client {
             Timeline::default()
         };
         let logical = request.response_input();
+        if let Some(stream) = &stream {
+            if self.inner.uses_remote_compaction(&request.model) {
+                if let Ok(ticket) = REMOTE_COMPACTION.try_with(Clone::clone) {
+                    self.compact_committed(stream, &request, &logical, &mut state, &ticket).await?;
+                }
+            }
+        }
         let serialized = serde_json::to_string(&logical).expect("serialize context items");
         let bytes = serialized.len() as u64;
         let system_hash = crate::util::hash(request.system.as_deref().unwrap_or_default());
@@ -271,7 +363,7 @@ impl LlmClient for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{Message, Role, TokenUsage, TransientKind};
+    use crate::llm::{Message, Role, TransientKind};
     use polaris_core::{Goal, GoalId, TaskState, TaskStatus};
 
     struct Provider {

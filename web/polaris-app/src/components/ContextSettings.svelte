@@ -27,7 +27,7 @@
     {#if config.enabled}
       <div class="setting-row">
         <div class="setting-info">
-          <label for="ctx-keep-steps"><strong>保留原文的最近步数</strong></label>
+          <label for="ctx-keep-steps"><strong>文本摘要保留原文的最近步数（非远程压缩）</strong></label>
         </div>
         <input
           id="ctx-keep-steps"
@@ -51,7 +51,7 @@
       </summary>
       <div class="disclosure-body">
         <OptionalNumber
-          label="提前压缩的历史长度（UTF-8 字节）"
+          label="提前压缩的活跃窗口长度（UTF-8 字节）"
           bind:value={config.trigger_bytes}
           placeholder="根据模型窗口与实际 token 用量触发"
         />

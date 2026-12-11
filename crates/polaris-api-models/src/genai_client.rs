@@ -181,6 +181,7 @@ impl LlmClient for GenaiClient {
             &self.http,
             target.endpoint.base_url(),
             &token,
+            &self.replay_scope,
             request,
             None,
         )

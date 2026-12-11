@@ -267,6 +267,8 @@ pub trait LlmClient: Send + Sync {
     fn output_token_ceiling(&self, _model: &ModelId) -> Option<u32> { None }
 
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError>;
+    /// Compact the exact native window in request.replay, using its original
+    /// model/connection/cache identity. Return the complete canonical window.
     async fn compact(&self, _request: LlmRequest) -> Result<CompactResponse, LlmError> {
         Err(LlmError::Provider("当前模型连接不支持远程上下文压缩".into()))
     }

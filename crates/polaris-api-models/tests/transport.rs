@@ -260,7 +260,15 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
     let expected = window.clone();
     let worker = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let body = json!({"object":"response.compaction","output":window,"usage":{"input_tokens":45,"output_tokens":7}}).to_string();
+        let initial_output = json!([
+            {"type":"reasoning","id":"rs_original","encrypted_content":"prior opaque reasoning"},
+            {"type":"message","id":"msg_original","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"actual prior output"}]}
+        ]);
+        let body = format!("data: {}\n\ndata: {}\n\n",
+            json!({"type":"response.output_text.delta","delta":"actual prior output"}),
+            json!({"type":"response.completed","response":{"id":"original","status":"completed","output":initial_output,"usage":{"input_tokens":42,"output_tokens":3}}}));
+        let first = exchange(&mut socket, "/v1/responses", "text/event-stream", &body, true).await;
+        let body = json!({"object":"response.compaction","output":window,"usage":{"input_tokens":45,"output_tokens":7,"input_tokens_details":{"cached_tokens":42}}}).to_string();
         let compact = exchange(
             &mut socket,
             "/v1/responses/compact",
@@ -282,38 +290,51 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
             false,
         )
         .await;
-        (compact, continuation)
+        (first, compact, continuation)
     });
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let endpoint = format!("http://{address}/v1");
     let mut input = request();
     input.system = Some("trusted instructions".into());
-    input.context_items = vec![
-        json!({"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"}),
-        json!({"type":"function_call_output","call_id":"call_1","output":"observed"}),
-    ];
+    input.prompt_cache_key = Some("same-cache-key".into());
+    // Missing original replay is an error, never a reason to synthesize one.
+    assert!(polaris_responses::remote_compaction::compact(&http, &endpoint, "fixture-key", "fixture", input.clone(), None).await.is_err());
+    let initial = polaris_responses::responses::complete(&http, &endpoint, Some("fixture-key"), "fixture", input.clone(), None).await.unwrap();
+    let replay = initial.replay.unwrap();
+    let original = replay.input.clone();
+    let mut compact_request = input.clone();
+    compact_request.replay = Some(replay.clone());
+    compact_request.system = None;
+    compact_request.messages.clear();
     let compacted =
-        polaris_responses::remote_compaction::compact(&http, &endpoint, "fixture-key", input, None)
+        polaris_responses::remote_compaction::compact(&http, &endpoint, "fixture-key", "fixture", compact_request, None)
             .await
             .unwrap();
     assert_eq!(compacted.output, expected.as_array().unwrap().clone());
     assert_eq!(compacted.usage.total(), 52);
-    let mut next = request();
-    next.system = Some("current trusted instructions".into());
-    next.context_items = compacted.output;
+    assert_eq!(compacted.usage.cached_input_tokens, Some(42));
+    let mut next = input;
+    next.messages.push(polaris_plugin_sdk::llm::Message {role:polaris_plugin_sdk::llm::Role::User,content:"unseen result".into(),images:vec![]});
+    next.replay = Some(polaris_plugin_sdk::llm::ReplayHistory {
+        sent_len: compacted.output.len(), input: compacted.output, ..replay
+    });
     let response =
         polaris_responses::responses::complete(&http, &endpoint, Some("fixture-key"), "fixture", next, None)
             .await
             .unwrap();
     assert_eq!(response.text, "continued");
-    let (compact, next) = worker.await.unwrap();
-    assert_eq!(compact["instructions"], "trusted instructions");
-    assert_eq!(compact["input"][0]["type"], "function_call");
+    let (first, compact, next) = worker.await.unwrap();
+    assert_eq!(first["input"].as_array().unwrap().as_slice(), &original[..original.len()-2]);
+    assert_eq!(first["prompt_cache_key"], compact["prompt_cache_key"]);
+    assert_eq!(compact["input"], json!(original));
+    assert!(compact.get("instructions").is_none());
+    assert_eq!(compact["prompt_cache_key"], "same-cache-key");
+    assert_eq!(next["prompt_cache_key"], compact["prompt_cache_key"]);
     assert_eq!(next["store"], false);
     let actual = next["input"].as_array().unwrap();
-    assert_eq!(actual[0]["content"], "current trusted instructions");
-    assert_eq!(&actual[1..4], expected.as_array().unwrap().as_slice());
-    assert_eq!(actual[4]["content"], "Return JSON");
+    assert_eq!(&actual[..3], expected.as_array().unwrap().as_slice());
+    assert_eq!(actual.len(), 4);
+    assert_eq!(actual[3]["content"], "unseen result");
 }
 
 type TestSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;

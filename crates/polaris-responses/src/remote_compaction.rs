@@ -6,14 +6,28 @@ pub async fn compact(
     http: &reqwest::Client,
     endpoint: &str,
     token: &str,
+    scope: &str,
     request: LlmRequest,
     error_mapper: super::responses::ErrorMapper,
 ) -> Result<CompactResponse, LlmError> {
-    let mut input = request.context_items.clone();
-    input.extend(request.messages.iter().map(|m| json!({"role":match m.role { super::Role::User=>"user", super::Role::Assistant=>"assistant" }, "content":m.content})));
-    let mut body = json!({"model":request.model.0, "input":input});
-    if let Some(system) = request.system {
-        body["instructions"] = system.into();
+    let previous = request.replay.ok_or_else(|| {
+        LlmError::Parse("远程压缩需要原始 provider replay，拒绝重构历史".into())
+    })?;
+    let expected_scope = format!("{}:{}", endpoint.trim_end_matches('/'), scope);
+    if previous.scope != expected_scope
+        || previous.parameters["model"].as_str() != Some(request.model.0.as_str())
+        || previous.parameters["prompt_cache_key"].as_str() != request.prompt_cache_key.as_deref()
+        || previous.sent_len > previous.input.len() || previous.input.is_empty()
+    {
+        return Err(LlmError::Parse("远程压缩的原始模型、连接或缓存键不匹配，原上下文已保留".into()));
+    }
+    // The same exact input items and cache key that normal continuation
+    // would send. No synthetic tool calls or duplicate instructions.
+    let mut body = json!({"model":request.model.0, "input":previous.input});
+    for key in ["prompt_cache_key", "prompt_cache_options", "prompt_cache_retention", "image", "service_tier", "safety_identifier"] {
+        if let Some(value) = previous.parameters.get(key) {
+            body[key] = value.clone();
+        }
     }
     let response = http
         .post(format!(

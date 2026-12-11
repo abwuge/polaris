@@ -60,6 +60,7 @@ impl LlmClient for ChatGptClient {
             &self.http,
             "https://api.openai.com/v1",
             &token,
+            &self.provider_id,
             request,
             Some(subscription_error),
         )
