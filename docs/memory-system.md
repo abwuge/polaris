@@ -123,7 +123,7 @@ cargo run --release --locked -p polaris-api-models --example memory-smoke
 ```sh
 cargo build --release --locked -p polaris-runtime --example memory_bench
 cargo build --release --locked --manifest-path plugins/local-memory-embeddings/Cargo.toml
-POLARIS_MEMORY_PLUGIN="$PWD/plugins/local-memory-embeddings/target/release/polaris-local-memory-embeddings" \
+POLARIS_MEMORY_PLUGIN="$PWD/target/release/polaris-local-memory-embeddings" \
 POLARIS_MEMORY_SPACE=multilingual-e5-small-window-weighted-v2 \
 POLARIS_MEMORY_PLUGIN_CONFIG='{"model-dir":""}' \
 /usr/bin/time -l target/release/examples/memory_bench

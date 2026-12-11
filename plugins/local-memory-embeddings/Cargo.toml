@@ -19,6 +19,12 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 [workspace]
 resolver = "2"
 
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

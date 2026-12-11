@@ -41,9 +41,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Keep assertions and overflow checks; avoid full debug-symbol linking in CI.
-  CARGO_PROFILE_DEV_DEBUG: "1"
-  CARGO_PROFILE_TEST_DEBUG: "1"
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
@@ -189,7 +186,7 @@ jobs:
       - name: cache independent plugin dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: plugins/${{ matrix.plugin }} -> target
+          workspaces: plugins/${{ matrix.plugin }} -> ../../target
           key: ${{ matrix.plugin }}-validation-v1
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -220,7 +217,7 @@ jobs:
       - name: cache plugin release dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: plugins/${{ matrix.plugin }} -> target
+          workspaces: plugins/${{ matrix.plugin }} -> ../../target
           key: ${{ matrix.plugin }}-release-only-v2
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}

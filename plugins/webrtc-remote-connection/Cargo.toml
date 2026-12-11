@@ -45,6 +45,12 @@ url = { version = "2", optional = true }
 [workspace]
 resolver = "2"
 
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

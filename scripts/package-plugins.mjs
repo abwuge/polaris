@@ -14,7 +14,8 @@ const { zipSync } = require("fflate");
 const ts = require("typescript");
 const ids = process.argv.slice(2);
 const extension = process.platform === "win32" ? ".exe" : "";
-const output = join(root, "target", "plugins");
+const target = join(root, "target");
+const output = join(target, "plugins");
 mkdirSync(output, { recursive: true });
 
 function binary(target, name) {
@@ -33,7 +34,6 @@ function validateName(name) {
 for (const id of ids) {
   validateName(id);
   const source = join(root, "plugins", id);
-  const target = join(source, "target");
   const manifestBytes = readFileSync(join(source, "plugin.json"));
   const manifest = JSON.parse(manifestBytes.toString("utf8"));
   const spec = JSON.parse(readFileSync(join(source, "package-spec.json"), "utf8"));
