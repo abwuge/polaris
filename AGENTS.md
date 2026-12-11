@@ -10,4 +10,6 @@ Allow users to participate throughout, or leave the whole process to Polaris. Me
 
 ## Commit workflow
 
+Use the existing main branch for development, commits, and pushes. This is a single-developer development repository; do not create additional branches or worktrees unless the user explicitly asks for them. Keep the repository on main.
+
 Create a focused commit proactively whenever an independently reviewable unit is complete and its relevant checks pass. Commit during the work; do not accumulate the whole task into one final commit or wait for the user to request it. Keep dependent changes together so each commit remains coherent.
