@@ -214,23 +214,35 @@ impl MemoryService {
             let _ = sqlx::query("UPDATE memory_dream SET status='failed',message='上次巩固因重启中断' WHERE id=1 AND status='running'")
                 .execute(&this.store.pool).await;
             let indexing=tokio::spawn(crate::acquisition::maintain(this.clone(),stop.clone()));
-            let mut tick = 0u32;
+            let status_changed = this.embeddings.status_changed();
+            let started_at = tokio::time::Instant::now();
+            let mut last_prepare_retry = started_at - Duration::from_secs(60);
+            let mut last_expire = started_at - Duration::from_secs(60);
+            let mut last_dream = started_at;
             let mut dreaming: Option<JoinHandle<()>> = None;
             while !stop.as_ref().is_some_and(|stop| *stop.borrow()) {
+                let mut did_work = false;
+                let now = tokio::time::Instant::now();
                 if let Ok(settings) = this.store.load_app_settings().await {
                     if settings.memory.enabled {
+                        let retry_prepare = now.duration_since(last_prepare_retry) >= Duration::from_secs(60);
+                        if retry_prepare {
+                            last_prepare_retry = now;
+                        }
                         this.embeddings
-                            .prepare(&settings.memory.embedding, tick.is_multiple_of(60))
+                            .prepare(&settings.memory.embedding, retry_prepare)
                             .await;
                         if !settings.memory.maintenance_paused {
                             match this.process_next_job(None).await {
+                                Ok(true) => did_work = true,
                                 Ok(false)
-                                    if tick >= 60
-                                        && tick.is_multiple_of(15)
+                                    if now.duration_since(started_at) >= Duration::from_secs(60)
+                                        && now.duration_since(last_dream) >= Duration::from_secs(15)
                                         && dreaming
                                             .as_ref()
                                             .is_none_or(|job| job.is_finished()) =>
                                 {
+                                    last_dream = now;
                                     let service = this.clone();
                                     dreaming = Some(tokio::spawn(async move {
                                         if let Err(error) = service.dream_once(None).await {
@@ -240,17 +252,20 @@ impl MemoryService {
                                         }
                                     }));
                                 }
-                                Ok(_) => {}
+                                Ok(false) => {}
                                 Err(error) => {
                                     tracing::warn!("memory maintenance job failed: {error}")
                                 }
                             }
-                            if tick.is_multiple_of(60) {
+                            if now.duration_since(last_expire) >= Duration::from_secs(60) {
+                                last_expire = now;
                                 let _ = this.expire().await;
                             }
                         }
                         // One record per iteration: queries can jump ahead of background inference.
-                        let _ = this.index_one(&settings.memory.embedding).await;
+                        if matches!(this.index_one(&settings.memory.embedding).await, Ok(true)) {
+                            did_work = true;
+                        }
                     } else {
                         this.embeddings
                             .prepare(
@@ -263,14 +278,45 @@ impl MemoryService {
                             .await;
                     }
                 }
-                tick = tick.wrapping_add(1);
-                maintenance_delay(stop.as_mut(), Duration::from_secs(1)).await;
+                if did_work {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                let delay = this.next_maintenance_delay().await;
+                maintenance_wait(
+                    stop.as_mut(),
+                    this.store.memory_work(),
+                    &status_changed,
+                    delay,
+                )
+                .await;
             }
             let _=indexing.await;
             if let Some(dream) = dreaming {
                 let _ = dream.await;
             }
         })
+    }
+
+    async fn next_maintenance_delay(&self) -> Duration {
+        let now = Utc::now().timestamp();
+        let next_job: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(next_run) FROM (
+                SELECT next_run FROM memory_jobs WHERE status IN ('pending','failed') AND next_run>?1
+                UNION ALL
+                SELECT next_run FROM memory_index_failures WHERE next_run>?1
+             )",
+        )
+        .bind(now)
+        .fetch_optional(&self.store.pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+        let wait_secs = next_job
+            .map(|at| (at - now).clamp(1, 60) as u64)
+            .unwrap_or(60);
+        Duration::from_secs(wait_secs)
     }
     async fn expire(&self) -> crate::store::Result<()> {
         let due: Vec<String> = sqlx::query_scalar(
@@ -306,6 +352,7 @@ impl MemoryService {
             Err(_) => {
                 sqlx::query("INSERT INTO memory_index_failures VALUES(?,?,?) ON CONFLICT(memory_id,model_key) DO UPDATE SET next_run=excluded.next_run")
                     .bind(&record.id).bind(&key).bind(Utc::now().timestamp()+60).execute(&self.store.pool).await?;
+                self.store.notify_memory_changed();
                 return Ok(false);
             }
         };
@@ -337,6 +384,7 @@ impl MemoryService {
                 .await?;
         }
         tx.commit().await?;
+        self.store.notify_memory_changed();
         Ok(true)
     }
     pub async fn compose(
@@ -1239,15 +1287,33 @@ impl MemoryClient {
         Ok(response)
     }
 }
-async fn maintenance_delay(stop: Option<&mut watch::Receiver<bool>>, delay: Duration) {
+async fn maintenance_wait(
+    stop: Option<&mut watch::Receiver<bool>>,
+    work: &tokio::sync::Notify,
+    status: &tokio::sync::Notify,
+    delay: Duration,
+) {
     if let Some(stop) = stop {
         tokio::select! {
             () = tokio::time::sleep(delay) => {}
+            () = work.notified() => {}
+            () = status.notified() => {}
             Ok(_) = stop.wait_for(|stopped| *stopped) => {}
         }
     } else {
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = work.notified() => {}
+            () = status.notified() => {}
+        }
     }
+}
+
+#[cfg(test)]
+async fn maintenance_delay(stop: Option<&mut watch::Receiver<bool>>, delay: Duration) {
+    let work = tokio::sync::Notify::new();
+    let status = tokio::sync::Notify::new();
+    maintenance_wait(stop, &work, &status, delay).await;
 }
 
 #[cfg(test)]

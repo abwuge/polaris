@@ -73,6 +73,8 @@ impl Store {
         } else {
             sqlx::query("UPDATE memory_jobs SET status='pending',attempts=0,next_run=0 WHERE id=? AND status='failed'").bind(id).execute(&self.pool).await?;
         }
+        self.notify_memory_work();
+        self.notify_memory_changed();
         Ok(())
     }
     pub async fn memory_signature(&self) -> Result<String> {
@@ -118,6 +120,9 @@ impl Store {
             Self::enqueue_reflection(&mut tx, Some(id), true).await?;
         }
         tx.commit().await?;
+        if enabled {
+            self.notify_memory_work();
+        }
         Ok(())
     }
     pub async fn memory_records(&self, project: Option<&str>) -> Result<Vec<MemoryRecord>> {
@@ -192,6 +197,8 @@ impl Store {
         };
         let change = Self::write_memory_change(&mut tx, record, expected, actor, reason).await?;
         tx.commit().await?;
+        self.notify_memory_work();
+        self.notify_memory_changed();
         Ok(change)
     }
 
@@ -476,6 +483,7 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let evidence = Self::insert_evidence(&mut tx, task, kind, &clean, previously_truncated).await?;
         tx.commit().await?;
+        self.notify_memory_work();
         Ok(evidence)
     }
 
@@ -547,6 +555,8 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         Self::enqueue_reflection(&mut tx, Some(task), false).await?;
         tx.commit().await?;
+        self.notify_memory_work();
+        self.notify_memory_changed();
         Ok(())
     }
 
@@ -620,6 +630,8 @@ impl Store {
             }
         }
         tx.commit().await?;
+        self.notify_memory_work();
+        self.notify_memory_changed();
         Ok(())
     }
     pub async fn memory_snapshot(

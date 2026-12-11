@@ -228,6 +228,7 @@ impl MemoryService {
                 )
                 .bind(&id).execute(&mut *tx).await?;
                 tx.commit().await?;
+                self.store.notify_memory_changed();
                 return Ok(true);
             }
             tx.commit().await?;
@@ -251,6 +252,7 @@ impl MemoryService {
                 // New evidence may have arrived after the final batch was read.
                 crate::Store::enqueue_reflection(&mut tx, Some(task_id), true).await?;
                 tx.commit().await?;
+                self.store.notify_memory_changed();
             }
             Err(error) => {
                 let daily = matches!(&error,StoreError::Invalid(message) if message.contains("daily reflection budget"));
@@ -289,6 +291,7 @@ impl MemoryService {
                     .bind(&id)
                     .execute(&self.store.pool)
                     .await?;
+                self.store.notify_memory_changed();
             }
         }
         Ok(true)

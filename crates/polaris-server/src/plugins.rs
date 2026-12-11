@@ -21,7 +21,7 @@ use polaris_runtime::{
     memory::embedding::Embeddings,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::model_plugin::AccountPlugin;
 
@@ -108,6 +108,7 @@ pub struct Plugins {
     base: Vec<Arc<dyn ModelProvider>>,
     models: Arc<Models>,
     embeddings: Embeddings,
+    changed: Arc<Notify>,
 }
 
 impl Plugins {
@@ -136,6 +137,7 @@ impl Plugins {
             base,
             models,
             embeddings,
+            changed: Arc::new(Notify::new()),
         };
         {
             let mut entries = plugins.entries.lock().await;
@@ -159,6 +161,10 @@ impl Plugins {
             plugins.publish(&entries);
         }
         Ok(plugins)
+    }
+
+    pub fn changed(&self) -> Arc<Notify> {
+        self.changed.clone()
     }
 
     fn data_path(&self, id: &str) -> PathBuf {
@@ -330,6 +336,13 @@ impl Plugins {
         if manifest.browser_extension || !manifest.settings.is_empty() {
             self.configure(&worker, manifest, config).await?;
         }
+        let mut closed = worker.closed();
+        let changed = self.changed.clone();
+        tokio::spawn(async move {
+            if closed.wait_for(|&c| c).await.is_ok() {
+                changed.notify_one();
+            }
+        });
         Ok(worker)
     }
 

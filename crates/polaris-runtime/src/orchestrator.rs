@@ -2,14 +2,13 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use polaris_core::*;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, Mutex, OnceCell};
+use tokio::sync::{broadcast, watch, Mutex, OnceCell};
 use tokio_util::sync::CancellationToken;
 
 use crate::executor::{DelegatedTask, Executor};
@@ -79,8 +78,8 @@ pub struct RunReport {
 pub struct Orchestrator {
     store: Arc<Store>,
     config: OrchestratorConfig,
-    cancel: Arc<AtomicBool>,
-    updating: Arc<AtomicBool>,
+    cancel: CancellationToken,
+    updating: watch::Receiver<bool>,
     active_roles: Arc<ActiveRoles>,
     memory: Option<Arc<crate::memory::MemoryService>>,
     model_selection: Option<Arc<DeferredModels>>,
@@ -97,7 +96,7 @@ struct DeferredModels {
 
 #[derive(Clone, Default)]
 pub struct CancelHandle {
-    flag: Arc<AtomicBool>,
+    cancel: CancellationToken,
     active_roles: Arc<ActiveRoles>,
 }
 #[derive(Default)]
@@ -112,11 +111,11 @@ struct ActiveRole {
 }
 
 impl ActiveRoles {
-    fn register(self: &Arc<Self>, node: &AgentNode) -> RoleRun {
+    fn register(self: &Arc<Self>, node: &AgentNode, root_cancel: &CancellationToken) -> RoleRun {
         let mut roles = self.0.lock().unwrap();
         let stop = node.parent_id
             .and_then(|parent| roles.get(&parent))
-            .map_or_else(CancellationToken::new, |parent| parent.stop.child_token());
+            .map_or_else(|| root_cancel.child_token(), |parent| parent.stop.child_token());
         roles.insert(node.id, ActiveRole {
             parent: node.parent_id, stop: stop.clone(), status: AgentStatus::Running,
             last_activity: tokio::time::Instant::now(), stall_reported: false,
@@ -182,10 +181,10 @@ impl Drop for RoleRun {
 
 impl CancelHandle {
     pub fn cancel(&self) {
-        self.flag.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
     }
     pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::SeqCst)
+        self.cancel.is_cancelled()
     }
     pub fn stop_agent(&self, agent: AgentId) -> bool {
         !self.is_cancelled() && self.active_roles.stop(agent, None)
@@ -199,18 +198,19 @@ enum Recovery {
 
 impl Orchestrator {
     pub fn new(store: Arc<Store>, config: OrchestratorConfig) -> Self {
+        let (_tx, updating) = watch::channel(false);
         Self {
             store,
             config,
-            cancel: Arc::new(AtomicBool::new(false)),
-            updating: Arc::default(),
+            cancel: CancellationToken::new(),
+            updating,
             active_roles: Arc::default(),
             memory: None,
             model_selection: None,
             chat_dispatch: None,
         }
     }
-    pub fn with_update_signal(mut self, updating: Arc<AtomicBool>) -> Self {
+    pub fn with_update_signal(mut self, updating: watch::Receiver<bool>) -> Self {
         self.updating = updating;
         self
     }
@@ -242,7 +242,7 @@ impl Orchestrator {
 
     pub fn cancel_handle(&self) -> CancelHandle {
         CancelHandle {
-            flag: self.cancel.clone(),
+            cancel: self.cancel.clone(),
             active_roles: self.active_roles.clone(),
         }
     }
@@ -681,18 +681,33 @@ impl RunContext {
             false
         }
     }
+    fn is_updating(&self) -> bool {
+        *self.runner.updating.borrow()
+    }
+
+    fn wall_clock_deadline(&self) -> Option<tokio::time::Instant> {
+        let limit = self.runner.config.budget.max_wall_clock_secs?;
+        let local_rem = Duration::from_secs(limit).saturating_sub(self.started.elapsed());
+        let tree_rem = self.tree_started.map(|started| {
+            let elapsed = (chrono::Utc::now() - started).num_milliseconds().max(0) as u64;
+            Duration::from_secs(limit).saturating_sub(Duration::from_millis(elapsed))
+        });
+        let rem = tree_rem.map_or(local_rem, |t| t.min(local_rem));
+        Some(tokio::time::Instant::now() + rem)
+    }
+
     fn check_request_admission(&self) -> Result<()> {
-        if self.runner.cancel.load(Ordering::SeqCst) {
+        if self.runner.cancel.is_cancelled() {
             return Err(OrchestratorError::Cancelled);
         }
-        if self.runner.updating.load(Ordering::SeqCst) {
+        if self.is_updating() {
             return Err(OrchestratorError::PausedForUpdate);
         }
         Ok(())
     }
 
     async fn check_budget(&self) -> Result<()> {
-        if self.runner.cancel.load(Ordering::SeqCst) {
+        if self.runner.cancel.is_cancelled() {
             return Err(OrchestratorError::Cancelled);
         }
         let mut usage = self.usage.lock().await;
@@ -788,25 +803,29 @@ impl RunContext {
         stop: Option<&CancellationToken>,
         future: F,
     ) -> Result<T> {
-        let cancelled = async {
+        self.check_budget().await?;
+        let deadline = async {
             loop {
+                let Some(at) = self.wall_clock_deadline() else {
+                    return std::future::pending().await;
+                };
+                tokio::time::sleep_until(at).await;
                 if let Err(error) = self.check_budget().await {
-                    break error;
+                    return error;
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
         let role_stopped = async {
             match stop {
                 Some(stop) => stop.cancelled().await,
-                None => std::future::pending().await,
+                None => self.runner.cancel.cancelled().await,
             }
         };
         tokio::select! {
             biased;
             _ = role_stopped => Err(OrchestratorError::Cancelled),
             result = future => result,
-            error = cancelled => Err(error),
+            error = deadline => Err(error),
         }
     }
 

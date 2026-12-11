@@ -213,6 +213,7 @@ impl Store {
         .bind(json)
         .execute(&self.pool)
         .await?;
+        self.notify_memory_work();
         Ok(())
     }
 }

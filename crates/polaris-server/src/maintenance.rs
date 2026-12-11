@@ -1,7 +1,7 @@
 //! Admission and activity tracking for graceful server replacement.
 
 use std::{
-    sync::{atomic::{AtomicBool, Ordering}, Arc},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -34,7 +34,7 @@ pub struct Maintenance {
     phase: Mutex<Phase>,
     active: Arc<watch::Sender<usize>>,
     closing: watch::Sender<bool>,
-    updating: Arc<AtomicBool>,
+    updating: watch::Sender<bool>,
 }
 
 impl Default for Maintenance {
@@ -43,7 +43,7 @@ impl Default for Maintenance {
             phase: Mutex::new(Phase::Open),
             active: Arc::new(watch::channel(0).0),
             closing: watch::channel(false).0,
-            updating: Arc::default(),
+            updating: watch::channel(false).0,
         }
     }
 }
@@ -53,12 +53,12 @@ impl Maintenance {
         self.phase.lock().await
     }
 
-    pub(crate) fn update_signal(&self) -> Arc<AtomicBool> {
-        self.updating.clone()
+    pub(crate) fn update_signal(&self) -> watch::Receiver<bool> {
+        self.updating.subscribe()
     }
 
     pub fn set_draining(&self, guard: &mut MutexGuard<'_, Phase>, draining: bool) {
-        self.updating.store(draining, Ordering::SeqCst);
+        self.updating.send_replace(draining);
         **guard = if draining { Phase::Draining } else { Phase::Open };
     }
 
@@ -234,7 +234,7 @@ mod tests {
             let mut admission = gate.admission().await;
             gate.set_draining(&mut admission, false);
             assert_eq!(*admission, Phase::Open);
-            assert!(!gate.update_signal().load(Ordering::SeqCst));
+            assert!(!*gate.update_signal().borrow());
             drop(admission);
             if let Some(release) = release {
                 release.send(()).unwrap();

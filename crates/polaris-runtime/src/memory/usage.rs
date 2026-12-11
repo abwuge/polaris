@@ -117,6 +117,7 @@ impl Store {
             .bind(serde_json::to_string(&receipt)?)
             .execute(&self.pool)
             .await?;
+        self.notify_memory_changed();
         // A receipt is the immutable audit/feedback address of a particular
         // request. UI paging and later unrelated calls do not revoke it.
         Ok(())

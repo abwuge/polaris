@@ -42,6 +42,7 @@ pub struct Embeddings {
     activation: Arc<tokio::sync::Mutex<()>>,
     providers: Arc<RwLock<BTreeMap<String, Arc<dyn EmbeddingProvider>>>>,
     http: reqwest::Client,
+    status_changed: Arc<tokio::sync::Notify>,
 }
 
 impl Embeddings {
@@ -62,12 +63,18 @@ impl Embeddings {
             activation: Default::default(),
             providers: Default::default(),
             http,
+            status_changed: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub fn status_changed(&self) -> Arc<tokio::sync::Notify> {
+        self.status_changed.clone()
     }
 
     /// Replace capability registrations, without disturbing an unchanged provider.
     pub fn set_providers(&self, providers: BTreeMap<String, Arc<dyn EmbeddingProvider>>) {
         *self.providers.write().unwrap() = providers;
+        self.status_changed.notify_waiters();
     }
 
     fn selection(&self, settings: &EmbeddingSettings) -> Selection {
@@ -104,11 +111,16 @@ impl Embeddings {
             let mut state = self.state.lock().unwrap();
             if state.selection.as_ref().is_some_and(|s| s.same(selection)) { return; }
             let previous = state.selection.take();
+            let next_status = if selection.provider.is_some() { "initializing" } else { "disabled or unavailable" };
+            let changed = state.status != next_status;
             *state = State {
                 selection: Some(selection.clone()),
-                status: if selection.provider.is_some() { "initializing".into() } else { "disabled or unavailable".into() },
+                status: next_status.into(),
                 ..State::default()
             };
+            if changed {
+                self.status_changed.notify_waiters();
+            }
             previous.and_then(|s| s.provider)
         };
         if let Some(previous) = previous {
@@ -127,8 +139,9 @@ impl Embeddings {
             None => if settings.provider.is_some() { "向量 Provider 不可用".into() } else { "disabled".into() },
         };
         let mut state = self.state.lock().unwrap();
-        if state.selection.as_ref().is_some_and(|s| s.same(&selection)) {
+        if state.selection.as_ref().is_some_and(|s| s.same(&selection)) && state.status != status {
             state.status = status;
+            self.status_changed.notify_waiters();
         }
     }
 

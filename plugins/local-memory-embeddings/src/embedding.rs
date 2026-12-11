@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -23,16 +23,57 @@ struct Request {
     query: bool,
     answer: oneshot::Sender<Result<Encoded, String>>,
 }
-#[derive(Clone)]
-struct Channels {
-    query: mpsc::Sender<Request>,
-    background: mpsc::Sender<Request>,
+#[derive(Default)]
+struct QueueState {
+    query: VecDeque<Request>,
+    background: VecDeque<Request>,
+    closed: bool,
+}
+#[derive(Default)]
+struct PriorityQueue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+impl PriorityQueue {
+    fn push(&self, req: Request) -> Result<(), &'static str> {
+        let mut q = self.state.lock().unwrap();
+        if q.closed {
+            return Err("embedding worker closed");
+        }
+        if req.query {
+            q.query.push_back(req);
+        } else {
+            q.background.push_back(req);
+        }
+        self.ready.notify_one();
+        Ok(())
+    }
+    fn pop_blocking(&self) -> Option<Request> {
+        let mut q = self.state.lock().unwrap();
+        loop {
+            if let Some(req) = q.query.pop_front().or_else(|| q.background.pop_front()) {
+                return Some(req);
+            }
+            if q.closed {
+                return None;
+            }
+            q = self.ready.wait(q).unwrap();
+        }
+    }
+    fn pop_query(&self) -> Option<Request> {
+        self.state.lock().unwrap().query.pop_front()
+    }
+    fn close(&self) {
+        let mut q = self.state.lock().unwrap();
+        q.closed = true;
+        self.ready.notify_all();
+    }
 }
 #[derive(Default)]
 struct State {
     key: String,
     status: String,
-    channels: Option<Channels>,
+    queue: Option<Arc<PriorityQueue>>,
     generation: u64,
     init: Option<tokio::task::AbortHandle>,
 }
@@ -64,6 +105,7 @@ impl Embeddings {
     pub fn deactivate(&self) {
         let mut state = self.state.lock().unwrap();
         if let Some(init) = state.init.take() { init.abort(); }
+        if let Some(queue) = state.queue.take() { queue.close(); }
         *state = State::default();
     }
     /// Initialization/download never blocks a task. Failures retry after the worker's backoff.
@@ -74,6 +116,7 @@ impl Embeddings {
             return;
         }
         if let Some(init) = s.init.take() { init.abort(); }
+        if let Some(queue) = s.queue.take() { queue.close(); }
         let generation = self.next.fetch_add(1, Ordering::Relaxed);
         *s = State {
             key: key.clone(),
@@ -93,29 +136,17 @@ impl Embeddings {
                         .name("polaris-embedding".into())
                         .spawn(move || match load_model(&dir) {
                             Ok(mut model) => {
-                                let (qtx, qrx) = mpsc::channel();
-                                let (btx, brx) = mpsc::channel();
+                                let queue = Arc::new(PriorityQueue::default());
                                 {
                                     let mut s = this2.state.lock().unwrap();
                                     if s.generation != generation {
                                         return;
                                     }
-                                    s.channels = Some(Channels {
-                                        query: qtx,
-                                        background: btx,
-                                    });
+                                    s.queue = Some(queue.clone());
                                     s.status =
                                         "local: ready (384 dimensions, CPU threads=2)".into();
                                 }
-                                loop {
-                                    let req = match qrx.recv_timeout(Duration::from_millis(5)) {
-                                        Ok(r) => r,
-                                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                                        Err(_) => match brx.try_recv() {
-                                            Ok(r) => r,
-                                            Err(_) => continue,
-                                        },
-                                    };
+                                while let Some(req) = queue.pop_blocking() {
                                     if req.answer.is_closed() {
                                         continue;
                                     }
@@ -123,7 +154,7 @@ impl Embeddings {
                                         &mut model,
                                         req.texts,
                                         req.query,
-                                        if req.query { None } else { Some(&qrx) },
+                                        if req.query { None } else { Some(&queue) },
                                     );
                                     let _ = req.answer.send(res);
                                 }
@@ -143,13 +174,13 @@ impl Embeddings {
         let mut s = self.state.lock().unwrap();
         if s.generation == generation {
             s.status = msg.into();
-            s.channels = None;
+            if let Some(queue) = s.queue.take() { queue.close(); }
         }
     }
     pub fn retry(&self, settings: &LocalConfig) {
         let key = Self::key(settings);
         let mut s = self.state.lock().unwrap();
-        if s.key == key && s.channels.is_none() && s.status.contains("failed") {
+        if s.key == key && s.queue.is_none() && s.status.contains("failed") {
             s.key.clear();
         }
         drop(s);
@@ -402,9 +433,9 @@ impl Embeddings {
         query: bool,
     ) -> Result<Encoded, String> {
         self.ensure(settings);
-        let (generation, channels) = {
+        let (generation, queue) = {
             let state = self.state.lock().unwrap();
-            (state.generation, state.channels.clone().ok_or("local model not ready")?)
+            (state.generation, state.queue.clone().ok_or("local model not ready")?)
         };
         let (tx, rx) = oneshot::channel();
         let req = Request {
@@ -412,13 +443,7 @@ impl Embeddings {
             query,
             answer: tx,
         };
-        (if query {
-            channels.query
-        } else {
-            channels.background
-        })
-        .send(req)
-        .map_err(|_| "embedding worker closed")?;
+        queue.push(req)?;
         let res = rx.await.map_err(|_| "embedding request cancelled")??;
         if self.state.lock().unwrap().generation != generation {
             return Err("embedding model changed during request".into());
@@ -471,7 +496,7 @@ fn encode(
     model: &mut TextEmbedding,
     texts: Vec<String>,
     query: bool,
-    priority: Option<&mpsc::Receiver<Request>>,
+    priority: Option<&PriorityQueue>,
 ) -> Result<Encoded, String> {
     let mut tokenizer = model.tokenizer.clone();
     // Fastembed has already intersected the tokenizer's declared maximum
@@ -516,7 +541,7 @@ fn encode(
     let mut vectors = Vec::with_capacity(chunks.len());
     for batch in chunks.chunks(if query { 4 } else { 1 }) {
         if let Some(priority) = priority {
-            while let Ok(request) = priority.try_recv() {
+            while let Some(request) = priority.pop_query() {
                 if !request.answer.is_closed() {
                     let result = encode(model, request.texts, true, None);
                     let _ = request.answer.send(result);

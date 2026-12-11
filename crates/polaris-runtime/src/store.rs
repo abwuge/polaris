@@ -16,7 +16,7 @@ use polaris_core::{
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Pool, Row, Sqlite, SqliteConnection};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
 
 /// Images supplied by a new request are part of its identity. A restart instead
@@ -116,6 +116,8 @@ pub struct Store {
     pub(crate) secret_cache: Arc<Mutex<SecretCache>>,
     pub(crate) chat_ready: broadcast::Sender<TaskId>,
     updates: broadcast::Sender<TaskUpdate>,
+    memory_changed: broadcast::Sender<()>,
+    memory_work: Arc<Notify>,
 }
 
 impl Store {
@@ -144,6 +146,8 @@ impl Store {
             secret_cache: Arc::new(Mutex::new(SecretCache::default())),
             chat_ready: broadcast::channel(64).0,
             updates: broadcast::channel(1024).0,
+            memory_changed: broadcast::channel(64).0,
+            memory_work: Arc::new(Notify::new()),
         };
         store.initialize_schema().await?;
         store.initialize_chat_schema().await?;
@@ -156,6 +160,22 @@ impl Store {
 
     pub fn subscribe_updates(&self) -> broadcast::Receiver<TaskUpdate> {
         self.updates.subscribe()
+    }
+
+    pub fn subscribe_memory_changed(&self) -> broadcast::Receiver<()> {
+        self.memory_changed.subscribe()
+    }
+
+    pub fn notify_memory_changed(&self) {
+        let _ = self.memory_changed.send(());
+    }
+
+    pub(crate) fn notify_memory_work(&self) {
+        self.memory_work.notify_one();
+    }
+
+    pub(crate) fn memory_work(&self) -> &Arc<Notify> {
+        &self.memory_work
     }
 
     pub(crate) fn publish_chat(&self, task: TaskId, ids: Vec<Uuid>) {

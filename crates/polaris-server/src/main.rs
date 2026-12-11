@@ -222,33 +222,32 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
 
     if let Some(plugins) = state.plugins.clone() {
         let events = state.global_tx.clone();
+        let changed = plugins.changed();
         tokio::spawn(async move {
-            let mut previous = Vec::new();
             loop {
-                let current = plugins.list().await.into_iter().map(|p| (p.manifest.id, p.enabled, p.error)).collect::<Vec<_>>();
-                if current != previous {
-                    previous = current;
-                    let _ = events.send(polaris_protocol::ServerEvent::PluginsChanged);
-                    let _ = events.send(polaris_protocol::ServerEvent::ProvidersChanged);
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                changed.notified().await;
+                let _ = events.send(polaris_protocol::ServerEvent::PluginsChanged);
+                let _ = events.send(polaris_protocol::ServerEvent::ProvidersChanged);
             }
         });
     }
 
     let memory_tx = state.global_tx.clone();
-    let memory_store = store.clone();
+    let mut memory_events = store.subscribe_memory_changed();
+    let embedding_status = notify_memory.embeddings.status_changed();
     tokio::spawn(async move {
-        let mut last = String::new();
         loop {
-            if let Ok(signature) = memory_store.memory_signature().await {
-                let signature = format!("{}:{}", signature, notify_memory.embeddings.status());
-                if signature != last {
-                    last = signature;
-                    let _ = memory_tx.send(polaris_protocol::ServerEvent::MemoryChanged);
-                }
+            tokio::select! {
+                res = memory_events.recv() => match res {
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                () = embedding_status.notified() => {}
             }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            // Coalesce bursty memory writes into one client refresh.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            while memory_events.try_recv().is_ok() {}
+            let _ = memory_tx.send(polaris_protocol::ServerEvent::MemoryChanged);
         }
     });
 

@@ -206,6 +206,7 @@ impl MemoryService {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.store.notify_memory_changed();
         if result.is_ok() && (!continue_review || !more_peers) {
             self.mark_dream_review(&anchor).await?;
         }

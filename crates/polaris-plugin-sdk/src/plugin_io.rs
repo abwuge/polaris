@@ -16,7 +16,7 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
-    sync::{mpsc, oneshot, Semaphore},
+    sync::{mpsc, oneshot, watch, Semaphore},
 };
 
 pub const VERSION: u32 = 3;
@@ -69,6 +69,7 @@ pub struct Worker {
     task: tokio::task::AbortHandle,
     capacity: Semaphore,
     alive: Arc<AtomicBool>,
+    closed: watch::Sender<bool>,
 }
 
 struct Cancel<'a> {
@@ -102,6 +103,8 @@ impl Worker {
         let (jobs, mut queue) = mpsc::unbounded_channel();
         let alive = Arc::new(AtomicBool::new(true));
         let running = alive.clone();
+        let (closed, _) = watch::channel(false);
+        let closed_tx = closed.clone();
         let task = tokio::spawn(async move {
             // Reading and writing must be independently polled. Large requests
             // and responses can each exceed an OS pipe's capacity.
@@ -150,6 +153,7 @@ impl Worker {
                 _ = reader => {},
             }
             running.store(false, Ordering::Release);
+            closed_tx.send_replace(true);
             queue.close();
             drop(pending);
             drop(queue);
@@ -161,7 +165,12 @@ impl Worker {
             task: task.abort_handle(),
             capacity: Semaphore::new(MAX_IN_FLIGHT),
             alive,
+            closed,
         }))
+    }
+
+    pub fn closed(&self) -> watch::Receiver<bool> {
+        self.closed.subscribe()
     }
 
     pub fn is_alive(&self) -> bool {
@@ -170,6 +179,7 @@ impl Worker {
 
     pub fn stop(&self) {
         self.alive.store(false, Ordering::Release);
+        self.closed.send_replace(true);
         self.task.abort();
     }
 

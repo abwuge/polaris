@@ -221,7 +221,7 @@ impl RunContext {
         workspace: PathBuf,
     ) -> BoxFuture<'a, Result<ReviewedCompletion>> {
         Box::pin(async move {
-            let role = self.runner.active_roles.register(&node);
+            let role = self.runner.active_roles.register(&node, &self.runner.cancel);
             let previous_node = if node.id == self.root {
                 self.round.prior_root.clone().unwrap_or_else(|| node.clone())
             } else { node.clone() };
@@ -803,7 +803,7 @@ impl RunContext {
                         if node.id == self.root {
                             self.process_chat().await?;
                         }
-                        if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
+                        if stop.is_cancelled() {
                             return Err(OrchestratorError::Cancelled);
                         }
                         if self.request_revision(node).await? != user_seq {
@@ -885,7 +885,7 @@ impl RunContext {
         let mut watchdog = tokio::time::interval(Duration::from_secs(15));
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            if self.runner.updating.load(Ordering::SeqCst) {
+            if self.is_updating() {
                 return work.await;
             }
             let pending = async {
@@ -950,6 +950,7 @@ impl RunContext {
     ) -> Result<TaskStatus> {
         let stop = self.runner.active_roles.token(parent.id).expect("waiting owner is active");
         let mut updates = self.runner.store.subscribe_updates();
+        let mut updating = self.runner.updating.clone();
         let work = async {
             loop {
                 self.check_request_admission()?;
@@ -959,9 +960,20 @@ impl RunContext {
                 if !matches!(row.status, TaskStatus::Pending | TaskStatus::Running) {
                     return Ok(row.status);
                 }
-                // Event driven status reads; timeout only checks cancellation
-                // and graceful update, not the model.
-                let _ = tokio::time::timeout(Duration::from_millis(500), updates.recv()).await;
+                let deadline = self.wall_clock_deadline();
+                let budget_timer = async {
+                    match deadline {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Err(OrchestratorError::Cancelled),
+                    Ok(_) = updating.wait_for(|u| *u) => return Err(OrchestratorError::PausedForUpdate),
+                    _ = budget_timer => {}
+                    _ = updates.recv() => {}
+                }
             }
         };
         let mut owner = parent.clone();
@@ -1239,7 +1251,7 @@ impl RunContext {
     ) -> Result<(Option<String>, bool)> {
         use crate::executor::ExecutorStep;
         let depth = control.pending_effects.len();
-        if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
+        if stop.is_cancelled() {
             usage.add(executor.take_usage());
             self.charge(usage, 0).await?;
             return Err(OrchestratorError::Cancelled);
@@ -1362,10 +1374,10 @@ impl RunContext {
         let mut observations = Vec::new();
         let mut reservations = DelegationReservations { active: &self.delegated_in_flight, ids: Vec::new() };
         for task in tasks {
-            if stop.is_cancelled() || self.runner.cancel.load(Ordering::SeqCst) {
+            if stop.is_cancelled() {
                 break;
             }
-            if self.runner.updating.load(Ordering::SeqCst) {
+            if self.is_updating() {
                 observations.push(format!("{}：服务更新，子任务尚未启动。", task.title));
                 continue;
             }
@@ -1476,7 +1488,7 @@ impl RunContext {
                 self.save_node(&node).await?;
                 observations.push(format!("{} [{}]: {}", node.title, node.id, node.result));
                 reservations.release(node.id);
-                if !children.is_empty() && !self.runner.updating.load(Ordering::SeqCst) {
+                if !children.is_empty() && !self.is_updating() {
                     if let Some(notices) = &notices {
                         let _ = notices.send(WaitingTrigger::ChildFailed {
                             id: node.id, title: node.title, result: node.result,
@@ -1492,7 +1504,7 @@ impl RunContext {
             let mut merge_failed = false;
             let worker_succeeded = result.is_ok();
             let result = match result {
-                Ok(ReviewedCompletion { summary, revision, .. }) if !stop.is_cancelled() && !self.runner.cancel.load(Ordering::SeqCst) => {
+                Ok(ReviewedCompletion { summary, revision, .. }) if !stop.is_cancelled() => {
                     match checkout.integrate_async(workspace.to_owned()).await {
                         Ok(()) => {
                             self.runner.store.complete_role_deliveries(self.task, node.id, revision).await?;
