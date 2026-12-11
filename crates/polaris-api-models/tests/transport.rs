@@ -314,6 +314,8 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
     assert_eq!(compacted.usage.total(), 52);
     assert_eq!(compacted.usage.cached_input_tokens, Some(42));
     let mut next = input;
+    next.system=None;
+    next.messages.clear();
     next.messages.push(polaris_plugin_sdk::llm::Message {role:polaris_plugin_sdk::llm::Role::User,content:"unseen result".into(),images:vec![]});
     next.replay = Some(polaris_plugin_sdk::llm::ReplayHistory {
         sent_len: compacted.output.len(), input: compacted.output, ..replay
@@ -391,7 +393,7 @@ fn executor_client(address: std::net::SocketAddr) -> std::sync::Arc<dyn LlmClien
 }
 
 #[tokio::test]
-async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_eviction() {
+async fn websocket_appends_to_native_prefix_and_reuses_it_after_eviction() {
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -437,9 +439,8 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
         ws_complete(&mut ws, "resp_second").await;
 
         let changed = ws_request(&mut ws).await;
-        assert!(changed.get("previous_response_id").is_none());
-        assert_eq!(changed["input"][0]["content"], "corrected goal");
-        assert_eq!(changed["input"].as_array().unwrap().len(), 2);
+        assert_eq!(changed["previous_response_id"],"resp_second");
+        assert_eq!(changed["input"],json!([{"role":"user","content":"corrected goal"}]));
         ws_complete(&mut ws, "resp_fresh").await;
 
         let evicted = ws_request(&mut ws).await;
@@ -458,8 +459,9 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
         assert_eq!(
             rebuilt["input"],
             json!([
-                {"role":"user","content":"corrected goal"},
+                {"role":"user","content":"Return JSON"},
                 {"role":"user","content":"tool output"},
+                {"role":"user","content":"corrected goal"},
                 {"role":"user","content":"another step"}
             ])
         );
@@ -479,13 +481,13 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
         let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
         let reconnected = ws_request(&mut ws).await;
         assert!(reconnected.get("previous_response_id").is_none());
-        assert_eq!(reconnected["input"].as_array().unwrap().len(), 6);
-        assert_eq!(reconnected["input"][3]["role"], "assistant");
-        assert_eq!(reconnected["input"][3]["content"][0]["text"], "ok");
-        assert!(reconnected["input"][3].get("id").is_none());
-        assert_eq!(reconnected["input"][4]["encrypted_content"], "opaque-fixture");
+        assert_eq!(reconnected["input"].as_array().unwrap().len(), 7);
+        assert_eq!(reconnected["input"][4]["role"], "assistant");
+        assert_eq!(reconnected["input"][4]["content"][0]["text"], "ok");
         assert!(reconnected["input"][4].get("id").is_none());
-        assert_eq!(reconnected["input"][5]["content"], "after disconnect");
+        assert_eq!(reconnected["input"][5]["encrypted_content"], "opaque-fixture");
+        assert!(reconnected["input"][5].get("id").is_none());
+        assert_eq!(reconnected["input"][6]["content"], "after disconnect");
         ws_complete(&mut ws, "resp_reconnected").await;
     });
 
@@ -496,28 +498,19 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
     assert_eq!(response.text, "ok");
     assert_eq!(response.usage.cached_input_tokens, Some(12));
     request.replay = response.replay;
+    request.messages.clear();
+    request.system=None;
     request.messages.push(Message {
         role: Role::User,
         images: Vec::new(),
         content: "tool output".into(),
     });
     request.replay = client.complete(request.clone()).await.unwrap().replay;
-    request.messages[0].content = "corrected goal".into();
-    assert!(client.complete(request.clone()).await.is_err());
-    // Only an explicitly authorized reset may discard the old native window.
-    request.replay = None;
-    request.replay = client.complete(request.clone()).await.unwrap().replay;
-    request.messages.push(Message {
-        role: Role::User,
-        images: Vec::new(),
-        content: "another step".into(),
-    });
-    request.replay = client.complete(request.clone()).await.unwrap().replay;
-    request.messages.push(Message {
-        role: Role::User,
-        images: Vec::new(),
-        content: "after disconnect".into(),
-    });
+    request.messages[0].content="corrected goal".into();
+    request.replay=client.complete(request.clone()).await.unwrap().replay;
+    request.messages[0].content="another step".into();
+    request.replay=client.complete(request.clone()).await.unwrap().replay;
+    request.messages[0].content="after disconnect".into();
     drop(client);
     let client = executor_client(address);
     request.replay = serde_json::from_str(&serde_json::to_string(&request.replay).unwrap()).unwrap();
@@ -554,6 +547,8 @@ async fn idle_websocket_answers_ping_and_retains_continuation() {
         .await
         .unwrap()
         .unwrap();
+    request.messages.clear();
+    request.system=None;
     request.messages.push(Message {
         role: Role::User,
         images: Vec::new(),
@@ -709,6 +704,8 @@ async fn cancelling_websocket_continuation_drops_socket_and_parent() {
         };
         let (response, mut ws) = tokio::join!(client.complete(request.clone()), server);
         request.replay = response.unwrap().replay;
+        request.messages.clear();
+        request.system=None;
 
         request.messages.push(Message {
             role: Role::User,
@@ -738,7 +735,9 @@ async fn cancelling_websocket_continuation_drops_socket_and_parent() {
             let mut ws = accept_async(socket).await.unwrap();
             let rebuilt = ws_request(&mut ws).await;
             assert!(rebuilt.get("previous_response_id").is_none());
-            assert_eq!(rebuilt["input"], json!(request.response_input()));
+            let mut expected=request.replay.as_ref().unwrap().input.clone();
+            expected.extend(request.response_input());
+            assert_eq!(rebuilt["input"], json!(expected));
             ws_complete(&mut ws, "resp_rebuilt").await;
         };
         let (response, ()) = tokio::join!(client.complete(request.clone()), server);

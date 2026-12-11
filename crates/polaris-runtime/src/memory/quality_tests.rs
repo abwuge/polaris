@@ -55,7 +55,7 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
         );
     }
     let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.context.trigger_bytes = Some(1);
+    settings.context.enabled = false;
     service.store.save_app_settings(&settings).await.unwrap();
     let workspace = ws.path().join("child-worktree");
     std::fs::create_dir(&workspace).unwrap();
@@ -76,8 +76,7 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
         }
         let quality = AgentId::new();
         let wrapped = service.client(reviewer.clone(), task, AgentRole::QualityGate, quality);
-        let gate = crate::qa::QualityGate::new(wrapped, ModelId::new("reviewer"))
-            .with_chat(service.store.clone(), quality);
+        let gate = crate::qa::QualityGate::new(wrapped, ModelId::new("reviewer"),service.store.clone(),quality);
         for proposal in ["first submission", "adjusted submission"] {
             gate.evaluate_at(
                 task,
@@ -141,8 +140,9 @@ async fn historical_role_chat_uses_the_addressed_question_and_replans_under_real
         async fn complete(&self,request:LlmRequest)->std::result::Result<LlmResponse,LlmError>{
             let (need,workspace)=crate::acquisition::FRAME.with(|f|(f.need.clone(),f.workspace.clone()));
             let bytes=crate::llm::capacity::ObservedContext::base_bytes(&request);
+            let limit=if request.has_images(){32_000}else{20_000};
             self.0.lock().unwrap().push((need,workspace,request));
-            if bytes>14_000 {return Err(LlmError::ContextLength);}
+            if bytes>limit {return Err(LlmError::ContextLength);}
             Ok(LlmResponse{text:r#"{"reply":"Reviewed the addressed evidence","handoffs":[]}"#.into(),
                 usage:Default::default(),replay:None})
         }
@@ -176,7 +176,7 @@ async fn historical_role_chat_uses_the_addressed_question_and_replans_under_real
         recipients:vec![worker],broadcast:false,confirmation:None,private:true,images:vec![],
         quote:Some(ChatQuote{source:ChatQuoteSource::Message{message_id:quoted.id},text:"END_OF_CAPTURE".into()})}).await.unwrap();
     let limited=Arc::new(Limited::default());
-    let model:Arc<dyn LlmClient>=limited.clone();
+    let model=crate::chat::persistent_reply_client(&service.store,task,worker,limited.clone());
     let context=||ReplyContext{memory:Some(&service),models:None,task_tokens_left:None};
     let (sent,_)=respond_pending_with_context(&service.store,task,worker,&model,&ModelId::new("limited"),context()).await.unwrap();
     assert!(sent);
@@ -213,7 +213,7 @@ async fn historical_role_chat_uses_the_addressed_question_and_replans_under_real
     assert!(wire.contains(&ids[0]), "the previously presented memory must remain in the original prefix");
     assert!(!wire.contains(&ids[1]), "an image-only question must not recall unrelated log text");
     let prior = calls[..calls.len()-1].iter().rev().find(|(_,_,req)|
-        crate::llm::capacity::ObservedContext::base_bytes(req) <= 14_000 && !req.has_images()).unwrap();
+        crate::llm::capacity::ObservedContext::base_bytes(req) <= 20_000 && !req.has_images()).unwrap();
     assert!(last.response_input().starts_with(&prior.2.response_input()));
 }
 

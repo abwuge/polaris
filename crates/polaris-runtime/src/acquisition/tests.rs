@@ -476,14 +476,14 @@ async fn delivered_shared_evidence_survives_query_change_restart_and_native_comp
     store.save_app_settings(&settings).await.unwrap();
     let provider = Arc::new(NativeFixture::default());
     let service = MemoryService::new(store.clone(), dir.path().into());
-    let client = service.client(durable::scoped(provider.clone(), store.clone(), task, agent),
+    let client = service.enrich(durable::scoped(provider.clone(), store.clone(), task, agent),
         task, AgentRole::Executor, agent);
     let mut req = crate::roles::message_request(&ModelId::from("gpt-test"), "fixed system",
         Some("shared-prefix".into()), vec![Message {role:Role::User, images:vec![],content:"use evidence".into()}]);
     FRAME.scope(Frame { workspace:dir.path().into(), need:"use shared evidence".into(),
         nominated:vec![source.id], ..Default::default() }, client.complete(req.clone())).await.unwrap();
     let first = provider.windows.lock().unwrap()[0].clone();
-    assert!(serde_json::to_string(&first.logical_input).unwrap().contains("UNIQUE_WIRE_MARKER"));
+    assert!(serde_json::to_string(&first.input).unwrap().contains("UNIQUE_WIRE_MARKER"));
     drop(client);
     drop(service);
     drop(store);
@@ -492,28 +492,26 @@ async fn delivered_shared_evidence_survives_query_change_restart_and_native_comp
     settings.memory.recall_max_chars = Some(0);
     store.save_app_settings(&settings).await.unwrap();
     let service = MemoryService::new(store.clone(), dir.path().into());
-    let client = service.client(durable::scoped(provider.clone(), store.clone(), task, agent),
+    let client = service.enrich(durable::scoped(provider.clone(), store.clone(), task, agent),
         task, AgentRole::Executor, agent);
     let frame = Frame { workspace:dir.path().into(), need:"different question".into(), ..Default::default() };
-    req.messages.push(Message {role:Role::User,images:vec![],content:"different question".into()});
+    req.messages=vec![Message {role:Role::User,images:vec![],content:"different question".into()}];
     FRAME.scope(frame.clone(),client.complete(req.clone())).await.unwrap();
     let second = provider.windows.lock().unwrap()[1].clone();
-    assert!(second.logical_input.starts_with(&first.logical_input));
     assert!(second.input.starts_with(&first.input));
     assert_eq!(provider.requests.lock().unwrap()[1].replay.as_ref(),Some(&first));
 
-    req.messages.push(Message {role:Role::User,images:vec![],content:"continue after compaction".into()});
+    req.messages=vec![Message {role:Role::User,images:vec![],content:"continue after compaction".into()}];
     let compact = polaris_core::ContextSettings {enabled:true,trigger_bytes:Some(1),..Default::default()};
-    let (result,_) = FRAME.scope(frame.clone(),durable::complete_window(client.as_ref(),req.clone(),&compact,None)).await;
+    let (result,_,_) = FRAME.scope(frame.clone(),durable::complete_window(&compact,None,uuid::Uuid::new_v4(),client.complete(req.clone()))).await;
     result.unwrap();
     let third = provider.windows.lock().unwrap()[2].clone();
-    assert!(third.logical_input.starts_with(&second.logical_input));
     assert_eq!(provider.compactions.lock().unwrap()[0].replay.as_ref(),Some(&second));
     assert_eq!(third.input[0]["encrypted_content"],"provider fixture compacted");
     assert_eq!(third.input[0]["retained_field"],true);
 
     store.set_memory_task_enabled(owner,false).await.unwrap();
-    req.messages.push(Message {role:Role::User,images:vec![],content:"after revocation".into()});
+    req.messages=vec![Message {role:Role::User,images:vec![],content:"after revocation".into()}];
     FRAME.scope(frame,client.complete(req)).await.unwrap();
     let requests = provider.requests.lock().unwrap();
     assert!(requests[3].replay.is_none());

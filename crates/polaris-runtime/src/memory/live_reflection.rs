@@ -24,10 +24,6 @@ pub(super) struct LiveResult {
 }
 
 impl LiveReflection {
-    pub(crate) fn follows(&self, archived_steps: usize) -> bool {
-        self.observations[0].0 > archived_steps
-    }
-
     pub(crate) fn instruction(&self) -> String {
         let observations: Vec<_> = self
             .observations
@@ -69,7 +65,6 @@ Observations: {}"#,
 }
 
 impl crate::executor::StepExtension for LiveReflection {
-    fn follows(&self, archived_steps: usize) -> bool { self.follows(archived_steps) }
     fn instruction(&self) -> String { self.instruction() }
     fn result(&self, response: &str) -> Option<serde_json::Value> {
         serde_json::to_value(self.result(response)?).ok()

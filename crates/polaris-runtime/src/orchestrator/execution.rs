@@ -336,20 +336,12 @@ impl RunContext {
         // obtained from the role's durable transcript and control projection.
         let client = binding.client.execution_session().unwrap_or_else(|| binding.client.clone());
         let output_ceiling = self.output_ceiling(node, &binding.model).await;
-        let context_client = binding.client.clone();
-        // Non-native summaries use this client. Native compaction runs at the
-        // durable business provider boundary with its original replay and budget.
-        let context_client = if self.allowance.is_some() {
-            crate::llm::durable::scoped_with_budget(
-                context_client, self.runner.store.clone(), self.task, node.id, self.allowance.clone(), output_ceiling)
-        } else { context_client };
-        let context_client = crate::llm::retry::scoped(context_client, self.task, node.id);
         let mut executor = Executor::new(
             self.runner.scoped_client(self.task, node, client, self.allowance.clone(), output_ceiling),
             binding.model.clone(), workspace.clone(), goal.clone(),
             node.verification.as_ref().map(|v| v.criteria.clone()).unwrap_or_default(),
         )
-        .with_context(self.runner.config.context.clone(), context_client)
+        .with_context(self.runner.config.context.clone())
         .with_agent(node.id)
         .with_durable_context(self.runner.store.clone(), self.task, node.id);
         if let Some(selection)=&self.runner.model_selection {
@@ -735,8 +727,8 @@ impl RunContext {
                                 .unwrap_or_else(|| binding.client.clone());
                             QualityGate::new(
                                 self.runner.scoped_client(self.task, &quality, client, self.allowance.clone(), self.output_ceiling(&quality, &binding.model).await),
-                                binding.model.clone(),
-                            ).with_chat(self.runner.store.clone(), quality.id).with_limits(
+                                binding.model.clone(),self.runner.store.clone(),quality.id,
+                            ).with_limits(
                                 match &self.runner.model_selection {
                                     Some(selection) => selection.models.limits_for(self.task, quality.role, &binding.model.0).await,
                                     None => None,

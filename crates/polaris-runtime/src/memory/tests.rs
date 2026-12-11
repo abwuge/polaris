@@ -624,27 +624,13 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     let client = service.client(capture.clone(), task, AgentRole::Executor, agent);
     let mut request = request();
     request.prompt_cache_key = Some("execution".into());
-    request.messages.push(Message {
-        role: Role::User,
-        images: Vec::new(),
-        content: "violet".into(),
-    });
+    request.messages[0].content="violet".into();
     client.complete(request.clone()).await.unwrap();
     drop(client);
     let client = service.client(capture.clone(), task, AgentRole::Executor, agent);
-    for _ in 0..3 {
-        request.messages.push(Message {
-            role: Role::User,
-            images: Vec::new(),
-            content: "amber".into(),
-        });
-    }
+    request.messages[0].content="amber".into();
     client.complete(request.clone()).await.unwrap();
-    request.messages.push(Message {
-        role: Role::User,
-        images: Vec::new(),
-        content: "amber is still relevant in the next observation".into(),
-    });
+    request.messages[0].content="amber is still relevant in the next observation".into();
     client.complete(request.clone()).await.unwrap();
 
     let amber_id = amber.id.clone();
@@ -657,13 +643,7 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
         .unwrap();
     client.complete(request.clone()).await.unwrap();
 
-    for _ in 0..3 {
-        request.messages.push(Message {
-            role: Role::User,
-            images: Vec::new(),
-            content: "violet".into(),
-        });
-    }
+    request.messages[0].content="violet".into();
     client.complete(request.clone()).await.unwrap();
 
     let violet_id = violet.id.clone();
@@ -675,11 +655,7 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
         .await
         .unwrap()
         .after;
-    request.messages.push(Message {
-        role: Role::User,
-        images: Vec::new(),
-        content: "amber".into(),
-    });
+    request.messages[0].content="amber".into();
     client.complete(request.clone()).await.unwrap();
 
     let version = violet.version;
@@ -708,12 +684,12 @@ async fn execution_recall_sends_deltas_and_drops_revoked_history() {
     let disabled = requests[7].response_input();
     assert!(after.starts_with(&before));
     assert!(repeated.starts_with(&after));
-    assert_eq!(repeated.len(), after.len() + 1);
+    assert_eq!(repeated.len(), after.len() + 2); // Original assistant reply, then the new observation.
     assert!(amended.starts_with(&repeated));
     assert!(reactivated.starts_with(&amended));
     assert!(archived.starts_with(&reactivated));
-    assert!(revoked.starts_with(&disabled));
-    assert_eq!(revoked.len(), disabled.len() + 1);
+    assert!(!revoked.starts_with(&archived));
+    assert!(!disabled.starts_with(&revoked)); // Explicit authorization changes open new windows.
 
     let delta = |items: &[serde_json::Value]| -> serde_json::Value {
         let content = items.last().unwrap()["content"].as_str().unwrap();
@@ -1836,19 +1812,22 @@ async fn unchanged_execution_reuses_recall_but_observations_and_revocations_inva
     let client = service.client(capture.clone(), task, AgentRole::Executor, agent);
     let mut input = request();
     input.prompt_cache_key = Some("round-reuse".into());
-    client.complete(input.clone()).await.unwrap();
+    let frame=crate::acquisition::Frame{workspace:tmp.path().into(),need:"rust memory recall".into(),..Default::default()};
+    crate::acquisition::FRAME.scope(frame.clone(),client.complete(input.clone())).await.unwrap();
+    input.messages.clear();
 
-    client.complete(input.clone()).await.unwrap();
+    crate::acquisition::FRAME.scope(frame.clone(),client.complete(input.clone())).await.unwrap();
     let count = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_usages")
         .fetch_one(&service.store.pool).await.unwrap() };
     assert_eq!(count().await, 1);
     input.messages.push(Message { role: Role::User, images: vec![], content: "new tool observation".into() });
-    client.complete(input.clone()).await.unwrap();
+    crate::acquisition::FRAME.scope(frame.clone(),client.complete(input.clone())).await.unwrap();
     assert_eq!(count().await, 2);
     let mut revoked = memory.clone();
     revoked.status = "deleted".into();
     service.store.memory_commit(revoked, memory.version, "user", "revocation").await.unwrap();
-    client.complete(input).await.unwrap();
+    input.messages.clear();
+    crate::acquisition::FRAME.scope(frame,client.complete(input)).await.unwrap();
     assert_eq!(count().await, 3);
     let requests = capture.0.lock().unwrap();
     let first = serde_json::to_string(&requests[0].response_input()).unwrap();

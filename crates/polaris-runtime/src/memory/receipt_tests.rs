@@ -93,47 +93,19 @@ fn budget_item(id: &str, content: &str) -> ContextItem {
 
 #[test]
 fn lowering_wire_budget_preserves_an_unchanged_selection() {
-    let retired = budget_item("first", &"前次已退场的材料".repeat(80));
-    let kept = budget_item("second", "继续使用的材料");
-    let project = |history: &mut RecallHistory, item: ContextItem, budget| {
-        let mut req = request();
-        history.apply(
-            &mut req,
-            vec![item],
-            HistoryValidation::default(),
-            None,
-            budget,
-        );
-        req
-    };
-
-    let mut history = RecallHistory::default();
-    project(&mut history, retired.clone(), 6000);
-    let before = project(&mut history, kept.clone(), 6000);
-    assert!(before
-        .messages
-        .iter()
-        .any(|m| m.content.contains(&retired.content)));
-    assert!(before
-        .messages
-        .iter()
-        .any(|m| m.content.contains(&kept.content)));
-
-    let mut fresh = RecallHistory::default();
-    project(&mut fresh, kept.clone(), 6000);
-    let budget = fresh.prompt.added_chars() as u32;
-    assert!(history.prompt.added_chars() > budget as usize);
-    let after = project(&mut history, kept.clone(), budget);
-    assert!(history.prompt.added_chars() > budget as usize);
-    assert_eq!(after.response_input(), before.response_input());
-    assert!(after
-        .messages
-        .iter()
-        .any(|m| m.content.contains(&kept.content)));
-    assert!(after
-        .messages
-        .iter()
-        .any(|m| m.content.contains(&retired.content)));
+    let first=budget_item("first",&"前次已读取的原文".repeat(80));
+    let second=budget_item("second","新的原文");
+    let mut history=RecallHistory::default();
+    let mut req=request();
+    history.append(&mut req,vec![first.clone()],HistoryValidation::default(),None,6000);
+    assert!(req.messages.last().unwrap().content.contains(&first.content));
+    let known=history.known.clone();
+    let mut next=request();
+    history.append(&mut next,vec![second],HistoryValidation::default(),None,1);
+    assert_eq!(next.messages.len(),1);
+    assert_eq!(history.known,known);
+    // A producer never adds old material to a new request. The window owns it.
+    assert!(!next.messages.iter().any(|m|m.content.contains(&first.content)));
 }
 
 #[test]
@@ -151,13 +123,12 @@ fn sub_envelope_budgets_do_not_publish_navigation_or_phantom_records() {
     for validation in cases {
         let mut history = RecallHistory::default();
         let mut req = request();
-        history.apply(&mut req, vec![], validation, None, 1);
-        assert_eq!(history.prompt.added_chars(), 0);
+        history.append(&mut req, vec![], validation, None, 1);
         assert_eq!(req.messages.len(), 1);
     }
     let mut history = RecallHistory::default();
     let mut req = request();
-    history.apply(
+    history.append(
         &mut req,
         vec![budget_item("id", "材料")],
         HistoryValidation::default(),

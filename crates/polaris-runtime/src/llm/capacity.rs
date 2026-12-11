@@ -39,17 +39,15 @@ impl Room {
     pub fn for_request(request: &LlmRequest, limits: Option<ModelLimits>, ceiling: Option<u32>, observed: Option<&ObservedContext>) -> Self {
         let mut room = Self { chars: ceiling.unwrap_or(u32::MAX), ..Self::default() };
         let Some(limits) = limits else { return room; };
-        let visible = request.response_input();
-        let input = serde_json::to_vec(&visible).map_or(u32::MAX, |b| u32::try_from(b.len()).unwrap_or(u32::MAX));
-        // A provider may keep additional reasoning/tool prefixes in its replay.
-        let replay = request.replay.as_ref().filter(|r| visible.starts_with(&r.logical_input)).map(|r| {
-            serde_json::to_vec(&r.input).map_or(0, |b| b.len())
-                .saturating_sub(serde_json::to_vec(&r.logical_input).map_or(0, |b| b.len()))
-        }).unwrap_or_default();
-        let compatible = observed.filter(|o| o.input_tokens > 0 && o.model == request.model.0 &&
-            o.system_hash == crate::util::hash(request.system.as_deref().unwrap_or_default()));
-        let input = compatible.map(|o| o.input_tokens.saturating_add(o.output_tokens).saturating_add(input.saturating_sub(o.base_bytes)))
-            .unwrap_or_else(|| input.saturating_add(u32::try_from(replay).unwrap_or(u32::MAX)));
+        let compatible = observed.filter(|o|o.input_tokens>0 && o.model==request.model.0);
+        let mut visible=request.response_input();
+        // The window owner already holds the unchanged developer instruction.
+        if request.system.is_some() && compatible.is_some_and(|o|o.system_hash==crate::util::hash(request.system.as_deref().unwrap_or_default())) {visible.remove(0);}
+        let input=serde_json::to_vec(&visible).map_or(u32::MAX, |b|u32::try_from(b.len()).unwrap_or(u32::MAX));
+        let replay = request.replay.as_ref().map(|r| serde_json::to_vec(&r.input).map_or(0, |b|b.len())).unwrap_or_default();
+        // The request is a suffix, not a full-history estimate.
+        let input=compatible.map(|o|o.input_tokens.saturating_add(o.output_tokens).saturating_add(input))
+            .unwrap_or_else(||input.saturating_add(u32::try_from(replay).unwrap_or(u32::MAX)));
         // A published output maximum is a ceiling, not the expected reply
         // size. Honor an explicit response contract or the last comparable
         // completion. With neither, reserve an answer the size of this input.

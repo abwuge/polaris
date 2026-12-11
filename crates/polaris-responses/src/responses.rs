@@ -95,39 +95,30 @@ pub async fn complete(
     Ok(response)
 }
 
-/// Build the exact full input independently of any live socket. A failed or
-/// cancelled exchange cannot consume the caller's last committed history.
-/// Repeated logical requests replay the previous *input*, not its answer.
+/// Resume directly from the original native window. The caller supplies
+/// additions, not a transcript to compare with or reconstruct.
 pub(crate) fn prepare_replay(endpoint: &str, scope: &str, request: &LlmRequest) -> Result<(ReplayHistory, Option<usize>), LlmError> {
     let scope = format!("{}:{}", endpoint.trim_end_matches('/'), scope);
     let mut parameters = parameters(request);
     if request.prompt_cache_key.is_some() {
         parameters["include"] = json!(["reasoning.encrypted_content"]);
     }
-    let logical_input = request.response_input();
-    let mut appended_at = None;
-    let input = if let Some(previous) = &request.replay {
-        if previous.scope != scope
-            || previous.parameters["model"] != parameters["model"]
-            || previous.parameters["prompt_cache_key"] != parameters["prompt_cache_key"]
-            || previous.sent_len > previous.input.len() {
-            return Err(LlmError::Provider("原生 replay 与当前连接、模型或缓存键不匹配；未重新构建历史。".into()));
+    let added = request.response_input();
+    let (mut input, appended_at) = match &request.replay {
+        Some(previous) => {
+            if previous.scope != scope
+                || previous.parameters["model"] != parameters["model"]
+                || previous.parameters["prompt_cache_key"] != parameters["prompt_cache_key"]
+                || previous.sent_len > previous.input.len() {
+                return Err(LlmError::Provider("原生上下文所属模型、连接或缓存键不匹配".into()));
+            }
+            (previous.input.clone(), (previous.parameters == parameters).then_some(previous.input.len()))
         }
-        let suffix = logical_input.strip_prefix(previous.logical_input.as_slice())
-            .ok_or_else(|| LlmError::Provider("原生 replay 前缀被改写；拒绝静默丢弃原始上下文。".into()))?;
-        if suffix.is_empty() {
-            previous.input[..previous.sent_len].to_vec()
-        } else {
-            if previous.parameters == parameters { appended_at = Some(previous.input.len()); }
-            let mut input = previous.input.clone();
-            input.extend_from_slice(suffix);
-            input
-        }
-    } else {
-        logical_input.clone()
+        None => (Vec::new(), None),
     };
+    input.extend(added);
     let sent_len = input.len();
-    Ok((ReplayHistory { scope, parameters, logical_input, input, sent_len }, appended_at))
+    Ok((ReplayHistory { scope, parameters, input, sent_len }, appended_at))
 }
 pub(crate) fn parameters(request: &LlmRequest) -> Value {
     let mut body = json!({"model":request.model.0,"store":false,"stream":true});

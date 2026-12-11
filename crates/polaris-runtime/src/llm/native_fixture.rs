@@ -16,18 +16,8 @@ impl LlmClient for NativeFixture {
     fn uses_remote_compaction(&self, _: &ModelId) -> bool { true }
 
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        let logical_input = request.response_input();
-        let mut input = match &request.replay {
-            Some(prior) => {
-                let suffix = logical_input.strip_prefix(prior.logical_input.as_slice())
-                    .expect("provider received mismatching original replay");
-                let mut input = prior.input.clone();
-                if suffix.is_empty() { input.truncate(prior.sent_len); }
-                input.extend_from_slice(suffix);
-                input
-            }
-            None => logical_input.clone(),
-        };
+        let mut input=request.replay.as_ref().map(|r|r.input.clone()).unwrap_or_default();
+        input.extend(request.response_input());
         let sent_len = input.len();
         let text = self.answers.lock().unwrap().pop_front().unwrap_or_else(|| "fixture answer".into());
         input.push(json!({"type":"reasoning","encrypted_content":"original fixture reasoning"}));
@@ -35,7 +25,7 @@ impl LlmClient for NativeFixture {
         let replay = ReplayHistory {
             scope: "fixture".into(),
             parameters: json!({"model":request.model.0,"prompt_cache_key":request.prompt_cache_key}),
-            logical_input, input, sent_len,
+            input, sent_len,
         };
         self.requests.lock().unwrap().push(request);
         self.windows.lock().unwrap().push(replay.clone());

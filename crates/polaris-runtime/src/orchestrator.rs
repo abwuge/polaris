@@ -269,9 +269,9 @@ impl Orchestrator {
         let inner = self
             .memory
             .as_ref()
-            .map(|m| m.client(inner.clone(), task, node.role, node.id))
+            .map(|m| m.enrich(inner.clone(), task, node.role, node.id))
             .unwrap_or(inner);
-        crate::chat::scoped_client(inner, self.store.clone(), task, node.id)
+        crate::chat::guidance_client(inner, self.store.clone(), task, node.id)
     }
     pub async fn prepare(&self, text: String) -> Result<TaskId> {
         let goal = Goal {

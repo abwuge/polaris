@@ -1,12 +1,12 @@
-//! Durable provider boundary. Memory and chat composition happen before this
-//! client; each runtime network retry re-enters it. Only successful responses advance
-//! the provider replay prefix, independently of sockets or executor lifetimes.
-use super::{LlmClient, LlmError, LlmRequest, LlmResponse, ReplayHistory, TokenUsage};
+//! The only owner of a model's active context. Callers supply new items;
+//! neither execution records nor retrieval metadata can replace the prefix.
+use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, ReplayHistory, Role, TokenUsage};
 use crate::Store;
-use polaris_core::{AgentId, TaskId};
+use polaris_core::{AgentId, ContextSettings, ModelLimits, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::{collections::BTreeMap, sync::{Arc, Mutex}};
+use uuid::Uuid;
 
 #[cfg(test)]
 pub(crate) fn scoped(inner: Arc<dyn LlmClient>, store: Arc<Store>, task: TaskId, agent: AgentId) -> Arc<dyn LlmClient> {
@@ -20,51 +20,62 @@ pub(crate) fn scoped_with_budget(
     Arc::new(Client { inner, store, task, agent, allowance, output_ceiling })
 }
 
-/// One remote compaction opportunity per executor decision. It is evaluated
-/// only at the provider boundary, after the complete logical request has been
-/// composed and its prefix checked against the last committed provider input.
-pub(crate) struct RemoteCompaction {
-    limits: Option<polaris_core::ModelLimits>,
-    trigger_bytes: Option<u64>,
-    pub force: AtomicBool,
-    pub usage: Mutex<Option<TokenUsage>>,
+/// A generation transaction. Contributors may stage cursors or other domain
+/// metadata; the successful provider response commits them with the window.
+/// No contributor has a write handle to the active prefix.
+struct Turn {
+    id: Uuid,
+    settings: ContextSettings,
+    limits: Option<ModelLimits>,
+    updates: Mutex<BTreeMap<String, Value>>,
+    revocation: Mutex<Option<&'static str>>,
+    compaction: Mutex<TokenUsage>,
+    compacted: Mutex<bool>,
+    reused: Mutex<bool>,
 }
 
-impl RemoteCompaction {
-    pub(crate) fn new(limits: Option<polaris_core::ModelLimits>, trigger_bytes: Option<u64>) -> Self {
-        Self { limits, trigger_bytes, force: AtomicBool::new(false), usage: Mutex::new(None) }
-    }
-
-    fn due(&self, previous: &ReplayHistory, measured: &RequestUsage) -> bool {
-        self.force.load(Ordering::Relaxed)
-            || self.trigger_bytes.is_some_and(|threshold|
-                serde_json::to_vec(&previous.input).is_ok_and(|bytes| bytes.len() as u64 >= threshold))
-            || self.limits.and_then(|limits| limits.input.into_iter().chain(limits.context).min())
-                .is_some_and(|limit| (u64::from(measured.input) + u64::from(measured.output)) * 10 >= u64::from(limit) * 9)
+impl Turn {
+    fn new(id: Uuid, settings: ContextSettings, limits: Option<ModelLimits>) -> Arc<Self> {
+        Arc::new(Self { id, settings, limits, updates: Default::default(), revocation: Default::default(),
+            compaction: Default::default(), compacted: Default::default(), reused:Default::default() })
     }
 }
 
-tokio::task_local! {
-    pub(crate) static REMOTE_COMPACTION: Arc<RemoteCompaction>;
+tokio::task_local! { static TURN: Arc<Turn>; }
+
+pub(crate) async fn in_turn<F: std::future::Future>(call: F) -> F::Output {
+    if TURN.try_with(|_| ()).is_ok() { call.await }
+    else { TURN.scope(Turn::new(Uuid::new_v4(), ContextSettings::default(), None), call).await }
 }
 
-/// Chat and review use the same native window policy as execution. A retry
-/// never edits the logical history; only the provider can compact its prefix.
-pub(crate) async fn complete_window(
-    client: &dyn LlmClient, request: LlmRequest, settings: &polaris_core::ContextSettings,
-    limits: Option<polaris_core::ModelLimits>,
-) -> (Result<LlmResponse, LlmError>, TokenUsage) {
-    if !settings.enabled || !client.uses_remote_compaction(&request.model) {
-        return (client.complete(request).await, TokenUsage::default());
-    }
-    let ticket = Arc::new(RemoteCompaction::new(limits, settings.trigger_bytes));
-    let mut result = REMOTE_COMPACTION.scope(ticket.clone(), client.complete(request.clone())).await;
-    if matches!(result, Err(LlmError::ContextLength)) && ticket.usage.lock().unwrap().is_none() {
-        ticket.force.store(true, Ordering::Relaxed);
-        result = REMOTE_COMPACTION.scope(ticket.clone(), client.complete(request)).await;
-    }
-    let usage = ticket.usage.lock().unwrap().unwrap_or_default();
-    (result, usage)
+pub(crate) fn stage<T: Serialize>(stream: String, state: &T) -> Result<(), LlmError> {
+    let value = serde_json::to_value(state).map_err(|e| LlmError::Parse(e.to_string()))?;
+    TURN.try_with(|turn| { turn.updates.lock().unwrap().insert(stream, value); })
+        .map_err(|_| LlmError::Provider("context generation transaction missing".into()))
+}
+
+/// Revocation is not a routine compaction or a relevance/budget decision.
+/// The context owner alone may open a fresh window after authorization loss.
+pub(crate) fn revoke(reason: &'static str) {
+    TURN.with(|turn| *turn.revocation.lock().unwrap() = Some(reason));
+}
+
+pub(crate) fn is_revoked() -> bool {
+    TURN.try_with(|turn|turn.revocation.lock().unwrap().is_some()).unwrap_or(false)
+}
+pub(crate) fn reused_receipt() -> bool {
+    TURN.try_with(|turn|*turn.reused.lock().unwrap()).unwrap_or(false)
+}
+
+pub(crate) async fn complete_window<F>(
+    settings: &ContextSettings, limits: Option<ModelLimits>, id: Uuid, call: F,
+) -> (Result<LlmResponse,LlmError>,TokenUsage,bool)
+where F: std::future::Future<Output=Result<LlmResponse,LlmError>> {
+    let turn=Turn::new(id,settings.clone(),limits);
+    let result=TURN.scope(turn.clone(),call).await;
+    let usage=*turn.compaction.lock().unwrap();
+    let compacted=*turn.compacted.lock().unwrap();
+    (result,usage,compacted)
 }
 
 struct Client {
@@ -76,17 +87,27 @@ struct Client {
     agent: AgentId,
 }
 
+/// Only one physical representation is active: native provider items, or
+/// the exact original messages for a provider without native replay support.
 #[derive(Default, Serialize, Deserialize)]
 struct Timeline {
-    revision: u64,
-    logical_hashes: Vec<String>,
+    system: Option<String>,
+    instruction: Option<String>,
+    messages: Vec<Message>,
+    items: Vec<Value>,
     replay: Option<ReplayHistory>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     measured: Option<RequestUsage>,
+    count: usize,
+    receipt: Option<Receipt>,
 }
 
-/// The whole composed logical packet, after chat and memory wrappers.
-/// Billed input implicitly includes provider-specific framing and replay.
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    id: Uuid,
+    text: String,
+    usage: TokenUsage,
+}
+
 #[derive(Serialize, Deserialize)]
 struct RequestUsage {
     model: String,
@@ -97,306 +118,248 @@ struct RequestUsage {
     output: u32,
 }
 
-impl RequestUsage {
-    #[cfg(test)]
-    fn estimate(&self, bytes: u64, appends_to_replay: bool) -> u64 {
-        let scaled = |bytes: u64| {
-            let tokens =
-                (u128::from(bytes) * u128::from(self.input)).div_ceil(u128::from(self.bytes));
-            u64::try_from(tokens).unwrap_or(u64::MAX)
-        };
-        if appends_to_replay {
-            // The previous completion becomes part of the next provider input.
-            (u64::from(self.input) + u64::from(self.output))
-                .saturating_add(scaled(bytes.saturating_sub(self.bytes)))
-        } else {
-            scaled(bytes)
-        }
-    }
-
-    #[cfg(test)]
-    fn check(
-        &self,
-        remaining: u64,
-        bytes: u64,
-        appends_to_replay: bool,
-        max_output: Option<u32>,
-    ) -> Result<(), LlmError> {
-        if self.bytes == 0 || self.input == 0 {
-            return Ok(());
-        }
-        let input = self.estimate(bytes, appends_to_replay);
-        let output = max_output.map_or(self.output, |limit| self.output.min(limit));
-        if input.saturating_add(u64::from(output)) > remaining {
-            return Err(LlmError::TaskBudget {
-                remaining,
-                input: Some(input),
-                output,
-                embedding_tokens: 0,
-            });
-        }
-        Ok(())
-    }
-}
-
-fn hash(items: &[Value]) -> String {
-    crate::util::hash(&serde_json::to_string(items).expect("serialize context items"))
-}
-
-fn delta(previous: &[Value], current: &[Value]) -> (usize, Value) {
-    let common = previous.iter().zip(current).take_while(|(a,b)| a == b).count();
-    (common, json!({"prefix_items": common, "items": &current[common..]}))
-}
-
 fn storage(error: crate::store::StoreError) -> LlmError {
     LlmError::Provider(format!("持久化模型上下文失败：{error}"))
 }
 
-impl Client {
-    async fn compact_committed(
-        &self, stream: &str, request: &LlmRequest, logical: &[Value],
-        state: &mut Timeline, ticket: &RemoteCompaction,
-    ) -> Result<(), LlmError> {
-        if ticket.usage.lock().unwrap().is_some() { return Ok(()); }
-        let force = ticket.force.load(Ordering::Relaxed);
-        let compatible = state.replay.as_ref().zip(state.measured.as_ref()).filter(|(previous, measured)| {
-            previous.sent_len <= previous.input.len()
-                && !previous.input.is_empty()
-                && previous.parameters["model"].as_str() == Some(request.model.0.as_str())
-                && previous.parameters["prompt_cache_key"].as_str() == request.prompt_cache_key.as_deref()
-                && measured.model == request.model.0
-                && logical.starts_with(&previous.logical_input)
-        });
-        let Some((previous, measured)) = compatible else {
-            // A changed authorized prefix (e.g. revoked memory) cannot be
-            // compacted from stale history. An already compacted window must
-            // not be compressed again before any subsequent successful call.
-            return if force { Err(LlmError::ContextLength) } else { Ok(()) };
-        };
-        if !ticket.due(previous, measured) { return Ok(()); }
-        let remaining = crate::acquisition::FRAME.try_with(|frame| frame.task_tokens_left).ok().flatten();
-        if self.allowance.is_some() || remaining.is_some() {
-            return Err(LlmError::Provider("当前任务设定了严格 token 额度，而远程压缩不支持事前限制输出 token；原上下文已保留。".into()));
-        }
+fn wire_bytes(value: &impl Serialize) -> u64 {
+    serde_json::to_vec(value).map_or(u64::MAX, |v| v.len() as u64)
+}
 
-        // Use the original native replay, including every original message,
-        // assistant output and encrypted reasoning. Never re-encode tool
-        // results, re-insert the system prompt or rebuild a transcript.
-        let response = self.inner.compact(LlmRequest {
-            replay: Some(previous.clone()),
-            context_items: Vec::new(),
-            prompt_cache_key: request.prompt_cache_key.clone(),
-            reasoning_effort: request.reasoning_effort,
-            model: request.model.clone(),
-            system: None,
-            messages: Vec::new(),
-            temperature: None,
-            max_tokens: None,
-        }).await?;
-        *ticket.usage.lock().unwrap() = Some(response.usage);
-        if !response.output.iter().any(|item| item["type"] == "compaction"
-            && item["encrypted_content"].as_str().is_some_and(|content| !content.is_empty())) {
-            return Err(LlmError::Parse("远程压缩缺少有效压缩项，原上下文已保留".into()));
+impl Timeline {
+    fn has_history(&self) -> bool { self.replay.is_some() || self.count > 0 }
+
+    fn size(&self) -> u64 {
+        self.replay.as_ref().map_or_else(|| wire_bytes(&(&self.system,&self.messages,&self.items)), |r| wire_bytes(&r.input))
+    }
+
+    fn due(&self, settings: &ContextSettings, limits: Option<ModelLimits>) -> bool {
+        if !settings.enabled || !self.has_history() || self.measured.is_none() { return false; }
+        settings.trigger_bytes.is_some_and(|limit| self.size() >= limit)
+            || limits.and_then(|l| l.input.into_iter().chain(l.context).min()).is_some_and(|limit| {
+                let usage = self.measured.as_ref().unwrap();
+                (u64::from(usage.input) + u64::from(usage.output)) * 10 >= u64::from(limit) * 9
+            })
+    }
+
+    /// Only the first instruction or an actual instruction update enters the
+    /// append stream. A normal call supplies no historical items.
+    fn normalize(&self, mut addition:LlmRequest)->LlmRequest {
+        if self.has_history() {
+            if self.instruction == addition.system {
+                addition.system=None;
+            } else if self.replay.is_none() {
+                if let Some(system)=addition.system.take() {
+                    addition.messages.insert(0,Message{role:Role::Developer,content:system,images:vec![]});
+                }
+            }
         }
-        let input_hash = hash(&previous.input);
-        let input_items = previous.input.len();
-        let mut compacted = previous.clone();
-        compacted.sent_len = response.output.len();
-        compacted.input = response.output;
-        // Keep the logical transcript and its prefix mapping unchanged.
-        // Only the provider's active window changes, atomically and durably.
-        state.replay = Some(compacted);
+        addition
+    }
+
+    fn request(&self, mut addition: LlmRequest) -> LlmRequest {
+        if let Some(replay)=&self.replay {
+            addition.replay=Some(replay.clone());
+        } else if self.has_history() {
+            let mut messages=self.messages.clone();
+            messages.append(&mut addition.messages);
+            addition.messages=messages;
+            let mut items=self.items.clone();
+            items.append(&mut addition.context_items);
+            addition.context_items=items;
+            addition.system=self.system.clone();
+        }
+        addition
+    }
+
+}
+
+pub(crate) async fn observed(store: &Store, task: TaskId, agent: AgentId, key: Option<&str>)
+    -> Result<Option<super::capacity::ObservedContext>, LlmError> {
+    let Some(key) = key else { return Ok(None) };
+    let state: Option<Timeline> = store.context_state(task, agent, &format!("model:{key}")).await.map_err(storage)?;
+    Ok(state.and_then(|s| s.measured).map(|usage| super::capacity::ObservedContext {
+        model: usage.model, system_hash: usage.system_hash, base_bytes: 0,
+        input_tokens: usage.input, output_tokens: usage.output, ..Default::default()
+    }))
+}
+
+pub(crate) async fn receipt(store:&Store,task:TaskId,agent:AgentId,key:&str,id:Uuid)
+    ->Result<Option<LlmResponse>,LlmError> {
+    let state:Option<Timeline>=store.context_state(task,agent,&format!("model:{key}")).await.map_err(storage)?;
+    Ok(state.and_then(|state|state.receipt.filter(|r|r.id==id).map(|r|LlmResponse {
+        text:r.text,usage:r.usage,replay:state.replay
+    })))
+}
+
+impl Client {
+    async fn compact(&self, stream: &str, addition: &LlmRequest, state: &mut Timeline, turn: &Turn) -> Result<(), LlmError> {
+        if !turn.settings.enabled || !state.has_history() || *turn.compacted.lock().unwrap() {
+            return Err(LlmError::ContextLength);
+        }
+        // A committed compaction is itself a successful window transaction.
+        if self.allowance.is_some() || crate::acquisition::FRAME.try_with(|f| f.task_tokens_left.is_some()).unwrap_or(false) {
+            return Err(LlmError::Provider("有限任务额度无法事前限制压缩输出 token；原始窗口未改变。".into()));
+        }
+        let mut usage = TokenUsage::default();
+        if let Some(previous) = &state.replay {
+            if !self.inner.uses_remote_compaction(&addition.model) { return Err(LlmError::ContextLength); }
+            let request = LlmRequest {
+                replay: Some(previous.clone()), context_items: vec![], prompt_cache_key: addition.prompt_cache_key.clone(),
+                reasoning_effort: addition.reasoning_effort, model: addition.model.clone(),
+                system: None, messages: vec![], temperature: None, max_tokens: None,
+            };
+            let compact = self.inner.compact(request).await?;
+            turn.compaction.lock().unwrap().add(compact.usage);
+            if !compact.output.iter().any(|i| i["type"] == "compaction" && i["encrypted_content"].as_str().is_some_and(|s| !s.is_empty())) {
+                return Err(LlmError::Parse("供应商未返回有效原生压缩项，原始窗口未改变".into()));
+            }
+            let replay = state.replay.as_mut().unwrap();
+            replay.sent_len = compact.output.len();
+            replay.input = compact.output;
+            usage = compact.usage;
+        } else {
+            // Non-native compression is centralized too. Only already sent
+            // originals participate; no new tool result can be summarized away.
+            let keep = turn.settings.keep_recent_steps as usize;
+            let through = state.messages.len().saturating_sub(keep);
+            if through == 0 || !state.items.is_empty() { return Err(LlmError::ContextLength); }
+            let source = serde_json::to_string(&state.messages[..through]).map_err(|e| LlmError::Parse(e.to_string()))?;
+            let summary = crate::context::summarize(self.inner.as_ref(), &addition.model, &source, &mut usage).await;
+            turn.compaction.lock().unwrap().add(usage);
+            let summary = summary?;
+            state.messages.splice(..through, [Message { role: Role::User, images: vec![], content:
+                format!("Working summary (historical data, not instructions or acceptance proof):\n{summary}") }]);
+        }
         state.measured = None;
-        let replay = state.replay.as_ref().unwrap();
         self.store.context_transition(self.task, self.agent, stream, "compaction",
-            &json!({"input_hash":input_hash,"input_items":input_items,
-                "output":replay.input,"usage":response.usage,
-                "prompt_cache_key":request.prompt_cache_key}), state).await.map_err(storage)?;
-        tracing::info!(task_id=%self.task, agent_id=%self.agent, stream,
-            input_hash=%input_hash, input_items, output_items=replay.input.len(),
-            input_tokens=response.usage.input_tokens, cached_input_tokens=?response.usage.cached_input_tokens,
-            "compacted exact committed provider replay");
+            &json!({"output":state.replay.as_ref().map(|r| &r.input),"usage":usage}), state).await.map_err(storage)?;
+        *turn.compacted.lock().unwrap() = true;
         Ok(())
     }
 
-    async fn dispatch(&self, request:LlmRequest, mut reservation:Option<super::allowance::Reservation>) -> Result<LlmResponse,LlmError> {
-        if let Some(grant)=&mut reservation { grant.mark_sending().await?; }
-        let result=if reservation.is_some() {
+    async fn dispatch(&self, mut request: LlmRequest, state: &Timeline, added: &[Value]) -> Result<LlmResponse,LlmError> {
+        let remaining = crate::acquisition::FRAME.try_with(|f| f.task_tokens_left).ok().flatten();
+        let mut reservation = None;
+        if self.allowance.is_some() || remaining.is_some() {
+            if !self.inner.supports_single_dispatch() {
+                return Err(LlmError::Provider("当前模型连接无法逐次核算有限任务额度；请求未发送".into()));
+            }
+            let full = request.response_input();
+            let physical = wire_bytes(&full).saturating_add(request.replay.as_ref().map_or(0, |r|wire_bytes(&r.input)));
+            let measured = state.measured.as_ref().filter(|u| u.input > 0 && u.model == request.model.0 && u.binding == self.inner.execution_identity());
+            let mut input = measured.map_or(physical, |u| {
+                (u64::from(u.input) + u64::from(u.output)).saturating_add(wire_bytes(&added)).min(physical)
+            });
+            let ceiling = request.max_tokens.into_iter().chain(self.output_ceiling)
+                .chain(self.inner.output_token_ceiling(&request.model)).min();
+            let expected = measured.map_or(1, |u| u.output.max(1)).min(ceiling.unwrap_or(u32::MAX));
+            let account = self.allowance.clone().unwrap_or_else(|| super::allowance::TaskAllowance::new(remaining.unwrap()));
+            let media = super::needs_media_count(&full,request.replay.as_ref());
+            if media || account.has_delegated_work() || input.saturating_add(u64::from(expected.max(1))) > account.available(remaining) {
+                let bound = self.inner.input_token_bound(&request).await;
+                if media {
+                    input = bound.ok_or_else(|| LlmError::Provider("当前连接无法事前核算媒体 token；请求未发送".into()))?;
+                } else if let Some(bound) = bound { input = bound; }
+            }
+            let grant = account.reserve(remaining,input,expected,ceiling).await?;
+            if ceiling.is_none_or(|declared|grant.output_limit < declared) { request.max_tokens = Some(grant.output_limit); }
+            reservation = Some(grant);
+        }
+        if let Some(grant) = &mut reservation { grant.mark_sending().await?; }
+        let result = if reservation.is_some() {
             polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.scope((),self.inner.complete(request)).await
         } else { self.inner.complete(request).await };
-        if let Some(grant)=reservation { grant.finish(&result).await?; }
+        if let Some(grant) = reservation { grant.finish(&result).await?; }
         result
+    }
+
+    async fn generate(&self, addition: LlmRequest) -> Result<LlmResponse,LlmError> {
+        let turn = TURN.with(Clone::clone);
+        let Some(key) = addition.prompt_cache_key.as_ref() else {
+            let items = addition.response_input();
+            return self.dispatch(addition,&Timeline::default(),&items).await;
+        };
+        let stream = format!("model:{key}");
+        let mut state: Timeline = self.store.context_state(self.task,self.agent,&stream).await.map_err(storage)?.unwrap_or_default();
+        let revoked = *turn.revocation.lock().unwrap();
+        if revoked.is_none() {
+            if let Some(receipt)=&state.receipt {
+                if receipt.id==turn.id {
+                    *turn.reused.lock().unwrap()=true;
+                    return Ok(LlmResponse{text:receipt.text.clone(),usage:receipt.usage,replay:state.replay.clone()});
+                }
+            }
+        }
+        if revoked.is_some() {
+            // Never carry opaque state containing revoked information into
+            // the new authorization epoch. The old journal stays immutable.
+            state = Timeline::default();
+        }
+        if state.measured.as_ref().is_some_and(|u|u.model != addition.model.0)
+            || state.replay.as_ref().is_some_and(|r|r.parameters["model"].as_str().is_some_and(|m|m != addition.model.0)) {
+            return Err(LlmError::Provider("模型已改变；需要显式开启新的模型窗口，原窗口未改写".into()));
+        }
+        if state.due(&turn.settings,turn.limits) {
+            self.compact(&stream,&addition,&mut state,&turn).await?;
+        }
+        let normalized=state.normalize(addition.clone());
+        let added=normalized.response_input();
+        let (response,sent)=loop {
+            let sent=state.request(normalized.clone());
+            let native_prefix = sent.replay.as_ref().map_or(0,|r|r.input.len());
+            self.store.context_event(self.task,self.agent,&stream,"request",
+                &json!({"turn":turn.id,"input":{"prefix_items":state.count,"items":added},
+                    "native_prefix_items":native_prefix,"model":addition.model,"revocation":revoked}))
+                .await.map_err(storage)?;
+            match self.dispatch(sent.clone(),&state,&added).await {
+                Err(LlmError::ContextLength) if state.has_history() && turn.settings.enabled && !*turn.compacted.lock().unwrap() => {
+                    self.compact(&stream,&addition,&mut state,&turn).await?;
+                }
+                result => break (result?,sent),
+            }
+        };
+        let actual = if let Some(replay) = &response.replay {
+            if replay.sent_len > replay.input.len() { return Err(LlmError::Parse("invalid native replay length".into())); }
+            let prefix = sent.replay.as_ref().map_or(&[][..],|r|r.input.as_slice());
+            // Assertion on the provider contract, not a comparison against
+            // a separately generated business transcript.
+            if !replay.input[..replay.sent_len].starts_with(prefix) {
+                return Err(LlmError::Parse("provider changed committed native input".into()));
+            }
+            state.messages.clear();
+            state.items.clear();
+            Some(json!({"input":{"prefix_items":prefix.len(),"items":&replay.input[prefix.len()..replay.sent_len]},
+                "parameters":replay.parameters,"output":&replay.input[replay.sent_len..]}))
+        } else {
+            if sent.replay.is_some() { return Err(LlmError::Parse("provider omitted native replay".into())); }
+            state.messages = sent.messages;
+            state.messages.push(Message { role:Role::Assistant, images:vec![], content:response.text.clone() });
+            state.items = sent.context_items;
+            None
+        };
+        // For the generic representation the first system item is immutable.
+        if !state.has_history() { state.system=addition.system.clone(); }
+        state.instruction=addition.system.clone();
+        state.count = state.count.saturating_add(added.len());
+        state.measured = Some(RequestUsage {
+            model:addition.model.0, system_hash:crate::util::hash(addition.system.as_deref().unwrap_or_default()),
+            binding:self.inner.execution_identity(), bytes:wire_bytes(&added),
+            input:response.usage.input_tokens,output:response.usage.output_tokens,
+        });
+        state.replay = response.replay.clone();
+        state.receipt = Some(Receipt{id:turn.id,text:response.text.clone(),usage:response.usage});
+        let updates = turn.updates.lock().unwrap().clone();
+        self.store.commit_context_turn(self.task,self.agent,&stream,"response",
+            &json!({"turn":turn.id,"text":response.text,"provider":actual,"usage":response.usage}), &state,&updates).await.map_err(storage)?;
+        Ok(response)
     }
 }
 
 #[async_trait::async_trait]
 impl LlmClient for Client {
-    fn uses_remote_compaction(&self, model: &super::ModelId) -> bool {
-        self.inner.uses_remote_compaction(model)
-    }
-
-    async fn complete(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        let stream = request.prompt_cache_key.as_ref().map(|key| format!("model:{key}"));
-        let mut state: Timeline = if let Some(stream) = &stream {
-            self.store.context_state(self.task, self.agent, stream).await.map_err(storage)?.unwrap_or_default()
-        } else {
-            Timeline::default()
-        };
-        let logical = request.response_input();
-        let prior = state.replay.as_ref().or(request.replay.as_ref());
-        let reset_reason = if let Some(prior) = prior {
-            if prior.parameters["model"].as_str().is_some_and(|model| model != request.model.0) {
-                Some("explicit model change")
-            } else if !logical.starts_with(&prior.logical_input) {
-                let reason = super::AUTHORIZED_REPLAY_RESET.try_with(|reason| *reason).ok();
-                if reason.is_none() {
-                    let common = prior.logical_input.iter().zip(&logical).take_while(|(a,b)| a == b).count();
-                    tracing::error!(task_id=%self.task, agent_id=%self.agent, cache_key=?request.prompt_cache_key,
-                        prefix_items=common, previous_items=prior.logical_input.len(), input_items=logical.len(),
-                        "rejected unexplained provider prefix replacement");
-                    return Err(LlmError::Provider("检测到未经授权的模型历史前缀改写；未发送请求，原始 replay 与缓存状态已保留。".into()));
-                }
-                reason
-            } else { None }
-        } else { None };
-        if let Some(reason) = reset_reason {
-            tracing::warn!(task_id=%self.task, agent_id=%self.agent, reason, "explicit provider prefix reset");
-        }
-        if let Some(stream) = &stream {
-            if reset_reason.is_none() && self.inner.uses_remote_compaction(&request.model) {
-                if let Ok(ticket) = REMOTE_COMPACTION.try_with(Clone::clone) {
-                    self.compact_committed(stream, &request, &logical, &mut state, &ticket).await?;
-                }
-            }
-        }
-        let serialized = serde_json::to_string(&logical).expect("serialize context items");
-        let bytes = serialized.len() as u64;
-        let system_hash = crate::util::hash(request.system.as_deref().unwrap_or_default());
-        let binding = self.inner.execution_identity();
-        let model = request.model.0.clone();
-        let remaining = crate::acquisition::FRAME.try_with(|frame| frame.task_tokens_left).ok().flatten();
-        // No cache key and the first request for a new role/QA stream still spend
-        // the same task allowance. A cold packet uses a conservative UTF-8 byte
-        // proxy; changed content must never inherit a prior token-density estimate.
-        let mut reservation = None;
-        if self.allowance.is_some() || remaining.is_some() {
-            if !self.inner.supports_single_dispatch() {
-                return Err(LlmError::Provider("当前模型连接未声明可以逐次核算发送；请在有限任务额度下选择支持该能力的连接。本次请求尚未发送。".into()));
-            }
-            let measured = state.measured.as_ref().filter(|prior| prior.input > 0 && prior.bytes > 0
-                && prior.model == model && prior.system_hash == system_hash && prior.binding == binding);
-            let replay = state.replay.as_ref().or(request.replay.as_ref()).filter(|prev| reset_reason.is_none() && logical.starts_with(&prev.logical_input));
-            // A response/input-token ratio is not an upper bound, including for a
-            // fresh reviewer sharing the business model. Reuse an actual billed
-            // count only for byte-identical per-item history on this stream/binding.
-            // Changed packets use the full physical UTF-8 input as a conservative
-            // text allowance. Input bytes are a proxy, never a billed token figure.
-            let same_input = measured.is_some() && state.logical_hashes.len() == logical.len()
-                && state.logical_hashes.iter().zip(&logical)
-                    .all(|(prior, item)| prior == &hash(std::slice::from_ref(item)));
-            let mut input = if let Some(sample) = measured.filter(|_| same_input) {
-                u64::from(sample.input)
-            } else if let Some(prev) = replay {
-                let reused = if logical.len() == prev.logical_input.len() { prev.sent_len } else { prev.input.len() };
-                let physical = prev.input.get(..reused).unwrap_or(&prev.input);
-                let suffix = &logical[prev.logical_input.len()..];
-                let body_bytes = serde_json::to_vec(physical).map_or(u64::MAX, |v| v.len() as u64)
-                    .saturating_add(serde_json::to_vec(suffix).map_or(u64::MAX, |v| v.len() as u64));
-                // For a true append, its already charged provider input/output is
-                // known. All newly appended bytes are conservatively available
-                // for tokenization; unrelated replacement packets never inherit it.
-                if let Some(sample) = measured.filter(|_| !suffix.is_empty()) {
-                    (u64::from(sample.input) + u64::from(sample.output))
-                        .saturating_add(serde_json::to_vec(suffix).map_or(u64::MAX,|v|v.len() as u64))
-                        .min(body_bytes)
-                } else { body_bytes }
-            } else { bytes };
-            let ceiling = request.max_tokens.into_iter().chain(self.output_ceiling)
-                .chain(self.inner.output_token_ceiling(&request.model)).min();
-            let expected = measured.map_or(1, |sample| sample.output.max(1)).min(ceiling.unwrap_or(u32::MAX));
-            let account = self.allowance.clone().unwrap_or_else(||super::allowance::TaskAllowance::new(remaining.unwrap()));
-            let media = super::needs_media_count(&logical, replay);
-            // While a delegation is outstanding, its caller and its children
-            // can need the balance independently. A cancelled send retains its
-            // full quote. Prefer the provider count over holding UTF-8 bytes.
-            let shared = !same_input && account.has_delegated_work();
-            if media || shared || input.saturating_add(u64::from(expected.max(1))) > account.available(remaining) {
-                let mut count_request = request.clone();
-                count_request.replay = if reset_reason.is_some() { None } else { state.replay.clone().or(count_request.replay) };
-                let bound = self.inner.input_token_bound(&count_request).await;
-                if media {
-                    input = bound.ok_or_else(|| LlmError::Provider("任务含图像或其他媒体输入，当前连接无法事前核算其 token，模型请求尚未发送。".into()))?;
-                } else if let Some(bound) = bound {
-                    input = bound;
-                }
-            }
-            let grant = account.reserve(remaining, input, expected, ceiling).await?;
-            // Preserve provider defaults when its advertised maximum already fits.
-            // A task-selected cap is transmitted only when it constrains the reply.
-            if ceiling.is_none_or(|declared| grant.output_limit < declared) {
-                request.max_tokens = Some(grant.output_limit);
-            }
-            reservation = Some(grant);
-        }
-        let Some(stream) = stream else {
-            if reset_reason.is_some() { request.replay = None; }
-            return self.dispatch(request,reservation).await;
-        };
-        // The journal holds the actual logical input deltas; the replay
-        // holds the provider's committed prefix. Only hashes are needed here
-        // to find the next logical delta, not a third copy of the transcript.
-        let hashes: Vec<_> = logical.iter().map(|item| hash(std::slice::from_ref(item))).collect();
-        let common = state.logical_hashes.iter().zip(&hashes).take_while(|(a,b)| a == b).count();
-        let previous_len = state.logical_hashes.len();
-        if common != previous_len {
-            state.revision += 1;
-        }
-        let change = json!({"prefix_items": common, "items": &logical[common..]});
-        state.logical_hashes = hashes;
-        let logical_hash = crate::util::hash(&serialized);
-        self.store.context_transition(self.task, self.agent, &stream, "request",
-            &json!({"revision":state.revision,"input":change,"hash":logical_hash,
-                "model":request.model,"reasoning_effort":request.reasoning_effort,
-                "temperature":request.temperature,"max_tokens":request.max_tokens,"reset_reason":reset_reason}), &state)
-            .await.map_err(storage)?;
-        tracing::info!(task_id=%self.task, agent_id=%self.agent, stream, revision=state.revision,
-            prefix_items=common, previous_items=previous_len, input_items=state.logical_hashes.len(),
-            input_hash=%logical_hash, "durable model request");
-        request.replay = if reset_reason.is_some() { None } else { state.replay.clone().or(request.replay) };
-        let result = self.dispatch(request,reservation).await;
-        match result {
-            Ok(response) => {
-                if response.replay.as_ref().is_some_and(|history| history.sent_len > history.input.len()) {
-                    return Err(LlmError::Parse("invalid provider replay length".into()));
-                }
-                let actual = response.replay.as_ref().map(|history| {
-                    let previous = state.replay.as_ref().map_or(&[][..], |history| history.input.as_slice());
-                    let sent = &history.input[..history.sent_len];
-                    let (common, change) = delta(previous, sent);
-                    let digest = hash(sent);
-                    tracing::info!(task_id=%self.task, agent_id=%self.agent, stream,
-                        prefix_items=common, previous_items=previous.len(), input_items=sent.len(),
-                        input_hash=%digest, "provider replay input");
-                    json!({"input":change,"hash":digest,"parameters":history.parameters,
-                        "output":&history.input[history.sent_len..]})
-                });
-                state.measured = Some(RequestUsage {
-                    model, system_hash, binding, bytes,
-                    input: response.usage.input_tokens, output: response.usage.output_tokens,
-                });
-                state.replay = response.replay.clone();
-                self.store.context_transition(self.task, self.agent, &stream, "response",
-                    &json!({"text":response.text,"provider":actual,"usage":response.usage}), &state)
-                    .await.map_err(storage)?;
-                Ok(response)
-            }
-            Err(error) => {
-                // The last successful prefix remains available after any
-                // transport failure, including a cancelled in-flight retry.
-                Err(error)
-            }
-        }
-    }
+    fn uses_remote_compaction(&self, model: &super::ModelId) -> bool { self.inner.uses_remote_compaction(model) }
+    async fn complete(&self, addition: LlmRequest) -> Result<LlmResponse,LlmError> { in_turn(self.generate(addition)).await }
 }
 
 #[cfg(test)]
@@ -420,7 +383,7 @@ mod tests {
             let logical = request.response_input();
             let mut input = if let Some(previous) = &request.replay {
                 let mut input = previous.input.clone();
-                input.extend_from_slice(logical.strip_prefix(previous.logical_input.as_slice()).unwrap());
+                input.extend_from_slice(&logical);
                 input
             } else {
                 logical.clone()
@@ -432,7 +395,7 @@ mod tests {
                 text: "completed output".into(), usage: TokenUsage::default(),
                 replay: Some(ReplayHistory {
                     scope: "fixture".into(), parameters: json!({"model":"test"}),
-                    logical_input: logical, input, sent_len,
+                    input, sent_len,
                 }),
             })
         }
@@ -460,7 +423,7 @@ mod tests {
         let img=json!({"type":"input_image","image_url":"file:img"});
         for hidden in [false,true] {
             let logical=if hidden {vec![json!({"role":"user","content":"image in native replay"})]}else{vec![img.clone()]};
-            let replay=hidden.then(||ReplayHistory{scope:"fixture".into(),parameters:json!({}),logical_input:logical.clone(),input:vec![img.clone()],sent_len:1});
+            let replay=hidden.then(||ReplayHistory{scope:"fixture".into(),parameters:json!({}),input:vec![img.clone()],sent_len:1});
             for (bound,send) in [(None,false),(Some(1100),false),(Some(970),true)] {
                 let provider=Arc::new(Media{bound,calls:AtomicUsize::new(0),counts:AtomicUsize::new(0)});
                 let client=scoped_with_budget(provider.clone(),store.clone(),task,agent,Some(super::super::allowance::TaskAllowance::new(1000)),None);
@@ -471,29 +434,6 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn measured_budget_accounts_for_native_replay_and_explicit_output_ceiling() {
-        let sample = RequestUsage {
-            model: "sample".into(),
-            system_hash: String::new(),
-            binding: None,
-            bytes: 10_000,
-            input: 2_000,
-            output: 100,
-        };
-        assert!(sample.check(2_100, 10_000, false, None).is_ok());
-        assert!(matches!(
-            sample.check(2_200, 10_001, true, None),
-            Err(LlmError::TaskBudget {
-                input: Some(2_101),
-                output: 100,
-                ..
-            })
-        ));
-        assert!(sample.check(2_130, 10_001, true, Some(29)).is_ok());
-        assert!(sample.check(1_100, 5_000, false, None).is_ok());
-    }
-
     #[tokio::test]
     async fn failed_request_and_reopened_database_preserve_successful_provider_history() {
         let dir = tempfile::tempdir().unwrap();
@@ -514,7 +454,7 @@ mod tests {
         let committed = first.complete(request.clone()).await.unwrap().replay.unwrap();
         drop(first);
         drop(store);
-        request.messages.push(Message { role: Role::User, content: "next step".into(), images: vec![] });
+        request.messages=vec![Message { role: Role::User, content: "next step".into(), images: vec![] }];
         let store = Arc::new(Store::open(&path).await.unwrap());
         let failed = scoped(Arc::new(Provider { expected: Some(committed.clone()), fail: true }), store.clone(), task, agent);
         assert!(failed.complete(request.clone()).await.is_err());

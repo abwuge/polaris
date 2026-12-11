@@ -104,7 +104,8 @@ impl From<&str> for ModelId {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmRequest {
-    /// Explicit, durable provider replay state; never contains transport credentials.
+    /// The immutable native prefix. All other input fields contain only new
+    /// items to append when replay is present. Never contains credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplayHistory>,
     pub context_items: Vec<serde_json::Value>,
@@ -130,7 +131,7 @@ impl LlmRequest {
         }
         input.extend(self.context_items.iter().cloned());
         input.extend(self.messages.iter().map(|message| {
-            let role = match message.role { Role::User => "user", Role::Assistant => "assistant" };
+            let role = match message.role { Role::User => "user", Role::Assistant => "assistant", Role::Developer => "developer" };
             if message.images.is_empty() {
                 return serde_json::json!({"role":role, "content":message.content});
             }
@@ -153,7 +154,6 @@ impl LlmRequest {
 pub struct ReplayHistory {
     pub scope: String,
     pub parameters: serde_json::Value,
-    pub logical_input: Vec<serde_json::Value>,
     pub input: Vec<serde_json::Value>,
     /// Length of the actual request, before its completed output was appended.
     pub sent_len: usize,
@@ -178,6 +178,7 @@ pub struct Message {
 pub enum Role {
     User,
     Assistant,
+    Developer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

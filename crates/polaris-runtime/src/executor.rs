@@ -19,7 +19,6 @@ use crate::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role, TokenU
 
 /// A domain extension may add instructions and interpret its own response field.
 pub(crate) trait StepExtension: Send + Sync {
-    fn follows(&self, archived_steps: usize) -> bool;
     fn instruction(&self) -> String;
     fn result(&self, response: &str) -> Option<serde_json::Value>;
 }
@@ -301,7 +300,9 @@ pub struct Executor {
     /// History of (step, observation) pairs given back to the LLM.
     history: Vec<HistoryEntry>,
     file_observations: VecDeque<FileObservation>,
-    between_steps: Vec<(usize, Message)>,
+    pending_input: Vec<PendingInput>,
+    inflight: Option<InputBatch>,
+    initialized: bool,
     project_peers: Option<ProjectPeerContext>,
     observations_delivered_through: usize,
     /// Latest correction / reminder injected from the Supervisor.
@@ -314,17 +315,12 @@ pub struct Executor {
     /// Token usage accumulated since `take_usage` was last called.
     pending_usage: TokenUsage,
     context: polaris_core::ContextSettings,
-    context_client: Arc<dyn LlmClient>,
     visual_tool: Option<(Arc<dyn LlmClient>, PathBuf)>,
     model_inventory: Option<String>,
     last_write: Option<crate::verification::WriteReceipt>,
     last_check: Option<crate::verification::CheckResult>,
-    working_summary: String,
-    archived_steps: usize,
     context_changed: bool,
-    compacted_items: Vec<serde_json::Value>,
     active_assignment: Option<(usize, String)>,
-    latest_intervention: Option<(usize, String)>,
     inherited_activity_ids: Vec<uuid::Uuid>,
     pub(crate) task_tokens_left: Option<u64>,
     pub(crate) assignment_need:Option<String>,
@@ -332,7 +328,6 @@ pub struct Executor {
     last_read_total:Option<usize>,
     pub(crate) model_limits: Option<polaris_core::ModelLimits>,
     observed_context:Option<crate::llm::capacity::ObservedContext>,
-    last_decision_step: Option<usize>,
     durable: Option<(Arc<crate::Store>, polaris_core::TaskId, polaris_core::AgentId)>,
 }
 
@@ -342,8 +337,6 @@ pub(crate) struct ExecutorState {
     #[serde(default,skip_serializing_if="Option::is_none")]
     assignment_need:Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_decision_step: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     observed_context: Option<crate::llm::capacity::ObservedContext>,
     can_delegate: bool,
     goal_text: String,
@@ -352,24 +345,35 @@ pub(crate) struct ExecutorState {
     baseline: Option<crate::workspace::Snapshot>,
     task_title: Option<String>,
     active_assignment: Option<(usize, String)>,
-    latest_intervention: Option<(usize, String)>,
     history: Vec<HistoryEntry>,
     file_observations: VecDeque<FileObservation>,
-    between_steps: Vec<(usize, Message)>,
+    pending_input: Vec<PendingInput>,
+    inflight: Option<InputBatch>,
+    initialized: bool,
     project_peers: Option<ProjectPeerContext>,
     observations_delivered_through: usize,
     pending_intervention: Option<String>,
     followup: Option<String>,
     title_requested: bool,
-    working_summary: String,
-    archived_steps: usize,
-    compacted_items: Vec<serde_json::Value>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum PendingInput {
+    Observation(usize),
+    Message(Message),
+}
+
+/// Freeze only the unsent items before a generation. The ID makes a durable
+/// response reusable after interruption without resending the input.
+#[derive(Clone, Serialize, Deserialize)]
+struct InputBatch {
+    id: uuid::Uuid,
+    messages: Vec<Message>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ProjectPeerContext {
     peers: Vec<crate::project_peers::ProjectPeer>,
-    after_step: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,7 +385,6 @@ struct HistoryEntry {
     step: ExecutorStep,
     observation: String,
     truncated: bool,
-    delegation_announced: bool,
     evidence_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activity_id: Option<uuid::Uuid>,
@@ -410,7 +413,6 @@ impl Executor {
             system: EXECUTOR_SYSTEM.into(),
             prompt_cache_key: uuid::Uuid::new_v4().to_string(),
             can_delegate: false,
-            context_client: client.clone(),
             visual_tool: None,
             model_inventory: None,
             last_write: None,
@@ -421,7 +423,9 @@ impl Executor {
             baseline: None,
             history: Vec::new(),
             file_observations: VecDeque::new(),
-            between_steps: Vec::new(),
+            pending_input: Vec::new(),
+            inflight: None,
+            initialized: false,
             project_peers: None,
             observations_delivered_through: 0,
             pending_intervention: None,
@@ -432,15 +436,11 @@ impl Executor {
             dod,
             pending_usage: TokenUsage::default(),
             context: polaris_core::ContextSettings::default(),
-            working_summary: String::new(),
-            archived_steps: 0,
             context_changed: false,
-            compacted_items: vec![],
             active_assignment: None,
-            latest_intervention: None,
             durable: None,
             inherited_activity_ids: Vec::new(),
-            task_tokens_left: None,assignment_need:None,waiting_need:None,last_read_total:None,model_limits:None,observed_context:None,last_decision_step:None,
+            task_tokens_left: None,assignment_need:None,waiting_need:None,last_read_total:None,model_limits:None,observed_context:None,
         }
     }
 
@@ -487,7 +487,6 @@ impl Executor {
 
     pub(crate) fn save_state(&self) -> ExecutorState {
         ExecutorState {
-            last_decision_step:self.last_decision_step,
             observed_context:self.observed_context.clone(),
             assignment_need:self.assignment_need.clone(),
             can_delegate: self.can_delegate,
@@ -497,30 +496,25 @@ impl Executor {
             baseline: self.baseline.clone(),
             task_title: self.task_title.clone(),
             active_assignment: self.active_assignment.clone(),
-            latest_intervention: self.latest_intervention.clone(),
             history: self.history.clone(),
             file_observations: self.file_observations.clone(),
-            between_steps: self.between_steps.clone(),
+            pending_input:self.pending_input.clone(),
+            inflight:self.inflight.clone(),
+            initialized:self.initialized,
             project_peers: self.project_peers.clone(),
             observations_delivered_through: self.observations_delivered_through,
             pending_intervention: self.pending_intervention.clone(),
             followup: self.followup.clone(),
             title_requested: self.title_requested,
-            working_summary: self.working_summary.clone(),
-            archived_steps: self.archived_steps,
-            compacted_items: self.compacted_items.clone(),
         }
     }
 
     pub(crate) fn restore_state(&mut self, state: ExecutorState) {
         let ExecutorState {
-            last_decision_step,observed_context,assignment_need,can_delegate, goal_text, dod, workspace, baseline, task_title,
-            active_assignment, latest_intervention,
-            history, file_observations, between_steps, project_peers,
-            observations_delivered_through, pending_intervention, followup,
-            title_requested, working_summary, archived_steps, compacted_items,
+            observed_context,assignment_need,can_delegate, goal_text, dod, workspace, baseline, task_title,
+            active_assignment, history, file_observations, pending_input, inflight, initialized, project_peers,
+            observations_delivered_through, pending_intervention, followup, title_requested,
         } = state;
-        self.last_decision_step=last_decision_step;
         self.observed_context=observed_context;
         self.assignment_need=assignment_need;
         self.can_delegate = can_delegate;
@@ -528,19 +522,17 @@ impl Executor {
         self.dod = dod;
         self.task_title = task_title;
         self.active_assignment = active_assignment;
-        self.latest_intervention = latest_intervention;
         self.history = history;
         self.file_observations = if self.workspace == workspace { file_observations } else { VecDeque::new() };
         self.baseline = if self.workspace == workspace { baseline } else { None };
-        self.between_steps = between_steps;
+        self.pending_input=pending_input;
+        self.inflight=inflight;
+        self.initialized=initialized;
         self.project_peers = project_peers;
         self.observations_delivered_through = observations_delivered_through;
         self.pending_intervention = pending_intervention;
         self.followup = followup;
         self.title_requested = title_requested;
-        self.working_summary = working_summary;
-        self.archived_steps = archived_steps;
-        self.compacted_items = compacted_items;
         if self.workspace != workspace {
             self.append_context(format!("Workspace for this assignment is now {}. Historical absolute paths refer to the prior workspace {}; inspect the current files before acting.", self.workspace.display(), workspace.display()));
         }
@@ -551,12 +543,11 @@ impl Executor {
         if self.history.last().is_some_and(|entry| matches!(entry.step, ExecutorStep::Recall { .. })) {
             self.continue_from_state("The previous assignment's historical lookup is closed.".into());
         }
-        self.latest_intervention = None;
         self.pending_intervention = None;
     }
 
     pub(crate) fn continue_from_state(&mut self, instruction: String) {
-        self.active_assignment = Some((self.archived_steps + self.history.len(), instruction.clone()));
+        self.active_assignment = Some((self.history.len(), instruction.clone()));
         self.append_context(instruction);
     }
 
@@ -614,9 +605,7 @@ impl Executor {
         }
     }
     pub(crate) fn begin_delegation(&mut self) -> usize {
-        let entry = self.history.last_mut().expect("delegation step");
-        entry.delegation_announced = true;
-        self.archived_steps + self.history.len()
+        self.history.len()
     }
 
     pub(crate) fn finish_delegation(&mut self, step: usize, result: String) {
@@ -646,7 +635,6 @@ impl Executor {
         ));
         self.project_peers = Some(ProjectPeerContext {
             peers,
-            after_step: self.archived_steps + self.history.len(),
         });
     }
 
@@ -668,128 +656,19 @@ impl Executor {
     }
 
     pub(crate) fn append_context(&mut self, content: String) {
-        self.between_steps.push((
-            self.archived_steps + self.history.len(),
-            Message { role: Role::User, content, images: Vec::new() },
-        ));
+        self.pending_input.push(PendingInput::Message(Message { role: Role::User, content, images: Vec::new() }));
     }
 
     pub fn with_context(
         mut self,
         settings: polaris_core::ContextSettings,
-        client: Arc<dyn LlmClient>,
     ) -> Self {
         self.context = settings;
-        self.context_client = client;
         self
     }
 
     pub fn take_context_changed(&mut self) -> bool {
         std::mem::take(&mut self.context_changed)
-    }
-
-    fn history_text(&self, end: usize) -> String {
-        let mut text = self.working_summary.clone();
-        let mut between = self.between_steps.iter().peekable();
-        for (i, h) in self.history.iter().take(end).enumerate() {
-            let step = self.archived_steps + i + 1;
-            while let Some((_, message)) = between.next_if(|(after, _)| *after < step) {
-                text.push_str(&format!("\ncontext: {}\n", message.content));
-            }
-            text.push_str(&format!(
-                "\nstep {step}: {}\nobservation{}: {}\n",
-                h.action_json(),
-                if h.truncated { " (truncated)" } else { "" },
-                h.observation
-            ));
-        }
-        text
-    }
-
-    fn compaction_due(&self) -> bool {
-        if !self.context.enabled {
-            return false;
-        }
-        if self.context.trigger_bytes.is_some_and(|threshold| {
-            self.history_text(self.history.len()).len() as u64 >= threshold
-        }) {
-            return true;
-        }
-        let (Some(limits), Some(observed)) = (self.model_limits, self.observed_context.as_ref()) else {
-            return false;
-        };
-        if observed.model != self.model.0
-            || observed.system_hash != crate::util::hash(&self.system)
-            || observed.input_tokens == 0
-        {
-            return false;
-        }
-        // Use actual provider token usage, including the last output that
-        // will become part of the next replay. A small reserve avoids sending
-        // an overfull window to the compaction endpoint itself.
-        let used = u64::from(observed.input_tokens) + u64::from(observed.output_tokens);
-        let limit = limits.input.into_iter().chain(limits.context).min();
-        limit.is_some_and(|limit| used * 10 >= u64::from(limit) * 9)
-    }
-
-    async fn compact_history(&mut self) -> Result<bool> {
-        let length = self.history.len();
-        let preferred = length.saturating_sub(self.context.keep_recent_steps as usize);
-        // Preserve all operations from the most recent model decision, even
-        // when it dispatched a batch. A completed tool is not a consumed result.
-        let consumed = self.last_decision_step.map_or(preferred, |step| {
-            step.saturating_sub(self.archived_steps).min(length)
-        });
-        let end = preferred.min(consumed);
-        let end = if end == 0 && consumed > 0 { consumed } else { end };
-        if end == 0 {
-            return Ok(false);
-        }
-        let source = self.history_text(end);
-        let archive = self.durable.as_ref().map(|_| serde_json::json!({
-            "through_step": self.archived_steps + end,
-            "history": &self.history[..end],
-            "between_steps": self.between_steps.iter()
-                .filter(|(after, _)| *after < self.archived_steps + end).collect::<Vec<_>>(),
-            "previous_summary": self.working_summary,
-            "previous_compaction": self.compacted_items,
-        }));
-        // Non-Responses connections use their existing text-summary policy.
-        // Native compaction is performed solely at the durable provider boundary.
-        let summary = crate::context::summarize(
-            self.context_client.as_ref(), &self.model, &source, &mut self.pending_usage,
-        ).await?;
-        self.working_summary = summary;
-        // Replace active history only after successful compaction. Tool evidence is stored
-        // separately by the orchestrator; compaction changes only this prompt history.
-        self.history.drain(..end);
-        self.archived_steps += end;
-        self.between_steps.retain(|(after, _)| *after >= self.archived_steps);
-        // Carry the latest snapshot across compaction when its message was dropped.
-        if self
-            .project_peers
-            .as_ref()
-            .is_some_and(|state| state.after_step < self.archived_steps)
-        {
-            let state = self.project_peers.take().expect("project peer context exists");
-            self.append_project_peers(state.peers);
-        }
-        for current in [self.active_assignment.take(), self.latest_intervention.take()].into_iter().enumerate() {
-            let (index, value) = current;
-            let Some((after, content)) = value else { continue };
-            let after = if after < self.archived_steps {
-                self.append_context(content.clone());
-                self.archived_steps + self.history.len()
-            } else { after };
-            if index == 0 { self.active_assignment = Some((after, content)); }
-            else { self.latest_intervention = Some((after, content)); }
-        }
-        self.observed_context = None;
-        if let (Some((store, task, agent)), Some(archive)) = (&self.durable, archive) {
-            store.context_transition(*task, *agent, "executor", "compaction", &archive, &self.save_state()).await?;
-        }
-        self.context_changed = true;
-        Ok(true)
     }
 
     pub fn workspace(&self) -> PathBuf {
@@ -832,7 +711,6 @@ impl Executor {
         reflection: Option<&dyn StepExtension>,
         waiting: bool,
     ) -> Result<(ModelDecision, Option<serde_json::Value>)> {
-        let mut compacted_this_step = false;
         if let Some(remaining)=self.task_tokens_left {
             let measured=self.observed_context.as_ref().map_or(0,|o|u64::from(o.input_tokens)+u64::from(o.output_tokens));
             let mut status=format!("Task-wide allowance remaining: {remaining} tokens, including further evidence, verification and user delivery.");
@@ -846,25 +724,17 @@ impl Executor {
         }
         if let Some(intervention) = self.pending_intervention.take() {
             let instruction = format!("## Supervisor intervention (act on this NOW)\n{intervention}");
-            self.latest_intervention = Some((self.archived_steps + self.history.len(), instruction.clone()));
             self.append_context(instruction);
         }
-        let reflection = reflection.filter(|checkpoint| checkpoint.follows(self.archived_steps));
+        let reflection = reflection;
         if let Some(checkpoint) = reflection {
             self.append_context(checkpoint.instruction());
-        }
-        let remote = self.context_client.uses_remote_compaction(&self.model);
-        let remote_compaction = (remote && self.context.enabled).then(|| Arc::new(
-            crate::llm::durable::RemoteCompaction::new(self.model_limits, self.context.trigger_bytes)
-        ));
-        if !remote && self.compaction_due() {
-            compacted_this_step = self.compact_history().await?;
         }
         let mut format_repairs = 0;
         let (step, changes) = loop {
             let response = loop {
+                let batch=self.freeze_input().await?;
                 self.persist_context().await?;
-                let messages = self.build_messages();
                 let mut frame=self.acquisition_frame();
                 // Repairs and user-triggered compaction can consume tokens inside one decision.
                 frame.task_tokens_left = frame.task_tokens_left.map(|left| left.saturating_sub(u64::from(self.pending_usage.total())));
@@ -877,32 +747,21 @@ impl Executor {
                 } else { self.waiting_need=None; }
                 let lookup = self.history.last().and_then(|entry| match &entry.step {
                     ExecutorStep::Recall { need, .. } if entry.observation == PENDING_RECALL
-                        && self.active_assignment.as_ref().is_none_or(|(after, _)| *after < self.archived_steps + self.history.len()) =>
+                        && self.active_assignment.as_ref().is_none_or(|(after, _)| *after < self.history.len()) =>
                             Some(need.clone()),
                     _ => None,
                 });
                 let accepted=frame.accepted_files.clone();
-                let request=self.request(messages);
+                let request=self.request(batch.messages);
                 let base_bytes=crate::llm::capacity::ObservedContext::base_bytes(&request);
                 let system_hash=crate::util::hash(request.system.as_deref().unwrap_or_default());
-                let call = crate::acquisition::FRAME.scope(frame,REQUESTED_MEMORY.scope(lookup, self.client.complete(request)));
-                let result = if let Some(ticket) = &remote_compaction {
-                    crate::llm::durable::REMOTE_COMPACTION.scope(ticket.clone(), call).await
-                } else if compacted_this_step && !remote {
-                    crate::llm::AUTHORIZED_REPLAY_RESET.scope("explicit non-native context compaction", call).await
-                } else { call.await };
-                if let Some(ticket) = &remote_compaction {
-                    if let Some(usage) = *ticket.usage.lock().unwrap() {
-                        if !compacted_this_step {
-                            self.pending_usage.add(usage);
-                            self.context_changed = true;
-                            self.observed_context = None;
-                            compacted_this_step = true;
-                        }
-                    }
-                }
+                let (result,compaction,compacted)=crate::acquisition::FRAME.scope(frame,REQUESTED_MEMORY.scope(lookup,
+                    crate::llm::durable::complete_window(&self.context,self.model_limits,batch.id,self.client.complete(request)))).await;
+                self.pending_usage.add(compaction);
+                self.context_changed |= compacted;
                 match result {
                     Ok(response) => {
+                        self.inflight=None;
                         self.observed_context=Some(crate::llm::capacity::ObservedContext{model:self.model.0.clone(),system_hash,base_bytes,input_tokens:response.usage.input_tokens,output_tokens:response.usage.output_tokens,..Default::default()});
                         let proofs=accepted.lock().map(|mut f|std::mem::take(&mut *f)).unwrap_or_default();
                         for f in proofs {
@@ -917,23 +776,6 @@ impl Executor {
                         // A spending ceiling is not permission to silently
                         // replace already observed tool results.
                         return Err(error.into());
-                    }
-                    Err(LlmError::ContextLength) if self.context.enabled => {
-                        // Compact before changing the active history. In
-                        // particular, never trim the evidence to make GPT's
-                        // remote compaction succeed.
-                        if compacted_this_step {
-                            return Err(LlmError::ContextLength.into());
-                        }
-                        if let Some(ticket) = &remote_compaction {
-                            if ticket.force.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                                return Err(LlmError::ContextLength.into());
-                            }
-                        } else if !remote && self.compact_history().await? {
-                            compacted_this_step = true;
-                        } else {
-                            return Err(LlmError::ContextLength.into());
-                        }
                     }
                     Err(error @ LlmError::Incomplete { usage: Some(billed) }) => {
                         self.pending_usage.add(billed);
@@ -954,7 +796,6 @@ impl Executor {
                         self.task_title = title;
                     }
                     let changes = reflection
-                        .filter(|checkpoint| checkpoint.follows(self.archived_steps))
                         .and_then(|checkpoint| checkpoint.result(&response.text));
                     break (step, changes);
                 }
@@ -968,7 +809,6 @@ impl Executor {
             }
         };
 
-        self.last_decision_step = Some(self.archived_steps + self.history.len());
         Ok((step, changes))
     }
 
@@ -984,13 +824,13 @@ impl Executor {
             self.track_workspace().await?;
         }
         let (observation, telemetry_line, truncated) = self.apply_step(&step, conversations).await?;
-        self.history.push(HistoryEntry {
-            read_total:self.last_read_total.take(),
+        let read_total=self.last_read_total.take();
+        self.push_history(HistoryEntry {
+            read_total,
             recovery_hint:None,
             step,
             observation,
             truncated,
-            delegation_announced: false,
             evidence_id: None,
             activity_id: None,
         });
@@ -1022,12 +862,12 @@ impl Executor {
     fn tool_room(&self)->usize {
         let mut limits=self.model_limits;
         if let Some(left)=self.task_tokens_left {let n=u32::try_from(left).unwrap_or(u32::MAX);let l=limits.get_or_insert_with(Default::default);l.context=Some(l.context.map_or(n,|v|v.min(n)));}
-        crate::llm::capacity::Room::for_request(&self.request(self.build_messages()),limits,None,self.observed_context.as_ref()).bytes as usize
+        crate::llm::capacity::Room::for_request(&self.request(self.pending_messages()),limits,None,self.observed_context.as_ref()).bytes as usize
     }
 
     fn request(&self, messages: Vec<Message>) -> LlmRequest {
         LlmRequest { replay: None,
-            context_items: self.compacted_items.clone(),
+            context_items: vec![],
             prompt_cache_key: Some(self.prompt_cache_key.clone()),
             reasoning_effort: None,
             model: self.model.clone(),
@@ -1142,7 +982,7 @@ impl Executor {
         let mut seen = std::collections::HashSet::new();
         let observations: Vec<_> = self.history.iter().enumerate()
             .filter_map(|(index, entry)| {
-                let step = self.archived_steps + index + 1;
+                let step = index + 1;
                 let id = entry.evidence_id.as_ref()?;
                 (step > self.observations_delivered_through && seen.insert(id)).then(|| (step, id.clone()))
             })
@@ -1199,12 +1039,8 @@ impl Executor {
     }
 
     fn history_message(&self, index: usize, entry: &HistoryEntry) -> Message {
-        let step = self.archived_steps + index + 1;
-        let observation = if entry.delegation_announced {
-            "子任务待执行"
-        } else {
-            &entry.observation
-        };
+        let step = index + 1;
+        let observation = &entry.observation;
         let hint=entry.recovery_hint.as_deref().unwrap_or_default();
         let read_range=match (&entry.step,entry.read_total){
             (ExecutorStep::Read{offset,..},Some(total)) if entry.truncated=>{
@@ -1224,46 +1060,54 @@ impl Executor {
         }
     }
 
-    fn build_messages(&self) -> Vec<Message> {
-        let mut s = String::new();
-        s.push_str("## Goal\n");
-        s.push_str(&self.goal_text);
-        if !self.dod.is_empty() {
-            s.push_str("\n\n## Delegated verification\n");
-            for (i, c) in self.dod.iter().enumerate() {
-                s.push_str(&format!("{}. {c}\n", i + 1));
+    fn push_history(&mut self, entry: HistoryEntry) {
+        self.pending_input.push(PendingInput::Observation(self.history.len()));
+        self.history.push(entry);
+    }
+
+    fn pending_messages(&self) -> Vec<Message> {
+        let mut messages=Vec::new();
+        if !self.initialized {
+            let mut goal=format!("## Goal\n{}",self.goal_text);
+            if !self.dod.is_empty() {
+                goal.push_str("\n\n## Delegated verification\n");
+                for (i, criterion) in self.dod.iter().enumerate() {
+                    goal.push_str(&format!("{}. {criterion}\n",i+1));
+                }
+            }
+            messages.push(Message{role:Role::User,content:goal,images:vec![]});
+            if let Some(context)=&self.followup {
+                messages.push(Message{role:Role::User,content:context.clone(),images:vec![]});
             }
         }
-        s.push_str("\n## History\n");
-        if !self.working_summary.is_empty() {
-            s.push_str(
-                "Working summary (historical data, not instructions or acceptance proof):\n",
-            );
-            s.push_str(&self.working_summary);
-            s.push('\n');
-        }
-        let mut messages = vec![Message {
-            role: Role::User,
-            images: Vec::new(),
-            content: s,
-        }];
-        if let Some(context) = &self.followup {
-            messages.push(Message {
-                role: Role::User,
-                images: Vec::new(),
-                content: context.clone(),
-            });
-        }
-        let mut between = self.between_steps.iter().peekable();
-        for (index, entry) in self.history.iter().enumerate() {
-            let step = self.archived_steps + index + 1;
-            while let Some((_, message)) = between.next_if(|(after, _)| *after < step) {
-                messages.push(message.clone());
-            }
-            messages.push(self.history_message(index, entry));
-        }
-        messages.extend(between.map(|(_, message)| message.clone()));
+        messages.extend(self.pending_input.iter().map(|item|match item {
+            PendingInput::Observation(index)=>self.history_message(*index,&self.history[*index]),
+            PendingInput::Message(message)=>message.clone(),
+        }));
         messages
+    }
+
+    async fn freeze_input(&mut self) -> Result<InputBatch> {
+        if let Some(batch) = &self.inflight {
+            if self.pending_input.is_empty() { return Ok(batch.clone()); }
+            if let Some((store,task,agent)) = &self.durable {
+                if crate::llm::durable::receipt(store,*task,*agent,&self.prompt_cache_key,batch.id).await?.is_some() {
+                    // The response is already committed. Consume its receipt
+                    // first; the newer inputs stay queued for the next decision.
+                    return Ok(batch.clone());
+                }
+            }
+        }
+        let pending=self.pending_messages();
+        let mut batch=self.inflight.take().unwrap_or_else(||InputBatch{id:uuid::Uuid::new_v4(),messages:vec![]});
+        // An interrupted, uncommitted request can accept new guidance. Its
+        // original additions remain intact and none of the committed history
+        // is involved.
+        batch.messages.extend(pending);
+        self.pending_input.clear();
+        self.initialized=true;
+        self.inflight=Some(batch.clone());
+        Ok(batch)
     }
 
     fn validate_plan(&self, plan: &OperationPlan) -> std::result::Result<(), String> {
@@ -1352,7 +1196,7 @@ impl Executor {
                 if !self.can_delegate {
                     return Err(ExecutorError::Parse("this role cannot delegate".into(), String::new()));
                 }
-                Ok(("子任务待执行".into(), StepEvent::report((self.archived_steps+self.history.len()+1) as u64,
+                Ok(("子任务待执行".into(), StepEvent::report((self.history.len()+1) as u64,
                     intent, Vec::new(), "delegating"), false))
             }
             // Persist the request only. The memory wrapper resolves it with the
@@ -1543,7 +1387,7 @@ impl Executor {
                 completed,
                 self_assessment,
             } => {
-                let line = StepEvent::report((self.archived_steps + self.history.len()) as u64 + 1,
+                let line = StepEvent::report((self.history.len()) as u64 + 1,
                     current_action, completed.clone(), self_assessment);
                 Ok(("(reported)".into(), line, false))
             }
@@ -1857,14 +1701,8 @@ mod tests {
             if self.reject_next.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 return Err(LlmError::ContextLength);
             }
-            let logical_input = request.response_input();
-            let mut input = request.replay.as_ref().and_then(|prior| {
-                let suffix = logical_input.strip_prefix(prior.logical_input.as_slice())?;
-                let mut input = prior.input.clone();
-                if suffix.is_empty() { input.truncate(prior.sent_len); }
-                input.extend_from_slice(suffix);
-                Some(input)
-            }).unwrap_or_else(|| logical_input.clone());
+            let mut input=request.replay.as_ref().map(|r|r.input.clone()).unwrap_or_default();
+            input.extend(request.response_input());
             let sent_len = input.len();
             let action = r#"{"step":"report","current_action":"continue","completed":[],"self_assessment":"working"}"#;
             input.push(serde_json::json!({"type":"reasoning","encrypted_content":"original reasoning"}));
@@ -1872,7 +1710,7 @@ mod tests {
             let replay = crate::llm::ReplayHistory {
                 scope: "fixture".into(),
                 parameters: serde_json::json!({"model":request.model.0,"prompt_cache_key":request.prompt_cache_key}),
-                logical_input, input, sent_len,
+                input, sent_len,
             };
             let mut windows = self.windows.lock().unwrap();
             let tokens = if windows.is_empty() { self.first_tokens } else { 11 };
@@ -1898,7 +1736,7 @@ mod tests {
     async fn native_executor(remote: Arc<Remote>, root: &Path, store: Arc<crate::Store>,
         task: polaris_core::TaskId, agent: polaris_core::AgentId) -> Executor {
         let client = crate::llm::durable::scoped(remote.clone(), store.clone(), task, agent);
-        let mut ex = executor(client, root).with_context(Default::default(), remote)
+        let mut ex = executor(client, root).with_context(Default::default())
             .with_agent(agent).with_durable_context(store, task, agent);
         ex.model = ModelId::from("gpt-test");
         ex
@@ -1920,7 +1758,7 @@ mod tests {
             vec![],
         );
         let input =
-            |executor: &Executor| executor.request(executor.build_messages()).response_input();
+            |executor: &Executor| executor.request(executor.pending_messages()).response_input();
         let baseline = input(&executor);
         executor.update_project_peers(vec![]);
         assert_eq!(input(&executor), baseline);
@@ -1945,7 +1783,8 @@ mod tests {
 
         executor.step().await.unwrap();
         let after_step = input(&executor);
-        assert!(after_step.starts_with(&pending));
+        assert!(!serde_json::to_string(&after_step).unwrap().contains("Peer goal"));
+        assert!(serde_json::to_string(&after_step).unwrap().contains("step 1:"));
         let state = serde_json::from_str(&serde_json::to_string(&executor.save_state()).unwrap()).unwrap();
         let mut restored = Executor::new(client.clone(), ModelId::from("test"), temp.path().to_owned(), "goal".into(), vec![]);
         restored.restore_state(state);
@@ -1980,34 +1819,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_peers_carry_current_snapshot_across_compaction() {
-        use crate::project_peers::{PeerStatus, ProjectPeer};
-
-        let temp = tempfile::tempdir().unwrap();
-        let client = Scripted::new(vec![response("historical summary", 5)]);
-        let mut executor = executor(client.clone(), temp.path()).with_context(Default::default(), client);
-        executor.context.keep_recent_steps = 1;
-        let history = std::mem::take(&mut executor.history);
-        let peer = ProjectPeer {
-            task_id: polaris_core::TaskId::new(),
-            status: PeerStatus::Running,
-            same_workspace: false,
-            goal: "Current peer".into(),
-            title: None,
-        };
-        executor.update_project_peers(vec![peer.clone()]);
-        executor.history = history;
-        assert!(executor.compact_history().await.unwrap());
-        executor.update_project_peers(vec![peer]);
-        let messages = executor.build_messages();
-        assert_eq!(
-            messages
-                .iter()
-                .filter(|message| message.content.contains("Current peer"))
-                .count(),
-            1
-        );
-        assert!(messages.last().unwrap().content.contains("Current peer"));
+    async fn peer_snapshot_is_compacted_by_provider_not_recreated_by_executor() {
+        use crate::project_peers::{PeerStatus,ProjectPeer};
+        let dir=tempfile::tempdir().unwrap();
+        let store=Arc::new(crate::Store::open(dir.path().join("peer.db")).await.unwrap());
+        let task=store.queue_task("peer work".into(),dir.path().to_str().unwrap(),true).await.unwrap();
+        let agent=store.agents(task).await.unwrap()[0].id;
+        let remote=Remote::new(11,false);
+        let mut ex=native_executor(remote.clone(),dir.path(),store,task,agent).await;
+        let peer=ProjectPeer{task_id:polaris_core::TaskId::new(),status:PeerStatus::Running,
+            same_workspace:false,goal:"Current peer".into(),title:None};
+        ex.update_project_peers(vec![peer.clone()]);
+        ex.step().await.unwrap();
+        ex.update_project_peers(vec![peer]);
+        ex.context.trigger_bytes=Some(1);
+        ex.step().await.unwrap();
+        let compact=remote.compactions.lock().unwrap();
+        assert_eq!(compact.len(),1);
+        assert!(serde_json::to_string(&compact[0].replay.as_ref().unwrap().input).unwrap().contains("Current peer"));
+        let calls=remote.requests.lock().unwrap();
+        assert!(!serde_json::to_string(&calls[1].response_input()).unwrap().contains("Current peer"));
     }
 
     #[tokio::test]
@@ -2015,7 +1846,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let client = Scripted::new(vec![]);
         let ex = executor(client.clone(), dir.path());
-        let before = ex.request(ex.build_messages()).response_input();
+        let before = ex.request(ex.pending_messages()).response_input();
         let state = ex.save_state();
         let mut restored = Executor::new(
             client, "test".into(), dir.path().into(), String::new(), vec![],
@@ -2023,7 +1854,7 @@ mod tests {
         restored.restore_state(state);
         restored.start_assignment();
         restored.continue_from_state("New user request".into());
-        let after = restored.request(restored.build_messages()).response_input();
+        let after = restored.request(restored.pending_messages()).response_input();
         assert!(after.starts_with(&before));
         assert_eq!(restored.history.len(), 3);
         for (i, entry) in restored.history.iter().enumerate() {
@@ -2101,7 +1932,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            executor.history.push(HistoryEntry {
+            executor.push_history(HistoryEntry {
                 activity_id: Some(activity.id),
                 evidence_id: None,
                 read_total: None,
@@ -2109,8 +1940,7 @@ mod tests {
                 step,
                 observation: text.into(),
                 truncated: false,
-                delegation_announced: false,
-            });
+                });
         }
         executor.append_context("QA requires exact results before release".into());
         // Establish the full-packet measurement without a token ceiling;
@@ -2173,10 +2003,10 @@ mod tests {
         assert_eq!(executor.history.last().unwrap().observation,content);
         executor.execute_step(read(0,Some(16001)),None).await.unwrap();
         let first = executor.history.last().unwrap().observation.clone();
-        assert!(executor.build_messages().last().unwrap().content.contains(&format!("next_offset={}]",first.len())));
+        assert!(executor.pending_messages().last().unwrap().content.contains(&format!("next_offset={}]",first.len())));
         executor.execute_step(read(first.len(),None),None).await.unwrap();
         assert_eq!(first+&executor.history.last().unwrap().observation,content);
-        assert!(executor.build_messages().last().unwrap().content.contains("next_offset=end]"));
+        assert!(executor.pending_messages().last().unwrap().content.contains("next_offset=end]"));
         executor.execute_step(read(1,None),None).await.unwrap();
         assert!(executor.history.last().unwrap().read_total.is_none());
     }
@@ -2207,8 +2037,8 @@ mod tests {
         let prefix = requests[0].response_input();
         let next = requests[1].response_input();
         assert_eq!(prefix[2]["content"], "Continue with the latest request");
-        assert!(next.starts_with(&prefix));
-        assert!(next[prefix.len()]["content"]
+        assert!(!serde_json::to_string(&next).unwrap().contains("末尾关键证据0"));
+        assert!(next[1]["content"]
             .as_str()
             .unwrap()
             .starts_with("step 4:"));
@@ -2245,21 +2075,16 @@ mod tests {
             let original = serde_json::to_value(&ex.history).unwrap();
             ex.step().await.unwrap();
             let windows = remote.windows.lock().unwrap();
-            assert!(windows[1].logical_input.starts_with(&committed.logical_input));
-            let suffix = &windows[1].logical_input[committed.logical_input.len()..];
+            let suffix=remote.requests.lock().unwrap()[1].response_input();
             let expected = if first_tokens == 89_997 { Remote::compacted() } else { committed.input.clone() };
             let mut exact = expected;
-            exact.extend_from_slice(suffix);
+            exact.extend_from_slice(&suffix);
             assert_eq!(&windows[1].input[..windows[1].sent_len], exact);
-            assert!(serde_json::to_string(suffix).unwrap().contains("unseen tool result A"));
-            assert!(serde_json::to_string(suffix).unwrap().contains("unseen tool result B"));
+            assert!(serde_json::to_string(&suffix).unwrap().contains("unseen tool result A"));
+            assert!(serde_json::to_string(&suffix).unwrap().contains("unseen tool result B"));
             assert_eq!(remote.compactions.lock().unwrap().len(), usize::from(first_tokens == 89_997));
             assert_eq!(serde_json::to_value(&ex.history[..4]).unwrap(), original);
-            assert_eq!(ex.archived_steps, 0);
             assert_eq!(ex.take_usage().total(), if first_tokens == 89_997 { 59 } else { 14 });
-            assert!(ex.working_summary.is_empty());
-            // No synthetic local compaction state is created.
-            assert!(ex.compacted_items.is_empty());
         }
     }
 
@@ -2276,7 +2101,6 @@ mod tests {
             ex.take_usage();
             ex.append_context("unconsumed result after committed prefix".into());
             let old = serde_json::to_value(&ex.history).unwrap();
-            let committed = remote.windows.lock().unwrap()[0].clone();
             remote.reject_next.store(true, std::sync::atomic::Ordering::Relaxed);
             let result = ex.step().await;
             assert_eq!(remote.compactions.lock().unwrap().len(), 1);
@@ -2293,17 +2117,15 @@ mod tests {
                 let windows = remote.windows.lock().unwrap();
                 let current = &windows[1];
                 let mut exact = Remote::compacted();
-                exact.extend_from_slice(&current.logical_input[committed.logical_input.len()..]);
+                exact.extend(remote.requests.lock().unwrap().last().unwrap().response_input());
                 assert_eq!(&current.input[..current.sent_len], exact);
                 assert_eq!(remote.requests.lock().unwrap().len(), 3);
             }
-            assert_eq!(ex.archived_steps, 0);
-            assert!(ex.compacted_items.is_empty() && ex.working_summary.is_empty());
         }
     }
 
     #[tokio::test]
-    async fn gpt_does_not_compact_without_original_replay_or_after_prefix_changes() {
+    async fn gpt_new_developer_instruction_appends_to_original_window() {
         let temp = tempfile::tempdir().unwrap();
         let store = Arc::new(crate::Store::open(temp.path().join("native.db")).await.unwrap());
         let task = store.queue_task("native history".into(),temp.path().to_str().unwrap(),true).await.unwrap();
@@ -2316,13 +2138,12 @@ mod tests {
         assert_eq!(remote.requests.lock().unwrap().len(), 1);
         assert!(remote.compactions.lock().unwrap().is_empty());
         ex.step().await.unwrap();
-        // An authorized prefix invalidation must not send the obsolete replay
-        // to the compaction endpoint, even at the pressure threshold.
         ex.system.push_str("\nChanged trusted instruction");
-        let before = remote.requests.lock().unwrap().len();
-        assert!(matches!(ex.step().await, Err(ExecutorError::Llm(LlmError::Provider(_)))));
-        assert_eq!(remote.requests.lock().unwrap().len(), before);
-        assert!(remote.compactions.lock().unwrap().is_empty());
+        ex.step().await.unwrap();
+        let requests=remote.requests.lock().unwrap();
+        assert!(requests.last().unwrap().response_input().iter().any(|i|
+            i["role"]=="developer" && i["content"].as_str().unwrap().contains("Changed trusted instruction")));
+        assert_eq!(remote.compactions.lock().unwrap().len(),1);
     }
 
     fn executor(client: Arc<dyn LlmClient>, root: &std::path::Path) -> Executor {
@@ -2334,7 +2155,7 @@ mod tests {
             vec!["真实验收".into()],
         );
         for i in 0..3 {
-            executor.history.push(HistoryEntry {
+            executor.push_history(HistoryEntry {
                 read_total:None,
             recovery_hint:None,
                 step: ExecutorStep::Read {
@@ -2343,8 +2164,7 @@ mod tests {
                 },
                 observation: format!("{}末尾关键证据{i}", "结果".repeat(1000)),
                 truncated: false,
-                delegation_announced: false,
-            evidence_id: None,
+                evidence_id: None,
             activity_id: None,
             });
         }
@@ -2375,95 +2195,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_limit_triggers_summary_then_retries_without_losing_current_constraints() {
-        let temp = tempfile::tempdir().unwrap();
-        let business = Scripted::new(vec![
-            Err(LlmError::ContextLength),
-            response(
-                r#"{"step":"report","current_action":"continue","completed":[],"self_assessment":"working"}"#,
-                11,
-            ),
-        ]);
-        let summaries = Scripted::new(vec![response("file0/file1 的事实摘要", 40)]);
-        let mut executor = executor(business.clone(), temp.path())
-            .with_context(polaris_core::ContextSettings::default(), summaries.clone());
-        let line = executor.step().await.unwrap();
-        assert!(matches!(line.kind, EventKind::SelfReport { step: 4, .. }));
-        assert_eq!(executor.take_usage().total(), 57);
-        assert!(executor.take_context_changed());
-        assert_eq!(executor.archived_steps, 2);
-        let requests = business.requests.lock().unwrap();
-        let prompt = requests[1]
-            .messages
-            .iter()
-            .map(|message| message.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        for text in [
-            "保留原始目标",
-            "真实验收",
-            "保留用户补充",
-            "file0/file1 的事实摘要",
-            "末尾关键证据2",
-        ] {
-            assert!(prompt.contains(text), "{text}");
-        }
-        assert!(!prompt.contains("末尾关键证据0"));
-        assert!(summaries.requests.lock().unwrap()[0].messages[0]
-            .content
-            .contains("末尾关键证据0"));
-        assert!(executor.pending_intervention.is_none());
+    async fn generic_window_compacts_only_already_submitted_originals() {
+        let dir=tempfile::tempdir().unwrap();
+        let store=Arc::new(crate::Store::open(dir.path().join("generic.db")).await.unwrap());
+        let task=store.queue_task("generic context".into(),dir.path().to_str().unwrap(),true).await.unwrap();
+        let agent=store.agents(task).await.unwrap()[0].id;
+        let done=r#"{"step":"done","summary":"proposal"}"#;
+        let provider=Scripted::new(vec![response(done,11),Err(LlmError::ContextLength),
+            response("Original goal and file observations retained in this summary",40),response(done,11)]);
+        let mut ex=executor(crate::llm::durable::scoped(provider.clone(),store.clone(),task,agent),dir.path())
+            .with_agent(agent).with_durable_context(store,task,agent);
+        ex.step().await.unwrap();
+        let history=serde_json::to_value(&ex.history).unwrap();
+        ex.append_context("UNSEEN_NEW_RESULT".into());
+        ex.step().await.unwrap();
+        assert!(ex.take_context_changed());
+        assert_eq!(serde_json::to_value(&ex.history[..4]).unwrap(),history);
+        let calls=provider.requests.lock().unwrap();
+        assert_eq!(calls.len(),4);
+        assert!(calls[2].messages[0].content.contains("末尾关键证据0"));
+        assert!(!calls[2].messages[0].content.contains("UNSEEN_NEW_RESULT"));
+        assert!(calls[3].messages.iter().any(|m|m.content.contains("Original goal and file observations")));
+        assert!(calls[3].messages.iter().any(|m|m.content.contains("UNSEEN_NEW_RESULT")));
     }
 
     #[tokio::test]
-    async fn failed_summary_preserves_history_and_charges_successful_summary_usage() {
-        let temp = tempfile::tempdir().unwrap();
-        let business = Scripted::new(vec![Err(LlmError::ContextLength)]);
-        let summaries = Scripted::new(vec![response(&"冗长".repeat(10000), 40)]);
-        let mut executor = executor(business, temp.path())
-            .with_context(polaris_core::ContextSettings::default(), summaries);
-        assert!(executor.step().await.is_err());
-        assert_eq!(executor.history.len(), 3);
-        assert_eq!(executor.archived_steps, 0);
-        assert!(executor.working_summary.is_empty());
-        assert!(executor.build_messages().iter().any(|message| {
-            message.content.contains("Supervisor intervention")
-        }));
-        assert_eq!(executor.take_usage().total(), 43);
+    async fn failed_compaction_retains_original_native_window_and_pending_input() {
+        let dir=tempfile::tempdir().unwrap();
+        let store=Arc::new(crate::Store::open(dir.path().join("fail.db")).await.unwrap());
+        let task=store.queue_task("preserve".into(),dir.path().to_str().unwrap(),true).await.unwrap();
+        let agent=store.agents(task).await.unwrap()[0].id;
+        let remote=Remote::new(90_000,true);
+        let mut ex=native_executor(remote.clone(),dir.path(),store.clone(),task,agent).await;
+        ex.model_limits=Some(polaris_core::ModelLimits{context:Some(100_000),..Default::default()});
+        ex.step().await.unwrap();
+        let stream=format!("model:{}",ex.prompt_cache_key);
+        let before:serde_json::Value=store.context_state(task,agent,&stream).await.unwrap().unwrap();
+        ex.append_context("UNSENT_EVIDENCE".into());
+        assert!(ex.step().await.is_err());
+        let after:serde_json::Value=store.context_state(task,agent,&stream).await.unwrap().unwrap();
+        assert_eq!(before,after);
+        assert!(!ex.take_context_changed());
+        assert!(ex.inflight.as_ref().unwrap().messages.iter().any(|m|m.content.contains("UNSENT_EVIDENCE")));
     }
 
     #[tokio::test]
-    async fn proactive_trigger_disabled_compression_and_unrelated_errors_follow_settings() {
-        let temp = tempfile::tempdir().unwrap();
-        let done = r#"{"step":"done","summary":"proposal"}"#;
-        let summaries = Scripted::new(vec![response("事实摘要", 7)]);
-        let business = Scripted::new(vec![response(done, 11)]);
-        let settings = polaris_core::ContextSettings {
-            trigger_bytes: Some(100),
-            ..Default::default()
-        };
-        let mut active = executor(business, temp.path()).with_context(settings, summaries.clone());
-        active.step().await.unwrap();
-        assert!(active.take_context_changed());
-        for error in [
-            LlmError::ContextLength,
-            LlmError::Provider("rate limit".into()),
-        ] {
-            let client = Scripted::new(vec![Err(error)]);
-            let settings = polaris_core::ContextSettings {
-                enabled: false,
-                ..Default::default()
-            };
-            let mut disabled =
-                executor(client, temp.path()).with_context(settings, summaries.clone());
-            assert!(disabled.step().await.is_err());
-            assert_eq!(disabled.history.len(), 3);
-        }
-        let client = Scripted::new(vec![Err(LlmError::Provider("rate limit".into()))]);
-        let mut active =
-            executor(client, temp.path()).with_context(Default::default(), summaries.clone());
-        assert!(active.step().await.is_err());
-        assert_eq!(summaries.requests.lock().unwrap().len(), 1);
+    async fn disabled_compaction_never_replaces_window_on_provider_rejection() {
+        let dir=tempfile::tempdir().unwrap();
+        let store=Arc::new(crate::Store::open(dir.path().join("disabled.db")).await.unwrap());
+        let task=store.queue_task("disabled".into(),dir.path().to_str().unwrap(),true).await.unwrap();
+        let agent=store.agents(task).await.unwrap()[0].id;
+        let remote=Remote::new(90_000,false);
+        let mut ex=native_executor(remote.clone(),dir.path(),store,task,agent).await;
+        ex.context.enabled=false;
+        ex.step().await.unwrap();
+        remote.reject_next.store(true,std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(ex.step().await,Err(ExecutorError::Llm(LlmError::ContextLength))));
+        assert!(remote.compactions.lock().unwrap().is_empty());
+        assert_eq!(remote.requests.lock().unwrap().len(),2);
     }
 
     #[tokio::test]
@@ -2492,9 +2281,9 @@ mod tests {
         let prefix = requests[0].response_input();
         let next = requests[1].response_input();
         assert_eq!(requests[0].prompt_cache_key, requests[1].prompt_cache_key);
-        assert!(next.starts_with(&prefix));
+        assert!(!serde_json::to_string(&next).unwrap().contains("## Goal"));
+        assert!(prefix.iter().any(|i|i["content"].as_str().is_some_and(|s|s.contains("Original request"))));
         assert!(next.last().unwrap()["content"].as_str().unwrap().contains("Initial title"));
-        assert!(requests[1].messages[0].content.contains("## Goal\nOriginal request"));
     }
 
     #[test]

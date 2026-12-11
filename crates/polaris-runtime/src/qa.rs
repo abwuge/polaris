@@ -28,15 +28,15 @@ pub(crate) struct ReviewContext<'a> {
 pub struct QualityGate {
     client: Arc<dyn LlmClient>,
     model: ModelId,
-    cache_key: String,
-    history: Mutex<ReviewHistory>,
-    chat: Option<(Arc<crate::Store>, AgentId)>,
+    store: Arc<crate::Store>,
+    quality: AgentId,
+    serial: Mutex<()>,
     limits: Option<polaris_core::ModelLimits>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct ReviewHistory {
-    messages: Vec<Message>,
+    last_turn: Option<(String,uuid::Uuid)>,
     #[serde(default)]
     accepted_boundary: Option<uuid::Uuid>,
     #[serde(default)]
@@ -51,37 +51,13 @@ struct ReviewHistory {
 }
 
 impl QualityGate {
-    pub fn new(client: Arc<dyn LlmClient>, model: ModelId) -> Self {
-        Self {
-            client,
-            model,
-            cache_key: format!("polaris:quality:{}", uuid::Uuid::new_v4()),
-            history: Mutex::default(),
-            chat: None,
-            limits: None,
-        }
-    }
-
-    pub fn with_chat(
-        mut self,
-        store: Arc<crate::Store>,
-        quality: AgentId,
-    ) -> Self {
-        self.chat = Some((store, quality));
-        self
+    pub fn new(client: Arc<dyn LlmClient>, model: ModelId, store: Arc<crate::Store>, quality: AgentId) -> Self {
+        Self { client, model, store, quality, serial: Mutex::new(()), limits: None }
     }
 
     pub(crate) fn with_limits(mut self, limits: Option<polaris_core::ModelLimits>) -> Self {
         self.limits = limits;
         self
-    }
-
-    async fn persist(&self, task: TaskId, stream: &str, history: &ReviewHistory) -> RoleResult<()> {
-        if let Some((store, quality)) = &self.chat {
-            store.put_context_state(task, *quality, stream, history).await
-                .map_err(|error| RoleError::new(error.to_string()))?;
-        }
-        Ok(((), TokenUsage::default()))
     }
 
     pub async fn evaluate(
@@ -112,32 +88,13 @@ impl QualityGate {
             return Ok((deterministic, TokenUsage::default()));
         }
         // Only semantic model requests share the review timeline.
-        let mut history = self.history.lock().await;
-        let subject = evidence
-            .subject
-            .map_or_else(|| "none".into(), |id| id.to_string());
+        let _guard = self.serial.lock().await;
+        let subject = evidence.subject.map_or_else(|| "none".into(), |id| id.to_string());
         let stream = format!("review:{subject}");
-        let (cache_key, context_settings) = if let Some((store, quality)) = &self.chat {
-            *history = store
-                .context_state(task_id, *quality, &stream)
-                .await
-                .map_err(|error| RoleError::new(error.to_string()))?
-                .unwrap_or_default();
-            let context = store
-                .load_app_settings()
-                .await
-                .map_err(|error| RoleError::new(error.to_string()))?
-                .context;
-            (
-                format!("polaris:quality:{quality}:{subject}"),
-                context,
-            )
-        } else {
-            if history.task.is_some_and(|task| task != task_id) || history.subject != evidence.subject {
-                *history = ReviewHistory::default();
-            }
-            (format!("{}:{task_id}:{subject}", self.cache_key), polaris_core::ContextSettings::default())
-        };
+        let mut history: ReviewHistory = self.store.context_state(task_id,self.quality,&stream)
+            .await.map_err(|e|RoleError::new(e.to_string()))?.unwrap_or_default();
+        let context_settings=self.store.load_app_settings().await.map_err(|e|RoleError::new(e.to_string()))?.context;
+        let cache_key=format!("polaris:quality:{}:{subject}",self.quality);
         let accepted = execution.as_ref().and_then(|context|context.accepted);
         let boundary = accepted.map(|message|message.id);
         let evidence_signature = crate::util::hash(
@@ -148,13 +105,17 @@ impl QualityGate {
             })
             .to_string(),
         );
-        if self.chat.is_some() {
-            if let Some((signature, verdict)) = &history.last_verdict {
-                if signature == &evidence_signature {
-                    return Ok((verdict.clone(), TokenUsage::default()));
-                }
+        if let Some((signature, verdict)) = &history.last_verdict {
+            if signature == &evidence_signature {
+                return Ok((verdict.clone(), TokenUsage::default()));
             }
         }
+        let mut recovered=if let Some((signature,id))=&history.last_turn {
+            if signature==&evidence_signature {
+                crate::llm::durable::receipt(&self.store,task_id,self.quality,&cache_key,*id)
+                    .await.map_err(|e|RoleError::new(e.to_string()))?
+            } else {None}
+        } else {None};
         let checks: Vec<_> = check_results
             .iter()
             .map(|check| {
@@ -186,6 +147,7 @@ impl QualityGate {
         let mut opened = HashSet::new();
         let mut requested: Option<Vec<String>> = None;
         let parsed = loop {
+            let response=if let Some(response)=recovered.take() { response } else {
             let mut submission = if let Some(ids) = &requested {
                 Message { role: Role::User, images: vec![],
                     content: serde_json::json!({
@@ -216,12 +178,27 @@ impl QualityGate {
                 update["available_evidence"] = "Some authorized tool receipts are represented by their ID and operation. If a missing body is necessary for acceptance, return {\"open_evidence\":[\"evidence_id\"]} before deciding. Operation labels never prove an omitted result. Other original criteria and check results still apply.".into();
                 submission.content = update.to_string();
             }
-            let mut messages = history.messages.clone();
-            messages.push(submission.clone());
-            let request = crate::llm::durable::complete_window(self.client.as_ref(), message_request(
-                &self.model, include_str!("../../../prompts/qa.md"), Some(cache_key.clone()), messages,
-            ), &context_settings, self.limits);
-            let (result, compact_usage) = if let Some(context) = &execution {
+            let request=message_request(&self.model,include_str!("../../../prompts/qa.md"),Some(cache_key.clone()),vec![submission]);
+            let turn_id=uuid::Uuid::new_v4();
+            let mut next=history.clone();
+            next.last_turn=Some((evidence_signature.clone(),turn_id));
+            if let Some(ids)=&requested {
+                next.evidence_ids.extend(ids.iter().cloned());
+            } else {
+                next.accepted_boundary=boundary;
+                next.task=Some(task_id);
+                next.subject=evidence.subject;
+                next.goal=evidence.goal.to_owned();
+                next.last_event=evidence.events.last().map(|event|event.seq).or(history.last_event);
+                next.last_output_ids=if by_reference {Vec::new()} else {outputs.iter().map(|(id,_)|id.clone()).collect()};
+                next.evidence_ids.extend(checks.iter().map(|(id,_)|id.clone()));
+                if !by_reference {next.evidence_ids.extend(outputs.iter().map(|(id,_)|id.clone()));}
+            }
+            let call=crate::llm::durable::complete_window(&context_settings,self.limits,turn_id,async {
+                crate::llm::durable::stage(stream.clone(),&next)?;
+                self.client.complete(request).await
+            });
+            let (result, compact_usage,_) = if let Some(context) = &execution {
                 let need = std::iter::once(context.information_need)
                     .chain(dod.criteria.iter().chain(&dod.checks).map(String::as_str))
                     .collect::<Vec<_>>().join("\n");
@@ -230,61 +207,43 @@ impl QualityGate {
                     task_tokens_left:context.task_tokens_left.map(|left|left.saturating_sub(u64::from(spent.total()))),
                     ..Default::default()
                 };
-                crate::acquisition::FRAME.scope(frame, request).await
-            } else { request.await };
+                crate::acquisition::FRAME.scope(frame,call).await
+            } else {call.await};
             spent.add(compact_usage);
             match result {
                 Ok(response) => {
-                    // Commit each successful exchange, including open-evidence
-                    // decisions and parse failures. Native replay already has
-                    // the exact assistant output; never append a second copy.
-                    history.messages.push(submission);
-                    if response.replay.is_none() {
-                        history.messages.push(Message { role: Role::Assistant, images: vec![], content: response.text.clone() });
-                    }
-                    if let Some(ids) = requested.take() {
-                        history.evidence_ids.extend(ids.iter().cloned());
-                        opened.extend(ids);
-                    } else {
-                        history.accepted_boundary = boundary;
-                        history.task = Some(task_id);
-                        history.subject = evidence.subject;
-                        history.goal = evidence.goal.to_owned();
-                        history.last_event = evidence.events.last().map(|event|event.seq).or(history.last_event);
-                        history.last_output_ids = if by_reference { Vec::new() } else { outputs.iter().map(|(id,_)|id.clone()).collect() };
-                        history.evidence_ids.extend(checks.iter().map(|(id,_)|id.clone()));
-                        if !by_reference { history.evidence_ids.extend(outputs.iter().map(|(id,_)|id.clone())); }
-                    }
-                    self.persist(task_id, &stream, &history).await?;
-                    let (decision, usage) = parse_response::<ReviewDecision>(response)?;
-                    spent.add(usage);
-                    match decision {
-                        ReviewDecision::Verdict(verdict) => break verdict,
-                        ReviewDecision::Open { open_evidence } => {
-                            let mut next = Vec::new();
-                            for id in open_evidence {
-                                if outputs.iter().any(|(known,_)|*known==id)
-                                    && !opened.contains(&id) && !next.contains(&id) {
-                                    next.push(id);
-                                }
-                            }
-                            if next.is_empty() {
-                                return Err(RoleError {message:"Independent review requested no new available evidence.".into(),usage:spent,budget_blocked:false});
-                            }
-                            requested = Some(next);
-                        }
-                    }
+                    history=next;
+                    if let Some(ids)=requested.take() {opened.extend(ids);}
+                    response
                 }
                 // Only the as-yet unsent submission may be reduced to source
                 // references. Never throw away the accepted review timeline.
                 Err(error @ LlmError::TaskBudget { remaining, embedding_tokens, .. }) => {
                     spent.embedding_tokens = spent.embedding_tokens.saturating_add(embedding_tokens);
                     if remaining > 0 && requested.is_none() && !by_reference && !outputs.is_empty() {
-                        by_reference = true;
+                        by_reference = true; continue;
                     } else { return Err(RoleError::from_model(error, spent)); }
                 }
-                Err(LlmError::ContextLength) if requested.is_none() && !by_reference && !outputs.is_empty() => by_reference = true,
+                Err(LlmError::ContextLength) if requested.is_none() && !by_reference && !outputs.is_empty() => {by_reference=true;continue;},
                 Err(error) => return Err(RoleError::from_model(error, spent)),
+            }
+            };
+            let (decision,usage)=parse_response::<ReviewDecision>(response)?;
+            spent.add(usage);
+            match decision {
+                ReviewDecision::Verdict(verdict)=>break verdict,
+                ReviewDecision::Open {open_evidence}=>{
+                    let mut next=Vec::new();
+                    for id in open_evidence {
+                        if outputs.iter().any(|(known,_)|*known==id) && !opened.contains(&id) && !next.contains(&id) {
+                            next.push(id);
+                        }
+                    }
+                    if next.is_empty() {
+                        return Err(RoleError{message:"Independent review requested no new available evidence.".into(),usage:spent,budget_blocked:false});
+                    }
+                    requested=Some(next);
+                }
             }
         };
         let usage = spent;
@@ -302,12 +261,8 @@ impl QualityGate {
             check_results: check_results.to_vec(),
         };
         history.last_verdict = Some((evidence_signature, outcome.clone()));
-        if let Some((store, quality)) = &self.chat {
-            store
-                .put_context_state(task_id, *quality, &stream, &*history)
-                .await
-                .map_err(|error| RoleError::new(error.to_string()))?;
-        }
+        self.store.put_context_state(task_id,self.quality,&stream,&history).await
+            .map_err(|error|RoleError::new(error.to_string()))?;
         Ok((outcome, usage))
     }
 }
@@ -320,7 +275,7 @@ impl ReviewHistory {
         outputs: &[(String, serde_json::Value)],
         accepted: Option<&polaris_core::ChatMessage>,
     ) -> Message {
-        let new_subject = self.messages.is_empty() || self.accepted_boundary != accepted.map(|message|message.id);
+        let new_subject = self.task.is_none() || self.accepted_boundary != accepted.map(|message|message.id);
         let last_event = self.last_event;
         let new_events: Vec<_> = evidence
             .events
@@ -389,6 +344,15 @@ struct ParsedOutcome {
 mod tests {
     use super::*;
     use crate::llm::{LlmError, LlmRequest, LlmResponse};
+    async fn gate(client: Arc<dyn LlmClient>, model: &str) -> (tempfile::TempDir, QualityGate, TaskId) {
+        let dir=tempfile::tempdir().unwrap();
+        let store=Arc::new(crate::Store::open(dir.path().join("review.db")).await.unwrap());
+        let task=store.queue_task("review".into(),dir.path().to_str().unwrap(),true).await.unwrap();
+        let quality=AgentId::new();
+        // Review tests exercise the same context owner as production.
+        let client=crate::llm::durable::scoped(client,store.clone(),task,quality);
+        (dir,QualityGate::new(client,ModelId::new(model),store,quality),task)
+    }
     struct Review;
 
     #[async_trait::async_trait]
@@ -422,8 +386,7 @@ mod tests {
         }
 
         let client = Arc::new(Revisions::default());
-        let gate = QualityGate::new(client.clone(), ModelId::new("review"));
-        let task = TaskId::new();
+        let (_dir,gate,task)=gate(client.clone(),"review").await;
         let dod = Verification { criteria: vec![], checks: vec![] };
         let first = AgentId::new();
         let second = AgentId::new();
@@ -489,8 +452,10 @@ mod tests {
             }
         }
         let client = Arc::new(Bounded::default());
-        let gate = QualityGate::new(client.clone(), ModelId::new("finite-window"));
-        let task = TaskId::new();
+        let (_dir,gate,task)=gate(client.clone(),"finite-window").await;
+        let mut settings=gate.store.load_app_settings().await.unwrap();
+        settings.context.enabled=false;
+        gate.store.save_app_settings(&settings).await.unwrap();
         let subject = Some(AgentId::new());
         let dod = Verification {
             criteria: vec!["viewport".into()],
@@ -564,10 +529,10 @@ mod tests {
         let too_long = "wide".repeat(4000);
         let error = gate
             .evaluate(
-                TaskId::new(),
+                task,
                 AcceptanceEvidence {
-                    subject,
-                    goal: "new task",
+                    subject:Some(AgentId::new()),
+                    goal: "new review",
                     dod: &dod,
                     proposal: &too_long,
                     workspace_changes: None,
@@ -584,20 +549,20 @@ mod tests {
 
     #[tokio::test]
     async fn semantic_review_consumes_only_actual_check_receipts() {
-        let gate = QualityGate::new(Arc::new(Review), ModelId::new("review"));
+        let (_dir,gate,task)=gate(Arc::new(Review),"review").await;
         let explicit = Verification { criteria: vec![], checks: vec!["test".into()] };
         let evidence = || AcceptanceEvidence {
             subject: None, goal: "Fix the regression", dod: &explicit,
             proposal: "The tests pass", workspace_changes: Some("modified: src/test.ts"),
             tool_output: &[], events: &[],
         };
-        assert!(gate.evaluate(TaskId::new(), evidence(), &[]).await.is_err());
+        assert!(gate.evaluate(task, evidence(), &[]).await.is_err());
         for exit_code in [1, 0] {
             let check = CheckResult {
                 command: "test".into(), exit_code, stdout: "".into(),
                 stderr: "".into(), truncated: false,
             };
-            let (outcome, _) = gate.evaluate(TaskId::new(), evidence(), &[check]).await.unwrap();
+            let (outcome, _) = gate.evaluate(task, evidence(), &[check]).await.unwrap();
             assert_eq!(outcome.passed, exit_code == 0);
             assert_eq!(outcome.check_results[0].exit_code, exit_code);
             if outcome.passed { assert_eq!(outcome.criteria, ["Existing tests pass"]); }
@@ -620,7 +585,7 @@ mod tests {
             serde_json::json!({"passed":true,"reason":"checked original"}).to_string(),
         ]);
         let gate=QualityGate::new(durable::scoped(provider.clone(),store.clone(),task,quality),
-            ModelId::from("gpt-test")).with_chat(store,quality);
+            ModelId::from("gpt-test"),store,quality);
         let dod=Verification {criteria:vec![],checks:vec![]};
         let outputs=vec![body.clone()];
         let (outcome,_)=gate.evaluate(task,AcceptanceEvidence{subject:Some(AgentId::new()),goal:"review evidence",
@@ -628,10 +593,10 @@ mod tests {
         assert!(outcome.passed);
         let windows=provider.windows.lock().unwrap();
         assert_eq!(windows.len(),2);
-        assert!(!serde_json::to_string(&windows[0].logical_input).unwrap().contains("ORIGINAL_RECEIPT_END"));
-        assert!(windows[1].logical_input.starts_with(&windows[0].logical_input));
+        assert!(!serde_json::to_string(&windows[0].input).unwrap().contains("ORIGINAL_RECEIPT_END"));
         assert!(windows[1].input.starts_with(&windows[0].input));
-        let appended=&windows[1].logical_input[windows[0].logical_input.len()..];
+        let requests=provider.requests.lock().unwrap();
+        let appended=requests[1].response_input();
         assert_eq!(appended.len(),1);
         let update:serde_json::Value=serde_json::from_str(appended[0]["content"].as_str().unwrap()).unwrap();
         assert_eq!(update["opened_evidence"][0]["excerpt"],body);

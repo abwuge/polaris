@@ -137,6 +137,12 @@ impl MemoryService {
         role: AgentRole,
         agent: AgentId,
     ) -> Arc<dyn LlmClient> {
+        let client = crate::llm::durable::scoped_with_budget(client, self.store.clone(), task_id, agent, None, None);
+        self.enrich(client, task_id, role, agent)
+    }
+
+    pub(crate) fn enrich(self: &Arc<Self>, client: Arc<dyn LlmClient>, task_id: TaskId,
+        role: AgentRole, agent: AgentId) -> Arc<dyn LlmClient> {
         Arc::new(MemoryClient {
             demand_cache:Default::default(),
             service: self.clone(),
@@ -871,14 +877,12 @@ struct MemoryClient {
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct RecallHistory {
-    prompt: crate::llm::PromptHistory,
     #[serde(default)]
     sources: Vec<crate::acquisition::AcquiredSource>,
     known: BTreeMap<String, BTreeMap<String, String>>,
     active: Vec<ReadRange>,
     stamp: Option<RecallStamp>,
-    #[serde(default)]
-    observed: Option<ObservedContext>,
+    optional_limit: Option<u32>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -944,26 +948,16 @@ impl MemoryClient {
 }
 
 impl RecallHistory {
-    fn apply(&mut self, request: &mut LlmRequest, items: impl AsRef<[ContextItem]>, validation: HistoryValidation, lookup: Option<&crate::executor::MemoryLookup>, budget: impl Into<Room>) {
-        let room = budget.into();
-        let items = items.as_ref();
-        if validation.reset || self.prompt.needs_reset(request) {
-            *self = Self::default();
-        }
-        let cursor = validation.search_cursor;
-        let unavailable = validation.unavailable_read;
-        // Selection room is a limit on new material, not a license to delete
-        // history. Commit the semantic delta only when its exact wire fits.
-        let (known, active) = (self.known.clone(), self.active.clone());
-        if let Some(text) = self.delta(items, &cursor, lookup.is_some(), unavailable) {
-            if room.covers(&text) {
-                self.prompt.record(request, text);
-            } else {
-                self.known = known;
-                self.active = active;
+    fn append(&mut self, request: &mut LlmRequest, items: impl AsRef<[ContextItem]>, validation: HistoryValidation,
+        lookup: Option<&crate::executor::MemoryLookup>, room: impl Into<Room>) {
+        // Metadata is staged only if the new delta actually enters this turn.
+        let mut next = self.clone();
+        if let Some(text) = next.delta(items.as_ref(), &validation.search_cursor, lookup.is_some(), validation.unavailable_read) {
+            if room.into().covers(&text) {
+                request.messages.push(Message { role: Role::User, content: text, images: vec![] });
+                *self = next;
             }
         }
-        self.prompt.apply(request);
     }
 
     fn delta(&mut self, items: &[ContextItem], cursor: &Option<Option<String>>, explicit: bool, unavailable: bool) -> Option<String> {
@@ -1036,6 +1030,11 @@ impl From<LlmError> for AttemptError {
 impl LlmClient for MemoryClient {
     fn uses_remote_compaction(&self, model: &crate::llm::ModelId) -> bool { self.inner.uses_remote_compaction(model) }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+        crate::llm::durable::in_turn(self.generate(request)).await
+    }
+}
+impl MemoryClient {
+    async fn generate(&self, request: LlmRequest) -> Result<LlmResponse,LlmError> {
         let mut probe=ContextProbe::default();
         loop {
             match self.attempt(request.clone(), &probe).await {
@@ -1101,25 +1100,23 @@ impl MemoryClient {
         let authorized = self.authorized_history(&history, enabled).await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
         let revoked = !authorized || valid_sources.len() != history.sources.len();
-        if revoked || history.prompt.needs_reset(&request) {
+        if revoked || crate::llm::durable::is_revoked() {
+            if revoked { crate::llm::durable::revoke("memory/source authorization revoked"); }
             history = RecallHistory::default();
-            // An explicit permission change may require a new logical prefix.
-            // Authorized evidence already seen is copied from its exact stored
-            // messages, never fetched/reformatted again.
-            for source in valid_sources {
-                history.prompt.record(&request, source.message.content.clone());
-                history.sources.push(source);
-            }
+            let (state, _) = self.service.store.get_task(self.task_id).await
+                .map_err(|e| LlmError::Provider(e.to_string()))?;
+            let goal = self.service.store.get_goal(state.goal_id).await
+                .map_err(|e| LlmError::Provider(e.to_string()))?;
+            let current = crate::acquisition::FRAME.try_with(|f| f.need.clone()).unwrap_or_else(|_|goal.text.clone());
+            request.messages.push(Message {role:Role::User, images:vec![], content:format!(
+                "Authorization changed; this is a fresh model window. Task goal: {}\nCurrent request: {current}",goal.text)});
         }
-        let measured = history.observed.as_ref().filter(|_| !history.prompt.needs_reset(&request));
+        let measured = if revoked { None } else {
+            crate::llm::durable::observed(&self.service.store,self.task_id,self.agent,request.prompt_cache_key.as_deref()).await?
+        };
         let base_bytes = ObservedContext::base_bytes(&request);
-        let system_hash = hash(request.system.as_deref().unwrap_or_default());
-        let mut room = Room::for_request(&request, limits, app.memory.recall_max_chars, measured);
-        let old_pressure = measured.filter(|o| o.model == request.model.0 && o.system_hash == system_hash);
-        let previous_rejections=old_pressure.map_or(0,|o|o.context_rejections);
-        let previous_bound=old_pressure.and_then(|o|o.accepted_total);
-        let previous_rejected=old_pressure.and_then(|o|o.rejected_total);
-        if let Some(total)=previous_bound { room.bytes=room.bytes.min(total.saturating_sub(base_bytes)); }
+        let mut room = Room::for_request(&request, limits, app.memory.recall_max_chars, measured.as_ref());
+        if let Some(cap) = history.optional_limit { room.bytes = room.bytes.min(cap); }
         if let Some(cap)=probe.max_optional { room.bytes=room.bytes.min(cap); }
         let mut acquired = match crate::acquisition::prepare(&self.service, self.task_id, self.agent, &request, lookup.as_ref(),room,&self.demand_cache,&history.sources).await {
             Ok(data) => data,
@@ -1133,7 +1130,6 @@ impl MemoryClient {
             _ => framed_need.clone().or_else(|| acquired.need.clone()).unwrap_or_else(|| fallback.clone()),
         };
         let acquired_base = request.messages.len();
-        let committed_optional_bytes = history.prompt.added_bytes();
         let mut selected_sources = Vec::new();
         let mut proofs = Vec::new();
         let mut queries = Vec::new();
@@ -1152,11 +1148,11 @@ impl MemoryClient {
             .and_then(|r| serde_json::to_string(&(r, room, &need)).ok()).map(|s| hash(&s)) } else { None };
         let reuse = acquired.sources.is_empty() && lookup.is_none() && revision.as_ref().is_some_and(|revision| history.stamp.as_ref().is_some_and(|stamp|
             &stamp.revision == revision && Utc::now() < stamp.refresh_at))
-            && history.prompt.same_input(&request);
+            && request.messages.is_empty();
         let memory_usage = if reuse {
             None
         } else {
-            let prior = (!history.prompt.needs_reset(&request)).then_some(&history);
+            let prior = execution.then_some(&history);
             let projection = if execution { RecallProjection::Updates } else { RecallProjection::Packet };
             let input = RecallInput { prior, visible_context: &visible, lookup: lookup.as_ref(), projection: Some(projection),
                 room, acquired: Some(&acquired) };
@@ -1176,54 +1172,37 @@ impl MemoryClient {
         let read_nodes: Vec<_> = selected_sources.iter().map(|source| (source.node_id.clone(), anchor.clone())).collect();
         for source in selected_sources {
             if execution {
-                history.prompt.record(&request, source.message.content.clone());
                 history.sources.push(source.clone());
-            } else {
-                request.messages.push(source.message.clone());
             }
+            request.messages.push(source.message.clone());
         }
         match memory_usage {
-            None => {
-                history.prompt.apply(&mut request);
-            }
-            Some(Ok((usage, mut validation, refresh_at, budget))) if execution => {
+            None => {}
+            Some(Ok((usage, validation, refresh_at, budget))) if execution => {
                 if validation.reset && !history.known.is_empty() {
                     return Err(LlmError::Provider("记忆授权在请求期间发生变化，请重试；未发送旧上下文。".into()).into());
                 }
-                validation.reset = false;
                 selected = usage.packet.items;
-                history.apply(&mut request, &selected, validation, lookup.as_ref(), budget);
-                history.stamp = revision.map(|revision| RecallStamp { revision, refresh_at });
+                history.append(&mut request,&selected,validation,lookup.as_ref(),budget);
+                history.stamp = revision.map(|revision| RecallStamp { revision,refresh_at });
             }
             Some(Ok((usage, _, _, _))) if !usage.packet.items.is_empty() => {
-                request.messages.push(Message {
-                    role: Role::User,
-                    images: Vec::new(),
-                    content: packet_message(&usage.packet).map_err(|e| LlmError::Provider(e.to_string()))?,
-                });
+                request.messages.push(Message { role:Role::User, images:vec![],
+                    content:packet_message(&usage.packet).map_err(|e| LlmError::Provider(e.to_string()))? });
                 selected = usage.packet.items;
             }
             Some(Ok(_)) => {}
-            Some(Err(error)) => {
-                // Authorization was independently checked above. A failed
-                // retrieval must not erase the successfully committed prefix.
-                if execution { history.prompt.apply(&mut request); }
-                tracing::warn!(%error, "memory recall unavailable");
-            }
+            Some(Err(error)) => tracing::warn!(%error,"memory recall unavailable"),
         }
-        let model = request.model.0.clone();
         let total=ObservedContext::base_bytes(&request);
-        let new_optional = if execution {
-            history.prompt.added_bytes().saturating_sub(committed_optional_bytes)
-        } else { total.saturating_sub(base_bytes) as usize };
-        let optional = if execution { new_optional > 0 } else { request.messages.len() > acquired_base };
-        let spent = embedding_tokens.saturating_add(probe.embedding_tokens);
-        let call = async {
-            let completion = self.inner.complete(request);
-            if revoked {
-                crate::llm::AUTHORIZED_REPLAY_RESET.scope("memory/source authorization revoked", completion).await
-            } else { completion.await }
-        };
+        let new_optional=total.saturating_sub(base_bytes);
+        let optional=request.messages.len()>acquired_base;
+        let spent=embedding_tokens.saturating_add(probe.embedding_tokens);
+        if let Some(stream)=stream {
+            if probe.rejections>0 { history.optional_limit=probe.max_optional; }
+            crate::llm::durable::stage(stream,&history)?;
+        }
+        let call=self.inner.complete(request);
         let result = if let Ok(mut frame) = crate::acquisition::FRAME.try_with(Clone::clone) {
             frame.task_tokens_left = frame.task_tokens_left.map(|left| left.saturating_sub(u64::from(spent)));
             crate::acquisition::FRAME.scope(frame, call).await
@@ -1240,14 +1219,7 @@ impl MemoryClient {
             }
             result => result?,
         };
-        if let Some(stream) = stream {
-            let accepted_total=probe.max_optional.filter(|_|probe.rejections>0).map(|n|base_bytes.saturating_add(n)).or(previous_bound);
-            history.observed = Some(ObservedContext { model, system_hash, base_bytes, input_tokens: response.usage.input_tokens,
-                output_tokens: response.usage.output_tokens, accepted_total,
-                rejected_total:probe.smallest_rejection.or(previous_rejected),context_rejections:previous_rejections.saturating_add(probe.rejections) });
-            self.service.store.put_context_state(self.task_id, self.agent, &stream, &history)
-                .await.map_err(|error| LlmError::Provider(error.to_string()))?;
-        }
+        if crate::llm::durable::reused_receipt() { return Ok(response); }
         crate::acquisition::accept_files(&proofs);
         if !read_nodes.is_empty() {
             if let Err(error) = crate::acquisition::record_reads(&self.service.store, self.task_id, self.agent, &read_nodes,lookup.as_ref().map(|_|need.as_str())).await {

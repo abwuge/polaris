@@ -308,6 +308,7 @@ fn message_to_genai(m: Message) -> ChatMessage {
         }
         Role::User => ChatMessage::user(m.content),
         Role::Assistant => ChatMessage::assistant(m.content),
+        Role::Developer => ChatMessage::system(m.content),
     }
 }
 
