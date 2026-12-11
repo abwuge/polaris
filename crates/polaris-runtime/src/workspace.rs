@@ -2,20 +2,106 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+mod hex32 {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = [0u8; 64];
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for (i, byte) in bytes.iter().enumerate() {
+            out[i * 2] = HEX[(byte >> 4) as usize];
+            out[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+        }
+        serializer.serialize_str(std::str::from_utf8(&out).expect("valid hex"))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let raw = text.as_bytes();
+        if raw.len() != 64 {
+            return Err(D::Error::custom("expected 64-character hex digest"));
+        }
+        let nibble = |b: u8| -> Result<u8, D::Error> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => Err(D::Error::custom("invalid hex digit")),
+            }
+        };
+        let mut out = [0u8; 32];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = (nibble(raw[i * 2])? << 4) | nibble(raw[i * 2 + 1])?;
+        }
+        Ok(out)
+    }
+}
+
+fn system_time_nanos(time: SystemTime) -> Option<i128> {
+    time.duration_since(UNIX_EPOCH).ok().map(|d| d.as_nanos() as i128)
+}
+
+fn now_nanos() -> Option<i128> {
+    system_time_nanos(SystemTime::now())
+}
+
+fn meta_mtime_nanos(meta: &fs::Metadata) -> Option<i128> {
+    meta.modified().ok().and_then(system_time_nanos)
+}
+
+fn meta_executable(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+#[derive(Clone, Eq, serde::Serialize, serde::Deserialize)]
 enum Entry {
-    File { digest: [u8; 32], executable: bool },
+    File {
+        #[serde(with = "hex32")]
+        digest: [u8; 32],
+        executable: bool,
+        #[serde(default)]
+        size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mtime_nanos: Option<i128>,
+    },
     Link(PathBuf),
 }
 
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::File { digest: a, executable: ae, .. },
+                Self::File { digest: b, executable: be, .. },
+            ) => a == b && ae == be,
+            (Self::Link(a), Self::Link(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Snapshot(BTreeMap<PathBuf, Entry>);
+pub(crate) struct Snapshot {
+    entries: BTreeMap<PathBuf, Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    captured_nanos: Option<i128>,
+}
 
 pub(crate) struct Changes {
     /// Exact changed paths and final bytes, not a bounded display excerpt.
@@ -39,12 +125,13 @@ impl Snapshot {
     }
 
     pub(crate) fn capture(root: &Path) -> io::Result<Self> {
-        Self::capture_including(root, std::iter::empty())
+        Self::capture_including(root, std::iter::empty(), None)
     }
 
     fn capture_including<'a>(
         root: &Path,
         included: impl IntoIterator<Item = &'a PathBuf>,
+        previous: Option<&Self>,
     ) -> io::Result<Self> {
         let mut files: BTreeSet<_> = included.into_iter().cloned().collect();
         if root.ancestors().any(|dir| dir.join(".git").exists()) {
@@ -91,6 +178,7 @@ impl Snapshot {
             }
         }
 
+        let captured_nanos = now_nanos();
         let mut entries = BTreeMap::new();
         for path in files {
             let full = root.join(&path);
@@ -100,34 +188,60 @@ impl Snapshot {
                 Err(error) => return Err(error),
             };
             if meta.is_file() {
-                let mut digest = Sha256::new();
-                io::copy(&mut fs::File::open(&full)?, &mut digest)?;
-                #[cfg(unix)]
-                let executable = {
-                    use std::os::unix::fs::PermissionsExt;
-                    meta.permissions().mode() & 0o111 != 0
+                let size = meta.len();
+                let mtime_nanos = meta_mtime_nanos(&meta);
+                let executable = meta_executable(&meta);
+                // Reuse the prior digest only when (size, mtime) match and the
+                // file's mtime was already at least 1s older than the prior
+                // snapshot capture (avoiding racy same-tick edits).
+                let cached_digest = previous.and_then(|prev| {
+                    let prev_cap = prev.captured_nanos?;
+                    let cur_mtime = mtime_nanos?;
+                    if prev_cap.saturating_sub(cur_mtime) < 1_000_000_000 {
+                        return None;
+                    }
+                    match prev.entries.get(&path) {
+                        Some(Entry::File {
+                            digest,
+                            size: prev_size,
+                            mtime_nanos: Some(prev_mtime),
+                            ..
+                        }) if *prev_size == size && *prev_mtime == cur_mtime => Some(*digest),
+                        _ => None,
+                    }
+                });
+                let digest = match cached_digest {
+                    Some(digest) => digest,
+                    None => {
+                        let mut hasher = Sha256::new();
+                        io::copy(&mut fs::File::open(&full)?, &mut hasher)?;
+                        hasher.finalize().into()
+                    }
                 };
-                #[cfg(not(unix))]
-                let executable = false;
                 entries.insert(
                     path,
                     Entry::File {
-                        digest: digest.finalize().into(),
+                        digest,
                         executable,
+                        size,
+                        mtime_nanos,
                     },
                 );
             } else if meta.is_symlink() {
                 entries.insert(path, Entry::Link(fs::read_link(full)?));
             }
         }
-        Ok(Self(entries))
+        Ok(Self {
+            entries,
+            captured_nanos,
+        })
     }
 
     fn changes<'a>(&'a self, after: &'a Self) -> Vec<&'a Path> {
-        self.0
+        self.entries
             .keys()
-            .chain(after.0.keys())
-            .filter(|path| self.0.get(*path) != after.0.get(*path))
+            .chain(after.entries.keys())
+            .filter(|path| self.entries.get(*path) != after.entries.get(*path))
             .map(PathBuf::as_path)
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -135,7 +249,7 @@ impl Snapshot {
     }
 
     pub(crate) fn evidence(&self, root: &Path) -> io::Result<Option<Changes>> {
-        let after = Self::capture_including(root, self.0.keys())?;
+        let after = Self::capture_including(root, self.entries.keys(), Some(self))?;
         let changed = self.changes(&after);
         if changed.is_empty() {
             return Ok(None);
@@ -144,18 +258,21 @@ impl Snapshot {
         let mut paths = Vec::new();
         let mut files = BTreeMap::new();
         for (index, path) in changed.iter().enumerate() {
-            let digest = match (self.0.get(*path), after.0.get(*path)) {
-                (Some(Entry::File { executable: before, .. }), Some(Entry::File { digest, executable })) if before == executable => Some(*digest),
-                (None, Some(Entry::File { digest, executable: false })) => Some(*digest),
+            let digest = match (self.entries.get(*path), after.entries.get(*path)) {
+                (
+                    Some(Entry::File { executable: before, .. }),
+                    Some(Entry::File { digest, executable, .. }),
+                ) if before == executable => Some(*digest),
+                (None, Some(Entry::File { digest, executable: false, .. })) => Some(*digest),
                 _ => None,
             };
             files.insert((*path).to_owned(), digest);
             fingerprint.update(path.as_os_str().as_encoded_bytes());
             fingerprint.update([0]);
-            let action = match after.0.get(*path) {
+            let action = match after.entries.get(*path) {
                 Some(entry) => {
                     match entry {
-                        Entry::File { digest, executable } => {
+                        Entry::File { digest, executable, .. } => {
                             fingerprint.update([1, u8::from(*executable)]);
                             fingerprint.update(digest);
                         }
@@ -165,7 +282,7 @@ impl Snapshot {
                             fingerprint.update([0]);
                         }
                     }
-                    if self.0.contains_key(*path) {
+                    if self.entries.contains_key(*path) {
                         "modified"
                     } else {
                         "added"
@@ -219,13 +336,17 @@ impl ChildWorkspace {
         let directory = tempfile::Builder::new()
             .prefix("polaris-worker-")
             .tempdir()?;
-        for (path, entry) in &source.0 {
+        let mut entries = BTreeMap::new();
+        for (path, entry) in &source.entries {
             let target = directory.path().join(path);
             fs::create_dir_all(target.parent().unwrap())?;
-            copy_entry(&parent.join(path), &target, entry)?;
+            let copied = copy_and_hash_entry(&parent.join(path), &target, entry)?;
+            entries.insert(path.clone(), copied);
         }
-        // Use the same selection rules for comparisons within this private copy.
-        let baseline = Snapshot::capture_including(directory.path(), source.0.keys())?;
+        let baseline = Snapshot {
+            entries,
+            captured_nanos: now_nanos(),
+        };
         Ok(Self {
             path: directory.keep(),
             baseline,
@@ -281,7 +402,7 @@ impl ChildWorkspace {
         let path = self.path.clone();
         let baseline = self.baseline.clone();
         let kept = tokio::task::spawn_blocking(move || {
-            if Snapshot::capture_including(&path, baseline.0.keys())
+            if Snapshot::capture_including(&path, baseline.entries.keys(), Some(&baseline))
                 .is_ok_and(|after| baseline.changes(&after).is_empty())
                 && fs::remove_dir_all(&path).is_ok()
             {
@@ -307,7 +428,7 @@ impl ChildWorkspace {
 
     #[cfg(test)]
     pub(crate) fn recover(&mut self) -> String {
-        if Snapshot::capture_including(&self.path, self.baseline.0.keys())
+        if Snapshot::capture_including(&self.path, self.baseline.entries.keys(), Some(&self.baseline))
             .is_ok_and(|after| self.baseline.changes(&after).is_empty())
             && fs::remove_dir_all(&self.path).is_ok()
         {
@@ -320,13 +441,13 @@ impl ChildWorkspace {
 }
 
 fn integrate_paths(child_path: &Path, baseline: &Snapshot, parent: &Path) -> io::Result<()> {
-    let after = Snapshot::capture_including(child_path, baseline.0.keys())?;
-    let current = Snapshot::capture(parent)?;
+    let after = Snapshot::capture_including(child_path, baseline.entries.keys(), Some(baseline))?;
+    let current = Snapshot::capture_including(parent, std::iter::empty(), Some(baseline))?;
     let changes = baseline.changes(&after);
     for path in &changes {
         let target = parent.join(path);
-        let current_entry = current.0.get(*path);
-        if (current_entry != baseline.0.get(*path) && current_entry != after.0.get(*path))
+        let current_entry = current.entries.get(*path);
+        if (current_entry != baseline.entries.get(*path) && current_entry != after.entries.get(*path))
             || target
                 .ancestors()
                 .skip(1)
@@ -341,8 +462,8 @@ fn integrate_paths(child_path: &Path, baseline: &Snapshot, parent: &Path) -> io:
         }
     }
     for path in changes {
-        let entry = after.0.get(path);
-        if current.0.get(path) == entry {
+        let entry = after.entries.get(path);
+        if current.entries.get(path) == entry {
             continue;
         }
         let target = parent.join(path);
@@ -357,6 +478,41 @@ fn integrate_paths(child_path: &Path, baseline: &Snapshot, parent: &Path) -> io:
         }
     }
     fs::remove_dir_all(child_path)
+}
+
+fn copy_and_hash_entry(source: &Path, target: &Path, entry: &Entry) -> io::Result<Entry> {
+    match entry {
+        Entry::File { .. } => {
+            let mut reader = fs::File::open(source)?;
+            let src_meta = reader.metadata()?;
+            let mut writer = fs::File::create(target)?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            let mut size = 0u64;
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n])?;
+                hasher.update(&buf[..n]);
+                size += n as u64;
+            }
+            drop(writer);
+            fs::set_permissions(target, src_meta.permissions())?;
+            let dst_meta = fs::symlink_metadata(target)?;
+            Ok(Entry::File {
+                digest: hasher.finalize().into(),
+                executable: meta_executable(&dst_meta),
+                size,
+                mtime_nanos: meta_mtime_nanos(&dst_meta),
+            })
+        }
+        Entry::Link(link) => {
+            copy_entry(source, target, entry)?;
+            Ok(Entry::Link(link.clone()))
+        }
+    }
 }
 
 fn copy_entry(source: &Path, target: &Path, entry: &Entry) -> io::Result<()> {

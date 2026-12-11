@@ -175,7 +175,7 @@ async fn explicit_read_uses_exact_scoped_revision_in_real_executor_requests() {
         );
         executor.step().await.unwrap();
         match assignment {
-            "new" => executor.start_assignment(),
+            "new" => executor.start_assignment().await.unwrap(),
             "continued" => executor.continue_from_state("A new user request".into()),
             _ => {}
         }

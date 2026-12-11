@@ -3,10 +3,10 @@
 //! Models propose operations; the executor produces typed results. The runtime
 //! owns dispatch, persistence, verification and publication.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,9 +28,22 @@ mod acquisition_support;
 
 const EXECUTOR_SYSTEM: &str = include_str!("../../../prompts/executor.md");
 
-// Only structured file I/O takes this guard. A shared guard also serializes
-// edits through filesystem aliases; shell commands and other writers do not take it.
-static STRUCTURED_FILE_IO: Mutex<()> = Mutex::new(());
+// Only structured file I/O takes a per-workspace guard. A per-workspace guard
+// serializes edits through filesystem aliases inside that workspace without
+// blocking concurrent tasks in unrelated workspaces.
+static STRUCTURED_FILE_IO: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn workspace_file_lock(workspace: &Path) -> Arc<Mutex<()>> {
+    let key = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let mut locks = STRUCTURED_FILE_IO.lock().unwrap_or_else(|e| e.into_inner());
+    if locks.len() > 64 {
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    locks.entry(key).or_default().clone()
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum FileVersion {
@@ -60,11 +73,15 @@ struct FileObservation {
 }
 
 async fn structured_file_io<T: Send + 'static>(
+    workspace: PathBuf,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<T> {
     // The blocking operation owns the guard, even if the async caller is cancelled.
     tokio::task::spawn_blocking(move || {
-        let _guard = STRUCTURED_FILE_IO.lock().map_err(|_| io::Error::other("structured file I/O lock poisoned"))?;
+        let lock = workspace_file_lock(&workspace);
+        let _guard = lock
+            .lock()
+            .map_err(|_| io::Error::other("structured file I/O lock poisoned"))?;
         Ok(f())
     })
     .await
@@ -331,6 +348,12 @@ pub struct Executor {
     durable: Option<(Arc<crate::Store>, polaris_core::TaskId, polaris_core::AgentId)>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct PersistedBaseline {
+    workspace: PathBuf,
+    snapshot: crate::workspace::Snapshot,
+}
+
 /// Logical execution state. Only the transport connection is ephemeral.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ExecutorState {
@@ -342,7 +365,6 @@ pub(crate) struct ExecutorState {
     goal_text: String,
     dod: Vec<String>,
     workspace: PathBuf,
-    baseline: Option<crate::workspace::Snapshot>,
     task_title: Option<String>,
     active_assignment: Option<(usize, String)>,
     history: Vec<HistoryEntry>,
@@ -354,6 +376,31 @@ pub(crate) struct ExecutorState {
     observations_delivered_through: usize,
     pending_intervention: Option<String>,
     followup: Option<String>,
+    title_requested: bool,
+}
+
+/// Borrowing serializer with the exact wire schema of `ExecutorState`.
+#[derive(Serialize)]
+pub(crate) struct ExecutorStateRef<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assignment_need: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_context: &'a Option<crate::llm::capacity::ObservedContext>,
+    can_delegate: bool,
+    goal_text: &'a str,
+    dod: &'a [String],
+    workspace: &'a Path,
+    task_title: &'a Option<String>,
+    active_assignment: &'a Option<(usize, String)>,
+    history: &'a [HistoryEntry],
+    file_observations: &'a VecDeque<FileObservation>,
+    pending_input: &'a [PendingInput],
+    inflight: &'a Option<InputBatch>,
+    initialized: bool,
+    project_peers: &'a Option<ProjectPeerContext>,
+    observations_delivered_through: usize,
+    pending_intervention: &'a Option<String>,
+    followup: &'a Option<String>,
     title_requested: bool,
 }
 
@@ -482,11 +529,35 @@ impl Executor {
 
     pub(crate) async fn persist_context(&self) -> Result<()> {
         if let Some((store, task, agent)) = &self.durable {
-            store.put_context_state(*task, *agent, "executor", &self.save_state()).await?;
+            store.put_context_state(*task, *agent, "executor", &self.state_ref()).await?;
         }
         Ok(())
     }
 
+    pub(crate) fn state_ref(&self) -> ExecutorStateRef<'_> {
+        ExecutorStateRef {
+            observed_context: &self.observed_context,
+            assignment_need: &self.assignment_need,
+            can_delegate: self.can_delegate,
+            goal_text: &self.goal_text,
+            dod: &self.dod,
+            workspace: &self.workspace,
+            task_title: &self.task_title,
+            active_assignment: &self.active_assignment,
+            history: &self.history,
+            file_observations: &self.file_observations,
+            pending_input: &self.pending_input,
+            inflight: &self.inflight,
+            initialized: self.initialized,
+            project_peers: &self.project_peers,
+            observations_delivered_through: self.observations_delivered_through,
+            pending_intervention: &self.pending_intervention,
+            followup: &self.followup,
+            title_requested: self.title_requested,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn save_state(&self) -> ExecutorState {
         ExecutorState {
             observed_context:self.observed_context.clone(),
@@ -495,7 +566,6 @@ impl Executor {
             goal_text: self.goal_text.clone(),
             dod: self.dod.clone(),
             workspace: self.workspace.clone(),
-            baseline: self.baseline.clone(),
             task_title: self.task_title.clone(),
             active_assignment: self.active_assignment.clone(),
             history: self.history.clone(),
@@ -513,7 +583,7 @@ impl Executor {
 
     pub(crate) fn restore_state(&mut self, state: ExecutorState) {
         let ExecutorState {
-            observed_context,assignment_need,can_delegate, goal_text, dod, workspace, baseline, task_title,
+            observed_context,assignment_need,can_delegate, goal_text, dod, workspace, task_title,
             active_assignment, history, file_observations, pending_input, inflight, initialized, project_peers,
             observations_delivered_through, pending_intervention, followup, title_requested,
         } = state;
@@ -526,7 +596,7 @@ impl Executor {
         self.active_assignment = active_assignment;
         self.history = history;
         self.file_observations = if self.workspace == workspace { file_observations } else { VecDeque::new() };
-        self.baseline = if self.workspace == workspace { baseline } else { None };
+        self.baseline = None;
         self.pending_input=pending_input;
         self.inflight=inflight;
         self.initialized=initialized;
@@ -540,12 +610,30 @@ impl Executor {
         }
     }
 
-    pub(crate) fn start_assignment(&mut self) {
+    pub(crate) async fn restore_baseline(&mut self) -> crate::store::Result<()> {
+        if let Some((store, task, agent)) = &self.durable {
+            if let Some(saved) = store
+                .context_state::<PersistedBaseline>(*task, *agent, "workspace-baseline")
+                .await?
+            {
+                if saved.workspace == self.workspace {
+                    self.baseline = Some(saved.snapshot);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn start_assignment(&mut self) -> crate::store::Result<()> {
         self.baseline = None;
+        if let Some((store, task, agent)) = &self.durable {
+            store.delete_context_state(*task, *agent, "workspace-baseline").await?;
+        }
         if self.history.last().is_some_and(|entry| matches!(entry.step, ExecutorStep::Recall { .. })) {
             self.continue_from_state("The previous assignment's historical lookup is closed.".into());
         }
         self.pending_intervention = None;
+        Ok(())
     }
 
     pub(crate) fn continue_from_state(&mut self, instruction: String) {
@@ -588,7 +676,22 @@ impl Executor {
     }
     pub(crate) async fn track_workspace(&mut self) -> std::io::Result<()> {
         if self.baseline.is_none() {
-            self.baseline = Some(crate::workspace::Snapshot::capture_async(self.workspace.clone()).await?);
+            let snapshot = crate::workspace::Snapshot::capture_async(self.workspace.clone()).await?;
+            if let Some((store, task, agent)) = &self.durable {
+                store
+                    .put_context_state(
+                        *task,
+                        *agent,
+                        "workspace-baseline",
+                        &PersistedBaseline {
+                            workspace: self.workspace.clone(),
+                            snapshot: snapshot.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            self.baseline = Some(snapshot);
         }
         Ok(())
     }
@@ -1210,7 +1313,7 @@ impl Executor {
             ExecutorStep::Read { file, intent,offset,max_bytes } => {
                 let workspace = self.workspace.clone();
                 let requested = file.clone();
-                let read = structured_file_io(move || {
+                let read = structured_file_io(workspace.clone(), move || {
                     resolve_workspace_path(&workspace, &requested).map(|(path, target)| {
                         let bytes = std::fs::read(&path);
                         let version = FileVersion::observed(&bytes);
@@ -1268,7 +1371,7 @@ impl Executor {
                     _ => 0,
                 };
                 let observations = self.file_observations.clone();
-                let written = structured_file_io(move || -> io::Result<_> {
+                let written = structured_file_io(workspace.clone(), move || -> io::Result<_> {
                     let (path, target) = resolve_workspace_path(&workspace, &requested)?;
                     let expected = observations.iter().rev().find(|entry| {
                         entry.path == path || entry.target == target
@@ -1279,12 +1382,16 @@ impl Executor {
                             return Ok(Err("File changed since the last observation; re-read before editing.".to_owned()));
                         }
                     }
-                    let (bytes, old_lines) = match action {
-                        ExecutorStep::Edit { contents, .. } => (
-                            contents.into_bytes(),
-                            previous.as_ref().ok().and_then(|b| std::str::from_utf8(b).ok())
-                                .map_or(0, |text| text.lines().count() as i64),
-                        ),
+                    let (bytes, new_lines, old_lines) = match action {
+                        ExecutorStep::Edit { contents, .. } => {
+                            let new_lines = contents.lines().count() as i64;
+                            (
+                                contents.into_bytes(),
+                                new_lines,
+                                previous.as_ref().ok().and_then(|b| std::str::from_utf8(b).ok())
+                                    .map_or(0, |text| text.lines().count() as i64),
+                            )
+                        }
                         ExecutorStep::Replace { old, new, .. } => {
                             let before = previous?;
                             let text = std::str::from_utf8(&before).map_err(io::Error::other)?;
@@ -1292,7 +1399,9 @@ impl Executor {
                                 || text.match_indices(&old).count() != 1 {
                                 return Ok(Err("Exact replacement requires one unique match and a bounded different replacement. No write was made.".into()));
                             }
-                            (text.replacen(&old, &new, 1).into_bytes(), text.lines().count() as i64)
+                            let replaced = text.replacen(&old, &new, 1);
+                            let new_lines = replaced.lines().count() as i64;
+                            (replaced.into_bytes(), new_lines, text.lines().count() as i64)
                         }
                         _ => unreachable!(),
                     };
@@ -1305,12 +1414,12 @@ impl Executor {
                     }
                     let root = workspace.canonicalize()?;
                     let relative = target.strip_prefix(root).map_err(io::Error::other)?.to_owned();
+                    let digest: [u8; 32] = Sha256::digest(&bytes).into();
                     let receipt = crate::verification::WriteReceipt {
-                        path: relative, digest: Sha256::digest(&bytes).into(), exact_replacement, replacement_bytes,
+                        path: relative, digest, exact_replacement, replacement_bytes,
                     };
-                    let lines = (String::from_utf8_lossy(&bytes).lines().count() as i64 - old_lines)
-                        .unsigned_abs().max(1) as u32;
-                    Ok(Ok((path, target, FileVersion::present(&bytes), receipt, bytes.len(), lines)))
+                    let lines = (new_lines - old_lines).unsigned_abs().max(1) as u32;
+                    Ok(Ok((path, target, FileVersion::Present(digest), receipt, bytes.len(), lines)))
                 }).await??;
                 let tool = if exact_replacement { "replace" } else { "edit" };
                 let (path, target, version, receipt, bytes, lines_changed) = match written {
@@ -1856,7 +1965,7 @@ mod tests {
             client, "test".into(), dir.path().into(), String::new(), vec![],
         );
         restored.restore_state(state);
-        restored.start_assignment();
+        restored.start_assignment().await.unwrap();
         restored.continue_from_state("New user request".into());
         let after = restored.request(restored.pending_messages()).response_input();
         assert!(after.starts_with(&before));
@@ -2278,7 +2387,7 @@ mod tests {
         executor.request_task_title(false, None);
         executor.step().await.unwrap();
         assert_eq!(executor.take_task_title().as_deref(), Some("Initial title"));
-        executor.start_assignment();
+        executor.start_assignment().await.unwrap();
         executor.request_task_title(true, Some("Initial title"));
         executor.step().await.unwrap();
         assert_eq!(executor.take_task_title().as_deref(), Some("Next title"));

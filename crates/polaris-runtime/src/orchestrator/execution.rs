@@ -358,7 +358,9 @@ impl RunContext {
         if let Some(saved) = saved {
             executor.restore_state(saved);
             if !same_assignment {
-                executor.start_assignment();
+                executor.start_assignment().await?;
+            } else {
+                executor.restore_baseline().await?;
             }
             if let Some((_, context)) = followup {
                 executor.continue_from_state(context.clone());
@@ -1187,7 +1189,7 @@ impl RunContext {
     }
 
     async fn commit_execution(&self, agent: AgentId, executor: &Executor, control: &ExecutionControl) -> Result<()> {
-        self.runner.store.commit_execution(self.task, agent, &executor.save_state(), control).await?;
+        self.runner.store.commit_execution(self.task, agent, &executor.state_ref(), control).await?;
         Ok(())
     }
 

@@ -122,8 +122,26 @@ fn storage(error: crate::store::StoreError) -> LlmError {
     LlmError::Provider(format!("持久化模型上下文失败：{error}"))
 }
 
+struct CountingWriter(u64);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn wire_bytes(value: &impl Serialize) -> u64 {
-    serde_json::to_vec(value).map_or(u64::MAX, |v| v.len() as u64)
+    let mut writer = CountingWriter(0);
+    if serde_json::to_writer(&mut writer, value).is_ok() {
+        writer.0
+    } else {
+        u64::MAX
+    }
 }
 
 impl Timeline {
@@ -177,8 +195,11 @@ impl Timeline {
 pub(crate) async fn observed(store: &Store, task: TaskId, agent: AgentId, key: Option<&str>)
     -> Result<Option<super::capacity::ObservedContext>, LlmError> {
     let Some(key) = key else { return Ok(None) };
-    let state: Option<Timeline> = store.context_state(task, agent, &format!("model:{key}")).await.map_err(storage)?;
-    Ok(state.and_then(|s| s.measured).map(|usage| super::capacity::ObservedContext {
+    let usage: Option<RequestUsage> = store
+        .context_state_json_path(task, agent, &format!("model:{key}"), "$.measured")
+        .await
+        .map_err(storage)?;
+    Ok(usage.map(|usage| super::capacity::ObservedContext {
         model: usage.model, system_hash: usage.system_hash, base_bytes: 0,
         input_tokens: usage.input, output_tokens: usage.output, ..Default::default()
     }))
@@ -186,14 +207,33 @@ pub(crate) async fn observed(store: &Store, task: TaskId, agent: AgentId, key: O
 
 pub(crate) async fn receipt(store:&Store,task:TaskId,agent:AgentId,key:&str,id:Uuid)
     ->Result<Option<LlmResponse>,LlmError> {
-    let state:Option<Timeline>=store.context_state(task,agent,&format!("model:{key}")).await.map_err(storage)?;
+    let stream = format!("model:{key}");
+    let Some(receipt_id) = store
+        .context_state_text_field(task, agent, &stream, "$.receipt.id")
+        .await
+        .map_err(storage)?
+    else {
+        return Ok(None);
+    };
+    if receipt_id != id.to_string() {
+        return Ok(None);
+    }
+    let state: Option<Timeline> = store.context_state(task, agent, &stream).await.map_err(storage)?;
     Ok(state.and_then(|state|state.receipt.filter(|r|r.id==id).map(|r|LlmResponse {
         text:r.text,usage:r.usage,replay:state.replay
     })))
 }
 
 impl Client {
-    async fn compact(&self, stream: &str, addition: &LlmRequest, state: &mut Timeline, turn: &Turn) -> Result<(), LlmError> {
+    async fn compact(
+        &self,
+        stream: &str,
+        model: &super::ModelId,
+        prompt_cache_key: Option<&str>,
+        reasoning_effort: Option<polaris_core::ReasoningEffort>,
+        state: &mut Timeline,
+        turn: &Turn,
+    ) -> Result<(), LlmError> {
         if !turn.settings.enabled || !state.has_history() || *turn.compacted.lock().unwrap() {
             return Err(LlmError::ContextLength);
         }
@@ -203,10 +243,10 @@ impl Client {
         }
         let mut usage = TokenUsage::default();
         if let Some(previous) = &state.replay {
-            if !self.inner.uses_remote_compaction(&addition.model) { return Err(LlmError::ContextLength); }
+            if !self.inner.uses_remote_compaction(model) { return Err(LlmError::ContextLength); }
             let request = LlmRequest {
-                replay: Some(previous.clone()), context_items: vec![], prompt_cache_key: addition.prompt_cache_key.clone(),
-                reasoning_effort: addition.reasoning_effort, model: addition.model.clone(),
+                replay: Some(previous.clone()), context_items: vec![], prompt_cache_key: prompt_cache_key.map(str::to_owned),
+                reasoning_effort, model: model.clone(),
                 system: None, messages: vec![], temperature: None, max_tokens: None,
             };
             let compact = self.inner.compact(request).await?;
@@ -225,7 +265,7 @@ impl Client {
             let through = state.messages.len().saturating_sub(keep);
             if through == 0 || !state.items.is_empty() { return Err(LlmError::ContextLength); }
             let source = serde_json::to_string(&state.messages[..through]).map_err(|e| LlmError::Parse(e.to_string()))?;
-            let summary = crate::context::summarize(self.inner.as_ref(), &addition.model, &source, &mut usage).await;
+            let summary = crate::context::summarize(self.inner.as_ref(), model, &source, &mut usage).await;
             turn.compaction.lock().unwrap().add(usage);
             let summary = summary?;
             state.messages.splice(..through, [Message { role: Role::User, images: vec![], content:
@@ -301,27 +341,31 @@ impl Client {
             return Err(LlmError::Provider("模型已改变；需要显式开启新的模型窗口，原窗口未改写".into()));
         }
         if state.due(&turn.settings,turn.limits) {
-            self.compact(&stream,&addition,&mut state,&turn).await?;
+            self.compact(&stream, &addition.model, addition.prompt_cache_key.as_deref(), addition.reasoning_effort, &mut state, &turn).await?;
         }
-        let normalized=state.normalize(addition.clone());
-        let added=normalized.response_input();
-        let (response,sent)=loop {
-            let sent=state.request(normalized.clone());
-            let native_prefix = sent.replay.as_ref().map_or(0,|r|r.input.len());
-            self.store.context_event(self.task,self.agent,&stream,"request",
+        let model = addition.model.clone();
+        let system = addition.system.clone();
+        let prompt_cache_key = addition.prompt_cache_key.clone();
+        let reasoning_effort = addition.reasoning_effort;
+        let normalized = state.normalize(addition);
+        let added = normalized.response_input();
+        let response = loop {
+            let sent = state.request(normalized.clone());
+            let native_prefix = state.replay.as_ref().map_or(0, |r| r.input.len());
+            self.store.context_event(self.task, self.agent, &stream, "request",
                 &json!({"turn":turn.id,"input":{"prefix_items":state.count,"items":added},
-                    "native_prefix_items":native_prefix,"model":addition.model,"revocation":revoked}))
+                    "native_prefix_items":native_prefix,"model":model,"revocation":revoked}))
                 .await.map_err(storage)?;
-            match self.dispatch(sent.clone(),&state,&added).await {
+            match self.dispatch(sent, &state, &added).await {
                 Err(LlmError::ContextLength) if state.has_history() && turn.settings.enabled && !*turn.compacted.lock().unwrap() => {
-                    self.compact(&stream,&addition,&mut state,&turn).await?;
+                    self.compact(&stream, &model, prompt_cache_key.as_deref(), reasoning_effort, &mut state, &turn).await?;
                 }
-                result => break (result?,sent),
+                result => break result?,
             }
         };
         let actual = if let Some(replay) = &response.replay {
             if replay.sent_len > replay.input.len() { return Err(LlmError::Parse("invalid native replay length".into())); }
-            let prefix = sent.replay.as_ref().map_or(&[][..],|r|r.input.as_slice());
+            let prefix = state.replay.as_ref().map_or(&[][..], |r| r.input.as_slice());
             // Assertion on the provider contract, not a comparison against
             // a separately generated business transcript.
             if !replay.input[..replay.sent_len].starts_with(prefix) {
@@ -332,20 +376,20 @@ impl Client {
             Some(json!({"input":{"prefix_items":prefix.len(),"items":&replay.input[prefix.len()..replay.sent_len]},
                 "parameters":replay.parameters,"output":&replay.input[replay.sent_len..]}))
         } else {
-            if sent.replay.is_some() { return Err(LlmError::Parse("provider omitted native replay".into())); }
-            state.messages = sent.messages;
-            state.messages.push(Message { role:Role::Assistant, images:vec![], content:response.text.clone() });
-            state.items = sent.context_items;
+            if state.replay.is_some() { return Err(LlmError::Parse("provider omitted native replay".into())); }
+            state.messages.extend(normalized.messages);
+            state.messages.push(Message { role: Role::Assistant, images: vec![], content: response.text.clone() });
+            state.items.extend(normalized.context_items);
             None
         };
         // For the generic representation the first system item is immutable.
-        if !state.has_history() { state.system=addition.system.clone(); }
-        state.instruction=addition.system.clone();
+        if !state.has_history() { state.system = system.clone(); }
+        state.instruction = system.clone();
         state.count = state.count.saturating_add(added.len());
         state.measured = Some(RequestUsage {
-            model:addition.model.0, system_hash:crate::util::hash(addition.system.as_deref().unwrap_or_default()),
-            binding:self.inner.execution_identity(), bytes:wire_bytes(&added),
-            input:response.usage.input_tokens,output:response.usage.output_tokens,
+            model: model.0, system_hash: crate::util::hash(system.as_deref().unwrap_or_default()),
+            binding: self.inner.execution_identity(), bytes: wire_bytes(&added),
+            input: response.usage.input_tokens, output: response.usage.output_tokens,
         });
         state.replay = response.replay.clone();
         state.receipt = Some(Receipt{id:turn.id,text:response.text.clone(),usage:response.usage});

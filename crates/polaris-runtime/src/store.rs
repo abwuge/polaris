@@ -844,6 +844,50 @@ impl Store {
         body.map(|body| serde_json::from_str(&body).map_err(Into::into)).transpose()
     }
 
+    pub(crate) async fn context_state_json_path<T: serde::de::DeserializeOwned>(
+        &self, task: TaskId, agent: AgentId, stream: &str, json_path: &str,
+    ) -> Result<Option<T>> {
+        let body: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT json_extract(body, ?) FROM context_state WHERE task_id=? AND agent_id=? AND stream=?",
+        )
+        .bind(json_path)
+        .bind(task.to_string())
+        .bind(agent.to_string())
+        .bind(stream)
+        .fetch_optional(&self.pool)
+        .await?;
+        body.flatten()
+            .map(|body| serde_json::from_str(&body).map_err(Into::into))
+            .transpose()
+    }
+
+    pub(crate) async fn context_state_text_field(
+        &self, task: TaskId, agent: AgentId, stream: &str, json_path: &str,
+    ) -> Result<Option<String>> {
+        let value: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT json_extract(body, ?) FROM context_state WHERE task_id=? AND agent_id=? AND stream=?",
+        )
+        .bind(json_path)
+        .bind(task.to_string())
+        .bind(agent.to_string())
+        .bind(stream)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(value.flatten())
+    }
+
+    pub(crate) async fn delete_context_state(
+        &self, task: TaskId, agent: AgentId, stream: &str,
+    ) -> Result<()> {
+        sqlx::query("DELETE FROM context_state WHERE task_id=? AND agent_id=? AND stream=?")
+            .bind(task.to_string())
+            .bind(agent.to_string())
+            .bind(stream)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn put_context_state<T: serde::Serialize>(
         &self, task: TaskId, agent: AgentId, stream: &str, state: &T,
     ) -> Result<()> {
