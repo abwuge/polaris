@@ -45,6 +45,9 @@ struct RecallInput<'a> {
     projection: Option<RecallProjection>,
     room: Room,
     acquired: Option<&'a crate::acquisition::Acquired>,
+    settings: Option<&'a MemorySettings>,
+    task_enabled: Option<bool>,
+    project: Option<&'a str>,
 }
 
 enum RecallProjection {
@@ -410,11 +413,33 @@ impl MemoryService {
         queries: Vec<(&str, &str)>,
         input: RecallInput<'_>,
     ) -> crate::store::Result<(MemoryUsage, HistoryValidation, chrono::DateTime<Utc>, Room)> {
-        let RecallInput { prior, visible_context, lookup, projection, mut room, acquired } = input;
+        let RecallInput {
+            prior,
+            visible_context,
+            lookup,
+            projection,
+            mut room,
+            acquired,
+            settings,
+            task_enabled,
+            project,
+        } = input;
         let mut previous_ids: HashSet<String> = prior.into_iter().flat_map(|h| h.known.keys().cloned()).collect();
-        let settings = self.store.load_app_settings().await?.memory;
-        let (_, workspace) = self.store.get_task(task).await?;
-        let project = scope(&workspace);
+        let owned_settings;
+        let settings = match settings {
+            Some(settings) => settings,
+            None => {
+                owned_settings = self.store.load_app_settings().await?.memory;
+                &owned_settings
+            }
+        };
+        let project = match project {
+            Some(project) => project.to_owned(),
+            None => {
+                let (_, workspace) = self.store.get_task(task).await?;
+                scope(&workspace)
+            }
+        };
         let mut usage = MemoryUsage {
             id: Uuid::new_v4().to_string(),
             task_id: task,
@@ -429,7 +454,11 @@ impl MemoryService {
             created_at: Utc::now().to_rfc3339(),
         };
         room.chars = room.chars.min(settings.recall_max_chars.unwrap_or(u32::MAX));
-        if !settings.enabled || !self.store.memory_task_enabled(task).await? {
+        let task_enabled = match task_enabled {
+            Some(enabled) => enabled,
+            None => self.store.memory_task_enabled(task).await?,
+        };
+        if !settings.enabled || !task_enabled {
             self.store.memory_save_usage(&usage).await?;
             return Ok((usage, HistoryValidation { reset: true, ..Default::default() }, chrono::DateTime::<Utc>::MAX_UTC, room));
         }
@@ -440,6 +469,16 @@ impl MemoryService {
              AND (status IN ('active','tentative','conflict') OR (status='archived' AND id IN (SELECT value FROM json_each(?))))")
             .bind(&project).bind(serde_json::to_string(&previous_ids)?).fetch_all(&self.store.pool).await?;
         let records: Vec<MemoryRecord> = bodies.iter().map(|body| serde_json::from_str(body)).collect::<Result<_, _>>()?;
+        if records.is_empty() && acquired.is_none_or(|a| a.sources.is_empty()) {
+            let validation = HistoryValidation {
+                reset: !previous_ids.is_empty(),
+                search_cursor: matches!(lookup, Some(crate::executor::MemoryLookup::Search { .. })).then_some(None),
+                unavailable_read: matches!(lookup, Some(crate::executor::MemoryLookup::Read { .. })),
+                source_indices: Vec::new(),
+            };
+            self.store.memory_save_usage(&usage).await?;
+            return Ok((usage, validation, chrono::DateTime::<Utc>::MAX_UTC, room));
+        }
         let correction_scopes = self.store.memory_chat_correction_scopes(&project).await?;
         let correction_allowed = |id: &str| {
             correction_scopes.get(id).is_some_and(|private| !private || role == AgentRole::Assistant)
@@ -480,9 +519,18 @@ impl MemoryService {
             && (!r.id.starts_with(store::CHAT_CORRECTION_PREFIX) || correction_allowed(&r.id))).collect();
         let eligible = eligible_records.iter().map(|r| r.id.as_str()).collect();
         let source_ids: BTreeSet<_> = eligible_records.iter().flat_map(|r| r.source_ids.iter()).collect();
-        let source_kinds: HashMap<String, String> = sqlx::query_as(
-            "SELECT id,kind FROM memory_evidence WHERE id IN (SELECT value FROM json_each(?))")
-            .bind(serde_json::to_string(&source_ids)?).fetch_all(&self.store.pool).await?.into_iter().collect();
+        let source_kinds: HashMap<String, String> = if source_ids.is_empty() {
+            HashMap::new()
+        } else {
+            sqlx::query_as(
+                "SELECT id,kind FROM memory_evidence WHERE id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(serde_json::to_string(&source_ids)?)
+            .fetch_all(&self.store.pool)
+            .await?
+            .into_iter()
+            .collect()
+        };
         let source_refs = |record: &MemoryRecord| {
             if lookup.and_then(|n| n.id()).is_some() { return record.source_ids.clone(); }
             // One checkable witness per evidence class in a preview. The exact
@@ -490,7 +538,11 @@ impl MemoryService {
             let mut kinds = HashSet::new();
             record.source_ids.iter().filter(|id| kinds.insert(source_kinds.get(*id).unwrap_or(id))).cloned().collect::<Vec<_>>()
         };
-        let (mut scores, tokens, complete, vectors) = self.search_queries(&settings.embedding, &eligible_records, &texts).await?;
+        let (mut scores, tokens, complete, vectors) = if eligible_records.is_empty() {
+            (vec![HashMap::new(); texts.len()], 0, true, HashMap::new())
+        } else {
+            self.search_queries(&settings.embedding, &eligible_records, &texts).await?
+        };
         for (found, query) in scores.iter_mut().zip(&texts) {
             retrieval::calibrate(found, query, &eligible, lookup.is_some());
         }
@@ -710,7 +762,7 @@ impl MemoryService {
             let measure = |s: &str| if bytes_bind { s.len() } else { s.chars().count() };
             let remaining = if bytes_bind { available.bytes } else { available.chars } as usize;
             let selection_budget = if bytes_bind { selection_room.bytes } else { selection_room.chars };
-            let mut size = measure(&serde_json::to_string(&item)?);
+            let mut size = measure(&encoded);
             if size > remaining && direct.is_none() && correction_allowed(&item.memory_id)
                 && size > selection_budget as usize {
                 // Keep a discoverable, versioned pointer. An arbitrary prefix
@@ -949,16 +1001,15 @@ struct RecallStamp {
 }
 
 impl MemoryClient {
-    async fn authorized_history(&self, history: &RecallHistory, enabled: bool) -> crate::store::Result<bool> {
+    async fn authorized_history(&self, history: &RecallHistory, enabled: bool, project: &str) -> crate::store::Result<bool> {
         if history.known.is_empty() { return Ok(true); }
         if !enabled { return Ok(false); }
         let store = &self.service.store;
-        let (_, workspace) = store.get_task(self.task_id).await?;
         let bodies: Vec<String> = sqlx::query_scalar(
             "SELECT body FROM memory_records WHERE scope IN (?, 'global') AND status!='deleted' AND id IN (SELECT value FROM json_each(?))")
-            .bind(scope(&workspace)).bind(serde_json::to_string(&history.known.keys().collect::<Vec<_>>())?)
+            .bind(project).bind(serde_json::to_string(&history.known.keys().collect::<Vec<_>>())?)
             .fetch_all(&store.pool).await?;
-        let corrections = store.memory_chat_correction_scopes(&scope(&workspace)).await?;
+        let corrections = store.memory_chat_correction_scopes(project).await?;
         let mut allowed = 0;
         for body in bodies {
             let record: MemoryRecord = serde_json::from_str(&body)?;
@@ -973,23 +1024,26 @@ impl MemoryClient {
 }
 
 impl MemoryClient {
-    async fn recall_revision(&self, model: &str, history: &RecallHistory) -> crate::store::Result<String> {
+    async fn recall_revision(
+        &self,
+        model: &str,
+        history: &RecallHistory,
+        settings: &MemorySettings,
+        task_enabled: bool,
+        project: &str,
+    ) -> crate::store::Result<String> {
         let store = &self.service.store;
-        let (_, workspace) = store.get_task(self.task_id).await?;
-        let project = scope(&workspace);
-        let settings = store.load_app_settings().await?.memory;
-        let enabled = store.memory_task_enabled(self.task_id).await?;
         let space = self.service.embeddings.key(&settings.embedding);
         let records: Vec<(String, i64, bool)> = sqlx::query_as(
             "SELECT r.id,r.version,EXISTS(SELECT 1 FROM memory_vectors v WHERE v.memory_id=r.id AND v.model_key=?) FROM memory_records r WHERE r.scope IN (?, 'global') AND (r.status IN ('active','tentative','conflict') OR r.id IN (SELECT value FROM json_each(?))) ORDER BY r.id")
-            .bind(&space).bind(&project).bind(serde_json::to_string(&history.known.keys().collect::<Vec<_>>())?).fetch_all(&store.pool).await?;
+            .bind(&space).bind(project).bind(serde_json::to_string(&history.known.keys().collect::<Vec<_>>())?).fetch_all(&store.pool).await?;
         let feedback: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT f.memory_id FROM memory_feedback f JOIN memory_usages u ON u.id=f.usage_id
              WHERE f.kind='inapplicable' AND json_extract(u.body,'$.task_id')=? AND json_extract(u.body,'$.packet.role')=? ORDER BY f.memory_id")
             .bind(self.task_id.to_string()).bind(serde_json::to_value(self.role)?.as_str().unwrap_or_default())
             .fetch_all(&store.pool).await?;
-        let private = store.memory_chat_correction_scopes(&project).await?.into_iter().collect::<BTreeMap<_,_>>();
-        Ok(hash(&serde_json::to_string(&(model, project, settings.enabled, enabled, settings.recall_max_chars,
+        let private = store.memory_chat_correction_scopes(project).await?.into_iter().collect::<BTreeMap<_,_>>();
+        Ok(hash(&serde_json::to_string(&(model, project, settings.enabled, task_enabled, settings.recall_max_chars,
             space, records, private, feedback))?))
 
     }
@@ -1141,19 +1195,21 @@ impl MemoryClient {
             envelope.context = Some(envelope.context.map_or(budget, |n| n.min(budget)));
         }
         let app = self.service.store.load_app_settings().await.map_err(|e| LlmError::Provider(e.to_string()))?;
-        let enabled = app.memory.enabled && self.service.store.memory_task_enabled(self.task_id).await
+        let task_enabled = self.service.store.memory_task_enabled(self.task_id).await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
+        let enabled = app.memory.enabled && task_enabled;
+        let (task_state, workspace) = self.service.store.get_task(self.task_id).await
+            .map_err(|e| LlmError::Provider(e.to_string()))?;
+        let project = scope(&workspace);
         let valid_sources = crate::acquisition::authorized_sources(&self.service, self.task_id, &history.sources, &app.memory).await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
-        let authorized = self.authorized_history(&history, enabled).await
+        let authorized = self.authorized_history(&history, enabled, &project).await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
         let revoked = !authorized || valid_sources.len() != history.sources.len();
         if revoked || crate::llm::durable::is_revoked() {
             if revoked { crate::llm::durable::revoke("memory/source authorization revoked"); }
             history = RecallHistory::default();
-            let (state, _) = self.service.store.get_task(self.task_id).await
-                .map_err(|e| LlmError::Provider(e.to_string()))?;
-            let goal = self.service.store.get_goal(state.goal_id).await
+            let goal = self.service.store.get_goal(task_state.goal_id).await
                 .map_err(|e| LlmError::Provider(e.to_string()))?;
             let current = crate::acquisition::FRAME.try_with(|f| f.need.clone()).unwrap_or_else(|_|goal.text.clone());
             request.messages.push(Message {role:Role::User, images:vec![], content:format!(
@@ -1166,7 +1222,22 @@ impl MemoryClient {
         let mut room = Room::for_request(&request, limits, app.memory.recall_max_chars, measured.as_ref());
         if let Some(cap) = history.optional_limit { room.bytes = room.bytes.min(cap); }
         if let Some(cap)=probe.max_optional { room.bytes=room.bytes.min(cap); }
-        let mut acquired = match crate::acquisition::prepare(&self.service, self.task_id, self.agent, &request, lookup.as_ref(),room,(&self.demand_cache,&history.sources)).await {
+        let mut acquired = match crate::acquisition::prepare(
+            &self.service,
+            crate::acquisition::PrepareContext {
+                task: self.task_id,
+                agent: self.agent,
+                goal_id: task_state.goal_id,
+                workspace: &workspace,
+                settings: &app.memory,
+                enabled,
+                cache: &self.demand_cache,
+                previous: &history.sources,
+            },
+            &request,
+            lookup.as_ref(),
+            room,
+        ).await {
             Ok(data) => data,
             Err(error) => { tracing::warn!(%error, "shared sources unavailable"); Default::default() }
         };
@@ -1192,8 +1263,10 @@ impl MemoryClient {
         }
         let visible: Vec<_> = request.messages.iter().map(|m| m.content.as_str())
             .chain(request.context_items.iter().filter_map(|item| item["output"].as_str())).collect();
-        let revision = if execution { self.recall_revision(&request.model.0, &history).await.ok()
-            .and_then(|r| serde_json::to_string(&(r, room, &need)).ok()).map(|s| hash(&s)) } else { None };
+        let revision = if execution {
+            self.recall_revision(&request.model.0, &history, &app.memory, task_enabled, &project).await.ok()
+                .and_then(|r| serde_json::to_string(&(r, room, &need)).ok()).map(|s| hash(&s))
+        } else { None };
         let reuse = acquired.sources.is_empty() && lookup.is_none() && revision.as_ref().is_some_and(|revision| history.stamp.as_ref().is_some_and(|stamp|
             &stamp.revision == revision && Utc::now() < stamp.refresh_at))
             && request.messages.is_empty();
@@ -1202,8 +1275,17 @@ impl MemoryClient {
         } else {
             let prior = execution.then_some(&history);
             let projection = if execution { RecallProjection::Updates } else { RecallProjection::Packet };
-            let input = RecallInput { prior, visible_context: &visible, lookup: lookup.as_ref(), projection: Some(projection),
-                room, acquired: Some(&acquired) };
+            let input = RecallInput {
+                prior,
+                visible_context: &visible,
+                lookup: lookup.as_ref(),
+                projection: Some(projection),
+                room,
+                acquired: Some(&acquired),
+                settings: Some(&app.memory),
+                task_enabled: Some(task_enabled),
+                project: Some(&project),
+            };
             Some(self.service.compose_queries(self.task_id, self.role, queries, input).await)
         };
         let embedding_tokens = memory_usage.as_ref().and_then(|result| result.as_ref().ok())

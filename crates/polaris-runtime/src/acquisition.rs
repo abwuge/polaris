@@ -330,17 +330,35 @@ struct ActiveDemand {
 #[derive(Default)]
 pub(crate) struct DemandCache(std::sync::Mutex<Option<ActiveDemand>>);
 
+pub(crate) struct PrepareContext<'a> {
+    pub task: TaskId,
+    pub agent: AgentId,
+    pub goal_id: polaris_core::GoalId,
+    pub workspace: &'a str,
+    pub settings: &'a polaris_core::MemorySettings,
+    pub enabled: bool,
+    pub cache: &'a DemandCache,
+    pub previous: &'a [AcquiredSource],
+}
+
 pub(crate) async fn prepare(
     service: &MemoryService,
-    task: TaskId,
-    agent: AgentId,
+    ctx: PrepareContext<'_>,
     request: &LlmRequest,
     lookup: Option<&MemoryLookup>,
     room: crate::llm::capacity::Room,
-    (cache, previous): (&DemandCache, &[AcquiredSource]),
 ) -> Result<Acquired> {
+    let PrepareContext {
+        task,
+        agent,
+        goal_id,
+        workspace,
+        settings: memory_settings,
+        enabled,
+        cache,
+        previous,
+    } = ctx;
     let mut result = Acquired::default();
-    let (state, workspace) = service.store.get_task(task).await?;
     let (dir, frame_need, seen, files, nominated) = FRAME
         .try_with(|f| {
             (
@@ -353,7 +371,7 @@ pub(crate) async fn prepare(
         })
         .unwrap_or_else(|_| {
             (
-                PathBuf::from(&workspace),
+                PathBuf::from(workspace),
                 None,
                 BTreeSet::new(),
                 Vec::new(),
@@ -363,17 +381,19 @@ pub(crate) async fn prepare(
     let need = match lookup {
         Some(MemoryLookup::Search { query, .. }) => query.clone(),
         _ if frame_need.is_some() => frame_need.unwrap_or_default(),
-        _ => request
+        _ => match request
             .messages
             .iter()
             .rev()
             .find(|m| m.role == Role::User)
             .map(|m| m.content.clone())
-            .unwrap_or(service.store.get_goal(state.goal_id).await?.text),
+        {
+            Some(content) => content,
+            None => service.store.get_goal(goal_id).await?.text,
+        },
     };
     result.need = Some(need.clone());
-    let settings = service.store.load_app_settings().await?;
-    if !settings.memory.enabled || !service.store.memory_task_enabled(task).await? {
+    if !enabled {
         return Ok(result);
     }
     if room.ceiling() == 0 {
@@ -381,9 +401,15 @@ pub(crate) async fn prepare(
     }
     result.known_source_ids = seen;
     result.known_source_ids.extend(previous.iter().flat_map(|source| source.source_ids.iter().cloned()));
-    for file in files.into_iter().chain(previous.iter().filter_map(|source|source.file_read.clone())) {
-        if file.complete && index::current_file(&dir, &file).await.is_some() {
-            result.known_files.insert(file.path);
+    let mut latest_files: BTreeMap<String, FileRead> = BTreeMap::new();
+    for file in files.into_iter().chain(previous.iter().filter_map(|source| source.file_read.clone())) {
+        if file.complete {
+            latest_files.insert(file.path.clone(), file);
+        }
+    }
+    for (path, file) in latest_files {
+        if index::current_file_unchanged(&dir, &file).await {
+            result.known_files.insert(path);
         }
     }
     if need.trim().is_empty() || matches!(lookup, Some(MemoryLookup::Read { .. })) {
@@ -402,11 +428,11 @@ pub(crate) async fn prepare(
         .ok()
         .flatten()
         .filter(|b| !b.trim().is_empty() && b.trim() != need.trim() && lookup.is_none());
-    let space = service.embeddings.key(&settings.memory.embedding);
+    let space = service.embeddings.key(&memory_settings.embedding);
     let epoch: i64 = sqlx::query_scalar(
         "SELECT coalesce((SELECT revision FROM acquisition_epochs WHERE workspace=?),0)",
     )
-    .bind(&workspace)
+    .bind(workspace)
     .fetch_one(&service.store.pool)
     .await?;
     let cached = cache.0.lock().ok().and_then(|g| {
@@ -423,7 +449,7 @@ pub(crate) async fn prepare(
     let (nodes, selected) = if let Some(ids) = cached {
         // Resolving by primary key still enforces today's workspace and visibility.
         let nodes =
-            index::nodes(service, task, &settings.memory.embedding, Some(&ids), &need).await?;
+            index::nodes(service, task, &memory_settings.embedding, Some(&ids), &need).await?;
         let order: BTreeMap<_, _> = nodes
             .iter()
             .enumerate()
@@ -437,7 +463,7 @@ pub(crate) async fn prepare(
     } else {
         let inherited = index::branch_prefix(&service.store, task, agent).await?;
         let mut nodes =
-            index::nodes(service, task, &settings.memory.embedding, None, &need).await?;
+            index::nodes(service, task, &memory_settings.embedding, None, &need).await?;
         nodes.retain(|n| owners.is_empty() || owners.contains(&n.owner));
         nodes.retain(|n| {
             n.public
@@ -447,7 +473,7 @@ pub(crate) async fn prepare(
         });
         let (selected, tokens, complete) = matching::select(
             service,
-            &settings.memory.embedding,
+            &memory_settings.embedding,
             &need,
             &nodes,
             &inherited,

@@ -1133,36 +1133,38 @@ impl ChatClient {
                 .map_err(|e|LlmError::Provider(e.to_string()))?.unwrap_or_default()
         } else {GuidanceHistory::default()};
         // The initial prompt belongs to the root assistant, not delegated roles.
-        let initial: Option<String> = sqlx::query_scalar(
-            "SELECT i.body FROM task_initial_images i JOIN agent_nodes a ON a.task_id=i.task_id
-             WHERE i.task_id=? AND a.id=? AND json_extract(a.body,'$.parent_id') IS NULL
-                 AND json_extract(a.body,'$.role')='assistant'",
-        )
-        .bind(self.task.to_string())
-        .bind(self.role.to_string())
-        .fetch_optional(&self.store.pool)
-        .await
-        .map_err(|error| LlmError::Provider(error.to_string()))?;
-        if let Some(initial) = initial.filter(|_|!history.initial_images_sent) {
-            let images = serde_json::from_str(&initial)
-                .map_err(|error| LlmError::Parse(error.to_string()))?;
-            if let Some(first) = request
-                .messages
-                .first_mut()
-                .filter(|message| message.role == Role::User)
-            {
-                first.images = images;
-            } else {
-                request.messages.insert(
-                    0,
-                    Message {
-                        role: Role::User,
-                        content: String::new(),
-                        images,
-                    },
-                );
+        if !history.initial_images_sent {
+            let initial: Option<String> = sqlx::query_scalar(
+                "SELECT i.body FROM task_initial_images i JOIN agent_nodes a ON a.task_id=i.task_id
+                 WHERE i.task_id=? AND a.id=? AND json_extract(a.body,'$.parent_id') IS NULL
+                     AND json_extract(a.body,'$.role')='assistant'",
+            )
+            .bind(self.task.to_string())
+            .bind(self.role.to_string())
+            .fetch_optional(&self.store.pool)
+            .await
+            .map_err(|error| LlmError::Provider(error.to_string()))?;
+            if let Some(initial) = initial {
+                let images = serde_json::from_str(&initial)
+                    .map_err(|error| LlmError::Parse(error.to_string()))?;
+                if let Some(first) = request
+                    .messages
+                    .first_mut()
+                    .filter(|message| message.role == Role::User)
+                {
+                    first.images = images;
+                } else {
+                    request.messages.insert(
+                        0,
+                        Message {
+                            role: Role::User,
+                            content: String::new(),
+                            images,
+                        },
+                    );
+                }
             }
-            history.initial_images_sent=true;
+            history.initial_images_sent = true;
         }
         // Read only addressed instructions, without tool output or mutable delivery metadata.
         let guidance_rows: Vec<(String, Option<String>, i64, String)> = sqlx::query_as(

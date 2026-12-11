@@ -139,9 +139,11 @@ pub(super) async fn current_file(dir: &std::path::Path, proof: &FileRead) -> Opt
     let root = dir.to_owned();
     let file = proof.path.clone();
     let digest = proof.digest.clone();
+    let expected_bytes = proof.complete.then_some(proof.bytes as u64);
     tokio::task::spawn_blocking(move || {
         let (_, path) = crate::executor::resolve_workspace_path(&root, &file).ok()?;
-        if !std::fs::metadata(&path).ok()?.is_file() {
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || expected_bytes.is_some_and(|n| meta.len() != n) {
             return None;
         }
         let bytes = std::fs::read(path).ok()?;
@@ -150,6 +152,34 @@ pub(super) async fn current_file(dir: &std::path::Path, proof: &FileRead) -> Opt
     .await
     .ok()
     .flatten()
+}
+
+pub(super) async fn current_file_unchanged(dir: &std::path::Path, proof: &FileRead) -> bool {
+    let root = dir.to_owned();
+    let file = proof.path.clone();
+    let digest = proof.digest.clone();
+    let expected_bytes = proof.complete.then_some(proof.bytes as u64);
+    tokio::task::spawn_blocking(move || {
+        let Ok((_, path)) = crate::executor::resolve_workspace_path(&root, &file) else {
+            return false;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() || expected_bytes.is_some_and(|n| meta.len() != n) {
+            return false;
+        }
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut hasher = Sha256::new();
+        if std::io::copy(&mut f, &mut hasher).is_err() {
+            return false;
+        }
+        format!("{:x}", hasher.finalize()) == digest
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Shell commands and intents can both contain newlines. Match the renderer’s

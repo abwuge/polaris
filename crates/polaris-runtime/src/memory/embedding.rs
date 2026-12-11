@@ -4,11 +4,13 @@ use polaris_core::{EmbeddingSettings, RemoteEmbeddingSettings};
 use polaris_plugin_sdk::embedding::{EmbeddingBatch, EmbeddingProvider, EmbeddingRequest};
 pub use polaris_plugin_sdk::embedding::{cosine, normalize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
+
+const QUERY_VECTOR_CACHE_LIMIT: usize = 128;
 
 pub const REMOTE_PROVIDER: &str = "remote";
 type Encoded = Vec<Vec<f32>>;
@@ -32,7 +34,29 @@ struct State {
     status: String,
     dimensions: Option<usize>,
     zero_token_cost: Arc<tokio::sync::OnceCell<bool>>,
-    query_vectors: BTreeMap<String, Vec<f32>>,
+    query_vectors: HashMap<String, Vec<f32>>,
+    query_order: VecDeque<String>,
+}
+
+impl State {
+    fn touch_query(&mut self, digest: &str) {
+        if let Some(pos) = self.query_order.iter().position(|id| id == digest) {
+            self.query_order.remove(pos);
+        }
+        self.query_order.push_back(digest.to_owned());
+    }
+
+    fn cache_query(&mut self, digest: String, vector: Vec<f32>) {
+        self.touch_query(&digest);
+        self.query_vectors.insert(digest, vector);
+        while self.query_vectors.len() > QUERY_VECTOR_CACHE_LIMIT {
+            if let Some(oldest) = self.query_order.pop_front() {
+                self.query_vectors.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -231,10 +255,6 @@ impl Embeddings {
         selection: &Selection,
         texts: Vec<String>,
     ) -> Result<(Encoded, u32), String> {
-        // Reuse just the active query batch and the model-specific empty
-        // baseline used by semantic acquisition. Durable knowledge lives in
-        // source references; an unrelated batch releases the previous vectors.
-        let active: BTreeSet<_> = texts.iter().map(|t| hash(t)).chain([hash("")]).collect();
         let mut vectors = vec![Vec::new(); texts.len()];
         let mut missing = Vec::new();
         let mut requests = Vec::new();
@@ -243,11 +263,11 @@ impl Embeddings {
             if state.selection.as_ref().is_none_or(|s| !s.same(selection)) {
                 return Err("embedding provider changed during request".into());
             }
-            state.query_vectors.retain(|id,_| active.contains(id));
             for (index, text) in texts.into_iter().enumerate() {
                 let digest = hash(&text);
-                if let Some(hit) = state.query_vectors.get(&digest) {
-                    vectors[index] = hit.clone();
+                if let Some(hit) = state.query_vectors.get(&digest).cloned() {
+                    state.touch_query(&digest);
+                    vectors[index] = hit;
                 } else {
                     missing.push((index, digest));
                     requests.push(text);
@@ -260,10 +280,9 @@ impl Embeddings {
         if state.selection.as_ref().is_none_or(|s| !s.same(selection)) {
             return Err("embedding provider changed during request".into());
         }
-        state.query_vectors.retain(|id,_| active.contains(id));
         for ((index, digest), vector) in missing.into_iter().zip(encoded) {
             vectors[index] = vector.clone();
-            state.query_vectors.insert(digest, vector);
+            state.cache_query(digest, vector);
         }
         Ok((vectors, tokens))
     }

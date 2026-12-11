@@ -30,7 +30,7 @@ impl Executor {
             if let (ExecutorStep::Read { file, .. }, Some(_)) = (&entry.step, entry.read_total) {
                 frame.files.push(FileRead {
                     path: file.clone(),
-                    digest: crate::util::hash(&entry.observation),
+                    digest: entry.content_digest.clone().unwrap_or_else(|| crate::util::hash(&entry.observation)),
                     offset: 0,
                     bytes: entry.observation.len(),
                     complete: true,

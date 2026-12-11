@@ -381,6 +381,8 @@ struct HistoryEntry {
     #[serde(default,skip_serializing_if="Option::is_none")]
     read_total:Option<usize>,
     #[serde(default,skip_serializing_if="Option::is_none")]
+    content_digest: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
     recovery_hint: Option<String>,
     step: ExecutorStep,
     observation: String,
@@ -824,8 +826,11 @@ impl Executor {
         }
         let (observation, telemetry_line, truncated) = self.apply_step(&step, conversations).await?;
         let read_total=self.last_read_total.take();
+        let content_digest = (!truncated && read_total.is_some() && matches!(step, ExecutorStep::Read { .. }))
+            .then(|| crate::util::hash(&observation));
         self.push_history(HistoryEntry {
             read_total,
+            content_digest,
             recovery_hint:None,
             step,
             observation,
@@ -1935,6 +1940,7 @@ mod tests {
                 activity_id: Some(activity.id),
                 evidence_id: None,
                 read_total: None,
+                content_digest: None,
                 recovery_hint: None,
                 step,
                 observation: text.into(),
@@ -2164,7 +2170,8 @@ mod tests {
                 observation: format!("{}末尾关键证据{i}", "结果".repeat(1000)),
                 truncated: false,
                 evidence_id: None,
-            activity_id: None,
+                activity_id: None,
+                content_digest: None,
             });
         }
         executor.inject_intervention("保留用户补充".into());
