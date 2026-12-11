@@ -2945,3 +2945,32 @@ async fn tiny_source_replacement_is_not_treated_as_document_wording() {
     assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
     assert_eq!(quality.calls.lock().unwrap().len(), 1);
 }
+
+
+#[tokio::test]
+async fn quality_role_and_original_prefix_survive_accepted_round_boundary() {
+    let work=tempfile::tempdir().unwrap();
+    let db=tempfile::tempdir().unwrap();
+    let root=Script::new(vec![edit("result.txt","old"),done(),edit("result.txt","new"),done()]);
+    let quality=Script::new(vec![json!({"passed":true,"reason":"first write checked"}),
+        json!({"passed":true,"reason":"second write checked"})]);
+    let (runner,store)=setup_with_allowance(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone(),None).await;
+    let task=runner.prepare("Write the first result ORIGINAL_SCOPE_MARKER".into()).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status,TaskStatus::Succeeded);
+    let first:Vec<_>=store.agents(task).await.unwrap().into_iter().filter(|a|a.role==AgentRole::QualityGate).collect();
+    assert_eq!(first.len(),1);
+    store.send_user_message(task,uuid::Uuid::new_v4(),"Replace result.txt with new CURRENT_SCOPE_MARKER".into(),vec![],false,None).await.unwrap();
+    assert_eq!(runner.run_followup(task,TaskStatus::Succeeded).await.unwrap().status,TaskStatus::Succeeded);
+    let second:Vec<_>=store.agents(task).await.unwrap().into_iter().filter(|a|a.role==AgentRole::QualityGate).collect();
+    assert_eq!(second.len(),1);
+    assert_eq!(first[0].id,second[0].id);
+    let calls=quality.calls.lock().unwrap();
+    assert_eq!(calls.len(),2);
+    assert_eq!(calls[0].prompt_cache_key,calls[1].prompt_cache_key);
+    assert!(calls[1].response_input().starts_with(&calls[0].response_input()));
+    let updates:Vec<Value>=calls[1].messages.iter().filter_map(|m|serde_json::from_str::<Value>(&m.content).ok())
+        .filter(|m|m.get("new_review_subject").is_some()).collect();
+    let current=updates.last().unwrap();
+    assert_eq!(current["new_review_subject"],true);
+    assert!(current["goal"].as_str().unwrap().contains("CURRENT_SCOPE_MARKER"));
+}

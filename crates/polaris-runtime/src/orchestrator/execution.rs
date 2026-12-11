@@ -736,7 +736,12 @@ impl RunContext {
                             QualityGate::new(
                                 self.runner.scoped_client(self.task, &quality, client, self.allowance.clone(), self.output_ceiling(&quality, &binding.model).await),
                                 binding.model.clone(),
-                            ).with_chat(self.runner.store.clone(), quality.id)
+                            ).with_chat(self.runner.store.clone(), quality.id).with_limits(
+                                match &self.runner.model_selection {
+                                    Some(selection) => selection.models.limits_for(self.task, quality.role, &binding.model.0).await,
+                                    None => None,
+                                }
+                            )
                         }).await;
                         let current_turn = is_root && (self.previous_status == Some(TaskStatus::Succeeded) || answer_status.is_some());
                         let guidance = self.runner.store.review_guidance(

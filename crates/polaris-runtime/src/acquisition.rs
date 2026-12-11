@@ -16,7 +16,7 @@ mod matching;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileRead {
     pub path: String,
     pub digest: String,
@@ -69,6 +69,7 @@ pub(crate) struct Acquired {
     pub known_source_ids: BTreeSet<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct AcquiredSource {
     pub node_id: String,
     pub message: Message,
@@ -123,45 +124,66 @@ pub(crate) async fn record_reads(
     Ok(())
 }
 
-/// Keep previously delivered sources in the same location in an append-only
-/// role transcript. A missing anchor after compaction or assignment change
-/// places the source after the current request, never before its discovery.
-pub(crate) async fn position_sources(
-    store: &Store,
+/// The exact delivered snapshot stays in the model transcript. Authorization
+/// is independent of relevance, available room, and the current file revision.
+pub(crate) async fn authorized_sources(
+    service: &MemoryService,
     task: TaskId,
-    agent: AgentId,
-    request: &mut LlmRequest,
-    sources: &[&AcquiredSource],
-) -> Result<Vec<(String, String)>> {
-    if sources.is_empty() {
-        return Ok(vec![]);
+    sources: &[AcquiredSource],
+    settings: &polaris_core::MemorySettings,
+) -> Result<Vec<AcquiredSource>> {
+    if sources.is_empty() || !settings.enabled || !service.store.memory_task_enabled(task).await? {
+        return Ok(Vec::new());
     }
-    let ids: Vec<_> = sources.iter().map(|s| &s.node_id).collect();
-    let rows:Vec<(String,String)>=sqlx::query_as("SELECT node,prompt_anchor FROM acquisition_reads WHERE task_id=? AND agent_id=? AND node IN (SELECT value FROM json_each(?)) ORDER BY rowid")
-        .bind(task.to_string()).bind(agent.to_string()).bind(serde_json::to_string(&ids)?).fetch_all(&store.pool).await?;
-    let mut chain = String::new();
-    let mut positions = BTreeMap::new();
-    for (index, message) in request.messages.iter().enumerate() {
-        chain = hash(&format!("{chain}{}", serde_json::to_string(message)?));
-        positions.insert(chain.clone(), index + 1);
-    }
-    let mut entries = Vec::new();
-    let mut reads = Vec::new();
+    let ids: Vec<_> = sources.iter().map(|source| source.node_id.clone()).collect();
+    let nodes = index::nodes(service, task, &settings.embedding, Some(&ids), "").await?;
+    let allowed: BTreeSet<_> = nodes.iter().map(|node| node.id.as_str()).collect();
+    let mut retained = Vec::new();
     for source in sources {
-        let (index, anchor) = rows
-            .iter()
-            .filter(|(id, _)| id == &source.node_id)
-            .find_map(|(_, anchor)| positions.get(anchor).map(|&pos| (pos, anchor.clone())))
-            .unwrap_or((request.messages.len(), chain.clone()));
-        reads.push((source.node_id.clone(), anchor));
-        entries.push((index, &source.node_id, source.message.clone()));
+        // A source nominated directly by the parent can lack an index node.
+        if !allowed.contains(source.node_id.as_str())
+            && index::public_message(&service.store, task, &source.node_id).await?.is_none() {
+            continue;
+        }
+        let payload = source.message.content.split_once('\n')
+            .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok()).unwrap_or_default();
+        let origin = ["message_id", "historical_message_id", "historical_file_receipt"].iter()
+            .find_map(|key| payload[*key].as_str());
+        if let Some(id) = origin {
+            let Some(original) = index::public_message(&service.store, task, id).await? else { continue };
+            if let Some(text) = payload["historical_result"].as_str() {
+                let original_text = payload["range"].as_array().and_then(|range| {
+                    let start = usize::try_from(range.first()?.as_u64()?).ok()?;
+                    let end = usize::try_from(range.get(1)?.as_u64()?).ok()?;
+                    original.content.get(start..end)
+                }).unwrap_or(&original.content);
+                if original_text != text || service.store.redact(text).await != text { continue; }
+            }
+        }
+        if let Some(text) = payload["content"].as_str() {
+            if service.store.redact(text).await != text { continue; }
+        }
+        if service.store.redact(&source.message.content).await != source.message.content { continue; }
+        retained.push(source.clone());
     }
-    entries.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-    for (inserted, (index, _, message)) in entries.into_iter().enumerate() {
-        request.messages.insert(index + inserted, message);
-    }
-    Ok(reads)
+    Ok(retained)
 }
+
+impl AcquiredSource {
+    pub(crate) fn already_present(&self, other: &Self) -> bool {
+        self.message.content == other.message.content ||
+            (self.file_read.is_some() && self.file_read == other.file_read) ||
+            (!other.source_ids.is_empty() && other.source_ids.is_subset(&self.source_ids))
+    }
+}
+
+/// Only the discovery position of newly delivered material is recorded. It is
+/// never used to reposition an old snapshot or regenerate its contents.
+pub(crate) fn source_anchor(request: &LlmRequest) -> String {
+    request.messages.iter().fold(String::new(), |chain, message|
+        hash(&format!("{chain}{}", serde_json::to_string(message).expect("serializable message"))))
+}
+
 pub(crate) async fn remember_selection(
     service: &MemoryService,
     task: TaskId,
@@ -316,6 +338,7 @@ pub(crate) async fn prepare(
     lookup: Option<&MemoryLookup>,
     room: crate::llm::capacity::Room,
     cache: &DemandCache,
+    previous: &[AcquiredSource],
 ) -> Result<Acquired> {
     let mut result = Acquired::default();
     let (state, workspace) = service.store.get_task(task).await?;
@@ -358,7 +381,8 @@ pub(crate) async fn prepare(
         return Ok(result);
     }
     result.known_source_ids = seen;
-    for file in files {
+    result.known_source_ids.extend(previous.iter().flat_map(|source| source.source_ids.iter().cloned()));
+    for file in files.into_iter().chain(previous.iter().filter_map(|source|source.file_read.clone())) {
         if file.complete && index::current_file(&dir, &file).await.is_some() {
             result.known_files.insert(file.path);
         }

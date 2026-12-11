@@ -31,6 +31,7 @@ pub struct QualityGate {
     cache_key: String,
     history: Mutex<ReviewHistory>,
     chat: Option<(Arc<crate::Store>, AgentId)>,
+    limits: Option<polaris_core::ModelLimits>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -57,6 +58,7 @@ impl QualityGate {
             cache_key: format!("polaris:quality:{}", uuid::Uuid::new_v4()),
             history: Mutex::default(),
             chat: None,
+            limits: None,
         }
     }
 
@@ -67,6 +69,19 @@ impl QualityGate {
     ) -> Self {
         self.chat = Some((store, quality));
         self
+    }
+
+    pub(crate) fn with_limits(mut self, limits: Option<polaris_core::ModelLimits>) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    async fn persist(&self, task: TaskId, stream: &str, history: &ReviewHistory) -> RoleResult<()> {
+        if let Some((store, quality)) = &self.chat {
+            store.put_context_state(task, *quality, stream, history).await
+                .map_err(|error| RoleError::new(error.to_string()))?;
+        }
+        Ok(((), TokenUsage::default()))
     }
 
     pub async fn evaluate(
@@ -102,7 +117,7 @@ impl QualityGate {
             .subject
             .map_or_else(|| "none".into(), |id| id.to_string());
         let stream = format!("review:{subject}");
-        let (cache_key, trigger) = if let Some((store, quality)) = &self.chat {
+        let (cache_key, context_settings) = if let Some((store, quality)) = &self.chat {
             *history = store
                 .context_state(task_id, *quality, &stream)
                 .await
@@ -115,19 +130,19 @@ impl QualityGate {
                 .context;
             (
                 format!("polaris:quality:{quality}:{subject}"),
-                context.trigger_bytes.filter(|_| context.enabled),
+                context,
             )
         } else {
-            (self.cache_key.clone(), None)
+            if history.task.is_some_and(|task| task != task_id) || history.subject != evidence.subject {
+                *history = ReviewHistory::default();
+            }
+            (format!("{}:{task_id}:{subject}", self.cache_key), polaris_core::ContextSettings::default())
         };
         let accepted = execution.as_ref().and_then(|context|context.accepted);
         let boundary = accepted.map(|message|message.id);
-        if history.accepted_boundary != boundary {
-            *history=ReviewHistory::default();
-        }
         let evidence_signature = crate::util::hash(
             &serde_json::json!({
-                "subject":evidence.subject, "goal":evidence.goal, "dod":dod,
+                "subject":evidence.subject, "accepted_boundary":boundary, "goal":evidence.goal, "dod":dod,
                 "proposal":evidence.proposal, "workspace":evidence.workspace_changes,
                 "output":evidence.tool_output, "events":evidence.events, "checks":check_results,
             })
@@ -161,138 +176,118 @@ impl QualityGate {
                 )
             })
             .collect();
-        let empty = ReviewHistory::default();
-        let mut fresh = history.subject != evidence.subject
-            || history.task.is_some_and(|task| task != task_id)
-            || trigger.is_some_and(|limit| {
-                serde_json::to_vec(&history.messages)
-                    .expect("messages are serializable")
-                    .len() as u64
-                    >= limit
-            });
         let mut spent = TokenUsage::default();
-        // Small submissions remain direct. Large receipt sets start with
-        // source references, using the same open-evidence protocol as budget
-        // recovery rather than requiring the executor to restate anything.
+        // References may be chosen for new evidence before its first send.
+        // An earlier review request and reply are never replaced by a new one.
         let initial_receipt_room = (64_u64 * 1024)
             .min(execution.as_ref().and_then(|c|c.task_tokens_left).unwrap_or(u64::MAX));
-        let mut by_reference = evidence.tool_output.iter().map(|text|text.len() as u64).sum::<u64>() > initial_receipt_room;
+        let mut by_reference = outputs.iter().filter(|(id, _)| !history.evidence_ids.contains(id))
+            .map(|(_, value)| value["excerpt"].as_str().map_or(0, |s|s.len() as u64)).sum::<u64>() > initial_receipt_room;
         let mut opened = HashSet::new();
-        let (submission, parsed, usage) = loop {
-            let base = if fresh { &empty } else { &*history };
-            let mut submission = base.submission(&evidence, &checks, &outputs, accepted);
-            if by_reference {
+        let mut requested: Option<Vec<String>> = None;
+        let parsed = loop {
+            let mut submission = if let Some(ids) = &requested {
+                Message { role: Role::User, images: vec![],
+                    content: serde_json::json!({
+                        "opened_evidence": outputs.iter().filter(|(id,_)|ids.contains(id))
+                            .map(|(_,body)|body).collect::<Vec<_>>(),
+                        "review": "Continue the same acceptance review using these requested original receipts."
+                    }).to_string() }
+            } else {
+                history.submission(&evidence, &checks, &outputs, accepted)
+            };
+            if requested.is_none() && by_reference {
                 let mut update: serde_json::Value = serde_json::from_str(&submission.content).expect("generated QA submission");
                 for item in update["new_tool_output_excerpts"].as_array_mut().expect("receipt list") {
                     let Some(id) = item["evidence_id"].as_str() else { continue };
                     let Some(text) = item["excerpt"].as_str() else { continue };
-                    if !opened.contains(id) {
-                        let original = serde_json::from_str::<serde_json::Value>(text).ok();
-                        let operation = original.as_ref().and_then(|v|v["observation"].as_str())
-                            .unwrap_or(text).lines().next().unwrap_or_default();
-                        let mut reference = serde_json::json!({"evidence_id":id, "source_bytes":text.len(),
-                            "operation":crate::executor::truncate(operation,240)});
-                        if let Some(source) = original {
-                            for field in ["source_message_id","seq","task_id","agent_id","event_seq"] {
-                                if let Some(value)=source.get(field) { reference[field]=value.clone(); }
-                            }
+                    let original = serde_json::from_str::<serde_json::Value>(text).ok();
+                    let operation = original.as_ref().and_then(|v|v["observation"].as_str())
+                        .unwrap_or(text).lines().next().unwrap_or_default();
+                    let mut reference = serde_json::json!({"evidence_id":id, "source_bytes":text.len(),
+                        "operation":crate::executor::truncate(operation,240)});
+                    if let Some(source) = original {
+                        for field in ["source_message_id","seq","task_id","agent_id","event_seq"] {
+                            if let Some(value)=source.get(field) { reference[field]=value.clone(); }
                         }
-                        *item = reference;
                     }
-                }
-                if !opened.is_empty() {
-                    update["opened_evidence"] = serde_json::json!(outputs.iter()
-                        .filter(|(id,_)|opened.contains(id)).map(|(_,body)|body).collect::<Vec<_>>());
+                    *item = reference;
                 }
                 update["available_evidence"] = "Some authorized tool receipts are represented by their ID and operation. If a missing body is necessary for acceptance, return {\"open_evidence\":[\"evidence_id\"]} before deciding. Operation labels never prove an omitted result. Other original criteria and check results still apply.".into();
                 submission.content = update.to_string();
             }
-            let mut messages = base.messages.clone();
+            let mut messages = history.messages.clone();
             messages.push(submission.clone());
-            let request = self.client.complete(message_request(
-                &self.model,
-                include_str!("../../../prompts/qa.md"),
-                Some(cache_key.clone()),
-                messages,
-            ));
-            let result = if let Some(context) = &execution {
+            let request = crate::llm::durable::complete_window(self.client.as_ref(), message_request(
+                &self.model, include_str!("../../../prompts/qa.md"), Some(cache_key.clone()), messages,
+            ), &context_settings, self.limits);
+            let (result, compact_usage) = if let Some(context) = &execution {
                 let need = std::iter::once(context.information_need)
                     .chain(dod.criteria.iter().chain(&dod.checks).map(String::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                    .collect::<Vec<_>>().join("\n");
                 let frame = crate::acquisition::Frame {
-                    workspace: context.workspace.to_owned(),
-                    need,
+                    workspace: context.workspace.to_owned(), need,
                     task_tokens_left:context.task_tokens_left.map(|left|left.saturating_sub(u64::from(spent.total()))),
                     ..Default::default()
                 };
                 crate::acquisition::FRAME.scope(frame, request).await
-            } else {
-                request.await
-            };
+            } else { request.await };
+            spent.add(compact_usage);
             match result {
-                Ok(mut response) => {
-                    if by_reference {
-                        let (decision, usage) = parse_response::<ReviewDecision>(response)?;
-                        spent.add(usage);
-                        match decision {
-                            ReviewDecision::Verdict(verdict) => break (submission, verdict, spent),
-                            ReviewDecision::Open { open_evidence } => {
-                                let before = opened.len();
-                                for id in open_evidence {
-                                    if outputs.iter().any(|(known, _)| *known == id) {
-                                        opened.insert(id);
-                                    }
+                Ok(response) => {
+                    // Commit each successful exchange, including open-evidence
+                    // decisions and parse failures. Native replay already has
+                    // the exact assistant output; never append a second copy.
+                    history.messages.push(submission);
+                    if response.replay.is_none() {
+                        history.messages.push(Message { role: Role::Assistant, images: vec![], content: response.text.clone() });
+                    }
+                    if let Some(ids) = requested.take() {
+                        history.evidence_ids.extend(ids.iter().cloned());
+                        opened.extend(ids);
+                    } else {
+                        history.accepted_boundary = boundary;
+                        history.task = Some(task_id);
+                        history.subject = evidence.subject;
+                        history.goal = evidence.goal.to_owned();
+                        history.last_event = evidence.events.last().map(|event|event.seq).or(history.last_event);
+                        history.last_output_ids = if by_reference { Vec::new() } else { outputs.iter().map(|(id,_)|id.clone()).collect() };
+                        history.evidence_ids.extend(checks.iter().map(|(id,_)|id.clone()));
+                        if !by_reference { history.evidence_ids.extend(outputs.iter().map(|(id,_)|id.clone())); }
+                    }
+                    self.persist(task_id, &stream, &history).await?;
+                    let (decision, usage) = parse_response::<ReviewDecision>(response)?;
+                    spent.add(usage);
+                    match decision {
+                        ReviewDecision::Verdict(verdict) => break verdict,
+                        ReviewDecision::Open { open_evidence } => {
+                            let mut next = Vec::new();
+                            for id in open_evidence {
+                                if outputs.iter().any(|(known,_)|*known==id)
+                                    && !opened.contains(&id) && !next.contains(&id) {
+                                    next.push(id);
                                 }
-                                if opened.len() == before {
-                                    return Err(RoleError {message:"Independent review requested no new available evidence.".into(), usage:spent, budget_blocked:false});
-                                }
-                                continue;
                             }
+                            if next.is_empty() {
+                                return Err(RoleError {message:"Independent review requested no new available evidence.".into(),usage:spent,budget_blocked:false});
+                            }
+                            requested = Some(next);
                         }
                     }
-                    response.usage.add(spent);
-                    let (parsed, usage) = parse_response::<ParsedOutcome>(response)?;
-                    break (submission, parsed, usage);
                 }
-                // The delta only makes sense alongside its accepted prefix. Rebuild every
-                // current receipt, including earlier observations, when the prefix no longer fits.
+                // Only the as-yet unsent submission may be reduced to source
+                // references. Never throw away the accepted review timeline.
                 Err(error @ LlmError::TaskBudget { remaining, embedding_tokens, .. }) => {
                     spent.embedding_tokens = spent.embedding_tokens.saturating_add(embedding_tokens);
-                    if remaining == 0 { return Err(RoleError::from_model(error, spent)); }
-                    if !base.messages.is_empty() { fresh = true; }
-                    else if !by_reference && !outputs.is_empty() { by_reference = true; }
-                    else { return Err(RoleError::from_model(error, spent)); }
+                    if remaining > 0 && requested.is_none() && !by_reference && !outputs.is_empty() {
+                        by_reference = true;
+                    } else { return Err(RoleError::from_model(error, spent)); }
                 }
-                Err(LlmError::ContextLength) if !base.messages.is_empty() => fresh = true,
-                Err(LlmError::ContextLength) if !by_reference && !outputs.is_empty() => by_reference = true,
+                Err(LlmError::ContextLength) if requested.is_none() && !by_reference && !outputs.is_empty() => by_reference = true,
                 Err(error) => return Err(RoleError::from_model(error, spent)),
             }
         };
-        let verdict = Message {
-            role: Role::Assistant,
-            images: Vec::new(),
-            content: serde_json::to_string(&parsed).expect("review outcome is serializable"),
-        };
-        if fresh {
-            *history = ReviewHistory::default();
-        }
-        history.accepted_boundary = boundary;
-        history.task = Some(task_id);
-        history.messages.extend([submission, verdict]);
-        history.subject = evidence.subject;
-        history.goal = evidence.goal.to_owned();
-        history.last_event = evidence
-            .events
-            .last()
-            .map(|event| event.seq)
-            .or(history.last_event);
-        // A receipt only listed by reference was never seen in this review's
-        // prompt history. A later revision must still be able to reopen it.
-        history.last_output_ids = if by_reference { Vec::new() } else { outputs.iter().map(|(id, _)| id.clone()).collect() };
-        history
-            .evidence_ids
-            .extend(checks.into_iter().chain(outputs.into_iter().filter(|(id, _)| !by_reference || opened.contains(id))).map(|(id, _)| id));
+        let usage = spent;
         let outcome = VerificationOutcome {
             passed: parsed.passed,
             independent_reviewed: true,
@@ -325,22 +320,22 @@ impl ReviewHistory {
         outputs: &[(String, serde_json::Value)],
         accepted: Option<&polaris_core::ChatMessage>,
     ) -> Message {
-        let new_subject = self.messages.is_empty();
-        let last_event = if new_subject { None } else { self.last_event };
+        let new_subject = self.messages.is_empty() || self.accepted_boundary != accepted.map(|message|message.id);
+        let last_event = self.last_event;
         let new_events: Vec<_> = evidence
             .events
             .iter()
             .filter(|event| last_event.is_none_or(|last_seq| event.seq > last_seq))
             .collect();
         let previous_output = &self.last_output_ids;
-        let overlap = (0..=previous_output.len().min(outputs.len()))
+        let overlap = if new_subject { 0 } else { (0..=previous_output.len().min(outputs.len()))
             .rev()
             .find(|&count| {
                 previous_output[previous_output.len() - count..]
                     .iter()
                     .eq(outputs[..count].iter().map(|(id, _)| id))
             })
-            .unwrap_or(0);
+            .unwrap_or(0) };
         let encode = |(id, value): &(String, serde_json::Value)| {
             if self.evidence_ids.contains(id) {
                 serde_json::json!({"evidence_id": id})
@@ -355,6 +350,7 @@ impl ReviewHistory {
             "executor_summary": evidence.proposal,
             "workspace_evidence": evidence.workspace_changes,
             "new_execution_events": new_events,
+            "current_event_seqs": evidence.events.iter().map(|event| event.seq).collect::<Vec<_>>(),
             "new_tool_output_excerpts": outputs[overlap..].iter().map(encode).collect::<Vec<_>>(),
             "check_results": checks.iter().map(encode).collect::<Vec<_>>(),
         });
@@ -473,7 +469,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_history_reopens_with_all_current_receipts_and_no_output_cap() {
+    async fn exhausted_non_native_review_does_not_rebuild_accepted_history() {
         #[derive(Default)]
         struct Bounded(std::sync::Mutex<Vec<LlmRequest>>);
         #[async_trait::async_trait]
@@ -523,7 +519,7 @@ mod tests {
         let first = "first offer ".repeat(550);
         let second = "revised offer ".repeat(500);
         for (index, proposal) in [&first, &second].into_iter().enumerate() {
-            gate.evaluate(
+            let result = gate.evaluate(
                 task,
                 AcceptanceEvidence {
                     subject,
@@ -536,8 +532,9 @@ mod tests {
                 },
                 std::slice::from_ref(&check),
             )
-            .await
-            .unwrap();
+            .await;
+            if index == 0 { result.unwrap(); }
+            else { assert_eq!(result.unwrap_err().message, LlmError::ContextLength.to_string()); }
         }
         {
             let requests = client.0.lock().unwrap();
@@ -553,17 +550,14 @@ mod tests {
                 rejected["new_execution_events"].as_array().unwrap().len(),
                 1
             );
-            assert_eq!(requests[2].messages.len(), 1);
-            let fresh = parse(&requests[2]);
-            assert_eq!(fresh["goal"], "Check popover");
-            assert_eq!(fresh["dod"]["criteria"][0], "viewport");
-            assert_eq!(fresh["executor_summary"], second);
-            assert_eq!(fresh["workspace_evidence"], "style.css");
-            assert_eq!(fresh["new_execution_events"].as_array().unwrap().len(), 2);
-            assert_eq!(fresh["new_tool_output_excerpts"][0]["excerpt"], outputs[0]);
-            assert_eq!(fresh["new_tool_output_excerpts"][1]["excerpt"], outputs[1]);
-            assert_eq!(fresh["check_results"][0]["stdout"], "verified widths");
-            assert!(!requests[2].messages[0].content.contains(&first));
+            // A non-native provider cannot compact this history. Both attempts
+            // retain the original successful request; only unsent evidence changes.
+            assert!(requests[1].response_input().starts_with(&requests[0].response_input()));
+            assert!(requests[2].response_input().starts_with(&requests[0].response_input()));
+            assert!(requests[2].messages[0].content.contains(&first));
+            let retried = parse(&requests[2]);
+            assert_eq!(retried["executor_summary"], second);
+            assert_eq!(retried["new_tool_output_excerpts"][0]["source_bytes"], outputs[1].len());
 
             // A single complete submission that cannot fit surfaces the provider error exactly once.
         }
@@ -610,4 +604,38 @@ mod tests {
             else { assert_eq!(outcome.failed_checks[0].command, "test"); }
         }
     }
+
+    #[tokio::test]
+    async fn native_open_evidence_appends_original_receipt_without_replacing_review() {
+        use crate::llm::{durable, native_fixture::NativeFixture};
+        let dir=tempfile::tempdir().unwrap();
+        let store=Arc::new(crate::Store::open(&dir.path().join("review.db")).await.unwrap());
+        let task=store.queue_task("review evidence".into(),dir.path().to_str().unwrap(),true).await.unwrap();
+        let quality=AgentId::new();
+        let provider=Arc::new(NativeFixture::default());
+        let body=format!("{}ORIGINAL_RECEIPT_END","receipt line\n".repeat(6000));
+        let id=format!("output:{}",crate::util::hash(&body));
+        provider.answers.lock().unwrap().extend([
+            serde_json::json!({"open_evidence":[id]}).to_string(),
+            serde_json::json!({"passed":true,"reason":"checked original"}).to_string(),
+        ]);
+        let gate=QualityGate::new(durable::scoped(provider.clone(),store.clone(),task,quality),
+            ModelId::from("gpt-test")).with_chat(store,quality);
+        let dod=Verification {criteria:vec![],checks:vec![]};
+        let outputs=vec![body.clone()];
+        let (outcome,_)=gate.evaluate(task,AcceptanceEvidence{subject:Some(AgentId::new()),goal:"review evidence",
+            dod:&dod,proposal:"verified delivery",workspace_changes:None,tool_output:&outputs,events:&[]},&[]).await.unwrap();
+        assert!(outcome.passed);
+        let windows=provider.windows.lock().unwrap();
+        assert_eq!(windows.len(),2);
+        assert!(!serde_json::to_string(&windows[0].logical_input).unwrap().contains("ORIGINAL_RECEIPT_END"));
+        assert!(windows[1].logical_input.starts_with(&windows[0].logical_input));
+        assert!(windows[1].input.starts_with(&windows[0].input));
+        let appended=&windows[1].logical_input[windows[0].logical_input.len()..];
+        assert_eq!(appended.len(),1);
+        let update:serde_json::Value=serde_json::from_str(appended[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(update["opened_evidence"][0]["excerpt"],body);
+        assert!(update.get("review_subject").is_none());
+    }
+
 }

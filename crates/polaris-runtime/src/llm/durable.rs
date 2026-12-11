@@ -48,6 +48,25 @@ tokio::task_local! {
     pub(crate) static REMOTE_COMPACTION: Arc<RemoteCompaction>;
 }
 
+/// Chat and review use the same native window policy as execution. A retry
+/// never edits the logical history; only the provider can compact its prefix.
+pub(crate) async fn complete_window(
+    client: &dyn LlmClient, request: LlmRequest, settings: &polaris_core::ContextSettings,
+    limits: Option<polaris_core::ModelLimits>,
+) -> (Result<LlmResponse, LlmError>, TokenUsage) {
+    if !settings.enabled || !client.uses_remote_compaction(&request.model) {
+        return (client.complete(request).await, TokenUsage::default());
+    }
+    let ticket = Arc::new(RemoteCompaction::new(limits, settings.trigger_bytes));
+    let mut result = REMOTE_COMPACTION.scope(ticket.clone(), client.complete(request.clone())).await;
+    if matches!(result, Err(LlmError::ContextLength)) && ticket.usage.lock().unwrap().is_none() {
+        ticket.force.store(true, Ordering::Relaxed);
+        result = REMOTE_COMPACTION.scope(ticket.clone(), client.complete(request)).await;
+    }
+    let usage = ticket.usage.lock().unwrap().unwrap_or_default();
+    (result, usage)
+}
+
 struct Client {
     allowance: Option<Arc<super::allowance::TaskAllowance>>,
     output_ceiling: Option<u32>,
@@ -224,8 +243,27 @@ impl LlmClient for Client {
             Timeline::default()
         };
         let logical = request.response_input();
+        let prior = state.replay.as_ref().or(request.replay.as_ref());
+        let reset_reason = if let Some(prior) = prior {
+            if prior.parameters["model"].as_str().is_some_and(|model| model != request.model.0) {
+                Some("explicit model change")
+            } else if !logical.starts_with(&prior.logical_input) {
+                let reason = super::AUTHORIZED_REPLAY_RESET.try_with(|reason| *reason).ok();
+                if reason.is_none() {
+                    let common = prior.logical_input.iter().zip(&logical).take_while(|(a,b)| a == b).count();
+                    tracing::error!(task_id=%self.task, agent_id=%self.agent, cache_key=?request.prompt_cache_key,
+                        prefix_items=common, previous_items=prior.logical_input.len(), input_items=logical.len(),
+                        "rejected unexplained provider prefix replacement");
+                    return Err(LlmError::Provider("检测到未经授权的模型历史前缀改写；未发送请求，原始 replay 与缓存状态已保留。".into()));
+                }
+                reason
+            } else { None }
+        } else { None };
+        if let Some(reason) = reset_reason {
+            tracing::warn!(task_id=%self.task, agent_id=%self.agent, reason, "explicit provider prefix reset");
+        }
         if let Some(stream) = &stream {
-            if self.inner.uses_remote_compaction(&request.model) {
+            if reset_reason.is_none() && self.inner.uses_remote_compaction(&request.model) {
                 if let Ok(ticket) = REMOTE_COMPACTION.try_with(Clone::clone) {
                     self.compact_committed(stream, &request, &logical, &mut state, &ticket).await?;
                 }
@@ -247,7 +285,7 @@ impl LlmClient for Client {
             }
             let measured = state.measured.as_ref().filter(|prior| prior.input > 0 && prior.bytes > 0
                 && prior.model == model && prior.system_hash == system_hash && prior.binding == binding);
-            let replay = state.replay.as_ref().or(request.replay.as_ref()).filter(|prev| logical.starts_with(&prev.logical_input));
+            let replay = state.replay.as_ref().or(request.replay.as_ref()).filter(|prev| reset_reason.is_none() && logical.starts_with(&prev.logical_input));
             // A response/input-token ratio is not an upper bound, including for a
             // fresh reviewer sharing the business model. Reuse an actual billed
             // count only for byte-identical per-item history on this stream/binding.
@@ -284,7 +322,7 @@ impl LlmClient for Client {
             let shared = !same_input && account.has_delegated_work();
             if media || shared || input.saturating_add(u64::from(expected.max(1))) > account.available(remaining) {
                 let mut count_request = request.clone();
-                if state.replay.is_some() { count_request.replay = state.replay.clone(); }
+                count_request.replay = if reset_reason.is_some() { None } else { state.replay.clone().or(count_request.replay) };
                 let bound = self.inner.input_token_bound(&count_request).await;
                 if media {
                     input = bound.ok_or_else(|| LlmError::Provider("任务含图像或其他媒体输入，当前连接无法事前核算其 token，模型请求尚未发送。".into()))?;
@@ -301,6 +339,7 @@ impl LlmClient for Client {
             reservation = Some(grant);
         }
         let Some(stream) = stream else {
+            if reset_reason.is_some() { request.replay = None; }
             return self.dispatch(request,reservation).await;
         };
         // The journal holds the actual logical input deltas; the replay
@@ -318,12 +357,12 @@ impl LlmClient for Client {
         self.store.context_transition(self.task, self.agent, &stream, "request",
             &json!({"revision":state.revision,"input":change,"hash":logical_hash,
                 "model":request.model,"reasoning_effort":request.reasoning_effort,
-                "temperature":request.temperature,"max_tokens":request.max_tokens}), &state)
+                "temperature":request.temperature,"max_tokens":request.max_tokens,"reset_reason":reset_reason}), &state)
             .await.map_err(storage)?;
         tracing::info!(task_id=%self.task, agent_id=%self.agent, stream, revision=state.revision,
             prefix_items=common, previous_items=previous_len, input_items=state.logical_hashes.len(),
             input_hash=%logical_hash, "durable model request");
-        request.replay = state.replay.clone().or(request.replay);
+        request.replay = if reset_reason.is_some() { None } else { state.replay.clone().or(request.replay) };
         let result = self.dispatch(request,reservation).await;
         match result {
             Ok(response) => {

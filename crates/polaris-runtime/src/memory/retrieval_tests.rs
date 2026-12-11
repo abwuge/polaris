@@ -318,7 +318,7 @@ async fn automatic_request_fits_the_actual_envelope_and_records_the_transmitted_
 }
 
 #[tokio::test]
-async fn source_in_middle_of_new_observation_replaces_previously_injected_text() {
+async fn source_in_middle_of_new_observation_preserves_previously_delivered_text() {
     let (ws, service, task) = setup().await;
     let e = service
         .store
@@ -358,10 +358,11 @@ async fn source_in_middle_of_new_observation_replaces_previously_injected_text()
     assert!(first.contains(&saved.id));
     assert_eq!(
         second.matches("1.1223").count(),
-        1,
-        "old prompt history must release the duplicate"
+        2,
+        "the previously delivered memory and the new observation are both original history"
     );
-    assert!(!second.contains(&saved.id));
+    assert!(second.contains(&saved.id));
+    assert!(requests[1].response_input().starts_with(&requests[0].response_input()));
 }
 
 #[tokio::test]
@@ -473,7 +474,7 @@ async fn transient_embedding_failure_retries_on_unchanged_input_and_foreign_chan
 }
 
 #[tokio::test]
-async fn long_lived_role_rebases_memory_deltas_under_the_budget() {
+async fn long_lived_role_appends_memory_deltas_under_the_new_material_budget() {
     let (ws, service, task) = setup().await;
     let e = service
         .store
@@ -509,15 +510,20 @@ async fn long_lived_role_rebases_memory_deltas_under_the_budget() {
         }
         client.complete(input.clone()).await.unwrap();
     }
-    for input in &*model.0.lock().unwrap() {
-        let n: usize = input
-            .messages
-            .iter()
+    let requests = model.0.lock().unwrap();
+    let mut prior = Vec::new();
+    let mut previous_memory_chars = 0;
+    for input in &*requests {
+        let current = input.response_input();
+        assert!(current.starts_with(&prior));
+        let memory_chars: usize = input.messages.iter()
             .filter(|m| m.content.starts_with("Historical memory updates"))
-            .map(|m| m.content.chars().count())
-            .sum();
-        assert!(n > 0 && n <= 1050, "memory timeline was {n} characters");
+            .map(|m| m.content.chars().count()).sum();
+        assert!(memory_chars - previous_memory_chars <= 1050);
+        previous_memory_chars = memory_chars;
+        prior = current;
     }
+    assert!(previous_memory_chars > 1050, "historical memory was still evicted");
 }
 
 #[tokio::test]
@@ -587,13 +593,17 @@ async fn successive_searches_share_the_budget_and_release_revoked_ranges_from_th
                 for id in delta["remove"].as_array().unwrap() { active.remove(id.as_str().unwrap()); }
             }
         }
-        assert!(total <= 1650, "memory timeline actually contained {total} characters");
+        assert!(total > 0);
         active
     };
     search("azurite").await.unwrap();
     let a = selected(&capture.0.lock().unwrap()[0]);
     search("nephrite").await.unwrap();
     let b = selected(&capture.0.lock().unwrap()[1]);
+    {
+        let calls = capture.0.lock().unwrap();
+        assert!(calls[1].response_input().starts_with(&calls[0].response_input()));
+    }
     let kept = a.intersection(&b).next().expect("first topic lost during rebase").clone();
     assert!(b.difference(&a).count() > 0, "second topic missing");
     let receipt = service.snapshot(None, None).await.unwrap().usages.remove(0);

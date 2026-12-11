@@ -92,7 +92,7 @@ fn budget_item(id: &str, content: &str) -> ContextItem {
 }
 
 #[test]
-fn lowering_wire_budget_rebases_an_unchanged_selection() {
+fn lowering_wire_budget_preserves_an_unchanged_selection() {
     let retired = budget_item("first", &"前次已退场的材料".repeat(80));
     let kept = budget_item("second", "继续使用的材料");
     let project = |history: &mut RecallHistory, item: ContextItem, budget| {
@@ -124,7 +124,8 @@ fn lowering_wire_budget_rebases_an_unchanged_selection() {
     let budget = fresh.prompt.added_chars() as u32;
     assert!(history.prompt.added_chars() > budget as usize);
     let after = project(&mut history, kept.clone(), budget);
-    assert_eq!(history.prompt.added_chars(), budget as usize);
+    assert!(history.prompt.added_chars() > budget as usize);
+    assert_eq!(after.response_input(), before.response_input());
     assert!(after
         .messages
         .iter()
@@ -132,7 +133,7 @@ fn lowering_wire_budget_rebases_an_unchanged_selection() {
     assert!(after
         .messages
         .iter()
-        .all(|m| !m.content.contains(&retired.content)));
+        .any(|m| m.content.contains(&retired.content)));
 }
 
 #[test]
@@ -168,23 +169,9 @@ fn sub_envelope_budgets_do_not_publish_navigation_or_phantom_records() {
 }
 
 #[tokio::test]
-async fn incompatible_memory_projection_is_rebuilt_for_the_same_stream() {
-    let (dir, service, task) = setup().await;
+async fn incompatible_memory_projection_is_not_silently_rebuilt() {
+    let (_dir, service, task) = setup().await;
     let store = &service.store;
-    let source = store
-        .memory_evidence(task, "user_statement", "test")
-        .await
-        .unwrap();
-    let saved = store
-        .memory_commit(
-            record(dir.path().to_str().unwrap(), source.id),
-            0,
-            "user",
-            "test",
-        )
-        .await
-        .unwrap()
-        .after;
     let agent = AgentId::new();
     let stream = "memory:projection-upgrade";
     let mut old = serde_json::to_value(RecallHistory::default()).unwrap();
@@ -197,14 +184,8 @@ async fn incompatible_memory_projection_is_rebuilt_for_the_same_stream() {
     let client = service.client(capture.clone(), task, AgentRole::Executor, agent);
     let mut req = request();
     req.prompt_cache_key = Some("projection-upgrade".into());
-    client.complete(req).await.unwrap();
-    let rebuilt: RecallHistory = store
-        .context_state(task, agent, stream)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(rebuilt.active.len(), 1);
-    assert_eq!(rebuilt.active[0].id, saved.id);
-    let wire = serde_json::to_string(&capture.0.lock().unwrap()[0].response_input()).unwrap();
-    assert!(wire.contains(&saved.id) && !wire.contains("obsolete active entry"));
+    assert!(client.complete(req).await.is_err());
+    assert!(capture.0.lock().unwrap().is_empty());
+    let retained: serde_json::Value = store.context_state(task,agent,stream).await.unwrap().unwrap();
+    assert_eq!(retained,old);
 }

@@ -503,6 +503,9 @@ async fn websocket_continues_only_an_unchanged_prefix_and_rebuilds_after_evictio
     });
     request.replay = client.complete(request.clone()).await.unwrap().replay;
     request.messages[0].content = "corrected goal".into();
+    assert!(client.complete(request.clone()).await.is_err());
+    // Only an explicitly authorized reset may discard the old native window.
+    request.replay = None;
     request.replay = client.complete(request.clone()).await.unwrap().replay;
     request.messages.push(Message {
         role: Role::User,

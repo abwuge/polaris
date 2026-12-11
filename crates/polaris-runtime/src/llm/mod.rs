@@ -4,7 +4,17 @@ pub(crate) mod allowance;
 pub(crate) mod capacity;
 pub(crate) mod retry;
 pub(crate) mod durable;
+#[cfg(test)]
+pub(crate) mod native_fixture;
 pub use polaris_plugin_sdk::llm::*;
+
+// Only explicit revocation or an explicitly selected non-native compaction
+// can invalidate an already committed prefix. Ordinary retrieval and
+// budgeting cannot grant this capability.
+tokio::task_local! {
+    pub(crate) static AUTHORIZED_REPLAY_RESET: &'static str;
+}
+
 
 pub(crate) fn needs_media_count(logical: &[serde_json::Value], replay: Option<&ReplayHistory>) -> bool {
     // Media references can be much shorter than their visual/audio token cost.
@@ -29,7 +39,7 @@ pub(crate) fn needs_media_count(logical: &[serde_json::Value], replay: Option<&R
 }
 
 /// Timeline of messages added by a request wrapper between execution steps.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PromptHistory {
     context_hash: String,
     base_hashes: Vec<String>,
@@ -38,10 +48,11 @@ pub(crate) struct PromptHistory {
 
 impl PromptHistory {
     pub(crate) fn needs_reset(&self, request: &LlmRequest) -> bool {
-        self.context_hash != Self::context_hash(request)
-            || !Self::hashes(request).starts_with(&self.base_hashes)
+        !self.context_hash.is_empty() && (self.context_hash != Self::context_hash(request)
+            || !Self::hashes(request).starts_with(&self.base_hashes))
     }
 
+    #[cfg(test)]
     pub(crate) fn added_chars(&self) -> usize {
         self.entries.iter().map(|(_, message)| message.content.chars().count()).sum()
     }

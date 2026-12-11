@@ -13,7 +13,7 @@ pub type ErrorMapper = Option<fn(&Value) -> Option<LlmError>>;
 pub async fn input_token_bound(
     http: &reqwest::Client, endpoint: &str, token: Option<&str>, scope: &str, request: &LlmRequest,
 ) -> Option<u64> {
-    let (history, _) = prepare_replay(endpoint, scope, request);
+    let (history, _) = prepare_replay(endpoint, scope, request).ok()?;
     let mut body = json!({"model":request.model.0,"input":history.input});
     if let Some(reasoning) = history.parameters.get("reasoning") { body["reasoning"] = reasoning.clone(); }
     let mut outbound = http.post(format!("{}/responses/input_tokens", endpoint.trim_end_matches('/'))).json(&body);
@@ -42,7 +42,7 @@ pub async fn complete(
         super::single_attempt_http()
     } else { http };
     let has_images = request.has_images();
-    let (mut history, _) = prepare_replay(endpoint, scope, &request);
+    let (mut history, _) = prepare_replay(endpoint, scope, &request)?;
     let mut body = history.parameters.clone();
     body["input"] = json!(history.input);
     let mut outbound = http
@@ -98,7 +98,7 @@ pub async fn complete(
 /// Build the exact full input independently of any live socket. A failed or
 /// cancelled exchange cannot consume the caller's last committed history.
 /// Repeated logical requests replay the previous *input*, not its answer.
-pub(crate) fn prepare_replay(endpoint: &str, scope: &str, request: &LlmRequest) -> (ReplayHistory, Option<usize>) {
+pub(crate) fn prepare_replay(endpoint: &str, scope: &str, request: &LlmRequest) -> Result<(ReplayHistory, Option<usize>), LlmError> {
     let scope = format!("{}:{}", endpoint.trim_end_matches('/'), scope);
     let mut parameters = parameters(request);
     if request.prompt_cache_key.is_some() {
@@ -106,25 +106,28 @@ pub(crate) fn prepare_replay(endpoint: &str, scope: &str, request: &LlmRequest) 
     }
     let logical_input = request.response_input();
     let mut appended_at = None;
-    let input = request.replay.as_ref()
-        .filter(|previous| previous.scope == scope
-            && previous.parameters["model"] == parameters["model"]
-            && previous.sent_len <= previous.input.len())
-        .and_then(|previous| {
-            let suffix = logical_input.strip_prefix(previous.logical_input.as_slice())?;
-            if suffix.is_empty() {
-                return Some(previous.input[..previous.sent_len].to_vec());
-            }
-            if previous.parameters == parameters {
-                appended_at = Some(previous.input.len());
-            }
+    let input = if let Some(previous) = &request.replay {
+        if previous.scope != scope
+            || previous.parameters["model"] != parameters["model"]
+            || previous.parameters["prompt_cache_key"] != parameters["prompt_cache_key"]
+            || previous.sent_len > previous.input.len() {
+            return Err(LlmError::Provider("原生 replay 与当前连接、模型或缓存键不匹配；未重新构建历史。".into()));
+        }
+        let suffix = logical_input.strip_prefix(previous.logical_input.as_slice())
+            .ok_or_else(|| LlmError::Provider("原生 replay 前缀被改写；拒绝静默丢弃原始上下文。".into()))?;
+        if suffix.is_empty() {
+            previous.input[..previous.sent_len].to_vec()
+        } else {
+            if previous.parameters == parameters { appended_at = Some(previous.input.len()); }
             let mut input = previous.input.clone();
             input.extend_from_slice(suffix);
-            Some(input)
-        })
-        .unwrap_or_else(|| logical_input.clone());
+            input
+        }
+    } else {
+        logical_input.clone()
+    };
     let sent_len = input.len();
-    (ReplayHistory { scope, parameters, logical_input, input, sent_len }, appended_at)
+    Ok((ReplayHistory { scope, parameters, logical_input, input, sent_len }, appended_at))
 }
 pub(crate) fn parameters(request: &LlmRequest) -> Value {
     let mut body = json!({"model":request.model.0,"store":false,"stream":true});

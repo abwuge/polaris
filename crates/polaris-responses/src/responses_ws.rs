@@ -107,7 +107,7 @@ impl Session {
             .and_then(|key| ConnectionIdentity::new(endpoint, token, key))
         {
             let deadline = Instant::now() + ATTEMPT_TIMEOUT;
-            let (mut history, appended_at) = responses::prepare_replay(endpoint, scope, &request);
+            let (mut history, appended_at) = responses::prepare_replay(endpoint, scope, &request)?;
             let mut existing = match self.connection.take() {
                 Some(connection) => timeout_at(deadline, connection.take())
                     .await

@@ -931,11 +931,19 @@ impl RunContext {
         if let Some(node) = &*slot {
             return Ok(node.clone());
         }
-        let stream = format!("quality-node:{}", self.round.id);
+        let stream = "quality-node";
         if let Some(id) = self.runner.store.context_state::<AgentId>(self.task, self.root, &stream).await? {
             let mut node = self.runner.store.agent(self.task, id).await?;
             node.status = AgentStatus::Running;
             self.save_node(&node).await?;
+            *slot = Some(node.clone());
+            return Ok(node);
+        }
+        if let Some(mut node) = self.runner.store.agents(self.task).await?.into_iter()
+            .rev().find(|node| node.role == AgentRole::QualityGate) {
+            node.status = AgentStatus::Running;
+            self.save_node(&node).await?;
+            self.runner.store.put_context_state(self.task, self.root, stream, &node.id).await?;
             *slot = Some(node.clone());
             return Ok(node);
         }

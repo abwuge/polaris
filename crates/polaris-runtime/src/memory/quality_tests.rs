@@ -99,6 +99,9 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
     }
     let calls = reviewer.0.lock().unwrap();
     assert_eq!(calls.len(), 4);
+    for pair in calls.chunks_exact(2) {
+        assert!(pair[1].2.response_input().starts_with(&pair[0].2.response_input()));
+    }
     for (need, dir, req) in calls.iter() {
         assert_eq!(need, "popover layout\nviewport geometry");
         assert_eq!(dir, &workspace);
@@ -108,7 +111,7 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
             !wire.contains(&ids[1]),
             "audit log contaminated the question: {wire}"
         );
-        // The user trigger opens a fresh review even on the second call for each gate.
+        // An earlier review remains at the same position; a new submission is appended.
         let current = req
             .messages
             .iter()
@@ -207,7 +210,11 @@ async fn historical_role_chat_uses_the_addressed_question_and_replans_under_real
     let (need,_,last)=calls.last().unwrap();
     assert!(need.is_empty() && last.has_images());
     let wire=serde_json::to_string(&last.response_input()).unwrap();
-    assert!(!wire.contains(&ids[0]) && !wire.contains(&ids[1]),"an image-only question reused log text as its search: {wire}");
+    assert!(wire.contains(&ids[0]), "the previously presented memory must remain in the original prefix");
+    assert!(!wire.contains(&ids[1]), "an image-only question must not recall unrelated log text");
+    let prior = calls[..calls.len()-1].iter().rev().find(|(_,_,req)|
+        crate::llm::capacity::ObservedContext::base_bytes(req) <= 14_000 && !req.has_images()).unwrap();
+    assert!(last.response_input().starts_with(&prior.2.response_input()));
 }
 
 #[tokio::test]

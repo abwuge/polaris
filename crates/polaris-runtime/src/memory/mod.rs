@@ -375,7 +375,7 @@ impl MemoryService {
             created_at: Utc::now().to_rfc3339(),
         };
         room.chars = room.chars.min(settings.recall_max_chars.unwrap_or(u32::MAX));
-        if !settings.enabled || room.ceiling() == 0 || !self.store.memory_task_enabled(task).await? {
+        if !settings.enabled || !self.store.memory_task_enabled(task).await? {
             self.store.memory_save_usage(&usage).await?;
             return Ok((usage, HistoryValidation { reset: true, ..Default::default() }, chrono::DateTime::<Utc>::MAX_UTC, room));
         }
@@ -446,8 +446,6 @@ impl MemoryService {
         let previous_page = prior.filter(|_| lookup.is_some()).map(|h| h.active.as_slice()).unwrap_or_default();
         let previous_ranges: HashMap<_, _> = previous_page.iter().filter(|r| r.explicit).map(|r| (r.id.as_str(), r)).collect();
         let mut retained = HashMap::new();
-        let previously_seen = previous_ids.clone();
-        let mut covered_history = false;
         let mut candidates = Vec::new();
         let mut ranges = HashMap::new();
         let mut decision_terms: HashMap<String, HashSet<String>> = HashMap::new();
@@ -464,10 +462,10 @@ impl MemoryService {
                     (!r.roles.is_empty() && !r.roles.contains(&role))
                         .then_some("不适用于此角色".into())
                 });
-            // Archiving deactivates an item already seen by this role. A lost
-            // scope or role entitlement still clears it from the prompt history.
-            if r.status == "archived" && ineligible.is_none() && validity_period(&r, now).is_none()
-            {
+            // Semantic deactivation (archive, expiry, supersession, or
+            // inapplicability) is not a permission revocation. Keep the old
+            // observed record, and update its active status by appending.
+            if r.roles.is_empty() || r.roles.contains(&role) {
                 previous_ids.remove(&r.id);
             }
             let excluded = ineligible.or_else(|| valid(&r, now));
@@ -478,16 +476,13 @@ impl MemoryService {
             previous_ids.remove(&r.id);
             if lookup.and_then(|n| n.id()).is_none() && acquired.is_some_and(|a|
                 retrieval::covered_source(&r, &a.known_files, &a.known_source_ids)) {
-                covered_history |= previously_seen.contains(&r.id);
                 *usage.excluded.entry("已读取该导航指向的权威来源".into()).or_default() += 1;
                 continue;
             }
             if let Some(old) = previous_ranges.get(r.id.as_str()) {
                 if r.version == old.version {
                     let text = retrieval::passage(&r.content, old.start as usize, old.end as usize);
-                    if retrieval::covered(&text, visible_context) {
-                        covered_history = true;
-                    } else {
+                    if !retrieval::covered(&text, visible_context) {
                         retained.insert(r.id.clone(), ContextItem {
                             memory_id: r.id.clone(), version: r.version, title: r.title.clone(), content: text,
                             content_start: old.start, content_total: r.content.chars().count() as u32,
@@ -610,7 +605,6 @@ impl MemoryService {
                 continue;
             };
             if lookup.and_then(|n|n.id()).is_none() && retrieval::covered_source(r,&current_files,&current_sources) {
-                covered_history |= previously_seen.contains(&r.id);
                 *usage.excluded.entry("已读取该导航指向的权威来源".into()).or_default() += 1;
                 continue;
             }
@@ -636,7 +630,6 @@ impl MemoryService {
             let projection = retrieval::passage(&r.content, start, end);
             let already_visible = retrieval::covered(&projection, visible_context) || retrieval::covered(&projection, &added_text);
             if direct.is_none() && (already_visible || (!projection.is_empty() && delivered.contains(projection.trim()))) {
-                covered_history |= already_visible && previously_seen.contains(&r.id);
                 *usage.excluded.entry("当前上下文已有相同内容".into()).or_default() += 1;
                 continue;
             }
@@ -725,8 +718,8 @@ impl MemoryService {
             delivered.insert(item.content.trim().to_owned());
             usage.packet.items.push(item);
         }
-        validation.reset = covered_history || !previous_ids.is_empty()
-            || previous_ranges.keys().any(|id| !retained.contains_key(*id));
+        // Only lost authorization invalidates historical prompt material.
+        validation.reset = !previous_ids.is_empty();
         // The current search cursor follows new results only; inherited records
         // need not match this query. A bounded composite can be rebuilt after
         // compaction using just authorized revision/range references.
@@ -876,9 +869,11 @@ struct MemoryClient {
     agent: AgentId,
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct RecallHistory {
     prompt: crate::llm::PromptHistory,
+    #[serde(default)]
+    sources: Vec<crate::acquisition::AcquiredSource>,
     known: BTreeMap<String, BTreeMap<String, String>>,
     active: Vec<ReadRange>,
     stamp: Option<RecallStamp>,
@@ -886,7 +881,7 @@ struct RecallHistory {
     observed: Option<ObservedContext>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ReadRange {
     id: String,
     version: u32,
@@ -895,10 +890,34 @@ struct ReadRange {
     explicit: bool,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct RecallStamp {
     revision: String,
     refresh_at: chrono::DateTime<Utc>,
+}
+
+impl MemoryClient {
+    async fn authorized_history(&self, history: &RecallHistory, enabled: bool) -> crate::store::Result<bool> {
+        if history.known.is_empty() { return Ok(true); }
+        if !enabled { return Ok(false); }
+        let store = &self.service.store;
+        let (_, workspace) = store.get_task(self.task_id).await?;
+        let bodies: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM memory_records WHERE scope IN (?, 'global') AND status!='deleted' AND id IN (SELECT value FROM json_each(?))")
+            .bind(scope(&workspace)).bind(serde_json::to_string(&history.known.keys().collect::<Vec<_>>())?)
+            .fetch_all(&store.pool).await?;
+        let corrections = store.memory_chat_correction_scopes(&scope(&workspace)).await?;
+        let mut allowed = 0;
+        for body in bodies {
+            let record: MemoryRecord = serde_json::from_str(&body)?;
+            if (record.roles.is_empty() || record.roles.contains(&self.role))
+                && (!record.id.starts_with(store::CHAT_CORRECTION_PREFIX)
+                    || corrections.get(&record.id).is_some_and(|private| !private || self.role == AgentRole::Assistant)) {
+                allowed += 1;
+            }
+        }
+        Ok(allowed == history.known.len())
+    }
 }
 
 impl MemoryClient {
@@ -928,32 +947,20 @@ impl RecallHistory {
     fn apply(&mut self, request: &mut LlmRequest, items: impl AsRef<[ContextItem]>, validation: HistoryValidation, lookup: Option<&crate::executor::MemoryLookup>, budget: impl Into<Room>) {
         let room = budget.into();
         let items = items.as_ref();
-        let replaced_text = items.iter().any(|item| self.known.get(&item.memory_id).is_some_and(|old| {
-            old.get("version") != Some(&hash(&item.version.to_string())) &&
-                old.get("content") != Some(&hash(&json!(&item.content).to_string()))
-        }));
-        let budget = room.chars as usize;
-        let mut used = self.prompt.added_chars();
-        // A lower budget also applies when this turn produces no delta.
-        if validation.reset || replaced_text || self.prompt.needs_reset(request) || used > budget || self.prompt.added_bytes() > room.bytes as usize {
+        if validation.reset || self.prompt.needs_reset(request) {
             *self = Self::default();
-            used = 0;
         }
         let cursor = validation.search_cursor;
         let unavailable = validation.unavailable_read;
-        let explicit = lookup.is_some();
-        let mut update = self.delta(items, &cursor, explicit, unavailable);
-        if used > 0 && update.as_ref().is_some_and(|text| text.chars().count() > budget - used || self.prompt.added_bytes().saturating_add(text.len()) > room.bytes as usize) {
-            // Rebase onto the current authorized selection, dropping prior deltas.
-            *self = Self::default();
-            update = self.delta(items, &cursor, explicit, unavailable);
-        }
-        if let Some(text) = update {
-            // Even an empty search or failed read has a nonempty wire envelope.
+        // Selection room is a limit on new material, not a license to delete
+        // history. Commit the semantic delta only when its exact wire fits.
+        let (known, active) = (self.known.clone(), self.active.clone());
+        if let Some(text) = self.delta(items, &cursor, lookup.is_some(), unavailable) {
             if room.covers(&text) {
                 self.prompt.record(request, text);
             } else {
-                *self = Self::default();
+                self.known = known;
+                self.active = active;
             }
         }
         self.prompt.apply(request);
@@ -1027,6 +1034,7 @@ impl From<LlmError> for AttemptError {
 }
 #[async_trait::async_trait]
 impl LlmClient for MemoryClient {
+    fn uses_remote_compaction(&self, model: &crate::llm::ModelId) -> bool { self.inner.uses_remote_compaction(model) }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         let mut probe=ContextProbe::default();
         loop {
@@ -1062,9 +1070,6 @@ impl MemoryClient {
         let mut history: RecallHistory = match &stream {
             Some(stream) => match self.service.store.context_state(self.task_id, self.agent, stream).await {
                 Ok(history) => history.unwrap_or_default(),
-                // This stream is a rebuildable prompt projection. A stale format
-                // must never replay its content or block the underlying task.
-                Err(crate::store::StoreError::Json(_)) => RecallHistory::default(),
                 Err(error) => return Err(LlmError::Provider(error.to_string()).into()),
             },
             None => RecallHistory::default(),
@@ -1089,6 +1094,23 @@ impl MemoryClient {
             envelope.context = Some(envelope.context.map_or(budget, |n| n.min(budget)));
         }
         let app = self.service.store.load_app_settings().await.map_err(|e| LlmError::Provider(e.to_string()))?;
+        let enabled = app.memory.enabled && self.service.store.memory_task_enabled(self.task_id).await
+            .map_err(|e| LlmError::Provider(e.to_string()))?;
+        let valid_sources = crate::acquisition::authorized_sources(&self.service, self.task_id, &history.sources, &app.memory).await
+            .map_err(|e| LlmError::Provider(e.to_string()))?;
+        let authorized = self.authorized_history(&history, enabled).await
+            .map_err(|e| LlmError::Provider(e.to_string()))?;
+        let revoked = !authorized || valid_sources.len() != history.sources.len();
+        if revoked || history.prompt.needs_reset(&request) {
+            history = RecallHistory::default();
+            // An explicit permission change may require a new logical prefix.
+            // Authorized evidence already seen is copied from its exact stored
+            // messages, never fetched/reformatted again.
+            for source in valid_sources {
+                history.prompt.record(&request, source.message.content.clone());
+                history.sources.push(source);
+            }
+        }
         let measured = history.observed.as_ref().filter(|_| !history.prompt.needs_reset(&request));
         let base_bytes = ObservedContext::base_bytes(&request);
         let system_hash = hash(request.system.as_deref().unwrap_or_default());
@@ -1099,16 +1121,19 @@ impl MemoryClient {
         let previous_rejected=old_pressure.and_then(|o|o.rejected_total);
         if let Some(total)=previous_bound { room.bytes=room.bytes.min(total.saturating_sub(base_bytes)); }
         if let Some(cap)=probe.max_optional { room.bytes=room.bytes.min(cap); }
-        let acquired = match crate::acquisition::prepare(&self.service, self.task_id, self.agent, &request, lookup.as_ref(),room,&self.demand_cache).await {
+        let mut acquired = match crate::acquisition::prepare(&self.service, self.task_id, self.agent, &request, lookup.as_ref(),room,&self.demand_cache,&history.sources).await {
             Ok(data) => data,
             Err(error) => { tracing::warn!(%error, "shared sources unavailable"); Default::default() }
         };
+        // An acquisition that was presented is not a fresh retrieval cost.
+        acquired.sources.retain(|source| !history.sources.iter().any(|old| old.already_present(source)));
         let framed_need = crate::acquisition::FRAME.try_with(|frame| frame.need.clone()).ok();
         let need = match &lookup {
             Some(crate::executor::MemoryLookup::Search {query, ..}) => query.clone(),
             _ => framed_need.clone().or_else(|| acquired.need.clone()).unwrap_or_else(|| fallback.clone()),
         };
         let acquired_base = request.messages.len();
+        let committed_optional_bytes = history.prompt.added_bytes();
         let mut selected_sources = Vec::new();
         let mut proofs = Vec::new();
         let mut queries = Vec::new();
@@ -1147,13 +1172,25 @@ impl MemoryClient {
                 if let Some(proof)=&source.file_read { proofs.push(proof.clone()); }
             }
         }
-        let read_nodes=crate::acquisition::position_sources(&self.service.store,self.task_id,self.agent,&mut request,&selected_sources).await
-            .map_err(|e|LlmError::Provider(e.to_string()))?;
+        let anchor = crate::acquisition::source_anchor(&request);
+        let read_nodes: Vec<_> = selected_sources.iter().map(|source| (source.node_id.clone(), anchor.clone())).collect();
+        for source in selected_sources {
+            if execution {
+                history.prompt.record(&request, source.message.content.clone());
+                history.sources.push(source.clone());
+            } else {
+                request.messages.push(source.message.clone());
+            }
+        }
         match memory_usage {
             None => {
                 history.prompt.apply(&mut request);
             }
-            Some(Ok((usage, validation, refresh_at, budget))) if execution => {
+            Some(Ok((usage, mut validation, refresh_at, budget))) if execution => {
+                if validation.reset && !history.known.is_empty() {
+                    return Err(LlmError::Provider("记忆授权在请求期间发生变化，请重试；未发送旧上下文。".into()).into());
+                }
+                validation.reset = false;
                 selected = usage.packet.items;
                 history.apply(&mut request, &selected, validation, lookup.as_ref(), budget);
                 history.stamp = revision.map(|revision| RecallStamp { revision, refresh_at });
@@ -1168,22 +1205,25 @@ impl MemoryClient {
             }
             Some(Ok(_)) => {}
             Some(Err(error)) => {
-                // An embedding/network error must not silently remove the
-                // existing prompt prefix. Keep the already committed history,
-                // unless the executor explicitly started a new window.
-                if execution && revision.as_ref().is_some_and(|revision| history.stamp.as_ref().is_some_and(|stamp|
-                    &stamp.revision == revision && Utc::now() < stamp.refresh_at))
-                    && history.prompt.same_input(&request) {
-                    history.prompt.apply(&mut request);
-                }
+                // Authorization was independently checked above. A failed
+                // retrieval must not erase the successfully committed prefix.
+                if execution { history.prompt.apply(&mut request); }
                 tracing::warn!(%error, "memory recall unavailable");
             }
         }
         let model = request.model.0.clone();
-        let optional = request.messages.len() > acquired_base;
         let total=ObservedContext::base_bytes(&request);
+        let new_optional = if execution {
+            history.prompt.added_bytes().saturating_sub(committed_optional_bytes)
+        } else { total.saturating_sub(base_bytes) as usize };
+        let optional = if execution { new_optional > 0 } else { request.messages.len() > acquired_base };
         let spent = embedding_tokens.saturating_add(probe.embedding_tokens);
-        let call = self.inner.complete(request);
+        let call = async {
+            let completion = self.inner.complete(request);
+            if revoked {
+                crate::llm::AUTHORIZED_REPLAY_RESET.scope("memory/source authorization revoked", completion).await
+            } else { completion.await }
+        };
         let result = if let Ok(mut frame) = crate::acquisition::FRAME.try_with(Clone::clone) {
             frame.task_tokens_left = frame.task_tokens_left.map(|left| left.saturating_sub(u64::from(spent)));
             crate::acquisition::FRAME.scope(frame, call).await
@@ -1196,7 +1236,7 @@ impl MemoryClient {
                 return Err(LlmError::TaskBudget { remaining, input, output, embedding_tokens: spent }.into());
             }
             Err(LlmError::ContextLength) if optional => {
-                return Err(AttemptError::TooLarge { optional:total.saturating_sub(base_bytes),total,embedding_tokens });
+                return Err(AttemptError::TooLarge { optional:u32::try_from(new_optional).unwrap_or(u32::MAX),total,embedding_tokens });
             }
             result => result?,
         };

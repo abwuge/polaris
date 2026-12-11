@@ -888,6 +888,8 @@ impl Executor {
                 let call = crate::acquisition::FRAME.scope(frame,REQUESTED_MEMORY.scope(lookup, self.client.complete(request)));
                 let result = if let Some(ticket) = &remote_compaction {
                     crate::llm::durable::REMOTE_COMPACTION.scope(ticket.clone(), call).await
+                } else if compacted_this_step && !remote {
+                    crate::llm::AUTHORIZED_REPLAY_RESET.scope("explicit non-native context compaction", call).await
                 } else { call.await };
                 if let Some(ticket) = &remote_compaction {
                     if let Some(usage) = *ticket.usage.lock().unwrap() {
@@ -2317,7 +2319,9 @@ mod tests {
         // An authorized prefix invalidation must not send the obsolete replay
         // to the compaction endpoint, even at the pressure threshold.
         ex.system.push_str("\nChanged trusted instruction");
-        ex.step().await.unwrap();
+        let before = remote.requests.lock().unwrap().len();
+        assert!(matches!(ex.step().await, Err(ExecutorError::Llm(LlmError::Provider(_)))));
+        assert_eq!(remote.requests.lock().unwrap().len(), before);
         assert!(remote.compactions.lock().unwrap().is_empty());
     }
 

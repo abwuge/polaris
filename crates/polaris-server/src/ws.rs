@@ -1503,6 +1503,7 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
         } else {
             models.binding(binding).await?
         };
+        let client = polaris_runtime::chat::persistent_reply_client(&state.store, task, role, selected.client.clone());
         while let Some(message) = state.store.pending_chat(task, role).await? {
             if *state.pool.maintenance.admission().await != Phase::Open {
                 return Ok(());
@@ -1514,7 +1515,7 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
                     &state.store,
                     task,
                     role,
-                    &selected.client,
+                    &client,
                     &selected.model,
                     polaris_runtime::chat::ReplyContext {memory:Some(&state.memory),models:Some(models),task_tokens_left:None},
                 ),
