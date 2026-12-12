@@ -1,53 +1,69 @@
 use super::*;
-use crate::acquisition::{FileRead, Frame};
-use crate::memory::MemoryService;
-use polaris_core::ChatMessage;
+use crate::acquisition::{FileRead, Frame, ToolAcquisition};
+
+#[derive(Default)]
+pub(super) struct ObservedSources {
+    through: usize,
+    seen: Arc<std::collections::BTreeSet<String>>,
+    files: Arc<std::collections::BTreeMap<String, FileRead>>,
+}
 
 impl Executor {
-    pub(super) fn acquisition_frame(&self) -> Frame {
+    pub(super) fn acquisition_frame(&mut self) -> Frame {
         // The orchestrator assigns the addressed user's message or the child
         // role's instruction. Prompt wrappers, QA commentary and control-flow
         // notices guide execution but do not create a new historical question.
-        let need = self.assignment_need.as_ref().unwrap_or(&self.goal_text).clone();
-        let mut frame = Frame {
-            workspace: self.workspace.clone(),
-            background_need: (self.goal_text != need).then(|| self.goal_text.clone()),
-            need,
-            follows_delivery: self.followup.is_some() || self.active_assignment.is_some(),
-            task_tokens_left: self.task_tokens_left,
-            nominated: self.inherited_activity_ids.clone(),
-            ..Frame::default()
-        };
-        for entry in &self.history {
-            if entry.truncated && entry.recovery_hint.is_none() { continue; }
+        let need = self
+            .state
+            .assignment_need
+            .as_ref()
+            .unwrap_or(&self.state.goal_text)
+            .clone();
+        for entry in &self.history[self.evidence.through..] {
+            if entry.truncated && entry.recovery_hint.is_none() {
+                continue;
+            }
             if let Some(id) = entry.activity_id {
-                frame.seen.insert(id.to_string());
+                Arc::make_mut(&mut self.evidence.seen).insert(id.to_string());
             }
             if let Some(id) = &entry.evidence_id {
-                frame.seen.insert(id.clone());
+                Arc::make_mut(&mut self.evidence.seen).insert(id.clone());
             }
-            if entry.truncated { continue; }
-            if let (ExecutorStep::Read { file, .. }, Some(_)) = (&entry.step, entry.read_total) {
-                frame.files.push(FileRead {
-                    path: file.clone(),
-                    digest: entry.content_digest.clone().unwrap_or_else(|| crate::util::hash(&entry.observation)),
-                    offset: 0,
-                    bytes: entry.observation.len(),
-                    complete: true,
-                });
+            if entry.truncated {
+                continue;
+            }
+            if let (ExecutorStep::Read { file, .. }, Some(digest)) =
+                (&entry.step, &entry.content_digest)
+            {
+                Arc::make_mut(&mut self.evidence.files).insert(
+                    file.clone(),
+                    FileRead {
+                        path: file.clone(),
+                        digest: digest.clone(),
+                        offset: 0,
+                        bytes: entry.observation.len(),
+                        complete: true,
+                    },
+                );
             }
         }
-        frame
+        self.evidence.through = self.history.len();
+        Frame {
+            workspace: self.state.workspace.clone(),
+            background_need: (self.state.goal_text != need).then(|| self.state.goal_text.clone()),
+            need,
+            follows_delivery: self.state.followup.is_some()
+                || self.state.active_assignment.is_some(),
+            task_tokens_left: self.task_tokens_left,
+            nominated: self.inherited_activity_ids.clone(),
+            seen: self.evidence.seen.clone(),
+            files: self.evidence.files.clone(),
+            ..Frame::default()
+        }
     }
 
-    pub(crate) async fn publish_acquisition(
-        &self,
-        service: &MemoryService,
-        message: &ChatMessage,
-    ) -> crate::store::Result<()> {
-        let Some(h) = self.history.last() else {
-            return Ok(());
-        };
+    pub(crate) fn tool_acquisition(&self) -> Option<ToolAcquisition> {
+        let h = self.history.last()?;
         let mut file_read = None;
         let mut history = Vec::new();
         let intent = match &h.step {
@@ -57,26 +73,7 @@ impl Executor {
                 offset,
                 ..
             } => {
-                if h.read_total.is_none() {
-                    return Ok(());
-                }
-                let Ok((logical, _)) = resolve_workspace_path(&self.workspace, file) else {
-                    return Ok(());
-                };
-                let Some(FileObservation {
-                    version: FileVersion::Present(version),
-                    ..
-                }) = self.file_observations.iter().find(|f| f.path == logical)
-                else {
-                    return Ok(());
-                };
-                let digest = version
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>();
-                if !h.truncated && crate::util::hash(&h.observation) != digest {
-                    return Ok(());
-                }
+                let digest = h.content_digest.clone()?;
                 file_read = Some(FileRead {
                     path: file.clone(),
                     digest,
@@ -92,11 +89,9 @@ impl Executor {
                 intent,
             } => {
                 let Ok(report) = serde_json::from_str::<serde_json::Value>(&h.observation) else {
-                    return Ok(());
+                    return None;
                 };
-                let Some(messages) = report["messages"].as_array() else {
-                    return Ok(());
-                };
+                let messages = report["messages"].as_array()?;
                 for item in messages {
                     if let (Some(id), Some(text), Some(seq)) = (
                         item["id"].as_str(),
@@ -108,12 +103,16 @@ impl Executor {
                     }
                 }
                 if history.is_empty() {
-                    return Ok(());
+                    return None;
                 }
                 intent
             }
-            _ => return Ok(()),
+            _ => return None,
         };
-        crate::acquisition::remember_tool(service, message, file_read, history, intent).await
+        Some(ToolAcquisition {
+            file: file_read,
+            history,
+            intent: intent.clone(),
+        })
     }
 }

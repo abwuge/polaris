@@ -949,6 +949,11 @@ impl Store {
 
     /// Durable role-local context projections. All consumers reopen the same
     /// stream rather than reconstructing it from a process-local cache.
+    pub(crate) async fn has_context_state(&self, task: TaskId, agent: AgentId, stream: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM context_state WHERE task_id=? AND agent_id=? AND stream=?)")
+            .bind(task.to_string()).bind(agent.to_string()).bind(stream).fetch_one(&self.pool).await?)
+    }
+
     pub(crate) async fn context_state<T: serde::de::DeserializeOwned>(
         &self, task: TaskId, agent: AgentId, stream: &str,
     ) -> Result<Option<T>> {
@@ -1076,18 +1081,30 @@ impl Store {
 
     /// Commit the executor projection and control state atomically. A result
     /// must never clear the in-flight action marker without its observation.
-    pub(crate) async fn commit_execution<T: serde::Serialize, E: serde::Serialize>(
-        &self, task: TaskId, agent: AgentId, executor: &T, control: &E,
+    pub(crate) async fn commit_execution(
+        &self, task: TaskId, agent: AgentId, executor: &impl serde::Serialize, control: Option<&impl serde::Serialize>,
+        batch: Option<(usize, String)>, activity: Option<crate::chat::ExecutionMessage>,
     ) -> Result<()> {
+        let executor = serde_json::to_string(executor)?;
+        let control = control.map(serde_json::to_string).transpose()?;
+        let (owner, role) = (task.to_string(), agent.to_string());
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        for (stream, body) in [("executor", serde_json::to_string(executor)?),
-                              ("execution", serde_json::to_string(control)?)] {
-            sqlx::query("INSERT INTO context_state(task_id,agent_id,stream,body) VALUES(?,?,?,?)
-                         ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body WHERE context_state.body<>excluded.body")
-                .bind(task.to_string()).bind(agent.to_string()).bind(stream).bind(body)
+        for (stream, body) in std::iter::once(("executor", executor)).chain(control.map(|c| ("execution", c))) {
+            sqlx::query(UPSERT_CONTEXT).bind(&owner).bind(&role).bind(stream).bind(body)
                 .execute(&mut *tx).await?;
         }
+        if let Some((seq, body)) = batch {
+            sqlx::query("INSERT INTO context_batches(task_id,agent_id,stream,seq,body) VALUES(?,?,'executor',?,?)")
+                .bind(&owner).bind(&role).bind(seq as i64).bind(body).execute(&mut *tx).await?;
+        }
+        let message_id = match activity {
+            Some(activity) => Some(activity.insert(&mut tx).await?),
+            None => None,
+        };
         tx.commit().await?;
+        if let Some(id) = message_id {
+            self.publish_chat(task, vec![id]);
+        }
         Ok(())
     }
 

@@ -43,6 +43,10 @@ async fn ask(
         vec![],
     )
     .with_durable_context(service.store.clone(), task, role);
+    if executor.restore_context().await.unwrap() {
+        executor.continue_from_state(need.to_owned());
+        executor.set_assignment_need(need.to_owned());
+    }
     executor.step().await.unwrap();
     executor.step().await.unwrap();
     let wire = capture.0.lock().unwrap().last().unwrap().clone();
@@ -79,21 +83,25 @@ async fn child_forks_without_handoff_and_rechecks_files_and_revoked_sources_afte
         )
         .await
         .unwrap();
+    let mut tx = store.pool.begin().await.unwrap();
     remember_tool(
-        &service,
+        &mut tx,
         &anchor,
-        Some(FileRead {
-            path: "policy.toml".into(),
-            digest: hash(text),
-            offset: 0,
-            bytes: text.len(),
-            complete: true,
-        }),
-        vec![],
-        "trace cache eviction",
+        ToolAcquisition {
+            file: Some(FileRead {
+                path: "policy.toml".into(),
+                digest: hash(text),
+                offset: 0,
+                bytes: text.len(),
+                complete: true,
+            }),
+            history: vec![],
+            intent: "trace cache eviction".into(),
+        },
     )
     .await
     .unwrap();
+    tx.commit().await.unwrap();
     for (id, title) in [
         (child, "trace cache eviction"),
         (sibling, "botanical specimen"),
@@ -243,18 +251,22 @@ async fn history_reads_preserve_original_ranges_and_do_not_grant_a_private_origi
         )
         .await
         .unwrap();
+    let mut tx = store.pool.begin().await.unwrap();
     remember_tool(
-        &service,
+        &mut tx,
         &event,
-        None,
-        vec![
-            (origin.id.to_string(), 7, 14),
-            (hidden.id.to_string(), 0, 7),
-        ],
-        "historical review",
+        ToolAcquisition {
+            file: None,
+            history: vec![
+                (origin.id.to_string(), 7, 14),
+                (hidden.id.to_string(), 0, 7),
+            ],
+            intent: "historical review".into(),
+        },
     )
     .await
     .unwrap();
+    tx.commit().await.unwrap();
     let other = store
         .queue_task("historical review".into(), ws, true)
         .await
@@ -452,7 +464,7 @@ async fn orchestration_notices_guide_the_model_without_becoming_the_acquisition_
     let dir = tempfile::tempdir().unwrap();
     let mut executor = crate::executor::Executor::new(Arc::new(InspectDemand), ModelId::from("test"),
         dir.path().to_owned(), "Implement the per-model frontend control".into(), vec![]);
-    executor.assignment_need = Some("Verify the long press gesture".into());
+    executor.set_assignment_need("Verify the long press gesture".into());
     executor.inject_intervention("Inspect the failed batch receipt before deciding what to do".into());
     executor.step().await.unwrap();
 }

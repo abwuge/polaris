@@ -113,13 +113,19 @@ impl MemoryService {
     }
 }
 
+pub(super) fn navigation_path(record: &MemoryRecord) -> Option<&str> {
+    if record.purpose != Some(MemoryPurpose::SourceNavigation) {
+        return None;
+    }
+    let locator = record.source_locator.as_deref()?;
+    let path = locator.split_once('#').map_or(locator, |(path, _)| path);
+    Some(path.strip_prefix("./").unwrap_or(path))
+}
+
 pub(super) fn covered_source(record: &MemoryRecord, files: &BTreeSet<String>, sources: &BTreeSet<String>) -> bool {
-    if record.purpose != Some(MemoryPurpose::SourceNavigation) { return false; }
-    let same_source = !record.source_ids.is_empty() && record.source_ids.iter().all(|s| sources.contains(s));
-    same_source || record.source_locator.as_ref().is_some_and(|locator| {
-        let path = locator.split_once('#').map_or(locator.as_str(), |(path, _)| path);
-        files.contains(path.strip_prefix("./").unwrap_or(path))
-    })
+    let same_source = record.purpose == Some(MemoryPurpose::SourceNavigation)
+        && !record.source_ids.is_empty() && record.source_ids.iter().all(|s| sources.contains(s));
+    same_source || navigation_path(record).is_some_and(|path| files.contains(path))
 }
 
 /// Semantic duplicate suppression requires shared provenance and purpose. A

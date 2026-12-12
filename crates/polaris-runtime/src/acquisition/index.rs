@@ -2,8 +2,8 @@ use super::*;
 use polaris_core::EmbeddingSettings;
 use sha2::{Digest, Sha256};
 
-pub(super) async fn save(
-    store: &Store,
+pub(super) async fn save<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     task: TaskId,
     agent: &str,
     topic: &str,
@@ -15,9 +15,10 @@ pub(super) async fn save(
         return Ok(());
     }
     let refs = serde_json::to_string(sources)?;
-    let id = anchor
-        .clone()
-        .unwrap_or(hash(&serde_json::to_string(&(task, agent, topic, &refs))?));
+    let id = match &anchor {
+        Some(id) => id.clone(),
+        None => hash(&serde_json::to_string(&(task, agent, topic, &refs))?),
+    };
     sqlx::query(
         "INSERT INTO acquisitions(id,task_id,agent_id,topic,sources,anchor) VALUES(?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET sources=excluded.sources,topic=excluded.topic
@@ -29,13 +30,13 @@ pub(super) async fn save(
     .bind(topic)
     .bind(refs)
     .bind(anchor)
-    .execute(&store.pool)
+    .execute(db)
     .await?;
     Ok(())
 }
 
-pub(super) async fn public_message(
-    store: &Store,
+pub(super) async fn public_message<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     task: TaskId,
     id: &str,
 ) -> Result<Option<ChatMessage>> {
@@ -45,7 +46,7 @@ pub(super) async fn public_message(
            AND t.memory_enabled=1 AND m.private=0
            AND m.recipient_count=0 AND m.reply_to IS NULL",
     )
-        .bind(id).bind(task.to_string()).fetch_optional(&store.pool).await?;
+        .bind(id).bind(task.to_string()).fetch_optional(db).await?;
     row.map(|(seq, s)| {
         let mut msg: ChatMessage = serde_json::from_str(&s)?;
         msg.seq = seq as u64;
@@ -188,229 +189,39 @@ pub(super) async fn current_file_unchanged(dir: &std::path::Path, proof: &FileRe
     .unwrap_or(false)
 }
 
-/// Shell commands and intents can both contain newlines. Match the renderer’s
-/// complete operation header, actor and shell status against typed event data.
-#[derive(Default)]
-struct RunWitnesses {
-    owner: Option<(TaskId, AgentId)>,
-    headers: BTreeMap<String, Vec<(String, i64)>>,
-    longest: usize,
-}
-
-impl RunWitnesses {
-    async fn for_role(
-        &mut self,
-        db: &mut sqlx::SqliteConnection,
-        task: TaskId,
-        actor: AgentId,
-        secrets: &[String],
-    ) -> Result<()> {
-        if self.owner == Some((task, actor)) {
-            return Ok(());
+/// Walk the indexed topics in order. A label added behind the cursor or a
+/// failed encoding that becomes retryable is picked up on the next pass.
+pub(super) async fn index_next(
+    service: &MemoryService,
+    settings: &EmbeddingSettings,
+    cursor: &mut String,
+) -> Result<bool> {
+    if !service.embeddings.available(settings) {
+        return Ok(false);
+    }
+    let space = service.embeddings.key(settings);
+    let topic = loop {
+        let next: Option<String> = sqlx::query_scalar(
+            "SELECT n.topic FROM acquisition_labels n
+             WHERE n.topic > ? AND NOT EXISTS (
+               SELECT 1 FROM acquisition_vectors v WHERE v.topic=n.topic AND v.space=?
+               AND (v.retry_after IS NULL OR v.retry_after>unixepoch()))
+             ORDER BY n.topic LIMIT 1",
+        )
+        .bind(cursor.as_str())
+        .bind(&space)
+        .fetch_optional(&service.store.pool)
+        .await?;
+        match next {
+            Some(topic) => break topic,
+            None if cursor.is_empty() => return Ok(false),
+            None => cursor.clear(),
         }
-        self.owner = Some((task, actor));
-        self.headers.clear();
-        self.longest = 0;
-        let events:Vec<(String,String,i64)>=sqlx::query_as(
-            "SELECT json_extract(e.kind_json,'$.command'),e.executor_intent,json_extract(e.kind_json,'$.exit_code')
-             FROM events e
-             WHERE e.task_id=? AND e.agent_id=? AND e.kind_type='tool_call'
-             AND json_extract(e.kind_json,'$.tool')='run' AND json_type(e.kind_json,'$.command')='text'
-             AND json_type(e.kind_json,'$.exit_code')='integer' AND e.executor_intent IS NOT NULL")
-             .bind(task.to_string()).bind(actor.to_string()).fetch_all(db).await?;
-        for (command, intent, code) in events {
-            // Chat storage redacts both configured credentials and credential-like values.
-            // Compare the same public rendering, never store an unsanitized event intent.
-            let header = crate::secrets::redact_with_secrets(
-                &format!("$ {command}\n{intent}"),
-                Some(secrets),
-            );
-            let intent = crate::secrets::redact_with_secrets(&intent, Some(secrets));
-            self.longest = self.longest.max(header.len());
-            self.headers.entry(header).or_default().push((intent, code));
-        }
-        Ok(())
-    }
-
-    fn intent<'a>(&'a self, content: &str) -> Option<&'a str> {
-        let mut found = None;
-        for (end, _) in content
-            .match_indices("\n\n")
-            .take_while(|(end, _)| *end <= self.longest)
-        {
-            let Some(matches) = self.headers.get(&content[..end]) else {
-                continue;
-            };
-            let Some(code) = shell_code(&content[end + 2..]) else {
-                continue;
-            };
-            for (intent, expected) in matches {
-                if *expected != code {
-                    continue;
-                }
-                let intent = intent.trim();
-                if found.is_some_and(|s| s != intent) {
-                    return None;
-                }
-                found = Some(intent);
-            }
-        }
-        found.filter(|s| !s.is_empty())
-    }
-}
-
-fn shell_code(observation: &str) -> Option<i64> {
-    observation
-        .strip_prefix("exit=")?
-        .split_once(" stdout=")?
-        .0
-        .parse()
-        .ok()
-}
-
-/// Some early tools predate role-linked events. A complete two-line header
-/// with exactly one possible rendered result boundary identifies its own
-/// single-line intent. A second marker or a multiline header is ambiguous.
-fn simple_run_intent(content: &str) -> Option<&str> {
-    let (head, result) = content.split_once("\n\n")?;
-    let (op, intent) = head.split_once('\n')?;
-    if op.strip_prefix("$ ")?.trim().is_empty()
-        || intent.contains('\n')
-        || intent.trim().is_empty()
-        || shell_code(result).is_none()
-        || !result.contains(" stderr=")
-    {
-        return None;
-    }
-    if result.match_indices("\n\nexit=").any(|(at, _)| {
-        shell_code(&result[at + 2..]).is_some() && result[at + 2..].contains(" stderr=")
-    }) {
-        return None;
-    }
-    Some(intent.trim())
-}
-
-pub(crate) async fn index_history(store: &Store) -> Result<usize> {
-    let Some(secrets) = store.cached_secrets().await else {
-        return Ok(0);
     };
-    let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let db = &mut *tx;
-    let rows=sqlx::query("SELECT m.seq,m.body,m.id,m.task_id FROM chat_messages m JOIN tasks t ON t.id=m.task_id
-        WHERE t.memory_enabled=1
-        AND m.kind='tool' AND m.recipient_count=0
-        AND m.private=0 AND m.reply_to IS NULL
-        AND NOT EXISTS(SELECT 1 FROM acquisitions a WHERE a.anchor=m.id)
-        ORDER BY m.task_id,m.sender_role,m.seq")
-        .fetch_all(&mut *db).await?;
-    let mut witnesses = RunWitnesses::default();
-    let mut count = 0;
-    for row in rows {
-        let mut m: ChatMessage = serde_json::from_str(row.get::<&str, _>("body"))?;
-        m.seq = row.get::<i64, _>("seq") as u64;
-        let polaris_core::ChatSender::Role(actor) = m.sender else {
-            continue;
-        };
-        let id = m.id.to_string();
-        if id != row.get::<&str, _>("id") || m.task_id.to_string() != row.get::<&str, _>("task_id")
-        {
-            continue;
-        }
-        let (intent, source) = if m.content.starts_with("$ ") {
-            witnesses.for_role(db, m.task_id, actor, &secrets).await?;
-            let typed = witnesses.intent(&m.content);
-            let Some(intent) = typed.or_else(|| {
-                let (head, _) = m.content.split_once("\n\n")?;
-                if witnesses.headers.contains_key(head) {
-                    return None;
-                }
-                simple_run_intent(&m.content)
-            }) else {
-                continue;
-            };
-            (
-                intent,
-                Source::Message {
-                    id: id.clone(),
-                    digest: hash(&m.content),
-                    start: 0,
-                    end: m.content.len(),
-                },
-            )
-        } else {
-            let parts = m.content.split_once("\n\n").and_then(|(head, body)| {
-                head.split_once('\n').map(|(op, intent)| (op, intent, body))
-            });
-            let Some((op, intent, body)) = parts else {
-                continue;
-            };
-            if intent.trim().is_empty() || intent.contains('\n') || body.trim().is_empty() {
-                continue;
-            }
-            let reference = if let Some(path) = op.strip_prefix("读取 ") {
-                Source::File(FileRead {
-                    path: path.into(),
-                    digest: hash(body),
-                    offset: 0,
-                    bytes: body.len(),
-                    complete: true,
-                })
-            } else if op.starts_with("检查 ") {
-                Source::Message {
-                    id: id.clone(),
-                    digest: hash(&m.content),
-                    start: 0,
-                    end: m.content.len(),
-                }
-            } else {
-                continue;
-            };
-            (intent.trim(), reference)
-        };
-        let topic = crate::secrets::redact_with_secrets(intent, Some(&secrets));
-        sqlx::query("INSERT INTO acquisitions(id,task_id,agent_id,topic,sources,anchor) VALUES(?1,?2,?3,?4,?5,?1)")
-                .bind(&id).bind(m.task_id.to_string()).bind(actor.to_string()).bind(topic)
-                .bind(serde_json::to_string(&[source])?).execute(&mut *db).await?;
-        count += 1;
-    }
-    tx.commit().await?;
-    Ok(count)
-}
-
-/// One distinct demand per scheduler turn; all sources answering that demand
-/// share its encoding. Foreground retrieval does not wait for corpus backfill.
-pub(crate) async fn index_next(
-    service: &MemoryService,
-    settings: &EmbeddingSettings,
-) -> Result<bool> {
-    if !service.embeddings.available(settings) {
-        return Ok(false);
-    }
-    let space = service.embeddings.key(settings);
-    let topic: Option<String> = sqlx::query_scalar(
-        "SELECT n.topic FROM acquisition_labels n
-        LEFT JOIN acquisition_vectors v ON n.topic=v.topic AND v.space=?
-        WHERE v.topic IS NULL OR v.retry_after<=unixepoch() ORDER BY v.retry_after LIMIT 1",
-    )
-    .bind(&space)
-    .fetch_optional(&service.store.pool)
-    .await?;
-    let Some(topic) = topic else { return Ok(false) };
-    encode_topic(service, settings, &topic).await
-}
-
-pub(super) async fn encode_topic(
-    service: &MemoryService,
-    settings: &EmbeddingSettings,
-    topic: &str,
-) -> Result<bool> {
-    if !service.embeddings.available(settings) {
-        return Ok(false);
-    }
-    let space = service.embeddings.key(settings);
+    *cursor = topic;
     let encoded = service
         .embeddings
-        .embed_billed(settings, vec![topic.to_owned()], true)
+        .embed_billed(settings, vec![cursor.clone()], true)
         .await;
     let (bytes, tokens) = match encoded {
         Ok((vectors, tokens)) if vectors.first().is_some_and(|v| !v.is_empty()) => (
@@ -431,7 +242,7 @@ pub(super) async fn encode_topic(
         SELECT ?1,?2,?3,?4,CASE WHEN length(?3)=0 THEN unixepoch()+60 ELSE NULL END
         WHERE EXISTS(SELECT 1 FROM acquisition_labels WHERE topic=?1)
         ON CONFLICT(topic) DO UPDATE SET space=excluded.space,vector=excluded.vector,tokens=excluded.tokens,retry_after=excluded.retry_after")
-        .bind(topic).bind(space).bind(bytes).bind(i64::from(tokens)).execute(&service.store.pool).await?;
+        .bind(cursor.as_str()).bind(space).bind(bytes).bind(i64::from(tokens)).execute(&service.store.pool).await?;
     Ok(true)
 }
 

@@ -378,7 +378,7 @@ impl Orchestrator {
             if recovery.is_some() {
                 self.store.restore_role_deliveries(id, root.id).await?;
             }
-            let has_execution = self.store.context_state::<crate::executor::ExecutorState>(id, root.id, "executor").await?.is_some();
+            let has_execution = self.store.has_context_state(id, root.id, "executor").await?;
             let pending_effect = self.store.context_state::<execution::ExecutionControl>(id, root.id, "execution").await?
                 .and_then(|control| control.interrupted_effects());
             let interrupted_action = pending_effect.as_deref().map(|effect| format!(
@@ -568,15 +568,13 @@ struct RunContext {
     last_verification: Mutex<Option<VerificationOutcome>>,
 }
 impl RunContext {
-    async fn output_ceiling(&self, node: &AgentNode, model: &ModelId) -> Option<u32> {
-        self.allowance.as_ref()?;
+    async fn model_limits(&self, node: &AgentNode, model: &ModelId) -> Option<ModelLimits> {
         let selection = self.runner.config.roles.dynamic_models()?;
-        let limits = if let Some(binding) = &node.model_binding {
+        if let Some(binding) = node.model_binding.as_ref().filter(|binding| !binding.profile_id.is_empty()) {
             selection.models.limits_for_profile(&binding.profile_id, &model.0).await
         } else {
             selection.models.limits_for(self.task, node.role, &model.0).await
-        };
-        limits.and_then(|limit| limit.output)
+        }
     }
 
     async fn binding(&self, role: AgentRole) -> Result<RoleClient> {
@@ -971,7 +969,7 @@ impl RunContext {
                             &self.runner.store,
                             self.task,
                             node.id,
-                            &crate::llm::durable::scoped_with_budget(binding.client.clone(), self.runner.store.clone(), self.task, node.id, self.allowance.clone(), self.output_ceiling(&node, &binding.model).await),
+                            &crate::llm::durable::scoped_with_budget(binding.client.clone(), self.runner.store.clone(), self.task, node.id, self.allowance.clone(), self.model_limits(&node, &binding.model).await.and_then(|limits| limits.output)),
                             &binding.model,
                             reply,
                         ),

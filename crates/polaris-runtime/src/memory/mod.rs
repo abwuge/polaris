@@ -626,7 +626,12 @@ impl MemoryService {
         let mut ranges = HashMap::new();
         let mut decision_terms: HashMap<String, HashSet<String>> = HashMap::new();
         let terms: Vec<_> = texts.iter().map(|q| query_words(q)).collect();
-        let mut current_files = acquired.map(|a| a.known_files.clone()).unwrap_or_default();
+        let mut current_files = match acquired {
+            Some(a) if read_id.is_none() => {
+                a.verified_files(records.iter().filter_map(retrieval::navigation_path)).await
+            }
+            _ => Default::default(),
+        };
         for r in records {
             if read_id.is_none() && acquired.is_some_and(|a|
                 retrieval::covered_source(&r, &current_files, &a.known_source_ids)) {
@@ -753,7 +758,7 @@ impl MemoryService {
                         room.charge(&wire);
                         validation.source_indices.push(index);
                         current_files.extend(source.files.iter().cloned());
-                        current_sources.extend(source.source_ids.iter().cloned());
+                        Arc::make_mut(&mut current_sources).extend(source.source_ids.iter().cloned());
                         added_text.push(source.message.content.as_str());
                     }
                 }

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 mod index;
 mod matching;
@@ -48,9 +49,9 @@ pub(crate) struct Frame {
     pub need: String,
     pub background_need: Option<String>,
     pub task_tokens_left: Option<u64>,
-    pub seen: BTreeSet<String>,
+    pub seen: Arc<BTreeSet<String>>,
     pub follows_delivery: bool,
-    pub files: Vec<FileRead>,
+    pub files: Arc<BTreeMap<String, FileRead>>,
     pub accepted_files: std::sync::Arc<std::sync::Mutex<Vec<FileRead>>>,
     pub nominated: Vec<uuid::Uuid>,
 }
@@ -65,8 +66,27 @@ pub(crate) struct Acquired {
     pub sources: Vec<AcquiredSource>,
     pub embedding_tokens: u32,
     pub memory_versions: BTreeMap<String, u32>,
-    pub known_files: BTreeSet<String>,
-    pub known_source_ids: BTreeSet<String>,
+    workspace: PathBuf,
+    observed: Arc<BTreeMap<String, FileRead>>,
+    pub known_source_ids: Arc<BTreeSet<String>>,
+}
+
+impl Acquired {
+    async fn already_read(&self, path: &str) -> bool {
+        let Some(proof) = self.observed.get(path) else { return false };
+        index::current_file_unchanged(&self.workspace, proof).await
+    }
+
+    // A turn only needs a fresh digest for files that could suppress a candidate.
+    pub async fn verified_files<'a>(&self, paths: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+        let mut files = BTreeSet::new();
+        for path in paths.collect::<BTreeSet<_>>() {
+            if self.already_read(path).await {
+                files.insert(path.to_owned());
+            }
+        }
+        files
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -142,7 +162,7 @@ pub(crate) async fn authorized_sources(
     for source in sources {
         // A source nominated directly by the parent can lack an index node.
         if !allowed.contains(source.node_id.as_str())
-            && index::public_message(&service.store, task, &source.node_id).await?.is_none() {
+            && index::public_message(&service.store.pool, task, &source.node_id).await?.is_none() {
             continue;
         }
         let payload = source.message.content.split_once('\n')
@@ -150,7 +170,7 @@ pub(crate) async fn authorized_sources(
         let origin = ["message_id", "historical_message_id", "historical_file_receipt"].iter()
             .find_map(|key| payload[*key].as_str());
         if let Some(id) = origin {
-            let Some(original) = index::public_message(&service.store, task, id).await? else { continue };
+            let Some(original) = index::public_message(&service.store.pool, task, id).await? else { continue };
             if let Some(text) = payload["historical_result"].as_str() {
                 let original_text = payload["range"].as_array().and_then(|range| {
                     let start = usize::try_from(range.first()?.as_u64()?).ok()?;
@@ -216,7 +236,7 @@ pub(crate) async fn remember_selection(
         .collect();
     if !sources.is_empty() && goal.trim() == requested {
         index::save(
-            &service.store,
+            &service.store.pool,
             task,
             &agent.to_string(),
             requested,
@@ -231,7 +251,7 @@ pub(crate) async fn remember_selection(
             if let Source::Memory { id, .. } = &source {
                 let record = service.store.memory_record(id).await?;
                 index::save(
-                    &service.store,
+                    &service.store.pool,
                     task,
                     &agent.to_string(),
                     &record.title,
@@ -246,74 +266,75 @@ pub(crate) async fn remember_selection(
     Ok(())
 }
 
-/// Register a verified read, a public tool result or a read from another
-/// transcript at the operation boundary. Private message text never becomes a
-/// new public source. Files always resolve against the receiving checkout.
+pub(crate) struct ToolAcquisition {
+    pub file: Option<FileRead>,
+    pub history: Vec<(String, usize, usize)>,
+    pub intent: String,
+}
+
+/// The chat writer supplies a redacted intent and inserts the reference in
+/// the same transaction as the tool result. Only public text can be shared.
 pub(crate) async fn remember_tool(
-    service: &MemoryService,
+    db: &mut sqlx::SqliteConnection,
     message: &ChatMessage,
-    file: Option<FileRead>,
-    history: Vec<(String, usize, usize)>,
-    intent: &str,
+    tool: ToolAcquisition,
 ) -> Result<()> {
-    let store = &service.store;
-    if !store.load_app_settings().await?.memory.enabled
-        || message.private
-        || message.reply_to.is_some()
-        || !store.memory_task_enabled(message.task_id).await?
-    {
+    let polaris_core::ChatSender::Role(actor) = message.sender else { return Ok(()) };
+    let public = message.recipients.is_empty();
+    if message.private || message.reply_to.is_some() || (!public && tool.file.is_none()) {
         return Ok(());
     }
-    let public = message.recipients.is_empty();
+    let enabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tasks t LEFT JOIN app_settings s ON s.key='app'
+         WHERE t.id=? AND t.memory_enabled=1
+         AND CASE WHEN s.key IS NULL THEN ? ELSE json_extract(s.value,'$.memory.enabled') END)",
+    )
+    .bind(message.task_id.to_string())
+    .bind(polaris_core::MemorySettings::default().enabled)
+    .fetch_one(&mut *db)
+    .await?;
+    if !enabled {
+        return Ok(());
+    }
+
+    let mut topic = tool.intent;
     let mut sources = Vec::new();
-    if let Some(file) = file {
+    if let Some(file) = tool.file {
+        if !public {
+            topic = file.path.clone();
+        }
         sources.push(Source::File(file));
-    } else if public {
-        if history.is_empty() {
-            sources.push(Source::Message {
-                id: message.id.to_string(),
-                digest: hash(&message.content),
-                start: 0,
-                end: message.content.len(),
-            });
-        } else {
-            for (id, start, end) in history {
-                if let Some(origin) = index::public_message(store, message.task_id, &id).await? {
-                    sources.push(Source::Message {
-                        id,
-                        digest: hash(&origin.content),
-                        start,
-                        end,
-                    });
-                }
+    } else if tool.history.is_empty() {
+        sources.push(Source::Message {
+            id: message.id.to_string(),
+            digest: hash(&message.content),
+            start: 0,
+            end: message.content.len(),
+        });
+    } else {
+        for (id, start, end) in tool.history {
+            if let Some(origin) = index::public_message(&mut *db, message.task_id, &id).await? {
+                sources.push(Source::Message {
+                    id,
+                    digest: hash(&origin.content),
+                    start,
+                    end,
+                });
             }
         }
     }
     if sources.is_empty() {
         return Ok(());
     }
-    let topic = if public {
-        store.redact(intent.trim()).await
-    } else if let Source::File(file) = &sources[0] {
-        file.path.clone()
-    } else {
-        return Ok(());
-    };
-    let actor = match &message.sender {
-        polaris_core::ChatSender::Role(id) => id.to_string(),
-        _ => return Ok(()),
-    };
     index::save(
-        store,
+        db,
         message.task_id,
-        &actor,
+        &actor.to_string(),
         &topic,
         &sources,
         Some(message.id.to_string()),
     )
-    .await?;
-    service.acquisition_ready.notify_one();
-    Ok(())
+    .await
 }
 
 /// One live model client owns one current need. All branches and future tasks
@@ -373,8 +394,8 @@ pub(crate) async fn prepare(
             (
                 PathBuf::from(workspace),
                 None,
-                BTreeSet::new(),
-                Vec::new(),
+                Arc::default(),
+                Arc::default(),
                 Vec::new(),
             )
         });
@@ -400,16 +421,14 @@ pub(crate) async fn prepare(
         return Ok(result);
     }
     result.known_source_ids = seen;
-    result.known_source_ids.extend(previous.iter().flat_map(|source| source.source_ids.iter().cloned()));
-    let mut latest_files: BTreeMap<String, FileRead> = BTreeMap::new();
-    for file in files.into_iter().chain(previous.iter().filter_map(|source| source.file_read.clone())) {
-        if file.complete {
-            latest_files.insert(file.path.clone(), file);
+    result.workspace = dir.clone();
+    result.observed = files;
+    for source in previous {
+        if !source.source_ids.is_empty() {
+            Arc::make_mut(&mut result.known_source_ids).extend(source.source_ids.iter().cloned());
         }
-    }
-    for (path, file) in latest_files {
-        if index::current_file_unchanged(&dir, &file).await {
-            result.known_files.insert(path);
+        if let Some(file) = source.file_read.as_ref().filter(|file| file.complete) {
+            Arc::make_mut(&mut result.observed).insert(file.path.clone(), file.clone());
         }
     }
     if need.trim().is_empty() || matches!(lookup, Some(MemoryLookup::Read { .. })) {
@@ -513,7 +532,7 @@ pub(crate) async fn prepare(
             None
         };
     let covered = visible_delivery.as_ref().map(|message| {
-        result.known_source_ids.insert(message.id.to_string());
+        Arc::make_mut(&mut result.known_source_ids).insert(message.id.to_string());
         AnswerCoverage::new(&need, message)
     });
     let mut visited = BTreeSet::new();
@@ -579,7 +598,7 @@ async fn append_nominated(
         {
             continue;
         }
-        if let Some(msg) = index::public_message(&service.store, task, &id.to_string())
+        if let Some(msg) = index::public_message(&service.store.pool, task, &id.to_string())
             .await?
             .filter(|m| m.kind == polaris_core::ChatKind::Tool)
         {
@@ -671,15 +690,15 @@ async fn project_source(
     let mut files = BTreeSet::new();
     let value = match source {
         Source::File(file) => {
-            if known.known_files.contains(&file.path) {
-                return Ok(None);
-            }
             // Directed exchanges can only supply a workspace file the receiver
             // independently named; never their message, intent or sender.
             if !node.public && !need.contains(&file.path) {
                 return Ok(None);
             }
-            if file.bytes > room.bytes as usize || file.bytes.div_ceil(4) > room.chars as usize {
+            if known.already_read(&file.path).await {
+                return Ok(None);
+            }
+            if !file.complete || file.bytes > room.bytes as usize || file.bytes.div_ceil(4) > room.chars as usize {
                 // A locator is historical metadata only. It does not establish
                 // current contents, cover a navigation memory or authorize CAS.
                 serde_json::json!({"previously_read_path":file.path,"observed_sha256":file.digest,"range":[file.offset,file.offset.saturating_add(file.bytes)],
@@ -694,7 +713,7 @@ async fn project_source(
                         && (node.same_original_question
                             || referenced_conversations(need).contains(&node.owner))
                     {
-                        if let Some(original) = index::public_message(store, task, &node.id).await?
+                        if let Some(original) = index::public_message(&store.pool, task, &node.id).await?
                         {
                             let locator = serde_json::json!({"historical_file_receipt":original.id,"source_task":original.task_id,
                                 "observed_at":original.timestamp,"path":file.path,"current_bytes_verified":false,
@@ -716,13 +735,8 @@ async fn project_source(
                 if store.redact(full).await != full {
                     return Ok(None);
                 }
-                let Some(text) = full.get(file.offset..file.offset.saturating_add(file.bytes))
-                else {
-                    return Ok(None);
-                };
-                if file.complete {
-                    files.insert(file.path.clone());
-                }
+                let text = full;
+                files.insert(file.path.clone());
                 file_read = Some(file.clone());
                 serde_json::json!({"workspace_file":file.path,"sha256":file.digest,"offset":file.offset,"complete":file.complete,"content":text})
             }
@@ -736,7 +750,7 @@ async fn project_source(
             if known.known_source_ids.contains(id) {
                 return Ok(None);
             }
-            let Some(m) = index::public_message(store, task, id).await? else {
+            let Some(m) = index::public_message(&store.pool, task, id).await? else {
                 return Ok(None);
             };
             if &hash(&m.content) != digest {
@@ -778,17 +792,6 @@ async fn project_source(
     }))
 }
 
-impl MemoryService {
-    /// Backfill source references and distinct question encodings on demand.
-    pub async fn index_acquisitions(
-        &self,
-        settings: &polaris_core::EmbeddingSettings,
-    ) -> Result<usize> {
-        let count = index::index_history(&self.store).await?;
-        while index::index_next(self, settings).await? {}
-        Ok(count)
-    }
-}
 pub(crate) use index::initialize;
 
 pub(crate) fn accept_files(files: &[FileRead]) {
@@ -816,22 +819,14 @@ pub(crate) async fn maintain(
     service: std::sync::Arc<MemoryService>,
     mut stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
-    let mut backfilled = false;
+    let mut cursor = String::new();
     loop {
         if stop.as_ref().is_some_and(|s| *s.borrow()) {
             break;
         }
         if let Ok(settings) = service.store.load_app_settings().await {
             if settings.memory.enabled && !settings.memory.maintenance_paused {
-                if !backfilled {
-                    match index::index_history(&service.store).await {
-                        Ok(_) => backfilled = true,
-                        Err(error) => {
-                            tracing::warn!(%error,"could not backfill public acquisition references")
-                        }
-                    }
-                }
-                match index::index_next(&service, &settings.memory.embedding).await {
+                match index::index_next(&service, &settings.memory.embedding, &mut cursor).await {
                     Ok(true) => {
                         tokio::task::yield_now().await;
                         continue;
@@ -839,8 +834,6 @@ pub(crate) async fn maintain(
                     Err(error) => tracing::warn!(%error,"could not index acquisition label"),
                     Ok(false) => {}
                 }
-            } else {
-                backfilled = false;
             }
         }
         let changed = async {

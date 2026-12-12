@@ -13,6 +13,21 @@ use crate::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role, TokenU
 use crate::store::{Result, StoreError};
 use crate::Store;
 
+pub(crate) struct ExecutionMessage {
+    pub message: ChatMessage,
+    pub acquisition: Option<crate::acquisition::ToolAcquisition>,
+}
+
+impl ExecutionMessage {
+    pub async fn insert(self, tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<Uuid> {
+        let message = insert_message(tx, self.message).await?;
+        if let Some(tool) = self.acquisition {
+            crate::acquisition::remember_tool(tx, &message, tool).await?;
+        }
+        Ok(message.id)
+    }
+}
+
 pub struct UserMessage<'a> {
     pub task: TaskId,
     pub id: Uuid,
@@ -310,24 +325,19 @@ impl Store {
         content: String,
         reply_to: Option<Uuid>,
     ) -> Result<ChatMessage> {
-        let content = self.redact(&content).await;
-        self.append_chat(ChatMessage {
-            id: Uuid::new_v4(),
-            seq: 0,
-            task_id: task,
-            timestamp: Utc::now(),
-            sender: ChatSender::Role(role),
-            recipients,
-            kind,
-            content,
-            reply_to,
-            quote: None,
-            images: Vec::new(),
-            private: false,
-            artifacts: Vec::new(),
-            deliveries: vec![],
-        })
-        .await
+        let message = self.role_draft(task, role, recipients, kind, content, reply_to).await;
+        self.append_chat(message).await
+    }
+
+    pub(crate) async fn role_draft(
+        &self, task: TaskId, role: AgentId, recipients: Vec<AgentId>,
+        kind: ChatKind, content: String, reply_to: Option<Uuid>,
+    ) -> ChatMessage {
+        ChatMessage {
+            id: Uuid::new_v4(), seq: 0, task_id: task, timestamp: Utc::now(),
+            sender: ChatSender::Role(role), recipients, kind, content: self.redact(&content).await,
+            reply_to, quote: None, images: vec![], private: false, artifacts: vec![], deliveries: vec![],
+        }
     }
 
     /// An explicit role correction uses the same durable addressed-delivery
@@ -451,24 +461,10 @@ impl Store {
     }
 
     pub(crate) async fn descendant_review_output(
-        &self, task: TaskId, subject: AgentId, after: u64,
+        &self, task: TaskId, subject: AgentId, after: u64, branch: &std::collections::HashSet<AgentId>,
     ) -> Result<Vec<String>> {
-        // Resolve the ownership branch once. Independent tasks created by a
-        // sibling are not evidence the current subject is entitled to inspect.
         let task_str = task.to_string();
         let subject_str = subject.to_string();
-        let branch: Vec<String> = sqlx::query_scalar(
-            "WITH RECURSIVE branch(id) AS (
-                 SELECT id FROM agent_nodes WHERE task_id=?1 AND id=?2
-                 UNION SELECT a.id FROM agent_nodes a JOIN branch b ON a.parent_id=b.id
-                 WHERE a.task_id=?1
-             )
-             SELECT id FROM branch",
-        )
-        .bind(&task_str)
-        .bind(&subject_str)
-        .fetch_all(&self.pool)
-        .await?;
         let branch_json = serde_json::to_string(&branch)?;
         let owned: Vec<String> = sqlx::query_scalar(
             "WITH RECURSIVE owned(id) AS (
@@ -1232,7 +1228,7 @@ pub(crate) async fn prepare_guidance(
     task: TaskId,
     role: AgentId,
     request: &mut LlmRequest,
-    seen: Option<&mut std::collections::BTreeSet<String>>,
+    seen: Option<&mut Arc<std::collections::BTreeSet<String>>>,
     staged: &mut std::collections::BTreeMap<String, serde_json::Value>,
 ) -> std::result::Result<(), LlmError> {
     let stream = request.prompt_cache_key.as_ref().map(|key| format!("guidance:{key}"));
@@ -1306,8 +1302,8 @@ pub(crate) async fn prepare_guidance(
     .await
     .map_err(|e| LlmError::Provider(e.to_string()))?;
     let through = guidance_rows.last().map(|entry| entry.2);
-    if let Some(seen) = seen {
-        seen.extend(guidance_rows.iter().map(|entry| entry.3.clone()));
+    if let Some(seen) = seen.filter(|_| !guidance_rows.is_empty()) {
+        Arc::make_mut(seen).extend(guidance_rows.iter().map(|entry| entry.3.clone()));
     }
     let guidance: Vec<_> = guidance_rows
         .into_iter()
@@ -1574,7 +1570,7 @@ pub async fn respond_pending_with_context(
     let result=loop {
         let (messages, optional_bytes, seen)=submit.messages(&timeline,&goal_message,&snapshot,byte_budget);
         let frame=crate::acquisition::Frame {workspace:workspace.clone(),need:message.content.clone(),background_need:background_need.clone(),
-            seen:seen.keys().map(ToString::to_string).collect(),follows_delivery:true,
+            seen:Arc::new(seen.keys().map(ToString::to_string).collect()),follows_delivery:true,
             task_tokens_left:context.task_tokens_left.map(|left|left.saturating_sub(u64::from(spent.total()))),..Default::default()};
         let request=LlmRequest{messages:messages.clone(),..base.clone()};
         let current_bytes=crate::llm::capacity::ObservedContext::base_bytes(&request);
@@ -1940,12 +1936,12 @@ mod tests {
         store.role_message(task, leaf.id, vec![owner.id], ChatKind::Tool, "leaf check receipt".into(), None).await.unwrap();
         store.role_message(task, other.id, vec![root.id], ChatKind::Tool, "unrelated sibling receipt".into(), None).await.unwrap();
         store.send_user_message(task, Uuid::new_v4(), "not a tool receipt".into(), vec![leaf.id], false, None).await.unwrap();
-        let receipts = store.descendant_review_output(task, owner.id, 0).await.unwrap();
+        let receipts = store.descendant_review_output(task, owner.id, 0, &store.review_roles(task, owner.id).await.unwrap()).await.unwrap();
         assert_eq!(receipts.len(), 1);
         assert!(receipts[0].contains("leaf check receipt"));
         assert!(receipts[0].contains(&leaf.id.to_string()));
         assert!(!receipts[0].contains("unrelated sibling receipt"));
-        assert_eq!(store.descendant_review_output(task, root.id, 0).await.unwrap().len(), 2);
+        assert_eq!(store.descendant_review_output(task, root.id, 0, &store.review_roles(task, root.id).await.unwrap()).await.unwrap().len(), 2);
         assert_eq!(store.review_roles(task, owner.id).await.unwrap(),
             [owner.id, leaf.id].into_iter().collect());
     }

@@ -722,8 +722,7 @@ async fn verified_source_supplies_navigation_but_its_independent_cause_and_user_
     let why=service.store.memory_commit(rationale,0,"user","fixture").await.unwrap().after;
     let pref=service.store.memory_commit(rule,0,"user","fixture").await.unwrap().after;
     let mut acquired=crate::acquisition::Acquired::default();
-    acquired.known_files.insert("instruments/gauge.rs".into());
-    acquired.known_source_ids.insert(source.id);
+    Arc::make_mut(&mut acquired.known_source_ids).insert(source.id);
     let (selection,_,_,_)=service.compose_queries(task,AgentRole::Executor,vec![("need","sapphire calibration")],
         RecallInput{ acquired:Some(&acquired),projection:Some(RecallProjection::Packet),..Default::default() }).await.unwrap();
     let ids:HashSet<_>=selection.packet.items.iter().map(|r| &r.memory_id).collect();

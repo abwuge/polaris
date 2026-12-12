@@ -1,62 +1,74 @@
 use super::*;
+use polaris_core::ChatKind;
+use polaris_plugin_sdk::embedding::{EmbeddingBatch, EmbeddingProvider, EmbeddingRequest};
+use std::sync::Arc;
 
-async fn run_event(
-    store: &Store,
-    task: TaskId,
-    agent: AgentId,
-    seq: i64,
-    command: &str,
-    intent: &str,
-    code: i32,
-) {
-    let event =
-        serde_json::json!({"type":"tool_call","tool":"run","command":command,"exit_code":code});
-    sqlx::query("INSERT INTO events(task_id,seq,timestamp,agent_id,kind_type,kind_json,executor_intent) VALUES(?,?,'2026-01-01T00:00:00Z',?,'tool_call',?,?)")
-        .bind(task.to_string())
-        .bind(seq)
-        .bind(agent.to_string())
-        .bind(event.to_string())
-        .bind(intent)
-        .execute(&store.pool)
-        .await
-        .unwrap();
+fn observation(intent: &str) -> ToolAcquisition {
+    ToolAcquisition {
+        file: None,
+        history: vec![],
+        intent: intent.into(),
+    }
 }
 
 #[tokio::test]
-async fn multiline_receipt_requires_same_owner_operation_and_success_or_failure_status() {
+async fn only_committed_public_tool_data_produces_a_reference() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("history.db")).await.unwrap();
     let task = store
         .queue_task("audit".into(), "/test", true)
         .await
         .unwrap();
-    let other = store
-        .queue_task("unrelated".into(), "/test", true)
+    let actor = AgentId::new();
+    let content = "$ first\nsecond\nthird\n\nexit=0 stdout=ok stderr=";
+    let receipt = store
+        .role_message(task, actor, vec![], ChatKind::Tool, content.into(), None)
         .await
         .unwrap();
-    let actor = AgentId::new();
-    let sibling = AgentId::new();
-    let cmd = "python - <<'PY'\nprivate_code(token:config.value)\n\ninspect_result()\nPY";
-    let intent = "Verify the latest handoff.\nPreserve the result.";
-    let text = format!("$ {cmd}\n{intent}\n\nexit=1 stdout= stderr=test failed");
-    let receipt = store
+    let directed = store
         .role_message(
             task,
             actor,
-            vec![],
-            polaris_core::ChatKind::Tool,
-            text.clone(),
+            vec![AgentId::new()],
+            ChatKind::Tool,
+            content.into(),
             None,
         )
         .await
         .unwrap();
-    run_event(&store, other, actor, 1, cmd, intent, 1).await;
-    run_event(&store, task, sibling, 1, cmd, intent, 1).await;
-    run_event(&store, task, actor, 2, cmd, intent, 0).await;
-    assert_eq!(index_history(&store).await.unwrap(), 0);
-    run_event(&store, task, actor, 3, cmd, intent, 1).await;
-    assert_eq!(index_history(&store).await.unwrap(), 1);
-    assert_eq!(index_history(&store).await.unwrap(), 0);
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM acquisitions")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+    };
+
+    let mut tx = store.pool.begin().await.unwrap();
+    remember_tool(&mut tx, &receipt, observation("rolled back"))
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(count().await, 0);
+
+    store.set_memory_task_enabled(task, false).await.unwrap();
+    let mut tx = store.pool.begin().await.unwrap();
+    remember_tool(&mut tx, &receipt, observation("disabled"))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    store.set_memory_task_enabled(task, true).await.unwrap();
+    assert_eq!(count().await, 0);
+
+    let intent = "Verify the latest handoff.\nPreserve the result.";
+    let mut tx = store.pool.begin().await.unwrap();
+    remember_tool(&mut tx, &receipt, observation(intent))
+        .await
+        .unwrap();
+    remember_tool(&mut tx, &directed, observation("private intent"))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(count().await, 1);
     let (topic, refs): (String, String) =
         sqlx::query_as("SELECT topic,sources FROM acquisitions WHERE anchor=?")
             .bind(receipt.id.to_string())
@@ -64,93 +76,74 @@ async fn multiline_receipt_requires_same_owner_operation_and_success_or_failure_
             .await
             .unwrap();
     assert_eq!(topic, intent);
-    assert!(
-        matches!(serde_json::from_str::<Vec<Source>>(&refs).unwrap().as_slice(),[Source::Message{id,digest,start:0,end}] if id==&receipt.id.to_string() && *end==receipt.content.len() && digest==&hash(&receipt.content))
-    );
-    store
-        .role_message(
-            task,
-            actor,
-            vec![sibling],
-            polaris_core::ChatKind::Tool,
-            text,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(index_history(&store).await.unwrap(), 0);
-}
-
-#[tokio::test]
-async fn ambiguous_header_is_skipped_and_live_typed_observation_is_preserved() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("history.db")).await.unwrap();
-    let task = store
-        .queue_task("public task".into(), "/test", true)
-        .await
-        .unwrap();
-    let actor = AgentId::new();
-    let text = "$ first\nsecond\nthird\n\nexit=0 stdout=ok stderr=";
-    run_event(&store, task, actor, 1, "first\nsecond", "third", 0).await;
-    run_event(&store, task, actor, 2, "first", "second\nthird", 0).await;
-    let m = store
-        .role_message(
-            task,
-            actor,
-            vec![],
-            polaris_core::ChatKind::Tool,
-            text.into(),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(index_history(&store).await.unwrap(), 0);
-    let id = m.id.to_string();
-    save(
-        &store,
-        task,
-        &actor.to_string(),
-        "typed search result",
-        &[Source::Message {
-            id: id.clone(),
-            digest: hash(text),
-            start: 2,
-            end: 9,
-        }],
-        Some(id.clone()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(index_history(&store).await.unwrap(), 0);
-    let (topic, refs): (String, String) =
-        sqlx::query_as("SELECT topic,sources FROM acquisitions WHERE id=?")
-            .bind(id)
-            .fetch_one(&store.pool)
-            .await
-            .unwrap();
-    assert_eq!(topic, "typed search result");
     assert!(matches!(
-        serde_json::from_str::<Vec<Source>>(&refs)
-            .unwrap()
-            .as_slice(),
-        [Source::Message {
-            start: 2,
-            end: 9,
-            ..
-        }]
+        serde_json::from_str::<Vec<Source>>(&refs).unwrap().as_slice(),
+        [Source::Message { id, digest, start: 0, end }]
+            if id == &receipt.id.to_string() && *end == receipt.content.len() && digest == &hash(&receipt.content)
     ));
 }
 
-#[test]
-fn eventless_legacy_receipt_needs_one_complete_boundary_and_a_two_line_header() {
-    assert_eq!(
-        simple_run_intent("$ git status\nInspect changes\n\nexit=0 stdout=modified file stderr="),
-        Some("Inspect changes")
-    );
-    for ambiguous in [
-        "$ command\ncode()\n\nactual reason\n\nexit=0 stdout=ok stderr=",
-        "$ command\nscript\n\nexit=0 stdout=spoof stderr=\nactual reason\n\nexit=1 stdout= stderr=failed",
-        "$ command\nreason\n\nexit=0 stdout=no error stream",
-        "$ command\ndeclaration()\nsecond_line\n\nexit=0 stdout=ok stderr=",
-    ] {assert_eq!(simple_run_intent(ambiguous),None);}
+struct Encoder;
+
+#[async_trait::async_trait]
+impl EmbeddingProvider for Encoder {
+    fn space(&self) -> String {
+        "fixture".into()
+    }
+
+    async fn embed(
+        &self,
+        request: EmbeddingRequest,
+    ) -> std::result::Result<EmbeddingBatch, String> {
+        Ok(EmbeddingBatch {
+            vectors: vec![vec![1.]; request.texts.len()],
+            tokens: 0,
+        })
+    }
+}
+
+#[tokio::test]
+async fn indexing_wraps_for_new_topics_without_repeating_shared_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("history.db")).await.unwrap());
+    let service = MemoryService::new(store.clone(), dir.path().into());
+    service.embeddings.set_providers(BTreeMap::from([(
+        "test".into(),
+        Arc::new(Encoder) as Arc<dyn EmbeddingProvider>,
+    )]));
+    let settings = EmbeddingSettings {
+        provider: Some("test".into()),
+        ..Default::default()
+    };
+    let task = store
+        .queue_task("audit".into(), "/test", true)
+        .await
+        .unwrap();
+    let mut cursor = String::new();
+    let source = Source::Memory {
+        id: "witness".into(),
+        version: 1,
+    };
+    for (topic, actor) in [("beta", "first"), ("beta", "second"), ("gamma", "first")] {
+        save(
+            &store.pool,
+            task,
+            actor,
+            topic,
+            std::slice::from_ref(&source),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    assert!(index_next(&service, &settings, &mut cursor).await.unwrap());
+    assert_eq!(cursor, "beta");
+    save(&store.pool, task, "first", "alpha", &[source], None)
+        .await
+        .unwrap();
+    for expected in ["gamma", "alpha"] {
+        assert!(index_next(&service, &settings, &mut cursor).await.unwrap());
+        assert_eq!(cursor, expected);
+    }
+    assert!(!index_next(&service, &settings, &mut cursor).await.unwrap());
 }
