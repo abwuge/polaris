@@ -1461,7 +1461,7 @@ mod memory_protocol_tests {
 
     fn acceptance_input(request: &polaris_runtime::llm::LlmRequest) -> serde_json::Value {
         assert!(request.system.as_deref().unwrap_or_default().contains("independent acceptance review"));
-        request.messages.iter()
+        request.messages.iter().rev()
             .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.content).ok())
             .find(|value| value.get("check_results").is_some())
             .expect("independent review must receive actual acceptance evidence")
@@ -1596,8 +1596,9 @@ mod memory_protocol_tests {
                     }
                     2 => {
                         let review = acceptance_input(&request);
-                        assert_eq!(review["check_results"][0]["exit_code"], 0);
-                        assert!(review["check_results"][0]["command"].as_str().unwrap().contains("handoff-marker"));
+                        assert_eq!(review["check_results"], serde_json::json!([]));
+                        assert!(review["checks_without_current_receipt"][0].as_str().unwrap().contains("handoff-marker"));
+                        assert!(review["new_tool_output_excerpts"].to_string().contains("handoff-marker"));
                         r#"{"passed":true,"criteria":["marker written once"],"reason":"verified"}"#
                     },
                     n => panic!("unexpected model request {n}: {:?}", request.messages.iter().map(|message| message.content.chars().take(120).collect::<String>()).collect::<Vec<_>>()),
@@ -1919,9 +1920,11 @@ mod memory_protocol_tests {
                 let text = match call {
                     0 if cfg!(windows) => r#"{"step":"run","command":"echo x>>out.txt","intent":"one-time append"}"#,
                     0 => r#"{"step":"run","command":"printf x >> out.txt","intent":"one-time append"}"#,
-                    1 | 3 => return std::future::pending().await,
+                    1 | 4 => return std::future::pending().await,
                     2 => r#"{"step":"done","summary":"stopped task delivered"}"#,
-                    4 => r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#,
+                    3 if cfg!(windows) => r#"{"run_check":{"command":"findstr /x x out.txt >nul && (echo c)>check-marker.txt","intent":"verify contents"}}"#,
+                    3 => r#"{"run_check":{"command":"test \"$(cat out.txt)\" = x && printf c > check-marker.txt","intent":"verify contents"}}"#,
+                    5 => r#"{"passed":true,"criteria":["file written"],"reason":"Reviewed the earlier check and removal of its marker"}"#,
                     n => panic!("unexpected model request {n}"),
                 };
                 Ok(LlmResponse { tool_calls: vec![], replay: None, text: text.into(), usage: Default::default() })
@@ -2005,7 +2008,7 @@ mod memory_protocol_tests {
             assert_eq!(original.deliveries[0].status, polaris_core::DeliveryStatus::Interrupted);
             assert!(!store.tasks_with_pending_chat().await.unwrap().contains(&task_id));
             if stop == 6 {
-                // The first acceptance reached the reviewer. The next round must run the check again.
+                // A workspace change invalidates the prior receipt. Resume must not recreate this file.
                 std::fs::remove_file(workspace.join("check-marker.txt")).unwrap();
             }
             let command = Command::ResumeTask { request_id: Uuid::new_v4(), task_id };
@@ -2018,6 +2021,8 @@ mod memory_protocol_tests {
                 let messages = store.chat_messages(task_id).await.unwrap();
                 let original = messages.iter().find(|message| message.id == message_id).unwrap();
                 assert_eq!(original.deliveries[0].status, polaris_core::DeliveryStatus::Processing);
+                let before = timeout(deadline, observed.recv()).await.unwrap().unwrap();
+                assert_eq!(acceptance_input(&before)["checks_without_current_receipt"], serde_json::json!([acceptance_check]));
                 timeout(deadline, observed.recv()).await.unwrap().unwrap()
             } else {
                 // The proposal is already durable. Resume acceptance directly;
@@ -2025,8 +2030,13 @@ mod memory_protocol_tests {
                 first_resumed
             };
             let review = acceptance_input(&qa);
-            assert_eq!(review["check_results"][0]["exit_code"], 0);
-            assert_eq!(review["check_results"][0]["command"], acceptance_check);
+            if stop == 3 {
+                assert_eq!(review["check_results"][0]["exit_code"], 0);
+                assert_eq!(review["check_results"][0]["command"], acceptance_check);
+            } else {
+                assert_eq!(review["check_results"], serde_json::json!([]));
+                assert_eq!(review["checks_without_current_receipt"], serde_json::json!([acceptance_check]));
+            }
         }
 
         timeout(deadline, state.pool.maintenance.idle()).await.unwrap();
@@ -2034,12 +2044,12 @@ mod memory_protocol_tests {
         assert_eq!(store.list_tasks().await.unwrap().len(), 1);
         assert_eq!(store.get_task(task_id).await.unwrap().1, workspace.to_str().unwrap());
         assert_eq!(std::fs::read_to_string(workspace.join("out.txt")).unwrap().trim(), "x");
-        assert_eq!(std::fs::read_to_string(workspace.join("check-marker.txt")).unwrap().trim(), "c");
+        assert!(!workspace.join("check-marker.txt").exists());
         let messages = store.chat_messages(task_id).await.unwrap();
         assert_eq!(messages.iter().filter(|message| message.id == message_id).count(), 1);
         assert_eq!(messages.iter().find(|message| message.id == message_id).unwrap().deliveries[0].status,
             polaris_core::DeliveryStatus::Delivered);
-        assert_eq!(model.calls.load(Ordering::SeqCst), 5);
+        assert_eq!(model.calls.load(Ordering::SeqCst), 6);
         drop(tx);
         handle.await.unwrap();
     }
@@ -2099,6 +2109,12 @@ mod memory_protocol_tests {
                         r#"{"step":"run","command":"echo x>>out.txt","intent":"one-time append"}"#
                     } else {
                         r#"{"step":"run","command":"printf x >> out.txt","intent":"one-time append"}"#
+                    }
+                } else if call == 1 && self.finish_review.is_none() {
+                    if cfg!(windows) {
+                        r#"{"step":"run","required":true,"command":"findstr /x x out.txt >nul && (echo c)>>check-marker.txt","intent":"verify contents"}"#
+                    } else {
+                        r#"{"step":"run","required":true,"command":"test \"$(cat out.txt)\" = x && printf c >> check-marker.txt","intent":"verify contents"}"#
                     }
                 } else {
                     r#"{"step":"done","summary":"recovery fixture delivered"}"#
@@ -2372,7 +2388,7 @@ mod memory_protocol_tests {
                 .await
                 .unwrap();
                 timeout(DEADLINE, async {
-                    for _ in 0..2 {
+                    for _ in 0..3 {
                         let request = observed.recv().await.unwrap();
                         assert!(!request
                             .system
@@ -2527,8 +2543,10 @@ mod memory_protocol_tests {
                         kind: polaris_runtime::llm::TransientKind::Http(429),
                         retry_after: Some(Duration::from_millis(1)),
                     }),
-                    14 => r#"{"step":"done","summary":"retry delivered"}"#,
-                    15 => r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#,
+                    14 if cfg!(windows) => r#"{"step":"run","required":true,"command":"fc /b out.txt \"expected file.txt\" >nul","intent":"check existing output"}"#,
+                    14 => r#"{"step":"run","required":true,"command":"cmp -s out.txt 'expected file.txt'","intent":"check existing output"}"#,
+                    15 => r#"{"step":"done","summary":"retry delivered"}"#,
+                    16 => r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#,
                     n => panic!("unexpected model request {n}"),
                 };
                 Ok(LlmResponse { tool_calls: vec![], replay: None, text: text.into(), usage: Default::default() })
@@ -2610,12 +2628,12 @@ mod memory_protocol_tests {
         assert_eq!(edit_dispatches.load(Ordering::Relaxed), 1);
         {
             let requests = model.0.lock().unwrap();
-            assert_eq!(requests.len(), 15);
+            assert_eq!(requests.len(), 16);
             for retried in &requests[3..13] {
                 assert_eq!(retried.response_input(), requests[2].response_input());
             }
             assert_recovery_request(&requests[13], "Retry", "Write the file and finish", "first file edit");
-            let review = acceptance_input(&requests[14]);
+            let review = acceptance_input(&requests[15]);
             assert_eq!(review["check_results"][0]["exit_code"], 0);
             assert_eq!(review["check_results"][0]["command"], check);
         }

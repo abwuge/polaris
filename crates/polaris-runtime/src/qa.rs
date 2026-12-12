@@ -1,6 +1,6 @@
-//! Optional independent semantic reviewer. It never runs check commands.
+//! Independent review. Only a fresh, explicit decision can request a workspace check.
 
-use crate::verification::{CheckResult, VerificationOutcome, deterministic_outcome};
+use crate::verification::{CheckResult, FailedCheck, VerificationOutcome};
 use crate::llm::{LlmClient, LlmError, Message, ModelId, Role, TokenUsage};
 use crate::roles::{message_request, parse_response, RoleError, RoleResult};
 use polaris_core::{AgentId, Verification, EventSeq, TaskId};
@@ -24,6 +24,20 @@ pub(crate) struct ReviewContext<'a> {
     pub task_tokens_left: Option<u64>,
     pub information_need: &'a str,
     pub accepted: Option<&'a polaris_core::ChatMessage>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewCheck {
+    pub command: String,
+    pub intent: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ReviewStep {
+    Verdict(VerificationOutcome),
+    Check(ReviewCheck),
 }
 
 pub struct QualityGate {
@@ -73,8 +87,12 @@ impl QualityGate {
         evidence: AcceptanceEvidence<'_>,
         check_results: &[CheckResult],
     ) -> RoleResult<VerificationOutcome> {
-        self.evaluate_at(task_id, evidence, check_results, None)
-            .await
+        let (decision, usage) = self.evaluate_at(task_id, evidence, check_results, None).await?;
+        match decision {
+            ReviewStep::Verdict(outcome) => Ok((outcome, usage)),
+            ReviewStep::Check(_) => Err(RoleError { message: "No workspace for independent check".into(),
+                usage, budget_blocked: false }),
+        }
     }
 
     pub(crate) async fn evaluate_at(
@@ -83,18 +101,13 @@ impl QualityGate {
         evidence: AcceptanceEvidence<'_>,
         check_results: &[CheckResult],
         execution: Option<ReviewContext<'_>>,
-    ) -> RoleResult<VerificationOutcome> {
+    ) -> RoleResult<ReviewStep> {
         let dod = evidence.dod;
-        let deterministic = deterministic_outcome(dod, check_results);
-        if !deterministic.missing_checks.is_empty() {
-            return Err(RoleError::new(
-                "semantic review requires current deterministic checks",
-            ));
-        }
-        if !deterministic.passed {
-            return Ok((deterministic, TokenUsage::default()));
-        }
-        // Only semantic model requests share the review timeline.
+        // Report facts even on a failed or missing check. Only the reviewer
+        // can judge their relevance and whether other evidence resolves them.
+        let missing_checks: Vec<_> = dod.checks.iter().filter(|command|
+            !check_results.iter().any(|result| &result.command == *command)
+        ).cloned().collect();
         let _guard = self.serial.lock().await;
         let subject = evidence.subject.map_or_else(|| "none".into(), |id| id.to_string());
         let stream = format!("review:{subject}");
@@ -118,7 +131,7 @@ impl QualityGate {
         );
         if let Some((signature, verdict)) = &history.last_verdict {
             if signature == &evidence_signature {
-                return Ok((verdict.clone(), TokenUsage::default()));
+                return Ok((ReviewStep::Verdict(verdict.clone()), TokenUsage::default()));
             }
         }
         let mut recovered=if let Some((signature,id))=&history.last_turn {
@@ -157,7 +170,9 @@ impl QualityGate {
             .map(|(_, value)| value["excerpt"].as_str().map_or(0, |s|s.len() as u64)).sum::<u64>() > initial_receipt_room;
         let mut opened = HashSet::new();
         let mut requested: Option<Vec<String>> = None;
+        let mut unconfirmed = false;
         let parsed = loop {
+            let from_history = recovered.is_some();
             let response=if let Some(response)=recovered.take() { response } else {
             let submission = if let Some(ids) = &requested {
                 Message { role: Role::User, images: vec![],
@@ -167,7 +182,8 @@ impl QualityGate {
                         "review": "Continue the same acceptance review using these requested original receipts."
                     }).to_string() }
             } else {
-                history.submission(&evidence, &checks, &outputs, accepted, by_reference)
+                history.submission(&evidence, &checks, &missing_checks, &outputs, accepted,
+                    SubmissionOptions { by_reference, workspace: execution.is_some(), unconfirmed })
             };
             let request=message_request(model,include_str!("../../../prompts/qa.md"),Some(cache_key.clone()),vec![submission]);
             let turn_id=uuid::Uuid::new_v4();
@@ -223,6 +239,23 @@ impl QualityGate {
             spent.add(usage);
             match decision {
                 ReviewDecision::Verdict(verdict)=>break verdict,
+                ReviewDecision::Check { run_check } => {
+                    // A stored model response is not authorization for a second
+                    // dispatch. Consume the decision before releasing the lock.
+                    history.last_turn = None;
+                    history.last_verdict = None;
+                    self.store.put_context_state(task_id, self.quality, &stream, &history).await
+                        .map_err(|error| RoleError::new(error.to_string()))?;
+                    if from_history {
+                        unconfirmed = true;
+                        continue;
+                    }
+                    if run_check.command.trim().is_empty() || run_check.intent.trim().is_empty() {
+                        return Err(RoleError { message: "Review check needs a command and purpose".into(),
+                            usage: spent, budget_blocked: false });
+                    }
+                    return Ok((ReviewStep::Check(run_check), spent));
+                }
                 ReviewDecision::Open {open_evidence}=>{
                     let mut next=Vec::new();
                     for id in open_evidence {
@@ -241,21 +274,31 @@ impl QualityGate {
         let outcome = VerificationOutcome {
             passed: parsed.passed,
             independent_reviewed: true,
-            missing_checks: Vec::new(),
+            missing_checks,
             reason: parsed.reason,
             criteria: if dod.criteria.is_empty() {
                 parsed.criteria
             } else {
                 dod.criteria.clone()
             },
-            failed_checks: Vec::new(),
+            failed_checks: check_results.iter().filter(|check| check.exit_code != 0)
+                .map(|check| FailedCheck {
+                    command: check.command.clone(), exit_code: check.exit_code,
+                    tail: format!("{}\n{}", check.stdout, check.stderr),
+                }).collect(),
             check_results: check_results.to_vec(),
         };
         history.last_verdict = Some((evidence_signature, outcome.clone()));
         self.store.put_context_state(task_id,self.quality,&stream,&history).await
             .map_err(|error|RoleError::new(error.to_string()))?;
-        Ok((outcome, usage))
+        Ok((ReviewStep::Verdict(outcome), usage))
     }
+}
+
+struct SubmissionOptions {
+    by_reference: bool,
+    workspace: bool,
+    unconfirmed: bool,
 }
 
 impl ReviewHistory {
@@ -263,10 +306,12 @@ impl ReviewHistory {
         &self,
         evidence: &AcceptanceEvidence<'_>,
         checks: &[(String, serde_json::Value)],
+        missing_checks: &[String],
         outputs: &[(String, serde_json::Value)],
         accepted: Option<&polaris_core::ChatMessage>,
-        by_reference: bool,
+        options: SubmissionOptions,
     ) -> Message {
+        let by_reference = options.by_reference;
         let new_subject = self.task.is_none() || self.accepted_boundary != accepted.map(|message|message.id);
         let last_event = self.last_event;
         let new_events: Vec<_> = evidence
@@ -324,6 +369,7 @@ impl ReviewHistory {
         };
         let mut update = serde_json::json!({
             "review_subject": evidence.subject,
+            "workspace_check_available": options.workspace,
             "new_review_subject": new_subject,
             "dod": evidence.dod,
             "executor_summary": evidence.proposal,
@@ -331,8 +377,12 @@ impl ReviewHistory {
             "new_execution_events": new_events,
             "current_event_seqs": evidence.events.iter().map(|event| event.seq).collect::<Vec<_>>(),
             "new_tool_output_excerpts": outputs[overlap..].iter().map(encode_output).collect::<Vec<_>>(),
+            "checks_without_current_receipt": missing_checks,
             "check_results": checks.iter().map(encode_check).collect::<Vec<_>>(),
         });
+        if options.unconfirmed {
+            update["interrupted_review"] = "A prior check decision has no confirmed result. Reassess the actual state before choosing your next action.".into();
+        }
         if by_reference {
             update["available_evidence"] = "Some authorized tool receipts are represented by their ID and operation. If a missing body is necessary for acceptance, return {\"open_evidence\":[\"evidence_id\"]} before deciding. Operation labels never prove an omitted result. Other original criteria and check results still apply.".into();
         }
@@ -353,8 +403,9 @@ impl ReviewHistory {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum ReviewDecision {
+    Check { run_check: ReviewCheck },
     Open { open_evidence: Vec<String> },
     Verdict(ParsedOutcome),
 }
@@ -386,11 +437,13 @@ mod tests {
     impl LlmClient for Review {
         async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
             let input: serde_json::Value =
-                serde_json::from_str(&request.messages[0].content).unwrap();
-            assert_eq!(input["check_results"][0]["exit_code"], 0);
+                serde_json::from_str(&request.messages.last().unwrap().content).unwrap();
+            let current = input["check_results"][0]["exit_code"].as_i64();
+            let absent = input["checks_without_current_receipt"].as_array().unwrap();
+            assert_eq!(absent.is_empty(), current.is_some());
             Ok(LlmResponse { tool_calls: vec![], replay: None,
-                text: r#"{"passed":true,"criteria":["Existing tests pass"],"reason":"Verified"}"#
-                    .into(),
+                text: serde_json::json!({"passed":current == Some(0),
+                    "criteria":["Existing tests pass"],"reason":"Checked the evidence"}).to_string(),
                 usage: TokenUsage::default(),
             })
         }
@@ -583,13 +636,17 @@ mod tests {
             proposal: "The tests pass", workspace_changes: Some("modified: src/test.ts"),
             tool_output: &[], events: &[],
         };
-        assert!(gate.evaluate(task, evidence(), &[]).await.is_err());
+        let (missing, _) = gate.evaluate(task, evidence(), &[]).await.unwrap();
+        assert!(missing.independent_reviewed && !missing.passed);
+        assert_eq!(missing.missing_checks, ["test"]);
+        assert!(missing.check_results.is_empty());
         for exit_code in [1, 0] {
             let check = CheckResult {
                 command: "test".into(), exit_code, stdout: "".into(),
                 stderr: "".into(), truncated: false,
             };
             let (outcome, _) = gate.evaluate(task, evidence(), &[check]).await.unwrap();
+            assert!(outcome.independent_reviewed);
             assert_eq!(outcome.passed, exit_code == 0);
             assert_eq!(outcome.check_results[0].exit_code, exit_code);
             if outcome.passed { assert_eq!(outcome.criteria, ["Existing tests pass"]); }

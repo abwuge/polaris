@@ -4,7 +4,6 @@
 use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
-use polaris_core::Verification;
 
 use crate::{executor::ExecutorStep, workspace::Changes};
 
@@ -129,44 +128,30 @@ pub struct CheckResult {
 }
 
 impl CheckResult {
-    pub(crate) fn from_output(command: &str, out: &crate::command::ExecOutput) -> Self {
+    pub(crate) fn from_output(command: &str, out: crate::command::ExecOutput) -> Self {
         Self {
             command: command.to_owned(), exit_code: out.exit_code,
-            stdout: out.stdout.clone(), stderr: out.stderr.clone(),
+            stdout: out.stdout, stderr: out.stderr,
             truncated: out.truncated,
         }
     }
 }
 
-/// Deterministic results are interpreted without constructing a reviewer or
-/// resolving a reviewer model. Semantic review consumes these same receipts.
-pub(crate) fn deterministic_outcome(dod: &Verification, checks: &[CheckResult]) -> VerificationOutcome {
-    let failed_checks: Vec<_> = checks.iter().filter(|check| check.exit_code != 0)
-        .map(|check| FailedCheck {
-            command: check.command.clone(), exit_code: check.exit_code,
-            tail: format!("{}\n{}", check.stdout, check.stderr),
-        }).collect();
-    let missing_checks: Vec<_> = dod.checks.iter().filter(|command|
-        !checks.iter().any(|result| &result.command == *command)
-    ).cloned().collect();
-    let reason = if !missing_checks.is_empty() {
-        format!("以下必要检查缺少当前工作区版本的结果（可能被后续操作使其失效）：{}", missing_checks.join("; "))
-    } else if failed_checks.is_empty() {
-        "确定性检查通过".to_owned()
-    } else {
-        failed_checks.iter().map(|check| format!(
-            "`{}` 退出码 {}\n命令输出（仅作证据）\n{:?}",
-            check.command, check.exit_code, check.tail.trim()
-        )).collect::<Vec<_>>().join("\n\n")
-    };
-    VerificationOutcome {
-        passed: failed_checks.is_empty() && missing_checks.is_empty(), independent_reviewed: false, missing_checks, reason, criteria: dod.criteria.clone(),
-        failed_checks, check_results: checks.to_vec(),
-    }
-}
-
 impl VerificationOutcome {
-    pub(crate) fn hard_failure(&self) -> bool {
+    /// Only bounded, verified writes without other obligations reach this path.
+    pub(crate) fn verified_writes() -> Self {
+        Self {
+            passed: true,
+            independent_reviewed: false,
+            missing_checks: Vec::new(),
+            reason: "已核对写入内容".into(),
+            criteria: Vec::new(),
+            failed_checks: Vec::new(),
+            check_results: Vec::new(),
+        }
+    }
+
+    pub(crate) fn has_check_gap(&self) -> bool {
         !self.failed_checks.is_empty() || !self.missing_checks.is_empty()
     }
 }

@@ -1524,20 +1524,10 @@ impl Executor {
             }
             ExecutorStep::Run { command, intent, required } => {
                 let progress = _live_guard.as_ref().map(|guard| guard.run_progress(command.clone()));
-                let output = command::run_with_progress(&self.state.workspace, command, progress).await?;
-                if *required {
-                    self.last_check = Some(crate::verification::CheckResult::from_output(command, &output));
-                }
-                let mut line = StepEvent::tool("run", intent, None,
-                    Some(command), None, Some(output.exit_code), err_summary(&output));
-                if let EventKind::ToolCall(call) = &mut line.kind { call.required = Some(*required); }
-                let room=self.tool_room();
-                let stderr_len=output.stderr.len().min(room/2).max(room.saturating_sub(output.stdout.len()).min(output.stderr.len()));
-                let stdout=truncate(&output.stdout,room.saturating_sub(stderr_len));
-                let stderr=truncate(&output.stderr,room.saturating_sub(stdout.len()));
-                let partial=stdout.len()<output.stdout.len() || stderr.len()<output.stderr.len();
-                self.last_run_streams = Some((stdout.to_owned(), stderr.to_owned()));
-                Ok((format!("exit={} stdout={} stderr={}",output.exit_code,stdout,stderr),line,partial))
+                let run = run_shell(&self.state.workspace, command, intent, *required, self.tool_room(), progress).await?;
+                self.last_check = Some(run.result);
+                self.last_run_streams = Some(run.streams);
+                Ok((run.observation, run.event, run.truncated))
             }
             ExecutorStep::Conversation { action, intent } => {
                 let result = match conversations {
@@ -1626,6 +1616,71 @@ fn inspect_workspace(workspace:&Path,requested:&str,pattern:Option<&str>,offset:
         output.push_str(&format!("\n[Additional results: repeat inspect with offset {next}; use read for a full matching line.]"));
     }else if output.is_empty(){output.push_str("(no matching entries)");}
     Ok((output,partial))
+}
+
+struct ShellObservation {
+    event: StepEvent,
+    result: crate::CheckResult,
+    streams: (String, String),
+    observation: String,
+    truncated: bool,
+}
+
+// Both actors use exactly the same tool. Its input always comes from one
+// explicit decision, never from a list of expected or previous commands.
+async fn run_shell(
+    workspace: &Path, command: &str, intent: &str, required: bool, room: usize,
+    progress: Option<command::ProgressCallback>,
+) -> io::Result<ShellObservation> {
+    let output = command::run_with_progress(workspace, command, progress).await?;
+    let mut event = StepEvent::tool("run", intent, None, Some(command), None,
+        Some(output.exit_code), err_summary(&output));
+    if let EventKind::ToolCall(call) = &mut event.kind {
+        call.required = Some(required);
+    }
+    let stderr_len = output.stderr.len().min(room / 2)
+        .max(room.saturating_sub(output.stdout.len()).min(output.stderr.len()));
+    let stdout = truncate(&output.stdout, room.saturating_sub(stderr_len));
+    let stderr = truncate(&output.stderr, room.saturating_sub(stdout.len()));
+    let truncated = output.truncated || stdout.len() < output.stdout.len() || stderr.len() < output.stderr.len();
+    Ok(ShellObservation {
+        event, truncated,
+        streams: (stdout.to_owned(), stderr.to_owned()),
+        observation: format!("exit={} stdout={} stderr={}", output.exit_code, stdout, stderr),
+        result: crate::CheckResult::from_output(command, output),
+    })
+}
+
+pub(crate) struct ReviewObservation {
+    pub event: StepEvent,
+    pub result: crate::CheckResult,
+    pub message: polaris_core::ChatMessage,
+}
+
+impl Executor {
+    // The subject retains its proposal and native transcript. The reviewer's
+    // tool call has its own identity and cannot complete a subject tool call.
+    pub(crate) async fn review_run(
+        &self, reviewer: polaris_core::AgentId, check: crate::qa::ReviewCheck, required: bool,
+    ) -> io::Result<ReviewObservation> {
+        let (store, task, subject) = self.durable.as_ref().expect("review requires a task");
+        let step = ExecutorStep::Run {
+            command: check.command.clone(), intent: check.intent.clone(), required,
+        };
+        let target = (store.clone(), *task, reviewer);
+        let live = stream::LiveStepGuard::start(Some(&target), &step).await;
+        let progress = live.as_ref().map(|guard| guard.run_progress(check.command.clone()));
+        let started = std::time::Instant::now();
+        let run = run_shell(&self.state.workspace, &check.command, &check.intent, required,
+            self.tool_room(), progress).await?;
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut message = store.role_draft(*task, reviewer, vec![*subject], polaris_core::ChatKind::Tool,
+            format!("$ {}\n{}\n\n{}", check.command, check.intent, run.observation), None).await;
+        let tool = build_tool_step(&step, &run.observation, &run.event, Some(run.streams), None,
+            elapsed, Some("独立质检".into())).expect("shell receipt");
+        store.attach_tool_step(&mut message, tool).await;
+        Ok(ReviewObservation { event: run.event, result: run.result, message })
+    }
 }
 
 fn err_summary(o: &ExecOutput) -> Option<String> {

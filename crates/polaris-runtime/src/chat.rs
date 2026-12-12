@@ -446,14 +446,19 @@ impl Store {
         after: u64,
     ) -> Result<Vec<String>> {
         let outputs = sqlx::query_scalar(
-            "SELECT json_extract(body, '$.content')
-             FROM chat_messages
-             WHERE task_id=? AND seq>? AND kind='tool' AND sender_role=?
-             ORDER BY seq ASC",
+            "SELECT CASE WHEN m.sender_role=?2 THEN json_extract(m.body, '$.content')
+                     ELSE json_object('source_message_id',m.id,'agent_id',m.sender_role,
+                          'seq',m.seq,'observation',json_extract(m.body,'$.content')) END
+             FROM chat_messages m
+             WHERE m.task_id=?1 AND m.seq>?3 AND m.kind='tool' AND m.private=0
+               AND (m.sender_role=?2 OR (
+                    m.sender_role IN (SELECT id FROM agent_nodes WHERE task_id=?1 AND role='quality_gate')
+                    AND json_extract(m.body,'$.recipients')=json_array(?2)))
+             ORDER BY m.seq ASC",
         )
         .bind(task.0.to_string())
-        .bind(after as i64)
         .bind(role.0.to_string())
+        .bind(after as i64)
         .fetch_all(&self.pool)
         .await?;
         Ok(outputs)

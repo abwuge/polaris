@@ -26,6 +26,9 @@ fn edit(file: &str, text: &str) -> Value {
 fn done() -> Value {
     json!({"step":"done","summary":"assigned changes made and checked"})
 }
+fn verify(command: &str) -> Value {
+    json!({"step":"run","required":true,"command":command,"intent":"verify the assigned result"})
+}
 fn check_result_content(workspace: &std::path::Path) -> &'static str {
     std::fs::write(workspace.join("expected-result.txt"), "done").unwrap();
     if cfg!(windows) {
@@ -151,7 +154,7 @@ async fn assistant_followup_extends_the_previous_request() {
 async fn retry_after_failed_acceptance_extends_the_live_request() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![done(), done(), edit("required.txt", "done"), done()]);
+    let root = Script::new(vec![done(), done(), edit("required.txt", "done"), verify(&check_file("required.txt")), done()]);
     let (runner, store) = setup(&work, &db, root.clone(), Script::new(vec![]),
         Script::new(vec![]), Arc::new(Quality)).await;
     let task = prepare_checked_fixture(&runner, &store, "Create required.txt".into(),
@@ -268,10 +271,18 @@ impl LlmClient for Quality {
             .unwrap_or_default()
             .contains("acceptance review")
         {
-            assert!(request.messages[0].content.contains("check_results"));
-            Ok(response(
-                json!({"passed":true,"reason":"real checks and diff verified"}),
-            ))
+            let evidence: Value = serde_json::from_str(&request.messages.last().unwrap().content).unwrap();
+            let checks = evidence["check_results"].as_array().unwrap();
+            let missing = evidence["checks_without_current_receipt"].as_array().unwrap();
+            let failed = checks.iter().find_map(|c| c["exit_code"].as_i64().filter(|code| *code != 0));
+            let verdict = if let Some(code) = failed {
+                json!({"passed":false,"reason":format!("检查退出码 {code}，请修复并核实结果")})
+            } else if !missing.is_empty() && evidence["workspace_evidence"].is_null() {
+                json!({"passed":false,"reason":"缺少可核实的结果，请提供证据"})
+            } else {
+                json!({"passed":true,"reason":"Verified the observed result against the assignment"})
+            };
+            Ok(response(verdict))
         } else {
             Ok(response(
                 json!({"deviation":"none","confidence":0.9,"rationale":"no deviation","evidence":[]}),
@@ -658,7 +669,7 @@ async fn simple_task_is_done_by_assistant_without_creating_workers() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     let check_result = check_result_content(work.path());
-    let root = Script::new(vec![edit("result.txt", "done"), done()]);
+    let root = Script::new(vec![edit("result.txt", "done"), verify(check_result), done()]);
     let unused = Script::new(vec![]);
     let (runner, store) = setup(
         &work,
@@ -676,7 +687,7 @@ async fn simple_task_is_done_by_assistant_without_creating_workers() {
         .await
         .unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
-    assert_eq!(report.usage.tokens_used, 30);
+    assert_eq!(report.usage.tokens_used, 40);
     assert!(unused.calls.lock().unwrap().is_empty());
     let nodes = store.agents(report.task_id).await.unwrap();
     assert_eq!(
@@ -736,7 +747,7 @@ async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
         "cmp -s left.txt right.txt"
     };
     batch["integration_checks"] = json!([integration_check]);
-    let root = Script::new(vec![batch, done()]);
+    let root = Script::new(vec![batch, verify(integration_check), done()]);
     let workers = Arc::new(ParallelWorkers {
         barrier: Barrier::new(2),
         calls: Mutex::new(vec![]),
@@ -797,8 +808,8 @@ async fn missing_sibling_fix_blocks_parent_acceptance() {
     let (runner, store) = setup(
         &work,
         &db,
-        Script::new(vec![batch, done(), done()]),
-        Script::new(vec![edit("left.txt", "done"), done()]),
+        Script::new(vec![batch, verify(&integration_check), done(), done()]),
+        Script::new(vec![edit("left.txt", "done"), verify(&check_file("left.txt")), done()]),
         Script::new(vec![]),
         Arc::new(Quality),
     )
@@ -835,7 +846,7 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
             "implement subsystem",
             &check_file("result.txt"),
         )]),
-        done(),
+        verify(check_result), done(),
     ]);
     let technical = Script::new(vec![
         delegate(vec![subtask(
@@ -844,13 +855,13 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
             "write done",
             check_result,
         )]),
-        done(),
+        verify(&check_file("result.txt")), done(),
     ]);
     let (runner, store) = setup(
         &work,
         &db,
         root,
-        Script::new(vec![edit("result.txt", "done"), done()]),
+        Script::new(vec![edit("result.txt", "done"), verify(check_result), done()]),
         technical,
         Arc::new(Quality),
     )
@@ -882,15 +893,15 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
     );
 }
 #[tokio::test]
-async fn failed_hard_check_sends_evidence_directly_to_executor() {
+async fn failed_check_reaches_reviewer_and_executor_can_repair_it() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     let check_result = check_result_content(work.path());
     let root = Script::new(vec![
         edit("result.txt", "wrong"),
-        done(),
+        verify(check_result), done(),
         edit("result.txt", "done"),
-        done(),
+        verify(check_result), done(),
     ]);
     let (runner, store) = setup(
         &work,
@@ -1009,7 +1020,7 @@ async fn rephrased_delivery_does_not_rerun_an_unchanged_failed_check() {
         &check_file("source.txt"),
     )]), done()]);
     let worker = Script::new(vec![
-        edit("test.txt", "fixture"),
+        edit("test.txt", "fixture"), verify(&check_file("source.txt")),
         done(),
         json!({"step":"done","summary":"Same fixture, now described differently"}),
     ]);
@@ -1025,7 +1036,7 @@ async fn rephrased_delivery_does_not_rerun_an_unchanged_failed_check() {
         .unwrap();
     let decisions = store.list_decisions(report.task_id).await.unwrap();
     assert_eq!(decisions.len(), 1);
-    assert_eq!(worker.calls.lock().unwrap().len(), 3);
+    assert_eq!(worker.calls.lock().unwrap().len(), 4);
     let calls = root.calls.lock().unwrap();
     assert!(calls[1].messages.iter().any(|message| {
         message.content.contains("子任务未交付") && message.content.contains("退出码")
@@ -1169,7 +1180,7 @@ async fn assistant_replies_and_hands_off_guidance_while_a_child_is_blocked() {
     assert!(reply_context["children"][0]["latest_rejection"]
         .as_str()
         .unwrap()
-        .contains("退出码 1"));
+        .contains("缺少可核实的结果"));
     assert!(calls[2]
         .messages
         .iter()
@@ -1364,7 +1375,7 @@ async fn autonomous_memory_retains_real_checks_and_runs_after_task() {
     let (runner, store) = setup(
         &work,
         &db,
-        Script::new(vec![edit("result.txt", "done"), done()]),
+        Script::new(vec![edit("result.txt", "done"), verify(&check_file("result.txt")), done()]),
         Script::new(vec![]),
         Script::new(vec![]),
         Arc::new(Quality),
@@ -1379,8 +1390,11 @@ async fn autonomous_memory_retains_real_checks_and_runs_after_task() {
         .await
         .unwrap();
     let evidence = store.memory_task_evidence(result.task_id).await.unwrap();
-    assert!(evidence.iter().any(|e| e.kind == "tool_observation"));
-    assert!(evidence.iter().any(|e| e.kind == "acceptance_result"));
+    let observations: Vec<_> = evidence.iter().filter(|e| e.content.contains(&check_file("result.txt"))).collect();
+    assert_eq!(observations.len(), 1, "one command, one source for memory");
+    assert_eq!(observations[0].kind, "tool_observation");
+    assert!(observations[0].content.contains("exit=0"));
+    assert!(result.verification.unwrap().independent_reviewed);
     let snapshot = memory.snapshot(None, None).await.unwrap();
     assert_eq!(snapshot.jobs.len(), 1);
 }
@@ -1575,7 +1589,7 @@ async fn recording_nonblocking_todo_keeps_running_and_does_not_waive_checks() {
         "description": "Handle after delivery", "message_id": null,
         "intent": "Record a non-blocking improvement"
     });
-    let root = Script::new(vec![todo, edit("result.txt", "done"), done(), done()]);
+    let root = Script::new(vec![todo, edit("result.txt", "done"), verify(&check_file("required.txt")), done(), done()]);
     let (runner, store) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), Arc::new(Quality)).await;
     let report = run_checked_fixture(&runner, &store, "write done".into(), dod(&[&check_file("required.txt")])).await.unwrap();
     assert_ne!(report.status, TaskStatus::Succeeded);
@@ -2097,7 +2111,7 @@ async fn terminal_child_failure_wakes_parent_while_unaffected_sibling_runs() {
         let calls = root.calls.lock().unwrap();
         assert_eq!(calls.len(), 4);
         assert!(calls[1].messages.iter().any(|m| m.content.contains("supervise_during_delegation")
-            && m.content.contains("failed child") && m.content.contains("退出码")));
+            && m.content.contains("failed child") && m.content.contains("缺少可核实的结果")));
     }
     assert_eq!(sibling.script.calls.lock().unwrap().len(), 2);
     assert!(store.chat_messages(task).await.unwrap().iter().all(|m| m.sender != ChatSender::User));
@@ -2346,7 +2360,7 @@ async fn successful_checks_are_not_rerun_for_new_read_only_review_evidence() {
     assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(work.path()).status().unwrap().success());
     let command=if cfg!(windows) {"echo x>>.git\\check-counter"} else {"printf x >> .git/check-counter"};
     let root=Script::new(vec![
-        edit("result.txt","done"), done(),
+        edit("result.txt","done"), verify(command), done(),
         json!({"step":"read","file":"result.txt","intent":"Show the reviewer the actual contents"}),
         done(),
     ]);
@@ -2368,16 +2382,23 @@ async fn successful_checks_are_invalidated_after_a_real_edit() {
     let db = tempfile::tempdir().unwrap();
     assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(work.path()).status().unwrap().success());
     let command=if cfg!(windows) {"echo x>>.git\\check-counter"} else {"printf x >> .git/check-counter"};
-    let root=Script::new(vec![edit("result.txt","draft"),done(),edit("result.txt","done"),done()]);
+    let root=Script::new(vec![edit("result.txt","draft"),verify(command),done(),
+        edit("result.txt","done"),verify(&check_file("result.txt")),done()]);
     let quality=Script::new(vec![
         json!({"passed":false,"reason":"Replace the draft."}),
         json!({"passed":true,"reason":"Final content verified."}),
     ]);
-    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality).await;
+    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
     let result=run_checked_fixture(&runner,&store,"Write the final result".into(),dod(&[command])).await.unwrap();
     assert_eq!(result.status,TaskStatus::Succeeded);
     let marker=std::fs::read_to_string(work.path().join(".git/check-counter")).unwrap();
-    assert_eq!(marker.matches('x').count(),2,"a changed workspace must not reuse an earlier passing check");
+    assert_eq!(marker.matches('x').count(),1,"review must never replay a stale check");
+    let outcome = result.verification.unwrap();
+    assert_eq!(outcome.missing_checks, [command]);
+    assert_eq!(outcome.check_results[0].command, check_file("result.txt"));
+    let calls = quality.calls.lock().unwrap();
+    let latest: Value = serde_json::from_str(&calls[1].messages.last().unwrap().content).unwrap();
+    assert_eq!(latest["checks_without_current_receipt"], json!([command]));
 }
 
 #[tokio::test]
@@ -2761,6 +2782,7 @@ async fn meaningful_check_is_run_once_and_reused_for_single_file_delivery() {
     let root=Script::new(vec![
         edit("result.txt","done"),
         json!({"step":"run","required":true,"command":command,"intent":"verify expected file contents"}),
+        json!({"step":"run","command":check_file("result.txt"),"intent":"query status after verification"}),
         json!({"step":"read","file":"result.txt","intent":"inspect the checked output"}),
         done(),
     ]);
@@ -2780,6 +2802,61 @@ async fn meaningful_check_is_run_once_and_reused_for_single_file_delivery() {
 }
 
 #[tokio::test]
+async fn reviewer_can_explicitly_rerun_a_check_and_judge_the_new_receipt() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let command = if cfg!(windows) { "echo x>>observations.txt" } else { "printf x >> observations.txt" };
+    let root = Script::new(vec![verify(command), done()]);
+    let quality = Script::new(vec![
+        json!({"run_check":{"command":command,"intent":"independently verify the second observation"}}),
+        json!({"passed":true,"criteria":["two observations"],"reason":"Both observations were made"}),
+    ]);
+    let (runner, store) = setup(&work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
+    let task = runner.prepare("Observe twice, with an independent second observation".into()).await.unwrap();
+    let report = runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    assert_eq!(root.calls.lock().unwrap().len(), 2);
+    assert_eq!(std::fs::read_to_string(work.path().join("observations.txt")).unwrap().matches('x').count(), 2);
+    let reviewer = store.agents(task).await.unwrap().into_iter().find(|a| a.role == AgentRole::QualityGate).unwrap();
+    let chat = store.chat_messages(task).await.unwrap();
+    let rerun = chat.iter().find(|m| m.kind == ChatKind::Tool && m.sender == ChatSender::Role(reviewer.id)).unwrap();
+    assert_eq!(rerun.tool.as_ref().unwrap().command.as_deref(), Some(command));
+    let calls = quality.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].response_input().starts_with(&calls[0].response_input()));
+    let latest: Value = serde_json::from_str(&calls[1].messages.last().unwrap().content).unwrap();
+    assert!(latest["new_tool_output_excerpts"].to_string().contains(&rerun.id.to_string()));
+    assert_eq!(latest["checks_without_current_receipt"], json!([]));
+}
+
+#[tokio::test]
+async fn unexecuted_assignment_is_evidence_for_the_reviewer_who_can_choose_a_different_check() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let unexecuted = "echo unexpected > unexpected.txt";
+    let alternative = check_file("result.txt");
+    let root = Script::new(vec![edit("result.txt", "done"), done()]);
+    let quality = Script::new(vec![
+        json!({"run_check":{"command":alternative,"intent":"verify the requested file directly"}}),
+        json!({"passed":true,"reason":"The required file is present"}),
+    ]);
+    let (runner, store) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
+    let report = run_checked_fixture(&runner, &store, "Create result.txt".into(), dod(&[unexecuted])).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    assert!(!work.path().join("unexpected.txt").exists());
+    let outcome = report.verification.unwrap();
+    assert_eq!(outcome.missing_checks, [unexecuted]);
+    assert_eq!(outcome.check_results.len(), 1);
+    assert_eq!(outcome.check_results[0].command, alternative);
+    let calls = quality.calls.lock().unwrap();
+    let first: Value = serde_json::from_str(&calls[0].messages.last().unwrap().content).unwrap();
+    let next: Value = serde_json::from_str(&calls[1].messages.last().unwrap().content).unwrap();
+    assert_eq!(first["checks_without_current_receipt"], json!([unexecuted]));
+    assert_eq!(first["check_results"], json!([]));
+    assert_eq!(next["check_results"][0]["exit_code"], 0);
+}
+
+#[tokio::test]
 async fn failed_required_check_cannot_be_waived_by_reply_or_attachment() {
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();
@@ -2789,14 +2866,16 @@ async fn failed_required_check_cannot_be_waived_by_reply_or_attachment() {
         json!({"step":"reply","summary":"Claim the failed test passed"}),
         json!({"step":"deliver","summary":"Claim success by attaching the draft","files":["result.txt"]}),
     ]);
-    let quality=Script::new(vec![]);
+    let quality=Script::new(vec![json!({"passed":false,"reason":"Current content lacks passing evidence"})]);
     let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
     let task=runner.prepare("Verify the final result".into()).await.unwrap();
     let report=runner.run_prepared(task).await.unwrap();
     assert_eq!(report.status,TaskStatus::Failed);
-    assert!(!report.verification.unwrap().passed);
-    assert!(quality.calls.lock().unwrap().is_empty());
-    assert!(store.agents(task).await.unwrap().iter().all(|n|n.role!=AgentRole::QualityGate));
+    let outcome = report.verification.unwrap();
+    assert!(outcome.independent_reviewed && !outcome.passed);
+    assert_eq!(outcome.failed_checks[0].exit_code, 1);
+    assert_eq!(quality.calls.lock().unwrap().len(), 1);
+    assert!(store.agents(task).await.unwrap().iter().any(|n|n.role==AgentRole::QualityGate));
     assert!(!store.chat_messages(task).await.unwrap().iter().any(|m| m.kind==ChatKind::Delivery));
     assert_eq!(root.calls.lock().unwrap().len(),3);
 }
@@ -2813,14 +2892,17 @@ async fn later_mutation_invalidates_passed_check_even_when_finishing_with_reply(
         json!({"step":"reply","summary":"The previous test passed"}),
         json!({"step":"reply","summary":"The previous result is sufficient"}),
     ]);
-    let quality=Script::new(vec![]);
+    let quality=Script::new(vec![json!({"passed":false,"reason":"Current content lacks passing evidence"})]);
     let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
     let task=runner.prepare("Write and test result.txt".into()).await.unwrap();
     let report=runner.run_prepared(task).await.unwrap();
     assert_eq!(report.status,TaskStatus::Failed);
-    assert!(!report.verification.unwrap().passed);
-    assert!(quality.calls.lock().unwrap().is_empty());
-    assert!(store.chat_messages(task).await.unwrap().iter().any(|m|m.kind==ChatKind::Tool && m.content.contains("退出码：1")));
+    let outcome = report.verification.unwrap();
+    assert!(outcome.independent_reviewed && !outcome.passed);
+    assert_eq!(outcome.missing_checks, [check]);
+    assert!(outcome.check_results.is_empty());
+    assert_eq!(quality.calls.lock().unwrap().len(), 1);
+    assert_eq!(store.chat_messages(task).await.unwrap().iter().filter(|m|m.kind==ChatKind::Tool && m.content.contains(check)).count(), 1);
 }
 
 #[tokio::test]
@@ -2907,8 +2989,8 @@ async fn a_later_required_check_cannot_make_earlier_results_stale_and_still_pass
     let db=tempfile::tempdir().unwrap();
     let check=check_result_content(work.path());
     let mutator=if cfg!(windows) {"echo wrong>result.txt"} else {"printf wrong > result.txt"};
-    let root=Script::new(vec![edit("result.txt","done"),done(),done()]);
-    let quality=Script::new(vec![]);
+    let root=Script::new(vec![edit("result.txt","done"),verify(check),verify(mutator),done(),done()]);
+    let quality=Script::new(vec![json!({"passed":false,"reason":"Current content lacks passing evidence"})]);
     let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
     let task=prepare_checked_fixture(&runner,&store,"Write and verify result.txt".into(), Verification {
         criteria:vec![], checks:vec![check.into(),mutator.into()]
@@ -2918,7 +3000,7 @@ async fn a_later_required_check_cannot_make_earlier_results_stale_and_still_pass
     let result=report.verification.unwrap();
     assert!(!result.passed);
     assert!(result.missing_checks.contains(&check.to_owned()));
-    assert!(quality.calls.lock().unwrap().is_empty());
+    assert_eq!(quality.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
