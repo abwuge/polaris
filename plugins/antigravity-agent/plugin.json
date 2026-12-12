@@ -7,7 +7,7 @@
   "account": {
     "protocol": "antigravity",
     "name": "Antigravity",
-    "login": "连接本机 Google 账号",
+    "login": "连接 Antigravity 订阅",
     "pending": "正在连接 Antigravity。若需授权，请在运行 Polaris 服务的电脑上完成 Google 登录。",
     "usage_url": null,
     "cost_description": "Antigravity subscription quota"
