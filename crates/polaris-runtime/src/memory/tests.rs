@@ -803,6 +803,11 @@ async fn autonomous_learning_cross_task_correction_changes_next_prompt() {
         .await
         .unwrap());
     let snapshot = m.snapshot(None, Some(&r.id)).await.unwrap();
+    let (revisions, evidence) = m.store.memory_history(&r.id, Some(1)).await.unwrap();
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(revisions[0].version, r.version);
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0].id, snapshot.evidence[0].id);
     assert_eq!(snapshot.revisions.len(), 2);
     assert_eq!(snapshot.usages.len(), 2);
 

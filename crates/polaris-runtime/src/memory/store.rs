@@ -641,33 +641,54 @@ impl Store {
         self.notify_memory_changed();
         Ok(())
     }
+
+    pub async fn memory_history(
+        &self,
+        id: &str,
+        history_limit: Option<u32>,
+    ) -> Result<(Vec<MemoryRevision>, Vec<MemoryEvidence>)> {
+        let limit = history_limit.map(i64::from).unwrap_or(-1);
+        let mut tx = self.pool.begin().await?;
+        let revisions = sqlx::query_scalar::<_, String>(
+            "SELECT body FROM memory_revisions WHERE memory_id=? ORDER BY version DESC LIMIT ?",
+        )
+        .bind(id)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        let evidence = sqlx::query_scalar::<_, String>(
+            "SELECT e.body FROM memory_sources s JOIN memory_evidence e ON e.id=s.source_id
+             WHERE s.memory_id=? ORDER BY e.rowid DESC LIMIT ?",
+        )
+        .bind(id)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok((
+            revisions.iter().map(|body| serde_json::from_str(body)).collect::<serde_json::Result<_>>()?,
+            evidence.iter().map(|body| serde_json::from_str(body)).collect::<serde_json::Result<_>>()?,
+        ))
+    }
+
     pub async fn memory_snapshot(
-        &self,history_limit:Option<u32>,
+        &self,
+        history_limit: Option<u32>,
         project: Option<&str>,
         id: Option<&str>,
         index_status: String,
     ) -> Result<MemorySnapshot> {
-        let limit=history_limit.map(i64::from).unwrap_or(-1);
+        let limit = history_limit.map(i64::from).unwrap_or(-1);
         let records = self.memory_records(project).await?;
-        let revisions = if let Some(id) = id {
-            sqlx::query("SELECT body FROM memory_revisions WHERE memory_id=? ORDER BY version DESC LIMIT ?")
-                .bind(id).bind(limit)
-                .fetch_all(&self.pool)
-                .await?
-        } else {
-            vec![]
+        let (revisions, evidence) = match id {
+            Some(id) => self.memory_history(id, history_limit).await?,
+            None => Default::default(),
         };
         let changes = sqlx::query("SELECT body FROM memory_changes ORDER BY seq DESC LIMIT ?").bind(limit)
             .fetch_all(&self.pool)
             .await?;
         let usages = self.usage_history(project,limit).await?;
-        let evidence = if let Some(id) = id {
-            let rows:Vec<String>=sqlx::query_scalar("SELECT e.body FROM memory_sources s JOIN memory_evidence e ON e.id=s.source_id WHERE s.memory_id=? ORDER BY e.rowid DESC LIMIT ?")
-                .bind(id).bind(limit).fetch_all(&self.pool).await?;
-            rows.into_iter().map(|s|serde_json::from_str(&s)).collect::<std::result::Result<Vec<MemoryEvidence>,_>>()?
-        } else {
-            vec![]
-        };
         let mut jobs = sqlx::query(
             "SELECT j.*,
                 SUM(r.input_tokens) AS input_tokens,
@@ -721,10 +742,7 @@ impl Store {
         }
         Ok(MemorySnapshot {
             records,
-            revisions: revisions
-                .iter()
-                .map(|r| serde_json::from_str(r.get::<&str, _>("body")))
-                .collect::<std::result::Result<_, _>>()?,
+            revisions,
             changes: changes
                 .iter()
                 .map(|r| serde_json::from_str(r.get::<&str, _>("body")))
