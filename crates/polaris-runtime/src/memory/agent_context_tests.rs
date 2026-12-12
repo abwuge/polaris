@@ -185,10 +185,21 @@ async fn addressed_messages_steer_the_live_session_once_and_in_order() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), session.poll())
-        .await
-        .unwrap()
-        .unwrap();
+    // Draining a closed prompt must not send (or mark received) the
+    // instruction that arrived while it was finishing.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), session.poll())
+            .await
+            .is_err()
+    );
+    assert_eq!(waiting.received.lock().unwrap().len(), 1);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        REQUESTED_MEMORY.scope(None, session.poll()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let received = waiting.received.lock().unwrap();
     assert_eq!(received.len(), 2);
     assert!(received[0].contains("prior-note"));

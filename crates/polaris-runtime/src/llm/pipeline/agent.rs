@@ -159,7 +159,7 @@ impl AgentClient for TurnPipeline {
             session,
             state: Mutex::new(state),
             ready: Mutex::new(ready),
-            live: self.guidance && crate::executor::REQUESTED_MEMORY.try_with(|_| ()).is_ok(),
+            guidance: self.guidance,
             task: self.transport.task,
         }))
     }
@@ -169,7 +169,7 @@ struct ScopedSession {
     session: Box<dyn AgentSession>,
     state: Mutex<ContextState>,
     ready: Mutex<broadcast::Receiver<TaskId>>,
-    live: bool,
+    guidance: bool,
     task: TaskId,
 }
 
@@ -246,6 +246,9 @@ impl AgentSession for ScopedSession {
     }
 
     async fn poll(&self) -> Result<Vec<AgentEvent>> {
+        // A terminal acknowledgement drains the previous prompt's usage.
+        // Do not consume a new instruction while discarding that prompt's text.
+        let live = self.guidance && crate::executor::REQUESTED_MEMORY.try_with(|_| ()).is_ok();
         let mut ready = self.ready.lock().await;
         let poll = self.session.poll();
         tokio::pin!(poll);
@@ -253,7 +256,7 @@ impl AgentSession for ScopedSession {
             tokio::select! {
                 biased;
                 result = &mut poll => break result?,
-                signal = ready.recv(), if self.live => match signal {
+                signal = ready.recv(), if live => match signal {
                     Ok(task) if task != self.task => continue,
                     Err(broadcast::error::RecvError::Closed) => break poll.await?,
                     _ => self.steer().await?,

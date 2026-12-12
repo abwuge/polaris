@@ -148,6 +148,42 @@ async fn delegation_yields_to_an_addressed_message_and_receives_the_report_in_on
 }
 
 #[tokio::test]
+async fn recovery_uses_the_observation_without_resending_or_repeating_a_write() {
+    let (work, _, mut original) = setup(vec![tool(
+        "previous-process-call",
+        "edit",
+        json!({"file":"note","contents":"once","intent":"write"}),
+    )]);
+    original.step().await.unwrap();
+    let checkpoint = serde_json::to_string(&original.save_state()).unwrap();
+    drop(original);
+    let file = work.path().join("note");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "once");
+    std::fs::write(&file, "updated during interruption").unwrap();
+    let script = Script::new(vec![vec![AgentEvent::Text("resumed".into()), finish()]]);
+    let mut resumed = Executor::new(
+        script.clone(),
+        ModelId::new("agent"),
+        work.path().into(),
+        "test role".into(),
+        vec![],
+    );
+    resumed.restore_state(serde_json::from_str(&checkpoint).unwrap());
+    resumed.step().await.unwrap();
+    assert_eq!(resumed.terminal_summary().as_deref(), Some("resumed"));
+    let assignments = script.assignments.lock().unwrap();
+    assert_eq!(assignments.len(), 1);
+    let goal = &assignments[0].goal;
+    assert!(goal.contains("Last tool observation") && goal.contains("note"));
+    assert!(!goal.contains("previous-process-call"));
+    assert!(script.replies.lock().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "updated during interruption"
+    );
+}
+
+#[tokio::test]
 async fn an_empty_end_turn_or_a_provider_failure_cannot_submit_the_task() {
     for events in [
         vec![finish()],

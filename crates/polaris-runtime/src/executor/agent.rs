@@ -133,16 +133,17 @@ impl Executor {
             });
         }
         let mut preview = self.start_preview().await;
-        crate::acquisition::FRAME
-            .scope(
-                frame,
-                REQUESTED_MEMORY.scope(lookup, self.transfer_assignment_input(batch, continuing)),
-            )
-            .await?;
-        self.assignment
-            .as_mut()
-            .expect("assignment opened")
-            .action(&mut preview)
+        REQUESTED_MEMORY
+            .scope(lookup, async {
+                crate::acquisition::FRAME
+                    .scope(frame, self.transfer_assignment_input(batch, continuing))
+                    .await?;
+                self.assignment
+                    .as_mut()
+                    .expect("assignment opened")
+                    .action(&mut preview)
+                    .await
+            })
             .await
     }
 
