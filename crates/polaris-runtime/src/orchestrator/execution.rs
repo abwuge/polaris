@@ -410,6 +410,11 @@ impl RunContext {
             if let Some(need)=&self.root_need{executor.set_assignment_need(need.clone());}
             else if followup.is_some() { executor.ensure_assignment_need(goal); }
         }else{executor.set_assignment_need(node.instruction.clone());}
+        if self.all_roles {
+            executor.append_context(format!(
+                "The user selected {} with reasoning effort {} for all roles in this task. Omit model and reasoning overrides when delegating or requesting review.",
+                binding.model.id, binding.model.effort.as_str()));
+        }
         if is_root && !has_saved {
             executor.append_context(format!("Current task_id: {}", self.task));
         }
@@ -735,7 +740,7 @@ impl RunContext {
                             .collect();
                         let quality = self.quality_node().await?;
                         let mut binding = self.binding(quality.role).await?;
-                        if let Some(effort) = &control.review.reasoning_effort {
+                        if let Some(effort) = control.review.reasoning_effort.as_ref().filter(|_| !self.all_roles) {
                             // The reviewer shares a connection across subjects. Resolve this
                             // delivery's choice without changing another subject's binding.
                             if let Some(selection) = self.runner.config.roles.dynamic_models() {
@@ -1530,6 +1535,11 @@ impl RunContext {
         let mut observations = Vec::new();
         let mut reservations = DelegationReservations { active: &self.delegated_in_flight, ids: Vec::new() };
         for task in tasks {
+            if self.all_roles && task.reasoning_effort.as_ref().is_some_and(|effort| effort != &parent_effort) {
+                observations.push(format!("{}：此任务所有角色的思考强度已固定为 {}，请省略该参数重新委派。",
+                    task.title, parent_effort.as_str()));
+                continue;
+            }
             if stop.is_cancelled() {
                 break;
             }

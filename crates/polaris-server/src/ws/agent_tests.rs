@@ -82,3 +82,52 @@ async fn reject_unavailable_effort_and_finite_allowance_before_agent_admission()
         "models\n"
     );
 }
+
+#[tokio::test]
+async fn task_pin_overrides_role_settings_and_survives_followup_without_global_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = setup(dir.path()).await;
+    let mut settings = state.store.load_app_settings().await.unwrap();
+    let different = RoleSettings {
+        profile_id: "another-connection".into(),
+        model_override: "another-model".into(),
+        reasoning_effort: Some(ReasoningEffort::new("mid").unwrap()),
+    };
+    settings.executor = different.clone();
+    settings.tech_director = different.clone();
+    settings.quality_gate = different.clone();
+    settings.memory.reflection = different.clone();
+    settings.memory.enabled = true;
+    state.store.save_app_settings(&settings).await.unwrap();
+    let mut selected = ModelPlan {
+        assistant: RoleSettings {
+            profile_id: "local".into(),
+            model_override: "selected".into(),
+            reasoning_effort: None,
+        },
+        reasoning_effort: ReasoningEffort::new("extra").unwrap(),
+        all_roles: Some(true),
+        ..Default::default()
+    };
+    for resume in [false, false, true] {
+        let (_, plan) = task_runner(&state, dir.path().into(), true, Some(&selected), resume)
+            .await
+            .unwrap();
+        assert_eq!(plan.all_roles, Some(true));
+        for role in [
+            &plan.executor,
+            &plan.tech_director,
+            &plan.quality_gate,
+            &plan.reflection,
+        ] {
+            assert_eq!(role.profile_id, "local");
+            assert_eq!(role.model_override, "selected");
+            assert_eq!(role.reasoning_effort.as_ref().unwrap().as_str(), "extra");
+        }
+        selected = plan;
+    }
+    assert_eq!(
+        state.store.load_app_settings().await.unwrap().executor,
+        different
+    );
+}

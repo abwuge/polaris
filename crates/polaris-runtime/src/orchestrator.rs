@@ -440,6 +440,7 @@ impl Orchestrator {
                 (Some(ledger), initial)
             } else { (None, 0) };
             let run = Arc::new(RunContext {
+                all_roles: self.store.task_model_plan(id).await?.is_some_and(|plan| plan.all_roles == Some(true)),
                 runner,
                 task: id,
                 tree_started,
@@ -541,6 +542,7 @@ impl Orchestrator {
 }
 
 struct RunContext {
+    all_roles: bool,
     runner: Orchestrator,
     task: TaskId,
     tree_started: Option<chrono::DateTime<chrono::Utc>>,
@@ -595,7 +597,7 @@ impl RunContext {
             }
             RoleClients::Dynamic(selection) => selection,
         };
-        if role == AgentRole::Assistant {
+        if role == AgentRole::Assistant || self.all_roles {
             return Ok(selection.assistant.clone());
         }
         // A role initializes once, independently of other roles. Never hold
@@ -662,6 +664,16 @@ impl RunContext {
             .get_or_try_init(|| {
                 self.wait(None, async {
                     match self.runner.config.roles.dynamic_models() {
+                        Some(selection) if self.all_roles => {
+                            let model = &selection.assistant.model;
+                            let option = ModelOption {
+                                id: model.id.clone(), name: model.id.clone(),
+                                reasoning_efforts: Some(vec![model.effort.as_str().to_owned()]),
+                                default_reasoning_effort: Some(model.effort.as_str().to_owned()),
+                                limits: None, capabilities: None, cost_hint: None,
+                            };
+                            Ok(vec![(selection.primary.clone(), vec![option])])
+                        }
                         Some(selection) => selection
                             .models
                             .delegation_models()
@@ -695,6 +707,9 @@ impl RunContext {
     }
 
     async fn node_binding(&self, node: &AgentNode) -> Result<RoleClient> {
+        if self.all_roles {
+            return self.binding(node.role).await;
+        }
         let Some(binding) = &node.model_binding else {
             return self.binding(node.role).await;
         };

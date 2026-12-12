@@ -22,6 +22,9 @@ static MODEL_CATALOG: LazyLock<BTreeMap<String, ModelNotes>> =
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelPlan {
     pub assistant: RoleSettings,
+    /// A task-scoped user choice. It also applies to nested work and follow-ups.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_roles: Option<bool>,
     #[serde(default)]
     pub reasoning_effort: polaris_core::ReasoningEffort,
     pub executor: RoleSettings,
@@ -47,6 +50,7 @@ impl ModelPlan {
             },
         };
         Self {
+            all_roles: None,
             executor: resolve(&settings.executor),
             tech_director: resolve(&settings.tech_director),
             quality_gate: resolve(&settings.quality_gate),
@@ -54,6 +58,16 @@ impl ModelPlan {
             assistant,
             reasoning_effort: Default::default(),
         }
+    }
+
+    pub fn pin_to_assistant(&mut self) {
+        self.all_roles = Some(true);
+        let mut binding = self.assistant.clone();
+        binding.reasoning_effort = Some(self.reasoning_effort.clone());
+        self.executor = binding.clone();
+        self.tech_director = binding.clone();
+        self.quality_gate = binding.clone();
+        self.reflection = binding;
     }
 
     pub fn role(&self, role: polaris_core::AgentRole) -> &RoleSettings {
