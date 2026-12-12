@@ -33,7 +33,9 @@
 
 ## 配置与启动
 
-在设置 → 模型与账号连接一个服务并选择主模型。助理直接使用主模型。自动角色首次需要选型时，主模型按当前任务轮次统一生成角色模型计划，其他角色按需复用；模型目录有共享的短期缓存，连接和配置变化时失效。记忆反思使用手工配置的模型，默认使用主模型。高级模型设置提供偏好和手工覆盖。任务的运行详情可查看模型分配。
+在设置 → 模型与账号连接一个服务并选择主模型。普通模型连接在本轮任务首次需要自动选型时生成角色计划，其他角色按需复用。代理连接的自动角色默认跟随主模型。记忆反思默认跟随主模型，也可在高级模型设置中单独指定。
+
+新任务的 **所有角色使用此模型和强度** 开关会覆盖本次任务的角色偏好，涵盖助理、技术负责人、执行者、独立质检和已启用的反思。嵌套委派和后续继续任务沿用同一连接、模型与强度。开关不会强制创建成员、开启记忆或覆盖全局角色设置。在 **运行详情 → 任务模型分配** 查看配置，在成员及工具记录中查看实际工作。
 
 API 密钥保存在 `~/.polaris/credentials/<provider-id>`，目录权限 `0700`、文件权限 `0600`；设置 `POLARIS_HOME` 后跟随该目录。ChatGPT 授权流程见 [ChatGPT 登录](chatgpt-sign-in.md)。
 
@@ -44,9 +46,19 @@ cargo build --release --locked --bin polaris-ui --bin polaris-server
 ./scripts/build-macos-app.sh
 ```
 
-API 模型接入随核心构建。ChatGPT 订阅通过「设置 → 插件」安装后可配置。项目在 [模型能力表](../crates/polaris-runtime/src/llm/models/catalog.json) 维护已验证的能力和成本依据。任务模型分配随任务保存，后续选型参考工作区近期验收及实际用量。
+API 模型接入随核心构建。订阅插件通过「设置 → 插件」安装后可配置。项目在 [模型能力表](../crates/polaris-runtime/src/llm/models/catalog.json) 维护已验证的能力和成本依据。任务模型分配随任务保存，后续选型参考工作区近期验收及实际用量。
 
 `configure-company` 示例从标准输入读取密钥，配置规划模型和工作模型。`company-smoke --premature` 在临时库中验证提前声称完成后的补做；`company-smoke --delegate` 验证两个真实工作模型执行者的隔离、合并和整体验收。这些测试实际消耗 API tokens。
+
+### Antigravity 订阅
+
+1. 在运行服务的电脑上安装[官方 CLI](https://antigravity.google/docs/getting-started/?tab=cli)，用 `agy login --status` 检查 Google 登录。需要时通过 `agy login` 授权。
+2. 运行 `./scripts/build-plugins.sh antigravity-agent`，从「设置 → 插件」安装 `target/plugins/antigravity-agent.zip`。在「模型与账号」连接订阅，选择模型和思考强度。
+3. 要切换 Google 账号，先删除 Polaris 中的旧连接，再用新账号连接。断开 Polaris 连接会停止该连接的会话，本机 CLI 保持登录。
+
+每个角色由独立的 [`agy acp` 会话](https://antigravity.google/docs/ide/extensions/acp/) 执行。Polaris 通过 MCP 提供角色工具，管理工作区、委派、合并和独立验收。继续中断的任务时，新会话从已保存的指令和执行证据恢复。登录由官方 CLI 处理，插件只使用个人 Google 登录，关闭额外 AI 积分消费。任务文本、图片、选中的记忆和工具结果会发给 Google。请遵守 [Antigravity 条款第 5、6 节](https://antigravity.google/terms/)，仅连接自己的账号，按数据授权范围使用。
+
+CLI 自行安排内部调用。Polaris 能确认角色模型和思考强度，无法指定每次内部辅助调用。用量按 CLI 回报记录，订阅可用量请看[模型额度](https://antigravity.google/docs/cli/commands/usage/)。需要限制任务时可设置时长和步数。使用代理连接时须留空任务 token 限额。启用代理反思时也须留空单次输出和每日反思 token 限额，或为反思单独选择支持限额的连接。
 
 ## 用户参与与记忆
 

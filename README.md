@@ -13,11 +13,13 @@ Polaris 在统一的助理对话中回答、执行、绘图和交付，按需生
 
 打开 `Polaris.app`，桌面端自动启动并连接本机服务。
 
-1. 在 **设置 → 模型与账号** 中连接 API。安装 ChatGPT 订阅插件后，也可以通过 **Continue with ChatGPT** 授权订阅，然后选择主模型。
+1. 在 **设置 → 模型与账号** 中连接 API 或已安装的订阅插件，然后选择主模型。
 2. 在任务页输入目标、选择工作目录，点击 **开始任务**。如果有验收要求，可直接写在任务目标里。
 3. 提交后进入角色组织树。点击角色查看聊天、工具结果和干涉；在角色聊天或群聊中发送补充来调整工作。
 
-主模型按任务挑选其他角色使用的模型。需要指定偏好或手工覆盖时，打开 **模型与账号 → 高级模型设置**。记忆自主维护，用户可查看、编辑、撤销、锁定或关闭本任务记忆。
+要让本次任务的所有角色共用同一配置，在新任务的模型菜单中打开 **所有角色使用此模型和强度**。长期偏好和各角色的独立配置在 **模型与账号 → 高级模型设置**。记忆自主维护，用户可查看、编辑、撤销、锁定或关闭本任务记忆。
+
+使用 Gemini 订阅时，在运行 Polaris 服务的电脑上安装[官方 Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli)，安装 `antigravity-agent` 插件后点击 **连接 Antigravity 订阅**。已有的 Google 登录可直接使用。模型、思考强度与剩余额度以账号实际返回为准。详见[角色分配与订阅限制](docs/company-roles.md#antigravity-订阅)。
 
 ChatGPT 接入采用官方 Sign in with ChatGPT 的开源及本机应用流程。登录必须在运行 Polaris 服务的电脑上完成。账号身份与订阅推理授权分别处理，模型和额度以账号实际授权为准。流程、文档来源及验证范围见 [ChatGPT 登录](docs/chatgpt-sign-in.md)。
 
@@ -44,6 +46,7 @@ open -n target/release/Polaris.app
 
 核心内置 API 模型和远程向量 API。可选插件各自放在源码根目录的 `plugins/`：
 
+- `antigravity-agent` 通过本机 `agy` 执行角色任务，支持 Gemini 等账号可用模型。
 - `chatgpt-subscription` 提供 ChatGPT 订阅登录和推理。
 - `local-memory-embeddings` 提供记忆的本地向量计算。
 - `webrtc-remote-connection` 提供 WebRTC 连接、信令和浏览器组件。
