@@ -11,6 +11,7 @@ test('copies a conversation link and opens its task after browser reload', async
       if (command.type === 'list_tasks') {
         return { type: 'task_list', tasks: [{
           id, owner: null, title, goal_text: title, status: 'succeeded', workspace: '/workspace/layout',
+          updated_at: '2026-12-12T12:00:00Z',
         }] };
       }
       if (command.type === 'subscribe_task') {
@@ -25,7 +26,9 @@ test('copies a conversation link and opens its task after browser reload', async
     },
   });
 
-  await page.getByRole('button', { name: '对话操作：' + title }).click();
+  const recentRow = page.locator('[data-section="recent"] .task-row');
+  await recentRow.hover();
+  await recentRow.getByRole('button', { name: '对话操作：' + title }).click();
   await page.getByRole('menuitem', { name: '复制对话链接' }).click();
   const link = await page.evaluate(() => navigator.clipboard.readText());
   expect(link).toBe(new URL('/#conversation/' + id, page.url()).href);

@@ -35,7 +35,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 740 
 
     test('expanded run details leave task actions reachable', async ({ page }) => {
       await showSidebar(page, mobile);
-      await page.getByRole('listitem').filter({ hasText: runningTask }).locator('.task-item').click();
+      await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
       await expectSidebarClosed(page, mobile);
       const details = page.getByRole('button', { name: '运行详情' });
       await details.click();
@@ -83,7 +83,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 740 
     if (mobile) {
       test('completed task actions restore focus after Escape and remove cancellation', async ({ page }) => {
         await showSidebar(page, mobile);
-        const trigger = page.getByRole('button', { name: '对话操作：Previous layout task 1', exact: true });
+        const trigger = page.locator('[data-section="recent"]').getByRole('button', { name: '对话操作：Previous layout task 1', exact: true });
         const menu = page.getByRole('menu', { name: '对话操作' });
         const remove = menu.getByRole('menuitem', { name: '移除对话' });
         await expectUnobstructed(trigger);
@@ -112,7 +112,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 740 
 
       test('a stop notice leaves mobile topbar controls and dismissal reachable', async ({ page }) => {
         await showSidebar(page, mobile);
-        const row = page.getByRole('listitem').filter({ hasText: runningTask });
+        const row = page.locator('[data-section="recent"] [role="listitem"]').filter({ hasText: runningTask });
         await row.locator('.task-item').click();
         await expectSidebarClosed(page, mobile);
         await showSidebar(page, mobile);

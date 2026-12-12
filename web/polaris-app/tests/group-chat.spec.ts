@@ -99,7 +99,7 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
   });
 
   // 1. Opening a task lands directly in the Assistant primary conversation (not Group Chat)
-  await page.getByRole('listitem').filter({ hasText: runningTask }).locator('.task-item').click();
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
   const assistantView = page.locator('[aria-label="测试助理"]');
   await expect(assistantView).toBeVisible();
 

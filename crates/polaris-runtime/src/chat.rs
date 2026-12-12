@@ -1224,6 +1224,13 @@ async fn insert_message(
             .execute(&mut **tx)
             .await?;
     }
+    if message.kind != ChatKind::Tool {
+        sqlx::query("UPDATE tasks SET updated_at = ? WHERE id = ?")
+            .bind(message.timestamp.to_rfc3339())
+            .bind(message.task_id.0.to_string())
+            .execute(&mut **tx)
+            .await?;
+    }
     message.seq = seq as u64;
     Ok(message)
 }

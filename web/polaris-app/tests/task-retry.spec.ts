@@ -17,7 +17,7 @@ for (const canResume of [true, false]) {
         return { type: 'task_started', task_id: command.task_id };
       }
     } });
-    await page.getByRole('listitem').filter({ hasText: runningTask }).locator('.task-item').click();
+    await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
     await expect(page.getByRole('button', { name: '从头重试' })).toHaveCount(0);
     await page.getByRole('button', { name: '重试失败任务' }).click();
     await expect.poll(() => sent.map(({ type }) => type)).toEqual(['retry_task']);
@@ -43,7 +43,7 @@ test('paused work retains interrupted messages, lifetime metering and same-task 
       return { type:'task_started',task_id:command.task_id };
     }
   } });
-  await page.getByRole('listitem').filter({ hasText: runningTask }).locator('.task-item').click();
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
   await expect(page.getByText('已中断，继续时恢复', { exact:false })).toBeVisible();
   await page.getByRole('button', { name:'运行详情' }).click();
   await expect(page.getByText('120 累计 tokens')).toBeVisible();

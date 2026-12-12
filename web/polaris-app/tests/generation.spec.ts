@@ -36,7 +36,7 @@ async function openTask(page: Page) {
       }
     },
   });
-  await page.getByRole('listitem').filter({ hasText: runningTask }).locator('.task-item').click();
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
   await expect(page.locator('#chat-message-goal')).toBeVisible();
   return {
     send,
@@ -91,7 +91,7 @@ test('drops previews on resync, completion, task switch and connection loss', as
   await expect(live).toHaveCount(0);
   send({ type: 'task_status_changed', task_id: task, status: 'running' });
   await show();
-  await page.getByRole('listitem').filter({ hasText: 'Previous layout task 1' }).locator('.task-item').click();
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Previous layout task 1' }).click();
   await expect(live).toHaveCount(0);
   await show('layout-task-1');
   await disconnect();

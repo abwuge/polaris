@@ -18,7 +18,7 @@ test('retries a server cutover and subscribes to the open conversation again', a
       }
     },
   });
-  await page.getByRole('listitem').filter({ hasText: runningTask }).locator('.task-item').click();
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
   await expect.poll(() => subscriptions).toEqual([1]);
   oldSocket?.close({ code: 1012 });
   await expect.poll(() => subscriptions, { timeout: 10000 }).toEqual([1, 3]);
@@ -59,7 +59,7 @@ test('replays an unacknowledged chat message without a new message ID', async ({
       return { type: 'ok', correlation: 0 };
     },
   });
-  await page.getByRole('listitem').filter({ hasText: runningTask }).locator('.task-item').click();
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
   const draft = page.getByRole('textbox', { name: '聊天消息' });
   await draft.fill('A message at cutover');
   await page.getByRole('button', { name: '发送', exact: true }).click();

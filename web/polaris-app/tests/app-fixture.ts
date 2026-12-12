@@ -22,6 +22,7 @@ const tasks: TaskRow[] = Array.from({ length: 5 }, (_, index) => ({
   title: null,
   goal_text: index ? `Previous layout task ${index}` : runningTask,
   workspace: '/workspace/layout',
+  updated_at: new Date(Date.UTC(2026, 11, 12, 12, 0 - index * 5)).toISOString(),
 }));
 
 function respond(command: Command, seq: number): ServerEvent {

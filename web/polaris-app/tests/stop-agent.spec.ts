@@ -28,7 +28,7 @@ test('the member stop control sends a child-scoped command', async ({ page }) =>
     },
   });
 
-  await page.locator('.task-item').filter({ hasText: runningTask }).click();
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
   await page.getByRole('button', { name: '成员', exact: true }).click();
   await page.getByRole('button', { name: /^运行中的执行者/ }).click();
   await page.getByRole('button', { name: '停止子角色', exact: true }).click();

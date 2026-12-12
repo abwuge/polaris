@@ -1,0 +1,239 @@
+import type { TaskRow, TaskStatus } from "./protocol/generated";
+
+export const RECENT_MIN_ROWS = 8;
+export const GROUP_DEFAULT_ROWS = 5;
+
+export interface SidebarTaskEntry {
+  task: TaskRow;
+  children: TaskRow[];
+  effectiveUpdatedMs: number;
+  hasRunning: boolean;
+  hasFocus: boolean;
+  focusRank: number;
+}
+
+export interface WorkspaceTaskGroup {
+  workspace: string;
+  label: string;
+  isTemp: boolean;
+  runningCount: number;
+  items: SidebarTaskEntry[];
+}
+
+export interface SidebarTaskSections {
+  recent: SidebarTaskEntry[];
+  recentFocusBoundary: number;
+  projects: WorkspaceTaskGroup[];
+  all: SidebarTaskEntry[];
+  totalRootCount: number;
+  matchedRootCount: number;
+}
+
+export function isRunningStatus(status: TaskStatus): boolean {
+  return status === "running" || status === "pending";
+}
+
+export function isFocusStatus(status: TaskStatus): boolean {
+  return (
+    status === "running" ||
+    status === "pending" ||
+    status === "failed" ||
+    status === "halted"
+  );
+}
+
+function statusFocusRank(status: TaskStatus): number {
+  if (status === "running" || status === "pending") return 0;
+  if (status === "failed") return 1;
+  if (status === "halted") return 2;
+  return 3;
+}
+
+export function taskDisplayTitle(task: TaskRow): string {
+  return task.title || task.goal_text || "图片对话";
+}
+
+export function isTempWorkspace(path: string): boolean {
+  return /^(\/private)?\/tmp(\/|$)/i.test(path.trim());
+}
+
+export function workspaceShortName(path: string): string {
+  const trimmed = path.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return "默认目录";
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  const leaf = parts.at(-1) ?? trimmed;
+  if (isTempWorkspace(trimmed)) {
+    const cleanLeaf = leaf.includes(".") ? leaf.split(".")[0] : leaf;
+    return `tmp/${cleanLeaf || leaf}`;
+  }
+  return leaf;
+}
+
+export function formatRelativeTime(
+  iso: string | null | undefined,
+  nowMs = Date.now(),
+): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return "";
+  const diffMin = Math.max(0, Math.floor((nowMs - ms) / 60_000));
+  if (diffMin < 2) return "刚刚";
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours}h`;
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays === 1) return "昨天";
+  if (diffDays < 30) return `${diffDays}天前`;
+  const date = new Date(ms);
+  const now = new Date(nowMs);
+  if (date.getFullYear() === now.getFullYear()) {
+    return `${date.getMonth() + 1}/${date.getDate()}`;
+  }
+  return `${date.getFullYear()}/${date.getMonth() + 1}`;
+}
+
+function parseTimestampMs(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function compareFocusThenTime(a: SidebarTaskEntry, b: SidebarTaskEntry): number {
+  if (a.focusRank !== b.focusRank) return a.focusRank - b.focusRank;
+  if (b.effectiveUpdatedMs !== a.effectiveUpdatedMs) {
+    return b.effectiveUpdatedMs - a.effectiveUpdatedMs;
+  }
+  return a.task.id.localeCompare(b.task.id);
+}
+
+function compareTimeDesc(a: SidebarTaskEntry, b: SidebarTaskEntry): number {
+  if (b.effectiveUpdatedMs !== a.effectiveUpdatedMs) {
+    return b.effectiveUpdatedMs - a.effectiveUpdatedMs;
+  }
+  return a.task.id.localeCompare(b.task.id);
+}
+
+function matchesQuery(entry: SidebarTaskEntry, query: string): boolean {
+  const parts = [
+    entry.task.title ?? "",
+    entry.task.goal_text,
+    entry.task.workspace,
+    ...entry.children.flatMap((child) => [child.title ?? "", child.goal_text]),
+  ];
+  return parts.join(" ").toLowerCase().includes(query);
+}
+
+export function buildSidebarTaskSections(
+  tasks: TaskRow[],
+  query: string,
+): SidebarTaskSections {
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const roots: TaskRow[] = [];
+  const childrenByRoot = new Map<string, TaskRow[]>();
+
+  for (const task of tasks) {
+    if (!task.owner) {
+      roots.push(task);
+      continue;
+    }
+    let rootId = task.owner.task_id;
+    let cursor = byId.get(rootId);
+    const seen = new Set<string>([task.id]);
+    while (cursor?.owner && !seen.has(cursor.id)) {
+      seen.add(cursor.id);
+      rootId = cursor.owner.task_id;
+      cursor = byId.get(rootId);
+    }
+    const list = childrenByRoot.get(rootId) ?? [];
+    list.push(task);
+    childrenByRoot.set(rootId, list);
+  }
+
+  const entries: SidebarTaskEntry[] = roots.map((task) => {
+    const children = [...(childrenByRoot.get(task.id) ?? [])].sort((a, b) => {
+      const rankDiff = statusFocusRank(a.status) - statusFocusRank(b.status);
+      if (rankDiff !== 0) return rankDiff;
+      return parseTimestampMs(b.updated_at) - parseTimestampMs(a.updated_at);
+    });
+    const timestamps = [
+      parseTimestampMs(task.updated_at),
+      ...children.map((child) => parseTimestampMs(child.updated_at)),
+    ];
+    const effectiveUpdatedMs = Math.max(0, ...timestamps);
+    const allStatuses: TaskStatus[] = [
+      task.status,
+      ...children.map((child) => child.status),
+    ];
+    const hasRunning = allStatuses.some(isRunningStatus);
+    const hasFocus = allStatuses.some(isFocusStatus);
+    const focusRank = Math.min(...allStatuses.map(statusFocusRank));
+    return {
+      task,
+      children,
+      effectiveUpdatedMs,
+      hasRunning,
+      hasFocus,
+      focusRank,
+    };
+  });
+
+  const normalizedQuery = query.trim().toLowerCase();
+  const filtered = normalizedQuery
+    ? entries.filter((entry) => matchesQuery(entry, normalizedQuery))
+    : entries;
+
+  // 1. Recent: focus (running > failed > halted) first, then most recently updated.
+  // Shows max(runningCount, 8) items without an expand button (all matches while searching).
+  const recentOrdered = [...filtered].sort(compareFocusThenTime);
+  const runningCount = recentOrdered.filter((entry) => entry.hasRunning).length;
+  const recentLimit = normalizedQuery
+    ? recentOrdered.length
+    : Math.max(runningCount, RECENT_MIN_ROWS);
+  const recent = recentOrdered.slice(0, recentLimit);
+  const firstNonFocus = recent.findIndex((entry) => !entry.hasFocus);
+  const recentFocusBoundary = firstNonFocus > 0 ? firstNonFocus : -1;
+
+  // 2. Projects: grouped by workspace, running workspaces first, temp workspaces last.
+  const wsMap = new Map<string, SidebarTaskEntry[]>();
+  for (const entry of filtered) {
+    const key = entry.task.workspace;
+    const group = wsMap.get(key) ?? [];
+    group.push(entry);
+    wsMap.set(key, group);
+  }
+  const projects: WorkspaceTaskGroup[] = [...wsMap.entries()]
+    .map(([workspace, items]) => {
+      const sorted = [...items].sort(compareFocusThenTime);
+      return {
+        workspace,
+        label: workspaceShortName(workspace),
+        isTemp: isTempWorkspace(workspace),
+        runningCount: sorted.filter((entry) => entry.hasRunning).length,
+        items: sorted,
+      };
+    })
+    .sort((a, b) => {
+      const aLive = a.runningCount > 0 ? 0 : 1;
+      const bLive = b.runningCount > 0 ? 0 : 1;
+      if (aLive !== bLive) return aLive - bLive;
+      const aTmp = a.isTemp ? 1 : 0;
+      const bTmp = b.isTemp ? 1 : 0;
+      if (aTmp !== bTmp) return aTmp - bTmp;
+      const aLatest = a.items[0]?.effectiveUpdatedMs ?? 0;
+      const bLatest = b.items[0]?.effectiveUpdatedMs ?? 0;
+      if (bLatest !== aLatest) return bLatest - aLatest;
+      return a.workspace.localeCompare(b.workspace);
+    });
+
+  // 3. All: flat chronological order by updated_at descending (no date sub-groups).
+  const all = [...filtered].sort(compareTimeDesc);
+
+  return {
+    recent,
+    recentFocusBoundary,
+    projects,
+    all,
+    totalRootCount: entries.length,
+    matchedRootCount: filtered.length,
+  };
+}

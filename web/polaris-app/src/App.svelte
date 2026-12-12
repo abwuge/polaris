@@ -14,7 +14,6 @@
     AlertCircle,
     CheckCircle2,
     ChevronRight,
-    Ellipsis,
     Link,
     Square,
     Trash2,
@@ -22,8 +21,8 @@
   import { type SettingsTab, Session } from "./lib/session.svelte";
   import type { TaskRow } from "./lib/protocol/generated";
   import { Theme } from "./lib/theme.svelte";
-  import { taskStatusLabel } from "./lib/i18n";
   import ProjectTodos from "./components/ProjectTodos.svelte";
+  import SidebarTaskList from "./components/SidebarTaskList.svelte";
   import TaskView from "./components/TaskView.svelte";
   import SettingsView from "./components/SettingsView.svelte";
   import MemoryPanel from "./MemoryPanel.svelte";
@@ -156,15 +155,6 @@
     }
     return id;
   });
-  const filteredTasks = $derived(
-    taskQuery.trim()
-      ? rootTasks.filter((t) =>
-          `${t.title ?? ""} ${t.goal_text} ${t.workspace}`
-            .toLowerCase()
-            .includes(taskQuery.trim().toLowerCase()),
-        )
-      : rootTasks,
-  );
 
   $effect(() => {
     const currentNotice = session.notice;
@@ -295,6 +285,11 @@
     mobileNavOpen = false;
   }
 
+  function openNewTaskInWorkspace(workspace: string): void {
+    session.chooseProjectWorkspace(workspace);
+    openNewTask();
+  }
+
   function selectTask(id: string, message: string | null = null): void {
     recordConversationRoute(id);
     if (session.connected) {
@@ -411,59 +406,30 @@
       </nav>
     </div>
 
-    {#if rootTasks.length}
-      <div class="sidebar-section-header">最近任务</div>
-    {/if}
-
     {#if rootTasks.length > 4}
       <div class="sidebar-search">
         <div class="search-box">
           <span class="search-icon"><Search size={13} /></span>
           <input
             aria-label="筛选任务"
-            placeholder="筛选任务或工作区…"
+            placeholder="筛选任务、子任务或目录…"
             bind:value={taskQuery}
           />
         </div>
       </div>
     {/if}
 
-    <div class="sidebar-tasks" role="list" aria-label="任务列表">
-      {#each filteredTasks as task (task.id)}
-        {@const title = task.title || task.goal_text || "图片对话"}
-        <div class="task-row" role="listitem">
-          <button
-            class="task-item"
-            title={`${title}\n${taskStatusLabel(task.status)}`}
-            class:selected={session.view === "tasks" && selectedRoot === task.id}
-            onclick={() => selectTask(task.id)}
-            oncontextmenu={(event) => openTaskMenu(task, event)}
-          >
-            <span
-              class="status-dot"
-              class:running={task.status === "running"}
-              class:succeeded={task.status === "succeeded"}
-              class:failed={task.status === "failed"}
-              class:halted={task.status === "halted"}
-            ></span>
-            <span class="task-item-title"><span>{title}</span></span>
-          </button>
-          <button
-            class="icon-btn task-actions"
-            type="button"
-            aria-label={`对话操作：${title}`}
-            aria-haspopup="menu"
-            aria-expanded={taskMenu?.task.id === task.id}
-            onclick={(event) => openTaskMenu(task, event)}
-            oncontextmenu={(event) => openTaskMenu(task, event)}
-          >
-            <Ellipsis size={15} />
-          </button>
-        </div>
-      {:else}
-        {#if taskQuery.trim()}<div class="sidebar-empty">没有匹配的任务</div>{/if}
-      {/each}
-    </div>
+    <SidebarTaskList
+      tasks={session.tasks}
+      query={taskQuery}
+      selectedTaskId={session.selected}
+      selectedRootId={selectedRoot}
+      tasksViewActive={session.view === "tasks"}
+      activeMenuTaskId={taskMenu?.task.id ?? null}
+      onSelectTask={(id) => selectTask(id)}
+      onOpenTaskMenu={(task, event) => void openTaskMenu(task, event)}
+      onNewTaskInWorkspace={openNewTaskInWorkspace}
+    />
 
     <div class="sidebar-footer">
       <button
@@ -610,18 +576,6 @@
 </dialog>
 
 <style>
-  .task-row { position: relative; }
-  button.task-actions {
-    position: absolute;
-    inset-block-start: calc(50% - 14px);
-    inset-inline-end: 4px;
-    width: 28px;
-    height: 28px;
-    opacity: 0;
-  }
-  .task-row:hover .task-actions, .task-row:focus-within .task-actions,
-  .task-actions[aria-expanded=true] { opacity: 1; }
-  @media (hover: none) { button.task-actions { opacity: 1; } }
   .task-context-menu {
     position: fixed;
     z-index: 100;

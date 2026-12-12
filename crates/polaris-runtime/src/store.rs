@@ -124,6 +124,7 @@ pub struct TaskSummary {
     pub goal_text: String,
     pub status: TaskStatus,
     pub workspace: String,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Clone)]
@@ -856,10 +857,10 @@ impl Store {
     pub async fn list_task_summaries(&self) -> Result<Vec<TaskSummary>> {
         let rows = sqlx::query(
             "SELECT t.id, t.status, t.workspace, g.text AS goal_text,
-                    t.owner_task_id, t.owner_agent_id, t.title
+                    t.owner_task_id, t.owner_agent_id, t.title, t.updated_at
              FROM tasks t
              LEFT JOIN goals g ON g.id = t.goal_id
-             ORDER BY t.created_at DESC",
+             ORDER BY t.updated_at DESC, t.created_at DESC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -876,6 +877,10 @@ impl Store {
                 _ => None,
             };
             let goal_text: Option<String> = r.try_get("goal_text")?;
+            let updated_at_raw: String = r.try_get("updated_at")?;
+            let updated_at = DateTime::parse_from_rfc3339(&updated_at_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|e| StoreError::Invalid(format!("invalid updated_at: {e}")))?;
             out.push(TaskSummary {
                 id: TaskId(parse_uuid(r.get("id"))?),
                 owner,
@@ -883,6 +888,7 @@ impl Store {
                 goal_text: goal_text.unwrap_or_else(|| "(unknown goal)".to_string()),
                 status: parse_task_status(r.get("status"))?,
                 workspace: r.get("workspace"),
+                updated_at,
             });
         }
         Ok(out)
@@ -1874,5 +1880,67 @@ mod task_ownership_tests {
             reopened.delete_task(t).await.unwrap();
         }
         assert_eq!(reopened.list_tasks().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_task_summaries_orders_by_updated_at_desc() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store.sqlite")).await.unwrap();
+        let older = store
+            .create_submitted_task(
+                TaskId::new(),
+                "older",
+                "older".into(),
+                "/work/a",
+                true,
+                TaskStatus::Running,
+                InitialImages::Pasted(&[]),
+                None,
+            )
+            .await
+            .unwrap();
+        let newer = store
+            .create_submitted_task(
+                TaskId::new(),
+                "newer",
+                "newer".into(),
+                "/work/b",
+                true,
+                TaskStatus::Running,
+                InitialImages::Pasted(&[]),
+                None,
+            )
+            .await
+            .unwrap();
+        store.set_task_status(older, TaskStatus::Succeeded).await.unwrap();
+        store.set_task_status(newer, TaskStatus::Succeeded).await.unwrap();
+
+        sqlx::query("UPDATE tasks SET created_at = '2026-12-10T00:00:00Z', updated_at = '2026-12-10T00:00:00Z' WHERE id = ?")
+            .bind(older.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tasks SET created_at = '2026-12-11T00:00:00Z', updated_at = '2026-12-11T00:00:00Z' WHERE id = ?")
+            .bind(newer.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        let initial = store.list_task_summaries().await.unwrap();
+        assert_eq!(
+            initial.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![newer, older]
+        );
+
+        store
+            .set_task_status(older, TaskStatus::Running)
+            .await
+            .unwrap();
+        let reordered = store.list_task_summaries().await.unwrap();
+        assert_eq!(
+            reordered.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![older, newer]
+        );
+        assert!(reordered[0].updated_at > reordered[1].updated_at);
     }
 }

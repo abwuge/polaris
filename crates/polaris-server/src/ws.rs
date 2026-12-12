@@ -897,6 +897,7 @@ async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
             goal_text: row.goal_text,
             status: row.status,
             workspace: row.workspace,
+            updated_at: row.updated_at,
         })
         .collect())
 }

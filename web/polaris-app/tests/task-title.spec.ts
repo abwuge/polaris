@@ -14,12 +14,13 @@ test('task title replaces the fallback without changing the selected conversatio
         return { type: 'task_list', tasks: [{
           id: taskId, owner: null, goal_text: runningTask, title: savedTitle,
           status: 'running', workspace: '/workspace/layout',
+          updated_at: '2026-12-12T12:00:00Z',
         }] };
       }
     },
   });
 
-  const row = page.locator('.task-item');
+  const row = page.locator('[data-section="recent"] .task-item');
   await expect(row).toContainText(runningTask);
   await row.click();
   await expect(page.getByRole('heading', { name: runningTask })).toBeVisible();
@@ -42,24 +43,27 @@ test('task title replaces the fallback without changing the selected conversatio
   await expect(row).toContainText(title);
   await expect(row).toHaveClass(/\bselected\b/);
   await expect(conversation.locator('article.msg').filter({ hasText: runningTask })).toBeVisible();
-  await expect(row).toHaveAttribute('title', `${title}\n运行中`);
+  await expect(row).toHaveAttribute('title', `${title}\n运行中 · layout`);
   await expect(row).toHaveText(title);
 });
 
-test('only overflowing task titles scroll, without adding a status line', async ({ page }) => {
+test('only overflowing task titles scroll on hover, without adding a status line', async ({ page }) => {
   const titles = ['短标题', '这是需要滚动显示的任务标题'.repeat(8)];
   await openFixtureApp(page, {
     command(command) {
       if (command.type === 'list_tasks') return { type: 'task_list', tasks: titles.map((title, i) => ({
         id: `layout-task-${i}`, owner: null, title, goal_text: runningTask,
         status: 'running' as const, workspace: '/workspace/layout',
+        updated_at: new Date(Date.UTC(2026, 11, 12, 12, 0 - i)).toISOString(),
       })) };
     },
   });
+  const recent = page.locator('[data-section="recent"]');
   for (const title of titles) {
-    const row = page.locator('.task-item').filter({ hasText: title });
+    const row = recent.locator('.task-item').filter({ hasText: title });
+    await expect(row.locator('.task-item-title > span')).toHaveCSS('animation-name', 'none');
     await row.hover();
-    await expect(row).toHaveAttribute('title', `${title}\n运行中`);
+    await expect(row).toHaveAttribute('title', `${title}\n运行中 · layout`);
     await expect(row).toHaveText(title);
     const metrics = await row.locator('.task-item-title > span').evaluate(text => {
       const clip = text.parentElement!;
@@ -78,5 +82,7 @@ test('only overflowing task titles scroll, without adding a status line', async 
     else expect(metrics.moved).toBeGreaterThan(0);
   }
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  await expect(page.locator('.task-item-title > span').last()).toHaveCSS('animation-name', 'none');
+  const longRow = recent.locator('.task-item').last();
+  await longRow.hover();
+  await expect(longRow.locator('.task-item-title > span')).toHaveCSS('animation-name', 'none');
 });

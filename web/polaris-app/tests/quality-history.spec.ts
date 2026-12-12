@@ -54,7 +54,7 @@ async function openGate(page: Page, events: Event[], status: AgentNode['status']
       if (command.type === 'get_task_chat') return { type: 'task_chat', task_id: taskId, messages };
     },
   });
-  await page.getByRole('listitem').filter({ hasText: runningTask }).locator('.task-item').click();
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
   const report = page.getByRole('region', { name: '质检报告' });
   await expect(report).toHaveCount(0);
   await page.getByRole('button', { name: '成员', exact: true }).click();
