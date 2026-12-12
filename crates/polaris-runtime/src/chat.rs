@@ -258,6 +258,7 @@ impl Store {
             recipients,
             kind: ChatKind::Message,
             content,
+            tool: None,
             reply_to: None,
             quote,
             images,
@@ -302,6 +303,7 @@ impl Store {
             recipients: vec![role],
             kind: ChatKind::Message,
             content,
+            tool: None,
             reply_to: None,
             quote: None,
             images: Vec::new(),
@@ -336,8 +338,24 @@ impl Store {
         ChatMessage {
             id: Uuid::new_v4(), seq: 0, task_id: task, timestamp: Utc::now(),
             sender: ChatSender::Role(role), recipients, kind, content: self.redact(&content).await,
-            reply_to, quote: None, images: vec![], private: false, artifacts: vec![], deliveries: vec![],
+            tool: None, reply_to, quote: None, images: vec![], private: false, artifacts: vec![], deliveries: vec![],
         }
+    }
+
+    pub(crate) async fn attach_tool_step(&self, message: &mut ChatMessage, step: polaris_core::ToolStep) {
+        message.tool = Some(Box::new(self.redact_tool_step(step).await));
+    }
+
+    async fn redact_tool_step(&self, mut step: polaris_core::ToolStep) -> polaris_core::ToolStep {
+        step.intent = self.redact(&step.intent).await;
+        if let Some(phase) = step.phase { step.phase = Some(self.redact(&phase).await); }
+        if let Some(target) = step.target { step.target = Some(self.redact(&target).await); }
+        if let Some(command) = step.command { step.command = Some(self.redact(&command).await); }
+        if let Some(stdout) = step.stdout { step.stdout = Some(self.redact(&stdout).await); }
+        if let Some(stderr) = step.stderr { step.stderr = Some(self.redact(&stderr).await); }
+        if let Some(output) = step.output { step.output = Some(self.redact(&output).await); }
+        if let Some(error) = step.error { step.error = Some(self.redact(&error).await); }
+        step
     }
 
     /// An explicit role correction uses the same durable addressed-delivery
@@ -349,7 +367,7 @@ impl Store {
         ChatMessage {
             id: Uuid::new_v4(), seq: 0, task_id: task, timestamp: Utc::now(),
             sender: ChatSender::Role(role), kind: ChatKind::Handoff,
-            content: self.redact(&content).await, reply_to,
+            content: self.redact(&content).await, tool: None, reply_to,
             deliveries: recipients.iter().copied().collect::<std::collections::HashSet<_>>()
                 .into_iter().map(|role| ChatDelivery { role, status: DeliveryStatus::Pending, error: None }).collect(),
             recipients, quote: None, images: vec![], private: false, artifacts: vec![],
@@ -762,6 +780,7 @@ impl Store {
             recipients: vec![],
             kind: ChatKind::Reply,
             content: self.redact(&reply.reply).await,
+            tool: None,
             reply_to: Some(original),
             quote: None,
             images: Vec::new(),
@@ -1089,6 +1108,7 @@ impl Store {
                 recipients: vec![],
                 kind: if prior_status.is_some() { ChatKind::Reply } else { ChatKind::Delivery },
                 content,
+                tool: None,
                 reply_to,
                 quote: None,
                 images: Vec::new(),

@@ -66,6 +66,20 @@
   );
   const taskRoles = $derived(session.agents.map((n) => n.id));
   const timeline = $derived(buildTimeline(messages));
+  const liveAgentSummary = $derived.by(() => {
+    if (!agentNode || agentNode.status !== "running" || session.status !== "running") {
+      return null;
+    }
+    for (let i = session.events.length - 1; i >= 0; i--) {
+      const event = session.events[i];
+      if (event.agent_id === agentNode.id && event.kind.type === "role_activity") {
+        return event.kind.status === "running"
+          ? event.kind.summary || "执行下一步"
+          : null;
+      }
+    }
+    return null;
+  });
 
   let draft = $state("");
   const clipboard = new ClipboardImages();
@@ -498,12 +512,18 @@
         </article>
       {/if}
 
-      {#each timeline as item (item.id)}
+      {#each timeline as item, idx (item.id)}
         {#if item.type === "date"}
           <div class="date-divider"><span>{item.label}</span></div>
         {:else if item.type === "tool_group"}
+          {@const isTrailingLive =
+            idx === timeline.length - 1 &&
+            Boolean(liveAgentSummary) &&
+            item.sender.type === "role" &&
+            item.sender.role === agentNode?.id}
           <ToolStepGroup
             messages={item.messages}
+            liveSummary={isTrailingLive ? liveAgentSummary : null}
             oncontextmenu={openMessageMenu}
           />
         {:else}

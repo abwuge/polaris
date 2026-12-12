@@ -118,11 +118,11 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
   await expect(draftQuote).toHaveCount(0);
 
   // Consecutive tool calls are collapsed into a single step group, expandable with text-selection right-click quote
-  const toolGroup = assistantView.locator('details.multi-tool');
+  const toolGroup = assistantView.locator('.phase-rail-root');
   await expect(toolGroup).toBeVisible();
-  await toolGroup.locator('> summary').click();
+  await toolGroup.locator('.rail-summary-bar').click();
   const secondTool = assistantView.locator('#chat-message-tool-2');
-  await secondTool.locator('summary').click();
+  await secondTool.locator('.rail-step-head').click();
   await secondTool.locator('pre').evaluate((element) => {
     const text = element.firstChild!;
     const range = document.createRange();

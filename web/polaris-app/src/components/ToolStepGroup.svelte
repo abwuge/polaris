@@ -1,110 +1,463 @@
 <script lang="ts">
-  import { Terminal, ChevronDown } from "@lucide/svelte";
-  import type { ChatMessage, ChatQuoteSource } from "../lib/protocol/generated";
-  import { toolSummaryLine } from "../lib/chat";
+  import {
+    ArrowRight,
+    Check,
+    ChevronDown,
+    FilePenLine,
+    FileText,
+    FolderSearch,
+    GitBranch,
+    Image,
+    Layers,
+    MessageSquare,
+    Search,
+    Terminal,
+  } from "@lucide/svelte";
+  import type { ChatMessage, ChatQuoteSource, ToolStepKind } from "../lib/protocol/generated";
   import { formatShortTime } from "../lib/format";
+  import {
+    groupToolChapters,
+    hasNamedPhases,
+    toStepView,
+    type PhaseChapter,
+    type ToolStepView,
+  } from "../lib/tool-steps";
+  import ToolStepDetail from "./ToolStepDetail.svelte";
 
   let {
     messages,
+    liveSummary = null,
     oncontextmenu,
   }: {
     messages: ChatMessage[];
+    liveSummary?: string | null;
     oncontextmenu: (
       event: MouseEvent,
       opts: { id: string; text: string; source: ChatQuoteSource },
     ) => void;
   } = $props();
 
-  const single = $derived(messages.length === 1 ? messages[0] : null);
-  const latest = $derived(messages.at(-1)!);
+  const views = $derived(messages.map(toStepView));
+  const chapters = $derived(groupToolChapters(messages));
+  const phaseMode = $derived(hasNamedPhases(chapters));
+  const isRunning = $derived(Boolean(liveSummary));
+  const single = $derived(views.length === 1 && !phaseMode && !isRunning ? views[0] : null);
+  const latest = $derived(views.at(-1)!);
+  const hasUnhealedError = $derived(chapters.some((chapter) => chapter.unhealed));
+  const retryCount = $derived(views.filter((view) => view.failed).length);
+
+  // Manual user toggles; null means follow adaptive spotlight defaults.
+  let manualRootOpen = $state<boolean | null>(null);
+  let manualChapterOpen = $state<Record<string, boolean>>({});
+  let openSteps = $state<Record<string, boolean>>({});
+  let peekedByChapter = $state<Record<string, string>>({});
+
+  const rootOpen = $derived(
+    manualRootOpen !== null ? manualRootOpen : isRunning || hasUnhealedError,
+  );
+
+  function isChapterOpen(chapter: PhaseChapter, index: number): boolean {
+    const manual = manualChapterOpen[chapter.key];
+    if (manual !== undefined) return manual;
+    const isLast = index === chapters.length - 1;
+    if (chapter.unhealed) return true;
+    if (isRunning && isLast) return true;
+    return false;
+  }
+
+  function toggleRoot(): void {
+    manualRootOpen = !rootOpen;
+  }
+
+  function toggleChapter(chapter: PhaseChapter, index: number): void {
+    const next = !isChapterOpen(chapter, index);
+    manualChapterOpen = { ...manualChapterOpen, [chapter.key]: next };
+    if (next && peekedByChapter[chapter.key]) {
+      const copy = { ...peekedByChapter };
+      delete copy[chapter.key];
+      peekedByChapter = copy;
+    }
+  }
+
+  function togglePeek(chapterKey: string, stepId: string, event: MouseEvent): void {
+    event.stopPropagation();
+    if (peekedByChapter[chapterKey] === stepId) {
+      const copy = { ...peekedByChapter };
+      delete copy[chapterKey];
+      peekedByChapter = copy;
+    } else {
+      peekedByChapter = { ...peekedByChapter, [chapterKey]: stepId };
+    }
+  }
+
+  function closePeek(chapterKey: string): void {
+    const copy = { ...peekedByChapter };
+    delete copy[chapterKey];
+    peekedByChapter = copy;
+  }
+
+  function toggleStep(id: string): void {
+    openSteps = { ...openSteps, [id]: !openSteps[id] };
+  }
+
+  function stepTone(step: ToolStepView): "err" | "ok" | "accent" | "neutral" {
+    if (step.failed) return "err";
+    if (step.kind === "edit" || step.kind === "replace") return "accent";
+    if (step.kind === "run" && step.tool?.required) return "ok";
+    return "neutral";
+  }
+
+  function chapterTone(chapter: PhaseChapter, isLiveChapter: boolean): "run" | "err" | "ok" {
+    if (isLiveChapter) return "run";
+    if (chapter.unhealed) return "err";
+    return "ok";
+  }
+
+  function chapterIconKind(chapter: PhaseChapter): ToolStepKind | "unknown" {
+    if (chapter.steps.some((step) => step.kind === "edit" || step.kind === "replace")) {
+      return "replace";
+    }
+    if (chapter.steps.some((step) => step.kind === "run" && step.tool?.required)) {
+      return "run";
+    }
+    if (chapter.steps.some((step) => step.kind === "delegate")) {
+      return "delegate";
+    }
+    return chapter.steps[0]?.kind ?? "unknown";
+  }
+
+  function openMenu(event: MouseEvent, step: ToolStepView): void {
+    oncontextmenu(event, {
+      id: step.message.id,
+      text: step.message.content,
+      source: { type: "message", message_id: step.message.id },
+    });
+  }
 </script>
+
+{#snippet toolIcon(kind: ToolStepKind | "unknown", size: number)}
+  {#if kind === "inspect"}
+    <FolderSearch {size} />
+  {:else if kind === "read"}
+    <FileText {size} />
+  {:else if kind === "edit" || kind === "replace"}
+    <FilePenLine {size} />
+  {:else if kind === "run"}
+    <Terminal {size} />
+  {:else if kind === "delegate"}
+    <GitBranch {size} />
+  {:else if kind === "generate_image"}
+    <Image {size} />
+  {:else if kind === "list_models"}
+    <Layers {size} />
+  {:else if kind === "recall"}
+    <Search {size} />
+  {:else if kind === "conversation"}
+    <MessageSquare {size} />
+  {:else}
+    <Terminal {size} />
+  {/if}
+{/snippet}
+
+{#snippet railStepRow(step: ToolStepView, subRail: boolean)}
+  {@const expanded = Boolean(openSteps[step.message.id])}
+  {@const tone = stepTone(step)}
+  <article
+    class="msg is-tool rail-step"
+    class:is-sub={subRail}
+    id={`chat-message-${step.message.id}`}
+    tabindex="-1"
+    oncontextmenu={(event) => openMenu(event, step)}
+  >
+    <span class="rail-node" class:is-sub={subRail} data-tone={tone}>
+      {@render toolIcon(step.kind, subRail ? 11 : 12)}
+    </span>
+
+    <div class="rail-step-shell" class:is-open={expanded}>
+      <button
+        type="button"
+        class="rail-step-head"
+        aria-expanded={expanded}
+        onclick={() => toggleStep(step.message.id)}
+      >
+        <span class="rail-step-left">
+          <span class="rail-step-intent" data-quote-content>{step.intent}</span>
+          {#if step.chip}
+            <span class="step-chip" title={step.chipTitle ?? step.chip}>{step.chip}</span>
+          {/if}
+        </span>
+        <span class="rail-step-right">
+          {#if step.tool?.kind === "run" && step.tool.exit_code !== undefined}
+            <span
+              class="step-badge tabular"
+              data-tone={step.tool.exit_code === 0 ? "ok" : "err"}
+            >
+              {step.tool.exit_code === 0 && step.tool.required
+                ? "通过"
+                : `exit ${step.tool.exit_code}`}
+            </span>
+          {:else if step.tool?.lines_changed !== undefined}
+            <span class="step-badge tabular" data-tone="accent">
+              {step.tool.lines_changed} 行
+            </span>
+          {:else if step.failed}
+            <span class="step-badge" data-tone="err">失败</span>
+          {/if}
+          {#if step.durationLabel}
+            <span class="step-duration tabular">{step.durationLabel}</span>
+          {:else}
+            <time class="step-duration tabular" datetime={step.message.timestamp}>
+              {formatShortTime(step.message.timestamp)}
+            </time>
+          {/if}
+          <span class="rail-chevron" class:is-open={expanded}><ChevronDown size={13} /></span>
+        </span>
+      </button>
+
+      {#if expanded}
+        <div class="rail-step-body">
+          <ToolStepDetail {step} />
+        </div>
+      {/if}
+    </div>
+  </article>
+{/snippet}
+
+{#snippet liveStepRow(summary: string, subRail: boolean)}
+  <div class="rail-step live-step" class:is-sub={subRail}>
+    <span class="rail-node live-node" class:is-sub={subRail} aria-hidden="true">
+      <span class="pulse-ring"></span>
+      <span class="pulse-dot"></span>
+    </span>
+    <div class="live-row-content">
+      <span class="shimmer-text">{summary}</span>
+      <span class="live-tag">执行中</span>
+    </div>
+  </div>
+{/snippet}
 
 <div class="tool-group-row">
   {#if single}
-    <article
-      class="msg is-tool single-tool"
-      id={`chat-message-${single.id}`}
-      tabindex="-1"
-      oncontextmenu={(event) =>
-        oncontextmenu(event, {
-          id: single.id,
-          text: single.content,
-          source: { type: "message", message_id: single.id },
-        })}
-    >
-      <details class="tool-card">
-        <summary class="tool-card-head">
-          <span class="tool-card-left">
-            <span class="tool-badge"><Terminal size={12} /></span>
-            <span class="tool-card-title" data-quote-content>
-              {toolSummaryLine(single.content)}
-            </span>
-          </span>
-          <span class="tool-card-right">
-            <time class="tool-time tabular" datetime={single.timestamp}>
-              {formatShortTime(single.timestamp)}
-            </time>
-            <span class="tool-card-chevron"><ChevronDown size={14} /></span>
-          </span>
-        </summary>
-        <div class="tool-card-body">
-          <pre data-quote-content>{single.content}</pre>
-        </div>
-      </details>
-    </article>
+    <div class="single-rail">
+      {@render railStepRow(single, false)}
+    </div>
   {:else}
-    <details class="tool-card multi-tool">
-      <summary class="tool-card-head">
-        <span class="tool-card-left">
-          <span class="tool-badge"><Terminal size={12} /></span>
-          <span class="tool-count-pill tabular">{messages.length} 步</span>
-          <span class="tool-card-title">{toolSummaryLine(latest.content)}</span>
-        </span>
-        <span class="tool-card-right">
-          <time class="tool-time tabular" datetime={latest.timestamp}>
-            {formatShortTime(latest.timestamp)}
-          </time>
-          <span class="tool-card-chevron"><ChevronDown size={14} /></span>
-        </span>
-      </summary>
-      <div class="tool-steps-list">
-        {#each messages as step, idx (step.id)}
-          <article
-            class="msg is-tool tool-step-item"
-            id={`chat-message-${step.id}`}
-            tabindex="-1"
-            oncontextmenu={(event) =>
-              oncontextmenu(event, {
-                id: step.id,
-                text: step.content,
-                source: { type: "message", message_id: step.id },
-              })}
-          >
-            <details class="tool-step-detail">
-              <summary class="tool-step-head">
-                <span class="tool-step-index tabular">{idx + 1}.</span>
-                <span class="tool-card-title" data-quote-content>
-                  {toolSummaryLine(step.content)}
+    <div class="phase-rail-root">
+      <!-- Compact Fluid Header -->
+      <button
+        type="button"
+        class="rail-summary-bar"
+        aria-expanded={rootOpen}
+        onclick={toggleRoot}
+      >
+        <span class="rail-summary-left">
+          {#if isRunning}
+            <span class="summary-status-dot is-live" aria-hidden="true">
+              <span class="pulse-ring"></span>
+              <span class="pulse-dot"></span>
+            </span>
+          {:else if hasUnhealedError}
+            <span class="summary-status-dot is-err" aria-hidden="true"></span>
+          {:else}
+            <span class="summary-status-check" aria-hidden="true"><Check size={11} /></span>
+          {/if}
+
+          <span class="summary-count tabular" class:shimmer-text={isRunning}>
+            {#if isRunning}
+              进行中 · {views.length} 步
+            {:else}
+              已完成 {views.length} 步
+            {/if}
+          </span>
+
+          {#if phaseMode}
+            <span class="summary-breadcrumbs">
+              {#each chapters as chapter, idx (chapter.key)}
+                {#if idx > 0}
+                  <span class="crumb-sep" aria-hidden="true"><ArrowRight size={10} /></span>
+                {/if}
+                <span
+                  class="crumb-item"
+                  class:is-live={isRunning && idx === chapters.length - 1}
+                >
+                  {chapter.label ?? "其他操作"}
+                  <span class="crumb-count tabular">({chapter.steps.length})</span>
                 </span>
-                <time class="tool-time tabular" datetime={step.timestamp}>
-                  {formatShortTime(step.timestamp)}
-                </time>
-                <span class="tool-card-chevron"><ChevronDown size={13} /></span>
-              </summary>
-              <div class="tool-card-body">
-                <pre data-quote-content>{step.content}</pre>
+              {/each}
+            </span>
+          {:else}
+            <span class="summary-latest">
+              {isRunning && liveSummary ? liveSummary : latest.intent}
+            </span>
+          {/if}
+        </span>
+
+        <span class="rail-summary-right">
+          {#if retryCount > 0 && !hasUnhealedError}
+            <span class="step-badge tabular" data-tone="warn">{retryCount} 次重试</span>
+          {/if}
+          <time class="step-duration tabular" datetime={latest.message.timestamp}>
+            {formatShortTime(latest.message.timestamp)}
+          </time>
+          <span class="rail-chevron" class:is-open={rootOpen}><ChevronDown size={14} /></span>
+        </span>
+      </button>
+
+      <!-- Expandable Rail Content -->
+      {#if rootOpen}
+        <div class="rail-reveal">
+          {#if phaseMode}
+            <div class="outer-rail">
+              <div class="rail-track" aria-hidden="true">
+                {#if isRunning}
+                  <span class="rail-flow"></span>
+                {/if}
               </div>
-            </details>
-          </article>
-        {/each}
-      </div>
-    </details>
+
+              {#each chapters as chapter, idx (chapter.key)}
+                {@const isLast = idx === chapters.length - 1}
+                {@const isLiveChapter = isRunning && isLast}
+                {@const expanded = isChapterOpen(chapter, idx)}
+                {@const peekId = !expanded ? peekedByChapter[chapter.key] : undefined}
+                {@const peekStep = peekId
+                  ? chapter.steps.find((s) => s.message.id === peekId)
+                  : undefined}
+                {@const lastStep = chapter.steps.at(-1)}
+
+                <section class="chapter-item">
+                  <span
+                    class="chapter-node"
+                    data-tone={chapterTone(chapter, isLiveChapter)}
+                    aria-hidden="true"
+                  >
+                    {#if isLiveChapter}
+                      <span class="pulse-ring"></span>
+                    {/if}
+                    {@render toolIcon(chapterIconKind(chapter), 12)}
+                  </span>
+
+                  <div
+                    class="chapter-shell"
+                    class:is-live={isLiveChapter}
+                    class:is-framed={expanded || Boolean(peekStep)}
+                  >
+                    <div class="chapter-head">
+                      <button
+                        type="button"
+                        class="chapter-title-btn"
+                        aria-expanded={expanded}
+                        onclick={() => toggleChapter(chapter, idx)}
+                      >
+                        <span class="chapter-title">{chapter.label ?? "步骤"}</span>
+                        <span class="chapter-count tabular">{chapter.steps.length} 步</span>
+                        {#if chapter.linesChanged > 0}
+                          <span class="step-badge tabular" data-tone="accent">
+                            {chapter.linesChanged} 行
+                          </span>
+                        {/if}
+                        {#if chapter.healed}
+                          <span class="step-badge" data-tone="warn">重试后通过</span>
+                        {:else if chapter.unhealed}
+                          <span class="step-badge" data-tone="err">失败</span>
+                        {/if}
+                      </button>
+
+                      {#if !expanded}
+                        <div class="chapter-chips">
+                          {#each chapter.steps as step (step.message.id)}
+                            {@const chipLabel = step.chip ?? step.intent}
+                            <button
+                              type="button"
+                              class="mini-chip"
+                              class:is-active={peekId === step.message.id}
+                              class:is-err={step.failed}
+                              title={step.intent}
+                              onclick={(event) => togglePeek(chapter.key, step.message.id, event)}
+                            >
+                              {#if step.failed}
+                                <span class="mini-chip-dot" aria-hidden="true"></span>
+                              {/if}
+                              <span>{chipLabel}</span>
+                            </button>
+                          {/each}
+                        </div>
+                      {:else}
+                        <span class="chapter-subtitle" class:shimmer-text={isLiveChapter}>
+                          {isLiveChapter && liveSummary ? liveSummary : lastStep?.intent ?? ""}
+                        </span>
+                      {/if}
+
+                      <button
+                        type="button"
+                        class="chapter-toggle-btn"
+                        aria-expanded={expanded}
+                        title={expanded ? "收起章节" : "展开完整子轨道"}
+                        onclick={() => toggleChapter(chapter, idx)}
+                      >
+                        <span class="toggle-word">{expanded ? "收起" : "展开"}</span>
+                        <span class="rail-chevron" class:is-open={expanded}>
+                          <ChevronDown size={13} />
+                        </span>
+                      </button>
+                    </div>
+
+                    {#if !expanded && peekStep}
+                      <article
+                        class="msg is-tool chapter-peek"
+                        tabindex="-1"
+                        oncontextmenu={(event) => openMenu(event, peekStep)}
+                      >
+                        <ToolStepDetail
+                          step={peekStep}
+                          showHeader={true}
+                          onclose={() => closePeek(chapter.key)}
+                        />
+                      </article>
+                    {/if}
+
+                    {#if expanded}
+                      <div class="sub-rail">
+                        <div class="sub-rail-track" aria-hidden="true">
+                          {#if isLiveChapter}
+                            <span class="rail-flow"></span>
+                          {/if}
+                        </div>
+                        {#each chapter.steps as step (step.message.id)}
+                          {@render railStepRow(step, true)}
+                        {/each}
+                        {#if isLiveChapter && liveSummary}
+                          {@render liveStepRow(liveSummary, true)}
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                </section>
+              {/each}
+            </div>
+          {:else}
+            <div class="flat-rail">
+              <div class="rail-track flat-track" aria-hidden="true">
+                {#if isRunning}
+                  <span class="rail-flow"></span>
+                {/if}
+              </div>
+              {#each views as step (step.message.id)}
+                {@render railStepRow(step, false)}
+              {/each}
+              {#if isRunning && liveSummary}
+                {@render liveStepRow(liveSummary, false)}
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </div>
   {/if}
 </div>
 
 <style>
   .tool-group-row {
-    padding: 3px 24px 3px 70px;
+    padding: 4px 24px 4px 70px;
     max-width: 930px;
   }
 
@@ -113,38 +466,35 @@
     min-width: 0;
   }
 
-  .tool-card {
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-    background: var(--bg-surface);
-    overflow: hidden;
+  .single-rail,
+  .phase-rail-root {
+    min-width: 0;
   }
 
-  .tool-card-head {
-    list-style: none;
+  /* Top compact summary bar */
+  .rail-summary-bar {
+    width: 100%;
+    border: none;
+    background: transparent;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 7px 11px;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
     cursor: pointer;
     user-select: none;
+    text-align: left;
     color: var(--text-secondary);
-    transition: background 0.14s ease, color 0.14s ease;
+    transition: background 0.15s ease, color 0.15s ease;
   }
 
-  .tool-card-head::-webkit-details-marker,
-  .tool-step-head::-webkit-details-marker {
-    display: none;
-  }
-
-  .tool-card-head:hover,
-  .tool-step-head:hover {
-    background: var(--bg-surface-2);
+  .rail-summary-bar:hover {
+    background: var(--msg-hover-bg);
     color: var(--text-primary);
   }
 
-  .tool-card-left {
+  .rail-summary-left {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -152,106 +502,653 @@
     flex: 1;
   }
 
-  .tool-card-right {
+  .rail-summary-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+
+  .summary-status-dot {
+    position: relative;
+    width: 16px;
+    height: 16px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .summary-status-dot.is-err::after {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--status-danger);
+  }
+
+  .summary-status-check {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--status-success-soft);
+    color: var(--status-success);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .summary-count {
+    font-size: 12px;
+    font-weight: 550;
+    color: var(--text-primary);
+    flex-shrink: 0;
+  }
+
+  .summary-latest {
+    font-size: 12px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .summary-breadcrumbs {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--text-muted);
+    overflow: hidden;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .crumb-sep {
+    display: inline-flex;
+    opacity: 0.45;
+    flex-shrink: 0;
+  }
+
+  .crumb-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .crumb-item.is-live {
+    color: var(--status-running);
+    font-weight: 550;
+  }
+
+  .crumb-count {
+    opacity: 0.72;
+    font-size: 11px;
+  }
+
+  /* Outer & flat rails */
+  .outer-rail,
+  .flat-rail {
+    position: relative;
+    margin-left: 8px;
+    padding: 4px 0 4px 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .flat-rail {
+    gap: 2px;
+  }
+
+  .rail-track,
+  .sub-rail-track {
+    position: absolute;
+    left: 13.5px;
+    top: 14px;
+    bottom: 14px;
+    width: 1px;
+    background: var(--border-subtle);
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .flat-track {
+    left: 11.5px;
+  }
+
+  .sub-rail-track {
+    left: 9.5px;
+    top: 12px;
+    bottom: 12px;
+  }
+
+  .rail-flow {
+    display: block;
+    width: 100%;
+    height: 36px;
+    background: linear-gradient(
+      to bottom,
+      transparent,
+      var(--status-running),
+      transparent
+    );
+    animation: railFlow 1.65s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+
+  /* Phase chapters */
+  .chapter-item {
+    position: relative;
+    padding-left: 30px;
+    min-width: 0;
+  }
+
+  .chapter-node {
+    position: absolute;
+    left: 0;
+    top: 8px;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    z-index: 1;
+    background: var(--bg-surface-2);
+    color: var(--text-muted);
+  }
+
+  .chapter-node[data-tone="run"] {
+    background: var(--status-running-soft);
+    color: var(--status-running);
+  }
+
+  .chapter-node[data-tone="ok"] {
+    background: var(--status-success-soft);
+    color: var(--status-success);
+  }
+
+  .chapter-node[data-tone="err"] {
+    background: var(--status-danger-soft);
+    color: var(--status-danger);
+  }
+
+  .chapter-shell {
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    transition: border-color 0.18s ease, background 0.18s ease;
+    min-width: 0;
+  }
+
+  .chapter-shell:hover {
+    border-color: var(--border-subtle);
+  }
+
+  .chapter-shell.is-framed {
+    border-color: var(--border-subtle);
+    background: var(--bg-surface);
+  }
+
+  .chapter-shell.is-live {
+    border-color: color-mix(in srgb, var(--status-running) 34%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-running) 3.5%, var(--bg-surface));
+  }
+
+  .chapter-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    min-width: 0;
+  }
+
+  .chapter-title-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    flex-shrink: 0;
+    color: var(--text-primary);
+  }
+
+  .chapter-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .chapter-count {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface-2);
+    color: var(--text-muted);
+  }
+
+  .chapter-chips {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    flex: 1;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .chapter-chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mini-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 2px 7px;
+    background: var(--bg-surface-2);
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .mini-chip:hover {
+    color: var(--text-primary);
+    background: var(--bg-elevated);
+  }
+
+  .mini-chip.is-active {
+    background: var(--status-running-soft);
+    border-color: color-mix(in srgb, var(--status-running) 42%, transparent);
+    color: var(--text-primary);
+  }
+
+  .mini-chip-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--status-danger);
+    flex-shrink: 0;
+  }
+
+  .chapter-subtitle {
+    font-size: 12px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .chapter-toggle-btn {
+    border: none;
+    background: transparent;
+    padding: 2px 4px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: color 0.14s ease;
+  }
+
+  .chapter-toggle-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .chapter-peek {
+    border-top: 1px solid var(--border-subtle);
+    padding: 10px 11px;
+    animation: peekIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .sub-rail {
+    position: relative;
+    border-top: 1px solid var(--border-subtle);
+    padding: 6px 10px 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  /* Individual rail steps */
+  .rail-step {
+    position: relative;
+    padding-left: 26px;
+    min-width: 0;
+  }
+
+  .rail-step.is-sub {
+    padding-left: 22px;
+  }
+
+  .rail-node {
+    position: absolute;
+    left: 0;
+    top: 7px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    z-index: 1;
+    background: var(--bg-surface-2);
+    color: var(--text-muted);
+  }
+
+  .rail-node.is-sub {
+    width: 16px;
+    height: 16px;
+    left: 1px;
+    top: 7px;
+  }
+
+  .rail-node[data-tone="accent"] {
+    background: var(--status-running-soft);
+    color: var(--status-running);
+  }
+
+  .rail-node[data-tone="ok"] {
+    background: var(--status-success-soft);
+    color: var(--status-success);
+  }
+
+  .rail-node[data-tone="err"] {
+    background: var(--status-danger-soft);
+    color: var(--status-danger);
+  }
+
+  .live-node {
+    background: transparent;
+  }
+
+  .rail-step-shell {
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    transition: border-color 0.16s ease, background 0.16s ease;
+    min-width: 0;
+  }
+
+  .rail-step-shell.is-open {
+    border-color: var(--border-subtle);
+    background: var(--bg-surface);
+    margin: 3px 0;
+    padding: 4px 8px 8px;
+  }
+
+  .rail-step-head {
+    width: 100%;
+    border: none;
+    background: transparent;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 7px;
+    border-radius: var(--radius-xs);
+    cursor: pointer;
+    user-select: none;
+    text-align: left;
+    color: var(--text-secondary);
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .rail-step-shell.is-open > .rail-step-head {
+    padding: 3px 2px;
+  }
+
+  .rail-step-head:hover {
+    background: var(--msg-hover-bg);
+    color: var(--text-primary);
+  }
+
+  .rail-step-shell.is-open > .rail-step-head:hover {
+    background: transparent;
+  }
+
+  .rail-step-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .rail-step-intent {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .step-chip {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--bg-surface-2);
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 210px;
+    flex-shrink: 1;
+  }
+
+  .rail-step-right {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
   }
 
-  .tool-badge {
-    width: 20px;
-    height: 20px;
-    border-radius: 5px;
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-    background: var(--bg-surface-2);
-    color: var(--text-muted);
-  }
-
-  .tool-count-pill {
+  .step-badge {
     font-size: 11px;
     font-weight: 550;
     padding: 1px 6px;
     border-radius: var(--radius-pill);
-    background: var(--bg-surface-2);
-    color: var(--text-secondary);
     flex-shrink: 0;
   }
 
-  .tool-card-title {
-    font-family: var(--font-mono);
-    font-size: 12px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    flex: 1;
-    min-width: 0;
+  .step-badge[data-tone="ok"] {
+    background: var(--status-success-soft);
+    color: var(--status-success);
   }
 
-  .tool-time {
+  .step-badge[data-tone="err"] {
+    background: var(--status-danger-soft);
+    color: var(--status-danger);
+  }
+
+  .step-badge[data-tone="warn"] {
+    background: var(--status-warn-soft);
+    color: var(--status-warn);
+  }
+
+  .step-badge[data-tone="accent"] {
+    background: var(--status-running-soft);
+    color: var(--status-running);
+  }
+
+  .step-duration {
     font-size: 11px;
     color: var(--text-muted);
     flex-shrink: 0;
   }
 
-  .tool-card-chevron {
+  .rail-chevron {
     display: flex;
     flex-shrink: 0;
     color: var(--text-muted);
-    transition: transform 0.16s ease;
+    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  .tool-card[open] > .tool-card-head .tool-card-chevron,
-  .tool-step-detail[open] > .tool-step-head .tool-card-chevron {
+  .rail-chevron.is-open {
     transform: rotate(180deg);
   }
 
-  .tool-steps-list {
-    border-top: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
+  .rail-step-body {
+    padding-top: 7px;
+    animation: peekIn 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
-  .tool-step-item + .tool-step-item {
-    border-top: 1px solid var(--border-subtle);
+  .rail-reveal,
+  .sub-rail {
+    animation: peekIn 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
-  .tool-step-head {
-    list-style: none;
+  /* Live running row */
+  .live-row-content {
     display: flex;
     align-items: center;
-    gap: 7px;
-    padding: 6px 11px;
-    cursor: pointer;
-    user-select: none;
-    color: var(--text-secondary);
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 7px;
+    min-width: 0;
   }
 
-  .tool-step-index {
-    font-family: var(--font-mono);
+  .live-tag {
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--status-running);
     flex-shrink: 0;
   }
 
-  .tool-card-body {
-    border-top: 1px solid var(--border-subtle);
-    background: var(--bg-code);
-    padding: 10px 12px;
+  .pulse-ring {
+    position: absolute;
+    inset: 2px;
+    border-radius: 50%;
+    background: color-mix(in srgb, var(--status-running) 35%, transparent);
+    animation: livePulse 1.8s cubic-bezier(0.2, 0.8, 0.2, 1) infinite;
+    pointer-events: none;
   }
 
-  .tool-card-body pre {
-    max-height: 300px;
-    overflow-y: auto;
-    font-size: 12px;
-    line-height: 1.58;
+  .pulse-dot {
+    position: relative;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--status-running);
+  }
+
+  .shimmer-text {
+    font-size: 12.5px;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    background: linear-gradient(
+      105deg,
+      var(--text-muted) 0%,
+      var(--text-muted) 36%,
+      var(--text-primary) 50%,
+      var(--text-muted) 64%,
+      var(--text-muted) 100%
+    );
+    background-size: 240% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: textShimmer 2.3s linear infinite;
+  }
+
+  @keyframes livePulse {
+    0% {
+      transform: scale(1);
+      opacity: 0.72;
+    }
+    70%,
+    100% {
+      transform: scale(2.15);
+      opacity: 0;
+    }
+  }
+
+  @keyframes textShimmer {
+    0% {
+      background-position: 180% 0;
+    }
+    100% {
+      background-position: -180% 0;
+    }
+  }
+
+  @keyframes railFlow {
+    0% {
+      transform: translateY(-100%);
+      opacity: 0;
+    }
+    30%,
+    70% {
+      opacity: 0.9;
+    }
+    100% {
+      transform: translateY(280%);
+      opacity: 0;
+    }
+  }
+
+  @keyframes peekIn {
+    0% {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+    100% {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .pulse-ring,
+    .rail-flow,
+    .shimmer-text,
+    .chapter-peek,
+    .rail-step-body,
+    .rail-reveal,
+    .sub-rail {
+      animation: none;
+    }
+
+    .shimmer-text {
+      background: none;
+      color: var(--text-primary);
+    }
+
+    .rail-chevron {
+      transition: none;
+    }
   }
 
   @media (max-width: 600px) {
     .tool-group-row {
-      padding: 3px 12px 3px 12px;
+      padding: 4px 12px;
+    }
+
+    .summary-breadcrumbs,
+    .toggle-word,
+    .chapter-subtitle {
+      display: none;
+    }
+
+    .step-chip {
+      max-width: 130px;
     }
   }
 </style>

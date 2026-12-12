@@ -23,6 +23,26 @@ fn pending_effect(step: &crate::executor::ExecutorStep) -> Option<String> {
     }
 }
 
+fn running_step_summary(step: &crate::executor::ExecutorStep) -> Option<String> {
+    use crate::executor::ExecutorStep;
+    let pick = |intent: &str, fallback: String| {
+        let trimmed = intent.trim();
+        if trimmed.is_empty() { fallback } else { trimmed.to_owned() }
+    };
+    match step {
+        ExecutorStep::Read { file, intent, .. } => Some(pick(intent, format!("读取 {file}"))),
+        ExecutorStep::Inspect { path, intent, .. } => Some(pick(intent, format!("检查 {path}"))),
+        ExecutorStep::Edit { file, intent, .. } | ExecutorStep::Replace { file, intent, .. } => {
+            Some(pick(intent, format!("修改 {file}")))
+        }
+        ExecutorStep::Run { intent, .. } => Some(pick(intent, "运行命令".into())),
+        ExecutorStep::GenerateImage { filename, intent, .. } => Some(pick(intent, format!("生成图像 {filename}"))),
+        ExecutorStep::ListModels { intent } => Some(pick(intent, "查询可委派模型".into())),
+        ExecutorStep::Conversation { intent, .. } => Some(pick(intent, "查询对话与待办".into())),
+        _ => None,
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct ReviewedCompletion {
     summary: String,
@@ -1262,6 +1282,10 @@ impl RunContext {
                 Box::pin(self.wait_owned_task(node, executor, user_seq, control, *task_id, waiting)).await?;
             }
         }
+        if let Some(summary) = running_step_summary(&step) {
+            let summary = self.runner.store.redact(&summary).await;
+            self.role_event(node, executor.model(), RoleStatus::Running, summary, TokenUsage::default()).await?;
+        }
         let action = executor.execute_step(step, Some(conversations));
         let result = if interruptible {
             self.wait(Some(stop), async { Ok(action.await) }).await
@@ -1324,7 +1348,12 @@ impl RunContext {
         // marker until the children have returned and integration is recorded.
         let store = &self.runner.store;
         let activity = if let Some((kind, text)) = executor.latest_chat().filter(|_| waiting || node.id != self.root || completion.is_none()) {
-            let message = store.role_draft(self.task, node.id, node.parent_id.into_iter().collect(), kind, text, None).await;
+            let mut message = store.role_draft(self.task, node.id, node.parent_id.into_iter().collect(), kind, text, None).await;
+            if kind == ChatKind::Tool {
+                if let Some(step) = executor.latest_chat_tool() {
+                    store.attach_tool_step(&mut message, step).await;
+                }
+            }
             let mut acquisition = None;
             if kind == ChatKind::Tool {
                 executor.set_latest_activity_id(message.id);

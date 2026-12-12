@@ -1,0 +1,343 @@
+<script lang="ts">
+  import { Check, Copy, X } from "@lucide/svelte";
+  import type { ToolStepView } from "../lib/tool-steps";
+  import { toolKindLabel } from "../lib/tool-steps";
+  import { formatShortTime } from "../lib/format";
+
+  let {
+    step,
+    showHeader = false,
+    onclose,
+  }: {
+    step: ToolStepView;
+    showHeader?: boolean;
+    onclose?: () => void;
+  } = $props();
+
+  let copied = $state(false);
+  let copyTimer = 0;
+
+  async function copyCommand(command: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(command);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts.
+    }
+    copied = true;
+    window.clearTimeout(copyTimer);
+    copyTimer = window.setTimeout(() => {
+      copied = false;
+    }, 1200);
+  }
+</script>
+
+<div class="step-detail">
+  {#if showHeader}
+    <div class="detail-head">
+      <div class="detail-head-main">
+        <span class="detail-intent" data-quote-content>{step.intent}</span>
+        <span class="detail-meta tabular">
+          {toolKindLabel(step.kind)} · {formatShortTime(step.message.timestamp)}{#if step.durationLabel} · {step.durationLabel}{/if}
+        </span>
+      </div>
+      <div class="detail-head-right">
+        {#if step.tool?.required}
+          <span class="step-pill tone-info">必选验收</span>
+        {/if}
+        {#if step.tool?.exit_code !== undefined}
+          <span class="step-pill tabular" class:tone-ok={step.tool.exit_code === 0} class:tone-err={step.tool.exit_code !== 0}>
+            exit {step.tool.exit_code}
+          </span>
+        {/if}
+        {#if onclose}
+          <button type="button" class="icon-close" title="关闭速览" aria-label="关闭速览" onclick={onclose}>
+            <X size={13} />
+          </button>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
+  {#if step.tool?.kind === "run" && step.tool.command}
+    <div class="code-box">
+      <div class="code-bar">
+        <div class="cmd-line" title={step.tool.command}>
+          <span class="cmd-prompt">$</span>
+          <code class="cmd-text" data-quote-content>{step.tool.command}</code>
+        </div>
+        <button
+          type="button"
+          class="copy-btn"
+          onclick={(event) => {
+            event.stopPropagation();
+            if (step.tool?.command) void copyCommand(step.tool.command);
+          }}
+        >
+          {#if copied}
+            <Check size={12} />
+            <span>已复制</span>
+          {:else}
+            <Copy size={12} />
+            <span>复制命令</span>
+          {/if}
+        </button>
+      </div>
+
+      {#if step.tool.stdout || step.tool.stderr || step.tool.error}
+        <div class="code-streams">
+          {#if step.tool.stdout}
+            <pre class="stream-out" data-quote-content>{step.tool.stdout}</pre>
+          {/if}
+          {#if step.tool.stderr}
+            <div class="stream-err">
+              <div class="stream-err-label">stderr</div>
+              <pre data-quote-content>{step.tool.stderr}</pre>
+            </div>
+          {:else if step.tool.error}
+            <div class="stream-err">
+              <pre data-quote-content>{step.tool.error}</pre>
+            </div>
+          {/if}
+        </div>
+      {:else}
+        <div class="code-empty">无输出</div>
+      {/if}
+    </div>
+  {:else if step.tool}
+    <div class="code-box">
+      {#if step.tool.target || step.tool.lines_changed !== undefined}
+        <div class="code-bar">
+          <span class="target-path" title={step.tool.target ?? ""}>{step.tool.target ?? toolKindLabel(step.kind)}</span>
+          {#if step.tool.lines_changed !== undefined}
+            <span class="step-pill tone-info tabular">变更 {step.tool.lines_changed} 行</span>
+          {/if}
+        </div>
+      {/if}
+      {#if step.tool.error}
+        <div class="code-streams">
+          <div class="stream-err">
+            <pre data-quote-content>{step.tool.error}</pre>
+          </div>
+        </div>
+      {/if}
+      {#if step.tool.output}
+        <div class="code-streams">
+          <pre class="stream-out" data-quote-content>{step.tool.output}</pre>
+        </div>
+      {:else if !step.tool.error}
+        <div class="code-empty">无输出</div>
+      {/if}
+    </div>
+  {:else}
+    <div class="code-box">
+      <div class="code-streams">
+        <pre class="stream-out" data-quote-content>{step.message.content}</pre>
+      </div>
+    </div>
+  {/if}
+</div>
+
+<style>
+  .step-detail {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .detail-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .detail-head-main {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .detail-intent {
+    font-size: 12.5px;
+    font-weight: 550;
+    color: var(--text-primary);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+
+  .detail-meta {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .detail-head-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .icon-close {
+    width: 22px;
+    height: 22px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .icon-close:hover {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+
+  .code-box {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-code);
+    overflow: hidden;
+    min-width: 0;
+  }
+
+  .code-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    min-width: 0;
+  }
+
+  .cmd-line {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .cmd-prompt {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--status-running);
+    flex-shrink: 0;
+    user-select: none;
+  }
+
+  .cmd-text,
+  .target-path {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    line-height: 1.48;
+  }
+
+  .copy-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: none;
+    border-radius: 6px;
+    padding: 3px 7px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .copy-btn:hover {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+
+  .code-streams {
+    padding: 9px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .stream-out {
+    margin: 0;
+    max-height: 280px;
+    overflow: auto;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.56;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .stream-err {
+    border-radius: 6px;
+    padding: 7px 9px;
+    background: var(--status-danger-soft);
+    border: 1px solid color-mix(in srgb, var(--status-danger) 24%, transparent);
+    color: var(--status-danger);
+  }
+
+  .stream-err-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    margin-bottom: 3px;
+    opacity: 0.9;
+  }
+
+  .stream-err pre {
+    margin: 0;
+    max-height: 220px;
+    overflow: auto;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.52;
+    color: var(--status-danger);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .code-empty {
+    padding: 8px 11px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .step-pill {
+    font-size: 11px;
+    font-weight: 550;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    flex-shrink: 0;
+  }
+
+  .tone-ok {
+    background: var(--status-success-soft);
+    color: var(--status-success);
+  }
+
+  .tone-err {
+    background: var(--status-danger-soft);
+    color: var(--status-danger);
+  }
+
+  .tone-info {
+    background: var(--status-running-soft);
+    color: var(--status-running);
+  }
+</style>

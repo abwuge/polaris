@@ -7,5 +7,6 @@ import type { ChatQuote } from "./ChatQuote";
 import type { ChatSender } from "./ChatSender";
 import type { ImageAttachment } from "./ImageAttachment";
 import type { TaskId } from "./TaskId";
+import type { ToolStep } from "./ToolStep";
 
-export type ChatMessage = { id: string, seq: number, task_id: TaskId, timestamp: string, sender: ChatSender, recipients: Array<AgentId>, kind: ChatKind, content: string, reply_to: string | null, quote: ChatQuote | null, private: boolean, images?: Array<ImageAttachment>, artifacts?: Array<ArtifactRef>, deliveries: Array<ChatDelivery>, };
+export type ChatMessage = { id: string, seq: number, task_id: TaskId, timestamp: string, sender: ChatSender, recipients: Array<AgentId>, kind: ChatKind, content: string, tool?: ToolStep, reply_to: string | null, quote: ChatQuote | null, private: boolean, images?: Array<ImageAttachment>, artifacts?: Array<ArtifactRef>, deliveries: Array<ChatDelivery>, };

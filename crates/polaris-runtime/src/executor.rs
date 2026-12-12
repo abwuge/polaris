@@ -236,6 +236,7 @@ impl From<DelegatedRole> for polaris_core::AgentRole {
 pub(crate) struct OperationPlan {
     pub steps: Vec<ExecutorStep>,
     pub review_criteria: Vec<String>,
+    pub phase: Option<String>,
 }
 
 enum ModelDecision {
@@ -273,6 +274,8 @@ pub struct Executor {
     pub(crate) task_tokens_left: Option<u64>,
     waiting_need:Option<String>,
     last_read: Option<(usize, String)>,
+    last_run_streams: Option<(String, String)>,
+    last_tool: Option<polaris_core::ToolStep>,
     pub(crate) model_limits: Option<polaris_core::ModelLimits>,
     durable: Option<(Arc<crate::Store>, polaris_core::TaskId, polaris_core::AgentId)>,
 }
@@ -306,6 +309,8 @@ struct ExecutorState {
     pending_intervention: Option<String>,
     followup: Option<String>,
     title_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_phase: Option<String>,
 }
 
 type ExecutorBatch = (Vec<HistoryEntry>, Vec<FileObservation>);
@@ -377,6 +382,7 @@ impl Executor {
                 pending_input: Vec::new(), inflight: None, followup: None, task_title: None,
                 active_assignment: None, project_peers: None,
                 observations_delivered_through: 0, pending_intervention: None,
+                current_phase: None,
             },
             baseline: None,
             history: Vec::new(),
@@ -396,6 +402,8 @@ impl Executor {
             task_tokens_left: None,
             waiting_need: None,
             last_read: None,
+            last_run_streams: None,
+            last_tool: None,
             model_limits: None,
         }
     }
@@ -417,6 +425,7 @@ impl Executor {
 
     pub(crate) fn with_followup(mut self, context: String) -> Self {
         self.state.followup = Some(context);
+        self.state.current_phase = None;
         self
     }
 
@@ -798,6 +807,11 @@ impl Executor {
                     if std::mem::take(&mut self.state.title_requested) {
                         self.state.task_title = title;
                     }
+                    if let ModelDecision::Plan(plan) = &step {
+                        if let Some(phase) = &plan.phase {
+                            self.state.current_phase = Some(phase.clone());
+                        }
+                    }
                     let changes = reflection
                         .and_then(|checkpoint| checkpoint.result(&response.text));
                     break (step, changes);
@@ -823,10 +837,23 @@ impl Executor {
         self.last_write = None;
         self.last_check = None;
         self.last_read = None;
+        self.last_run_streams = None;
+        self.last_tool = None;
+        let started = std::time::Instant::now();
         if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. }) {
             self.track_workspace().await?;
         }
         let (observation, telemetry_line, truncated) = self.apply_step(&step, conversations).await?;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let run_streams = self.last_run_streams.take();
+        self.last_tool = build_tool_step(
+            &step,
+            &observation,
+            &telemetry_line,
+            run_streams,
+            duration_ms,
+            self.state.current_phase.clone(),
+        );
         let (read_total, content_digest) = self.last_read.take().unzip();
         self.push_history(HistoryEntry {
             read_total,
@@ -890,6 +917,7 @@ impl Executor {
         if let Some(text)=context.pointer("/user_message/content").and_then(|s|s.as_str()){
             self.waiting_need=Some(text.to_owned());
         }
+        self.state.current_phase = None;
         self.append_context(context.to_string());
     }
 
@@ -965,6 +993,10 @@ impl Executor {
             polaris_core::ChatKind::Reply
         };
         Some((kind, content))
+    }
+
+    pub fn latest_chat_tool(&self) -> Option<polaris_core::ToolStep> {
+        self.last_tool.clone()
     }
 
     pub(crate) fn set_latest_activity_id(&mut self, id: uuid::Uuid) {
@@ -1373,6 +1405,7 @@ impl Executor {
                 let stdout=truncate(&output.stdout,room.saturating_sub(stderr_len));
                 let stderr=truncate(&output.stderr,room.saturating_sub(stdout.len()));
                 let partial=stdout.len()<output.stdout.len() || stderr.len()<output.stderr.len();
+                self.last_run_streams = Some((stdout.to_owned(), stderr.to_owned()));
                 Ok((format!("exit={} stdout={} stderr={}",output.exit_code,stdout,stderr),line,partial))
             }
             ExecutorStep::Conversation { action, intent } => {
@@ -1530,6 +1563,7 @@ fn parse_decision(text: &str, waiting: bool) -> std::result::Result<(ModelDecisi
     fn decode(json: &str, waiting: bool) -> std::result::Result<(ModelDecision, Option<String>), String> {
         let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
         let title = value.get("task_title").and_then(|v| normalize_task_title(v.as_str()?));
+        let phase = value.get("phase").and_then(|v| normalize_phase(v.as_str()?));
         if waiting && value.get("reply").is_some() && value.get("step").is_none() && value.get("steps").is_none() {
             let reply = serde_json::from_value(value).map_err(|e| e.to_string())?;
             return Ok((ModelDecision::Reply(reply), title));
@@ -1544,7 +1578,7 @@ fn parse_decision(text: &str, waiting: bool) -> std::result::Result<(ModelDecisi
         } else {
             vec![serde_json::from_value(value).map_err(|e| e.to_string())?]
         };
-        Ok((ModelDecision::Plan(OperationPlan { steps, review_criteria }), title))
+        Ok((ModelDecision::Plan(OperationPlan { steps, review_criteria, phase }), title))
     }
 
     let text = text.trim();
@@ -1588,6 +1622,200 @@ fn normalize_task_title(title: &str) -> Option<String> {
     }
     let redacted = crate::util::scrub(title);
     (redacted.chars().count() <= 80).then_some(redacted)
+}
+
+fn normalize_phase(phase: &str) -> Option<String> {
+    if phase.chars().any(|c| {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '<' | '>' | '`')
+    }) {
+        return None;
+    }
+    let phase = phase.trim();
+    if phase.is_empty() || phase.chars().count() > 36 {
+        return None;
+    }
+    let redacted = crate::util::scrub(phase);
+    let trimmed = redacted.trim();
+    (!trimmed.is_empty() && trimmed.chars().count() <= 36).then(|| trimmed.to_owned())
+}
+
+fn non_empty_string(text: &str) -> Option<String> {
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn conversation_step_label(action: &ConversationAction) -> String {
+    match action {
+        ConversationAction::AncestorSources { .. } => "委派链来源".into(),
+        ConversationAction::TracePublication { .. } => "交付调查记录".into(),
+        ConversationAction::FindActivity { query, .. } => format!("项目记录 · {query}"),
+        ConversationAction::Search { query, .. } => format!("对话 · {query}"),
+        ConversationAction::LocateMessages { task_id, .. } => format!("定位对话 {task_id}"),
+        ConversationAction::GetTodo { id } => format!("待办 {id}"),
+        ConversationAction::UpdateTodo { title, .. } => format!("更新待办 · {title}"),
+        ConversationAction::RecordTodo { title, .. } => format!("登记待办 · {title}"),
+        ConversationAction::Read { task_id, .. } => format!("对话 {task_id}"),
+        ConversationAction::Send { task_id, .. } => format!("投递 {task_id}"),
+        ConversationAction::StartTask { goal, .. } => format!("子任务 · {}", truncate(goal, 32)),
+        ConversationAction::OwnedTasks => "所属子任务".into(),
+        ConversationAction::AwaitTask { task_id } => format!("等待 {task_id}"),
+        ConversationAction::StopTask { task_id } => format!("停止 {task_id}"),
+    }
+}
+
+fn build_tool_step(
+    step: &ExecutorStep,
+    observation: &str,
+    event: &StepEvent,
+    run_streams: Option<(String, String)>,
+    duration_ms: u64,
+    phase: Option<String>,
+) -> Option<polaris_core::ToolStep> {
+    use polaris_core::{ToolStep, ToolStepKind};
+    let call = match &event.kind {
+        EventKind::ToolCall(call) => Some(call),
+        _ => None,
+    };
+    let error = call.and_then(|c| c.error.clone());
+    let lines_changed = call.and_then(|c| c.lines_changed);
+    let exit_code = call.and_then(|c| c.exit_code);
+    match step {
+        ExecutorStep::Inspect { path, pattern, intent, .. } => Some(ToolStep {
+            kind: ToolStepKind::Inspect,
+            intent: intent.trim().to_owned(),
+            phase,
+            target: Some(match pattern {
+                Some(pattern) if !pattern.trim().is_empty() => format!("{path} ({pattern})"),
+                _ => path.clone(),
+            }),
+            command: None,
+            exit_code: None,
+            lines_changed: None,
+            duration_ms: Some(duration_ms),
+            required: false,
+            stdout: None,
+            stderr: None,
+            output: non_empty_string(observation),
+            error,
+        }),
+        ExecutorStep::Read { file, intent, .. } => Some(ToolStep {
+            kind: ToolStepKind::Read,
+            intent: intent.trim().to_owned(),
+            phase,
+            target: Some(file.clone()),
+            command: None,
+            exit_code: None,
+            lines_changed: None,
+            duration_ms: Some(duration_ms),
+            required: false,
+            stdout: None,
+            stderr: None,
+            output: non_empty_string(observation),
+            error,
+        }),
+        ExecutorStep::Edit { file, intent, .. } => Some(ToolStep {
+            kind: ToolStepKind::Edit,
+            intent: intent.trim().to_owned(),
+            phase,
+            target: Some(file.clone()),
+            command: None,
+            exit_code: None,
+            lines_changed,
+            duration_ms: Some(duration_ms),
+            required: false,
+            stdout: None,
+            stderr: None,
+            output: non_empty_string(observation),
+            error,
+        }),
+        ExecutorStep::Replace { file, intent, .. } => Some(ToolStep {
+            kind: ToolStepKind::Replace,
+            intent: intent.trim().to_owned(),
+            phase,
+            target: Some(file.clone()),
+            command: None,
+            exit_code: None,
+            lines_changed,
+            duration_ms: Some(duration_ms),
+            required: false,
+            stdout: None,
+            stderr: None,
+            output: non_empty_string(observation),
+            error,
+        }),
+        ExecutorStep::Run { command, intent, required } => {
+            let (stdout, stderr) = run_streams
+                .map(|(out, err)| (non_empty_string(&out), non_empty_string(&err)))
+                .unwrap_or((None, None));
+            Some(ToolStep {
+                kind: ToolStepKind::Run,
+                intent: intent.trim().to_owned(),
+                phase,
+                target: None,
+                command: Some(command.clone()),
+                exit_code,
+                lines_changed: None,
+                duration_ms: Some(duration_ms),
+                required: *required,
+                stdout,
+                stderr,
+                output: None,
+                error,
+            })
+        }
+        ExecutorStep::GenerateImage { filename, intent, .. } => Some(ToolStep {
+            kind: ToolStepKind::GenerateImage,
+            intent: intent.trim().to_owned(),
+            phase,
+            target: Some(filename.clone()),
+            command: None,
+            exit_code: None,
+            lines_changed: None,
+            duration_ms: Some(duration_ms),
+            required: false,
+            stdout: None,
+            stderr: None,
+            output: non_empty_string(observation),
+            error,
+        }),
+        ExecutorStep::ListModels { intent } => Some(ToolStep {
+            kind: ToolStepKind::ListModels,
+            intent: intent.trim().to_owned(),
+            phase,
+            target: None,
+            command: None,
+            exit_code: None,
+            lines_changed: None,
+            duration_ms: Some(duration_ms),
+            required: false,
+            stdout: None,
+            stderr: None,
+            output: non_empty_string(observation),
+            error,
+        }),
+        ExecutorStep::Conversation { action, intent } => Some(ToolStep {
+            kind: ToolStepKind::Conversation,
+            intent: intent.trim().to_owned(),
+            phase,
+            target: Some(conversation_step_label(action)),
+            command: None,
+            exit_code: None,
+            lines_changed: None,
+            duration_ms: Some(duration_ms),
+            required: false,
+            stdout: None,
+            stderr: None,
+            output: non_empty_string(observation),
+            error,
+        }),
+        ExecutorStep::Delegate { .. }
+        | ExecutorStep::Recall { .. }
+        | ExecutorStep::Report { .. }
+        | ExecutorStep::Blocked { .. }
+        | ExecutorStep::Reply { .. }
+        | ExecutorStep::Deliver { .. }
+        | ExecutorStep::Done { .. } => None,
+    }
 }
 
 fn find_json_object_end(text: &str, start: usize) -> Option<usize> {
@@ -2439,5 +2667,55 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(s, ExecutorStep::Done { .. }));
+    }
+
+    #[tokio::test]
+    async fn phase_inherits_across_steps_resets_on_followup_and_builds_structured_tool_receipt() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("demo.txt"), "hello world").unwrap();
+        let client = Scripted::new(vec![
+            response(r#"{"phase":"定位任务行组件","step":"read","file":"demo.txt","intent":"读取示例文件"}"#, 10),
+            response(r#"{"step":"run","command":"printf 'out-line\\n'; printf 'err-line\\n' >&2","intent":"检查标准输出与错误流","required":true}"#, 10),
+            response(r#"{"phase":"验证修改","step":"inspect","path":".","intent":"列出工作区"}"#, 10),
+        ]);
+        let mut ex = Executor::new(
+            client,
+            ModelId::from("test"),
+            ws.path().to_owned(),
+            "goal".into(),
+            vec![],
+        );
+
+        let (plan1, _) = ex.decide_step(None).await.unwrap();
+        ex.execute_step(plan1.steps.into_iter().next().unwrap(), None).await.unwrap();
+        let t1 = ex.latest_chat_tool().expect("read tool receipt");
+        assert_eq!(t1.kind, polaris_core::ToolStepKind::Read);
+        assert_eq!(t1.phase.as_deref(), Some("定位任务行组件"));
+        assert_eq!(t1.target.as_deref(), Some("demo.txt"));
+        assert_eq!(t1.intent, "读取示例文件");
+        assert_eq!(t1.output.as_deref(), Some("hello world"));
+
+        let (plan2, _) = ex.decide_step(None).await.unwrap();
+        ex.execute_step(plan2.steps.into_iter().next().unwrap(), None).await.unwrap();
+        let t2 = ex.latest_chat_tool().expect("run tool receipt");
+        assert_eq!(t2.kind, polaris_core::ToolStepKind::Run);
+        assert_eq!(t2.phase.as_deref(), Some("定位任务行组件"));
+        assert_eq!(t2.intent, "检查标准输出与错误流");
+        assert!(t2.required);
+        assert_eq!(t2.exit_code, Some(0));
+        assert_eq!(t2.stdout.as_deref(), Some("out-line"));
+        assert_eq!(t2.stderr.as_deref(), Some("err-line"));
+        assert!(t2.output.is_none());
+
+        let (plan3, _) = ex.decide_step(None).await.unwrap();
+        ex.execute_step(plan3.steps.into_iter().next().unwrap(), None).await.unwrap();
+        let t3 = ex.latest_chat_tool().expect("inspect tool receipt");
+        assert_eq!(t3.phase.as_deref(), Some("验证修改"));
+
+        ex = ex.with_followup("new follow-up request".into());
+        assert!(ex.state.current_phase.is_none());
+        assert!(normalize_phase("`bad`").is_none());
+        assert!(normalize_phase("line1\nline2").is_none());
+        assert!(normalize_phase(&"a".repeat(40)).is_none());
     }
 }

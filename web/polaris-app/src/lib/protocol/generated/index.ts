@@ -70,6 +70,8 @@ export * from "./TaskState";
 export * from "./TaskStatus";
 export * from "./TodoSource";
 export * from "./ToolCall";
+export * from "./ToolStep";
+export * from "./ToolStepKind";
 export * from "./Verification";
 export * from "./constants";
 export * from "./serde_json/JsonValue";
