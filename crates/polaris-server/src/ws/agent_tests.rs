@@ -131,3 +131,56 @@ async fn task_pin_overrides_role_settings_and_survives_followup_without_global_c
         different
     );
 }
+
+#[tokio::test]
+async fn worker_routes_a_real_tool_returns_the_receipt_and_closes_the_assignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = setup(dir.path()).await;
+    fs::write(dir.path().join("sample"), "evidence-234").unwrap();
+    let id = submit(&state, dir.path(), "extra").await.unwrap();
+    let calls = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let calls = fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+            if calls.ends_with("agent_close\n")
+                && state.store.get_task(id).await.unwrap().0.status != TaskStatus::Running
+            {
+                break calls;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("agent did not finish");
+    assert_eq!(
+        state.store.get_task(id).await.unwrap().0.status,
+        TaskStatus::Succeeded
+    );
+    let root = state.store.agents(id).await.unwrap().remove(0);
+    assert_eq!(root.result, "confirmed receipt");
+    let history = state.store.chat_messages(id).await.unwrap();
+    assert!(history
+        .iter()
+        .any(|m| m.tool.is_some() && m.content.contains("evidence-234")));
+    let events = state
+        .store
+        .events_after(id, polaris_core::EventSeq::ZERO)
+        .await
+        .unwrap();
+    assert!(events.iter().any(
+        |e| matches!(&e.kind, polaris_core::EventKind::RoleActivity {
+        input_tokens: 123, output_tokens: 7, model, .. } if model == "selected")
+    ));
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("agent_"))
+            .collect::<Vec<_>>(),
+        [
+            "agent_start",
+            "agent_poll",
+            "agent_input",
+            "agent_poll",
+            "agent_close"
+        ]
+    );
+}

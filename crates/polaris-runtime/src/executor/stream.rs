@@ -27,7 +27,7 @@ pub(super) struct Pending {
     context: crate::llm::capacity::ObservedContext,
 }
 
-struct Preview {
+pub(super) struct Preview {
     target: Option<Target>,
     secrets: Option<Vec<String>>,
     text: String,
@@ -546,7 +546,7 @@ impl Preview {
         }
     }
 
-    fn event(&mut self, event: StreamEvent) {
+    pub(super) fn event(&mut self, event: StreamEvent) {
         if !self.active {
             return;
         }
@@ -596,6 +596,24 @@ impl Drop for Preview {
 }
 
 impl Executor {
+    pub(super) async fn start_preview(&self) -> Preview {
+        let secrets = match &self.durable {
+            Some((store, ..)) => store.cached_secrets().await,
+            None => None,
+        };
+        let mut preview = Preview {
+            target: self.durable.clone(),
+            secrets,
+            text: String::new(),
+            tool_name: None,
+            tool_args: String::new(),
+            last: None,
+            active: true,
+        };
+        preview.send("等待模型响应".into(), None, false);
+        preview
+    }
+
     pub(super) async fn infer(
         &mut self,
         frame: crate::acquisition::Frame,
@@ -634,20 +652,7 @@ impl Executor {
             return self.finish_inference(infer.await, context);
         }
 
-        let secrets = match &self.durable {
-            Some((store, ..)) => store.cached_secrets().await,
-            None => None,
-        };
-        let mut preview = Preview {
-            target: self.durable.clone(),
-            secrets,
-            text: String::new(),
-            tool_name: None,
-            tool_args: String::new(),
-            last: None,
-            active: true,
-        };
-        preview.send("等待模型响应".into(), None, false);
+        let preview = self.start_preview().await;
         let preview = Arc::new(Mutex::new(preview));
         let sink_preview = preview.clone();
         let (tx, mut rx) = mpsc::channel(1);

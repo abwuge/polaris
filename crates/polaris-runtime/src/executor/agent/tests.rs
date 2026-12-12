@@ -1,0 +1,163 @@
+use super::*;
+use crate::llm::agent_evidence::fixture::{finish, Script};
+use serde_json::{json, Value};
+
+fn tool(id: &str, name: &str, args: Value) -> AgentEvent {
+    AgentEvent::Tool(FunctionCall {
+        name: name.into(),
+        call_id: id.into(),
+        arguments: args.to_string(),
+    })
+}
+
+fn setup(events: Vec<AgentEvent>) -> (tempfile::TempDir, Arc<Script>, Executor) {
+    let work = tempfile::tempdir().unwrap();
+    let script = Script::new(vec![events]);
+    let executor = Executor::new(
+        script.clone(),
+        ModelId::new("agent"),
+        work.path().into(),
+        "test role".into(),
+        vec![],
+    );
+    (work, script, executor)
+}
+
+#[tokio::test]
+async fn role_scope_and_schema_rejections_never_reach_the_workspace() {
+    let (work, script, mut executor) = setup(vec![
+        tool(
+            "a",
+            "delegate",
+            json!({"tasks":[],"intent":"scope violation"}),
+        ),
+        tool(
+            "b",
+            "edit",
+            json!({"file":"new","contents":"forbidden","unexpected":true,"intent":"invalid"}),
+        ),
+        tool("c", "read", json!({"file":"missing","intent":"inspect"})),
+        AgentEvent::Text(r#"{"step":"edit","file":"new","contents":"also forbidden"}"#.into()),
+        finish(),
+    ]);
+    let read = executor.step().await.unwrap();
+    assert!(
+        matches!(read.kind, EventKind::ToolCall(ref call) if call.tool=="read" && call.error.is_some())
+    );
+    let last = executor.step().await.unwrap();
+    assert!(matches!(last.kind, EventKind::ExecutorExited { .. }));
+    assert!(!work.path().join("new").exists());
+    let sent = script.assignments.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].tools.iter().any(|v| v["name"] == "delegate"));
+    let replies = script.replies.lock().unwrap();
+    assert!(matches!(&replies[0],AgentInput::ToolResult{call_id,is_error:true,..} if call_id=="a"));
+    assert!(
+        matches!(&replies[1],AgentInput::ToolResult{content, is_error:true,..} if content.contains("Exact parameters"))
+    );
+    assert!(matches!(&replies[2],AgentInput::ToolResult{call_id,is_error:true,..} if call_id=="c"));
+    assert_eq!(executor.take_usage().total(), 43);
+}
+
+#[tokio::test]
+async fn duplicate_tool_identifiers_cannot_repeat_effects() {
+    let (work, _, mut executor) = setup(vec![
+        tool(
+            "id",
+            "edit",
+            json!({"file":"note","contents":"once","intent":"write"}),
+        ),
+        tool(
+            "id",
+            "edit",
+            json!({"file":"note","contents":"twice","intent":"repeat"}),
+        ),
+    ]);
+    executor.step().await.unwrap();
+    assert!(executor
+        .step()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("重复"));
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("note")).unwrap(),
+        "once"
+    );
+}
+
+#[tokio::test]
+async fn terminal_acknowledgement_blocks_late_tools_and_preserves_usage() {
+    let (work, script, mut executor) = setup(vec![
+        tool("ok", "done", json!({"summary":"submitted"})),
+        tool(
+            "late",
+            "edit",
+            json!({"file":"late","contents":"forbidden","intent":"late"}),
+        ),
+        AgentEvent::Text("acknowledged".into()),
+        finish(),
+    ]);
+    executor.step().await.unwrap();
+    assert_eq!(executor.terminal_summary().as_deref(), Some("submitted"));
+    assert_eq!(executor.take_usage().total(), 43);
+    assert!(!work.path().join("late").exists());
+    let sent = script.replies.lock().unwrap();
+    assert!(matches!(&sent[0],AgentInput::ToolResult{call_id,is_error:false,..} if call_id=="ok"));
+    assert!(matches!(&sent[1],AgentInput::ToolResult{call_id,is_error:true,..} if call_id=="late"));
+}
+
+#[tokio::test]
+async fn delegation_yields_to_an_addressed_message_and_receives_the_report_in_one_session() {
+    let (_work, script, executor) = setup(vec![
+        tool(
+            "d",
+            "delegate",
+            json!({"tasks":[{"title":"child","role":"executor","instruction":"read",
+            "dod":{"criteria":[],"checks":[]}}],"intent":"delegate"}),
+        ),
+        finish(),
+        tool(
+            "reply",
+            "handoff",
+            json!({"reply":"child is working","handoffs":[]}),
+        ),
+        finish(),
+        AgentEvent::Text("verified".into()),
+        finish(),
+    ]);
+    let mut executor = executor.as_controller();
+    executor.step().await.unwrap();
+    let step = executor.begin_delegation();
+    assert_eq!(executor.take_usage().total(), 43);
+    executor.begin_waiting_request(json!({"user_message":{"content":"what is happening?"}}));
+    let (action, usage) = executor.decide_during_delegation().await.unwrap();
+    assert!(matches!(action, WaitingAction::Reply(_)));
+    assert_eq!(usage.total(), 43);
+    executor.finish_delegation(step, "child report".into());
+    executor.step().await.unwrap();
+    assert_eq!(executor.terminal_summary().as_deref(), Some("verified"));
+    assert_eq!(script.assignments.lock().unwrap().len(), 1);
+    let sent = script.replies.lock().unwrap();
+    assert!(matches!(&sent[0],AgentInput::ToolResult{call_id,is_error:false,..} if call_id=="d"));
+    assert!(matches!(&sent[1],AgentInput::Message{text,..} if text.contains("what is happening?")));
+    assert!(
+        matches!(&sent[2],AgentInput::ToolResult{call_id,is_error:false,..} if call_id=="reply")
+    );
+    assert!(matches!(&sent[3],AgentInput::Message{text,..} if text.contains("child report")));
+}
+
+#[tokio::test]
+async fn an_empty_end_turn_or_a_provider_failure_cannot_submit_the_task() {
+    for events in [
+        vec![finish()],
+        vec![
+            AgentEvent::Text("draft".into()),
+            AgentEvent::Failed("denied".into()),
+        ],
+    ] {
+        let (_work, _, mut executor) = setup(events);
+        assert!(executor.step().await.is_err());
+        assert!(executor.terminal_summary().is_none());
+    }
+}

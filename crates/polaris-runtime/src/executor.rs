@@ -27,6 +27,7 @@ mod acquisition_support;
 
 const EXECUTOR_SYSTEM: &str = include_str!("../../../prompts/executor.md");
 
+mod agent;
 mod files;
 mod native;
 mod stream;
@@ -255,7 +256,18 @@ pub(crate) enum WaitingAction {
     Reply(crate::chat::ChatReply),
 }
 
+struct DecisionInput {
+    text: String,
+    tool_calls: Vec<crate::llm::FunctionCall>,
+    usage: TokenUsage,
+}
+
+fn has_functions(client: &dyn LlmClient) -> bool {
+    client.agent().is_some() || client.supports_native_tools()
+}
+
 pub struct Executor {
+    assignment: Option<agent::Assignment>,
     pending_stream: Option<stream::Pending>,
     conversations: bool,
     memory_enabled: bool,
@@ -391,10 +403,11 @@ impl Executor {
         dod: Vec<String>,
     ) -> Self {
         Self {
+            assignment: None,
             pending_stream: None,
             conversations: false,
             memory_enabled: false,
-            system: if client.supports_native_tools() { native::instructions(false,false) } else { EXECUTOR_SYSTEM.into() },
+            system: if has_functions(client.as_ref()) { native::instructions(false,false) } else { EXECUTOR_SYSTEM.into() },
             prompt_cache_key: uuid::Uuid::new_v4().to_string(),
             client,
             model,
@@ -461,7 +474,7 @@ impl Executor {
         } else {
             "Suggest a title for the user's initial task.".to_owned()
         };
-        if self.client.supports_native_tools() {
+        if has_functions(self.client.as_ref()) {
             self.append_context(format!("{request} If you call a function with a task_title parameter, include the title there. Use the user's language and at most 80 characters of one-line plain text. Never add metadata to an ordinary answer."));
         } else {
             self.append_context(format!(
@@ -584,7 +597,7 @@ impl Executor {
     }
 
     pub fn as_controller(mut self) -> Self {
-        self.system = if self.client.supports_native_tools() { native::instructions(true,self.conversations) }
+        self.system = if has_functions(self.client.as_ref()) { native::instructions(true,self.conversations) }
             else { include_str!("../../../prompts/controller.md").into() };
         self.state.can_delegate = true;
         self
@@ -592,7 +605,7 @@ impl Executor {
 
     pub(crate) fn with_conversations(mut self) -> Self {
         self.conversations = true;
-        if self.client.supports_native_tools() { self.system = native::instructions(self.state.can_delegate,true); }
+        if has_functions(self.client.as_ref()) { self.system = native::instructions(self.state.can_delegate,true); }
         else { self.system.push_str(include_str!("../../../prompts/conversations.md")); }
         self
     }
@@ -703,7 +716,7 @@ impl Executor {
         }
         if client.supports_image_generation() {
             self.visual_tool = Some((client, staging));
-            if announce && self.client.supports_native_tools() {
+            if announce && has_functions(self.client.as_ref()) {
                 self.append_context("For image requests prefer generate_image. Deliver the validated PNG with deliver. Never repeat an uncertain generation.".into());
             } else if announce {
                 self.append_context("Native image generation is available through the current connection (account/model entitlement is checked by the provider). For concept images, illustrations, and visual designs, prefer this over writing drawing code. Use {\"step\":\"generate_image\",\"prompt\":\"self-contained detailed image brief\",\"filename\":\"concept.png\",\"size\":\"1536x1024\",\"intent\":\"why\"}. Sizes: auto, 1024x1024, 1536x1024, 1024x1536. The tool returns a validated file path; deliver that PNG using deliver. Do not claim image generation succeeded on a provider error or repeatedly retry an uncertain operation.".into());
@@ -791,6 +804,7 @@ impl Executor {
         let (step, changes) = loop {
             let tools;
             let response = {
+                let continuing = self.state.initialized;
                 let batch=self.freeze_input().await?;
                 self.checkpoint(None::<&()>, None).await?;
                 let mut frame=self.acquisition_frame();
@@ -810,13 +824,20 @@ impl Executor {
                     _ => None,
                 });
                 let accepted=frame.accepted_files.clone();
-                let mut request=self.request(batch.messages);
-                if waiting && self.client.supports_native_tools() {
-                    request.tools = self.functions(true);
-                }
-                tools = request.tools.clone();
-                request.context_items.extend(batch.output);
-                match self.infer(frame,lookup,batch.id,request,&tools,waiting).await {
+                let input = if self.client.agent().is_some() {
+                    tools = self.functions(waiting);
+                    self.next_agent_event(frame, lookup, batch, continuing).await
+                } else {
+                    let mut request = self.request(batch.messages);
+                    if waiting { request.tools = self.functions(true); }
+                    tools = request.tools.clone();
+                    request.context_items.extend(batch.output);
+                    self.infer(frame, lookup, batch.id, request, &tools, waiting).await
+                        .map(|response| DecisionInput {
+                            text: response.text, tool_calls: response.tool_calls, usage: response.usage,
+                        })
+                };
+                match input {
                     Ok(response) => {
                         self.state.inflight=None;
                         let proofs=accepted.lock().map(|mut f|std::mem::take(&mut *f)).unwrap_or_default();
@@ -918,6 +939,12 @@ impl Executor {
                             crate::chat::capture_project_rules(store,*task,*agent,&metadata).await;
                         }
                     }
+                    if let (Some(assignment), [call]) = (&mut self.assignment, response.tool_calls.as_slice()) {
+                        if let Some(usage) = assignment.acknowledge_boundary(call).await? {
+                            self.state.pending_call = None;
+                            self.pending_usage.add(usage);
+                        }
+                    }
                     let changes = reflection
                         .and_then(|checkpoint| checkpoint.result(&metadata));
                     break (step, changes);
@@ -925,7 +952,12 @@ impl Executor {
                 Err(error) if format_repairs < 2 => {
                     format_repairs += 1;
                     if let Some(call) = &mut self.state.pending_call {
-                        call.feedback = Some(format!("Rejected before execution: {error}. Submit a corrected call using the advertised arguments."));
+                        let schema = self.assignment.as_mut().and_then(|assignment| {
+                            assignment.failed = true;
+                            let name = &response.tool_calls.first()?.name;
+                            tools.iter().find(|tool| tool["name"] == *name)
+                        }).map(|tool| format!(" Exact parameters: {}", tool["parameters"])).unwrap_or_default();
+                        call.feedback = Some(format!("Rejected before execution: {error}. Submit a corrected call using the advertised arguments.{schema}"));
                     } else if !tools.is_empty() {
                         self.append_context(format!("{error}. Reply directly or call one available function."));
                     } else {
@@ -961,6 +993,10 @@ impl Executor {
             self.track_workspace().await?;
         }
         let (observation, telemetry_line, truncated) = self.run_operation(&step, conversations).await?;
+        if let Some(assignment) = &mut self.assignment {
+            assignment.failed = matches!(&telemetry_line.kind, EventKind::ToolCall(call)
+                if call.error.is_some() || call.exit_code.is_some_and(|code| code != 0));
+        }
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let run_streams = self.last_run_streams.take();
         let edit_diff = self.last_edit_diff.take();
@@ -1016,7 +1052,7 @@ impl Executor {
     }
 
     fn functions(&self, waiting: bool) -> Vec<serde_json::Value> {
-        if self.client.supports_native_tools() {
+        if has_functions(self.client.as_ref()) {
             native::tools(self.state.can_delegate, self.conversations, self.visual_tool.is_some(), self.memory_enabled, waiting)
         } else { vec![] }
     }
