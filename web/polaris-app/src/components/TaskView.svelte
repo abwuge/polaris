@@ -22,6 +22,7 @@
   let goal = $state("");
   const clipboard = new ClipboardImages();
   let useMemory = $state(true);
+  let allRoles = $state(false);
   let changingModel = $state(false);
   const reasoningStorageKey = "polaris.task-reasoning";
   let preferences = $state(readReasoningPreferences());
@@ -50,6 +51,7 @@
     provider_id: primary.id,
     model: primary.default_model,
     effort: getEffort(primary.id, primary.default_model, primaryModel),
+    ...(allRoles ? { all_roles: true } : {}),
   });
 
   function readReasoningPreferences(): Record<string, unknown> {
@@ -102,6 +104,7 @@
       goal = "";
       clipboard.clear();
       useMemory = true;
+      allRoles = false;
     }
     busy = false;
   }
@@ -216,7 +219,7 @@
         <div class="composer-footer">
           <div class="composer-meta">
             {#if reasoning?.model}
-              <TaskModelMenu {session} {reasoning} {primaryModel} bind:busy={changingModel} disabled={busy}
+              <TaskModelMenu {session} {reasoning} {primaryModel} bind:allRoles bind:busy={changingModel} disabled={busy}
                 getEffort={(id, model) => getEffort(id, model.id, model)} onEffortChange={chooseReasoning} />
             {/if}
             <WorkspacePicker {session} current={resolvedWorkspace} onChoose={(path) => session.chooseProjectWorkspace(path)} />

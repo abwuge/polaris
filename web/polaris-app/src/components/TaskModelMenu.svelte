@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Check, ChevronDown, LoaderCircle, Sparkles } from "@lucide/svelte";
+  import { Check, ChevronDown, LoaderCircle, Sparkles, Users } from "@lucide/svelte";
   import type { ModelOption, TaskReasoning } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import TaskModelEffort from "./TaskModelEffort.svelte";
@@ -8,6 +8,7 @@
     session,
     reasoning,
     primaryModel,
+    allRoles = $bindable(false),
     busy = $bindable(false),
     disabled = false,
     getEffort,
@@ -16,6 +17,7 @@
     session: Session;
     reasoning: TaskReasoning;
     primaryModel: ModelOption | undefined;
+    allRoles: boolean;
     busy?: boolean;
     disabled?: boolean;
     getEffort: (providerId: string, model: ModelOption) => string;
@@ -83,13 +85,15 @@
 <div class="task-control" role="group" bind:this={root}>
   {#key JSON.stringify([session.connectionProfileId, reasoning.provider_id, reasoning.model])}
     <TaskModelEffort bind:button={trigger} buttonClass="task-control-trigger"
-      label={`切换主模型，当前 ${reasoning.model}`} {listId} expanded={open} disabled={blocked}
+      label={`切换主模型，当前 ${reasoning.model}${allRoles ? "，所有角色" : ""}`} {listId} expanded={open} disabled={blocked}
       levels={primaryModel?.reasoning_efforts ?? []}
       effort={reasoning.effort}
       onEffortChange={(effort) => onEffortChange(reasoning.provider_id, reasoning.model, effort)}
       onclick={() => { open = !open; }}>
       {#if session.modelCatalogs[reasoning.provider_id]?.status === "loading"}
         <LoaderCircle size={13} class="spin" aria-label="正在加载模型目录" />
+      {:else if allRoles}
+        <Users size={13} /> 全员
       {:else}
         <Sparkles size={13} />
       {/if}
@@ -98,6 +102,10 @@
   {/key}
   {#if open}
     <div id={listId} class="task-control-popup" aria-label="主模型列表">
+      <label class="switch-row">
+        所有角色使用此模型和强度
+        <input type="checkbox" role="switch" bind:checked={allRoles} />
+      </label>
       {#each connections as provider (provider.profile.id)}
         {@const id = provider.profile.id}
         {@const catalog = session.modelCatalogs[id]}
@@ -127,3 +135,13 @@
     </div>
   {/if}
 </div>
+
+<style>
+  .switch-row {
+    display: flex;
+    justify-content: space-between;
+    padding: 7px 9px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 12px;
+  }
+</style>

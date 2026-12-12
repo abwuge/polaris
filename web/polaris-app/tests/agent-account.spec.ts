@@ -133,3 +133,57 @@ test('account plugins with a browser login retain the external authorization lin
   await page.getByRole('button', { name: '取消登录' }).click();
   await expect(page.getByRole('button', { name: '打开登录页' })).toHaveCount(0);
 });
+
+test('pinning all roles preserves the selected model and effort for just this task', async ({ page }) => {
+  const submitted: unknown[] = [];
+  const writes: string[] = [];
+  await openFixtureApp(page, {
+    command(command) {
+      switch (command.type) {
+        case 'list_plugins':
+          return { type: 'plugin_list', plugins: [plugin] };
+        case 'list_providers':
+          return { type: 'provider_list', pending_login: null, protocols: ['team'], providers: [provider(true)] };
+        case 'list_provider_models':
+          return { type: 'provider_models', provider_id: providerId, models: [{
+            id: 'suite', name: 'Team Suite', capabilities: null, cost_hint: null,
+            reasoning_efforts: ['fast', 'careful'], default_reasoning_effort: 'fast',
+          }] };
+        case 'set_primary_model':
+        case 'save_settings':
+          writes.push(command.type);
+          break;
+        case 'start_task':
+          submitted.push(command.reasoning);
+          return { type: 'task_started', task_id: 'layout-task-0' };
+      }
+    },
+  });
+  const trigger = page.getByRole('button', { name: /切换主模型/ });
+  const pin = page.getByRole('switch', { name: '所有角色使用此模型和强度' });
+  await trigger.click();
+  await expect(pin).not.toBeChecked();
+  await pin.check();
+  await expect(pin).toBeChecked();
+  await page.keyboard.press('Escape');
+  await expect(trigger).toContainText('全员');
+  await trigger.hover();
+  await page.getByRole('slider', { name: '思考强度', exact: true }).press('End');
+  await expect(trigger).toContainText('careful');
+  const submit = async () => {
+    await page.getByRole('textbox', { name: '任务目标' }).fill('model assignment');
+    await page.getByRole('button', { name: '开始任务' }).click();
+    await expect(page.getByRole('button', { name: '运行详情' })).toBeVisible();
+  };
+  await submit();
+  await page.getByRole('button', { name: /^新建任务/ }).click();
+  await trigger.click();
+  await expect(pin).not.toBeChecked();
+  await page.keyboard.press('Escape');
+  await submit();
+  expect(submitted).toEqual([
+    { provider_id: providerId, model: 'suite', effort: 'careful', all_roles: true },
+    { provider_id: providerId, model: 'suite', effort: 'careful' },
+  ]);
+  expect(writes).toEqual([]);
+});
