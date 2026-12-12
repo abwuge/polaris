@@ -16,6 +16,8 @@ pub enum ClientError {
     Encode(String),
     #[error("decode error: {0}")]
     Decode(String),
+    #[error("outgoing command queue full")]
+    QueueFull,
     #[error("disconnected")]
     Disconnected,
     #[error("hello rejected: {0}")]

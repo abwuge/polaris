@@ -16,8 +16,8 @@ use crate::{
 /// caller pulls from `events` and pushes via `send`.
 pub struct Client {
     seq: SeqGen,
-    out_tx: mpsc::UnboundedSender<Frame<Command>>,
-    events: Mutex<mpsc::UnboundedReceiver<ServerEvent>>,
+    out_tx: mpsc::Sender<Frame<Command>>,
+    events: Mutex<mpsc::Receiver<ServerEvent>>,
 }
 
 impl Client {
@@ -28,8 +28,8 @@ impl Client {
             .map_err(|e| ClientError::Connection(e.to_string()))?;
         let (mut sink, mut stream) = ws.split();
 
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Frame<Command>>();
-        let (in_tx, in_rx) = mpsc::unbounded_channel::<ServerEvent>();
+        let (out_tx, mut out_rx) = mpsc::channel::<Frame<Command>>(8);
+        let (in_tx, in_rx) = mpsc::channel::<ServerEvent>(8);
 
         let seq = SeqGen::default();
         let hello = frame_command(seq.next(), make_hello(&opts));
@@ -48,18 +48,14 @@ impl Client {
             _ => return Err(ClientError::Disconnected),
         };
         let parsed = parse_event(&first)?;
-        match parsed.payload {
-            ServerEvent::HelloAccepted { .. } => {
-                // Forward this Hello response too so callers can see it if they want.
-                let _ = in_tx.send(parsed.payload.clone());
-            }
-            ServerEvent::HelloRejected { reason } => {
-                return Err(ClientError::HelloRejected(reason));
-            }
-            other => {
-                let _ = in_tx.send(other);
-            }
+        if let ServerEvent::HelloRejected { reason } = parsed.payload {
+            return Err(ClientError::HelloRejected(reason));
         }
+        // Preserve the handshake event for next_event and try_drain.
+        in_tx
+            .send(parsed.payload)
+            .await
+            .map_err(|_| ClientError::Disconnected)?;
 
         // Writer task.
         tokio::spawn(async move {
@@ -79,13 +75,12 @@ impl Client {
         });
 
         // Reader task.
-        let in_tx2 = in_tx.clone();
         tokio::spawn(async move {
             while let Some(msg) = stream.next().await {
                 match msg {
                     Ok(tungstenite::Message::Text(t)) => match parse_event(&t) {
                         Ok(frame) => {
-                            if in_tx2.send(frame.payload).is_err() {
+                            if in_tx.send(frame.payload).await.is_err() {
                                 break;
                             }
                         }
@@ -109,12 +104,14 @@ impl Client {
         }))
     }
 
+    /// Enqueue without blocking. A saturated client can retry after draining events.
     pub fn send(&self, command: Command) -> Result<u64, ClientError> {
+        let permit = self.out_tx.try_reserve().map_err(|cause| match cause {
+            mpsc::error::TrySendError::Full(_) => ClientError::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => ClientError::Disconnected,
+        })?;
         let seq = self.seq.next();
-        let frame = frame_command(seq, command);
-        self.out_tx
-            .send(frame)
-            .map_err(|_| ClientError::Disconnected)?;
+        permit.send(frame_command(seq, command));
         Ok(seq)
     }
 
@@ -133,5 +130,32 @@ impl Client {
             out.push(ev);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_pressure_is_distinct_from_disconnect_and_does_not_consume_sequence_numbers() {
+        let (out_tx, mut out) = mpsc::channel(1);
+        let client = Client {
+            out_tx,
+            seq: SeqGen::default(),
+            events: Mutex::new(mpsc::channel(1).1),
+        };
+        assert_eq!(client.send(Command::Ping).unwrap(), 0);
+        assert!(matches!(
+            client.send(Command::Ping),
+            Err(ClientError::QueueFull)
+        ));
+        assert_eq!(out.try_recv().unwrap().seq, 0);
+        assert_eq!(client.send(Command::Ping).unwrap(), 1);
+        drop(out);
+        assert!(matches!(
+            client.send(Command::Ping),
+            Err(ClientError::Disconnected)
+        ));
     }
 }

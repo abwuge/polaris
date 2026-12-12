@@ -92,7 +92,7 @@ enum Control {
 #[derive(Clone)]
 struct ServerHandle {
     secret: String,
-    tx: mpsc::UnboundedSender<Control>,
+    tx: mpsc::Sender<Control>,
 }
 
 struct PendingSignal {
@@ -211,7 +211,7 @@ async fn handle_rendezvous_conn(
                 .ok();
                 return Ok(());
             }
-            let (tx, mut rx) = mpsc::unbounded_channel::<Control>();
+            let (tx, mut rx) = mpsc::channel::<Control>(32);
             {
                 let mut servers = state.servers.lock().await;
                 if let Some(existing) = servers.get(&session) {
@@ -344,16 +344,16 @@ async fn handle_rendezvous_conn(
             }
             if handle
                 .tx
-                .send(Control::IncomingWebRtc {
+                .try_send(Control::IncomingWebRtc {
                     session: session.clone(),
                     signal_id: signal_id.clone(),
                     sdp,
                 })
                 .is_err()
             {
-                let mut pending = state.pending.lock().await;
-                if let Some(pending) = pending.remove(&signal_id) {
-                    reject_pending_signal(pending.ws, "server disconnected")
+                let pending = state.pending.lock().await.remove(&signal_id);
+                if let Some(pending) = pending {
+                    reject_pending_signal(pending.ws, "server disconnected or signaling queue full")
                         .await
                         .ok();
                 }

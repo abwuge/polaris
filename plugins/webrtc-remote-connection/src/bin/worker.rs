@@ -56,8 +56,8 @@ async fn main() -> Result<()> {
 
 async fn bridge(
     url: String,
-    mut incoming: mpsc::UnboundedReceiver<String>,
-    outgoing: mpsc::UnboundedSender<String>,
+    mut incoming: mpsc::Receiver<String>,
+    outgoing: mpsc::Sender<String>,
 ) {
     let Ok((mut socket, _)) = connect_async(url).await else {
         return;
@@ -72,7 +72,7 @@ async fn bridge(
             }
             next = socket.next() => match next {
                 Some(Ok(Message::Text(text))) => {
-                    if outgoing.send(text).is_err() {
+                    if outgoing.send(text).await.is_err() {
                         break;
                     }
                 }

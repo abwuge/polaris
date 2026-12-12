@@ -22,9 +22,7 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
 pub type ConnectionHandler = Arc<
-    dyn Fn(mpsc::UnboundedReceiver<String>, mpsc::UnboundedSender<String>) -> BoxFuture<'static, ()>
-        + Send
-        + Sync,
+    dyn Fn(mpsc::Receiver<String>, mpsc::Sender<String>) -> BoxFuture<'static, ()> + Send + Sync,
 >;
 
 type RootWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -243,7 +241,7 @@ async fn accept_webrtc_offer(
     );
 
     let (mut signal_sink, mut signal_stream) = signal_ws.split();
-    let (signal_tx, mut signal_rx) = mpsc::unbounded_channel::<Control>();
+    let (signal_tx, mut signal_rx) = mpsc::channel::<Control>(32);
     let signal_writer = tokio::spawn(async move {
         while let Some(frame) = signal_rx.recv().await {
             let text = match serde_json::to_string(&frame) {
@@ -260,7 +258,7 @@ async fn accept_webrtc_offer(
         let _ = signal_sink.close().await;
     });
 
-    let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<Control>();
+    let (ice_tx, mut ice_rx) = mpsc::channel::<Control>(32);
     let signal_for_ice = ice_tx.clone();
     pc.on_ice_candidate(Box::new(move |candidate| {
         let signal_tx = signal_for_ice.clone();
@@ -274,11 +272,11 @@ async fn accept_webrtc_offer(
             let Ok(candidate) = serde_json::to_value(candidate) else {
                 return;
             };
-            let _ = signal_tx.send(Control::WebRtcCandidate { candidate });
+            let _ = signal_tx.send(Control::WebRtcCandidate { candidate }).await;
         })
     }));
 
-    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+    let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
     let connected = Arc::new(Notify::new());
     let done_for_state = done_tx.clone();
     pc.on_peer_connection_state_change(Box::new(move |state| {
@@ -290,7 +288,7 @@ async fn accept_webrtc_offer(
                     | RTCPeerConnectionState::Disconnected
                     | RTCPeerConnectionState::Closed
             ) {
-                let _ = done_tx.send(());
+                let _ = done_tx.try_send(());
             }
         })
     }));
@@ -321,17 +319,19 @@ async fn accept_webrtc_offer(
 
     signal_tx
         .send(Control::WebRtcAnswer { sdp: answer.sdp })
+        .await
         .map_err(|_| anyhow::anyhow!("webrtc signaling closed before answer"))?;
     signal_tx
         .send(Control::WebRtcComplete {
             status: "answer_sent".into(),
         })
+        .await
         .ok();
 
     let signal_for_ice = signal_tx.clone();
     let ice_pump = tokio::spawn(async move {
         while let Some(candidate) = ice_rx.recv().await {
-            if signal_for_ice.send(candidate).is_err() {
+            if signal_for_ice.send(candidate).await.is_err() {
                 break;
             }
         }
@@ -392,11 +392,11 @@ async fn accept_webrtc_offer(
 async fn run_data_channel_connection(
     dc: Arc<RTCDataChannel>,
     handle_connection: ConnectionHandler,
-    done_tx: mpsc::UnboundedSender<()>,
+    done_tx: mpsc::Sender<()>,
 ) {
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
+    let (in_tx, in_rx) = mpsc::channel::<String>(1);
     let incoming = Arc::new(StdMutex::new(Some(in_tx)));
-    let (raw_out_tx, mut raw_out_rx) = mpsc::unbounded_channel::<String>();
+    let (raw_out_tx, mut raw_out_rx) = mpsc::channel::<String>(1);
     let partials = Arc::new(StdMutex::new(HashMap::<u64, PartialChunks>::new()));
 
     let incoming_message = incoming.clone();
@@ -412,8 +412,9 @@ async fn run_data_channel_connection(
                 return;
             };
             if let Some(full) = reassemble_chunk(&partials, text) {
-                if let Some(sender) = incoming.lock().unwrap().as_ref() {
-                    let _ = sender.send(full);
+                let sender = incoming.lock().unwrap().clone();
+                if let Some(sender) = sender {
+                    let _ = sender.send(full).await;
                 }
             }
         })
@@ -425,24 +426,37 @@ async fn run_data_channel_connection(
         let done_tx = done_tx_close.clone();
         Box::pin(async move {
             incoming.lock().unwrap().take();
-            let _ = done_tx.send(());
+            let _ = done_tx.try_send(());
         })
     }));
 
     let dc_writer = dc.clone();
     let next_chunk_id = AtomicU64::new(1);
+    let drained = Arc::new(Notify::new());
+    let wake = drained.clone();
+    dc_writer
+        .set_buffered_amount_low_threshold(256 * 1024)
+        .await;
+    dc_writer
+        .on_buffered_amount_low(Box::new(move || {
+            wake.notify_one();
+            Box::pin(async {})
+        }))
+        .await;
     tokio::spawn(async move {
-        while let Some(text) = raw_out_rx.recv().await {
-            let frames = split_for_datachannel(text, &next_chunk_id);
-            let mut failed = false;
-            for frame in frames {
-                if dc_writer.send_text(frame).await.is_err() {
-                    failed = true;
-                    break;
+        'writer: while let Some(text) = raw_out_rx.recv().await {
+            for frame in split_for_datachannel(text, &next_chunk_id) {
+                while dc_writer.buffered_amount().await > 512 * 1024 {
+                    if tokio::time::timeout(Duration::from_secs(15), drained.notified())
+                        .await
+                        .is_err()
+                    {
+                        break 'writer;
+                    }
                 }
-            }
-            if failed {
-                break;
+                if dc_writer.send_text(frame).await.is_err() {
+                    break 'writer;
+                }
             }
         }
         let _ = dc_writer.close().await;
@@ -451,26 +465,30 @@ async fn run_data_channel_connection(
     handle_connection(in_rx, raw_out_tx).await;
 }
 
-fn split_for_datachannel(text: String, next_id: &AtomicU64) -> Vec<String> {
-    if text.len() <= 16_384 {
-        return vec![text];
-    }
+fn split_for_datachannel(text: String, next_id: &AtomicU64) -> impl Iterator<Item = String> {
+    let chunked = text.len() > 16_384;
+    let total = if chunked {
+        text.chars().count().div_ceil(DC_CHUNK_CHARS)
+    } else {
+        1
+    };
     let id = next_id.fetch_add(1, Ordering::Relaxed);
-    let chars: Vec<char> = text.chars().collect();
-    let total = chars.len().div_ceil(DC_CHUNK_CHARS);
-    chars
-        .chunks(DC_CHUNK_CHARS)
-        .enumerate()
-        .filter_map(|(index, slice)| {
-            serde_json::to_string(&DataChunk {
-                polaris_chunk: id,
-                index,
-                total,
-                data: slice.iter().collect(),
-            })
-            .ok()
+    let mut text = text;
+    let mut offset = 0;
+    (0..total).map(move |index| {
+        if !chunked {
+            return std::mem::take(&mut text);
+        }
+        let part: String = text[offset..].chars().take(DC_CHUNK_CHARS).collect();
+        offset += part.len();
+        serde_json::to_string(&DataChunk {
+            polaris_chunk: id,
+            index,
+            total,
+            data: part,
         })
-        .collect()
+        .expect("data channel chunks contain only strings and integers")
+    })
 }
 
 fn reassemble_chunk(
@@ -564,4 +582,22 @@ fn is_local_rendezvous(input: &str) -> bool {
 
 fn install_rustls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_preserve_multibyte_frames_and_deliver_exactly_once() {
+        let next_id = AtomicU64::new(1);
+        let partials = StdMutex::new(HashMap::new());
+        for text in ["hello".to_owned(), "abc😀记忆".repeat(5000)] {
+            let result: Vec<_> = split_for_datachannel(text.clone(), &next_id)
+                .filter_map(|frame| reassemble_chunk(&partials, frame))
+                .collect();
+            assert_eq!(result, vec![text]);
+            assert!(partials.lock().unwrap().is_empty());
+        }
+    }
 }
