@@ -121,6 +121,9 @@ pub struct FailedCheck {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckResult {
     pub command: String,
+    /// Set only by the host for checks dispatched by the independent reviewer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_intent: Option<String>,
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
@@ -131,6 +134,7 @@ impl CheckResult {
     pub(crate) fn from_output(command: &str, out: crate::command::ExecOutput) -> Self {
         Self {
             command: command.to_owned(), exit_code: out.exit_code,
+            review_intent: None,
             stdout: out.stdout, stderr: out.stderr,
             truncated: out.truncated,
         }

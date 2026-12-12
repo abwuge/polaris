@@ -1718,7 +1718,9 @@ impl Executor {
         let tool = build_tool_step(&step, &run.observation, &run.event, Some(run.streams), None,
             elapsed, Some("独立质检".into())).expect("shell receipt");
         store.attach_tool_step(&mut message, tool).await;
-        Ok(ReviewObservation { event: run.event, result: run.result, message })
+        let mut result = run.result;
+        result.review_intent = Some(store.redact(&check.intent).await);
+        Ok(ReviewObservation { event: run.event, result, message })
     }
 }
 

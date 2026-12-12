@@ -31,6 +31,7 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
     let output_id = format!("output:{}", crate::util::hash(&outputs[0]));
     let check = CheckResult {
         command: "verify".into(),
+        review_intent: Some("verify independent work".into()),
         exit_code: 0,
         stdout: "verified".into(),
         stderr: "warning".into(),
@@ -101,6 +102,11 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
         assert_eq!(assignment.tools[0]["name"], "open_evidence");
         let payload: Value = serde_json::from_str(&assignment.goal).unwrap();
         assert_eq!(payload["new_review_subject"], true);
+        if payload["executor_summary"] != "third" {
+            let receipt = &payload["check_results"][0];
+            assert_eq!(receipt["review_intent"], "verify independent work");
+            assert_eq!(receipt["stdout_tail"], "verified");
+        }
         assert_eq!(payload["goal"], "Review latest");
         assert_eq!(
             payload["new_tool_output_excerpts"][0]["evidence_id"],

@@ -202,7 +202,7 @@ impl QualityGate {
         let parsed = loop {
             let from_history = recovered.is_some();
             let submission = || history.submission(&evidence, &checks, &missing_checks, new_outputs, accepted,
-                SubmissionOptions { by_reference, workspace: execution.is_some(), unconfirmed });
+                SubmissionOptions { by_reference, workspace: execution.is_some(), unconfirmed, fresh_session: reviewer.is_some() });
             let (decision, usage) = if let Some(response) = recovered.take() {
                 parse_response::<ReviewDecision>(response)?
             } else if let Some(reviewer) = reviewer {
@@ -327,6 +327,7 @@ struct SubmissionOptions {
     by_reference: bool,
     workspace: bool,
     unconfirmed: bool,
+    fresh_session: bool,
 }
 
 impl ReviewHistory {
@@ -369,7 +370,12 @@ impl ReviewHistory {
                 "evidence_id":id, "command":value["command"], "exit_code":value["exit_code"],
                 "truncated":value["truncated"], "stdout_bytes":stdout.len(), "stderr_bytes":stderr.len()
             });
-            if by_reference || evidence.tool_output.is_empty() {
+            // A fresh agent has no previous turn. The independent review
+            // command may also be outside the subject's execution timeline.
+            if let Some(intent) = value.get("review_intent") {
+                receipt["review_intent"] = intent.clone();
+            }
+            if by_reference || options.fresh_session || value.get("review_intent").is_some() || evidence.tool_output.is_empty() {
                 for (field, text) in [("stdout_tail", stdout), ("stderr_tail", stderr)] {
                     if !text.is_empty() {
                         let mut start = text.len().saturating_sub(512);
@@ -588,6 +594,7 @@ mod tests {
         };
         let check = CheckResult {
             command: "layout-test".into(),
+            review_intent: None,
             exit_code: 0,
             stdout: "verified widths".into(),
             stderr: String::new(),
@@ -688,6 +695,7 @@ mod tests {
         for exit_code in [1, 0] {
             let check = CheckResult {
                 command: "test".into(), exit_code, stdout: "".into(),
+                review_intent: None,
                 stderr: "".into(), truncated: false,
             };
             let (outcome, _) = gate.evaluate(task, evidence(), &[check]).await.unwrap();
@@ -744,6 +752,7 @@ mod tests {
         let provider = Arc::new(NativeFixture::default());
         let check = CheckResult {
             command: "verify".into(), exit_code: 7,
+            review_intent: None,
             stdout: format!("ORIGINAL_BODY{}", "测".repeat(24_000)),
             stderr: "specific failure".into(), truncated: false,
         };
