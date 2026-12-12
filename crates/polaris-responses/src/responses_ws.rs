@@ -100,14 +100,16 @@ impl Session {
         request: LlmRequest,
         error_mapper: responses::ErrorMapper,
     ) -> Result<LlmResponse, LlmError> {
-        if let Some(identity) = request
+        let has_images = request.has_images();
+        let identity = request
             .prompt_cache_key
             .as_deref()
             .filter(|_| !self.http_only)
-            .and_then(|key| ConnectionIdentity::new(endpoint, token, key))
-        {
-            let deadline = Instant::now() + ATTEMPT_TIMEOUT;
-            let (mut history, appended_at) = responses::prepare_replay(endpoint, scope, &request)?;
+            .and_then(|key| ConnectionIdentity::new(endpoint, token, key));
+        let deadline = Instant::now() + ATTEMPT_TIMEOUT;
+        let previous_sent_len = request.replay.as_ref().map(|r| r.sent_len);
+        let (mut history, appended_at) = responses::prepare_replay(endpoint, scope, request)?;
+        if let Some(identity) = identity {
             let mut existing = match self.connection.take() {
                 Some(connection) => timeout_at(deadline, connection.take())
                     .await
@@ -118,8 +120,13 @@ impl Session {
             if let Some(connection) = &mut existing {
                 // A socket's last response ID is only an optimization. Never
                 // use it for a different or uncommitted durable prefix.
-                if connection.committed.as_ref() != request.replay.as_ref() {
+                let matches = connection.committed.as_ref().zip(appended_at).is_some_and(|(old, start)| {
+                    Some(old.sent_len) == previous_sent_len && old.scope == history.scope
+                        && old.parameters == history.parameters && old.input == history.input[..start]
+                });
+                if !matches {
                     connection.previous_id = None;
+                    connection.committed = None;
                 }
             }
 
@@ -142,7 +149,12 @@ impl Session {
                     Ok((mut response, id, output)) => {
                         connection.previous_id = id;
                         history.input.extend(output);
-                        connection.committed = Some(history.clone());
+                        if let Some(prefix) = &mut connection.committed {
+                            prefix.input.extend_from_slice(&history.input[prefix.input.len()..]);
+                            prefix.sent_len = history.sent_len;
+                        } else {
+                            connection.committed = Some(history.clone());
+                        }
                         response.replay = Some(history);
                         self.connection = Some(IdleConnection::new(connection));
                         return Ok(response);
@@ -165,7 +177,7 @@ impl Session {
             self.http_only = true;
         }
 
-        let response = responses::complete(http, endpoint, token, scope, request, error_mapper).await?;
+        let response = responses::send_http(http, endpoint, token, history, has_images, error_mapper).await?;
         if self.http_only && response.usage.cached_input_tokens == Some(0) {
             tracing::info!(
                 input_tokens = response.usage.input_tokens,

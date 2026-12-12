@@ -13,8 +13,9 @@ pub type ErrorMapper = Option<fn(&Value) -> Option<LlmError>>;
 pub async fn input_token_bound(
     http: &reqwest::Client, endpoint: &str, token: Option<&str>, scope: &str, request: &LlmRequest,
 ) -> Option<u64> {
-    let (history, _) = prepare_replay(endpoint, scope, request).ok()?;
-    let mut body = json!({"model":request.model.0,"input":history.input});
+    let (history, _) = prepare_replay(endpoint, scope, request.clone()).ok()?;
+    let mut body = json!({"model":request.model.0});
+    body["input"] = Value::Array(history.input);
     if let Some(reasoning) = history.parameters.get("reasoning") { body["reasoning"] = reasoning.clone(); }
     let mut outbound = http.post(format!("{}/responses/input_tokens", endpoint.trim_end_matches('/'))).json(&body);
     if let Some(token) = token { outbound = outbound.bearer_auth(token); }
@@ -36,15 +37,26 @@ pub async fn complete(
     request: LlmRequest,
     error_mapper: ErrorMapper,
 ) -> Result<LlmResponse, LlmError> {
+    let has_images = request.has_images();
+    let (history, _) = prepare_replay(endpoint, scope, request)?;
+    send_http(http, endpoint, token, history, has_images, error_mapper).await
+}
+
+pub(crate) async fn send_http(
+    http: &reqwest::Client,
+    endpoint: &str,
+    token: Option<&str>,
+    mut history: ReplayHistory,
+    has_images: bool,
+    error_mapper: ErrorMapper,
+) -> Result<LlmResponse, LlmError> {
     // A redirected or transparently retried POST can be an additional paid
     // generation. Only the runtime can reserve a second bounded attempt.
     let http = if polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.try_with(|_| ()).is_ok() {
         super::single_attempt_http()
     } else { http };
-    let has_images = request.has_images();
-    let (mut history, _) = prepare_replay(endpoint, scope, &request)?;
     let mut body = history.parameters.clone();
-    body["input"] = json!(history.input);
+    body["input"] = Value::Array(history.input);
     let mut outbound = http
         .post(format!("{}/responses", endpoint.trim_end_matches('/')))
         .json(&body);
@@ -88,7 +100,9 @@ pub async fn complete(
     result.line("")?;
     let output = result.take_output();
     let mut response = result.finish()?;
-    if request.prompt_cache_key.is_some() {
+    if history.parameters.get("prompt_cache_key").is_some() {
+        let Value::Array(input) = body["input"].take() else { unreachable!() };
+        history.input = input;
         history.input.extend(output);
         response.replay = Some(history);
     }
@@ -97,14 +111,14 @@ pub async fn complete(
 
 /// Resume directly from the original native window. The caller supplies
 /// additions, not a transcript to compare with or reconstruct.
-pub(crate) fn prepare_replay(endpoint: &str, scope: &str, request: &LlmRequest) -> Result<(ReplayHistory, Option<usize>), LlmError> {
+pub(crate) fn prepare_replay(endpoint: &str, scope: &str, request: LlmRequest) -> Result<(ReplayHistory, Option<usize>), LlmError> {
     let scope = format!("{}:{}", endpoint.trim_end_matches('/'), scope);
-    let mut parameters = parameters(request);
+    let mut parameters = parameters(&request);
     if request.prompt_cache_key.is_some() {
         parameters["include"] = json!(["reasoning.encrypted_content"]);
     }
     let added = request.response_input();
-    let (mut input, appended_at) = match &request.replay {
+    let (mut input, appended_at) = match request.replay {
         Some(previous) => {
             if previous.scope != scope
                 || previous.parameters["model"] != parameters["model"]
@@ -112,7 +126,8 @@ pub(crate) fn prepare_replay(endpoint: &str, scope: &str, request: &LlmRequest) 
                 || previous.sent_len > previous.input.len() {
                 return Err(LlmError::Provider("原生上下文所属模型、连接或缓存键不匹配".into()));
             }
-            (previous.input.clone(), (previous.parameters == parameters).then_some(previous.input.len()))
+            let start = (previous.parameters == parameters).then_some(previous.input.len());
+            (previous.input, start)
         }
         None => (Vec::new(), None),
     };
