@@ -22,18 +22,8 @@ pub struct ProviderAccount {
     pub authorized: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum ReasoningEffort {
-    None,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-    Ultra,
-}
+/// Provider-defined identifier, passed unchanged to Responses.
+pub type ReasoningEffort = String;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ModelLimits {
@@ -52,7 +42,18 @@ pub struct ModelOption {
     pub name: String,
     pub capabilities: Option<String>,
     pub cost_hint: Option<String>,
+    /// None means unreported. An explicit empty list disables overrides.
     pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
+}
+
+impl ModelOption {
+    pub fn accepts_effort(&self, protocol: &str, effort: &str) -> bool {
+        match &self.reasoning_efforts {
+            Some(levels) => levels.iter().any(|level| level == effort),
+            None => protocol == "openai" && !effort.is_empty() && effort.len() <= 64
+                && effort.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -146,4 +147,24 @@ mod settings_tests {
             .remove("embedding");
         assert!(serde_json::from_value::<AppSettings>(incomplete_memory).is_err());
     }
+}
+
+#[test]
+fn effort_overrides_respect_advertised_limits_and_transport() {
+    let mut model = ModelOption {
+        id: "new-model".into(),
+        name: "New model".into(),
+        limits: None,
+        capabilities: None,
+        cost_hint: None,
+        reasoning_efforts: None,
+    };
+    assert!(model.accepts_effort("openai", "future"));
+    assert!(!model.accepts_effort("openai_cc", "future"));
+    assert!(!model.accepts_effort("openai", "  "));
+    model.reasoning_efforts = Some(vec![]);
+    assert!(!model.accepts_effort("openai", "future"));
+    model.reasoning_efforts = Some(vec!["future".into()]);
+    assert!(model.accepts_effort("openai", "future"));
+    assert!(!model.accepts_effort("openai", "high"));
 }

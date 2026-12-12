@@ -1,6 +1,5 @@
 <script lang="ts">
   import { Check, ChevronDown, Sparkles } from "@lucide/svelte";
-  import type { ReasoningEffort } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import TaskModelEffort from "./TaskModelEffort.svelte";
 
@@ -14,8 +13,8 @@
     session: Session;
     busy?: boolean;
     disabled?: boolean;
-    getEffort: (providerId: string, model: string) => ReasoningEffort | undefined;
-    onEffortChange: (providerId: string, model: string, effort: ReasoningEffort | undefined) => void;
+    getEffort: (providerId: string, model: string) => string | undefined;
+    onEffortChange: (providerId: string, model: string, effort: string | undefined) => void;
   } = $props();
 
   const id = $props.id();
@@ -92,6 +91,19 @@
   {/key}
   {#if open}
     <div id={listId} class="task-control-popup" aria-label="主模型列表">
+      {#if primary?.protocol === "openai" && primaryModel?.reasoning_efforts === null}
+        {@const profile = primary}
+        <label class="task-control-group custom-effort">
+          思考强度
+          <input placeholder="默认" maxlength="64"
+            value={getEffort(profile.id, profile.default_model) ?? ""}
+            oninput={({ currentTarget }) => {
+              const value = currentTarget.value.replace(/[^a-zA-Z0-9._-]/g, "");
+              currentTarget.value = value;
+              onEffortChange(profile.id, profile.default_model, value || undefined);
+            }} />
+        </label>
+      {/if}
       {#each connections as provider (provider.profile.id)}
         {@const id = provider.profile.id}
         {@const catalog = session.modelCatalogs[id]}
@@ -129,3 +141,17 @@
     </div>
   {/if}
 </div>
+
+<style>
+  .custom-effort {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+  }
+  .custom-effort input {
+    min-width: 0;
+    width: 100%;
+    padding: 4px 6px;
+  }
+</style>

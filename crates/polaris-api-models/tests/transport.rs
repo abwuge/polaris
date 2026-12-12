@@ -139,7 +139,7 @@ async fn responses_preserve_append_only_message_boundaries() {
     let (client, worker) = fixture(Some("completed")).await;
     let mut request = request();
     request.model = ModelId::new("gpt-6.2-sol");
-    request.reasoning_effort = Some(polaris_core::ReasoningEffort::High);
+    request.reasoning_effort = Some("persistent".into());
     request.prompt_cache_key = Some("executor-session".into());
     request.system = Some("Stable instructions".into());
     client.complete(request.clone()).await.unwrap();
@@ -158,7 +158,7 @@ async fn responses_preserve_append_only_message_boundaries() {
     client.complete(request).await.unwrap();
     let after = worker.await.unwrap();
     assert_eq!(before["prompt_cache_key"], "executor-session");
-    assert_eq!(before["reasoning"], json!({"effort":"high"}));
+    assert_eq!(before["reasoning"], json!({"effort":"persistent"}));
     assert_eq!(after["reasoning"], before["reasoning"]);
     assert_eq!(after["prompt_cache_key"], before["prompt_cache_key"]);
     let before_input = before["input"].as_array().unwrap();
@@ -493,7 +493,7 @@ async fn websocket_appends_to_native_prefix_and_reuses_it_after_eviction() {
 
     let mut request = request();
     request.prompt_cache_key = Some("test-scope".into());
-    request.reasoning_effort = Some(polaris_core::ReasoningEffort::Medium);
+    request.reasoning_effort = Some("medium".into());
     let response = client.complete(request.clone()).await.unwrap();
     assert_eq!(response.text, "ok");
     assert_eq!(response.usage.cached_input_tokens, Some(12));

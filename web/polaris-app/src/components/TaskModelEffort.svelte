@@ -1,6 +1,5 @@
 <script lang="ts">
   import { tick, type Snippet } from "svelte";
-  import type { ReasoningEffort } from "../lib/protocol/generated";
 
   let {
     button = $bindable(),
@@ -23,15 +22,15 @@
     listId?: string;
     expanded?: boolean;
     disabled?: boolean;
-    levels?: ReasoningEffort[];
-    effort?: ReasoningEffort;
-    onEffortChange?: (value: ReasoningEffort | undefined) => void;
+    levels?: string[];
+    effort?: string;
+    onEffortChange?: (value: string | undefined) => void;
     onclick: () => void;
     children: Snippet;
   } = $props();
 
   const id = $props.id();
-  const labels: Record<ReasoningEffort, string> = {
+  const labels: Record<string, string> = {
     none: "关闭",
     minimal: "极低",
     low: "低",
@@ -40,11 +39,12 @@
     xhigh: "超高",
     max: "最大",
     ultra: "极限",
+    persistent: "持续",
   };
 
   const adjustable = $derived(!disabled && levels.length > 0);
   const index = $derived(effort === undefined ? 0 : levels.indexOf(effort) + 1);
-  const levelLabel = $derived(index ? labels[levels[index - 1]] : "默认");
+  const levelLabel = $derived(effort && Object.hasOwn(labels, effort) ? labels[effort] : effort ?? "默认");
   const hint = $derived(`思考强度：${levelLabel}。横拖调档；触屏先长按。键盘按 Shift+↓。`);
 
   type ButtonPointerEvent = PointerEvent & { currentTarget: HTMLButtonElement };
@@ -231,7 +231,7 @@
     {/if}
     <span class="effort-inner">
       {@render children()}
-      {#if adjustable && (index > 0 || dragging)}
+      {#if effort || dragging}
         <span class="effort-pill-tag">{levelLabel}</span>
       {/if}
     </span>

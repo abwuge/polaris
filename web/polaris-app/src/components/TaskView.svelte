@@ -8,7 +8,7 @@
     WifiOff,
     LoaderCircle,
   } from "@lucide/svelte";
-  import type { ReasoningEffort, TaskReasoning } from "../lib/protocol/generated";
+  import type { TaskReasoning } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
   import { ClipboardImages } from "../lib/clipboard-images.svelte";
@@ -30,10 +30,14 @@
     return JSON.stringify([session.connectionProfileId, providerId, model]);
   }
 
-  function getEffort(providerId: string, model: string): ReasoningEffort | undefined {
+  function getEffort(providerId: string, model: string): string | undefined {
     const saved = preferences[modelKey(providerId, model)];
-    return session.modelCatalogs[providerId]?.models.find((entry) => entry.id === model)
-      ?.reasoning_efforts?.find((level) => level === saved);
+    if (typeof saved !== "string") return;
+    const entry = session.modelCatalogs[providerId]?.models.find((item) => item.id === model);
+    if (entry?.reasoning_efforts === null && primary?.id === providerId && primary.protocol === "openai") {
+      return /^[a-zA-Z0-9._-]{1,64}$/.test(saved) ? saved : undefined;
+    }
+    return entry?.reasoning_efforts?.find((level) => level === saved);
   }
 
   const reasoning = $derived.by((): TaskReasoning | undefined => {
@@ -54,7 +58,7 @@
     return {};
   }
 
-  function chooseReasoning(providerId: string, model: string, effort: ReasoningEffort | undefined): void {
+  function chooseReasoning(providerId: string, model: string, effort: string | undefined): void {
     const key = modelKey(providerId, model);
     if (preferences[key] === effort) return;
     const next = { ...preferences };

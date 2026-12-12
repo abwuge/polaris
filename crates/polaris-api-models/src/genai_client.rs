@@ -549,28 +549,12 @@ impl polaris_plugin_sdk::llm::models::ModelProvider for ApiProvider {
                 capabilities: None,
                 cost_hint: None,
                 reasoning_efforts: (profile.protocol == "openai")
-                    .then(|| responses_reasoning_efforts(id))
+                    .then(|| polaris_responses::reasoning_efforts(&item["supported_reasoning_levels"]))
                     .flatten(),
             });
         }
         Ok(result)
     }
-}
-
-fn responses_reasoning_efforts(model: &str) -> Option<Vec<polaris_core::ReasoningEffort>> {
-    use polaris_core::ReasoningEffort::{High, Low, Max, Medium, Ultra, Xhigh};
-
-    let mut levels = vec![Low, Medium, High, Xhigh, Max];
-    match model {
-        "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.1-sol" | "gpt-6.1-terra"
-        | "gpt-6-sol" | "gpt-6-astra" | "gpt-6" | "gpt-5.6-sol" | "gpt-5.6-terra"
-        | "gpt-5.6" => {
-            levels.push(Ultra);
-        }
-        "gpt-6-luna" | "gpt-5.6-luna" | "gpt-reserve" => {}
-        _ => return None,
-    }
-    Some(levels)
 }
 
 #[cfg(test)]

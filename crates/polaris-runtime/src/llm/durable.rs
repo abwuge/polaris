@@ -399,14 +399,14 @@ impl DurableTransport {
         let model = addition.model.clone();
         let instruction_hash = addition.system.as_deref().map(crate::util::hash);
         let prompt_cache_key = addition.prompt_cache_key.clone();
-        let reasoning_effort = addition.reasoning_effort;
+        let reasoning_effort = addition.reasoning_effort.clone();
         if state.due(&turn.settings, turn.limits) {
             self.compact(
                 &stream,
                 CompactTarget {
                     model: &model,
                     prompt_cache_key: prompt_cache_key.as_deref(),
-                    reasoning_effort,
+                    reasoning_effort: reasoning_effort.clone(),
                 },
                 &mut state,
                 &turn,
@@ -430,7 +430,7 @@ impl DurableTransport {
                         CompactTarget {
                             model: &model,
                             prompt_cache_key: prompt_cache_key.as_deref(),
-                            reasoning_effort,
+                            reasoning_effort: reasoning_effort.clone(),
                         },
                         &mut state,
                         &turn,

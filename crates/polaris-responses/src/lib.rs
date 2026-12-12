@@ -44,3 +44,30 @@ pub fn http_error(status: u16) -> String {
         _ => format!("模型接口拒绝请求（HTTP {status}），请检查协议和模型"),
     }
 }
+
+/// Keep the provider's order and distinguish an absent catalog from zero levels.
+pub fn reasoning_efforts(levels: &serde_json::Value) -> Option<Vec<String>> {
+    let mut efforts = Vec::new();
+    for level in levels.as_array()? {
+        if let Some(value) = level["effort"].as_str().or_else(|| level.as_str()) {
+            if !value.trim().is_empty() && !efforts.iter().any(|item| item == value) {
+                efforts.push(value.to_owned());
+            }
+        }
+    }
+    Some(efforts)
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::reasoning_efforts;
+    use serde_json::json;
+
+    #[test]
+    fn preserves_new_levels_and_distinguishes_missing_from_empty() {
+        let levels = json!([{"effort":"persistent"}, null, "low", "", "low", {"effort":"future"}]);
+        assert_eq!(reasoning_efforts(&levels).unwrap(), ["persistent", "low", "future"]);
+        assert_eq!(reasoning_efforts(&json!([])), Some(vec![]));
+        assert_eq!(reasoning_efforts(&json!(null)), None);
+    }
+}

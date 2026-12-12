@@ -34,18 +34,18 @@ impl LlmClient for ReasoningClient {
     }
 
     fn execution_session(&self) -> Option<Arc<dyn LlmClient>> {
-        Some(Arc::new(Self { inner: self.inner.execution_session()?, effort: self.effort }))
+        Some(Arc::new(Self { inner: self.inner.execution_session()?, effort: self.effort.clone() }))
     }
 
     fn supports_single_dispatch(&self) -> bool { self.inner.supports_single_dispatch() }
     fn output_token_ceiling(&self, model: &super::ModelId) -> Option<u32> { self.inner.output_token_ceiling(model) }
     async fn input_token_bound(&self, request: &LlmRequest) -> Option<u64> {
         let mut request = request.clone();
-        request.reasoning_effort = Some(self.effort);
+        request.reasoning_effort = Some(self.effort.clone());
         self.inner.input_token_bound(&request).await
     }
     async fn complete(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        request.reasoning_effort = Some(self.effort);
+        request.reasoning_effort = Some(self.effort.clone());
         self.inner.complete(request).await
     }
 
@@ -258,7 +258,7 @@ impl Models {
 
     pub async fn assistant(&self, plan: &ModelPlan) -> Result<RoleClient> {
         let mut binding = self.binding(&plan.assistant).await?;
-        if let Some(effort) = plan.reasoning_effort {
+        if let Some(effort) = plan.reasoning_effort.clone() {
             binding.client = Arc::new(ReasoningClient { inner: binding.client, effort });
         }
         Ok(binding)

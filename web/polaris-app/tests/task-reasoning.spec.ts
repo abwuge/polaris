@@ -4,7 +4,7 @@ import { openFixtureApp, runningTask } from './app-fixture';
 
 const providerId = 'layout-provider';
 const models = [
-  { id: 'layout-model', name: 'Layout Model', capabilities: null, cost_hint: null, reasoning_efforts: ['low', 'high'] },
+  { id: 'layout-model', name: 'Layout Model', capabilities: null, cost_hint: null, reasoning_efforts: ['low', 'future'] },
   { id: 'alternate-model', name: 'Alternate Model', capabilities: null, cost_hint: null, reasoning_efforts: ['medium', 'xhigh', 'max'] },
 ] satisfies ModelOption[];
 
@@ -133,6 +133,7 @@ test('model effort stays inline, does not select on drag, and persists per model
     'POLARIS_LEGACY_REASONING_COMBOBOX: legacy reasoning combobox must be absent').toHaveCount(0);
   await expectEndpoint('min');
   await slider.press('End');
+  await expect(slider).toHaveAttribute('aria-valuetext', 'future');
   await expectEndpoint('max');
 
   await openList();
@@ -187,5 +188,39 @@ test('model effort stays inline, does not select on drag, and persists per model
   await modelOption(first).click();
   await expectPrimary(first);
   expect(selections).toEqual([second.id, first.id]);
-  await submit('刷新后保留第一个模型独立设置的思考强度', { provider_id: providerId, model: first.id, effort: 'high' });
+  await submit('刷新后保留第一个模型独立设置的思考强度', { provider_id: providerId, model: first.id, effort: 'future' });
+});
+
+test('unreported Responses levels allow a manual override and clearing it restores defaults', async ({ page }) => {
+  const model = { ...models[0], reasoning_efforts: null };
+  const submitted: Extract<Command, { type: 'start_task' }>[] = [];
+  await openFixtureApp(page, {
+    command(command) {
+      switch (command.type) {
+        case 'list_providers': return {
+          type: 'provider_list', pending_login: null, protocols: ['openai'], providers: [{
+            profile: { id: providerId, name: 'Responses', protocol: 'openai', endpoint: 'https://provider.invalid/v1', default_model: model.id },
+            ready: true, has_key: true, account: null,
+          }],
+        };
+        case 'list_provider_models': return { type: 'provider_models', provider_id: providerId, models: [model] };
+        case 'start_task':
+          submitted.push(command);
+          return { type: 'task_started', task_id: 'layout-task-0' };
+      }
+    },
+  });
+  const input = page.getByRole('textbox', { name: '思考强度' });
+  for (const value of ['persistent', '']) {
+    await page.getByRole('button', { name: /切换主模型/ }).click();
+    if (!value) await expect(input).toHaveValue('persistent');
+    await input.fill(value);
+    await input.press('Escape');
+    await page.getByRole('textbox', { name: '任务目标' }).fill('测试自定义强度');
+    await page.getByRole('button', { name: '开始任务' }).click();
+    await expect(page.getByRole('heading', { name: runningTask })).toBeVisible();
+    await page.getByRole('button', { name: /^新建任务/ }).click();
+  }
+  expect(submitted[0].reasoning).toEqual({ provider_id: providerId, model: model.id, effort: 'persistent' });
+  expect(submitted[1]).not.toHaveProperty('reasoning');
 });

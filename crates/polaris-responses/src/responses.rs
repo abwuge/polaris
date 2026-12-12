@@ -137,7 +137,7 @@ pub(crate) fn prepare_replay(endpoint: &str, scope: &str, request: LlmRequest) -
 }
 pub(crate) fn parameters(request: &LlmRequest) -> Value {
     let mut body = json!({"model":request.model.0,"store":false,"stream":true});
-    if let Some(effort) = request.reasoning_effort {
+    if let Some(effort) = &request.reasoning_effort {
         body["reasoning"] = json!({"effort": effort});
     }
     if let Some(cache_key) = &request.prompt_cache_key {

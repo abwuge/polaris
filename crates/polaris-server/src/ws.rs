@@ -958,7 +958,7 @@ async fn start_task(
         let available = state.models.model_options(&profile).await?;
         anyhow::ensure!(
             available.iter().any(|model| model.id == reasoning.model
-                && model.reasoning_efforts.as_ref().is_some_and(|levels| levels.contains(&reasoning.effort))),
+                && model.accepts_effort(&profile.protocol, &reasoning.effort)),
             "当前模型不支持所选思考强度，请重新选择"
         );
         admission = state.pool.maintenance.admission().await;
@@ -1091,7 +1091,7 @@ async fn task_runner(
         models.primary(&settings).await?
     };
     let mut initial = ModelPlan::new(&settings, &primary);
-    initial.reasoning_effort = selected.and_then(|plan| plan.reasoning_effort);
+    initial.reasoning_effort = selected.and_then(|plan| plan.reasoning_effort.clone());
     let assistant = models.assistant(&initial).await?;
     initial.executor = Default::default();
     initial.tech_director = Default::default();
