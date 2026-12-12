@@ -419,6 +419,9 @@ impl RunContext {
                 executor.append_context(r#"Your parent already investigated sources. If that can save work on this assignment, request {"step":"conversation","action":"ancestor_sources","intent":"what evidence you need"}; open a chosen result with conversation.read view=observation, or continue directly."#.into());
             }
         }
+        if is_root && !has_saved {
+            executor.append_context(format!("Current task_id: {}", self.task));
+        }
         if is_root {
             executor.configure_visual_tool(binding.client.clone(), artifact_staging.clone(), !same_assignment, self.allowance.is_some());
         }
@@ -459,7 +462,7 @@ impl RunContext {
         };
         executor.checkpoint(Some(&control), None).await?;
         let review_saved_work = is_root && self.review_saved_work;
-        let mut project_peers = is_root.then(crate::project_peers::ProjectPeers::default);
+        let mut project_peers = crate::project_peers::ProjectPeers::default();
         let result = async {
             loop {
                 self.check_budget().await?;
@@ -495,13 +498,18 @@ impl RunContext {
                     };
                     self.check_request_admission()?;
                     let decision = self.wait(Some(stop), async {
-                        if let Some(peers) = &mut project_peers {
-                            match peers.snapshot(&self.runner.store, self.task).await {
-                                Ok(snapshot) => executor.update_project_peers(snapshot),
-                                Err(error) => tracing::warn!(%error, "could not read project peers"),
+                        if let Some(parent) = node.parent_id {
+                            match project_peers.team_update(&self.runner.store, self.task, node.id, parent).await {
+                                Ok(Some(message)) => executor.append_context(message),
+                                Ok(None) => {}
+                                Err(error) => tracing::warn!(%error, "could not read current task members"),
                             }
-                            self.check_request_admission()?;
                         }
+                        match project_peers.snapshot(&self.runner.store, self.task).await {
+                            Ok(snapshot) => executor.update_project_peers(snapshot),
+                            Err(error) => tracing::warn!(%error, "could not read project peers"),
+                        }
+                        self.check_request_admission()?;
                         executor.task_tokens_left=self.runner.config.budget.max_tokens;
                         if let Some(left)=&mut executor.task_tokens_left { *left=left.saturating_sub(self.usage.lock().await.tokens_used); }
                         Ok(executor.decide_step(reflection.as_ref().map(|r| r as &dyn crate::executor::StepExtension)).await)

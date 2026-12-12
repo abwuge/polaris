@@ -1,9 +1,9 @@
-//! Project-scoped conversation metadata for the root decision loop.
+//! Public coordination metadata for an executing role.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use polaris_core::TaskId;
+use polaris_core::{AgentId, TaskId};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use uuid::Uuid;
@@ -31,22 +31,48 @@ pub(crate) struct ProjectPeer {
 pub(crate) struct ProjectPeers {
     // Cache successful and failed lookups only for this execution round.
     git_common_dirs: HashMap<PathBuf, Option<PathBuf>>,
+    team: Option<Vec<(String, String)>>,
 }
 
 impl ProjectPeers {
+    /// Members can start at different times. Only expose the same public IDs
+    /// and titles available through the current transcript, never instructions.
+    pub(crate) async fn team_update(
+        &mut self,
+        store: &Store,
+        task: TaskId,
+        role: AgentId,
+        parent: AgentId,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let team = sqlx::query_as::<_, (String, String)>(
+            "SELECT id, json_extract(body, '$.title') FROM agent_nodes
+             WHERE task_id=? AND id!=? AND status IN ('pending','running','waiting')
+             AND role!='quality_gate' ORDER BY id",
+        )
+        .bind(task.to_string())
+        .bind(role.to_string())
+        .fetch_all(&store.pool)
+        .await?;
+        if self.team.as_ref() == Some(&team) {
+            return Ok(None);
+        }
+        let mut active = Vec::new();
+        for (id, title) in &team {
+            let title = abbreviate(&store.redact(title).await, 80);
+            active.push(serde_json::json!({"id":id,"title":title}));
+        }
+        self.team = Some(team);
+        let snapshot = serde_json::json!({"task_id":task,"you":role,"parent":parent,"other_active_members":active});
+        Ok(Some(format!(
+            "Current task (coordination data, replaces prior team snapshot). You work in a separate copy. The parent integrates changes.\n{snapshot}"
+        )))
+    }
+
     pub(crate) async fn snapshot(
         &mut self,
         store: &Store,
         current: TaskId,
     ) -> Result<Vec<ProjectPeer>, sqlx::Error> {
-        // Execution may use an isolated checkout. Scope peers by the original project workspace.
-        let workspace: String = sqlx::query_scalar("SELECT workspace FROM tasks WHERE id = ?")
-            .bind(current.to_string())
-            .fetch_one(&store.pool)
-            .await?;
-        let Ok(workspace) = tokio::fs::canonicalize(workspace).await else {
-            return Ok(Vec::new());
-        };
         let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>)>(
             "SELECT t.id, t.workspace, t.status, g.text, t.title
              FROM tasks t JOIN goals g ON g.id = t.goal_id
@@ -56,6 +82,17 @@ impl ProjectPeers {
         .fetch_all(&store.pool)
         .await?;
 
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Execution may use an isolated checkout. Scope peers by the original project workspace.
+        let workspace: String = sqlx::query_scalar("SELECT workspace FROM tasks WHERE id = ?")
+            .bind(current.to_string())
+            .fetch_one(&store.pool)
+            .await?;
+        let Ok(workspace) = tokio::fs::canonicalize(workspace).await else {
+            return Ok(Vec::new());
+        };
         let mut peers = Vec::new();
         for (id, peer_workspace, status, goal, title) in rows {
             let Ok(id) = Uuid::parse_str(&id) else {

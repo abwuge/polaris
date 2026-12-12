@@ -190,7 +190,7 @@ pub(super) fn tools(
         );
         add(
             "conversation_search",
-            "Find conversations by literal text. Omit query for recent conversations.",
+            "Search other conversations by literal text. Omit query for a page of recent tasks. Continue with next_offset.",
             json!({"query":string(),"offset":integer()}),
             &[],
         );

@@ -393,7 +393,8 @@ impl Store {
         room: usize,
     ) -> Result<Value> {
         let sql = format!(
-            "SELECT t.id, t.workspace, t.status, t.updated_at, g.text AS title
+            "SELECT t.id, t.workspace, t.status, t.updated_at,
+                    CASE WHEN ?2='' THEN coalesce(nullif(t.title,''),g.text) ELSE g.text END AS title
              FROM tasks t JOIN goals g ON g.id=t.goal_id
              WHERE t.id!=?1 AND (
                  ?2='' OR instr(lower(g.text), lower(?2))>0 OR instr(lower(t.workspace), lower(?2))>0
@@ -418,6 +419,11 @@ impl Store {
             });
             pending = rows.try_next().await?;
             if !page.push(item, None, pending.is_some())? { break; }
+            // Keep unfiltered discovery small. Always allow one complete row
+            // within the caller's room, even for an unusually long title.
+            if query.trim().is_empty() {
+                page.room = room.min(4096);
+            }
         }
         Ok(page.finish())
     }
@@ -600,6 +606,35 @@ mod tests {
             assert_eq!(messages[0]["content"], expected);
         }
         assert_eq!(store.locate_messages(task, Some(recipient), "Private needle", 0, 4096).await.unwrap()["matches"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recent_conversations_are_compact_and_page_without_losing_long_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("test.db")).await.unwrap();
+        let current = store.queue_task("current".into(), "/one", true).await.unwrap();
+        let mut expected = std::collections::BTreeSet::new();
+        for i in 0..33 {
+            let title = format!("topic-{i} {}", "测".repeat(if i == 12 { 1800 } else { 75 }));
+            let task = store.queue_task(title, "/one", true).await.unwrap();
+            expected.insert(task.to_string());
+        }
+        let mut offset = 0;
+        loop {
+            let page = store.search_conversations(current, "  ", offset, 8192).await.unwrap();
+            let rows = page["conversations"].as_array().unwrap();
+            assert!(page.to_string().len() <= 4096 || rows.len() == 1);
+            assert!(!rows.is_empty());
+            for row in rows {
+                assert!(expected.remove(row["task_id"].as_str().unwrap()));
+            }
+            let Some(next) = page["next_offset"].as_u64() else { break };
+            assert_eq!(next as usize, offset as usize + rows.len());
+            offset = next as u32;
+        }
+        assert!(expected.is_empty());
+        let matching = store.search_conversations(current, "topic-", 0, usize::MAX).await.unwrap();
+        assert_eq!(matching["conversations"].as_array().unwrap().len(), 33);
     }
 
     #[tokio::test]

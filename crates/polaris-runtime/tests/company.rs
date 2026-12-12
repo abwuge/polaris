@@ -551,6 +551,42 @@ async fn native_delegation_uses_discovered_models_per_child() {
 }
 
 #[tokio::test]
+async fn delegated_roles_receive_the_assignment_once_and_see_project_coordination() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let instruction = "Verify the fixture in your own copy";
+    let child = json!({"title":"Verify fixture","role":"executor","instruction":instruction,
+        "dod":{"criteria":["fixture verified"],"checks":[SUCCESS_COMMAND]}});
+    let root = Script::new(vec![delegate(vec![child]), done()]);
+    let worker = Script::new(vec![verify(SUCCESS_COMMAND), done()]);
+    let quality = Script::new(vec![
+        json!({"passed":true,"reason":"Verified worker"}),
+        json!({"passed":true,"reason":"Verified integration"}),
+    ]);
+    let (runner, store) = setup(&work, &db, root.clone(), worker.clone(), root, quality.clone()).await;
+    let peer = store.queue_task("Own the schema".into(),work.path().to_str().unwrap(),true).await.unwrap();
+    let task = runner.prepare("Coordinate fixture work".into()).await.unwrap();
+    let result = runner.run_prepared(task).await.unwrap();
+    assert_eq!(result.status, TaskStatus::Succeeded);
+    let agents = store.agents(task).await.unwrap();
+    let child = agents.iter().find(|node| node.role == AgentRole::Executor).unwrap();
+    let chat = store.chat_messages(task).await.unwrap();
+    assert!(chat.iter().any(|m| m.kind == ChatKind::Handoff && m.content == instruction));
+    let calls = worker.calls.lock().unwrap();
+    let context = |req: &LlmRequest| req.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+    let first = context(&calls[0]);
+    assert_eq!(first.matches(instruction).count(), 1);
+    for id in [task.to_string(), child.id.to_string(), child.parent_id.unwrap().to_string(), peer.to_string()] {
+        assert!(first.contains(&id), "missing {id} in {first}");
+    }
+    assert!(first.contains("Own the schema"));
+    assert_eq!(context(&calls[1]).matches("other_active_members").count(), 1);
+    assert_eq!(context(&calls[1]).matches("Own the schema").count(), 1);
+    let reviews = quality.calls.lock().unwrap();
+    assert_eq!(context(&reviews[0]).matches(instruction).count(), 1);
+}
+
+#[tokio::test]
 async fn read_only_question_requires_no_shell_checks_or_git() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();

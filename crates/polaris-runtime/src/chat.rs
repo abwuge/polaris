@@ -920,7 +920,7 @@ impl Store {
                 && !m.deliveries.iter().any(|d| d.role==role && d.status==DeliveryStatus::Delivered)
                 && m.recipients.contains(&role)
                 && (matches!(m.sender, ChatSender::User | ChatSender::Conversation { .. })
-                    || m.kind == ChatKind::Handoff))
+                    || (m.kind == ChatKind::Handoff && m.deliveries.iter().any(|d| d.role == role))))
             .map(|m| serde_json::json!({
                 "id":m.id, "seq":m.seq, "sender":m.sender,
                 "kind":m.kind, "content":m.content, "quote":m.quote, "images":m.images.len()
@@ -1308,7 +1308,9 @@ pub(crate) async fn prepare_guidance(
         }
         history.initial_images_sent = true;
     }
-    // Read only addressed instructions, without tool output or mutable delivery metadata.
+    // Delegating a task also publishes its goal as a transcript-only handoff.
+    // Only subsequent addressed handoffs have deliveries, even if their text
+    // happens to be identical to the initial assignment.
     let guidance_rows: Vec<(String, Option<String>, i64, String)> = sqlx::query_as(
         "SELECT json_object(
             'id', m.id,
@@ -1320,16 +1322,17 @@ pub(crate) async fn prepare_guidance(
             'quote', json_extract(m.body, '$.quote')), json_extract(m.body, '$.images'), m.seq, m.id
          FROM chat_messages m
          WHERE m.task_id=? AND m.seq>? AND (
-             ((m.sender_type IN ('user','conversation') OR m.kind='handoff')
-               AND EXISTS (SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?))
+             (m.sender_type IN ('user','conversation') AND EXISTS
+                 (SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?3))
+             OR (m.kind='handoff' AND EXISTS
+                 (SELECT 1 FROM chat_deliveries d WHERE d.message_id=m.id AND d.role=json_quote(?3)))
              OR (m.kind='reply' AND m.reply_to IS NOT NULL
-                 AND m.sender_role=? AND m.recipient_count=0)
+                 AND m.sender_role=?3 AND m.recipient_count=0)
          )
          ORDER BY m.seq",
     )
     .bind(task.0.to_string())
     .bind(history.through)
-    .bind(role.0.to_string())
     .bind(role.0.to_string())
     .fetch_all(&store.pool)
     .await
