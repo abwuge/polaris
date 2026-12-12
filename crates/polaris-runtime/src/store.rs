@@ -131,6 +131,13 @@ pub struct Store {
     memory_work: Arc<Notify>,
 }
 
+const UPSERT_CONTEXT: &str =
+    "INSERT INTO context_state(task_id,agent_id,stream,body) VALUES(?,?,?,?)
+     ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body WHERE context_state.body<>excluded.body";
+
+const INSERT_CONTEXT_EVENT: &str =
+    "INSERT INTO context_events(task_id,agent_id,stream,kind,body) VALUES(?,?,?,?,?)";
+
 impl Store {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -274,6 +281,15 @@ impl Store {
                 body TEXT NOT NULL,
                 PRIMARY KEY(task_id,agent_id,stream)
             )",
+            "CREATE TABLE IF NOT EXISTS context_batches (
+                task_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                stream TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                PRIMARY KEY(task_id,agent_id,stream,seq),
+                FOREIGN KEY(task_id,agent_id,stream) REFERENCES context_state(task_id,agent_id,stream) ON DELETE CASCADE
+            ) WITHOUT ROWID",
             "CREATE TABLE IF NOT EXISTS context_events (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -990,46 +1006,68 @@ impl Store {
     pub(crate) async fn put_context_state<T: serde::Serialize>(
         &self, task: TaskId, agent: AgentId, stream: &str, state: &T,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO context_state(task_id,agent_id,stream,body) VALUES(?,?,?,?)
-             ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body WHERE context_state.body<>excluded.body",
-        ).bind(task.to_string()).bind(agent.to_string()).bind(stream)
+        sqlx::query(UPSERT_CONTEXT).bind(task.to_string()).bind(agent.to_string()).bind(stream)
             .bind(serde_json::to_string(state)?).execute(&self.pool).await?;
         Ok(())
     }
 
-    /// Commit a transition and its current projection together. The journal
-    /// keeps the original input deltas even after a context window is compacted.
-    pub(crate) async fn context_transition<T: serde::Serialize, E: serde::Serialize>(
-        &self, task: TaskId, agent: AgentId, stream: &str,
-        kind: &str, event: &E, state: &T,
-    ) -> Result<()> {
-        self.commit_context_turn(task, agent, stream, (kind,event), state, &Default::default()).await
-    }
-
     pub(crate) async fn context_event<E: serde::Serialize>(&self,task:TaskId,agent:AgentId,
         stream:&str,kind:&str,event:&E)->Result<()> {
-        sqlx::query("INSERT INTO context_events(task_id,agent_id,stream,kind,body) VALUES(?,?,?,?,?)")
+        sqlx::query(INSERT_CONTEXT_EVENT)
             .bind(task.to_string()).bind(agent.to_string()).bind(stream).bind(kind)
             .bind(serde_json::to_string(event)?).execute(&self.pool).await?;
         Ok(())
     }
 
-    pub(crate) async fn commit_context_turn<T: serde::Serialize, E: serde::Serialize>(
+    pub(crate) async fn context_batches<T: serde::de::DeserializeOwned>(
         &self, task: TaskId, agent: AgentId, stream: &str,
-        (kind,event): (&str, &E), state: &T, updates: &std::collections::BTreeMap<String, serde_json::Value>,
-    ) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("INSERT INTO context_events(task_id,agent_id,stream,kind,body) VALUES(?,?,?,?,?)")
-            .bind(task.to_string()).bind(agent.to_string()).bind(stream).bind(kind)
-            .bind(serde_json::to_string(event)?).execute(&mut *tx).await?;
-        for (name, body) in std::iter::once((stream, serde_json::to_string(state)?))
-            .chain(updates.iter().map(|(name, value)| (name.as_str(), value.to_string()))) {
-            sqlx::query("INSERT INTO context_state(task_id,agent_id,stream,body) VALUES(?,?,?,?)
-                         ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body WHERE context_state.body<>excluded.body")
-                .bind(task.to_string()).bind(agent.to_string()).bind(name).bind(body)
-                .execute(&mut *tx).await?;
+    ) -> Result<Vec<T>> {
+        use futures_util::TryStreamExt;
+        let mut rows = sqlx::query_scalar::<_, String>(
+            "SELECT body FROM context_batches WHERE task_id=? AND agent_id=? AND stream=? ORDER BY seq",
+        ).bind(task.to_string()).bind(agent.to_string()).bind(stream).fetch(&self.pool);
+        let mut batches = Vec::new();
+        while let Some(body) = rows.try_next().await? {
+            batches.push(serde_json::from_str(&body)?);
         }
+        Ok(batches)
+    }
+
+    /// A compaction replaces only the active window. Journal entries remain immutable.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn commit_model_turn(
+        &self, task: TaskId, agent: AgentId, stream: &str,
+        (kind, event): (&str, &impl serde::Serialize), state: &impl serde::Serialize,
+        updates: &std::collections::BTreeMap<String, serde_json::Value>,
+        (reset, previous, batch): (bool, Option<Uuid>, &impl serde::Serialize),
+    ) -> Result<()> {
+        let (task, agent) = (task.to_string(), agent.to_string());
+        let event = serde_json::to_string(event)?;
+        let batch = serde_json::to_string(batch)?;
+        let states: Vec<_> = std::iter::once((stream, serde_json::to_string(state)?))
+            .chain(updates.iter().map(|(name, value)| (name.as_str(), value.to_string()))).collect();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let version: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(body,'$.version') FROM context_state WHERE task_id=? AND agent_id=? AND stream=?",
+        ).bind(&task).bind(&agent).bind(stream).fetch_optional(&mut *tx).await?;
+        if version != previous.map(|id| id.to_string()) {
+            return Err(StoreError::Invalid("model window changed during generation".into()));
+        }
+        sqlx::query(INSERT_CONTEXT_EVENT)
+            .bind(&task).bind(&agent).bind(stream).bind(kind).bind(event).execute(&mut *tx).await?;
+        for (name, body) in states {
+            sqlx::query(UPSERT_CONTEXT)
+                .bind(&task).bind(&agent).bind(name).bind(body).execute(&mut *tx).await?;
+        }
+        if reset {
+            sqlx::query("DELETE FROM context_batches WHERE task_id=? AND agent_id=? AND stream=?")
+                .bind(&task).bind(&agent).bind(stream).execute(&mut *tx).await?;
+        }
+        sqlx::query(
+            "INSERT INTO context_batches(task_id,agent_id,stream,seq,body)
+             SELECT ?1,?2,?3,COALESCE(MAX(seq)+1,0),?4 FROM context_batches
+             WHERE task_id=?1 AND agent_id=?2 AND stream=?3",
+        ).bind(&task).bind(&agent).bind(stream).bind(batch).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }

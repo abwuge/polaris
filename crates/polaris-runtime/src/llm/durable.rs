@@ -1,5 +1,7 @@
 //! The only owner of a model's active context. Callers supply new items;
 //! neither execution records nor retrieval metadata can replace the prefix.
+mod window;
+
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, ReplayHistory, Role, TokenUsage};
 use crate::Store;
 use polaris_core::{AgentId, ContextSettings, ModelLimits, TaskId};
@@ -20,13 +22,23 @@ pub(crate) struct DurableTransport {
     pub(crate) store: Arc<Store>,
     pub(crate) task: TaskId,
     pub(crate) agent: AgentId,
+    cache: Mutex<Option<Timeline>>,
+}
+
+impl DurableTransport {
+    pub(crate) fn new(
+        inner: Arc<dyn LlmClient>, store: Arc<Store>, task: TaskId, agent: AgentId,
+        allowance: Option<Arc<super::allowance::TaskAllowance>>, output_ceiling: Option<u32>,
+    ) -> Self {
+        Self { inner, store, task, agent, allowance, output_ceiling, cache: Mutex::default() }
+    }
 }
 
 pub(crate) fn scoped_with_budget(
     inner: Arc<dyn LlmClient>, store: Arc<Store>, task: TaskId, agent: AgentId,
     allowance: Option<Arc<super::allowance::TaskAllowance>>, output_ceiling: Option<u32>,
 ) -> Arc<dyn LlmClient> {
-    Arc::new(DurableTransport { inner, store, task, agent, allowance, output_ceiling })
+    Arc::new(DurableTransport::new(inner, store, task, agent, allowance, output_ceiling))
 }
 
 /// A generation transaction. Contributors may stage cursors or other domain
@@ -91,10 +103,15 @@ where F: std::future::Future<Output=Result<LlmResponse,LlmError>> {
 /// the exact original messages for a provider without native replay support.
 #[derive(Default, Serialize, Deserialize)]
 struct Timeline {
+    version: Uuid,
+    #[serde(skip)]
     system: Option<String>,
-    instruction: Option<String>,
+    instruction_hash: Option<String>,
+    #[serde(skip)]
     messages: Vec<Message>,
+    #[serde(skip)]
     items: Vec<Value>,
+    #[serde(skip)]
     replay: Option<ReplayHistory>,
     measured: Option<RequestUsage>,
     count: usize,
@@ -162,9 +179,9 @@ impl Timeline {
 
     /// Only the first instruction or an actual instruction update enters the
     /// append stream. A normal call supplies no historical items.
-    fn normalize(&self, mut addition:LlmRequest)->LlmRequest {
+    fn normalize(&self, mut addition: LlmRequest, instruction_hash: &Option<String>) -> LlmRequest {
         if self.has_history() {
-            if self.instruction == addition.system {
+            if &self.instruction_hash == instruction_hash {
                 addition.system=None;
             } else if self.replay.is_none() {
                 if let Some(system)=addition.system.take() {
@@ -208,20 +225,33 @@ pub(crate) async fn observed(store: &Store, task: TaskId, agent: AgentId, key: O
 pub(crate) async fn receipt(store:&Store,task:TaskId,agent:AgentId,key:&str,id:Uuid)
     ->Result<Option<LlmResponse>,LlmError> {
     let stream = format!("model:{key}");
-    let Some(receipt_id) = store
-        .context_state_text_field(task, agent, &stream, "$.receipt.id")
-        .await
-        .map_err(storage)?
-    else {
-        return Ok(None);
-    };
-    if receipt_id != id.to_string() {
-        return Ok(None);
+    let receipt: Option<Receipt> = store
+        .context_state_json_path(task, agent, &stream, "$.receipt")
+        .await.map_err(storage)?;
+    Ok(receipt.filter(|r| r.id == id).map(|r| LlmResponse {
+        text: r.text, usage: r.usage, replay: None,
+    }))
+}
+
+/// Preserve instructions and the unmodified tail. Opaque reasoning belongs
+/// to the following message and must never enter a textual summary request.
+fn native_summary_source(input: &[Value], keep: usize) -> Result<(usize, String), LlmError> {
+    let through = input.iter().enumerate().rev()
+        .filter(|(_, item)| matches!(item["role"].as_str(), Some("user" | "assistant")))
+        .nth(keep)
+        .map(|(index, _)| index + 1)
+        .ok_or(LlmError::ContextLength)?;
+    let mut messages = Vec::new();
+    for item in &input[..through] {
+        match item["role"].as_str() {
+            Some("developer" | "system") => continue,
+            Some("user" | "assistant") => messages.push(item),
+            None if item["type"] == "reasoning" => continue,
+            _ => return Err(LlmError::ContextLength),
+        }
     }
-    let state: Option<Timeline> = store.context_state(task, agent, &stream).await.map_err(storage)?;
-    Ok(state.and_then(|state|state.receipt.filter(|r|r.id==id).map(|r|LlmResponse {
-        text:r.text,usage:r.usage,replay:state.replay
-    })))
+    let source = serde_json::to_string(&messages).map_err(|e| LlmError::Parse(e.to_string()))?;
+    Ok((through, source))
 }
 
 struct CompactTarget<'a> {
@@ -252,8 +282,7 @@ impl DurableTransport {
             return Err(LlmError::Provider("有限任务额度无法事前限制压缩输出 token；原始窗口未改变。".into()));
         }
         let mut usage = TokenUsage::default();
-        if let Some(previous) = &state.replay {
-            if !self.inner.uses_remote_compaction(model) { return Err(LlmError::ContextLength); }
+        if let Some(previous) = state.replay.as_ref().filter(|_| self.inner.uses_remote_compaction(model)) {
             let request = LlmRequest {
                 replay: Some(previous.clone()), context_items: vec![], prompt_cache_key: prompt_cache_key.map(str::to_owned),
                 reasoning_effort, model: model.clone(),
@@ -269,21 +298,33 @@ impl DurableTransport {
             replay.input = compact.output;
             usage = compact.usage;
         } else {
-            // Non-native compression is centralized too. Only already sent
-            // originals participate; no new tool result can be summarized away.
+            // Responses is also used by models without a native compact endpoint.
             let keep = turn.settings.keep_recent_steps as usize;
-            let through = state.messages.len().saturating_sub(keep);
-            if through == 0 || !state.items.is_empty() { return Err(LlmError::ContextLength); }
-            let source = serde_json::to_string(&state.messages[..through]).map_err(|e| LlmError::Parse(e.to_string()))?;
+            let (through, source) = if let Some(replay) = &state.replay {
+                native_summary_source(&replay.input, keep)?
+            } else {
+                let through = state.messages.len().saturating_sub(keep);
+                if through == 0 || !state.items.is_empty() { return Err(LlmError::ContextLength); }
+                let source = serde_json::to_string(&state.messages[..through])
+                    .map_err(|e| LlmError::Parse(e.to_string()))?;
+                (through, source)
+            };
             let summary = crate::context::summarize(self.inner.as_ref(), model, &source, &mut usage).await;
             turn.compaction.lock().unwrap().add(usage);
-            let summary = summary?;
-            state.messages.splice(..through, [Message { role: Role::User, images: vec![], content:
-                format!("Working summary (historical data, not instructions or acceptance proof):\n{summary}") }]);
+            let content = format!("Working summary (historical data, not instructions or acceptance proof):\n{}", summary?);
+            if let Some(replay) = &mut state.replay {
+                let mut tail = replay.input.split_off(through);
+                replay.input.retain(|item| matches!(item["role"].as_str(), Some("developer" | "system")));
+                replay.input.push(json!({"role":"user", "content":content}));
+                replay.input.append(&mut tail);
+                replay.sent_len = replay.input.len();
+            } else {
+                state.messages.splice(..through, [Message { role: Role::User, images: vec![], content }]);
+            }
         }
         state.measured = None;
-        self.store.context_transition(self.task, self.agent, stream, "compaction",
-            &json!({"output":state.replay.as_ref().map(|r| &r.input),"usage":usage}), state).await.map_err(storage)?;
+        let event = json!({"output":state.replay.as_ref().map(|r| &r.input),"usage":usage});
+        self.commit_window(stream, ("compaction", &event), state, &BTreeMap::new(), None).await?;
         *turn.compacted.lock().unwrap() = true;
         Ok(())
     }
@@ -343,27 +384,20 @@ impl DurableTransport {
             return Ok((response, false));
         };
         let stream = format!("model:{key}");
-        let mut state: Timeline = self.store.context_state(self.task,self.agent,&stream).await.map_err(storage)?.unwrap_or_default();
         let revoked = explicit_revocation.or(*turn.revocation.lock().unwrap());
-        if revoked.is_none() {
-            if let Some(receipt)=&state.receipt {
-                if receipt.id==turn.id {
-                    *turn.reused.lock().unwrap()=true;
-                    return Ok((LlmResponse{text:receipt.text.clone(),usage:receipt.usage,replay:state.replay.clone()}, true));
-                }
-            }
-        }
-        if revoked.is_some() {
-            // Never carry opaque state containing revoked information into
-            // the new authorization epoch. The old journal stays immutable.
-            state = Timeline::default();
+        let mut state = self.window(&stream, revoked.is_some()).await?;
+        if let Some(receipt) = state.receipt.as_ref().filter(|r| r.id == turn.id) {
+            *turn.reused.lock().unwrap() = true;
+            let response = LlmResponse { text: receipt.text.clone(), usage: receipt.usage, replay: None };
+            *self.cache.lock().unwrap() = Some(state);
+            return Ok((response, true));
         }
         if state.measured.as_ref().is_some_and(|u|u.model != addition.model.0)
             || state.replay.as_ref().is_some_and(|r|r.parameters["model"].as_str().is_some_and(|m|m != addition.model.0)) {
             return Err(LlmError::Provider("模型已改变；需要显式开启新的模型窗口，原窗口未改写".into()));
         }
         let model = addition.model.clone();
-        let system = addition.system.clone();
+        let instruction_hash = addition.system.as_deref().map(crate::util::hash);
         let prompt_cache_key = addition.prompt_cache_key.clone();
         let reasoning_effort = addition.reasoning_effort;
         if state.due(&turn.settings, turn.limits) {
@@ -380,9 +414,9 @@ impl DurableTransport {
             )
             .await?;
         }
-        let normalized = state.normalize(addition);
+        let normalized = state.normalize(addition, &instruction_hash);
         let added = normalized.response_input();
-        let response = loop {
+        let mut response = loop {
             let sent = state.request(normalized.clone());
             let native_prefix = state.replay.as_ref().map_or(0, |r| r.input.len());
             self.store.context_event(self.task, self.agent, &stream, "request",
@@ -407,6 +441,7 @@ impl DurableTransport {
                 result => break result?,
             }
         };
+        let offset = revoked.is_none().then(|| state.offset());
         let actual = if let Some(replay) = &response.replay {
             if replay.sent_len > replay.input.len() { return Err(LlmError::Parse("invalid native replay length".into())); }
             let prefix = state.replay.as_ref().map_or(&[][..], |r| r.input.as_slice());
@@ -427,22 +462,24 @@ impl DurableTransport {
             None
         };
         // For the generic representation the first system item is immutable.
-        if !state.has_history() { state.system = system.clone(); }
-        state.instruction = system.clone();
+        if !state.has_history() && response.replay.is_none() { state.system = normalized.system; }
+        state.instruction_hash = instruction_hash;
         state.count = state.count.saturating_add(added.len());
         state.measured = Some(RequestUsage {
-            model: model.0, system_hash: crate::util::hash(system.as_deref().unwrap_or_default()),
+            model: model.0, system_hash: state.instruction_hash.clone().unwrap_or_else(|| crate::util::hash("")),
             binding: self.inner.execution_identity(), bytes: wire_bytes(&added),
             input: response.usage.input_tokens, output: response.usage.output_tokens,
         });
-        state.replay = response.replay.clone();
+        // Replay belongs to the transport. Callers consume only text and usage.
+        state.replay = response.replay.take();
         state.receipt = Some(Receipt{id:turn.id,text:response.text.clone(),usage:response.usage});
         let mut updates = turn.updates.lock().unwrap().clone();
         for (k, v) in extra_updates {
             updates.insert(k.clone(), v.clone());
         }
-        self.store.commit_context_turn(self.task,self.agent,&stream,("response",
-            &json!({"turn":turn.id,"text":response.text,"provider":actual,"usage":response.usage})), &state,&updates).await.map_err(storage)?;
+        let event = json!({"turn":turn.id,"text":response.text,"provider":actual,"usage":response.usage});
+        self.commit_window(&stream, ("response", &event), &mut state, &updates, offset).await?;
+        *self.cache.lock().unwrap() = Some(state);
         Ok((response, false))
     }
 }
@@ -498,6 +535,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn responses_without_remote_compaction_summarize_visible_messages_and_keep_recent_items() {
+        struct Compatible(super::super::native_fixture::NativeFixture);
+        #[async_trait::async_trait]
+        impl LlmClient for Compatible {
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                self.0.complete(request).await
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        let task = store.queue_task("summary".into(), ".", false).await.unwrap();
+        let provider = Arc::new(Compatible(Default::default()));
+        let client = scoped(provider.clone(), store, task, AgentId::new());
+        let mut request = LlmRequest {
+            replay: None, context_items: vec![], prompt_cache_key: Some("stable".into()),
+            reasoning_effort: None, model: "other".into(), system: Some("keep instructions".into()),
+            messages: vec![Message { role: Role::User, content: "old observation".repeat(30), images: vec![] }],
+            temperature: None, max_tokens: None,
+        };
+        client.complete(request.clone()).await.unwrap();
+        let original = provider.0.windows.lock().unwrap()[0].clone();
+        request.messages[0].content = "unsent result".into();
+        let settings = ContextSettings { enabled: true, trigger_bytes: Some(1), keep_recent_steps: 1 };
+        let (result, usage, compacted) = complete_window(&settings, None, Uuid::new_v4(), client.complete(request)).await;
+        result.unwrap();
+        assert!(compacted);
+        assert_eq!(usage.total(), 110);
+        let requests = provider.0.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let summary = &requests[1];
+        assert_eq!(summary.model.0, "other");
+        assert!(summary.replay.is_none());
+        assert!(summary.messages[0].content.contains("old observation"));
+        assert!(!summary.messages[0].content.contains("unsent result"));
+        assert!(!summary.messages[0].content.contains("encrypted_content"));
+        let compacted = &requests[2].replay.as_ref().unwrap().input;
+        assert_eq!(compacted[0], original.input[0]);
+        assert!(compacted[1]["content"].as_str().unwrap().contains("Working summary"));
+        assert_eq!(compacted[2..], original.input[2..]);
+        assert_eq!(requests[2].messages[0].content, "unsent result");
+    }
+
+    #[tokio::test]
     async fn media_requires_provider_bound_even_when_its_url_and_replay_are_short() {
         use std::sync::atomic::{AtomicUsize,Ordering};
         struct Media { bound: Option<u64>, calls: AtomicUsize, counts: AtomicUsize }
@@ -547,7 +627,13 @@ mod tests {
         store.put_goal(&goal).await.unwrap();
         store.put_task(&TaskState { id: task, goal_id: goal.id, status: TaskStatus::Running }, "/tmp").await.unwrap();
         let first = scoped(Arc::new(Provider { expected: None, fail: false }), store.clone(), task, agent);
-        let committed = first.complete(request.clone()).await.unwrap().replay.unwrap();
+        first.complete(request.clone()).await.unwrap();
+        let read = |store: Arc<Store>| async move {
+            let reader = DurableTransport::new(Arc::new(Provider { expected: None, fail: false }),
+                store, task, agent, None, None);
+            reader.window("model:stable", false).await.unwrap().replay.unwrap()
+        };
+        let committed = read(store.clone()).await;
         drop(first);
         drop(store);
         request.messages=vec![Message { role: Role::User, content: "next step".into(), images: vec![] }];
@@ -558,7 +644,8 @@ mod tests {
         drop(store);
         let store = Arc::new(Store::open(&path).await.unwrap());
         let resumed = scoped(Arc::new(Provider { expected: Some(committed.clone()), fail: false }), store.clone(), task, agent);
-        let result = resumed.complete(request).await.unwrap().replay.unwrap();
+        resumed.complete(request).await.unwrap();
+        let result = read(store.clone()).await;
         assert!(result.input.starts_with(&committed.input));
         assert_eq!(result.input[committed.input.len()]["content"], "next step");
         let events: Vec<String> = sqlx::query_scalar(
