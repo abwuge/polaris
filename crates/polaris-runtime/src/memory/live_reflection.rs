@@ -133,6 +133,8 @@ impl MemoryService {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.store.notify_memory_work();
+        self.store.notify_memory_changed();
         Ok(())
     }
 

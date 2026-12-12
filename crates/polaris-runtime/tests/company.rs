@@ -245,11 +245,24 @@ async fn live_reflection_reuses_execution_prefix_and_applies_during_work() {
         criteria: vec![],
         checks: vec![],
     }).await.unwrap();
+    let mut updates = store.subscribe_memory_changed();
+    let (stop, signal) = tokio::sync::watch::channel(false);
+    let maintenance = memory.start_until(signal);
     let running = tokio::spawn(async move { runner.run_prepared(task).await });
     tokio::time::timeout(Duration::from_secs(5), client.queued.notified()).await.unwrap();
+    // Hold the next model turn open. No later evidence or task completion can wake maintenance.
+    let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = memory.snapshot(None, None).await.unwrap();
+            if snapshot.jobs.iter().any(|job| job.status == "completed") {
+                break snapshot;
+            }
+            updates.recv().await.unwrap();
+        }
+    }).await.expect("queued live reflection should wake memory maintenance");
+    stop.send(true).unwrap();
+    maintenance.await.unwrap();
     assert_eq!(store.get_task(task).await.unwrap().0.status, TaskStatus::Running);
-    assert!(memory.process_next_job(None).await.unwrap());
-    let snapshot = memory.snapshot(None, None).await.unwrap();
     assert!(snapshot.records.iter().any(|item| item.title == "Fixture evidence has limits"));
     assert_eq!(snapshot.jobs[0].status, "completed");
     assert_eq!(snapshot.jobs[0].message, "已随执行步骤反思");
