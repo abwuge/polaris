@@ -1,7 +1,14 @@
-use super::{transport_error, LlmError, LlmRequest, LlmResponse, TokenUsage, TransientKind};
-use polaris_plugin_sdk::llm::ReplayHistory;
+mod repetition;
+mod stream;
+
+use super::{transport_error, LlmError, LlmRequest, LlmResponse, TransientKind};
 use futures_util::StreamExt;
+use polaris_plugin_sdk::llm::ReplayHistory;
+pub(crate) use stream::ResponseStream;
 use serde_json::{json, Value};
+use tokio::time::{timeout_at, Duration, Instant};
+
+pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Optional provider-specific classification, before generic transport handling.
 pub type ErrorMapper = Option<fn(&Value) -> Option<LlmError>>;
@@ -16,7 +23,11 @@ pub async fn input_token_bound(
     let (history, _) = prepare_replay(endpoint, scope, request.clone()).ok()?;
     let mut body = json!({"model":request.model.0});
     body["input"] = Value::Array(history.input);
-    if let Some(reasoning) = history.parameters.get("reasoning") { body["reasoning"] = reasoning.clone(); }
+    for key in ["reasoning", "tools", "tool_choice", "parallel_tool_calls"] {
+        if let Some(param) = history.parameters.get(key) {
+            body[key] = param.clone();
+        }
+    }
     let mut outbound = http.post(format!("{}/responses/input_tokens", endpoint.trim_end_matches('/'))).json(&body);
     if let Some(token) = token { outbound = outbound.bearer_auth(token); }
     let response = outbound.send().await.ok()?.error_for_status().ok()?.json::<Value>().await.ok()?;
@@ -84,20 +95,43 @@ pub(crate) async fn send_http(
     }
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
-    let mut result = ResponseStream::new(error_mapper);
-    while let Some(bytes) = stream.next().await {
-        buffer.extend_from_slice(&bytes.map_err(transport_error::reqwest)?);
+    let mut result = ResponseStream::new(
+        error_mapper, &history.parameters, body["input"].as_array().unwrap(),
+    );
+    let mut deadline = Instant::now() + STREAM_IDLE_TIMEOUT;
+    'stream: loop {
+        let bytes = match timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(bytes))) => bytes,
+            Ok(None) => break,
+            Ok(Some(Err(error))) => {
+                result.disconnected(transport_error::reqwest(error))?;
+                break;
+            }
+            Err(_) => {
+                result.disconnected(LlmError::transient(TransientKind::Timeout))?;
+                break;
+            }
+        };
+        buffer.extend_from_slice(&bytes);
         while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
             let line = String::from_utf8(buffer.drain(..=end).collect())
                 .map_err(|e| LlmError::Parse(e.to_string()))?;
-            result.line(line.trim_end_matches(['\r', '\n']))?;
+            if result.line(line.trim_end_matches(['\r', '\n']))? {
+                deadline = Instant::now() + STREAM_IDLE_TIMEOUT;
+            }
+            if result.completed() {
+                break 'stream;
+            }
         }
     }
-    if !buffer.is_empty() {
+    if !result.completed() && !buffer.is_empty() {
         let line = String::from_utf8(buffer).map_err(|e| LlmError::Parse(e.to_string()))?;
         result.line(line.trim_end_matches(['\r', '\n']))?;
     }
-    result.line("")?;
+    if !result.completed() { result.line("")?; }
+    if !result.completed() {
+        result.disconnected(LlmError::transient(TransientKind::InterruptedStream))?;
+    }
     let output = result.take_output();
     let mut response = result.finish()?;
     if history.parameters.get("prompt_cache_key").is_some() {
@@ -137,6 +171,11 @@ pub(crate) fn prepare_replay(endpoint: &str, scope: &str, request: LlmRequest) -
 }
 pub(crate) fn parameters(request: &LlmRequest) -> Value {
     let mut body = json!({"model":request.model.0,"store":false,"stream":true});
+    if !request.tools.is_empty() {
+        body["tools"] = Value::Array(request.tools.clone());
+        body["tool_choice"] = json!("auto");
+        body["parallel_tool_calls"] = json!(false);
+    }
     if let Some(effort) = &request.reasoning_effort {
         body["reasoning"] = json!({"effort": effort});
     }
@@ -165,104 +204,13 @@ fn response_error(error: &Value, mapper: ErrorMapper) -> LlmError {
         "模型响应失败，请重试".into()
     })
 }
-#[derive(Default)]
-pub(crate) struct ResponseStream {
-    error_mapper: ErrorMapper,
-    data: String,
-    text: String,
-    usage: TokenUsage,
-    completed: bool,
-    output: Vec<Value>,
-}
-impl ResponseStream {
-    pub(crate) fn new(error_mapper: ErrorMapper) -> Self { Self { error_mapper, ..Self::default() } }
-    fn line(&mut self, line: &str) -> Result<(), LlmError> {
-        if line.is_empty() {
-            if self.data.is_empty() {
-                return Ok(());
-            }
-            let data = std::mem::take(&mut self.data);
-            if data.trim() == "[DONE]" {
-                return Ok(());
-            }
-            let event: Value =
-                serde_json::from_str(&data).map_err(|e| LlmError::Parse(e.to_string()))?;
-            self.event(&event)?;
-        } else if let Some(data) = line.strip_prefix("data:") {
-            if !self.data.is_empty() {
-                self.data.push('\n');
-            }
-            self.data.push_str(data.trim_start());
-        }
-        Ok(())
-    }
-    pub(crate) fn event(&mut self, event: &Value) -> Result<(), LlmError> {
-        match event["type"].as_str() {
-            Some("response.output_text.delta") => self.text.push_str(
-                event["delta"]
-                    .as_str()
-                    .ok_or_else(|| LlmError::Parse("text delta 缺失".into()))?,
-            ),
-            Some("response.output_item.done") => {
-                if let Some(item) = replayable_item(&event["item"]) {
-                    self.output.push(item);
-                }
-            }
-            Some("response.completed") => {
-                // A gateway can omit output_item.done; the completed response
-                // is authoritative when it contains the complete output.
-                if let Some(items) = event["response"]["output"].as_array() {
-                    self.output = items.iter().filter_map(replayable_item).collect();
-                }
-                self.completed = true;
-                self.usage = super::responses_usage(&event["response"]["usage"]);
-            }
-            Some("response.failed") => return Err(response_error(&event["response"]["error"], self.error_mapper)),
-            Some("error") => return Err(response_error(event.get("error").unwrap_or(event), self.error_mapper)),
-            Some("response.incomplete") => {
-                return Err(LlmError::Incomplete { usage: event["response"]["usage"].as_object()
-                    .filter(|u| u.get("input_tokens").is_some_and(|v|v.is_u64()) && u.get("output_tokens").is_some_and(|v|v.is_u64()))
-                    .map(|_|super::responses_usage(&event["response"]["usage"])) })
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    pub(crate) fn take_output(&mut self) -> Vec<Value> {
-        std::mem::take(&mut self.output)
-    }
-
-    pub(crate) fn finish(self) -> Result<LlmResponse, LlmError> {
-        if !self.completed {
-            return Err(LlmError::transient(TransientKind::InterruptedStream));
-        }
-        if self.text.trim().is_empty() {
-            return Err(LlmError::Parse("模型未返回文本".into()));
-        }
-        Ok(LlmResponse { tool_calls: vec![], replay: None,
-            text: self.text,
-            usage: self.usage,
-        })
-    }
-}
-fn replayable_item(item: &Value) -> Option<Value> {
-    let mut item = item.as_object()?.clone();
-    if item.get("type").and_then(Value::as_str) != Some("message")
-        && !item.get("encrypted_content").is_some_and(Value::is_string) {
-        return None;
-    }
-    // Unstored provider IDs are not portable across sockets or processes.
-    item.remove("id");
-    Some(Value::Object(item))
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     fn event(stream: &mut ResponseStream, data: Value) -> Result<(), LlmError> {
         stream.line(&format!("data: {data}"))?;
-        stream.line("")
+        stream.line("").map(drop)
     }
     #[tokio::test]
     async fn loopback_interrupted_responses_discard_partial_output() {
@@ -356,3 +304,6 @@ mod tests {
         assert_eq!(result.usage.total(), 7);
     }
 }
+
+#[cfg(test)]
+mod stream_tests;

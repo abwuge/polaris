@@ -13,6 +13,7 @@
 
   let {
     nodes,
+    generations,
     tasks,
     onOpenTask,
     events,
@@ -24,6 +25,7 @@
     onselectGroup,
   }: {
     nodes: AgentNode[];
+    generations: ReadonlyMap<AgentId, { status: string }>;
     tasks: TaskRow[];
     onOpenTask: (id: string) => void;
     events: Event[];
@@ -50,6 +52,7 @@
   <div class="tree-node" class:is-child={depth > 0}>
     <RoleCard
       {node}
+      generationStatus={generations.get(node.id)?.status}
       {nodes}
       {events}
       messageCount={countFor(node.id)}
@@ -136,6 +139,7 @@
         {#each quality as node (node.id)}
           <RoleCard
             {node}
+            generationStatus={generations.get(node.id)?.status}
             {nodes}
             {events}
             messageCount={countFor(node.id)}

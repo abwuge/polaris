@@ -16,7 +16,11 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
-    sync::{mpsc, oneshot, watch, Semaphore},
+    sync::{mpsc, watch, Semaphore},
+};
+
+use crate::llm::{
+    stream_event, StreamEvent, StreamSink, HTTP_FALLBACK, SINGLE_ACCOUNTED_SEND, STREAM_SINK,
 };
 
 pub const VERSION: u32 = 3;
@@ -35,7 +39,39 @@ pub struct PluginConfiguration {
 
 const DEAD: &str = "插件进程已退出";
 const FRAME_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(360);
 const MAX_IN_FLIGHT: usize = 64;
+
+#[derive(Deserialize, Serialize)]
+struct ModelContext {
+    single_send: bool,
+    http_fallback: bool,
+}
+
+impl ModelContext {
+    fn capture() -> Self {
+        Self {
+            single_send: SINGLE_ACCOUNTED_SEND.try_with(|_| ()).is_ok(),
+            http_fallback: HTTP_FALLBACK.try_with(|_| ()).is_ok(),
+        }
+    }
+
+    async fn scope<F: Future>(self, sink: StreamSink, task: F) -> F::Output {
+        let task = STREAM_SINK.scope(sink, task);
+        let call = async {
+            if self.single_send {
+                SINGLE_ACCOUNTED_SEND.scope((), task).await
+            } else {
+                task.await
+            }
+        };
+        if self.http_fallback {
+            HTTP_FALLBACK.scope((), call).await
+        } else {
+            call.await
+        }
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 enum Message {
@@ -43,6 +79,8 @@ enum Message {
         id: u64,
         method: String,
         data: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<ModelContext>,
     },
     Cancel {
         id: u64,
@@ -52,13 +90,21 @@ enum Message {
 #[derive(Deserialize, Serialize)]
 struct Response {
     id: u64,
-    result: Result<Value, String>,
+    #[serde(flatten)]
+    payload: Payload,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Payload {
+    Event(StreamEvent),
+    Result(Result<Value, String>),
 }
 
 enum Job {
     Request {
         message: Message,
-        reply: oneshot::Sender<Result<Value, String>>,
+        reply: mpsc::UnboundedSender<Payload>,
     },
     Cancel(u64),
 }
@@ -118,7 +164,7 @@ impl Worker {
             };
             // Keep pending replies outside the read future so their receivers
             // cannot observe a disconnect before the worker is marked dead.
-            let mut pending = HashMap::<u64, oneshot::Sender<_>>::new();
+            let mut pending = HashMap::<u64, mpsc::UnboundedSender<Payload>>::new();
             let reader = async {
                 loop {
                     tokio::select! {
@@ -140,8 +186,10 @@ impl Worker {
                         line = output.next_line() => {
                             let Ok(Some(line)) = line else { break };
                             let Ok(reply) = serde_json::from_str::<Response>(&line) else { break };
-                            if let Some(sender) = pending.remove(&reply.id) {
-                                let _ = sender.send(reply.result);
+                            if let Some(sender) = pending.get(&reply.id) {
+                                let done = matches!(reply.payload, Payload::Result(_));
+                                let _ = sender.send(reply.payload);
+                                if done { pending.remove(&reply.id); }
                             }
                         }
                     }
@@ -184,22 +232,53 @@ impl Worker {
     }
 
     pub async fn call<T: DeserializeOwned>(&self, method: &str, data: impl Serialize) -> Result<T> {
-        self.call_with_timeout(method, data, std::time::Duration::from_secs(360)).await
+        self.call_with_timeout(method, data, REQUEST_TIMEOUT).await
     }
 
-    pub async fn call_with_timeout<T: DeserializeOwned>(&self, method: &str, data: impl Serialize, deadline: std::time::Duration) -> Result<T> {
+    /// Provider transports enforce stream idle limits. A progressing completion
+    /// may outlive a normal RPC, so only bound its admission to the worker.
+    pub async fn complete<T: DeserializeOwned>(&self, data: impl Serialize) -> Result<T> {
+        self.request(
+            "complete",
+            data,
+            REQUEST_TIMEOUT,
+            Some(ModelContext::capture()),
+        )
+        .await
+    }
+
+    pub async fn call_with_timeout<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        data: impl Serialize,
+        deadline: std::time::Duration,
+    ) -> Result<T> {
+        self.request(method, data, deadline, None).await
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        data: impl Serialize,
+        deadline: std::time::Duration,
+        model: Option<ModelContext>,
+    ) -> Result<T> {
         anyhow::ensure!(self.is_alive(), DEAD);
         let deadline = tokio::time::Instant::now() + deadline;
         let _permit = tokio::time::timeout_at(deadline, self.capacity.acquire())
-            .await.context("插件请求排队超时")?.context(DEAD)?;
+            .await
+            .context("插件请求排队超时")?
+            .context(DEAD)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (reply, answer) = oneshot::channel();
+        let streaming = model.is_some();
+        let (reply, mut answer) = mpsc::unbounded_channel();
         self.jobs
             .send(Job::Request {
                 message: Message::Request {
                     id,
                     method: method.to_owned(),
                     data: serde_json::to_value(data)?,
+                    model,
                 },
                 reply,
             })
@@ -209,17 +288,31 @@ impl Worker {
             id,
             received: false,
         };
-        let response = match tokio::time::timeout_at(deadline, answer).await.context("插件请求超时")? {
-            Ok(response) => response,
-            Err(error) => {
-                self.alive.store(false, Ordering::Release);
-                return Err(error).context(DEAD);
+        loop {
+            // Deliver events on the caller's task, in order, before returning
+            // its final result. The worker reader has no per-request task locals.
+            let payload = if streaming {
+                answer.recv().await
+            } else {
+                tokio::time::timeout_at(deadline, answer.recv())
+                    .await
+                    .context("插件请求超时")?
+            };
+            match payload {
+                Some(Payload::Event(event)) => {
+                    anyhow::ensure!(streaming, "非模型请求收到了生成事件");
+                    stream_event(event);
+                }
+                Some(Payload::Result(result)) => {
+                    cancel.received = true;
+                    return Ok(serde_json::from_value(result.map_err(anyhow::Error::msg)?)?);
+                }
+                None => {
+                    self.alive.store(false, Ordering::Release);
+                    anyhow::bail!(DEAD);
+                }
             }
-        };
-        cancel.received = true;
-        Ok(serde_json::from_value(
-            response.map_err(anyhow::Error::msg)?,
-        )?)
+        }
     }
 }
 
@@ -258,17 +351,28 @@ where
                 line = lines.next_line() => {
                     let Some(line) = line? else { break Ok(()); };
                     match serde_json::from_str(&line)? {
-                        Message::Request { id, method, data } => {
+                        Message::Request { id, method, data, model } => {
                             if running.contains_key(&id) {
                                 break Err(anyhow::anyhow!("duplicate plugin request id"));
                             }
                             let reply = completed.clone();
                             let task = handle(method, data);
                             running.insert(id, tokio::spawn(async move {
+                                let task = async {
+                                    if let Some(model) = model {
+                                        let tx = reply.clone();
+                                        let sink = Arc::new(move |event| {
+                                            let _ = tx.send(Response { id, payload: Payload::Event(event) });
+                                        });
+                                        model.scope(sink, task).await
+                                    } else {
+                                        task.await
+                                    }
+                                };
                                 let result = std::panic::AssertUnwindSafe(task).catch_unwind().await
                                     .map_err(|_| "插件请求处理程序异常终止".to_owned())
                                     .and_then(|r| r.map_err(|error| error.to_string()));
-                                let _ = reply.send(Response { id, result });
+                                let _ = reply.send(Response { id, payload: Payload::Result(result) });
                             }));
                         }
                         Message::Cancel { id } => {
@@ -277,7 +381,10 @@ where
                     }
                 }
                 Some(response) = responses.recv() => {
-                    if running.remove(&response.id).is_some() {
+                    if running.contains_key(&response.id) {
+                        if matches!(response.payload, Payload::Result(_)) {
+                            running.remove(&response.id);
+                        }
                         outgoing.send(response).map_err(|_| anyhow::anyhow!(DEAD))?;
                     }
                 }
@@ -310,6 +417,93 @@ async fn write_line(writer: &mut (impl AsyncWrite + Unpin), value: &impl Seriali
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn model_scopes_end_on_cancellation_and_do_not_reach_ordinary_requests() {
+        let (mut input, plugin_input) = tokio::io::duplex(4096);
+        let (plugin_output, output) = tokio::io::duplex(4096);
+        let mut output = BufReader::new(output).lines();
+        struct OnDrop(Arc<tokio::sync::Notify>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let cancelled = Arc::new(tokio::sync::Notify::new());
+        let notify = cancelled.clone();
+        let plugin = tokio::spawn(serve_io(
+            plugin_input,
+            plugin_output,
+            move |method, data| {
+                let notify = notify.clone();
+                async move {
+                    if method == "complete" {
+                        let _guard = OnDrop(notify);
+                        assert!(SINGLE_ACCOUNTED_SEND.try_with(|_| ()).is_ok());
+                        assert!(HTTP_FALLBACK.try_with(|_| ()).is_ok());
+                        stream_event(StreamEvent::Reasoning);
+                        stream_event(StreamEvent::ToolStarted("read".into()));
+                        std::future::pending().await
+                    } else {
+                        assert!(SINGLE_ACCOUNTED_SEND.try_with(|_| ()).is_err());
+                        assert!(HTTP_FALLBACK.try_with(|_| ()).is_err());
+                        assert!(STREAM_SINK.try_with(|_| ()).is_err());
+                        Ok(data)
+                    }
+                }
+            },
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            write_line(
+                &mut input,
+                &Message::Request {
+                    id: 1,
+                    method: "complete".into(),
+                    data: Value::Null,
+                    model: Some(ModelContext {
+                        single_send: true,
+                        http_fallback: true,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+            for expected in [
+                serde_json::json!("Reasoning"),
+                serde_json::json!({"ToolStarted":"read"}),
+            ] {
+                let frame: Value =
+                    serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(frame, serde_json::json!({ "id": 1, "event": expected }));
+            }
+            write_line(&mut input, &Message::Cancel { id: 1 })
+                .await
+                .unwrap();
+            cancelled.notified().await;
+            write_line(
+                &mut input,
+                &Message::Request {
+                    id: 2,
+                    method: "echo".into(),
+                    data: Value::Bool(true),
+                    model: None,
+                },
+            )
+            .await
+            .unwrap();
+            let response: Response =
+                serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(response.id, 2);
+            assert!(matches!(
+                response.payload,
+                Payload::Result(Ok(Value::Bool(true)))
+            ));
+        })
+        .await
+        .expect("model request interfered with worker RPCs");
+        drop(input);
+        plugin.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn plugin_reads_and_cancels_while_large_response_is_blocked() {
         let (host_input, plugin_input) = tokio::io::duplex(4096);
         let (plugin_output, host_output) = tokio::io::duplex(4096);
@@ -330,21 +524,22 @@ mod tests {
                 }
             }
         }));
-        write_line(&mut host_input, &Message::Request {id:1, method:"first".into(), data:Value::Null}).await.unwrap();
+        write_line(&mut host_input, &Message::Request {id:1, method:"first".into(), data:Value::Null, model: None}).await.unwrap();
         // The first response cannot fit in the output pipe; the next large
         // request must nevertheless be consumed before we read that response.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            write_line(&mut host_input, &Message::Request {id:2, method:"cancel".into(), data:Value::String("b".repeat(2*1024*1024))}).await.unwrap();
+            write_line(&mut host_input, &Message::Request {id:2, method:"cancel".into(), data:Value::String("b".repeat(2*1024*1024)), model: None}).await.unwrap();
             entered.notified().await;
             write_line(&mut host_input, &Message::Cancel {id:2}).await.unwrap();
-            write_line(&mut host_input, &Message::Request {id:3, method:"echo".into(), data:Value::String("healthy".into())}).await.unwrap();
+            write_line(&mut host_input, &Message::Request {id:3, method:"echo".into(), data:Value::String("healthy".into()), model: None}).await.unwrap();
             let first: Response = serde_json::from_str(&host_output.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(first.id,1);
-            assert_eq!(first.result.unwrap().as_str().unwrap().len(),2*1024*1024);
+            let Payload::Result(Ok(value)) = first.payload else { panic!("expected success") };
+            assert_eq!(value.as_str().unwrap().len(),2*1024*1024);
             let last: Response = serde_json::from_str(&host_output.next_line().await.unwrap().unwrap()).unwrap();
             assert_eq!(last.id,3);
-            assert_eq!(last.result.unwrap(),"healthy");
+            assert!(matches!(last.payload, Payload::Result(Ok(value)) if value == "healthy"));
         }).await.expect("full duplex communication stalled");
         drop(host_input);
         plugin.await.unwrap().unwrap();

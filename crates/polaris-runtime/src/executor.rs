@@ -28,6 +28,8 @@ mod acquisition_support;
 const EXECUTOR_SYSTEM: &str = include_str!("../../../prompts/executor.md");
 
 mod files;
+mod native;
+mod stream;
 use files::{read_page, structured_file_io, FileObservation, FileVersion, FileVersions};
 
 #[derive(Debug, thiserror::Error)]
@@ -250,6 +252,9 @@ pub(crate) enum WaitingAction {
 }
 
 pub struct Executor {
+    pending_stream: Option<stream::Pending>,
+    conversations: bool,
+    pub(crate) memory_enabled: bool,
     system: String,
     prompt_cache_key: String,
     client: Arc<dyn LlmClient>,
@@ -303,6 +308,8 @@ struct ExecutorState {
     files_from: usize,
     pending_input: Vec<PendingInput>,
     inflight: Option<InputBatch>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pending_call: Option<PendingCall>,
     initialized: bool,
     project_peers: Option<ProjectPeerContext>,
     observations_delivered_through: usize,
@@ -327,6 +334,15 @@ enum PendingInput {
 struct InputBatch {
     id: uuid::Uuid,
     messages: Vec<Message>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    output: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PendingCall {
+    id: String,
+    observation: usize,
+    feedback: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -370,7 +386,10 @@ impl Executor {
         dod: Vec<String>,
     ) -> Self {
         Self {
-            system: EXECUTOR_SYSTEM.into(),
+            pending_stream: None,
+            conversations: false,
+            memory_enabled: false,
+            system: if client.supports_native_tools() { native::instructions(false,false) } else { EXECUTOR_SYSTEM.into() },
             prompt_cache_key: uuid::Uuid::new_v4().to_string(),
             client,
             model,
@@ -379,7 +398,7 @@ impl Executor {
                 batches: 0, files_from: 0,
                 assignment_need: None, observed_context: None,
                 can_delegate: false, initialized: false, title_requested: false,
-                pending_input: Vec::new(), inflight: None, followup: None, task_title: None,
+                pending_input: Vec::new(), inflight: None, pending_call: None, followup: None, task_title: None,
                 active_assignment: None, project_peers: None,
                 observations_delivered_through: 0, pending_intervention: None,
                 current_phase: None,
@@ -436,9 +455,13 @@ impl Executor {
         } else {
             "Suggest a title for the user's initial task.".to_owned()
         };
-        self.append_context(format!(
-            "{request} Include it as the optional top-level JSON string field \"task_title\" alongside your next normal step only. Use the user's language and at most 80 characters of one-line plain text."
-        ));
+        if self.client.supports_native_tools() {
+            self.append_context(format!("{request} If you call a function with a task_title parameter, include the title there. Use the user's language and at most 80 characters of one-line plain text. Never add metadata to an ordinary answer."));
+        } else {
+            self.append_context(format!(
+                "{request} Include it as the optional top-level JSON string field \"task_title\" alongside your next normal step only. Use the user's language and at most 80 characters of one-line plain text."
+            ));
+        }
         self.state.title_requested = true;
     }
 
@@ -550,13 +573,16 @@ impl Executor {
     }
 
     pub fn as_controller(mut self) -> Self {
-        self.system = include_str!("../../../prompts/controller.md").into();
+        self.system = if self.client.supports_native_tools() { native::instructions(true,self.conversations) }
+            else { include_str!("../../../prompts/controller.md").into() };
         self.state.can_delegate = true;
         self
     }
 
     pub(crate) fn with_conversations(mut self) -> Self {
-        self.system.push_str(include_str!("../../../prompts/conversations.md"));
+        self.conversations = true;
+        if self.client.supports_native_tools() { self.system = native::instructions(self.state.can_delegate,true); }
+        else { self.system.push_str(include_str!("../../../prompts/conversations.md")); }
         self
     }
 
@@ -660,7 +686,9 @@ impl Executor {
         }
         if client.supports_image_generation() {
             self.visual_tool = Some((client, staging));
-            if announce {
+            if announce && self.client.supports_native_tools() {
+                self.append_context("For image requests prefer generate_image. Deliver the validated PNG with deliver. Never repeat an uncertain generation.".into());
+            } else if announce {
                 self.append_context("Native image generation is available through the current connection (account/model entitlement is checked by the provider). For concept images, illustrations, and visual designs, prefer this over writing drawing code. Use {\"step\":\"generate_image\",\"prompt\":\"self-contained detailed image brief\",\"filename\":\"concept.png\",\"size\":\"1536x1024\",\"intent\":\"why\"}. Sizes: auto, 1024x1024, 1536x1024, 1024x1536. The tool returns a validated file path; deliver that PNG using deliver. Do not claim image generation succeeded on a provider error or repeatedly retry an uncertain operation.".into());
             }
         } else if announce {
@@ -744,6 +772,7 @@ impl Executor {
         }
         let mut format_repairs = 0;
         let (step, changes) = loop {
+            let tools;
             let response = {
                 let batch=self.freeze_input().await?;
                 self.checkpoint(None::<&()>, None).await?;
@@ -764,17 +793,15 @@ impl Executor {
                     _ => None,
                 });
                 let accepted=frame.accepted_files.clone();
-                let request=self.request(batch.messages);
-                let base_bytes=crate::llm::capacity::ObservedContext::base_bytes(&request);
-                let system_hash=crate::util::hash(request.system.as_deref().unwrap_or_default());
-                let (result,compaction,compacted)=crate::acquisition::FRAME.scope(frame,REQUESTED_MEMORY.scope(lookup,
-                    crate::llm::durable::complete_window(&self.context,self.model_limits,batch.id,self.client.complete(request)))).await;
-                self.pending_usage.add(compaction);
-                self.context_changed |= compacted;
-                match result {
+                let mut request=self.request(batch.messages);
+                if waiting && self.client.supports_native_tools() {
+                    request.tools = self.functions(true);
+                }
+                tools = request.tools.clone();
+                request.context_items.extend(batch.output);
+                match self.infer(frame,lookup,batch.id,request,&tools,waiting).await {
                     Ok(response) => {
                         self.state.inflight=None;
-                        self.state.observed_context=Some(crate::llm::capacity::ObservedContext{model:self.model.0.clone(),system_hash,base_bytes,input_tokens:response.usage.input_tokens,output_tokens:response.usage.output_tokens,..Default::default()});
                         let proofs=accepted.lock().map(|mut f|std::mem::take(&mut *f)).unwrap_or_default();
                         for f in proofs.into_iter().filter(|file| file.complete) {
                             if let Ok((path,target))=resolve_workspace_path(&self.state.workspace,&f.path) {
@@ -782,6 +809,13 @@ impl Executor {
                             }
                         }
                         response
+                    }
+                    Err(LlmError::Repetition) if format_repairs < 2 => {
+                        // The failed attempt was never committed. The frozen
+                        // batch still owns its input and any prior tool output.
+                        format_repairs += 1;
+                        self.append_context("Generation stopped on repeated output. No operation was accepted. Continue from the last confirmed result with one concise answer or one complete function call.".into());
+                        continue;
                     }
                     Err(error @ LlmError::TaskBudget { embedding_tokens, .. }) => {
                         self.pending_usage.embedding_tokens = self.pending_usage.embedding_tokens.saturating_add(embedding_tokens);
@@ -797,12 +831,39 @@ impl Executor {
                 }
             };
             self.pending_usage.add(response.usage);
-            match parse_decision(&response.text, waiting).and_then(|(decision, title)| {
-                if let ModelDecision::Plan(plan) = &decision {
-                    self.validate_plan(plan)?;
+            let mut metadata = String::new();
+            let decision = if tools.is_empty() {
+                metadata = response.text.clone();
+                self.decode(&metadata,waiting)
+            } else {
+                match response.tool_calls.as_slice() {
+                    [call] => {
+                        self.state.pending_call = Some(PendingCall {
+                            id:call.call_id.clone(), observation:self.history.len(), feedback:None,
+                        });
+                        native::decision(call,&tools).and_then(|value| {
+                            metadata = value.to_string();
+                            self.decode(&metadata,waiting)
+                        })
+                    }
+                    [] if !response.text.trim().is_empty() => {
+                        // Text has no authority to execute a tool, even if it
+                        // happens to contain a well-formed step object.
+                        let summary=response.text.trim().to_owned();
+                        let decision = if waiting {
+                            ModelDecision::Reply(crate::chat::ChatReply::text(summary))
+                        } else {
+                            let step = if self.state.can_delegate { ExecutorStep::Reply { summary } }
+                                else { ExecutorStep::Done { summary } };
+                            ModelDecision::Plan(OperationPlan{steps:vec![step],review_criteria:vec![],phase:None})
+                        };
+                        Ok((decision,None))
+                    }
+                    [] => Err("No answer or complete function call".into()),
+                    _ => return Err(ExecutorError::Parse("unexpected parallel tool calls".into(),String::new())),
                 }
-                Ok((decision, title))
-            }) {
+            };
+            match decision {
                 Ok((step, title)) => {
                     if std::mem::take(&mut self.state.title_requested) {
                         self.state.task_title = title;
@@ -812,21 +873,41 @@ impl Executor {
                             self.state.current_phase = Some(phase.clone());
                         }
                     }
+                    if let Some(call) = &mut self.state.pending_call {
+                        if matches!(&step,ModelDecision::Reply(_)) || (waiting && matches!(
+                            &step,ModelDecision::Plan(plan) if matches!(plan.steps.as_slice(),
+                                [ExecutorStep::Done{..} | ExecutorStep::Blocked{..} | ExecutorStep::Deliver{..}]))) {
+                            call.feedback = Some("Addressed request handled separately during delegation. Check the linked reply or guidance for its outcome.".into());
+                        }
+                        if let Some((store, task, agent)) = &self.durable {
+                            crate::chat::capture_project_rules(store,*task,*agent,&metadata).await;
+                        }
+                    }
                     let changes = reflection
-                        .and_then(|checkpoint| checkpoint.result(&response.text));
+                        .and_then(|checkpoint| checkpoint.result(&metadata));
                     break (step, changes);
                 }
                 Err(error) if format_repairs < 2 => {
                     format_repairs += 1;
-                    self.append_context(format!(
-                        "Your previous reply was rejected before any action was run ({error}). Return ONLY one corrected decision object matching the operation schema."
-                    ));
+                    if let Some(call) = &mut self.state.pending_call {
+                        call.feedback = Some(format!("Rejected before execution: {error}. Submit a corrected call using the advertised arguments."));
+                    } else if !tools.is_empty() {
+                        self.append_context(format!("{error}. Reply directly or call one available function."));
+                    } else {
+                        self.append_context(format!("Your previous reply was rejected before any action was run ({error}). Return ONLY one corrected decision object matching the operation schema."));
+                    }
                 }
                 Err(error) => return Err(ExecutorError::Parse(error, response.text)),
             }
         };
 
         Ok((step, changes))
+    }
+
+    fn decode(&self, text: &str, waiting: bool) -> std::result::Result<(ModelDecision, Option<String>), String> {
+        let (decision, title) = parse_decision(text,waiting)?;
+        if let ModelDecision::Plan(plan) = &decision { self.validate_plan(plan)?; }
+        Ok((decision,title))
     }
 
     pub(crate) async fn execute_step(
@@ -843,7 +924,7 @@ impl Executor {
         if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. }) {
             self.track_workspace().await?;
         }
-        let (observation, telemetry_line, truncated) = self.apply_step(&step, conversations).await?;
+        let (observation, telemetry_line, truncated) = self.run_operation(&step, conversations).await?;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let run_streams = self.last_run_streams.take();
         self.last_tool = build_tool_step(
@@ -896,8 +977,14 @@ impl Executor {
         crate::llm::capacity::Room::for_request(&self.request(self.pending_messages()),limits,None,self.state.observed_context.as_ref()).bytes as usize
     }
 
+    fn functions(&self, waiting: bool) -> Vec<serde_json::Value> {
+        if self.client.supports_native_tools() {
+            native::tools(self.state.can_delegate, self.conversations, self.visual_tool.is_some(), self.memory_enabled, waiting)
+        } else { vec![] }
+    }
+
     fn request(&self, messages: Vec<Message>) -> LlmRequest {
-        LlmRequest { tools: vec![], replay: None,
+        LlmRequest { tools: self.functions(false), replay: None,
             context_items: vec![],
             prompt_cache_key: Some(self.prompt_cache_key.clone()),
             reasoning_effort: None,
@@ -908,6 +995,10 @@ impl Executor {
             max_tokens: None,
         }
     }
+
+    pub(crate) fn uses_native_tools(&self) -> bool { self.client.supports_native_tools() }
+
+    pub(crate) fn streaming(&self) -> bool { self.pending_stream.is_some() }
 
     pub(crate) fn model(&self) -> &ModelId {
         &self.model
@@ -1134,8 +1225,18 @@ impl Executor {
                 }
             }
         }
+        let mut batch=self.state.inflight.take().unwrap_or_else(||InputBatch{id:uuid::Uuid::new_v4(),messages:vec![],output:None});
+        if let Some(call) = self.state.pending_call.take() {
+            let output = if let Some(text) = call.feedback { text }
+            else if let Some(entry) = self.history.get(call.observation) {
+                self.state.pending_input.retain(|item| !matches!(item,PendingInput::Observation(i) if *i == call.observation));
+                self.history_message(call.observation,entry).content
+            } else {
+                "The operation was interrupted before a result was recorded. Inspect current state before considering any retry.".into()
+            };
+            batch.output=Some(serde_json::json!({"type":"function_call_output","call_id":call.id,"output":output}));
+        }
         let pending=self.pending_messages();
-        let mut batch=self.state.inflight.take().unwrap_or_else(||InputBatch{id:uuid::Uuid::new_v4(),messages:vec![]});
         // An interrupted, uncommitted request can accept new guidance. Its
         // original additions remain intact and none of the committed history
         // is involved.

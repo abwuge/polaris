@@ -797,6 +797,7 @@ pub(crate) use index::initialize;
 pub(crate) fn accept_files(files: &[FileRead]) {
     let _ = FRAME.try_with(|f| {
         if let Ok(mut accepted) = f.accepted_files.lock() {
+            accepted.clear();
             accepted.extend_from_slice(files);
         }
     });

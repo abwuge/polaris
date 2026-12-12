@@ -1,0 +1,99 @@
+import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
+import type { AgentNode, ServerEvent } from '../src/lib/protocol/generated';
+import { openFixtureApp, runningTask } from './app-fixture';
+
+const task = 'layout-task-0';
+const assistant: AgentNode = {
+  id: 'assistant', task_id: task, parent_id: null, role: 'assistant', model_binding: null,
+  title: '测试助理', instruction: '', verification: null, status: 'running', result: '',
+};
+const worker: AgentNode = {
+  ...assistant, id: 'worker', parent_id: assistant.id, role: 'executor', title: '测试执行者',
+};
+const usage = {
+  metered_events: 0, input_tokens: 0, output_tokens: 0,
+  cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0,
+};
+const snapshot: Extract<ServerEvent, { type: 'task_snapshot' }> = {
+  type: 'task_snapshot', title: null, task_id: task, recent_events: [], models: [],
+  agents: [assistant, worker], messages: [], use_memory: true, initial_images: [],
+  decisions: [], can_resume: false, status: 'running', goal_text: runningTask,
+  progress: {
+    steps: 0, tokens_used: 0, wall_clock_secs: 0, pct_used: 0,
+    recorded_usage: usage, subtree_usage: usage,
+  },
+};
+
+async function openTask(page: Page) {
+  let socket: WebSocketRoute;
+  let seq = 100;
+  const send = (payload: ServerEvent) => socket.send(JSON.stringify({ seq: seq++, correlation: null, payload }));
+  await openFixtureApp(page, {
+    command(command, _, route) {
+      if (command.type === 'subscribe_task') {
+        socket = route;
+        return { ...snapshot, task_id: command.task_id };
+      }
+    },
+  });
+  await page.getByRole('listitem').filter({ hasText: runningTask }).locator('.task-item').click();
+  await expect(page.locator('#chat-message-goal')).toBeVisible();
+  return {
+    send,
+    disconnect: () => socket.close({ code: 1012 }),
+    preview: (agent_id: string, status: string, text = '', task_id = task) =>
+      send({ type: 'task_generation', task_id, agent_id, status, text }),
+  };
+}
+
+test('replaces the preview in its own conversation and keeps it out of group chat', async ({ page }) => {
+  const { preview } = await openTask(page);
+  const stream = page.locator('.chat-stream');
+  preview(assistant.id, '正在思考');
+  await expect(stream.getByRole('status')).toHaveText('正在思考');
+  preview(assistant.id, '正在生成回复', '初稿');
+  await expect(stream).toContainText('初稿');
+  preview(assistant.id, '正在生成回复', '新稿 <img src="preview">');
+  preview(assistant.id, '正在生成回复', '其他任务', 'layout-task-1');
+  preview(worker.id, '正在准备工具', '执行者草稿');
+  await expect(stream.locator('.generation p')).toHaveText('新稿 <img src="preview">');
+  await expect(stream.locator('img')).toHaveCount(0);
+  await page.getByRole('button', { name: '成员', exact: true }).click();
+  const member = page.getByRole('button', { name: /^测试执行者/ });
+  await expect(member).toContainText('正在准备工具');
+  await expect(page.getByText('执行者草稿')).toHaveCount(0);
+  await member.click();
+  await expect(stream.locator('.generation p')).toHaveText('执行者草稿');
+  await page.getByRole('tab', { name: /群聊/ }).click();
+  await expect(stream.locator('.generation')).toHaveCount(0);
+  await page.getByRole('tab', { name: '助理' }).click();
+  await expect(stream).toContainText('新稿');
+  preview(assistant.id, '超时重试');
+  await expect(stream.getByRole('status')).toHaveText('超时重试');
+  await expect(stream).not.toContainText('新稿');
+  preview(assistant.id, '');
+  await expect(stream.locator('.generation')).toHaveCount(0);
+  await expect(member).toContainText('正在准备工具');
+});
+
+test('drops previews on resync, completion, task switch and connection loss', async ({ page }) => {
+  const { preview, send, disconnect } = await openTask(page);
+  const live = page.locator('.generation');
+  const show = async (taskId = task) => {
+    preview(assistant.id, '正在生成回复', '处理中', taskId);
+    await expect(live).toContainText('处理中');
+  };
+  await show();
+  send(snapshot);
+  await expect(live).toHaveCount(0);
+  await show();
+  send({ type: 'task_status_changed', task_id: task, status: 'succeeded' });
+  await expect(live).toHaveCount(0);
+  send({ type: 'task_status_changed', task_id: task, status: 'running' });
+  await show();
+  await page.getByRole('listitem').filter({ hasText: 'Previous layout task 1' }).locator('.task-item').click();
+  await expect(live).toHaveCount(0);
+  await show('layout-task-1');
+  await disconnect();
+  await expect(live).toHaveCount(0);
+});

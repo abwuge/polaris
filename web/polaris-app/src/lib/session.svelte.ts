@@ -1,3 +1,4 @@
+import { SvelteMap } from "svelte/reactivity";
 import type { ImageAttachment } from "./protocol/generated";
 import { restoreTransportPlugins } from "./protocol/wire";
 import type { PendingAccountLogin, PluginInfo } from "./protocol/generated";
@@ -5,6 +6,7 @@ import { ConnectionLost, PolarisClient } from "./protocol/client";
 import { readProfiles, type ConnectionProfile } from "./profile";
 import { connectionDetailLabel, taskStatusLabel } from "./i18n";
 import type {
+  AgentId,
   AppSettings,
   AgentNode,
   Command,
@@ -75,6 +77,7 @@ export class Session {
   initialImages = $state<ImageAttachment[]>([]);
   events = $state<Event[]>([]);
   agents = $state<AgentNode[]>([]);
+  readonly generations = new SvelteMap<AgentId, Extract<ServerEvent, { type: "task_generation" }>>();
   taskModels = $state<ModelAssignment[]>([]);
   messages = $state<ChatMessage[]>([]);
   decisions = $state<Decision[]>([]);
@@ -190,6 +193,7 @@ export class Session {
         },
         onClose: () => {
           if (generation !== this.#generation || !this.client) return;
+          this.generations.clear();
           this.client = null;
           this.connection = "failed";
           this.error = "连接已断开，请在设置中重新连接。";
@@ -221,6 +225,7 @@ export class Session {
     }
   }
   close(): void {
+    this.generations.clear();
     this.#resuming = false;
     this.#rejectUnconfirmedWork();
     ++this.#generation;
@@ -361,6 +366,7 @@ export class Session {
     this.initialImages = [];
     this.events = [];
     this.agents = [];
+    this.generations.clear();
     this.taskModels = [];
     this.messages = [];
     this.decisions = [];
@@ -556,6 +562,7 @@ export class Session {
         break;
       case "task_snapshot":
         if (this.selected === event.task_id) {
+          this.generations.clear();
           this.events = event.recent_events;
           this.agents = event.agents;
           this.taskModels = event.models;
@@ -586,6 +593,9 @@ export class Session {
             this.taskTitle = incoming.kind.title;
           } else if (incoming.kind.type === 'agent_changed') {
             const node = incoming.kind.node;
+            if (node.status === "succeeded" || node.status === "failed" || node.status === "cancelled") {
+              this.generations.delete(node.id);
+            }
             const idx = this.agents.findIndex(n => n.id === node.id);
             if (idx >= 0) {
               const next = [...this.agents];
@@ -607,9 +617,18 @@ export class Session {
       case "task_status_changed": {
         const task = this.tasks.find((item) => item.id === event.task_id);
         if (task) task.status = event.status;
-        if (this.selected === event.task_id) this.status = event.status;
+        if (this.selected === event.task_id) {
+          this.status = event.status;
+          if (event.status !== "running") this.generations.clear();
+        }
         break;
       }
+      case "task_generation":
+        if (this.selected === event.task_id) {
+          if (event.status || event.text) this.generations.set(event.agent_id, event);
+          else this.generations.delete(event.agent_id);
+        }
+        break;
       case "task_progress":
         if (this.selected === event.task_id) this.progress = event.progress;
         break;

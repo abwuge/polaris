@@ -13,6 +13,7 @@
 
   let {
     node,
+    generationStatus,
     nodes,
     events,
     messageCount = 0,
@@ -20,6 +21,7 @@
     onclick,
   }: {
     node: AgentNode;
+    generationStatus?: string;
     nodes: AgentNode[];
     events: Event[];
     messageCount?: number;
@@ -94,8 +96,8 @@
       </span>
     </div>
 
-    {#if signal?.summary || node.result}
-      <p class="member-summary">{signal?.summary || node.result}</p>
+    {#if generationStatus || signal?.summary || node.result}
+      <p class="member-summary">{generationStatus || signal?.summary || node.result}</p>
     {/if}
 
     {#if signal?.model || totalTokens > 0 || messageCount > 0}

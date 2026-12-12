@@ -67,8 +67,11 @@
   );
   const taskRoles = $derived(session.agents.map((n) => n.id));
   const timeline = $derived(buildTimeline(messages));
+  const generation = $derived(
+    mode !== "group" && agentNode ? session.generations.get(agentNode.id) : undefined,
+  );
   const liveAgentSummary = $derived.by(() => {
-    if (!agentNode || agentNode.status !== "running" || session.status !== "running") {
+    if (generation || !agentNode || agentNode.status !== "running" || session.status !== "running") {
       return null;
     }
     for (let i = session.events.length - 1; i >= 0; i--) {
@@ -154,6 +157,7 @@
     initialMessage;
     initialImages;
     messages.length;
+    generation;
     result;
     failedTask;
     failure;
@@ -555,6 +559,18 @@
         {/if}
       {/each}
 
+      {#if generation}
+        <div class="generation">
+          <div class="generation-status" role="status">
+            <span class="status-dot running" aria-hidden="true"></span>
+            {generation.status || "正在生成回复"}
+          </div>
+          {#if generation.text}
+            <p>{generation.text}</p>
+          {/if}
+        </div>
+      {/if}
+
       {#if result}
         <article
           class="msg static-msg"
@@ -646,7 +662,7 @@
       {/if}
     </div>
 
-    {#if !following && messages.length > 3}
+    {#if !following && (messages.length > 3 || generation?.text)}
       <button
         type="button"
         class="jump-bottom"
@@ -852,6 +868,27 @@
     padding: 14px 0 22px;
     display: flex;
     flex-direction: column;
+  }
+
+  .generation {
+    padding: 12px 24px 8px 70px;
+    overflow-wrap: anywhere;
+  }
+
+  .generation-status {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    color: var(--text-secondary);
+    font-size: 12px;
+  }
+
+  .generation p {
+    margin: 6px 0 0;
+    max-width: 860px;
+    white-space: pre-wrap;
+    font-size: 14px;
+    line-height: 1.62;
   }
 
   .date-divider {

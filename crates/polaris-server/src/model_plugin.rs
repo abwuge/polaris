@@ -106,10 +106,13 @@ impl Client {
         } else {
             None
         };
-        self.worker
-            .call::<Result<T, LlmError>>(method, (&self.profile, session, request))
-            .await
-            .map_err(|error| LlmError::Provider(error.to_string()))?
+        let data = (&self.profile, session, request);
+        if method == "complete" {
+            self.worker.complete(data).await
+        } else {
+            self.worker.call(method, data).await
+        }
+        .map_err(|error| LlmError::Provider(error.to_string()))?
     }
 }
 
@@ -144,9 +147,7 @@ impl LlmClient for Client {
         }) as Arc<dyn LlmClient>)
     }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        let bounded = polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.try_with(|_|()).is_ok();
-        let method = if bounded { "complete_single" } else { "complete" };
-        self.request(method, request).await
+        self.request("complete", request).await
     }
     async fn compact(&self, request: LlmRequest) -> Result<CompactResponse, LlmError> {
         self.request("compact", request).await

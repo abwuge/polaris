@@ -100,6 +100,7 @@ impl TurnPipeline {
     }
 
     async fn execute(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
+        let native = !request.tools.is_empty();
         let mut frame = crate::acquisition::FRAME.try_with(Clone::clone).ok();
         let mut base_staged = BTreeMap::new();
 
@@ -135,7 +136,7 @@ impl TurnPipeline {
             self.dispatch(request, &base_staged, None, remaining).await?
         };
 
-        if !reused && self.guidance {
+        if !reused && self.guidance && !native {
             crate::chat::capture_project_rules(
                 &self.transport.store,
                 self.transport.task,

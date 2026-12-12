@@ -192,7 +192,7 @@
       const parts: string[] = [];
       if (chatMode === "dm") parts.push("成员私聊");
       if (latestModel) parts.push(latestModel);
-      if (latestSummary) parts.push(latestSummary);
+      if (latestSummary && !session.generations.has(activeAgentNode.id)) parts.push(latestSummary);
       return parts.join(" · ");
     }
     return "";
@@ -467,6 +467,7 @@
           {#if panel === "team"}
             <RoleTree
               nodes={session.agents}
+              generations={session.generations}
               tasks={ownedTasks}
               onOpenTask={onOpen}
               events={session.events}

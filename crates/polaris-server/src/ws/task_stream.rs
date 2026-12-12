@@ -153,6 +153,17 @@ pub(super) async fn stream_task_updates(
                     progress.pct_used = pct_used;
                     None
                 }
+                TaskUpdate::Generation {
+                    task_id,
+                    agent_id,
+                    status,
+                    text,
+                } => Some(ServerEvent::TaskGeneration {
+                    task_id,
+                    agent_id,
+                    status,
+                    text,
+                }),
                 TaskUpdate::Chat(_, ids) => {
                     let messages = store.chat_since(task, u64::MAX, &ids).await?;
                     if messages.is_empty() {

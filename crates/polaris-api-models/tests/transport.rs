@@ -611,7 +611,7 @@ async fn rejected_upgrade_uses_http_for_the_rest_of_the_execution() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn websocket_attempt_times_out_despite_output_and_can_replay_the_same_request() {
+async fn websocket_idle_timeout_resets_on_frames_and_allows_replay() {
     use futures_util::{SinkExt, StreamExt};
     use std::time::Duration;
     use tokio::time::{advance, resume, timeout, Instant};
@@ -620,7 +620,7 @@ async fn websocket_attempt_times_out_despite_output_and_can_replay_the_same_requ
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = executor_client(listener.local_addr().unwrap());
     let mut request = request();
-    request.prompt_cache_key = Some("attempt-deadline".into());
+    request.prompt_cache_key = Some("idle-timeout".into());
 
     // Drive the clock manually while synchronizing with real socket I/O.
     let clock_guard = tokio::spawn(async {
@@ -642,7 +642,7 @@ async fn websocket_attempt_times_out_despite_output_and_can_replay_the_same_requ
         json!({"type":"response.output_text.delta","delta":"{\"action\":\"run\"}"}),
     )
     .await;
-    for tick in 1..=4 {
+    for tick in 1..=6 {
         advance(Duration::from_secs(60)).await;
         ws_event(&mut ws, json!({"type":"response.in_progress"})).await;
         ws.send(Frame::Ping(vec![tick])).await.unwrap();
@@ -650,7 +650,7 @@ async fn websocket_attempt_times_out_despite_output_and_can_replay_the_same_requ
         assert_eq!(ws.next().await.unwrap().unwrap(), Frame::Pong(vec![tick]));
         assert!(!first.is_finished());
     }
-    // The last frame arrives at 240s, so an idle timeout would fire much later.
+    // Active for 360 seconds. Only the next 300 seconds of silence time out.
     clock_guard.abort();
     let result = first.await.unwrap();
     assert!(
@@ -663,8 +663,8 @@ async fn websocket_attempt_times_out_despite_output_and_can_replay_the_same_requ
         ),
         "{result:?}"
     );
-    assert!(start.elapsed() >= Duration::from_secs(300));
-    assert!(start.elapsed() < Duration::from_secs(301));
+    assert!(start.elapsed() >= Duration::from_secs(660));
+    assert!(start.elapsed() < Duration::from_secs(661));
 
     resume();
     timeout(Duration::from_secs(2), async {
@@ -866,5 +866,118 @@ async fn catalog_uses_configured_path_and_key_without_following_redirects() {
     profile.model_catalog_url = None;
     let error = api.models(&profile).await.unwrap_err().to_string();
     assert!(error.contains("403") && !error.contains("private"));
+    worker.await.unwrap();
+}
+
+fn native_request() -> LlmRequest {
+    let mut request = request();
+    request.prompt_cache_key = Some("tool-session".into());
+    request.tools = vec![json!({"type":"function","name":"inspect","parameters":{"type":"object"}})];
+    request
+}
+
+fn inspect_item() -> serde_json::Value {
+    json!({"id":"temporary","type":"function_call","name":"inspect",
+        "call_id":"call_1","arguments":"{}","status":"completed"})
+}
+
+#[tokio::test]
+async fn runaway_tool_suffix_drops_the_socket_and_replays_only_valid_arguments() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = executor_client(listener.local_addr().unwrap());
+    let worker = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let body = ws_request(&mut ws).await;
+        assert_eq!(body["tools"][0]["name"], "inspect");
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["parallel_tool_calls"], false);
+        let mut item = inspect_item();
+        item["arguments"] = format!("{{}}{}", ".".repeat(300)).into();
+        ws_event(&mut ws, json!({"type":"response.completed",
+            "response":{"id":"must_not_reuse","output":[item]}})).await;
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let body = ws_request(&mut ws).await;
+        assert!(body.get("previous_response_id").is_none());
+        assert_eq!(body["input"].as_array().unwrap().len(), 3);
+        assert_eq!(body["input"][1]["arguments"], "{}");
+        assert!(body["input"][1].get("id").is_none());
+        assert_eq!(body["input"][1]["call_id"], "call_1");
+        assert_eq!(body["input"][2]["type"], "function_call_output");
+        assert_eq!(body["input"][2]["call_id"], "call_1");
+        ws_complete(&mut ws, "new_response").await;
+    });
+    let mut request = native_request();
+    let first = client.complete(request.clone()).await.unwrap();
+    assert!(first.text.is_empty());
+    assert_eq!(first.tool_calls[0].arguments, "{}");
+    request.replay = first.replay;
+    request.messages.clear();
+    request.context_items = vec![json!({"type":"function_call_output","call_id":"call_1","output":"ok"})];
+    let next = tokio::time::timeout(std::time::Duration::from_secs(3), client.complete(request)).await.unwrap();
+    assert_eq!(next.unwrap().text, "ok");
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_late_previous_response_error_never_reissues_a_completed_tool() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = executor_client(listener.local_addr().unwrap());
+    let worker = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        ws_request(&mut ws).await;
+        ws_complete(&mut ws, "prefix").await;
+        assert_eq!(ws_request(&mut ws).await["previous_response_id"], "prefix");
+        ws_event(&mut ws, json!({"type":"response.output_item.done","item":inspect_item()})).await;
+        ws_event(&mut ws, json!({"type":"error","error":{"code":"previous_response_not_found"}})).await;
+        listener
+    });
+    let mut request = native_request();
+    request.replay = client.complete(request.clone()).await.unwrap().replay;
+    let next = tokio::time::timeout(std::time::Duration::from_secs(3), client.complete(request)).await.unwrap();
+    assert!(matches!(next, Err(LlmError::Provider(_))));
+    let listener = worker.await.unwrap();
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+}
+
+#[tokio::test]
+async fn scoped_http_fallback_is_sticky_and_sse_eof_keeps_a_completed_tool() {
+    use polaris_plugin_sdk::llm::{HTTP_FALLBACK, SINGLE_ACCOUNTED_SEND};
+    use polaris_responses::{responses::input_token_bound, responses_ws::Session};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let worker = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let count = exchange(&mut socket, "/v1/responses/input_tokens", "application/json",
+            r#"{"object":"response.input_tokens","input_tokens":99}"#, true).await;
+        let event = json!({"type":"response.output_item.done","item":inspect_item()});
+        let body = exchange(&mut socket, "/v1/responses", "text/event-stream",
+            &format!("data: {event}\n\n"), false).await;
+        for key in ["input", "tools", "tool_choice", "parallel_tool_calls"] {
+            assert_eq!(body[key], count[key]);
+        }
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let result = json!({"type":"response.completed","response":{"output":[
+            {"type":"message","content":[{"type":"output_text","text":"finished"}]}]}});
+        exchange(&mut socket, "/v1/responses", "text/event-stream",
+            &format!("data: {result}\n\n"), false).await;
+    });
+    let mut request = native_request();
+    let mut session = Session::default();
+    assert!(input_token_bound(&http, &endpoint, None, "scope", &request).await.unwrap() > 99);
+    let result = HTTP_FALLBACK.scope((), session.complete(&http, &endpoint, None, "scope", request.clone(), None))
+        .await.unwrap();
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].call_id, "call_1");
+    request.replay = result.replay;
+    request.messages.clear();
+    request.context_items = vec![json!({"type":"function_call_output","call_id":"call_1","output":"ok"})];
+    let next = SINGLE_ACCOUNTED_SEND.scope((), session.complete(&http, &endpoint, None, "scope", request, None))
+        .await.unwrap();
+    assert_eq!(next.text,"finished");
     worker.await.unwrap();
 }

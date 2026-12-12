@@ -1604,7 +1604,9 @@ pub async fn respond_pending_with_context(
             &settings.context,model_limits,message.id,async {
                 if revoked {crate::llm::durable::revoke("role chat authorization changed");}
                 crate::llm::durable::stage("reply-timeline".into(),&next)?;
-                client.complete(request).await
+                crate::llm::retry::retry(crate::llm::retry::MAX_RETRIES, Some((task, role)), || {
+                    client.complete(request.clone())
+                }).await
             }));
         let (result,compact_usage,_)=call.await;
         spent.add(compact_usage);

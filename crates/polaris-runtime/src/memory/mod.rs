@@ -1263,7 +1263,9 @@ impl MemoryEnricher {
                 "Historical memory updates maintain records and an active set keyed by id. Merge each update into its record and make it active. Activate makes an earlier record active again by id. Remove takes an id out of the active set. Use active records as memory evidence. Explicit lookups can add evidence across topics. Distinct ranges of the same revision are parts of the same record.\n",
             );
         }
-        if can_request_memory {
+        if request.tools.iter().any(|tool| tool["name"] == "recall") {
+            request.system.get_or_insert_default().push_str("Use recall only when additional historical evidence is needed. Keep the query unchanged when paging with search_after. Use character offsets within the exact version for read. An empty page means no accessible match.\n");
+        } else if can_request_memory && request.tools.is_empty() {
             request.system.get_or_insert_default().push_str(
                 "For additional historical detail, issue {\"step\":\"recall\",\"need\":{\"lookup\":\"search\",\"query\":\"decision topic\",\"after\":null},\"intent\":\"why\"}. Each lookup costs another model turn. Finish once the available evidence answers the request. For another page use the unchanged query and its search_after token. A null cursor ends that search. For more of one match use {\"step\":\"recall\",\"need\":{\"lookup\":\"read\",\"memory_id\":\"id\",\"version\":1,\"offset\":0},\"intent\":\"why\"}. Offsets are Unicode characters into that exact revision. Empty results mean no eligible match.\n",
             );
@@ -1418,6 +1420,9 @@ impl MemoryEnricher {
             staged.insert(stream, encoded);
         }
         let remaining_after_embedding = frame_tokens_left.map(|left| left.saturating_sub(u64::from(spent)));
+        // A function item may be dispatched before the final usage event.
+        // The executor takes these read proofs only on successful dispatch.
+        crate::acquisition::accept_files(&proofs);
         let (mut response, reused) = match dispatch(request, staged, explicit_revocation, remaining_after_embedding).await {
             Err(LlmError::TaskBudget { remaining, .. }) if remaining > 0 && optional && probe.max_optional != Some(0) => {
                 return Err(AttemptError::BudgetWithoutOptional { embedding_tokens });
@@ -1430,8 +1435,10 @@ impl MemoryEnricher {
             }
             result => result?,
         };
-        if reused { return Ok((response, true)); }
-        crate::acquisition::accept_files(&proofs);
+        if reused {
+            crate::acquisition::accept_files(&[]);
+            return Ok((response, true));
+        }
         if !read_nodes.is_empty() {
             if let Err(error) = crate::acquisition::record_reads(&self.service.store, self.task_id, self.agent, &read_nodes,lookup.as_ref().map(|_|need.as_str())).await {
                 tracing::warn!(%error, "unable to record shared source reads");

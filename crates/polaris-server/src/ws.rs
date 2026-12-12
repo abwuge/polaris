@@ -1373,29 +1373,19 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
                 return Ok(());
             }
             state.store.mark_chat_processing(message.id, role).await?;
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(90),
-                polaris_runtime::chat::respond_pending_with_context(
-                    &state.store,
-                    task,
-                    role,
-                    &client,
-                    &selected.model,
-                    polaris_runtime::chat::ReplyContext {memory:Some(&state.memory),models:Some(models),task_tokens_left:None},
-                ),
-            )
-            .await
-            {
-                Ok(Ok((_, tokens))) => {
+            // The model transport owns its idle timeout. An active reply
+            // may outlive a fixed request deadline.
+            match polaris_runtime::chat::respond_pending_with_context(
+                &state.store, task, role, &client, &selected.model,
+                polaris_runtime::chat::ReplyContext {memory:Some(&state.memory),models:Some(models),task_tokens_left:None},
+            ).await {
+                Ok((_, tokens)) => {
                     // A closed member chat is separate from the last execution
                     // budget, but belongs to the lifetime usage ledger.
                     state.store.append_closed_chat_usage(task, &node, &selected.model.0, tokens).await?;
                 }
-                result => {
-                    let error = match result {
-                        Ok(Err(e)) => e.to_string(),
-                        _ => "角色回复超时，请重新发送".into(),
-                    };
+                Err(error) => {
+                    let error = error.to_string();
                     state
                         .store
                         .finish_delivery(message.id, role, Some(&error))
@@ -2514,12 +2504,13 @@ mod memory_protocol_tests {
                 let text = match requests.len() {
                     1 => return Err(LlmError::transient(polaris_runtime::llm::TransientKind::InterruptedStream)),
                     2 => r#"{"step":"edit","file":"out.txt","contents":"original contents","intent":"first file edit"}"#,
-                    3 => return Err(LlmError::Transient {
+                    // Exhaust the ten retries without sleeping through a rate limit.
+                    3..=13 => return Err(LlmError::Transient {
                         kind: polaris_runtime::llm::TransientKind::Http(429),
-                        retry_after: Some(Duration::from_secs(3600)),
+                        retry_after: Some(Duration::from_millis(1)),
                     }),
-                    4 => r#"{"step":"done","summary":"retry delivered"}"#,
-                    5 => r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#,
+                    14 => r#"{"step":"done","summary":"retry delivered"}"#,
+                    15 => r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#,
                     n => panic!("unexpected model request {n}"),
                 };
                 Ok(LlmResponse { tool_calls: vec![], replay: None, text: text.into(), usage: Default::default() })
@@ -2601,9 +2592,12 @@ mod memory_protocol_tests {
         assert_eq!(edit_dispatches.load(Ordering::Relaxed), 1);
         {
             let requests = model.0.lock().unwrap();
-            assert_eq!(requests.len(), 5);
-            assert_recovery_request(&requests[3], "Retry", "Write the file and finish", "first file edit");
-            let review = acceptance_input(&requests[4]);
+            assert_eq!(requests.len(), 15);
+            for retried in &requests[3..13] {
+                assert_eq!(retried.response_input(), requests[2].response_input());
+            }
+            assert_recovery_request(&requests[13], "Retry", "Write the file and finish", "first file edit");
+            let review = acceptance_input(&requests[14]);
             assert_eq!(review["check_results"][0]["exit_code"], 0);
             assert_eq!(review["check_results"][0]["command"], check);
         }

@@ -7,7 +7,7 @@ use tokio::{
     net::TcpStream,
     sync::oneshot,
     task::JoinHandle,
-    time::{timeout, timeout_at, Instant},
+    time::timeout,
 };
 use tokio_tungstenite::{
     connect_async,
@@ -22,13 +22,11 @@ use tokio_tungstenite::{
 use polaris_plugin_sdk::llm::ReplayHistory;
 
 use crate::{
-    responses::{self, ResponseStream},
+    responses::{self, ResponseStream, STREAM_IDLE_TIMEOUT},
     LlmError, LlmRequest, LlmResponse, TransientKind,
 };
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-// Time to finish a WS response, independent of the runtime retry window.
-const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(300);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub struct Session {
@@ -86,7 +84,7 @@ struct ConnectionIdentity {
 }
 
 enum ExchangeError {
-    Reconnect,
+    PreviousResponseNotFound,
     Inference(LlmError),
 }
 
@@ -100,20 +98,21 @@ impl Session {
         request: LlmRequest,
         error_mapper: responses::ErrorMapper,
     ) -> Result<LlmResponse, LlmError> {
+        if polaris_plugin_sdk::llm::HTTP_FALLBACK.try_with(|_| ()).is_ok() {
+            self.http_only = true;
+            self.connection = None;
+        }
         let has_images = request.has_images();
         let identity = request
             .prompt_cache_key
             .as_deref()
             .filter(|_| !self.http_only)
             .and_then(|key| ConnectionIdentity::new(endpoint, token, key));
-        let deadline = Instant::now() + ATTEMPT_TIMEOUT;
         let previous_sent_len = request.replay.as_ref().map(|r| r.sent_len);
         let (mut history, appended_at) = responses::prepare_replay(endpoint, scope, request)?;
         if let Some(identity) = identity {
             let mut existing = match self.connection.take() {
-                Some(connection) => timeout_at(deadline, connection.take())
-                    .await
-                    .map_err(|_| attempt_timed_out())?,
+                Some(connection) => connection.take().await,
                 None => None,
             }
             .filter(|connection| connection.identity == identity);
@@ -133,22 +132,24 @@ impl Session {
             for _ in 0..2 {
                 let mut connection = match existing.take() {
                     Some(connection) => connection,
-                    None => match timeout_at(deadline, Connection::open(&identity))
-                        .await
-                        .map_err(|_| attempt_timed_out())?
-                    {
+                    None => match Connection::open(&identity).await {
                         Some(connection) => connection,
                         None => break,
                     },
                 };
 
                 match connection
-                    .exchange(deadline, &history.parameters, &history.input, appended_at, error_mapper)
+                    .exchange(&history.parameters, &history.input, appended_at, error_mapper)
                     .await
                 {
                     Ok((mut response, id, output)) => {
-                        connection.previous_id = id;
                         history.input.extend(output);
+                        // Interrupted calls must replay a clean prefix over a new socket.
+                        if id.is_none() {
+                            response.replay = Some(history);
+                            return Ok(response);
+                        }
+                        connection.previous_id = id;
                         if let Some(prefix) = &mut connection.committed {
                             prefix.input.extend_from_slice(&history.input[prefix.input.len()..]);
                             prefix.sent_len = history.sent_len;
@@ -159,20 +160,17 @@ impl Session {
                         self.connection = Some(IdleConnection::new(connection));
                         return Ok(response);
                     }
-                    Err(ExchangeError::Reconnect) if polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.try_with(|_|()).is_ok() => {
+                    Err(ExchangeError::PreviousResponseNotFound) if polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.try_with(|_|()).is_ok() => {
                         return Err(LlmError::transient(TransientKind::Connection));
                     }
-                    Err(ExchangeError::Reconnect) => {
-                        tracing::debug!(
-                            "responses websocket reopening after transport interruption"
-                        );
+                    Err(ExchangeError::PreviousResponseNotFound) => {
+                        // The generation was rejected. Only an explicit eviction
+                        // can replay locally. Transport failures go to retry.rs.
+                        tracing::debug!("responses websocket replaying evicted prefix");
                         continue;
                     }
                     Err(ExchangeError::Inference(error)) => return Err(error),
                 }
-            }
-            if Instant::now() >= deadline {
-                return Err(attempt_timed_out());
             }
             self.http_only = true;
         }
@@ -244,7 +242,6 @@ impl Connection {
 
     async fn exchange(
         &mut self,
-        deadline: Instant,
         parameters: &Value,
         input: &[Value],
         appended_at: Option<usize>,
@@ -272,47 +269,38 @@ impl Connection {
         }
 
         let frame = Message::Text(body.to_string());
-        if Instant::now() >= deadline {
-            return Err(ExchangeError::Inference(attempt_timed_out()));
-        }
-        timeout_at(deadline, self.socket.send(frame))
+        timeout(STREAM_IDLE_TIMEOUT, self.socket.send(frame))
             .await
-            .map_err(|_| ExchangeError::Inference(attempt_timed_out()))?
-            .map_err(|_| ExchangeError::Reconnect)?;
+            .map_err(|_| ExchangeError::Inference(LlmError::transient(TransientKind::Timeout)))?
+            .map_err(|_| ExchangeError::Inference(LlmError::transient(TransientKind::Connection)))?;
 
-        let mut stream = ResponseStream::new(error_mapper);
+        let mut stream = ResponseStream::new(error_mapper, parameters, input);
         let mut output_started = false;
-        loop {
-            let frame = timeout_at(deadline, self.socket.next()).await;
-            // Buffered frames can still be ready at the deadline.
-            if Instant::now() >= deadline {
-                return Err(ExchangeError::Inference(attempt_timed_out()));
-            }
-            let frame = match frame {
+        let id = loop {
+            // A long response is healthy while frames keep arriving.
+            let frame = match timeout(STREAM_IDLE_TIMEOUT, self.socket.next()).await {
                 Ok(Some(Ok(frame))) => frame,
-                Err(_) => return Err(ExchangeError::Inference(attempt_timed_out())),
-                _ => return Err(disconnected(output_started)),
+                Err(_) => {
+                    stream.disconnected(LlmError::transient(TransientKind::Timeout))
+                        .map_err(ExchangeError::Inference)?;
+                    break None;
+                }
+                _ => break None,
             };
             let event: Value = match frame {
                 Message::Text(text) => serde_json::from_str(&text),
                 Message::Binary(bytes) => serde_json::from_slice(&bytes),
                 Message::Ping(_) => {
                     if !matches!(
-                        timeout_at(
-                            deadline.min(Instant::now() + CONNECT_TIMEOUT),
-                            self.socket.flush()
-                        )
+                        timeout(CONNECT_TIMEOUT, self.socket.flush())
                         .await,
                         Ok(Ok(()))
                     ) {
-                        if Instant::now() >= deadline {
-                            return Err(ExchangeError::Inference(attempt_timed_out()));
-                        }
-                        return Err(disconnected(output_started));
+                        break None;
                     }
                     continue;
                 }
-                Message::Close(_) => return Err(disconnected(output_started)),
+                Message::Close(_) => break None,
                 _ => continue,
             }
             .map_err(|_| {
@@ -325,44 +313,38 @@ impl Connection {
                 && (event["error"]["code"] == "previous_response_not_found"
                     || event["response"]["error"]["code"] == "previous_response_not_found")
             {
-                return Err(ExchangeError::Reconnect);
+                return Err(ExchangeError::PreviousResponseNotFound);
             }
-            output_started |=
-                kind.starts_with("response.output_") || kind.starts_with("response.reasoning");
+            output_started |= kind.starts_with("response.output_")
+                || kind.starts_with("response.function_call_")
+                || kind.starts_with("response.reasoning");
             stream.event(&event).map_err(ExchangeError::Inference)?;
-            if kind == "response.completed" {
-                let output = stream.take_output();
-                let response = stream.finish().map_err(ExchangeError::Inference)?;
-                let id = event["response"]["id"]
+            if stream.completed() {
+                break event["response"]["id"]
                     .as_str()
-                    .filter(|id| !id.is_empty())
+                    .filter(|id| !stream.salvaged() && !id.is_empty())
                     .map(str::to_owned);
-                if response.usage.cached_input_tokens == Some(0) {
-                    let sent_items = continuation.map_or(input.len(), |(_, suffix)| suffix.len());
-                    tracing::info!(
-                        request_shape,
-                        sent_items,
-                        replay_prefix_items = appended_at.unwrap_or_default(),
-                        input_tokens = response.usage.input_tokens,
-                        "responses websocket cache miss"
-                    );
-                }
-                return Ok((response, id, output));
             }
+        };
+        if !stream.completed() {
+            if !output_started {
+                return Err(ExchangeError::Inference(LlmError::transient(TransientKind::Connection)));
+            }
+            stream.disconnected(LlmError::transient(TransientKind::InterruptedStream))
+                .map_err(ExchangeError::Inference)?;
         }
-    }
-}
-
-fn attempt_timed_out() -> LlmError {
-    LlmError::transient(TransientKind::Timeout)
-}
-
-fn disconnected(output_started: bool) -> ExchangeError {
-    if output_started {
-        // Output stays inside exchange until completion. The caller can repeat
-        // the identical durable input; only this attempt's socket is gone.
-        ExchangeError::Inference(LlmError::transient(TransientKind::InterruptedStream))
-    } else {
-        ExchangeError::Reconnect
+        let output = stream.take_output();
+        let response = stream.finish().map_err(ExchangeError::Inference)?;
+        if response.usage.cached_input_tokens == Some(0) {
+            let sent_items = continuation.map_or(input.len(), |(_, suffix)| suffix.len());
+            tracing::info!(
+                request_shape,
+                sent_items,
+                replay_prefix_items = appended_at.unwrap_or_default(),
+                input_tokens = response.usage.input_tokens,
+                "responses websocket cache miss"
+            );
+        }
+        Ok((response, id, output))
     }
 }

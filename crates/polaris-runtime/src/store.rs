@@ -89,12 +89,18 @@ pub struct TaskRoundState {
     pub started_at: Option<DateTime<Utc>>,
 }
 
-/// Notifications contain committed facts, not independently mutable state.
+/// Task notifications include committed changes and transient generation previews.
 #[derive(Clone, Debug)]
 pub enum TaskUpdate {
     Event(Event),
     Decision(Decision),
     Progress(TaskId, (u64, u64, u64, u8)),
+    Generation {
+        task_id: TaskId,
+        agent_id: AgentId,
+        status: String,
+        text: String,
+    },
     Chat(TaskId, Vec<Uuid>),
     Status(TaskId, TaskStatus),
 }
@@ -104,6 +110,7 @@ impl TaskUpdate {
         match self {
             Self::Event(event) => event.task_id,
             Self::Decision(decision) => decision.task_id,
+            Self::Generation { task_id, .. } => *task_id,
             Self::Progress(task, _) | Self::Chat(task, _) | Self::Status(task, _) => *task,
         }
     }
@@ -205,6 +212,21 @@ impl Store {
         if !ids.is_empty() {
             let _ = self.updates.send(TaskUpdate::Chat(task, ids));
         }
+    }
+
+    pub(crate) fn generation_progress(
+        &self,
+        task: TaskId,
+        agent: AgentId,
+        status: String,
+        text: String,
+    ) {
+        let _ = self.updates.send(TaskUpdate::Generation {
+            task_id: task,
+            agent_id: agent,
+            status,
+            text,
+        });
     }
 
     pub fn publish_status(&self, task: TaskId, status: TaskStatus) {
@@ -1569,6 +1591,36 @@ fn parse_intervention(s: &str) -> Result<InterventionLevel> {
             )));
         }
     })
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn generation_is_live_only_and_keeps_the_task_and_agent_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("live.db")).await.unwrap();
+        let task = store.queue_task("goal".into(), "/work", false).await.unwrap();
+        let agent = store.agents(task).await.unwrap()[0].id;
+        let events = store.events_after(task, EventSeq::ZERO).await.unwrap().len();
+        let mut updates = store.subscribe_updates();
+
+        for (status, text) in [("正在思考", ""), ("正在生成回复", "草稿"), ("", "")] {
+            store.generation_progress(task, agent, status.into(), text.into());
+            let update = updates.try_recv().unwrap();
+            assert_eq!(update.task_id(), task);
+            assert!(matches!(update, TaskUpdate::Generation {
+                agent_id, status: actual_status, text: actual_text, ..
+            } if agent_id == agent && actual_status == status && actual_text == text));
+        }
+        assert!(store.chat_messages(task).await.unwrap().is_empty());
+        assert_eq!(store.events_after(task, EventSeq::ZERO).await.unwrap().len(), events);
+        assert!(matches!(
+            store.subscribe_updates().try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
                     let client = provider.client(&profile).await?;
                     json!(client.generate_image(request).await)
                 }
-                "complete" | "complete_single" | "input_bound" | "compact" => {
+                "complete" | "input_bound" | "compact" => {
                     let (profile, session, request): (ProviderProfile, Option<Uuid>, LlmRequest) =
                         serde_json::from_value(data)?;
                     let client = match session {
@@ -99,8 +99,6 @@ async fn main() -> Result<()> {
                     };
                     if method == "input_bound" {
                         json!(Ok::<Option<u64>,LlmError>(client.input_token_bound(&request).await))
-                    } else if method == "complete_single" {
-                        json!(SINGLE_ACCOUNTED_SEND.scope((), client.complete(request)).await)
                     } else if method == "compact" {
                         json!(client.compact(request).await)
                     } else {

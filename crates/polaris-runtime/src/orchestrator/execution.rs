@@ -369,6 +369,7 @@ impl RunContext {
         }
         if node.role != AgentRole::Executor { executor = executor.as_controller(); }
         executor = executor.with_conversations();
+        executor.memory_enabled = self.memory_enabled().await;
         let request_title = is_root && !self.review_saved_work;
         let has_saved = executor.restore_context().await?;
         if has_saved {
@@ -393,7 +394,11 @@ impl RunContext {
         if node.parent_id.is_some() && !has_saved && self.runner.memory.is_some()
             && self.runner.store.ancestor_sources(self.task,node.id,None,usize::MAX,true).await
                 .is_ok_and(|p|p["available"]==true) {
-            executor.append_context(r#"Your parent already investigated sources. If that can save work on this assignment, request {"step":"conversation","action":"ancestor_sources","intent":"what evidence you need"}; open a chosen result with conversation.read view=observation, or continue directly."#.into());
+            if executor.uses_native_tools() {
+                executor.append_context("Your parent already investigated sources. Use conversation_ancestor_sources to find relevant evidence, then conversation_read with view=observation if helpful.".into());
+            } else {
+                executor.append_context(r#"Your parent already investigated sources. If that can save work on this assignment, request {"step":"conversation","action":"ancestor_sources","intent":"what evidence you need"}; open a chosen result with conversation.read view=observation, or continue directly."#.into());
+            }
         }
         if is_root {
             executor.configure_visual_tool(binding.client.clone(), artifact_staging.clone(), !same_assignment, self.allowance.is_some());
@@ -997,7 +1002,10 @@ impl RunContext {
                     _ = stop.cancelled() => return Err(OrchestratorError::Cancelled),
                     Ok(_) = updating.wait_for(|u| *u) => return Err(OrchestratorError::PausedForUpdate),
                     _ = budget_timer => {}
-                    _ = updates.recv() => {}
+                    // A preview does not change the child's status or budget.
+                    _ = async {
+                        while let Ok(crate::store::TaskUpdate::Generation { .. }) = updates.recv().await {}
+                    } => {}
                 }
             }
         };
@@ -1335,7 +1343,7 @@ impl RunContext {
             control.pending_effects.push(PendingEffect { description, step: Some(step.clone()) });
             executor.checkpoint(Some(control), None).await?;
         }
-        let interruptible = matches!(step, ExecutorStep::Run { .. } | ExecutorStep::GenerateImage { .. });
+        let interruptible = executor.streaming() || matches!(step, ExecutorStep::Run { .. } | ExecutorStep::GenerateImage { .. });
         if matches!(step, ExecutorStep::ListModels { .. }) {
             executor.set_delegation_models(self.wait(Some(stop), self.delegation_models()).await?);
         }

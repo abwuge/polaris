@@ -1,6 +1,65 @@
 #![cfg(unix)]
-use polaris_plugin_sdk::plugin_io::Worker;
-use std::{os::unix::fs::PermissionsExt, time::Duration};
+use polaris_plugin_sdk::{
+    llm::{StreamEvent, HTTP_FALLBACK, SINGLE_ACCOUNTED_SEND, STREAM_SINK},
+    plugin_io::Worker,
+};
+use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+
+#[tokio::test]
+async fn interleaved_completions_route_to_their_own_task_and_cancel_independently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let executable = tmp.path().join("worker");
+    std::fs::write(
+        &executable,
+        r#"#!/usr/bin/env python3
+import sys, json
+def receive():
+    return json.loads(sys.stdin.readline())
+def send(req, **payload):
+    print(json.dumps({"id": req["id"], **payload}), flush=True)
+requests = [receive()["Request"] for _ in range(2)]
+pending, done = sorted(requests, key=lambda r: r["data"])
+assert pending["model"] == {"single_send": True, "http_fallback": True}
+assert done["model"] == {"single_send": False, "http_fallback": False}
+send(pending, event="Reasoning")
+send(done, event={"Text": "done"})
+send(pending, event={"ToolDone": {"name": "read", "call_id": "call-1", "arguments": "{}"}})
+send(done, result={"Ok": "finished"})
+assert receive()["Cancel"]["id"] == pending["id"]
+send(pending, event={"Text": "late"})
+probe = receive()["Request"]
+assert "model" not in probe
+send(probe, result={"Ok": "ready"})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = Worker::start(&executable, tmp.path(), tmp.path()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (first, mut first_events) = tokio::sync::mpsc::unbounded_channel();
+        let (second, mut second_events) = tokio::sync::mpsc::unbounded_channel();
+        let other = worker.clone();
+        let task = tokio::spawn(HTTP_FALLBACK.scope((), SINGLE_ACCOUNTED_SEND.scope((),
+            STREAM_SINK.scope(Arc::new(move |event| first.send(event).unwrap()), async move {
+                other.complete::<String>("a").await
+            }),
+        )));
+        let result = STREAM_SINK.scope(
+            Arc::new(move |event| second.send(event).unwrap()),
+            worker.complete::<String>("b"),
+        ).await.unwrap();
+        assert_eq!(result, "finished");
+        assert!(matches!(second_events.try_recv(), Ok(StreamEvent::Text(t)) if t == "done"));
+        assert!(second_events.try_recv().is_err());
+        assert!(matches!(first_events.recv().await, Some(StreamEvent::Reasoning)));
+        assert!(matches!(first_events.recv().await, Some(StreamEvent::ToolDone(c)) if c.call_id == "call-1"));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(worker.call::<String>("probe", ()).await.unwrap(), "ready");
+        assert!(first_events.recv().await.is_none());
+    }).await.expect("interleaved plugin streams stalled");
+    worker.stop();
+}
 
 #[tokio::test]
 async fn simultaneous_large_requests_and_responses_do_not_deadlock() {

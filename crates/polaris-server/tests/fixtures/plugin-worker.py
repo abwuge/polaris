@@ -23,7 +23,8 @@ for line in sys.stdin:
             calls += 1
             value = {"vectors": [[3.0, 4.0] for _ in data["texts"]], "tokens": calls}
         elif method == "model_binding":
-            value = {"identity": 42, "sessions": True, "remote_compaction": True, "image_generation": False}
+            value = {"identity": 42, "sessions": True, "remote_compaction": True, "image_generation": False,
+                     "native_tools": True, "single_dispatch": True}
         elif method == "open_session":
             assert data[2] == 42 and data[0] not in sessions
             sessions.add(data[0])
@@ -35,7 +36,8 @@ for line in sys.stdin:
             value = None
         elif method == "complete":
             assert data[1] in sessions
-            value = {"Ok": {"text": data[1], "usage": {
+            print(json.dumps({"id": request["id"], "event": {"Text": data[1]}}), flush=True)
+            value = {"Ok": {"text": data[1], "tool_calls": [], "usage": {
                 "input_tokens": 1, "output_tokens": 1, "cached_input_tokens": None, "embedding_tokens": 0}}}
         elif method == "die":
             sys.exit(0)
