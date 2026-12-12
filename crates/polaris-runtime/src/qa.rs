@@ -166,8 +166,11 @@ impl QualityGate {
         // An earlier review request and reply are never replaced by a new one.
         let initial_receipt_room = (64_u64 * 1024)
             .min(execution.as_ref().and_then(|c|c.task_tokens_left).unwrap_or(u64::MAX));
-        let mut by_reference = outputs.iter().filter(|(id, _)| !history.evidence_ids.contains(id))
-            .map(|(_, value)| value["excerpt"].as_str().map_or(0, |s|s.len() as u64)).sum::<u64>() > initial_receipt_room;
+        let overlap = history.listed_prefix(&outputs, accepted);
+        let new_outputs = &outputs[overlap..];
+        let new_bytes = new_outputs.iter().filter(|(id, _)| !history.evidence_ids.contains(id))
+            .map(|(_, value)| value["excerpt"].as_str().map_or(0, |s|s.len() as u64)).sum::<u64>();
+        let mut by_reference = new_bytes > initial_receipt_room;
         let mut opened = HashSet::new();
         let mut requested: Option<Vec<String>> = None;
         let mut unconfirmed = false;
@@ -177,12 +180,12 @@ impl QualityGate {
             let submission = if let Some(ids) = &requested {
                 Message { role: Role::User, images: vec![],
                     content: serde_json::json!({
-                        "opened_evidence": outputs.iter().filter(|(id,_)|ids.contains(id))
+                        "opened_evidence": outputs.iter().chain(&checks).filter(|(id,_)|ids.contains(id))
                             .map(|(_,body)|body).collect::<Vec<_>>(),
                         "review": "Continue the same acceptance review using these requested original receipts."
                     }).to_string() }
             } else {
-                history.submission(&evidence, &checks, &missing_checks, &outputs, accepted,
+                history.submission(&evidence, &checks, &missing_checks, new_outputs, accepted,
                     SubmissionOptions { by_reference, workspace: execution.is_some(), unconfirmed })
             };
             let request=message_request(model,include_str!("../../../prompts/qa.md"),Some(cache_key.clone()),vec![submission]);
@@ -197,9 +200,10 @@ impl QualityGate {
                 next.subject=evidence.subject;
                 next.goal=evidence.goal.to_owned();
                 next.last_event=evidence.events.last().map(|event|event.seq).or(history.last_event);
-                next.last_output_ids=if by_reference {Vec::new()} else {outputs.iter().map(|(id,_)|id.clone()).collect()};
-                next.evidence_ids.extend(checks.iter().map(|(id,_)|id.clone()));
-                if !by_reference {next.evidence_ids.extend(outputs.iter().map(|(id,_)|id.clone()));}
+                // Listing a receipt and opening its body are distinct. Keep the
+                // listing stable even if the first review only saw references.
+                next.last_output_ids=outputs.iter().map(|(id,_)|id.clone()).collect();
+                if !by_reference {next.evidence_ids.extend(new_outputs.iter().map(|(id,_)|id.clone()));}
             }
             let call=crate::llm::durable::complete_window(&context_settings,self.limits,turn_id,async {
                 crate::llm::durable::stage(stream.clone(),&next)?;
@@ -228,11 +232,11 @@ impl QualityGate {
                 // references. Never throw away the accepted review timeline.
                 Err(error @ LlmError::TaskBudget { remaining, embedding_tokens, .. }) => {
                     spent.embedding_tokens = spent.embedding_tokens.saturating_add(embedding_tokens);
-                    if remaining > 0 && requested.is_none() && !by_reference && !outputs.is_empty() {
+                    if remaining > 0 && requested.is_none() && !by_reference && !new_outputs.is_empty() {
                         by_reference = true; continue;
                     } else { return Err(RoleError::from_model(error, spent)); }
                 }
-                Err(LlmError::ContextLength) if requested.is_none() && !by_reference && !outputs.is_empty() => {by_reference=true;continue;},
+                Err(LlmError::ContextLength) if requested.is_none() && !by_reference && !new_outputs.is_empty() => {by_reference=true;continue;},
                 Err(error) => return Err(RoleError::from_model(error, spent)),
             }
             };
@@ -260,7 +264,7 @@ impl QualityGate {
                 ReviewDecision::Open {open_evidence}=>{
                     let mut next=Vec::new();
                     for id in open_evidence {
-                        if outputs.iter().any(|(known,_)|*known==id) && !opened.contains(&id) && !next.contains(&id) {
+                        if outputs.iter().chain(&checks).any(|(known,_)|*known==id) && !opened.contains(&id) && !next.contains(&id) {
                             next.push(id);
                         }
                     }
@@ -303,6 +307,17 @@ struct SubmissionOptions {
 }
 
 impl ReviewHistory {
+    fn listed_prefix(&self, outputs: &[(String, serde_json::Value)], accepted: Option<&polaris_core::ChatMessage>) -> usize {
+        if self.task.is_none() || self.accepted_boundary != accepted.map(|message|message.id) {
+            return 0;
+        }
+        let previous = &self.last_output_ids;
+        (0..=previous.len().min(outputs.len())).rev().find(|&count| {
+            previous[previous.len() - count..].iter()
+                .eq(outputs[..count].iter().map(|(id, _)| id))
+        }).unwrap_or(0)
+    }
+
     fn submission(
         &self,
         evidence: &AcceptanceEvidence<'_>,
@@ -320,21 +335,27 @@ impl ReviewHistory {
             .iter()
             .filter(|event| last_event.is_none_or(|last_seq| event.seq > last_seq))
             .collect();
-        let previous_output = &self.last_output_ids;
-        let overlap = if new_subject { 0 } else { (0..=previous_output.len().min(outputs.len()))
-            .rev()
-            .find(|&count| {
-                previous_output[previous_output.len() - count..]
-                    .iter()
-                    .eq(outputs[..count].iter().map(|(id, _)| id))
-            })
-            .unwrap_or(0) };
+        // The tool timeline already carries each run's observation. The
+        // decision needs the status of every current check, even if the same
+        // command and bytes were seen before. Keep its full streams addressable
+        // separately, including when the timeline was clipped or compacted.
         let encode_check = |(id, value): &(String, serde_json::Value)| {
-            if self.evidence_ids.contains(id) {
-                serde_json::json!({"evidence_id": id})
-            } else {
-                value.clone()
+            let stdout = value["stdout"].as_str().unwrap_or_default();
+            let stderr = value["stderr"].as_str().unwrap_or_default();
+            let mut receipt = serde_json::json!({
+                "evidence_id":id, "command":value["command"], "exit_code":value["exit_code"],
+                "truncated":value["truncated"], "stdout_bytes":stdout.len(), "stderr_bytes":stderr.len()
+            });
+            if by_reference || evidence.tool_output.is_empty() {
+                for (field, text) in [("stdout_tail", stdout), ("stderr_tail", stderr)] {
+                    if !text.is_empty() {
+                        let mut start = text.len().saturating_sub(512);
+                        while !text.is_char_boundary(start) { start += 1; }
+                        receipt[field] = text[start..].into();
+                    }
+                }
             }
+            receipt
         };
         let encode_output = |(id, value): &(String, serde_json::Value)| {
             if self.evidence_ids.contains(id) {
@@ -377,7 +398,7 @@ impl ReviewHistory {
             "workspace_evidence": evidence.workspace_changes,
             "new_execution_events": new_events,
             "current_event_seqs": evidence.events.iter().map(|event| event.seq).collect::<Vec<_>>(),
-            "new_tool_output_excerpts": outputs[overlap..].iter().map(encode_output).collect::<Vec<_>>(),
+            "new_tool_output_excerpts": outputs.iter().map(encode_output).collect::<Vec<_>>(),
             "checks_without_current_receipt": missing_checks,
             "check_results": checks.iter().map(encode_check).collect::<Vec<_>>(),
         });
@@ -688,4 +709,56 @@ mod tests {
         assert!(update.get("review_subject").is_none());
     }
 
+
+    #[tokio::test]
+    async fn review_lists_large_receipts_once_and_can_open_a_check_on_demand() {
+        use crate::llm::{durable, native_fixture::NativeFixture};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::Store::open(dir.path().join("review.db")).await.unwrap());
+        let task = store.queue_task("review".into(), dir.path().to_str().unwrap(), true).await.unwrap();
+        let quality = AgentId::new();
+        let subject = Some(AgentId::new());
+        let provider = Arc::new(NativeFixture::default());
+        let check = CheckResult {
+            command: "verify".into(), exit_code: 7,
+            stdout: format!("ORIGINAL_BODY{}", "测".repeat(24_000)),
+            stderr: "specific failure".into(), truncated: false,
+        };
+        let id = format!("check:{}", crate::util::hash(&serde_json::to_value(&check).unwrap().to_string()));
+        provider.answers.lock().unwrap().extend([
+            serde_json::json!({"open_evidence":[id]}).to_string(),
+            serde_json::json!({"passed":false,"reason":"Missing result"}).to_string(),
+            serde_json::json!({"passed":true,"reason":"New evidence supplied"}).to_string(),
+        ]);
+        let gate = QualityGate::new(durable::scoped(provider.clone(),store.clone(),task,quality),
+            ModelId::from("gpt-test"),store,quality);
+        let dod = Verification { criteria:vec![], checks:vec![check.command.clone()] };
+        let outputs = [format!("$ verify\n{}", check.stdout), "next result".into()];
+        for index in 0..2 {
+            let (verdict,_) = gate.evaluate(task, AcceptanceEvidence {
+                subject, goal:"review evidence", dod:&dod, proposal:"delivery",
+                workspace_changes:None, tool_output:&outputs[..=index], events:&[],
+            }, if index == 0 { std::slice::from_ref(&check) } else { &[] }).await.unwrap();
+            assert_eq!(verdict.passed, index == 1);
+        }
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(),3);
+        let parse = |request:&LlmRequest| serde_json::from_str::<serde_json::Value>(
+            request.response_input().last().unwrap()["content"].as_str().unwrap()).unwrap();
+        let first = parse(&requests[0]);
+        let header = &first["check_results"][0];
+        assert_eq!(header["evidence_id"], id);
+        assert_eq!(header["exit_code"], 7);
+        assert_eq!(header["stdout_bytes"], check.stdout.len());
+        assert_eq!(header["stderr_tail"], check.stderr);
+        assert!(first.to_string().len() < 4_096);
+        assert!(!first.to_string().contains("ORIGINAL_BODY"));
+        let opened = parse(&requests[1]);
+        assert_eq!(opened["opened_evidence"][0]["stdout"], check.stdout);
+        assert_eq!(opened["opened_evidence"][0]["stderr"], check.stderr);
+        let revision = parse(&requests[2]);
+        assert_eq!(revision["new_tool_output_excerpts"].as_array().unwrap().len(),1);
+        assert_eq!(revision["new_tool_output_excerpts"][0]["excerpt"], "next result");
+        assert!(!revision.to_string().contains("ORIGINAL_BODY"));
+    }
 }
