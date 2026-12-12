@@ -472,7 +472,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
         let mut profile = ProviderProfile { id: "p".into(), name: "Test".into(),
-            protocol: "test".into(), endpoint: String::new(), default_model: "main".into() };
+            protocol: "test".into(), model_catalog_url: None, endpoint: String::new(), default_model: "main".into() };
         store.put_provider(&profile).await.unwrap();
         let provider = Arc::new(CountingProvider(AtomicUsize::new(0)));
         let models = Models::new(store.clone(), vec![provider.clone()]);
@@ -512,7 +512,7 @@ mod tests {
             id: "test".into(),
             name: "Test".into(),
             protocol: "test".into(),
-            endpoint: String::new(),
+            model_catalog_url: None, endpoint: String::new(),
             default_model: "main".into(),
         };
         store.put_provider(&primary).await.unwrap();

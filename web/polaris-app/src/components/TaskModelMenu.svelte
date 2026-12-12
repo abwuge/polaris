@@ -91,19 +91,6 @@
   {/key}
   {#if open}
     <div id={listId} class="task-control-popup" aria-label="主模型列表">
-      {#if primary?.protocol === "openai" && primaryModel?.reasoning_efforts === null}
-        {@const profile = primary}
-        <label class="task-control-group custom-effort">
-          思考强度
-          <input placeholder="默认" maxlength="64"
-            value={getEffort(profile.id, profile.default_model) ?? ""}
-            oninput={({ currentTarget }) => {
-              const value = currentTarget.value.replace(/[^a-zA-Z0-9._-]/g, "");
-              currentTarget.value = value;
-              onEffortChange(profile.id, profile.default_model, value || undefined);
-            }} />
-        </label>
-      {/if}
       {#each connections as provider (provider.profile.id)}
         {@const id = provider.profile.id}
         {@const catalog = session.modelCatalogs[id]}
@@ -135,23 +122,10 @@
         {#if catalog?.status === "loading"}
           <div class="task-control-group">正在加载…</div>
         {:else if catalog?.status === "failed"}
+          <div class="task-control-group">{catalog.error}</div>
           <button type="button" class="task-control-option" onclick={() => session.refreshModelCatalog(provider)}>重新加载</button>
         {/if}
       {/each}
     </div>
   {/if}
 </div>
-
-<style>
-  .custom-effort {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    white-space: nowrap;
-  }
-  .custom-effort input {
-    min-width: 0;
-    width: 100%;
-    padding: 4px 6px;
-  }
-</style>

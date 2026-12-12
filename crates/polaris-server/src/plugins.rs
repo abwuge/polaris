@@ -553,7 +553,7 @@ mod tests {
         plugins.install(package("account-test", "account", VERSION)).await.unwrap();
         let profile = ProviderProfile {
             id: "test-profile".into(), name: "Test".into(), protocol: "account-test".into(),
-            endpoint: String::new(), default_model: "model".into(),
+            model_catalog_url: None, endpoint: String::new(), default_model: "model".into(),
         };
         let provider = models.provider(&profile.protocol).unwrap();
         assert_eq!(provider.cost_description(&profile), "test quota");

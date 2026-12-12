@@ -46,22 +46,15 @@ pub struct ModelOption {
     pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
 }
 
-impl ModelOption {
-    pub fn accepts_effort(&self, protocol: &str, effort: &str) -> bool {
-        match &self.reasoning_efforts {
-            Some(levels) => levels.iter().any(|level| level == effort),
-            None => protocol == "openai" && !effort.is_empty() && effort.len() <= 64
-                && effort.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ProviderProfile {
     pub id: String,
     pub name: String,
     pub protocol: String,
     pub endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_catalog_url: Option<String>,
     pub default_model: String,
 }
 
@@ -147,24 +140,4 @@ mod settings_tests {
             .remove("embedding");
         assert!(serde_json::from_value::<AppSettings>(incomplete_memory).is_err());
     }
-}
-
-#[test]
-fn effort_overrides_respect_advertised_limits_and_transport() {
-    let mut model = ModelOption {
-        id: "new-model".into(),
-        name: "New model".into(),
-        limits: None,
-        capabilities: None,
-        cost_hint: None,
-        reasoning_efforts: None,
-    };
-    assert!(model.accepts_effort("openai", "future"));
-    assert!(!model.accepts_effort("openai_cc", "future"));
-    assert!(!model.accepts_effort("openai", "  "));
-    model.reasoning_efforts = Some(vec![]);
-    assert!(!model.accepts_effort("openai", "future"));
-    model.reasoning_efforts = Some(vec!["future".into()]);
-    assert!(model.accepts_effort("openai", "future"));
-    assert!(!model.accepts_effort("openai", "high"));
 }

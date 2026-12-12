@@ -19,6 +19,7 @@
 
   let name = $state("API");
   let endpoint = $state("https://api.openai.com/v1");
+  let catalogUrl = $state("");
   let protocol = $state(Object.keys(apiProtocols)[0]);
   let key = $state("");
   let busy = $state(false);
@@ -29,6 +30,7 @@
       if (item) {
         name = item.profile.name;
         endpoint = item.profile.endpoint;
+        catalogUrl = item.profile.model_catalog_url ?? "";
         protocol = item.profile.protocol;
       } else if (protocols.length) {
         protocol = protocols[0];
@@ -48,6 +50,7 @@
       id,
       name: name.trim(),
       endpoint: endpoint.trim(),
+      model_catalog_url: catalogUrl.trim() || undefined,
       protocol,
       default_model: item?.profile.default_model ?? "",
     };
@@ -118,11 +121,17 @@
     <summary>
       <span class="row-gap">
         <SlidersHorizontal size={14} />
-        <span>显示名称与接口协议</span>
+        <span>显示名称、接口协议与模型目录</span>
       </span>
       <ChevronDown size={14} />
     </summary>
     <div class="disclosure-body">
+      <div class="field">
+        <label class="field-label" for="api-catalog">模型目录 URL（可选）</label>
+        <input id="api-catalog" class="mono-input" type="url" bind:value={catalogUrl}
+          placeholder="留空使用默认模型列表" aria-describedby="api-catalog-hint" />
+        <p id="api-catalog-hint" class="field-hint">复用当前密钥，地址须与 API 同源。请勿在 URL 中填写密钥。</p>
+      </div>
       <div class="field-grid">
         <div class="field">
           <label class="field-label" for="api-name">配置名称</label>

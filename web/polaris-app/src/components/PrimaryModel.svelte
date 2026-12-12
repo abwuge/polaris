@@ -124,7 +124,7 @@
 
   {#if connection && !loading && !models.length && (connection.account || failed)}
     <div class="row-between">
-      <p class="field-hint">{failed ? "模型列表读取失败" : "没有可用模型"}</p>
+      <p class="field-hint">{failed ? catalog?.error : "没有可用模型"}</p>
       {#if failed}
         <button
           type="button"

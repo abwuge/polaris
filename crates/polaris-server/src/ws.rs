@@ -781,6 +781,9 @@ pub async fn handle_text_connection(
                 Err(e) => reply.error(e),
             },
             Command::UpsertProvider(profile) => match async {
+                if let Some(url) = &profile.model_catalog_url {
+                    polaris_api_models::catalog::validate_url(&profile.endpoint, url)?;
+                }
                 state.models.provider(&profile.protocol)?;
                 state.store.put_provider(&profile).await?;
                 state.models.invalidate_provider(&profile.id);
@@ -958,7 +961,7 @@ async fn start_task(
         let available = state.models.model_options(&profile).await?;
         anyhow::ensure!(
             available.iter().any(|model| model.id == reasoning.model
-                && model.accepts_effort(&profile.protocol, &reasoning.effort)),
+                && model.reasoning_efforts.as_ref().is_some_and(|levels| levels.contains(&reasoning.effort))),
             "当前模型不支持所选思考强度，请重新选择"
         );
         admission = state.pool.maintenance.admission().await;
@@ -1471,7 +1474,7 @@ mod memory_protocol_tests {
             let store = Arc::new(Store::open(&db).await.unwrap());
             store.put_provider(&ProviderProfile {
                 id: "test".into(), name: "Test".into(), protocol: "test".into(),
-                endpoint: String::new(), default_model: "main".into(),
+                model_catalog_url: None, endpoint: String::new(), default_model: "main".into(),
             }).await.unwrap();
             let state = AppState {
                 models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![Arc::new(ConversationModel::default())])),
@@ -1603,7 +1606,7 @@ mod memory_protocol_tests {
         let store = Arc::new(Store::open(&db).await.unwrap());
         store.put_provider(&ProviderProfile {
             id: "test".into(), name: "Test".into(), protocol: "test".into(),
-            endpoint: String::new(), default_model: "main".into(),
+            model_catalog_url: None, endpoint: String::new(), default_model: "main".into(),
         }).await.unwrap();
         let model = Model::default();
         let make_state = |store: Arc<Store>| AppState {
@@ -1730,7 +1733,7 @@ mod memory_protocol_tests {
                 id: "test".into(),
                 name: "Test".into(),
                 protocol: "test".into(),
-                endpoint: String::new(),
+                model_catalog_url: None, endpoint: String::new(),
                 default_model: "test".into(),
             })
             .await
@@ -1739,7 +1742,7 @@ mod memory_protocol_tests {
             id: "original".into(),
             name: "Original".into(),
             protocol: "test".into(),
-            endpoint: String::new(),
+            model_catalog_url: None, endpoint: String::new(),
             default_model: "changed-default".into(),
         }).await.unwrap();
         let mut settings = store.load_app_settings().await.unwrap();
@@ -1923,7 +1926,7 @@ mod memory_protocol_tests {
         let store = Arc::new(Store::open(data.path().join("test.db")).await.unwrap());
         store.put_provider(&ProviderProfile {
             id: "test".into(), name: "Test".into(), protocol: "test".into(),
-            endpoint: String::new(), default_model: "main".into(),
+            model_catalog_url: None, endpoint: String::new(), default_model: "main".into(),
         }).await.unwrap();
         let (requests, mut observed) = mpsc::unbounded_channel();
         let model = ScriptedModel { calls: Default::default(), requests };
@@ -2164,7 +2167,7 @@ mod memory_protocol_tests {
                     let store = Arc::new(Store::open(&data.join("test.db")).await.unwrap());
                     store.put_provider(&ProviderProfile {
                         id: "test".into(), name: "Test".into(), protocol: "test".into(),
-                        endpoint: String::new(), default_model: "main".into(),
+                        model_catalog_url: None, endpoint: String::new(), default_model: "main".into(),
                     }).await.unwrap();
                     let task = store.queue_task("Complete the original assignment".into(), workspace.to_str().unwrap(), false).await.unwrap();
                     store.set_task_status(task, TaskStatus::Failed).await.unwrap();
@@ -2329,7 +2332,7 @@ mod memory_protocol_tests {
                         id: "test".into(),
                         name: "Test".into(),
                         protocol: "test".into(),
-                        endpoint: String::new(),
+                        model_catalog_url: None, endpoint: String::new(),
                         default_model: "main".into(),
                     })
                     .await
@@ -2529,7 +2532,7 @@ mod memory_protocol_tests {
         let store = Arc::new(Store::open(data.path().join("test.db")).await.unwrap());
         store.put_provider(&ProviderProfile {
             id: "test".into(), name: "Test".into(), protocol: "test".into(),
-            endpoint: String::new(), default_model: "main".into(),
+            model_catalog_url: None, endpoint: String::new(), default_model: "main".into(),
         }).await.unwrap();
         let model = ScriptedModel::default();
         let (global_tx, _) = broadcast::channel(16);
@@ -2696,7 +2699,7 @@ mod memory_protocol_tests {
                 id: "test".into(),
                 name: "Test".into(),
                 protocol: "test".into(),
-                endpoint: String::new(),
+                model_catalog_url: None, endpoint: String::new(),
                 default_model: "main".into(),
             })
             .await
@@ -3234,7 +3237,7 @@ mod memory_protocol_tests {
             parent_turn:Default::default(),child_turn:Default::default(),
             entered:Default::default(),release:Default::default(),todo:Uuid::new_v4(),
         };
-        store.put_provider(&ProviderProfile{id:"owned".into(),name:"Test".into(),protocol:"owned-test".into(),endpoint:String::new(),default_model:"main".into()}).await.unwrap();
+        store.put_provider(&ProviderProfile{id:"owned".into(),name:"Test".into(),protocol:"owned-test".into(),model_catalog_url: None, endpoint:String::new(),default_model:"main".into()}).await.unwrap();
         let mut settings=store.load_app_settings().await.unwrap();
         settings.primary_provider="owned".into();
         let role=RoleSettings{profile_id:"owned".into(),model_override:"main".into()};
@@ -3317,7 +3320,7 @@ mod memory_protocol_tests {
                 id: "test".into(),
                 name: "Test".into(),
                 protocol: "test".into(),
-                endpoint: String::new(),
+                model_catalog_url: None, endpoint: String::new(),
                 default_model: "main".into(),
             })
             .await
@@ -3655,7 +3658,7 @@ mod memory_protocol_tests {
                 id: "api".into(),
                 name: "API".into(),
                 protocol: "ollama".into(),
-                endpoint: "http://localhost:11434".into(),
+                model_catalog_url: None, endpoint: "http://localhost:11434".into(),
                 default_model: "local".into(),
             })
             .await

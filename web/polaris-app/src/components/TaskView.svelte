@@ -32,12 +32,8 @@
 
   function getEffort(providerId: string, model: string): string | undefined {
     const saved = preferences[modelKey(providerId, model)];
-    if (typeof saved !== "string") return;
-    const entry = session.modelCatalogs[providerId]?.models.find((item) => item.id === model);
-    if (entry?.reasoning_efforts === null && primary?.id === providerId && primary.protocol === "openai") {
-      return /^[a-zA-Z0-9._-]{1,64}$/.test(saved) ? saved : undefined;
-    }
-    return entry?.reasoning_efforts?.find((level) => level === saved);
+    return session.modelCatalogs[providerId]?.models.find((entry) => entry.id === model)
+      ?.reasoning_efforts?.find((level) => level === saved);
   }
 
   const reasoning = $derived.by((): TaskReasoning | undefined => {

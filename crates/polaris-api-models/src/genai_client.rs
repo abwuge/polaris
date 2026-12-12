@@ -466,94 +466,7 @@ impl polaris_plugin_sdk::llm::models::ModelProvider for ApiProvider {
             .resolve_service_target(ModelIden::new(adapter, ""))
             .await
             .map_err(|_| anyhow::anyhow!("无法读取模型服务的连接配置"))?;
-        // Discovery uses the same resolved endpoint and credentials as inference.
-        let base = target.endpoint.base_url().trim_end_matches('/');
-        let key = target.auth.single_key_value().ok();
-        let mut request = client
-            .http
-            .get(format!(
-                "{base}/{}",
-                if profile.protocol == "ollama" {
-                    "api/tags"
-                } else {
-                    "models"
-                }
-            ))
-            .timeout(std::time::Duration::from_secs(10));
-        if let Some(key) = key {
-            request = match profile.protocol.as_str() {
-                "anthropic" => request
-                    .header("x-api-key", key)
-                    .header("anthropic-version", "2023-06-01"),
-                "gemini" => request.header("x-goog-api-key", key),
-                _ => request.bearer_auth(key),
-            };
-        }
-        let data: serde_json::Value =
-            async { request.send().await?.error_for_status()?.json().await }
-                .await
-                .map_err(|_| anyhow::anyhow!("无法读取模型列表，请检查连接或填写模型名称"))?;
-        let (list, field) = match profile.protocol.as_str() {
-            "ollama" | "gemini" => ("models", "name"),
-            _ => ("data", "id"),
-        };
-        let models = data[list]
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("模型列表格式无法识别"))?;
-        let mut result = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for item in models {
-            if profile.protocol == "gemini"
-                && !item["supportedGenerationMethods"]
-                    .as_array()
-                    .is_some_and(|methods| methods.iter().any(|method| method == "generateContent"))
-            {
-                continue;
-            }
-            let Some(name) = item[field].as_str() else {
-                continue;
-            };
-            let id = name.strip_prefix("models/").unwrap_or(name);
-            if id.is_empty()
-                || [
-                    "text-embedding",
-                    "whisper",
-                    "tts",
-                    "dall-e",
-                    "gpt-image",
-                    "omni-moderation",
-                ]
-                .iter()
-                .any(|prefix| id.starts_with(prefix))
-                || ["-realtime", "-audio", "-transcribe"]
-                    .iter()
-                    .any(|suffix| id.contains(suffix))
-                || !seen.insert(id)
-            {
-                continue;
-            }
-            let tokens = |key: &str| item.get(key)?.as_u64()?.try_into().ok().filter(|n: &u32| *n > 0);
-            let limits = polaris_core::ModelLimits {
-                context: tokens("context_length").or_else(|| tokens("context_window")),
-                input: tokens("inputTokenLimit").or_else(|| tokens("max_input_tokens")),
-                output: tokens("outputTokenLimit").or_else(|| tokens("max_output_tokens")),
-            };
-            result.push(polaris_core::ModelOption {
-                limits: (limits != polaris_core::ModelLimits::default()).then_some(limits),
-                id: id.into(),
-                name: item["display_name"]
-                    .as_str()
-                    .or_else(|| item["displayName"].as_str())
-                    .unwrap_or(id)
-                    .into(),
-                capabilities: None,
-                cost_hint: None,
-                reasoning_efforts: (profile.protocol == "openai")
-                    .then(|| polaris_responses::reasoning_efforts(&item["supported_reasoning_levels"]))
-                    .flatten(),
-            });
-        }
-        Ok(result)
+        crate::catalog::fetch(profile, target.endpoint.base_url(), target.auth.single_key_value().ok().as_deref()).await
     }
 }
 
@@ -642,7 +555,7 @@ mod tests {
     fn gpt_name_does_not_enable_compaction_on_chat_completions() {
         let profile = |protocol: &str| ProviderProfile {
             id: "fixture".into(), name: "Fixture".into(), protocol: protocol.into(),
-            endpoint: "http://127.0.0.1:9/v1".into(), default_model: "gpt-6.2-sol".into(),
+            model_catalog_url: None, endpoint: "http://127.0.0.1:9/v1".into(), default_model: "gpt-6.2-sol".into(),
         };
         let model = polaris_plugin_sdk::llm::ModelId::new("gpt-6.2-sol");
         for protocol in ["openai_cc", "anthropic", "gemini", "ollama"] {

@@ -31,7 +31,7 @@ async fn main() -> anyhow::Result<()> {
         id: "company".into(),
         name: "多角色模型".into(),
         protocol: "openai".into(),
-        endpoint,
+        model_catalog_url: None, endpoint,
         default_model: high.clone(),
     };
     save_api_key(&profile.id, key.trim())

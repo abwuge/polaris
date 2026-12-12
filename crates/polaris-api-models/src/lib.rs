@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod genai_client;
 
 use polaris_plugin_sdk::llm::models::ModelProvider;

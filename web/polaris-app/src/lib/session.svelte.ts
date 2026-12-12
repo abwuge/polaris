@@ -32,11 +32,12 @@ type ModelCatalog = {
   revision: number;
   status: "loading" | "ready" | "failed";
   models: ModelOption[];
+  error?: string;
 };
 
 function catalogKey(provider: ProviderListItem): string {
   const { protocol, endpoint } = provider.profile;
-  return JSON.stringify([protocol, endpoint, provider.has_key]);
+  return JSON.stringify([protocol, endpoint, provider.profile.model_catalog_url, provider.has_key]);
 }
 
 export type View = "tasks" | "todos" | "memory" | "settings";
@@ -322,9 +323,10 @@ export class Session {
           response.type === "provider_models") {
         this.modelCatalogs[id] = { key, revision, status: "ready", models: response.models };
       }
-    } catch {
+    } catch (error) {
       if (generation === this.#generation && this.modelCatalogs[id]?.revision === revision) {
-        this.modelCatalogs[id] = { key, revision, status: "failed", models: [] };
+        this.modelCatalogs[id] = { key, revision, status: "failed", models: [],
+          error: error instanceof Error ? error.message : "模型目录读取失败" };
       }
     }
   }

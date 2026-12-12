@@ -135,6 +135,8 @@ impl Models {
     // any outstanding fetch, so an old response cannot repopulate the cache.
     async fn catalog(&self, profile: &ProviderProfile) -> Result<Arc<Vec<ModelOption>>> {
         let signature = serde_json::to_string(profile)?;
+        // Detailed catalogs can take longer to download than the standard cache lifetime.
+        let ttl = if profile.model_catalog_url.is_some() { Duration::from_secs(300) } else { CATALOG_TTL };
         let slot = {
             let mut inventory = self.inventory.lock().unwrap();
             let entry = inventory.entry(profile.id.clone()).or_insert_with(|| Inventory {
@@ -142,7 +144,7 @@ impl Models {
                 catalog: Arc::default(),
             });
             if entry.signature != signature
-                || entry.catalog.get().is_some_and(|c| c.fetched.elapsed() >= CATALOG_TTL)
+                || entry.catalog.get().is_some_and(|c| c.options.is_err() || c.fetched.elapsed() >= ttl)
             {
                 entry.signature = signature;
                 entry.catalog = Arc::default();

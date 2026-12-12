@@ -96,7 +96,7 @@ async fn fixture_for_protocol(
             id: "test".into(),
             name: "test".into(),
             protocol: protocol.into(),
-            endpoint: format!("http://{address}/v1/"),
+            model_catalog_url: None, endpoint: format!("http://{address}/v1/"),
             default_model: "gpt-6-luna".into(),
         },
         "test-key".into(),
@@ -382,7 +382,7 @@ fn executor_client(address: std::net::SocketAddr) -> std::sync::Arc<dyn LlmClien
             id: "test".into(),
             name: "test".into(),
             protocol: "openai".into(),
-            endpoint: format!("http://{address}/v1"),
+            model_catalog_url: None, endpoint: format!("http://{address}/v1"),
             default_model: "gpt-6-luna".into(),
         },
         "fixture-key".into(),
@@ -829,4 +829,42 @@ async fn bounded_websocket_does_not_resubmit_after_server_accepts_without_a_rece
     assert!(matches!(result, Err(LlmError::Transient { .. })));
     let listener=worker.await.unwrap();
     assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+}
+
+#[tokio::test]
+async fn catalog_uses_configured_path_and_key_without_following_redirects() {
+    let home = tempfile::tempdir().unwrap();
+    let api = polaris_api_models::providers(home.path().into()).remove(0);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mut profile = ProviderProfile {
+        id: "test".into(), name: "Test".into(), protocol: "openai".into(),
+        endpoint: format!("{origin}/v1/"), default_model: "new".into(),
+        model_catalog_url: Some(format!("{origin}/custom?v=1")),
+    };
+    api.set_api_key(&profile, "fixture-key").unwrap();
+    let worker = tokio::spawn(async move {
+        for (path, status, body) in [
+            ("/custom?v=1", "200 OK", r#"{"models":[{"slug":"new","supported_reasoning_levels":["future"]}]}"#),
+            ("/custom?v=1", "302 Found", "private"),
+            ("/v1/models", "403 Forbidden", "private"),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                assert!(socket.read_buf(&mut request).await.unwrap() > 0);
+            }
+            let headers = String::from_utf8(request).unwrap().to_lowercase();
+            assert!(headers.starts_with(&format!("get {path} ")));
+            assert!(headers.contains("authorization: bearer fixture-key"));
+            let response = format!("HTTP/1.1 {status}\r\nLocation: /wrong\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    assert_eq!(api.models(&profile).await.unwrap()[0].reasoning_efforts.as_ref().unwrap(), &["future"]);
+    assert!(api.models(&profile).await.unwrap_err().to_string().contains("重定向"));
+    profile.model_catalog_url = None;
+    let error = api.models(&profile).await.unwrap_err().to_string();
+    assert!(error.contains("403") && !error.contains("private"));
+    worker.await.unwrap();
 }

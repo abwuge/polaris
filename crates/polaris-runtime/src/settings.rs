@@ -22,6 +22,10 @@ impl Store {
                 default_model TEXT NOT NULL,
                 created_at TEXT NOT NULL
             )",
+            "CREATE TABLE IF NOT EXISTS provider_catalogs (
+                provider_id TEXT PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
+                url TEXT NOT NULL
+            )",
             "CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -35,8 +39,8 @@ impl Store {
 
     pub async fn list_providers(&self) -> Result<Vec<ProviderProfile>> {
         let rows = sqlx::query(
-            "SELECT id, name, protocol, endpoint, default_model
-             FROM providers ORDER BY created_at ASC",
+            "SELECT id, name, protocol, endpoint, default_model, url
+             FROM providers LEFT JOIN provider_catalogs ON provider_id = id ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -47,7 +51,7 @@ impl Store {
                 id: r.get("id"),
                 name: r.get("name"),
                 protocol: proto_str,
-                endpoint: r.get("endpoint"),
+                model_catalog_url: r.get("url"), endpoint: r.get("endpoint"),
                 default_model: r.get("default_model"),
             });
         }
@@ -56,8 +60,8 @@ impl Store {
 
     pub async fn get_provider(&self, id: &str) -> Result<Option<ProviderProfile>> {
         let row = sqlx::query(
-            "SELECT id, name, protocol, endpoint, default_model
-             FROM providers WHERE id = ?",
+            "SELECT id, name, protocol, endpoint, default_model, url
+             FROM providers LEFT JOIN provider_catalogs ON provider_id = id WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -68,12 +72,13 @@ impl Store {
             id: r.get("id"),
             name: r.get("name"),
             protocol: proto_str,
-            endpoint: r.get("endpoint"),
+            model_catalog_url: r.get("url"), endpoint: r.get("endpoint"),
             default_model: r.get("default_model"),
         }))
     }
 
     pub async fn put_provider(&self, p: &ProviderProfile) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO providers(id, name, protocol, endpoint, default_model, created_at)
              VALUES (?, ?, ?, ?, ?, ?)
@@ -89,8 +94,17 @@ impl Store {
         .bind(&p.endpoint)
         .bind(&p.default_model)
         .bind(chrono::Utc::now().to_rfc3339())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if let Some(url) = &p.model_catalog_url {
+            sqlx::query("INSERT INTO provider_catalogs(provider_id, url) VALUES (?, ?)
+                         ON CONFLICT(provider_id) DO UPDATE SET url = excluded.url")
+                .bind(&p.id).bind(url).execute(&mut *tx).await?;
+        } else {
+            sqlx::query("DELETE FROM provider_catalogs WHERE provider_id = ?")
+                .bind(&p.id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -275,6 +289,26 @@ mod settings_tests {
     use super::*;
 
     #[tokio::test]
+    async fn catalog_url_tracks_provider_updates_and_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("polaris.db")).await.unwrap();
+        let mut profile = ProviderProfile {
+            id: "api".into(), name: "Gateway".into(), protocol: "openai".into(),
+            endpoint: "https://example.test/v1".into(), default_model: "test".into(),
+            model_catalog_url: None,
+        };
+        for url in [None, Some("https://example.test/catalog?v=1"), None, Some("https://example.test/models")] {
+            profile.model_catalog_url = url.map(str::to_owned);
+            store.put_provider(&profile).await.unwrap();
+            assert_eq!(store.list_providers().await.unwrap()[0].model_catalog_url, profile.model_catalog_url);
+            assert_eq!(store.get_provider("api").await.unwrap().unwrap().model_catalog_url, profile.model_catalog_url);
+        }
+        store.delete_provider("api").await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM provider_catalogs").fetch_one(&store.pool).await.unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
     async fn deleting_a_provider_clears_bindings_and_preserves_other_settings() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("polaris.db")).await.unwrap();
@@ -284,7 +318,7 @@ mod settings_tests {
                 id: id.clone(),
                 name: "test".into(),
                 protocol: "openai".into(),
-                endpoint: "https://example.test/v1".into(),
+                model_catalog_url: None, endpoint: "https://example.test/v1".into(),
                 default_model: "test".into(),
             })
             .await

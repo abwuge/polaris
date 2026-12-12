@@ -631,7 +631,7 @@ impl ModelProvider for ChatGptProvider {
                     id,
                     name: format!("ChatGPT · {} · {suffix}", account.email),
                     protocol: "chatgpt".into(),
-                    endpoint: RESOURCE.into(),
+                    model_catalog_url: None, endpoint: RESOURCE.into(),
                     default_model,
                 },
                 models,

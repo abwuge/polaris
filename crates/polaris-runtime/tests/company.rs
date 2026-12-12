@@ -415,7 +415,7 @@ async fn native_delegation_uses_discovered_models_per_child() {
         id: "primary".into(),
         name: "First connection".into(),
         protocol: "delegation-test".into(),
-        endpoint: String::new(),
+        model_catalog_url: None, endpoint: String::new(),
         default_model: "gpt-6.2-sol".into(),
     };
     let secondary = ProviderProfile {

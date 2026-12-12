@@ -191,7 +191,7 @@ test('model effort stays inline, does not select on drag, and persists per model
   await submit('刷新后保留第一个模型独立设置的思考强度', { provider_id: providerId, model: first.id, effort: 'future' });
 });
 
-test('unreported Responses levels allow a manual override and clearing it restores defaults', async ({ page }) => {
+test('unreported levels leave reasoning at the provider default', async ({ page }) => {
   const model = { ...models[0], reasoning_efforts: null };
   const submitted: Extract<Command, { type: 'start_task' }>[] = [];
   await openFixtureApp(page, {
@@ -210,17 +210,13 @@ test('unreported Responses levels allow a manual override and clearing it restor
       }
     },
   });
-  const input = page.getByRole('textbox', { name: '思考强度' });
-  for (const value of ['persistent', '']) {
-    await page.getByRole('button', { name: /切换主模型/ }).click();
-    if (!value) await expect(input).toHaveValue('persistent');
-    await input.fill(value);
-    await input.press('Escape');
-    await page.getByRole('textbox', { name: '任务目标' }).fill('测试自定义强度');
-    await page.getByRole('button', { name: '开始任务' }).click();
-    await expect(page.getByRole('heading', { name: runningTask })).toBeVisible();
-    await page.getByRole('button', { name: /^新建任务/ }).click();
-  }
-  expect(submitted[0].reasoning).toEqual({ provider_id: providerId, model: model.id, effort: 'persistent' });
-  expect(submitted[1]).not.toHaveProperty('reasoning');
+  await page.getByRole('button', { name: /切换主模型/ }).click();
+  await expect(page.getByRole('button', { name: model.name, exact: true })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: '思考强度' })).toHaveCount(0);
+  await expect(page.getByRole('slider', { name: /思考强度/ })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await page.getByRole('textbox', { name: '任务目标' }).fill('使用默认强度');
+  await page.getByRole('button', { name: '开始任务' }).click();
+  await expect(page.getByRole('heading', { name: runningTask })).toBeVisible();
+  expect(submitted[0]).not.toHaveProperty('reasoning');
 });
