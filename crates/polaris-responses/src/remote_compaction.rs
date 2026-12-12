@@ -15,7 +15,7 @@ pub async fn compact(
     })?;
     let expected_scope = format!("{}:{}", endpoint.trim_end_matches('/'), scope);
     if previous.scope != expected_scope
-        || previous.parameters["model"].as_str() != Some(request.model.0.as_str())
+        || previous.parameters["model"].as_str() != Some(request.model.id.as_str())
         || previous.parameters["prompt_cache_key"].as_str() != request.prompt_cache_key.as_deref()
         || previous.sent_len > previous.input.len() || previous.input.is_empty()
     {
@@ -23,7 +23,10 @@ pub async fn compact(
     }
     // The same exact input items and cache key that normal continuation
     // would send. No synthetic tool calls or duplicate instructions.
-    let mut body = json!({"model":request.model.0, "input":previous.input});
+    let mut body = json!({
+        "model": request.model.id, "reasoning": {"effort": request.model.effort},
+        "input": previous.input
+    });
     for key in ["prompt_cache_key", "prompt_cache_options", "prompt_cache_retention", "image", "service_tier", "safety_identifier"] {
         if let Some(value) = previous.parameters.get(key) {
             body[key] = value.clone();

@@ -445,6 +445,7 @@ pub enum ServerEvent {
 pub struct TaskReasoning {
     pub provider_id: String,
     pub model: String,
+    #[ts(type = "string")]
     pub effort: polaris_core::ReasoningEffort,
 }
 

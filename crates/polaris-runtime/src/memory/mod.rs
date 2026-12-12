@@ -1271,7 +1271,7 @@ impl MemoryEnricher {
             );
         }
         let fallback = request.messages.iter().find(|m| m.role == Role::User).map(|m| m.content.clone()).unwrap_or_default();
-        let mut limits = self.service.models.limits_for(self.task_id, self.role, &request.model.0).await;
+        let mut limits = self.service.models.limits_for(self.task_id, self.role, &request.model.id).await;
         let frame_tokens_left = crate::acquisition::FRAME.try_with(|f| f.task_tokens_left).ok().flatten();
         if let Some(tokens) = frame_tokens_left {
             let budget = u32::try_from(tokens).unwrap_or(u32::MAX);
@@ -1348,7 +1348,7 @@ impl MemoryEnricher {
         let visible: Vec<_> = request.messages.iter().map(|m| m.content.as_str())
             .chain(request.context_items.iter().filter_map(|item| item["output"].as_str())).collect();
         let revision = if execution && enabled && room.ceiling() > 0 && lookup.is_none() && acquired.sources.is_empty() {
-            self.recall_revision(&request.model.0, &app.memory, &project, room, &need).await.ok()
+            self.recall_revision(&request.model.id, &app.memory, &project, room, &need).await.ok()
         } else {
             None
         };

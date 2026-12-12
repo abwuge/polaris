@@ -51,7 +51,7 @@ impl LlmClient for Model {
             .unwrap_or_default();
         input.extend(request.response_input());
         let sent_len = input.len();
-        let parameters = json!({"model":request.model.0,"tools":request.tools});
+        let parameters = json!({"model":request.model.id,"tools":request.tools});
         self.requests.lock().unwrap().push(request);
         let answer = self
             .answers

@@ -1555,8 +1555,8 @@ pub async fn respond_pending_with_context(
     let settings=store.load_app_settings().await.map_err(|error|crate::roles::RoleError::new(error.to_string()))?;
     let mut limits=match context.models {
         Some(models) => match &node.model_binding {
-            Some(binding) if !binding.profile_id.is_empty() => models.limits_for_profile(&binding.profile_id,&model.0).await,
-            _ => models.limits_for(task,node.role,&model.0).await,
+            Some(binding) if !binding.profile_id.is_empty() => models.limits_for_profile(&binding.profile_id,&model.id).await,
+            _ => models.limits_for(task,node.role,&model.id).await,
         },
         None => None,
     };
@@ -2081,7 +2081,6 @@ mod tests {
         let request = LlmRequest { tools: vec![], replay: None,
             context_items: vec![],
             prompt_cache_key: None,
-            reasoning_effort: None,
             model: "test".into(),
             system: None,
             messages: vec![],

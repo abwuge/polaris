@@ -273,7 +273,6 @@ fn native_summary_source(input: &[Value], keep: usize) -> Result<(usize, String)
 struct CompactTarget<'a> {
     model: &'a super::ModelId,
     prompt_cache_key: Option<&'a str>,
-    reasoning_effort: Option<polaris_core::ReasoningEffort>,
 }
 
 impl DurableTransport {
@@ -288,7 +287,6 @@ impl DurableTransport {
         let CompactTarget {
             model,
             prompt_cache_key,
-            reasoning_effort,
         } = target;
         if !turn.settings.enabled || !state.has_history() || *turn.compacted.lock().unwrap() {
             return Err(LlmError::ContextLength);
@@ -308,7 +306,7 @@ impl DurableTransport {
         if let Some(previous) = state.replay.as_ref().filter(|_| self.inner.uses_remote_compaction(model)) {
             let request = LlmRequest { tools: vec![],
                 replay: Some(previous.clone()), context_items: vec![], prompt_cache_key: prompt_cache_key.map(str::to_owned),
-                reasoning_effort, model: model.clone(),
+                model: model.clone(),
                 system: None, messages: vec![], temperature: None, max_tokens: None,
             };
             let compact = self.inner.compact(request).await?;
@@ -373,7 +371,7 @@ impl DurableTransport {
             let schema_bytes = if request.tools.is_empty() { 0 } else { wire_bytes(&request.tools) };
             let physical = wire_bytes(&full).saturating_add(schema_bytes).saturating_add(request.replay.as_ref().map_or(0, |r|wire_bytes(&r.input)));
             let same_tools = state.replay.as_ref().is_none_or(|r| r.parameters["tools"].as_array().map(Vec::as_slice).unwrap_or_default() == request.tools);
-            let measured = state.measured.as_ref().filter(|u| same_tools && u.input > 0 && u.model == request.model.0 && u.binding == self.inner.execution_identity());
+            let measured = state.measured.as_ref().filter(|u| same_tools && u.input > 0 && u.model == request.model.id && u.binding == self.inner.execution_identity());
             let mut input = measured.map_or(physical, |u| {
                 (u64::from(u.input) + u64::from(u.output)).saturating_add(wire_bytes(&added)).min(physical)
             });
@@ -422,21 +420,19 @@ impl DurableTransport {
             *self.cache.lock().unwrap() = Some(state);
             return Ok((response, true));
         }
-        if state.measured.as_ref().is_some_and(|u|u.model != addition.model.0)
-            || state.replay.as_ref().is_some_and(|r|r.parameters["model"].as_str().is_some_and(|m|m != addition.model.0)) {
+        if state.measured.as_ref().is_some_and(|u|u.model != addition.model.id)
+            || state.replay.as_ref().is_some_and(|r|r.parameters["model"].as_str().is_some_and(|m|m != addition.model.id)) {
             return Err(LlmError::Provider("模型已改变；需要显式开启新的模型窗口，原窗口未改写".into()));
         }
         let model = addition.model.clone();
         let instruction_hash = addition.system.as_deref().map(crate::util::hash);
         let prompt_cache_key = addition.prompt_cache_key.clone();
-        let reasoning_effort = addition.reasoning_effort.clone();
         if state.due(&turn.settings, turn.limits) {
             self.compact(
                 &stream,
                 CompactTarget {
                     model: &model,
                     prompt_cache_key: prompt_cache_key.as_deref(),
-                    reasoning_effort: reasoning_effort.clone(),
                 },
                 &mut state,
                 &turn,
@@ -451,7 +447,7 @@ impl DurableTransport {
             let native_prefix = state.replay.as_ref().map_or(0, |r| r.input.len());
             self.store.context_event(self.task, self.agent, &stream, "request",
                 &json!({"turn":turn.id,"input":{"prefix_items":state.count,"items":added},
-                    "native_prefix_items":native_prefix,"model":model,"revocation":revoked}))
+                    "native_prefix_items":native_prefix,"model":model.id,"reasoning_effort":model.effort,"revocation":revoked}))
                 .await.map_err(storage)?;
             match self.dispatch(sent, &state, &added, task_tokens_left).await {
                 Err(LlmError::ContextLength) if state.has_history() && turn.settings.enabled && !*turn.compacted.lock().unwrap() => {
@@ -460,7 +456,6 @@ impl DurableTransport {
                         CompactTarget {
                             model: &model,
                             prompt_cache_key: prompt_cache_key.as_deref(),
-                            reasoning_effort: reasoning_effort.clone(),
                         },
                         &mut state,
                         &turn,
@@ -496,7 +491,7 @@ impl DurableTransport {
         state.instruction_hash = instruction_hash;
         state.count = state.count.saturating_add(added.len());
         state.measured = Some(RequestUsage {
-            model: model.0, system_hash: state.instruction_hash.clone().unwrap_or_else(|| crate::util::hash("")),
+            model: model.id, system_hash: state.instruction_hash.clone().unwrap_or_else(|| crate::util::hash("")),
             binding: self.inner.execution_identity(), bytes: wire_bytes(&added),
             input: response.usage.input_tokens, output: response.usage.output_tokens,
         });
@@ -598,7 +593,7 @@ mod tests {
         let client = scoped(provider.clone(), store, task, AgentId::new());
         let mut request = LlmRequest { tools: vec![],
             replay: None, context_items: vec![], prompt_cache_key: Some("stable".into()),
-            reasoning_effort: None, model: "other".into(), system: Some("keep instructions".into()),
+            model: super::super::ModelId::new("other").with_effort(polaris_core::ReasoningEffort::new("deep").unwrap()), system: Some("keep instructions".into()),
             messages: vec![Message { role: Role::User, content: "old observation".repeat(30), images: vec![] }],
             temperature: None, max_tokens: None,
         };
@@ -613,7 +608,8 @@ mod tests {
         let requests = provider.0.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
         let summary = &requests[1];
-        assert_eq!(summary.model.0, "other");
+        assert_eq!(summary.model.id, "other");
+        assert!(requests.iter().all(|request| request.model.effort.as_str() == "deep"));
         assert!(summary.replay.is_none());
         assert!(summary.messages[0].content.contains("old observation"));
         assert!(!summary.messages[0].content.contains("unsent result"));
@@ -651,7 +647,7 @@ mod tests {
             for (bound,send) in [(None,false),(Some(1100),false),(Some(970),true)] {
                 let provider=Arc::new(Media{bound,calls:AtomicUsize::new(0),counts:AtomicUsize::new(0)});
                 let client=scoped_with_budget(provider.clone(),store.clone(),task,agent,Some(super::super::allowance::TaskAllowance::new(1000)),None);
-                let request=LlmRequest{ tools: vec![],replay:replay.clone(),context_items:logical.clone(),model:"model".into(),system:None,messages:vec![],reasoning_effort:None,temperature:None,prompt_cache_key:None,max_tokens:None};
+                let request=LlmRequest{ tools: vec![],replay:replay.clone(),context_items:logical.clone(),model:"model".into(),system:None,messages:vec![],temperature:None,prompt_cache_key:None,max_tokens:None};
                 assert_eq!(client.complete(request).await.is_ok(),send);
                 assert_eq!(provider.counts.load(Ordering::Relaxed),1);
                 assert_eq!(provider.calls.load(Ordering::Relaxed),usize::from(send));
@@ -666,7 +662,7 @@ mod tests {
         let agent = AgentId::new();
         let mut request = LlmRequest { tools: vec![],
             replay: None, context_items: vec![], prompt_cache_key: Some("stable".into()),
-            reasoning_effort: None, model: "test".into(), system: Some("original system".into()),
+            model: "test".into(), system: Some("original system".into()),
             messages: vec![Message { role: Role::User, content: "original goal".into(), images: vec![] }],
             temperature: None, max_tokens: None,
         };

@@ -110,7 +110,6 @@ impl ReflectionBatch {
         Ok(LlmRequest { tools: vec![], replay: None,
             context_items: vec![],
             prompt_cache_key: Some(format!("polaris:reflection:{task_id}")),
-            reasoning_effort: None,
             model,
             system: Some(format!("{ADMISSION}\n{PROMPT}")),
             messages,
@@ -320,7 +319,7 @@ impl MemoryService {
                 (role.client, role.model)
             }
         };
-        let (limits, capacity_key) = self.maintenance_limits(Some(task_id), settings, &model.0).await?;
+        let (limits, capacity_key) = self.maintenance_limits(Some(task_id), settings, &model.id).await?;
         let Some(batch) = self.reflection_batch(task_id, capacity_key).await? else { return Ok(false); };
         let mut request = batch.request(task_id, model, retrying)?;
         request.max_tokens = settings.reflection_max_tokens;

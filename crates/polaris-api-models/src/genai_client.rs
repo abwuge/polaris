@@ -15,7 +15,7 @@ static EXECUTION_IDENTITIES: LazyLock<RandomState> = LazyLock::new(RandomState::
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use genai::adapter::AdapterKind;
-use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, MessageContent};
+use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, MessageContent, ReasoningEffort};
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::Client;
 use genai::{ModelIden, ServiceTarget};
@@ -24,6 +24,7 @@ use polaris_plugin_sdk::credentials::{load_api_key, read_credential, write_crede
 use polaris_core::ProviderProfile;
 
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role, TokenUsage, TransientKind};
+mod ollama;
 
 pub struct GenaiClient {
     inner: Client,
@@ -133,7 +134,7 @@ impl LlmClient for GenaiClient {
             return Err(LlmError::Provider("当前协议没有原生图像生成工具".into()));
         }
         let target = self.inner.resolve_service_target(ModelIden::new(
-            AdapterKind::OpenAIResp, request.model.0.clone(),
+            AdapterKind::OpenAIResp, request.model.id.clone(),
         )).await.map_err(provider_error)?;
         let token = target.auth.single_key_value().ok();
         polaris_responses::image_generation::generate(&self.http, target.endpoint.base_url(),
@@ -144,7 +145,7 @@ impl LlmClient for GenaiClient {
         // A GPT model name does not make a Chat Completions endpoint support
         // Responses compaction. Require the actual transport capability.
         self.protocol == "openai"
-            && model.0.rsplit('/').next().unwrap_or(&model.0).to_ascii_lowercase().starts_with("gpt-")
+            && model.id.rsplit('/').next().unwrap_or(&model.id).to_ascii_lowercase().starts_with("gpt-")
     }
     fn execution_identity(&self) -> Option<u64> {
         (self.protocol == "openai").then_some(self.execution_identity)
@@ -173,7 +174,7 @@ impl LlmClient for GenaiClient {
             .inner
             .resolve_service_target(ModelIden::new(
                 AdapterKind::OpenAIResp,
-                request.model.0.clone(),
+                request.model.id.clone(),
             ))
             .await
             .map_err(provider_error)?;
@@ -190,7 +191,7 @@ impl LlmClient for GenaiClient {
     }
     async fn input_token_bound(&self, request: &LlmRequest) -> Option<u64> {
         if self.protocol != "openai" { return None; }
-        let target = self.inner.resolve_service_target(ModelIden::new(AdapterKind::OpenAIResp, request.model.0.clone())).await.ok()?;
+        let target = self.inner.resolve_service_target(ModelIden::new(AdapterKind::OpenAIResp, request.model.id.clone())).await.ok()?;
         let token = target.auth.single_key_value().ok();
         polaris_responses::responses::input_token_bound(&self.http, target.endpoint.base_url(), token.as_deref(), &self.replay_scope, request).await
     }
@@ -201,7 +202,7 @@ impl LlmClient for GenaiClient {
                 .inner
                 .resolve_service_target(ModelIden::new(
                     AdapterKind::OpenAIResp,
-                    request.model.0.clone(),
+                    request.model.id.clone(),
                 ))
                 .await
                 .map_err(provider_error)?;
@@ -228,6 +229,15 @@ impl LlmClient for GenaiClient {
                 "此 API 连接方式不支持图片输入；请改用支持视觉的模型连接或移除图片".into(),
             ));
         }
+        let bounded = polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.try_with(|_|()).is_ok();
+        let client = if bounded { &self.bounded } else { &self.inner };
+        if self.protocol == "ollama" {
+            let target = client.resolve_service_target(ModelIden::new(AdapterKind::Ollama, request.model.id.clone()))
+                .await.map_err(provider_error)?;
+            let http = if bounded { polaris_responses::single_attempt_http() } else { &self.http };
+            return ollama::complete(http, target, request).await;
+        }
+
         let messages: Vec<ChatMessage> =
             request.messages.into_iter().map(message_to_genai).collect();
 
@@ -236,7 +246,22 @@ impl LlmClient for GenaiClient {
             chat_req = chat_req.with_system(system);
         }
 
-        let mut options = ChatOptions::default().with_capture_usage(true);
+        let effort = request.model.effort.as_str();
+        let options = ChatOptions::default().with_capture_usage(true);
+        let mut options = match self.protocol.as_str() {
+            // genai infers effort from model suffixes and maps "max" to "xhigh".
+            // Preserve the provider's opaque identifiers in its final payload.
+            "openai_cc" | "xai" | "deepseek" => options.with_extra_body(serde_json::json!({
+                "model": request.model.id, "reasoning_effort": effort,
+            })),
+            "anthropic" | "gemini" => match ReasoningEffort::from_keyword(effort) {
+                Some(ReasoningEffort::None) | None => return Err(LlmError::Provider(
+                    format!("{} 协议无法表示思考强度 {effort}，请更换支持的档位", self.protocol)
+                )),
+                Some(level) => options.with_reasoning_effort(level),
+            },
+            _ => unreachable!("protocol validated by adapter_for"),
+        };
         if let Some(temp) = request.temperature {
             options = options.with_temperature(temp as f64);
         }
@@ -244,10 +269,7 @@ impl LlmClient for GenaiClient {
             options = options.with_max_tokens(max);
         }
 
-        let model = request.model.0.as_str();
-        let client = if polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.try_with(|_|()).is_ok() {
-            &self.bounded
-        } else { &self.inner };
+        let model = ModelIden::new(adapter_for(&self.protocol)?, request.model.id);
         let response = client.exec_chat_stream(model, chat_req, Some(&options))
             .await
             .map_err(|error| visual_provider_error(error, has_images))?;

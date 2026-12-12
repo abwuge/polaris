@@ -1,6 +1,5 @@
 //! Shared provider selection for business roles and memory reflection.
-use super::{CompactResponse, LlmClient, LlmError, LlmRequest, LlmResponse, ModelId};
-
+use super::ModelId;
 mod selection;
 use crate::{orchestrator::RoleClient, Store};
 use anyhow::{Context, Result};
@@ -13,46 +12,21 @@ use tokio::{sync::OnceCell, time::Instant};
 
 pub use polaris_plugin_sdk::llm::models::{AccountLogin, ConnectedAccount, ModelProvider};
 
-struct ReasoningClient {
-    inner: Arc<dyn LlmClient>,
-    effort: ReasoningEffort,
-}
-
-#[async_trait::async_trait]
-impl LlmClient for ReasoningClient {
-    fn supports_native_tools(&self) -> bool { self.inner.supports_native_tools() }
-    fn supports_image_generation(&self) -> bool { self.inner.supports_image_generation() }
-    async fn generate_image(&self, request: super::ImageGenerationRequest) -> Result<super::GeneratedImage, LlmError> {
-        self.inner.generate_image(request).await
-    }
-    fn uses_remote_compaction(&self, model: &polaris_plugin_sdk::llm::ModelId) -> bool { self.inner.uses_remote_compaction(model) }
-    fn execution_identity(&self) -> Option<u64> {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        self.inner.execution_identity()?.hash(&mut hasher);
-        self.effort.hash(&mut hasher);
-        Some(hasher.finish())
-    }
-
-    fn execution_session(&self) -> Option<Arc<dyn LlmClient>> {
-        Some(Arc::new(Self { inner: self.inner.execution_session()?, effort: self.effort.clone() }))
-    }
-
-    fn supports_single_dispatch(&self) -> bool { self.inner.supports_single_dispatch() }
-    fn output_token_ceiling(&self, model: &super::ModelId) -> Option<u32> { self.inner.output_token_ceiling(model) }
-    async fn input_token_bound(&self, request: &LlmRequest) -> Option<u64> {
-        let mut request = request.clone();
-        request.reasoning_effort = Some(self.effort.clone());
-        self.inner.input_token_bound(&request).await
-    }
-    async fn complete(&self, mut request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        request.reasoning_effort = Some(self.effort.clone());
-        self.inner.complete(request).await
-    }
-
-    async fn compact(&self, request: LlmRequest) -> Result<CompactResponse, LlmError> {
-        self.inner.compact(request).await
-    }
+/// Resolve a preference once, when binding a role. Provider levels are opaque
+/// and ordered. An absent list gives us no reason to discard an inherited ID.
+fn resolve_effort(
+    option: Option<&ModelOption>,
+    choice: Option<&ReasoningEffort>,
+    inherited: Option<&ReasoningEffort>,
+) -> ReasoningEffort {
+    let levels: Vec<_> = option.and_then(|m| m.reasoning_efforts.as_deref())
+        .unwrap_or_default().iter().filter_map(|v| ReasoningEffort::new(v).ok()).collect();
+    let advertised = option.and_then(|m| m.default_reasoning_effort.as_ref())
+        .and_then(|value| ReasoningEffort::new(value).ok());
+    [choice.cloned(), inherited.cloned(), advertised, Some(ReasoningEffort::default())]
+        .into_iter().flatten()
+        .find(|value| levels.is_empty() || levels.contains(value))
+        .unwrap_or_else(|| levels[levels.len() / 2].clone())
 }
 
 const CATALOG_TTL: Duration = Duration::from_secs(30);
@@ -211,64 +185,108 @@ impl Models {
         Ok(models)
     }
 
-    async fn build_role(&self, provider: &ProviderProfile, model_override: &str) -> Result<RoleClient> {
-        let model = if model_override.is_empty() {
+    async fn select_model(
+        &self, provider: &ProviderProfile, role: &RoleSettings, inherited: Option<&ReasoningEffort>,
+    ) -> Result<ModelId> {
+        let id = if role.model_override.is_empty() {
             &provider.default_model
         } else {
-            model_override
+            &role.model_override
         };
-        anyhow::ensure!(!model.is_empty(), "请为 {} 选择模型", provider.name);
+        anyhow::ensure!(!id.is_empty(), "请为 {} 选择模型", provider.name);
+        let options = tokio::time::timeout(DISCOVERY_TIMEOUT, self.catalog(provider))
+            .await.ok().and_then(Result::ok);
+        let option = options.as_ref().and_then(|items| items.iter().find(|item| item.id == *id));
+        let effort = resolve_effort(option, role.reasoning_effort.as_ref(), inherited);
+        Ok(ModelId { id: id.clone(), effort })
+    }
+
+    pub(crate) async fn assigned_model(
+        &self, role: &RoleSettings, inherited: &ReasoningEffort,
+    ) -> Result<ModelId> {
+        let profile = self.profile(&role.profile_id).await?;
+        self.select_model(&profile, role, Some(inherited)).await
+    }
+
+    async fn build_role(
+        &self, provider: &ProviderProfile, role: &RoleSettings, inherited: Option<&ReasoningEffort>,
+    ) -> Result<RoleClient> {
+        let model = self.select_model(provider, role, inherited).await?;
         let client = self.provider(&provider.protocol)?.client(provider).await?;
-        Ok(RoleClient {
-            client,
-            model: ModelId::new(model),
-        })
+        Ok(RoleClient { client, model })
     }
 
     pub async fn role(&self, role: &RoleSettings, primary: &ProviderProfile) -> Result<RoleClient> {
-        if role.profile_id.is_empty() {
-            self.build_role(primary, &role.model_override).await
+        if role.profile_id.is_empty() || role.profile_id == primary.id {
+            self.build_role(primary, role, None).await
         } else {
-            let provider = self
-                .store
-                .get_provider(&role.profile_id)
-                .await?
-                .context("已选择的模型配置不存在")?;
-            self.build_role(&provider, &role.model_override).await
+            self.build_role(&self.profile(&role.profile_id).await?, role, None).await
         }
     }
+
+    pub async fn binding_with_effort(
+        &self, role: &RoleSettings, inherited: &ReasoningEffort,
+    ) -> Result<RoleClient> {
+        let profile = self.profile(&role.profile_id).await?;
+        self.build_role(&profile, role, Some(inherited)).await
+    }
+
     pub async fn reflection(
         &self,
         task: polaris_core::TaskId,
         settings: &polaris_core::MemorySettings,
     ) -> Result<RoleClient> {
         if let Some(plan) = self.store.task_model_plan(task).await? {
-            if !plan.reflection.profile_id.is_empty() {
-                return self.binding(&plan.reflection).await;
-            }
+            let role = if !plan.reflection.profile_id.is_empty() {
+                &plan.reflection
+            } else if !settings.reflection.profile_id.is_empty() {
+                &settings.reflection
+            } else {
+                &plan.assistant
+            };
+            return self.binding_with_effort(role, &plan.reasoning_effort).await;
         }
         self.maintenance_model(settings).await
     }
 
     pub async fn maintenance_model(&self, settings: &polaris_core::MemorySettings) -> Result<RoleClient> {
         if !settings.reflection.profile_id.is_empty() {
-            return self.binding(&settings.reflection).await;
+            let profile = self.profile(&settings.reflection.profile_id).await?;
+            return self.build_role(&profile, &settings.reflection, None).await;
         }
         let app = self.store.load_app_settings().await?;
         let primary = self.primary(&app).await?;
         self.role(&settings.reflection, &primary).await
     }
+}
 
-    pub async fn assistant(&self, plan: &ModelPlan) -> Result<RoleClient> {
-        let mut binding = self.binding(&plan.assistant).await?;
-        if let Some(effort) = plan.reasoning_effort.clone() {
-            binding.client = Arc::new(ReasoningClient { inner: binding.client, effort });
-        }
-        Ok(binding)
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub async fn binding(&self, binding: &RoleSettings) -> Result<RoleClient> {
-        let profile = self.profile(&binding.profile_id).await?;
-        self.build_role(&profile, &binding.model_override).await
+    #[test]
+    fn effort_precedence_respects_provider_levels_and_the_parent() {
+        let mut entry = ModelOption {
+            id: "vendor-model".into(),
+            name: "Custom".into(),
+            capabilities: None,
+            cost_hint: None,
+            limits: None,
+            reasoning_efforts: Some(vec!["light".into(), "normal".into(), "deep".into()]),
+            default_reasoning_effort: Some("light".into()),
+        };
+        let deep = ReasoningEffort::new("deep").unwrap();
+        let normal = ReasoningEffort::new("normal").unwrap();
+        let unknown = ReasoningEffort::new("unsupported").unwrap();
+        assert_eq!(resolve_effort(Some(&entry), Some(&normal), Some(&deep)), normal);
+        assert_eq!(resolve_effort(Some(&entry), None, Some(&deep)), deep);
+        assert_eq!(resolve_effort(Some(&entry), Some(&unknown), Some(&deep)), deep);
+        assert_eq!(resolve_effort(Some(&entry), None, Some(&unknown)).as_str(), "light");
+        entry.default_reasoning_effort = None;
+        assert_eq!(resolve_effort(Some(&entry), None, None), normal);
+        entry.reasoning_efforts = Some(vec![]);
+        assert_eq!(resolve_effort(Some(&entry), None, Some(&deep)), deep);
+        assert_eq!(resolve_effort(None, Some(&unknown), None), unknown);
+        assert_eq!(resolve_effort(None, None, None).as_str(), "medium");
     }
 }

@@ -571,9 +571,9 @@ impl RunContext {
     async fn model_limits(&self, node: &AgentNode, model: &ModelId) -> Option<ModelLimits> {
         let selection = self.runner.config.roles.dynamic_models()?;
         if let Some(binding) = node.model_binding.as_ref().filter(|binding| !binding.profile_id.is_empty()) {
-            selection.models.limits_for_profile(&binding.profile_id, &model.0).await
+            selection.models.limits_for_profile(&binding.profile_id, &model.id).await
         } else {
-            selection.models.limits_for(self.task, node.role, &model.0).await
+            selection.models.limits_for(self.task, node.role, &model.id).await
         }
     }
 
@@ -611,7 +611,10 @@ impl RunContext {
             };
             let default_plan = ModelPlan::new(&selection.settings, &selection.primary);
             let default = default_plan.role(role);
-            let wanted = if manual == &RoleSettings::default() {
+            let saved = self.runner.store.task_model_plan(self.task).await?;
+            let wanted = if let Some(saved) = saved.as_ref().map(|plan| plan.role(role)).filter(|r| !r.profile_id.is_empty() && r.reasoning_effort.is_some()) {
+                saved
+            } else if manual == &RoleSettings::default() {
                 let plan = self.automatic_plan.get_or_try_init(|| async {
                     let workspace = self.runner.config.workspace.to_string_lossy();
                     let use_memory = self.memory_enabled().await;
@@ -637,15 +640,16 @@ impl RunContext {
             };
             let (mut assignment, binding) = self.wait(None, async {
                 if wanted != default {
-                    if let Ok(binding) = selection.models.binding(wanted).await {
+                    if let Ok(binding) = selection.models.binding_with_effort(wanted, &selection.assistant.model.effort).await {
                         return Ok((wanted.clone(), binding));
                     }
                 }
-                let binding = selection.models.binding(default).await
+                let binding = selection.models.binding_with_effort(default, &selection.assistant.model.effort).await
                     .map_err(|e| RoleError::new(e.to_string()))?;
                 Ok((default.clone(), binding))
             }).await?;
-            assignment.model_override = binding.model.0.clone();
+            assignment.model_override = binding.model.id.clone();
+            assignment.reasoning_effort = Some(binding.model.effort.clone());
             self.runner.store.save_task_role_binding(self.task, role, &assignment).await?;
             (selection.changed)(self.task);
             Ok::<_, OrchestratorError>(binding)
@@ -684,6 +688,7 @@ impl RunContext {
             .map(|(profile, _)| profile)
             .min_by_key(|profile| (profile.id != *preferred, profile.id != selection.primary.id));
         Ok(profile.map(|profile| RoleSettings {
+            reasoning_effort: None,
             profile_id: profile.id.clone(),
             model_override: model.to_owned(),
         }))
@@ -693,16 +698,17 @@ impl RunContext {
         let Some(binding) = &node.model_binding else {
             return self.binding(node.role).await;
         };
-        let selection = self
-            .runner
-            .config
-            .roles
-            .dynamic_models()
-            .ok_or_else(|| RoleError::new("模型连接不可用"))?;
+        let Some(selection) = self.runner.config.roles.dynamic_models() else {
+            let mut client = self.binding(node.role).await?;
+            if let Some(effort) = &binding.reasoning_effort {
+                client.model.effort = effort.clone();
+            }
+            return Ok(client);
+        };
         self.wait(None, async {
             selection
                 .models
-                .binding(binding)
+                .binding_with_effort(binding, &selection.assistant.model.effort)
                 .await
                 .map_err(|e| RoleError::new(e.to_string()).into())
         })
@@ -822,7 +828,7 @@ impl RunContext {
             EventKind::RoleActivity {
                 role: node.role,
                 status,
-                model: model.0.clone(),
+                model: model.id.clone(),
                 summary,
                 input_tokens: tokens.input_tokens,
                 output_tokens: tokens.output_tokens,

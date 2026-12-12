@@ -216,6 +216,8 @@ pub struct DelegatedTask {
     pub instruction: String,
     pub role: DelegatedRole,
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<polaris_core::ReasoningEffort>,
     pub dod: polaris_core::Verification,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -596,17 +598,23 @@ impl Executor {
                 let entries: Vec<_> = options
                     .iter()
                     .map(|option| {
-                        if option.name == option.id {
-                            serde_json::json!({"id": option.id})
-                        } else {
-                            serde_json::json!({"id": option.id, "name": option.name})
+                        let mut entry = serde_json::json!({"id": option.id});
+                        if option.name != option.id {
+                            entry["name"] = option.name.clone().into();
                         }
+                        if let Some(levels) = &option.reasoning_efforts {
+                            entry["reasoning_efforts"] = serde_json::json!(levels);
+                        }
+                        entry
                     })
                     .collect();
                 serde_json::json!({"connection": profile.name, "models": entries})
             })
             .collect();
-        self.model_inventory = Some(serde_json::Value::Array(inventory).to_string());
+        self.model_inventory = Some(serde_json::json!({
+            "current_reasoning_effort": self.model.effort,
+            "connections": inventory,
+        }).to_string());
     }
     pub(crate) async fn track_workspace(&mut self) -> std::io::Result<()> {
         if self.baseline.is_none() {
@@ -987,7 +995,6 @@ impl Executor {
         LlmRequest { tools: self.functions(false), replay: None,
             context_items: vec![],
             prompt_cache_key: Some(self.prompt_cache_key.clone()),
-            reasoning_effort: None,
             model: self.model.clone(),
             system: Some(self.system.clone()),
             messages,
@@ -2042,7 +2049,7 @@ mod tests {
             input.push(serde_json::json!({"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":action}]}));
             let replay = crate::llm::ReplayHistory {
                 scope: "fixture".into(),
-                parameters: serde_json::json!({"model":request.model.0,"prompt_cache_key":request.prompt_cache_key}),
+                parameters: serde_json::json!({"model":request.model.id,"prompt_cache_key":request.prompt_cache_key}),
                 input, sent_len,
             };
             let mut windows = self.windows.lock().unwrap();

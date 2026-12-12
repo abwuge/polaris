@@ -563,7 +563,7 @@ mod tests {
         let second = client.execution_session().unwrap();
         let request = LlmRequest { tools: vec![], replay: None,
             model: ModelId::from("model"), system: None, messages: vec![], temperature: None,
-            max_tokens: None, reasoning_effort: None, context_items: vec![], prompt_cache_key: None,
+            max_tokens: None, context_items: vec![], prompt_cache_key: None,
         };
         let a = first.complete(request.clone()).await.unwrap().text;
         assert_eq!(first.complete(request.clone()).await.unwrap().text, a);

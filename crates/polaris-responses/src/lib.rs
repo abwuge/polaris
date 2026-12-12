@@ -45,14 +45,20 @@ pub fn http_error(status: u16) -> String {
     }
 }
 
+pub fn default_reasoning_effort(level: Option<&str>, effort: Option<&str>) -> Option<String> {
+    [level, effort].into_iter().flatten()
+        .find_map(|value| ReasoningEffort::new(value).ok())
+        .map(|value| value.as_str().to_owned())
+}
+
 /// Keep the provider's order and distinguish an absent catalog from zero levels.
 pub fn reasoning_efforts(levels: &serde_json::Value) -> Option<Vec<String>> {
     let mut efforts = Vec::new();
     for level in levels.as_array()? {
-        if let Some(value) = level["effort"].as_str().or_else(|| level.as_str()) {
-            if !value.trim().is_empty() && !efforts.iter().any(|item| item == value) {
-                efforts.push(value.to_owned());
-            }
+        let Some(value) = level["effort"].as_str().or_else(|| level.as_str()) else { continue };
+        let Ok(value) = ReasoningEffort::new(value) else { continue };
+        if !efforts.iter().any(|item| item == value.as_str()) {
+            efforts.push(value.as_str().to_owned());
         }
     }
     Some(efforts)
@@ -60,14 +66,16 @@ pub fn reasoning_efforts(levels: &serde_json::Value) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod catalog_tests {
-    use super::reasoning_efforts;
+    use super::{default_reasoning_effort, reasoning_efforts};
     use serde_json::json;
 
     #[test]
     fn preserves_new_levels_and_distinguishes_missing_from_empty() {
-        let levels = json!([{"effort":"persistent"}, null, "low", "", "low", {"effort":"future"}]);
+        let levels = json!([{"effort":"persistent"}, null, "low", "", "low", " invalid", {"effort":"future"}]);
         assert_eq!(reasoning_efforts(&levels).unwrap(), ["persistent", "low", "future"]);
         assert_eq!(reasoning_efforts(&json!([])), Some(vec![]));
         assert_eq!(reasoning_efforts(&json!(null)), None);
+        assert_eq!(default_reasoning_effort(Some(" "), Some("low")).as_deref(), Some("low"));
+        assert_eq!(default_reasoning_effort(None, None), None);
     }
 }

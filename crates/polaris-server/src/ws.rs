@@ -958,22 +958,22 @@ async fn start_task(
     let selected = if let Some(reasoning) = reasoning {
         drop(admission);
         let profile = state.models.profile(&reasoning.provider_id).await?;
-        let available = state.models.model_options(&profile).await?;
-        anyhow::ensure!(
-            available.iter().any(|model| model.id == reasoning.model
-                && model.reasoning_efforts.as_ref().is_some_and(|levels| levels.contains(&reasoning.effort))),
-            "当前模型不支持所选思考强度，请重新选择"
-        );
+        if profile.default_model != reasoning.model {
+            let available = state.models.model_options(&profile).await?;
+            anyhow::ensure!(available.iter().any(|model| model.id == reasoning.model),
+                "当前连接没有所选模型，请重新选择");
+        }
         admission = state.pool.maintenance.admission().await;
         if let Some(task) = check_task_admission(state, &admission, request_id, &digest).await? {
             return Ok(task);
         }
         Some(ModelPlan {
             assistant: RoleSettings {
+                reasoning_effort: None,
                 profile_id: profile.id,
                 model_override: reasoning.model,
             },
-            reasoning_effort: Some(reasoning.effort),
+            reasoning_effort: reasoning.effort,
             ..ModelPlan::default()
         })
     } else {
@@ -1049,7 +1049,19 @@ async fn execute_queued_task(state: &AppState, task: TaskId) -> anyhow::Result<(
     let _activity = state.pool.maintenance.activity();
     drop(admission);
     let use_memory = state.store.memory_task_enabled(task).await?;
-    let selected = state.store.task_model_plan(task).await?;
+    let mut selected = state.store.task_model_plan(task).await?;
+    if selected.is_none() {
+        if let Some(owner) = state.store.task_owner(task).await? {
+            if let Some(mut plan) = state.store.task_model_plan(owner.task_id).await? {
+                let node = state.store.agent(owner.task_id, owner.agent_id).await?;
+                let role = node.model_binding.as_ref().unwrap_or_else(|| plan.role(node.role));
+                if let Some(effort) = &role.reasoning_effort {
+                    plan.reasoning_effort = effort.clone();
+                }
+                selected = Some(plan);
+            }
+        }
+    }
     // The durable turn identity, not event count, determines whether this
     // is new work or a previously admitted round.
     let continuing = state.store.task_round(task).await?.is_some();
@@ -1084,7 +1096,7 @@ async fn task_runner(
             .ok_or_else(|| anyhow::anyhow!("缺少原助理模型配置，无法继续"))?;
         Some(plan)
     } else {
-        selected.filter(|plan| plan.reasoning_effort.is_some())
+        selected
     };
     let primary = if let Some(plan) = selected {
         let mut profile = models.profile(&plan.assistant.profile_id).await?;
@@ -1093,12 +1105,21 @@ async fn task_runner(
     } else {
         models.primary(&settings).await?
     };
-    let mut initial = ModelPlan::new(&settings, &primary);
-    initial.reasoning_effort = selected.and_then(|plan| plan.reasoning_effort.clone());
-    let assistant = models.assistant(&initial).await?;
-    initial.executor = Default::default();
-    initial.tech_director = Default::default();
-    initial.quality_gate = Default::default();
+    let mut initial = if let Some(saved) = selected.filter(|_| reuse_model) {
+        saved.clone()
+    } else {
+        ModelPlan {
+            executor: Default::default(),
+            tech_director: Default::default(),
+            quality_gate: Default::default(),
+            ..ModelPlan::new(&settings, &primary)
+        }
+    };
+    let assistant = match selected {
+        Some(plan) => models.binding_with_effort(&initial.assistant, &plan.reasoning_effort).await?,
+        None => models.role(&initial.assistant, &primary).await?,
+    };
+    initial.reasoning_effort = assistant.model.effort.clone();
     if !use_memory || !settings.memory.enabled {
         initial.reflection = Default::default();
     }
@@ -1361,12 +1382,8 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
             .model_binding
             .as_ref()
             .unwrap_or_else(|| plan.role(node.role));
-        let selected = if binding.profile_id.is_empty() {
-            let primary = models.primary(&settings).await?;
-            models.role(binding, &primary).await?
-        } else {
-            models.binding(binding).await?
-        };
+        let assignment = if binding.profile_id.is_empty() { &plan.assistant } else { binding };
+        let selected = models.binding_with_effort(assignment, &plan.reasoning_effort).await?;
         let client = polaris_runtime::chat::persistent_reply_client(&state.store, task, role, selected.client.clone());
         while let Some(message) = state.store.pending_chat(task, role).await? {
             if *state.pool.maintenance.admission().await != Phase::Open {
@@ -1382,7 +1399,7 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
                 Ok((_, tokens)) => {
                     // A closed member chat is separate from the last execution
                     // budget, but belongs to the lifetime usage ledger.
-                    state.store.append_closed_chat_usage(task, &node, &selected.model.0, tokens).await?;
+                    state.store.append_closed_chat_usage(task, &node, &selected.model.id, tokens).await?;
                 }
                 Err(error) => {
                     let error = error.to_string();
@@ -1823,7 +1840,7 @@ mod memory_protocol_tests {
         );
         assert_eq!(store.list_tasks().await.unwrap().len(), 1);
         let saved_plan = ModelPlan {
-            assistant: polaris_core::RoleSettings { profile_id: "original".into(), model_override: "original-model".into() },
+            assistant: polaris_core::RoleSettings { reasoning_effort: None, profile_id: "original".into(), model_override: "original-model".into() },
             ..Default::default()
         };
         store.save_task_model_plan(original.id, &saved_plan).await.unwrap();
@@ -1831,9 +1848,9 @@ mod memory_protocol_tests {
         let (_, recovered) = task_runner(&state, workspace.clone(), false, Some(&saved_plan), true).await.unwrap();
         let (_, ordinary) = task_runner(&state, workspace.clone(), false, Some(&saved_plan), false).await.unwrap();
         assert_eq!(recovered.assistant, saved_plan.assistant);
-        assert_eq!(recovered.reasoning_effort, None);
-        assert_eq!(ordinary.assistant.model_override, "test");
-        assert_eq!(*model.1.lock().unwrap(), ["original", "test"]);
+        assert_eq!(recovered.reasoning_effort.as_str(), "medium");
+        assert_eq!(ordinary.assistant, saved_plan.assistant);
+        assert_eq!(*model.1.lock().unwrap(), ["original", "original"]);
 
         let interrupted = if stopped { TaskStatus::Aborted } else { TaskStatus::Failed };
         store.set_task_status(original.id, interrupted).await.unwrap();
@@ -3234,7 +3251,7 @@ mod memory_protocol_tests {
         store.put_provider(&ProviderProfile{id:"owned".into(),name:"Test".into(),protocol:"owned-test".into(),model_catalog_url: None, endpoint:String::new(),default_model:"main".into()}).await.unwrap();
         let mut settings=store.load_app_settings().await.unwrap();
         settings.primary_provider="owned".into();
-        let role=RoleSettings{profile_id:"owned".into(),model_override:"main".into()};
+        let role=RoleSettings{reasoning_effort: None, profile_id:"owned".into(),model_override:"main".into()};
         settings.executor=role.clone();
         settings.tech_director=role.clone();
         settings.quality_gate=role;

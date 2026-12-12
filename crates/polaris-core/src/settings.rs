@@ -23,7 +23,30 @@ pub struct ProviderAccount {
 }
 
 /// Provider-defined identifier, passed unchanged to Responses.
-pub type ReasoningEffort = String;
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ReasoningEffort(std::sync::Arc<String>);
+
+impl ReasoningEffort {
+    pub fn new(value: impl Into<String>) -> Result<Self, String> {
+        let value = value.into();
+        if value.trim().is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+            return Err("思考强度必须是非空的模型档位".into());
+        }
+        Ok(Self(value.into()))
+    }
+
+    pub fn as_str(&self) -> &str { &self.0 }
+}
+
+impl TryFrom<String> for ReasoningEffort {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, String> { Self::new(value) }
+}
+
+impl Default for ReasoningEffort {
+    fn default() -> Self { Self(std::sync::Arc::new("medium".to_owned())) }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ModelLimits {
@@ -42,8 +65,11 @@ pub struct ModelOption {
     pub name: String,
     pub capabilities: Option<String>,
     pub cost_hint: Option<String>,
-    /// None means unreported. An explicit empty list disables overrides.
-    pub reasoning_efforts: Option<Vec<ReasoningEffort>>,
+    /// Provider order is significant. Absence of a catalog does not unset effort.
+    pub reasoning_efforts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -62,6 +88,10 @@ pub struct ProviderProfile {
 pub struct RoleSettings {
     pub profile_id: String,
     pub model_override: String,
+    /// A choice on this assignment. Omission means inherit from its owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

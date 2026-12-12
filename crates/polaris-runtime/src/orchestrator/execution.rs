@@ -894,7 +894,7 @@ impl RunContext {
         control: &mut ExecutionControl,
     ) -> Result<String> {
         let (notice_tx, notices) = tokio::sync::mpsc::unbounded_channel();
-        let delegation = self.delegate(parent, workspace, tasks, Some(notice_tx));
+        let delegation = self.delegate(parent, executor.model().effort.clone(), workspace, tasks, Some(notice_tx));
         self.wait_with_chat(parent, executor, started_at_user_seq, control, delegation, notices).await
     }
 
@@ -1466,6 +1466,7 @@ impl RunContext {
     async fn delegate(
         self: &Arc<Self>,
         parent: &AgentNode,
+        parent_effort: polaris_core::ReasoningEffort,
         workspace: &std::path::Path,
         tasks: Vec<DelegatedTask>,
         notices: Option<tokio::sync::mpsc::UnboundedSender<WaitingTrigger>>,
@@ -1495,7 +1496,7 @@ impl RunContext {
                     }
                 }
             } else { None };
-            let model_binding = match task.model {
+            let mut model_binding = match task.model {
                 Some(model) => match self.delegated_binding(task.role.into(), &model).await? {
                     Some(binding) => Some(binding),
                     None => {
@@ -1508,6 +1509,30 @@ impl RunContext {
                 },
                 None => previous.as_ref().and_then(|node| node.model_binding.clone()),
             };
+            // A per-child choice overrides the role plan. A technical director's
+            // children inherit the director's own effort, including overrides.
+            if task.reasoning_effort.is_some() || parent.role != AgentRole::Assistant || model_binding.is_some() {
+                let role = task.role.into();
+                let mut binding = match model_binding {
+                    Some(binding) => binding,
+                    None => {
+                        self.binding(role).await?;
+                        self.runner.store.task_model_plan(self.task).await?
+                            .map(|plan| plan.role(role).clone()).unwrap_or_default()
+                    }
+                };
+                binding.reasoning_effort = task.reasoning_effort.or_else(|| {
+                    previous.as_ref().and_then(|node| node.model_binding.as_ref()?.reasoning_effort.clone())
+                });
+                let effective = if let Some(selection) = self.runner.config.roles.dynamic_models() {
+                    selection.models.assigned_model(&binding, &parent_effort).await
+                        .map_err(|e| RoleError::new(e.to_string()))?.effort
+                } else {
+                    binding.reasoning_effort.unwrap_or_else(|| parent_effort.clone())
+                };
+                binding.reasoning_effort = Some(effective);
+                model_binding = Some(binding);
+            }
             let id = previous.as_ref().map_or_else(AgentId::new, |node| node.id);
             if !reservations.reserve(id) {
                 observations.push(format!("{}：角色已有未合并的委派。", task.title));

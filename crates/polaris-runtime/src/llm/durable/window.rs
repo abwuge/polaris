@@ -175,7 +175,6 @@ mod tests {
             replay: None,
             context_items: vec![],
             prompt_cache_key: Some("test".into()),
-            reasoning_effort: None,
             model: "test".into(),
             system: None,
             messages: vec![Message {

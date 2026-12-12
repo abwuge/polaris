@@ -24,7 +24,7 @@ impl LlmClient for NativeFixture {
         input.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}));
         let replay = ReplayHistory {
             scope: "fixture".into(),
-            parameters: json!({"model":request.model.0,"prompt_cache_key":request.prompt_cache_key}),
+            parameters: json!({"model":request.model.id,"prompt_cache_key":request.prompt_cache_key}),
             input, sent_len,
         };
         self.requests.lock().unwrap().push(request);

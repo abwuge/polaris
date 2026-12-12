@@ -94,7 +94,10 @@ impl MemoryService {
                     .model_binding
                     .as_ref()
                     .unwrap_or_else(|| plan.role(node.role));
-                plan.reflection == *binding
+                plan.reflection.profile_id == binding.profile_id
+                    && plan.reflection.model_override == binding.model_override
+                    && plan.reflection.reasoning_effort.as_ref().unwrap_or(&plan.reasoning_effort)
+                        == binding.reasoning_effort.as_ref().unwrap_or(&plan.reasoning_effort)
             }
             None => node.role == AgentRole::Assistant && settings.reflection == Default::default(),
         };

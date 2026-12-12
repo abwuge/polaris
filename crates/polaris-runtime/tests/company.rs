@@ -366,6 +366,7 @@ impl models::ModelProvider for ListedModels {
                 name: name.into(),
                 capabilities: None,
                 cost_hint: None,
+                default_reasoning_effort: None,
                 reasoning_efforts: None,
             })
             .collect())
@@ -379,6 +380,7 @@ impl LlmClient for ReviewRoutingModel {
     fn output_token_ceiling(&self, _: &ModelId) -> Option<u32> { Some(3) }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse,LlmError> {
         if request.system.as_deref().unwrap_or_default().contains("independent acceptance review") {
+            assert_eq!(request.model.effort.as_str(), "high");
             Quality.complete(request).await
         } else {
             self.0.complete(request).await
@@ -403,6 +405,7 @@ async fn native_delegation_uses_discovered_models_per_child() {
             "instruction": "Answer the assigned question",
             "role": "executor",
             "model": model,
+            "reasoning_effort": (title == "terra").then_some("vendor-ultra"),
             "dod": {"criteria": [], "checks": []}
         })
     })
@@ -428,16 +431,21 @@ async fn native_delegation_uses_discovered_models_per_child() {
     store.put_provider(&secondary).await.unwrap();
     let settings = AppSettings {
         executor: RoleSettings {
+            reasoning_effort: None,
             profile_id: primary.id.clone(),
             model_override: primary.default_model.clone(),
         },
         quality_gate: RoleSettings {
+            reasoning_effort: None,
             profile_id: primary.id.clone(),
             model_override: primary.default_model.clone(),
         },
         ..AppSettings::default()
     };
-    let plan = models::ModelPlan::new(&settings, &primary);
+    let mut plan = models::ModelPlan::new(&settings, &primary);
+    plan.reasoning_effort = polaris_core::ReasoningEffort::new("high").unwrap();
+    let mut assistant = binding(root.clone(), "gpt-6.1-sol");
+    assistant.model.effort = plan.reasoning_effort.clone();
     let models = Arc::new(models::Models::new(
         store.clone(),
         vec![Arc::new(ListedModels {
@@ -457,7 +465,7 @@ async fn native_delegation_uses_discovered_models_per_child() {
             context: ContextSettings::default(),
             max_revisions: Some(2),
             roles: RoleClients::dynamic(
-                binding(root.clone(), "gpt-6.1-sol"),
+                assistant,
                 models,
                 settings,
                 primary,
@@ -498,12 +506,17 @@ async fn native_delegation_uses_discovered_models_per_child() {
         .lock()
         .unwrap()
         .iter()
-        .map(|request| request.model.0.clone())
+        .map(|request| request.model.id.clone())
         .collect();
     primary_models.sort();
     assert_eq!(primary_models, ["gpt-6-luna", "gpt-6.2-sol"]);
-    assert_eq!(secondary_workers.calls.lock().unwrap()[0].model.0, "provider/new-model-42");
-    assert_eq!(store.task_model_plan(task).await.unwrap().unwrap().executor, plan.executor);
+    assert_eq!(secondary_workers.calls.lock().unwrap()[0].model.id, "provider/new-model-42");
+    assert!(primary_workers.calls.lock().unwrap().iter().all(|call| call.model.effort == plan.reasoning_effort));
+    assert_eq!(secondary_workers.calls.lock().unwrap()[0].model.effort.as_str(), "vendor-ultra");
+    let saved = store.task_model_plan(task).await.unwrap().unwrap();
+    assert_eq!(saved.executor.reasoning_effort.as_ref(), Some(&plan.reasoning_effort));
+    assert_eq!(saved.quality_gate.reasoning_effort.as_ref(), Some(&plan.reasoning_effort));
+    assert_eq!(saved.executor.model_override, plan.executor.model_override);
 
     let calls = root.calls.lock().unwrap();
     let system = calls[1].messages.iter().map(|m|m.content.as_str()).collect::<Vec<_>>().join("\n");
@@ -765,7 +778,7 @@ async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
         .lock()
         .unwrap()
         .iter()
-        .all(|r| r.model.0 == "gpt-6-luna"));
+        .all(|r| r.model.id == "gpt-6-luna"));
     assert!(!work.path().join(".git").exists());
 }
 #[tokio::test]

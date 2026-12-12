@@ -7,6 +7,6 @@ export type ModelOption = {
  */
 limits?: ModelLimits, id: string, name: string, capabilities: string | null, cost_hint: string | null,
 /**
- * None means unreported. An explicit empty list disables overrides.
+ * Provider order is significant. Absence of a catalog does not unset effort.
  */
-reasoning_efforts: Array<string> | null, };
+reasoning_efforts: Array<string> | null, default_reasoning_effort?: string, };

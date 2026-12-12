@@ -21,9 +21,9 @@ pub async fn input_token_bound(
     http: &reqwest::Client, endpoint: &str, token: Option<&str>, scope: &str, request: &LlmRequest,
 ) -> Option<u64> {
     let (history, _) = prepare_replay(endpoint, scope, request.clone()).ok()?;
-    let mut body = json!({"model":request.model.0});
+    let mut body = json!({"model": request.model.id, "reasoning": {"effort": request.model.effort}});
     body["input"] = Value::Array(history.input);
-    for key in ["reasoning", "tools", "tool_choice", "parallel_tool_calls"] {
+    for key in ["tools", "tool_choice", "parallel_tool_calls"] {
         if let Some(param) = history.parameters.get(key) {
             body[key] = param.clone();
         }
@@ -170,14 +170,14 @@ pub(crate) fn prepare_replay(endpoint: &str, scope: &str, request: LlmRequest) -
     Ok((ReplayHistory { scope, parameters, input, sent_len }, appended_at))
 }
 pub(crate) fn parameters(request: &LlmRequest) -> Value {
-    let mut body = json!({"model":request.model.0,"store":false,"stream":true});
+    let mut body = json!({
+        "model": request.model.id, "reasoning": {"effort": request.model.effort},
+        "store": false, "stream": true
+    });
     if !request.tools.is_empty() {
         body["tools"] = Value::Array(request.tools.clone());
         body["tool_choice"] = json!("auto");
         body["parallel_tool_calls"] = json!(false);
-    }
-    if let Some(effort) = &request.reasoning_effort {
-        body["reasoning"] = json!({"effort": effort});
     }
     if let Some(cache_key) = &request.prompt_cache_key {
         body["prompt_cache_key"] = cache_key.clone().into();
@@ -242,7 +242,7 @@ mod tests {
         let http = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
         let result = complete(&http, &endpoint, None, "fixture", LlmRequest { tools: vec![], replay: None,
             model: "gpt-test".into(), system: None, messages: vec![],
-            temperature: None, max_tokens: None, context_items: vec![], prompt_cache_key: None, reasoning_effort: None,
+            temperature: None, max_tokens: None, context_items: vec![], prompt_cache_key: None,
         }, None).await;
         server.await.unwrap();
         assert!(matches!(result, Err(LlmError::Transient { kind: TransientKind::InterruptedStream, .. })), "{result:?}");

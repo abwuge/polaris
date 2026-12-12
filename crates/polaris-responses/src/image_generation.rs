@@ -31,7 +31,8 @@ pub async fn generate(
     }
     let mut outbound = http.post(format!("{}/responses", endpoint.trim_end_matches('/')))
         .json(&json!({
-            "model": request.model.0, "input": request.prompt, "store":false, "stream":true,
+            "model": request.model.id, "reasoning": {"effort": request.model.effort},
+            "input": request.prompt, "store":false, "stream":true,
             "tools":[{"type":"image_generation","size":request.size,"output_format":"png"}],
             "tool_choice":{"type":"image_generation"}
         }));
@@ -104,6 +105,7 @@ mod tests {
             socket.read_exact(&mut bytes).await.unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["model"], "gpt-test");
+            assert_eq!(body["reasoning"], json!({"effort": "high"}));
             assert_eq!(body["input"], "A concept image");
             assert_eq!(body["tool_choice"]["type"], "image_generation");
             assert_eq!(body["tools"][0]["output_format"], "png");
@@ -116,7 +118,9 @@ mod tests {
         });
         let http = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
         let image = generate(&http,&endpoint,None,ImageGenerationRequest {
-            model:"gpt-test".into(),prompt:"A concept image".into(),size:"1536x1024".into()
+            model: polaris_plugin_sdk::llm::ModelId::new("gpt-test")
+                .with_effort(polaris_plugin_sdk::llm::ReasoningEffort::new("high").unwrap()),
+            prompt:"A concept image".into(),size:"1536x1024".into()
         },None).await.unwrap();
         assert_eq!(image.data,"aW1hZ2U=");
         assert_eq!(image.usage.total(),32);

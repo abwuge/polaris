@@ -693,7 +693,7 @@ fn context_room_uses_model_input_output_actual_prefix_and_user_ceiling_independe
     assert!(!capacity.covers(&"测".repeat(18)));
     let independent=Room::for_request(&req,Some(ModelLimits{context:None,input:Some(occupied+90),output:Some(1200)}),Some(7),None);
     assert_eq!((independent.bytes,independent.chars),(90,7));
-    let sample=ObservedContext{model:req.model.0.clone(),system_hash:hash(req.system.as_deref().unwrap_or_default()),
+    let sample=ObservedContext{model:req.model.id.clone(),system_hash:hash(req.system.as_deref().unwrap_or_default()),
         base_bytes:occupied,input_tokens:111,output_tokens:27,accepted_total:None,rejected_total:None,context_rejections:0};
     let measured=Room::for_request(&req,limit,None,Some(&sample));
     let mut suffix=req.clone();suffix.system=None;
@@ -735,7 +735,7 @@ fn a_provider_output_maximum_does_not_consume_the_whole_window_for_short_replies
     let mut req=request();
     req.max_tokens=None;
     let measured=crate::llm::capacity::ObservedContext {
-        model:req.model.0.clone(), system_hash:crate::util::hash(req.system.as_deref().unwrap_or_default()),
+        model:req.model.id.clone(), system_hash:crate::util::hash(req.system.as_deref().unwrap_or_default()),
         base_bytes:crate::llm::capacity::ObservedContext::base_bytes(&req),
         input_tokens:200, output_tokens:20,..Default::default()
     };

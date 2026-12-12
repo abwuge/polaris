@@ -39,6 +39,7 @@ async fn main() -> anyhow::Result<()> {
     store.put_provider(&profile).await?;
     let mut settings: AppSettings = store.load_app_settings().await?;
     let binding = |model: &str| RoleSettings {
+        reasoning_effort: None,
         profile_id: profile.id.clone(),
         model_override: model.into(),
     };

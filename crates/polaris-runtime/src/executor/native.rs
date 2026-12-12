@@ -150,7 +150,7 @@ pub(super) fn tools(
         let assignment = object(
             json!({
                 "title":string(),"instruction":string(),"role":{"type":"string","enum":["technical","executor"]},
-                "dod":verification,"model":optional_string(),"resume_agent":optional_string(),"activity_ids":strings()
+                "dod":verification,"model":optional_string(),"reasoning_effort":optional_string(),"resume_agent":optional_string(),"activity_ids":strings()
             }),
             &["title", "instruction", "role", "dod"],
         );

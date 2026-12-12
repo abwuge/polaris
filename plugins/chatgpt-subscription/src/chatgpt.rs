@@ -443,6 +443,8 @@ impl ChatGptAuth {
             visibility: String,
             #[serde(default)]
             supported_reasoning_levels: serde_json::Value,
+            default_reasoning_level: Option<String>,
+            default_reasoning_effort: Option<String>,
         }
         let token = self.access_token(id).await?;
         let catalog: Catalog = self
@@ -469,6 +471,9 @@ impl ChatGptAuth {
                 capabilities: None,
                 cost_hint: None,
                 reasoning_efforts: polaris_responses::reasoning_efforts(&m.supported_reasoning_levels),
+                default_reasoning_effort: polaris_responses::default_reasoning_effort(
+                    m.default_reasoning_level.as_deref(), m.default_reasoning_effort.as_deref(),
+                ),
             })
             .collect())
     }

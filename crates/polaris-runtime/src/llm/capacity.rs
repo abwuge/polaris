@@ -44,7 +44,7 @@ impl Room {
     pub fn for_request(request: &LlmRequest, limits: Option<ModelLimits>, ceiling: Option<u32>, observed: Option<&ObservedContext>) -> Self {
         let mut room = Self { chars: ceiling.unwrap_or(u32::MAX), ..Self::default() };
         let Some(limits) = limits else { return room; };
-        let compatible = observed.filter(|o|o.input_tokens>0 && o.model==request.model.0);
+        let compatible = observed.filter(|o|o.input_tokens>0 && o.model==request.model.id);
         let mut visible=request.response_input();
         // The window owner already holds the unchanged developer instruction.
         if request.system.is_some() && compatible.is_some_and(|o|o.system_hash==crate::util::hash(request.system.as_deref().unwrap_or_default())) {visible.remove(0);}

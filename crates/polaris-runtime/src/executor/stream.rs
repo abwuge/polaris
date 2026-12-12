@@ -114,7 +114,7 @@ impl Executor {
         waiting: bool,
     ) -> std::result::Result<LlmResponse, LlmError> {
         let context = crate::llm::capacity::ObservedContext {
-            model: self.model.0.clone(),
+            model: self.model.id.clone(),
             system_hash: crate::util::hash(request.system.as_deref().unwrap_or_default()),
             base_bytes: crate::llm::capacity::ObservedContext::base_bytes(&request),
             ..Default::default()

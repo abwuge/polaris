@@ -39,7 +39,6 @@ pub(crate) fn message_request(
             replay: None,
             context_items: vec![],
             prompt_cache_key,
-            reasoning_effort: None,
             model: model.clone(),
             system: Some(system.to_owned()),
             messages,

@@ -6,6 +6,7 @@
 //! can be swapped to mocks, local models, or rule-based stubs.
 
 pub mod models;
+pub use polaris_core::ReasoningEffort;
 
 // An uncertain, already-sent inference must not reconnect/reissue on the
 // same token reservation. Handshake-only fallback is still safe.
@@ -110,23 +111,28 @@ pub fn context_length_error(body: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-/// Identifier for a specific model. Free-form so roles can target
-/// `claude-opus-4-7`, `claude-haiku-4-5`, `gpt-5`, `local/qwen3-32b`, etc.
+/// An executable model binding. The strength belongs to the selected model,
+/// so cloning it for a second request always carries the same choice.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ModelId(pub String);
+pub struct ModelId {
+    #[serde(rename = "model")]
+    pub id: String,
+    #[serde(rename = "reasoning_effort")]
+    pub effort: polaris_core::ReasoningEffort,
+}
 
 impl ModelId {
-    pub fn new(s: impl Into<String>) -> Self {
-        Self(s.into())
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { id: id.into(), effort: Default::default() }
     }
 
+    pub fn with_effort(self, effort: polaris_core::ReasoningEffort) -> Self {
+        Self { effort, ..self }
+    }
 }
 
 impl From<&str> for ModelId {
-    fn from(s: &str) -> Self {
-        Self(s.to_string())
-    }
+    fn from(s: &str) -> Self { Self::new(s) }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,8 +144,7 @@ pub struct LlmRequest {
     pub replay: Option<ReplayHistory>,
     pub context_items: Vec<serde_json::Value>,
     pub prompt_cache_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<polaris_core::ReasoningEffort>,
+    #[serde(flatten)]
     pub model: ModelId,
     pub system: Option<String>,
     pub messages: Vec<Message>,
@@ -248,6 +253,7 @@ impl TokenUsage {
 /// a shell command. The provider chooses the actual image model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageGenerationRequest {
+    #[serde(flatten)]
     pub model: ModelId,
     pub prompt: String,
     pub size: String,
@@ -303,5 +309,36 @@ pub trait LlmClient: Send + Sync {
     /// model/connection/cache identity. Return the complete canonical window.
     async fn compact(&self, _request: LlmRequest) -> Result<CompactResponse, LlmError> {
         Err(LlmError::Provider("当前模型连接不支持远程上下文压缩".into()))
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn inference_messages_require_a_concrete_effort_even_over_plugin_ipc() {
+        let mut text = json!({
+            "model": "vendor-max", "tools": [], "messages": [], "context_items": []
+        });
+        let mut image = json!({"model": "vendor-max", "prompt": "a pear", "size": "auto"});
+        assert!(serde_json::from_value::<LlmRequest>(text.clone()).is_err());
+        assert!(serde_json::from_value::<ImageGenerationRequest>(image.clone()).is_err());
+        for bad in [json!(null), json!(""), json!(" "), json!(" low"), json!("high\n"), json!(1)] {
+            text["reasoning_effort"] = bad.clone();
+            image["reasoning_effort"] = bad;
+            assert!(serde_json::from_value::<LlmRequest>(text.clone()).is_err());
+            assert!(serde_json::from_value::<ImageGenerationRequest>(image.clone()).is_err());
+        }
+        text["reasoning_effort"] = json!("vendor-ultra");
+        image["reasoning_effort"] = json!("vendor-ultra");
+        let request: LlmRequest = serde_json::from_value(text).unwrap();
+        let generation: ImageGenerationRequest = serde_json::from_value(image).unwrap();
+        assert_eq!(request.model, generation.model);
+        for data in [serde_json::to_value(request).unwrap(), serde_json::to_value(generation).unwrap()] {
+            assert_eq!(data["reasoning_effort"], "vendor-ultra");
+            assert_eq!(data["model"], "vendor-max");
+        }
     }
 }

@@ -1,4 +1,4 @@
-use polaris_core::ProviderProfile;
+use polaris_core::{ProviderProfile, ReasoningEffort};
 use polaris_api_models::genai_client::GenaiClient;
 use polaris_runtime::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role, TransientKind};
 use serde_json::json;
@@ -45,17 +45,33 @@ async fn fixture_for_protocol(
             }})
         ));
     }
-    if protocol == "openai_cc" && status == "200 OK" {
+    if matches!(protocol, "openai_cc" | "xai" | "deepseek") && status == "200 OK" {
         body = format!("data: {}\n\ndata: [DONE]\n\n", json!({
             "id":"test", "object":"chat.completion.chunk", "created":0, "model":"gpt-6-luna",
             "choices":[{"index":0,"delta":{"content":"Seen"},"finish_reason":"stop"}],
         }));
     }
+    if protocol == "ollama" {
+        body = [
+            json!({"message":{"thinking":"internal"},"done":false}).to_string(),
+            json!({"message":{"content":"Seen"},"done":false}).to_string(),
+            json!({"done":true,"done_reason":"stop","prompt_eval_count":9,"eval_count":3}).to_string(),
+        ].join("\n");
+        if terminal == Some("interrupted") {
+            body.truncate(body.rfind('\n').unwrap());
+        }
+    }
     if status != "200 OK" {
         body = r#"{"error":{"message":"test-secret-in-response"}}"#.into();
     }
     let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-    let path = if protocol == "openai_cc" { "/v1/chat/completions" } else { "/v1/responses" };
+    let path = match protocol {
+        "openai_cc" | "xai" | "deepseek" => "/v1/chat/completions",
+        "anthropic" => "/v1/messages",
+        "gemini" => "/v1/models/gemini-3-test-high:streamGenerateContent?alt=sse",
+        "ollama" => "/v1/api/chat",
+        _ => "/v1/responses",
+    };
     let worker = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -109,7 +125,6 @@ fn request() -> LlmRequest {
     LlmRequest { tools: vec![], replay: None,
         context_items: vec![],
         prompt_cache_key: None,
-        reasoning_effort: None,
         model: ModelId::new("gpt-6-luna"),
         system: None,
         messages: vec![Message {
@@ -131,15 +146,72 @@ async fn streaming_responses_collect_text_and_usage() {
     assert_eq!(response.usage.cached_input_tokens, Some(4));
     let body = worker.await.unwrap();
     assert_eq!(body["stream"], true);
-    assert!(body.get("reasoning").is_none());
+    assert_eq!(body["reasoning"], json!({"effort":"medium"}));
+}
+
+#[tokio::test]
+async fn chat_completions_preserve_model_suffixes_and_provider_efforts() {
+    for (protocol, effort) in [
+        ("openai_cc", "medium"), ("openai_cc", "max"), ("openai_cc", "future"),
+        ("xai", "low"), ("deepseek", "high"),
+    ] {
+        let (client, worker) = fixture_for_protocol(None, "200 OK", protocol).await;
+        let mut input = request();
+        input.model = ModelId::new("vendor-max").with_effort(ReasoningEffort::new(effort).unwrap());
+        assert_eq!(client.complete(input).await.unwrap().text, "Seen");
+        let body = worker.await.unwrap();
+        assert_eq!(body["model"], "vendor-max");
+        assert_eq!(body["reasoning_effort"], effort);
+    }
+}
+
+#[tokio::test]
+async fn native_protocols_use_selected_effort_instead_of_model_suffix() {
+    for (protocol, model, path, level) in [
+        ("anthropic", "claude-opus-4-6-high", "/output_config/effort", "medium"),
+        ("gemini", "gemini-3-test-high", "/generationConfig/thinkingConfig/thinkingLevel", "MEDIUM"),
+    ] {
+        let (client, worker) = fixture_for_protocol(None, "400 Bad Request", protocol).await;
+        let mut input = request();
+        input.model = ModelId::new(model);
+        assert!(client.complete(input).await.is_err());
+        let body = worker.await.unwrap();
+        if protocol == "anthropic" {
+            assert_eq!(body["model"], model);
+        }
+        assert_eq!(body.pointer(path).unwrap(), level);
+    }
+}
+
+#[tokio::test]
+async fn ollama_sends_think_and_collects_only_visible_output() {
+    let (client, worker) = fixture_for_protocol(None, "200 OK", "ollama").await;
+    let mut input = image_only_request();
+    input.model = ModelId::new("gpt-oss").with_effort(ReasoningEffort::new("high").unwrap());
+    let result = client.complete(input).await.unwrap();
+    assert_eq!(result.text, "Seen");
+    assert_eq!(result.usage.total(), 12);
+    let body = worker.await.unwrap();
+    assert_eq!(body["model"], "gpt-oss");
+    assert_eq!(body["think"], "high");
+    assert_eq!(body["options"]["num_predict"], 256);
+    assert!(body["messages"][0]["images"][0].is_string());
+}
+
+#[tokio::test]
+async fn ollama_stream_without_a_terminal_event_is_not_successful() {
+    let (client, worker) = fixture_for_protocol(Some("interrupted"), "200 OK", "ollama").await;
+    assert!(matches!(client.complete(request()).await, Err(LlmError::Transient {
+        kind: TransientKind::InterruptedStream, ..
+    })));
+    assert_eq!(worker.await.unwrap()["think"], "medium");
 }
 
 #[tokio::test]
 async fn responses_preserve_append_only_message_boundaries() {
     let (client, worker) = fixture(Some("completed")).await;
     let mut request = request();
-    request.model = ModelId::new("gpt-6.2-sol");
-    request.reasoning_effort = Some("persistent".into());
+    request.model = ModelId::new("gpt-6.2-sol").with_effort(ReasoningEffort::new("persistent").unwrap());
     request.prompt_cache_key = Some("executor-session".into());
     request.system = Some("Stable instructions".into());
     client.complete(request.clone()).await.unwrap();
@@ -295,6 +367,7 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let endpoint = format!("http://{address}/v1");
     let mut input = request();
+    input.model.effort = ReasoningEffort::new("high").unwrap();
     input.system = Some("trusted instructions".into());
     input.prompt_cache_key = Some("same-cache-key".into());
     // Missing original replay is an error, never a reason to synthesize one.
@@ -329,6 +402,8 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
     assert_eq!(first["input"].as_array().unwrap().as_slice(), &original[..original.len()-2]);
     assert_eq!(first["prompt_cache_key"], compact["prompt_cache_key"]);
     assert_eq!(compact["input"], json!(original));
+    assert_eq!(compact["reasoning"], json!({"effort":"high"}));
+    assert_eq!(next["reasoning"], compact["reasoning"]);
     assert!(compact.get("instructions").is_none());
     assert_eq!(compact["prompt_cache_key"], "same-cache-key");
     assert_eq!(next["prompt_cache_key"], compact["prompt_cache_key"]);
@@ -431,6 +506,7 @@ async fn websocket_appends_to_native_prefix_and_reuses_it_after_eviction() {
         ws_complete(&mut ws, "resp_first").await;
 
         let delta = ws_request(&mut ws).await;
+        assert_eq!(delta["reasoning"], first["reasoning"]);
         assert_eq!(delta["previous_response_id"], "resp_first");
         assert_eq!(
             delta["input"],
@@ -493,7 +569,6 @@ async fn websocket_appends_to_native_prefix_and_reuses_it_after_eviction() {
 
     let mut request = request();
     request.prompt_cache_key = Some("test-scope".into());
-    request.reasoning_effort = Some("medium".into());
     let response = client.complete(request.clone()).await.unwrap();
     assert_eq!(response.text, "ok");
     assert_eq!(response.usage.cached_input_tokens, Some(12));
@@ -845,7 +920,7 @@ async fn catalog_uses_configured_path_and_key_without_following_redirects() {
     api.set_api_key(&profile, "fixture-key").unwrap();
     let worker = tokio::spawn(async move {
         for (path, status, body) in [
-            ("/custom?v=1", "200 OK", r#"{"models":[{"slug":"new","supported_reasoning_levels":["future"]}]}"#),
+            ("/custom?v=1", "200 OK", r#"{"models":[{"slug":"new","supported_reasoning_levels":["future"],"default_reasoning_effort":"future"}]}"#),
             ("/custom?v=1", "302 Found", "private"),
             ("/v1/models", "403 Forbidden", "private"),
         ] {
@@ -861,7 +936,9 @@ async fn catalog_uses_configured_path_and_key_without_following_redirects() {
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     });
-    assert_eq!(api.models(&profile).await.unwrap()[0].reasoning_efforts.as_ref().unwrap(), &["future"]);
+    let models = api.models(&profile).await.unwrap();
+    assert_eq!(models[0].reasoning_efforts.as_ref().unwrap(), &["future"]);
+    assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("future"));
     assert!(api.models(&profile).await.unwrap_err().to_string().contains("重定向"));
     profile.model_catalog_url = None;
     let error = api.models(&profile).await.unwrap_err().to_string();
@@ -957,7 +1034,8 @@ async fn scoped_http_fallback_is_sticky_and_sse_eof_keeps_a_completed_tool() {
         let event = json!({"type":"response.output_item.done","item":inspect_item()});
         let body = exchange(&mut socket, "/v1/responses", "text/event-stream",
             &format!("data: {event}\n\n"), false).await;
-        for key in ["input", "tools", "tool_choice", "parallel_tool_calls"] {
+        assert_eq!(body["reasoning"], json!({"effort":"medium"}));
+        for key in ["input", "reasoning", "tools", "tool_choice", "parallel_tool_calls"] {
             assert_eq!(body[key], count[key]);
         }
         let (mut socket, _) = listener.accept().await.unwrap();

@@ -426,11 +426,10 @@ impl MemoryService {
             }
         };
         let (client, model) = model;
-        let (limits, _) = self.maintenance_limits(None, settings, &model.0).await?;
+        let (limits, _) = self.maintenance_limits(None, settings, &model.id).await?;
         let mut request = LlmRequest { tools: vec![], replay: None,
             context_items: vec![],
             prompt_cache_key: None,
-            reasoning_effort: None,
             model,
             system: Some(format!("{}\n{PROMPT}", super::reflection::ADMISSION)),
             messages: vec![Message {

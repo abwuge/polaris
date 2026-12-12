@@ -160,9 +160,10 @@ fn parse(protocol: &str, data: &serde_json::Value) -> Result<Vec<ModelOption>> {
                 .into(),
             capabilities: None,
             cost_hint: None,
-            reasoning_efforts: (protocol == "openai")
-                .then(|| polaris_responses::reasoning_efforts(&item["supported_reasoning_levels"]))
-                .flatten(),
+            reasoning_efforts: polaris_responses::reasoning_efforts(&item["supported_reasoning_levels"]),
+            default_reasoning_effort: polaris_responses::default_reasoning_effort(
+                item["default_reasoning_level"].as_str(), item["default_reasoning_effort"].as_str(),
+            ),
         });
     }
     ensure!(recognized, "模型目录缺少模型标识");
@@ -197,7 +198,7 @@ mod tests {
             "openai",
             &json!({"models":[
                 {"slug":"new","display_name":"New","context_window":64000,"visibility":"list",
-                 "supported_reasoning_levels":[{"effort":"future"},"low"]},
+                 "supported_reasoning_levels":[{"effort":"future"},"low"], "default_reasoning_level":"future"},
                 {"slug":"hidden","visibility":"hide"},{"slug":"disabled","supported_in_api":false},
                 {"slug":"new"}
             ]}),
@@ -205,6 +206,7 @@ mod tests {
         .unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "New");
+        assert_eq!(items[0].default_reasoning_effort.as_deref(), Some("future"));
         assert_eq!(items[0].limits.unwrap().context, Some(64000));
         assert_eq!(
             items[0].reasoning_efforts.as_ref().unwrap(),

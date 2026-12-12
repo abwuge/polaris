@@ -324,6 +324,7 @@ mod settings_tests {
             .await
             .unwrap();
         let binding = RoleSettings {
+            reasoning_effort: None,
             profile_id: id.clone(),
             model_override: "specific".into(),
         };
