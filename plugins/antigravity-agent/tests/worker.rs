@@ -226,13 +226,57 @@ async fn steering_suppresses_early_end_turn_and_disconnect_cancels_work() {
 }
 
 #[tokio::test]
-async fn an_unconfirmed_effort_or_a_cli_warning_cannot_succeed() {
+async fn set_only_changed_options_and_abort_if_the_selection_drifts() {
     let mut worker = Worker::connect().await;
-    let session = worker.start("refuse-effort", "not sent").await;
-    let failure = worker.until(&session, "failed").await;
-    assert!(failure[0]["failed"].as_str().unwrap().contains("思考强度"));
-    assert!(!worker.home.path().join("prompts").exists());
-    worker.close(session).await;
+    // The fixture rejects every redundant model or thought-level setter.
+    for role in ["already-bound", "switch-model", "change-effort"] {
+        let session = worker.start(role, "ready").await;
+        let events = worker.until(&session, "finished").await;
+        assert_eq!(events[0]["text"], "received-ready");
+        worker.close(session).await;
+    }
+    for (goal, reason) in [
+        ("drift", "思考强度与选择不符"),
+        ("reject-input", "本轮输入"),
+    ] {
+        let session = worker.start("", goal).await;
+        let events = worker.until(&session, "failed").await;
+        assert_eq!(events.len(), 1);
+        let failure = events[0]["failed"].as_str().unwrap();
+        assert!(failure.contains(reason), "{failure}");
+        assert!(!failure.contains("private-diagnostic"));
+        worker.close(session).await;
+    }
+    assert_eq!(
+        fs::read_to_string(worker.home.path().join("prompts")).unwrap(),
+        "ready\nready\nready\ndrift\nreject-input\n"
+    );
+}
+
+#[tokio::test]
+async fn an_unverified_selection_never_sends_the_prompt() {
+    let mut worker = Worker::connect().await;
+    for (role, reason) in [
+        ("missing-model", "未提供所选模型"),
+        ("missing-effort", "未提供所选思考强度"),
+        ("refuse-model", "未确认所选模型"),
+        ("refuse-effort", "未确认所选思考强度"),
+        ("reject-config", "拒绝了配置请求"),
+        ("wrong-mode", "默认权限模式"),
+    ] {
+        let session = worker.start(role, "not sent").await;
+        let events = worker.until(&session, "failed").await;
+        let failure = events[0]["failed"].as_str().unwrap();
+        assert!(failure.contains(reason), "{role}: {failure}");
+        assert!(!failure.contains("private-diagnostic"));
+        assert!(!worker.home.path().join("prompts").exists());
+        worker.close(session).await;
+    }
+}
+
+#[tokio::test]
+async fn a_cli_warning_cannot_succeed() {
+    let mut worker = Worker::connect().await;
     let session = worker.start("", "warning").await;
     let events = worker.until(&session, "failed").await;
     assert_eq!(events.len(), 1);

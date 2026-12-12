@@ -41,9 +41,9 @@ role = Path('.agents/agents/polaris-agent.md').read_text()
 assert 'tools:\n  - manage_task\nmainAgent: true' in role
 
 sid = str(uuid.uuid4())
-model = 'active'
-effort = 'auto'
 levels = {'active': ['normal', 'deep'], 'other': ['light'], 'fixed': []}
+model = 'other' if 'switch-model' in role or 'refuse-model' in role else 'active'
+effort = 'deep' if 'already-bound' in role else levels[model][0]
 pending = None
 
 
@@ -66,10 +66,12 @@ def option(key, current, values):
 
 
 def config():
-    options = [option('model', model, ['fixed', 'other', 'active']),
-               option('mode', 'default', ['default'])]
+    models = ['fixed', 'other', 'active'] if 'missing-model' not in role else ['other']
+    options = [option('model', model, models),
+               option('mode', 'auto' if 'wrong-mode' in role else 'default', ['default'])]
     if levels[model]:
-        options.append(option('thought_level', effort, levels[model]))
+        values = ['normal'] if 'missing-effort' in role else levels[model]
+        options.append(option('thought_level', effort, values))
     return {'configOptions': options}
 
 
@@ -119,20 +121,31 @@ for line in sys.stdin:
             mcp('tools/list', authorized=False)
             mcp('initialize', {'protocolVersion': '2025-03-26'})
             tools = mcp('tools/list')['result']['tools']
+            tools = [t for t in tools if t['name'] != 'read_tool_result']
             assert len(tools) == 1 and tools[0]['inputSchema']['required'] == ['file', 'intent']
             tool = tools[0]['name']
             assert 'role-' + tool in role and '"required":["file","intent"]' in role
         result = dict(config(), sessionId=sid)
     elif method == 'session/set_config_option':
         assert params['sessionId'] == sid
+        if 'reject-config' in role:
+            send(id=frame['id'], error={'code': -32602, 'message': 'private-diagnostic'})
+            continue
         if params['configId'] == 'model':
-            model = params['value']
+            assert params['value'] != model
+            if 'refuse-model' not in role:
+                model = params['value']
             effort = levels[model][0] if levels[model] else None
         else:
             assert params['configId'] == 'thought_level' and params['value'] in levels[model]
+            assert effort != params['value']
             if 'refuse-effort' not in role:
                 effort = params['value']
-        result = config()
+        send(id=frame['id'], result=config())
+        send(method='session/update', params={'sessionId': sid, 'update': {
+            'sessionUpdate': 'config_option_update', **config()
+        }})
+        continue
     elif method == 'session/prompt':
         assert params['sessionId'] == sid
         assert model == 'active' and effort == 'deep'
@@ -140,6 +153,15 @@ for line in sys.stdin:
         goal = prompt[0]['text']
         with (home / 'prompts').open('a') as out:
             out.write(goal + '\n')
+        if goal == 'reject-input':
+            send(id=frame['id'], error={'code': -32602, 'message': 'private-diagnostic'})
+            continue
+        if goal == 'drift':
+            effort = 'normal'
+            send(method='session/update', params={'sessionId': sid, 'update': {
+                'sessionUpdate': 'config_option_update', **config()
+            }})
+            continue
         if goal == 'hold':
             pending = frame['id']
             update('agent_message_chunk', 'ready')

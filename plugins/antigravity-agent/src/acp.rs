@@ -23,7 +23,7 @@ use crate::{cli, mcp::Server};
 const OPEN_TIMEOUT: Duration = Duration::from_secs(45);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const LOST: &str = "Antigravity 会话中断，请检查 agy 登录和网络连接";
-const MODEL: &str = "Antigravity 未确认所选模型和思考强度，请刷新模型列表";
+const MODE: &str = "Antigravity 会话未保持默认权限模式，已停止任务";
 const PROTOCOL: &str = "当前 agy 未提供所需的 ACP 功能，请更新 Antigravity CLI";
 pub type Message = (String, Vec<ImageAttachment>);
 
@@ -49,7 +49,7 @@ pub async fn run(
     let opening = timeout(OPEN_TIMEOUT, async {
         cli::verify(email).await?;
         let (mut client, options) = Client::open(&assignment.instructions, Some(server)).await?;
-        client.bind(&options, &assignment.model).await?;
+        client.bind(options, &assignment.model).await?;
         cli::verify(email).await?;
         server.bind(&client.session)?;
         Ok::<_, anyhow::Error>(client)
@@ -141,8 +141,12 @@ impl Client {
         let mut catalog = Vec::new();
         for model in selection["options"].as_array().context(PROTOCOL)? {
             let id = model["value"].as_str().context(PROTOCOL)?;
-            let options = self.set("model", id).await?;
-            if let Some(entry) = model_option(model, &options) {
+            let entry = if selection["currentValue"] == id {
+                model_option(model, initial)
+            } else {
+                model_option(model, &self.set("model", id).await?)
+            };
+            if let Some(entry) = entry {
                 catalog.push(entry);
             }
         }
@@ -154,13 +158,27 @@ impl Client {
         Ok(catalog)
     }
 
-    async fn bind(&mut self, initial: &Value, model: &ModelId) -> Result<()> {
-        ensure!(available(initial, "model", &model.id), MODEL);
-        let options = self.set("model", &model.id).await?;
+    async fn bind(&mut self, mut options: Value, model: &ModelId) -> Result<()> {
+        // session/new and each setter return the full selection. Even setting
+        // the current value in agy queues another asynchronous config snapshot.
+        // Avoid that race without ignoring any changes during the assignment.
+        ensure!(
+            available(&options, "model", &model.id),
+            "当前 Antigravity 账号未提供所选模型，请刷新模型列表"
+        );
+        if !selected(&options, "model", &model.id) {
+            options = self.set("model", &model.id).await?;
+        }
+        ensure!(selected(&options, "mode", "default"), MODE);
         let effort = model.effort.as_str();
-        ensure!(available(&options, "thought_level", effort), MODEL);
-        let applied = self.set("thought_level", effort).await?;
-        check_binding(&applied, model)
+        ensure!(
+            available(&options, "thought_level", effort),
+            "当前 Antigravity 模型未提供所选思考强度，请刷新模型列表"
+        );
+        if !selected(&options, "thought_level", effort) {
+            options = self.set("thought_level", effort).await?;
+        }
+        check_binding(&options, model)
     }
 
     async fn set(&mut self, key: &str, value: &str) -> Result<Value> {
@@ -172,10 +190,12 @@ impl Client {
                 }),
             )
             .await?;
-        ensure!(
-            option(&result, key).is_some_and(|item| item["currentValue"] == value),
-            MODEL
-        );
+        if !selected(&result, key, value) {
+            match key {
+                "model" => bail!("Antigravity 未确认所选模型，请刷新模型列表"),
+                _ => bail!("Antigravity 未确认所选思考强度，请刷新模型列表"),
+            }
+        }
         Ok(result)
     }
 
@@ -207,7 +227,7 @@ impl Client {
             if frame.get("method").is_some() {
                 self.answer(&frame, None).await?;
             } else if frame["id"] == id {
-                check_error(&frame)?;
+                check_error(&frame, method)?;
                 return Ok(frame["result"].take());
             }
         }
@@ -308,7 +328,7 @@ impl Client {
             } else if frame.get("method").is_some() {
                 self.answer(&frame, Some(server)).await?;
             } else if frame["id"].as_u64().is_some_and(|id| prompts.remove(&id)) {
-                check_error(&frame)?;
+                check_error(&frame, "session/prompt")?;
                 let response = &frame["result"];
                 if let Some(delta) = token_usage(&response["usage"]) {
                     usage.get_or_insert_default().add(delta);
@@ -390,17 +410,20 @@ fn available(config: &Value, key: &str, value: &str) -> bool {
         .is_some_and(|values| values.iter().any(|entry| entry["value"] == value))
 }
 
+fn selected(config: &Value, key: &str, value: &str) -> bool {
+    option(config, key).is_some_and(|item| item["currentValue"] == value)
+}
+
 fn check_binding(config: &Value, model: &ModelId) -> Result<()> {
-    for (key, expected) in [
-        ("model", model.id.as_str()),
-        ("thought_level", model.effort.as_str()),
-        ("mode", "default"),
-    ] {
-        ensure!(
-            option(config, key).is_some_and(|item| item["currentValue"] == expected),
-            MODEL
-        );
-    }
+    ensure!(
+        selected(config, "model", &model.id),
+        "Antigravity 会话的模型与选择不符，已停止任务"
+    );
+    ensure!(
+        selected(config, "thought_level", model.effort.as_str()),
+        "Antigravity 会话的思考强度与选择不符，已停止任务"
+    );
+    ensure!(selected(config, "mode", "default"), MODE);
     Ok(())
 }
 
@@ -442,11 +465,16 @@ fn permission(params: &Value, allow: bool) -> Value {
     }
 }
 
-fn check_error(frame: &Value) -> Result<()> {
+fn check_error(frame: &Value, method: &str) -> Result<()> {
     if let Some(error) = frame.get("error") {
         match error["code"].as_i64() {
             Some(-32000) => bail!("Antigravity 需要 Google 登录，请重新连接"),
-            Some(-32602) => bail!(MODEL),
+            Some(-32601) => bail!(PROTOCOL),
+            Some(-32602) => match method {
+                "session/set_config_option" => bail!("Antigravity 拒绝了配置请求，请刷新模型列表"),
+                "session/prompt" => bail!("Antigravity 未接受本轮输入，请检查文字和附件"),
+                _ => bail!("Antigravity 未接受会话参数，请检查 agy 版本"),
+            },
             _ => bail!(
                 "Antigravity 请求失败（ACP {}），请检查登录、额度和网络",
                 error["code"].as_i64().unwrap_or_default()
