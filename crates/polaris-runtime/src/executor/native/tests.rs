@@ -1,0 +1,199 @@
+use super::*;
+use crate::{chat::ChatReply, executor::ExecutorStep};
+
+fn call(name: &str, args: Value) -> FunctionCall {
+    FunctionCall {
+        call_id: "call_1".into(),
+        name: name.into(),
+        arguments: args.to_string(),
+    }
+}
+
+#[test]
+fn advertised_calls_match_executor_operations() {
+    let all = tools(true, true, true, true, true);
+    let id = uuid::Uuid::new_v4();
+    let samples = [
+        ("inspect", json!({"path":"."})),
+        ("read", json!({"file":"README"})),
+        ("replace", json!({"file":"README","old":"a","new":"b"})),
+        ("edit", json!({"file":"README","contents":"new"})),
+        ("run", json!({"command":"cargo test"})),
+        (
+            "report",
+            json!({"current_action":"testing","completed":[],"self_assessment":"OK"}),
+        ),
+        ("blocked", json!({"reason":"Need access"})),
+        ("done", json!({"summary":"Complete"})),
+        ("deliver", json!({"summary":"Here","files":["image.png"]})),
+        (
+            "generate_image",
+            json!({"prompt":"sky","filename":"image.png","size":"auto"}),
+        ),
+        ("list_models", json!({})),
+        (
+            "delegate",
+            json!({"tasks":[{
+                "title":"Tests","instruction":"Add coverage","role":"technical","model":"chosen-model",
+                "resume_agent":id,"activity_ids":[id],"dod":{"criteria":["new test"],"checks":["cargo test"]}
+            }]}),
+        ),
+        ("recall", json!({"need":{"lookup":"search","query":"test"}})),
+        ("conversation_search", json!({})),
+        (
+            "conversation_read",
+            json!({"task_id":id,"cursor":{"seq":2,"offset":1,"through_seq":10},"view":"observation"}),
+        ),
+        (
+            "conversation_locate_messages",
+            json!({"task_id":id,"query":"topic"}),
+        ),
+        ("conversation_find_activity", json!({"query":"README"})),
+        (
+            "conversation_ancestor_sources",
+            json!({"after":{"node":"agent","source":1}}),
+        ),
+        (
+            "conversation_trace_publication",
+            json!({"task_id":id,"report_id":id}),
+        ),
+        (
+            "conversation_send",
+            json!({"task_id":id,"recipient":id,"content":"Ready"}),
+        ),
+        (
+            "conversation_record_todo",
+            json!({"id":id,"title":"Later","description":"Details"}),
+        ),
+        ("conversation_get_todo", json!({"id":id})),
+        (
+            "conversation_update_todo",
+            json!({"id":id,"title":"Later","description":"Details","closed":true}),
+        ),
+        (
+            "conversation_start_task",
+            json!({"request_id":id,"goal":"Tests","workspace":"/tmp"}),
+        ),
+        ("conversation_owned_tasks", json!({})),
+        ("conversation_await_task", json!({"task_id":id})),
+        ("conversation_stop_task", json!({"task_id":id})),
+        (
+            "handoff",
+            json!({"reply":"Assigned","handoffs":[{"recipients":[id],"content":"Test"}]}),
+        ),
+    ];
+
+    assert_eq!(all.len(), samples.len());
+    for (name, mut args) in samples {
+        if !matches!(name, "report" | "done" | "blocked" | "deliver" | "handoff") {
+            args["intent"] = "verify".into();
+        }
+        let value = decision(&call(name, args), &all).unwrap();
+        if name == "handoff" {
+            assert!(value.get("step").is_none());
+            serde_json::from_value::<ChatReply>(value).unwrap();
+            continue;
+        }
+        if let Some(action) = name.strip_prefix("conversation_") {
+            assert_eq!(value["action"], action);
+            assert_eq!(value["step"], "conversation");
+        } else {
+            assert_eq!(value["step"], name);
+        }
+        serde_json::from_value::<ExecutorStep>(value).unwrap();
+    }
+}
+
+#[test]
+fn native_tools_are_scoped_to_available_capabilities() {
+    let limited = tools(false, false, false, false, false);
+    let names: Vec<_> = limited
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["read", "inspect", "edit", "replace", "run", "report", "done", "blocked"]
+    );
+    for t in limited {
+        let fields = &t["parameters"]["properties"];
+        for property in ["memory_reflection", "project_rules", "task_title"] {
+            assert!(fields.get(property).is_none());
+        }
+    }
+
+    let child = tools(false, true, false, true, false);
+    assert!(child.iter().any(|t| t["name"] == "conversation_read"));
+    assert!(child.iter().any(|t| t["name"] == "recall"));
+    assert!(!child.iter().any(|t| t["name"] == "conversation_start_task"));
+    let active = tools(true, true, true, true, false);
+    let handoff = call("handoff", json!({"reply":"ready","handoffs":[]}));
+    assert!(decision(&handoff, &active).is_err());
+}
+
+#[test]
+fn metadata_accompanies_the_operation_without_changing_its_arguments() {
+    let available = tools(true, true, true, true, false);
+    let mut expected = json!({
+        "need":{"lookup":"read","memory_id":"hit","version":2},
+        "intent":"verify","phase":"Read","review_criteria":["Verified"],
+        "task_title":"Review",
+        "project_rules":[{"message_id":"msg","quote":"Always","rule":"Always"}],
+        "memory_reflection":{"checkpoint":"token","changes":[]}
+    });
+    let value = decision(&call("recall", expected.clone()), &available).unwrap();
+    expected["step"] = "recall".into();
+    assert_eq!(value, expected);
+    serde_json::from_value::<ExecutorStep>(value).unwrap();
+}
+
+#[test]
+fn reject_spoofed_or_invalid_calls_before_dispatch() {
+    let available = tools(true, true, true, true, true);
+    for (name, args) in [
+        ("unknown", json!({})),
+        ("read", json!({"file":"a","intent":"read","step":"run"})),
+        (
+            "conversation_search",
+            json!({"intent":"find","action":"stop_task"}),
+        ),
+        ("done", json!({"summary":"done","steps":[]})),
+        ("run", json!({"command":"false"})),
+        (
+            "run",
+            json!({"command":"false","intent":"test","required":"false"}),
+        ),
+        (
+            "recall",
+            json!({"intent":"read","need":{"lookup":"read","query":"q"}}),
+        ),
+        (
+            "handoff",
+            json!({"reply":"hello","handoffs":[{"content":"check","recipients":[],"action":"stop"}]}),
+        ),
+        ("conversation_owned_tasks", json!([])),
+    ] {
+        assert!(decision(&call(name, args), &available).is_err(), "{name}");
+    }
+    let mut malformed = call("done", json!({"summary":"done"}));
+    malformed.call_id.clear();
+    assert!(decision(&malformed, &available).is_err());
+    malformed.call_id = "call_2".into();
+    malformed.arguments.push('}');
+    assert!(decision(&malformed, &available).is_err());
+}
+
+#[test]
+fn role_instructions_use_functions_and_ordinary_assistant_replies() {
+    let controller = instructions(true, true);
+    assert!(controller.contains("plain assistant message"));
+    assert!(controller.contains("conversation_send"));
+    assert!(controller.contains("integration_checks"));
+    let worker = instructions(false, false);
+    assert!(!worker.contains("conversation_send"));
+    assert!(!worker.contains("delegate"));
+    for prompt in [controller, worker] {
+        assert!(prompt.contains("Use the available functions directly"));
+        assert!(!prompt.contains("\"step\""));
+    }
+}

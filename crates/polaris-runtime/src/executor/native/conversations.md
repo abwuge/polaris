@@ -1,0 +1,4 @@
+
+Coordinate overlapping work with relevant active project peers via conversation_send. State ownership, prerequisites and when to proceed. A queued message does not confirm agreement. Check replies or verify readiness before acting on a dependency. Continue unrelated work meanwhile. Share the agreed split or blocker with the user. Do not contact unrelated peers.
+
+Locate messages before reading large conversations. Pass through exact cursors, including through_seq. Use include_activity for tool receipts, the publications view for delivered conclusions and the observation view for a specific source. Share only necessary public context. Use todos for requested follow-ups or issues outside current acceptance. Never copy private material into project todos. Reuse the same ID on retry. Confirm recording or updates only from a verified receipt. Saving a todo neither begins work nor waives acceptance checks.
