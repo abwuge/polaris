@@ -6,9 +6,13 @@ use polaris_plugin_sdk::agent::{
 };
 use std::time::Duration;
 
+mod privacy;
+pub use privacy::Privacy;
+
 pub(super) struct Binding {
     pub worker: Arc<Worker>,
     pub profile: ProviderProfile,
+    pub privacy: Privacy,
 }
 
 #[async_trait]
@@ -28,10 +32,14 @@ impl LlmClient for Binding {
 
 #[async_trait]
 impl AgentClient for Binding {
-    async fn start(&self, assignment: AgentAssignment) -> Result<Box<dyn AgentSession>> {
+    async fn start(&self, mut assignment: AgentAssignment) -> Result<Box<dyn AgentSession>> {
+        let secrets = self.privacy.load().await?;
+        secrets.clean(&mut assignment.instructions);
+        secrets.clean(&mut assignment.goal);
         let session = Box::new(Session {
             id: Uuid::new_v4(),
             worker: self.worker.clone(),
+            privacy: self.privacy.clone(),
         });
         self.worker
             .call::<()>("agent_start", (session.id, &self.profile, assignment))
@@ -43,11 +51,17 @@ impl AgentClient for Binding {
 struct Session {
     id: Uuid,
     worker: Arc<Worker>,
+    privacy: Privacy,
 }
 
 #[async_trait]
 impl AgentSession for Session {
-    async fn input(&self, input: AgentInput) -> Result<()> {
+    async fn input(&self, mut input: AgentInput) -> Result<()> {
+        let text = match &mut input {
+            AgentInput::ToolResult { content, .. } => content,
+            AgentInput::Message { text, .. } => text,
+        };
+        self.privacy.load().await?.clean(text);
         self.worker.call("agent_input", (self.id, input)).await
     }
 

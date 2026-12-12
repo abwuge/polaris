@@ -25,13 +25,13 @@ impl Store {
     }
 }
 
-pub(crate) fn redact_with_secrets(input: &str, secrets: Option<&[String]>) -> String {
+pub fn redact_with_secrets(input: &str, secrets: Option<&[String]>) -> String {
     let Some(secrets) = secrets else {
         return "[REDACTED: credential store unreadable]".into();
     };
     let mut out = scrub(input);
     for secret in secrets {
-        if !secret.is_empty() {
+        if !secret.is_empty() && out.contains(secret) {
             out = out.replace(secret, "[REDACTED]");
         }
     }

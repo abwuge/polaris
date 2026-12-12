@@ -13,28 +13,30 @@ use polaris_plugin_sdk::{
 use uuid::Uuid;
 
 mod agent;
+pub use agent::Privacy as AgentPrivacy;
 
 pub struct AccountPlugin {
     pub worker: Arc<Worker>,
     pub protocols: [String; 1],
     pub cost_description: String,
-    pub agent: bool,
+    pub agent: Option<AgentPrivacy>,
 }
 
 #[async_trait]
 impl ModelProvider for AccountPlugin {
     fn cost_description(&self, _profile: &ProviderProfile) -> String { self.cost_description.clone() }
     fn available(&self) -> bool { self.worker.is_alive() }
-    fn agent_only(&self) -> bool { self.agent }
+    fn agent_only(&self) -> bool { self.agent.is_some() }
     fn protocols(&self) -> Vec<&str> {
         vec![&self.protocols[0]]
     }
 
     async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {
-        if self.agent {
+        if let Some(privacy) = &self.agent {
             return Ok(Arc::new(agent::Binding {
                 worker: self.worker.clone(),
                 profile: profile.clone(),
+                privacy: privacy.clone(),
             }));
         }
         let binding: polaris_plugin_sdk::llm::models::ModelBinding = self.worker.call("model_binding", profile).await?;

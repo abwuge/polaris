@@ -380,7 +380,8 @@ impl Plugins {
                     worker: worker.clone(),
                     protocols: [account.protocol.clone()],
                     cost_description: account.cost_description.clone(),
-                    agent: entry.manifest.kind == PluginKind::Agent,
+                    agent: (entry.manifest.kind == PluginKind::Agent)
+                        .then(|| crate::model_plugin::AgentPrivacy::new(&self.home, &self.token)),
                 }));
             }
             if let Some(space) = &entry.manifest.embedding_space {

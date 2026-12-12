@@ -17,7 +17,10 @@ async fn setup(dir: &Path) -> AppState {
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
     let plugin = Arc::new(AccountPlugin {
         worker: Worker::start(&worker, dir, dir).unwrap(),
-        agent: true,
+        agent: Some(crate::model_plugin::AgentPrivacy::new(
+            dir,
+            "device-sentinel",
+        )),
         protocols: ["local".into()],
         cost_description: String::new(),
     });
@@ -136,7 +139,17 @@ async fn task_pin_overrides_role_settings_and_survives_followup_without_global_c
 async fn worker_routes_a_real_tool_returns_the_receipt_and_closes_the_assignment() {
     let dir = tempfile::tempdir().unwrap();
     let state = setup(dir.path()).await;
-    fs::write(dir.path().join("sample"), "evidence-234").unwrap();
+    polaris_plugin_sdk::credentials::write_credential(
+        &dir.path().join("credentials"),
+        "local",
+        "credential-sentinel",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("sample"),
+        "evidence-234 device-sentinel credential-sentinel",
+    )
+    .unwrap();
     let id = submit(&state, dir.path(), "extra").await.unwrap();
     let calls = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
