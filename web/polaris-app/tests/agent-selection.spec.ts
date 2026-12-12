@@ -215,6 +215,9 @@ test('same model ID keeps separate API and agent choices across switch, reload a
   await openModels(page);
   await page.getByRole('button', { name: '移除 Team profile' }).click();
   await expect(page.getByRole('button', { name: '移除 Team profile' })).toHaveCount(0);
+  await page.getByText('高级模型与角色覆盖').click();
+  await expect(page.getByRole('combobox', { name: '执行者模型配置' }).locator('option:checked')).toHaveText('由主模型选择');
+  await expect(page.getByRole('combobox', { name: '记忆反思模型配置' }).locator('option:checked')).toHaveText('跟随主模型');
   await page.getByRole('button', { name: '返回', exact: true }).click();
   await expect(trigger).toContainText('API Suite');
   await expect(trigger).toContainText('低');

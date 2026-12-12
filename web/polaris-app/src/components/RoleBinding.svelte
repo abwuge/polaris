@@ -33,7 +33,7 @@
     candidate.id === (binding.model_override || provider?.profile.default_model)));
   const levels = $derived(model?.reasoning_efforts ?? []);
   const manual = $derived(Boolean(binding.profile_id || binding.model_override));
-  const automatic = $derived(session.primaryIsAgent ? "跟随主模型" : "由主模型选择");
+  const automatic = $derived(icon === "reflection" || session.primaryIsAgent ? "跟随主模型" : "由主模型选择");
 
   function changeModel(id: string): void {
     binding.model_override = id;
