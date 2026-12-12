@@ -505,6 +505,7 @@
             {:else}
               <MemorySettings
                 bind:config={draft.memory}
+                agentConflict={session.reflectionBudgetConflict(draft.memory)}
                 providers={session.providers}
                 embeddingPlugins={session.plugins
                   .filter((plugin) => plugin.enabled && plugin.manifest.kind === "embedding")

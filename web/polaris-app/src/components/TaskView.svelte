@@ -211,6 +211,16 @@
             重新加载
           </button>
         </section>
+      {:else if draft.useMemory && session.reflectionBudgetConflict(session.settings.memory)}
+        <section class="setup-callout warn">
+          <div class="setup-callout-icon"><AlertTriangle size={18} /></div>
+          <div class="setup-callout-body">
+            <strong>当前反思模型不支持 token 限额，仍可召回已有记忆。</strong>
+          </div>
+          <button class="primary sm" onclick={() => session.openSettings("memory")}>
+            调整反思限额 <ArrowUpRight size={14} />
+          </button>
+        </section>
       {/if}
 
       <form

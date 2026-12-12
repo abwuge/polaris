@@ -12,11 +12,16 @@ const api: ProviderListItem = {
   account: null, has_key: true, ready: true,
 };
 
-async function setup(page: Page, { finite = false, discoveryFails = false } = {}) {
+async function setup(page: Page, { finite = false, discoveryFails = false, memory }: {
+  finite?: boolean;
+  discoveryFails?: boolean;
+  memory?: Partial<AppSettings["memory"]>;
+} = {}) {
   const initial = respond({ type: 'get_settings' }, 0);
   if (initial.type !== 'settings') throw new Error('Settings fixture missing');
   let settings = structuredClone(initial.settings);
   if (finite) settings.task_budget.max_tokens = 800;
+  if (memory) Object.assign(settings.memory, memory);
   let profiles = [provider(true), structuredClone(api)];
   const submitted: Extract<Command, { type: 'start_task' }>[] = [];
   const saved: AppSettings[] = [];
@@ -113,6 +118,71 @@ test('a failed catalog cannot submit a guessed effort or stale agent default', a
   await expect.poll(() => submitted.length).toBe(1);
   expect(submitted[0].reasoning).toEqual({ provider_id: providerId, model: 'suite', effort: 'fast' });
 });
+
+test('reflection limits respect all-role pinning, memory opt-out and a manual API role', async ({ page }) => {
+  const { saved, submitted } = await setup(page, { memory: {
+    reflection_max_tokens: 300, reflection_daily_tokens: 2000,
+    reflection: { profile_id: 'api', model_override: '' },
+  } });
+  const adjust = page.getByRole('button', { name: '调整反思限额' });
+  const goal = page.getByRole('textbox', { name: '任务目标' });
+  const start = page.getByRole('button', { name: '开始任务' });
+  const memory = page.getByRole('button', { name: '停用本次任务的长期记忆' });
+  await goal.fill('keep existing memories');
+  await expect(start).toBeEnabled();
+  await expect(adjust).toHaveCount(0);
+  await page.getByRole('button', { name: /切换主模型/ }).click();
+  await page.getByRole('switch', { name: '所有角色使用此模型和强度' }).check();
+  await page.keyboard.press('Escape');
+  await expect(adjust).toBeVisible();
+  await expect(start).toBeEnabled();
+  await memory.click();
+  await expect(adjust).toHaveCount(0);
+  await memory.click();
+  await adjust.click();
+  const single = page.getByRole('spinbutton', { name: '单次输出 token 上限' });
+  const daily = page.getByRole('spinbutton', { name: /每日反思 token/ });
+  await expect(single).toHaveValue('300');
+  await expect(daily).toHaveValue('2000');
+  await daily.clear();
+  const explain = page.getByText('清空单次和每日限额后，代理模型才能执行记忆反思。');
+  await expect(explain).toBeVisible();
+  await single.clear();
+  await expect(explain).toHaveCount(0);
+  await expect(single).toBeVisible();
+  await page.getByRole('button', { name: '保存设置' }).click();
+  await expect.poll(() => saved.length).toBe(1);
+  expect(saved[0].memory).toMatchObject({
+    reflection: { profile_id: 'api' }, reflection_max_tokens: null, reflection_daily_tokens: null,
+  });
+  await page.getByRole('button', { name: '返回', exact: true }).click();
+  await expect(adjust).toHaveCount(0);
+  await start.click();
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0]).toMatchObject({ use_memory: true, reasoning: { all_roles: true } });
+});
+
+test('automatic reflection follows the agent until a task switches to API', async ({ page }) => {
+  const { submitted } = await setup(page, { memory: { reflection_max_tokens: 300 } });
+  const adjust = page.getByRole('button', { name: '调整反思限额' });
+  await expect(adjust).toBeVisible();
+  await page.getByRole('button', { name: /切换主模型/ }).click();
+  await page.getByRole('button', { name: 'API Suite', exact: true }).click();
+  await expect(adjust).toHaveCount(0);
+  await page.getByRole('textbox', { name: '任务目标' }).fill('switch to API');
+  await page.getByRole('button', { name: '开始任务' }).click();
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0].reasoning?.provider_id).toBe('api');
+});
+
+for (const pause of [{ maintenance_paused: true }, { reflection_daily_tokens: 0 }]) {
+  test(`deliberately paused reflection stays quiet (${Object.keys(pause)[0]})`, async ({ page }) => {
+    await setup(page, { memory: { reflection_max_tokens: 300, ...pause } });
+    await page.getByRole('textbox', { name: '任务目标' }).fill('no reflection planned');
+    await expect(page.getByRole('button', { name: '开始任务' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: '调整反思限额' })).toHaveCount(0);
+  });
+}
 
 test('same model ID keeps separate API and agent choices across switch, reload and removal', async ({ page }) => {
   const { submitted } = await setup(page, { finite: true });

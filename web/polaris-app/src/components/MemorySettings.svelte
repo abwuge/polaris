@@ -16,13 +16,20 @@
 
   let {
     config = $bindable(),
+    agentConflict,
     providers,
     embeddingPlugins,
   }: {
     config: MemorySettings;
+    agentConflict: boolean;
     providers: ProviderListItem[];
     embeddingPlugins: PluginManifest[];
   } = $props();
+
+  let limitsOpen = $state(false);
+  $effect(() => {
+    if (agentConflict) limitsOpen = true;
+  });
 </script>
 
 <section class="surface-card settings-card">
@@ -132,7 +139,7 @@
   {/if}
 </section>
 
-<details class="disclosure">
+<details class="disclosure" bind:open={limitsOpen}>
   <summary>
     <span class="row-gap">
       <SlidersHorizontal size={14} />
@@ -169,9 +176,11 @@
       </div>
     </div>
 
-    {#if config.reflection_daily_tokens !== null && config.reflection_daily_tokens > 0 && config.reflection_max_tokens === null}
+    {#if agentConflict}
+      <p class="warn-hint">清空单次和每日限额后，代理模型才能执行记忆反思。</p>
+    {:else if config.reflection_daily_tokens !== null && config.reflection_daily_tokens > 0 && config.reflection_max_tokens === null}
       <p class="warn-hint">
-        设置每日限额时，建议同时填写单次输出上限，供请求失败时预留用量。
+        设置每日限额时，需同时填写单次输出上限。
       </p>
     {/if}
   </div>

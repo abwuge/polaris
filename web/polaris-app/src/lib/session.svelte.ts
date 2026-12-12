@@ -14,6 +14,7 @@ import type {
   ChatMessage,
   Decision,
   Event,
+  MemorySettings,
   MemorySnapshot,
   ModelAssignment,
   ModelOption,
@@ -197,6 +198,15 @@ export class Session {
   get primaryIsAgent(): boolean {
     const primary = this.primaryProvider;
     return Boolean(primary && this.isAgent(primary.profile.protocol));
+  }
+  reflectionBudgetConflict(memory: MemorySettings): boolean {
+    if (!memory.enabled || memory.maintenance_paused || memory.reflection_daily_tokens === 0 ||
+      (memory.reflection_max_tokens === null && memory.reflection_daily_tokens === null)) return false;
+    // Task pinning overrides even an explicit reflection connection.
+    const id = memory.reflection.profile_id;
+    if (!id || this.taskDraft.allRoles) return this.primaryIsAgent;
+    const provider = this.providers.find((item) => item.profile.id === id);
+    return Boolean(provider && this.isAgent(provider.profile.protocol));
   }
   async init(): Promise<void> {
     await restoreTransportPlugins();
