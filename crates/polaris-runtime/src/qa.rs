@@ -32,6 +32,7 @@ pub struct QualityGate {
     quality: AgentId,
     serial: Mutex<()>,
     limits: Option<polaris_core::ModelLimits>,
+    context: Option<polaris_core::ContextSettings>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -52,11 +53,16 @@ struct ReviewHistory {
 
 impl QualityGate {
     pub fn new(client: Arc<dyn LlmClient>, model: ModelId, store: Arc<crate::Store>, quality: AgentId) -> Self {
-        Self { client, model, store, quality, serial: Mutex::new(()), limits: None }
+        Self { client, model, store, quality, serial: Mutex::new(()), limits: None, context: None }
     }
 
     pub(crate) fn with_limits(mut self, limits: Option<polaris_core::ModelLimits>) -> Self {
         self.limits = limits;
+        self
+    }
+
+    pub(crate) fn with_context(mut self, context: polaris_core::ContextSettings) -> Self {
+        self.context = Some(context);
         self
     }
 
@@ -93,7 +99,10 @@ impl QualityGate {
         let stream = format!("review:{subject}");
         let mut history: ReviewHistory = self.store.context_state(task_id,self.quality,&stream)
             .await.map_err(|e|RoleError::new(e.to_string()))?.unwrap_or_default();
-        let context_settings=self.store.load_app_settings().await.map_err(|e|RoleError::new(e.to_string()))?.context;
+        let context_settings = match &self.context {
+            Some(context) => context.clone(),
+            None => self.store.load_app_settings().await.map_err(|e| RoleError::new(e.to_string()))?.context,
+        };
         let cache_key=format!("polaris:quality:{}:{subject}",self.quality);
         let accepted = execution.as_ref().and_then(|context|context.accepted);
         let boundary = accepted.map(|message|message.id);
@@ -148,7 +157,7 @@ impl QualityGate {
         let mut requested: Option<Vec<String>> = None;
         let parsed = loop {
             let response=if let Some(response)=recovered.take() { response } else {
-            let mut submission = if let Some(ids) = &requested {
+            let submission = if let Some(ids) = &requested {
                 Message { role: Role::User, images: vec![],
                     content: serde_json::json!({
                         "opened_evidence": outputs.iter().filter(|(id,_)|ids.contains(id))
@@ -156,28 +165,8 @@ impl QualityGate {
                         "review": "Continue the same acceptance review using these requested original receipts."
                     }).to_string() }
             } else {
-                history.submission(&evidence, &checks, &outputs, accepted)
+                history.submission(&evidence, &checks, &outputs, accepted, by_reference)
             };
-            if requested.is_none() && by_reference {
-                let mut update: serde_json::Value = serde_json::from_str(&submission.content).expect("generated QA submission");
-                for item in update["new_tool_output_excerpts"].as_array_mut().expect("receipt list") {
-                    let Some(id) = item["evidence_id"].as_str() else { continue };
-                    let Some(text) = item["excerpt"].as_str() else { continue };
-                    let original = serde_json::from_str::<serde_json::Value>(text).ok();
-                    let operation = original.as_ref().and_then(|v|v["observation"].as_str())
-                        .unwrap_or(text).lines().next().unwrap_or_default();
-                    let mut reference = serde_json::json!({"evidence_id":id, "source_bytes":text.len(),
-                        "operation":crate::executor::truncate(operation,240)});
-                    if let Some(source) = original {
-                        for field in ["source_message_id","seq","task_id","agent_id","event_seq"] {
-                            if let Some(value)=source.get(field) { reference[field]=value.clone(); }
-                        }
-                    }
-                    *item = reference;
-                }
-                update["available_evidence"] = "Some authorized tool receipts are represented by their ID and operation. If a missing body is necessary for acceptance, return {\"open_evidence\":[\"evidence_id\"]} before deciding. Operation labels never prove an omitted result. Other original criteria and check results still apply.".into();
-                submission.content = update.to_string();
-            }
             let request=message_request(&self.model,include_str!("../../../prompts/qa.md"),Some(cache_key.clone()),vec![submission]);
             let turn_id=uuid::Uuid::new_v4();
             let mut next=history.clone();
@@ -274,6 +263,7 @@ impl ReviewHistory {
         checks: &[(String, serde_json::Value)],
         outputs: &[(String, serde_json::Value)],
         accepted: Option<&polaris_core::ChatMessage>,
+        by_reference: bool,
     ) -> Message {
         let new_subject = self.task.is_none() || self.accepted_boundary != accepted.map(|message|message.id);
         let last_event = self.last_event;
@@ -291,12 +281,44 @@ impl ReviewHistory {
                     .eq(outputs[..count].iter().map(|(id, _)| id))
             })
             .unwrap_or(0) };
-        let encode = |(id, value): &(String, serde_json::Value)| {
+        let encode_check = |(id, value): &(String, serde_json::Value)| {
             if self.evidence_ids.contains(id) {
                 serde_json::json!({"evidence_id": id})
             } else {
                 value.clone()
             }
+        };
+        let encode_output = |(id, value): &(String, serde_json::Value)| {
+            if self.evidence_ids.contains(id) {
+                return serde_json::json!({"evidence_id": id});
+            }
+            if !by_reference {
+                return value.clone();
+            }
+            let Some(text) = value["excerpt"].as_str() else {
+                return value.clone();
+            };
+            let original = serde_json::from_str::<serde_json::Value>(text).ok();
+            let operation = original
+                .as_ref()
+                .and_then(|v| v["observation"].as_str())
+                .unwrap_or(text)
+                .lines()
+                .next()
+                .unwrap_or_default();
+            let mut reference = serde_json::json!({
+                "evidence_id": id,
+                "source_bytes": text.len(),
+                "operation": crate::executor::truncate(operation, 240),
+            });
+            if let Some(source) = original {
+                for field in ["source_message_id", "seq", "task_id", "agent_id", "event_seq"] {
+                    if let Some(v) = source.get(field) {
+                        reference[field] = v.clone();
+                    }
+                }
+            }
+            reference
         };
         let mut update = serde_json::json!({
             "review_subject": evidence.subject,
@@ -306,9 +328,12 @@ impl ReviewHistory {
             "workspace_evidence": evidence.workspace_changes,
             "new_execution_events": new_events,
             "current_event_seqs": evidence.events.iter().map(|event| event.seq).collect::<Vec<_>>(),
-            "new_tool_output_excerpts": outputs[overlap..].iter().map(encode).collect::<Vec<_>>(),
-            "check_results": checks.iter().map(encode).collect::<Vec<_>>(),
+            "new_tool_output_excerpts": outputs[overlap..].iter().map(encode_output).collect::<Vec<_>>(),
+            "check_results": checks.iter().map(encode_check).collect::<Vec<_>>(),
         });
+        if by_reference {
+            update["available_evidence"] = "Some authorized tool receipts are represented by their ID and operation. If a missing body is necessary for acceptance, return {\"open_evidence\":[\"evidence_id\"]} before deciding. Operation labels never prove an omitted result. Other original criteria and check results still apply.".into();
+        }
         if let Some(message) = accepted.filter(|_|new_subject) {
             update["previously_accepted_delivery"] = serde_json::json!({
                 "id":message.id,"seq":message.seq,"observed_at":message.timestamp,"historical_answer":message.content,

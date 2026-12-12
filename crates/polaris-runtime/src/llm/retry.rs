@@ -1,17 +1,22 @@
-use super::{CompactResponse, LlmClient, LlmError, LlmRequest, LlmResponse};
+use super::LlmError;
+#[cfg(test)]
+use super::{CompactResponse, LlmClient, LlmRequest, LlmResponse};
+#[cfg(test)]
 use async_trait::async_trait;
 use polaris_core::{AgentId, TaskId};
+#[cfg(test)]
+use std::sync::Arc;
 use std::{
     future::Future,
     hash::{BuildHasher, RandomState},
-    sync::Arc,
     time::Duration,
 };
 use tokio::time::{sleep_until, timeout_at, Instant};
 
-const RECOVERY_WINDOW: Duration = Duration::from_secs(30 * 60);
+pub(crate) const RECOVERY_WINDOW: Duration = Duration::from_secs(30 * 60);
 const BACKOFF_CAP: Duration = Duration::from_secs(60);
 
+#[cfg(test)]
 pub(crate) fn scoped(
     inner: Arc<dyn LlmClient>,
     task: TaskId,
@@ -20,12 +25,14 @@ pub(crate) fn scoped(
     Arc::new(Client { inner, task, agent })
 }
 
+#[cfg(test)]
 struct Client {
     inner: Arc<dyn LlmClient>,
     task: TaskId,
     agent: AgentId,
 }
 
+#[cfg(test)]
 #[async_trait]
 impl LlmClient for Client {
     fn uses_remote_compaction(&self, model: &polaris_plugin_sdk::llm::ModelId) -> bool { self.inner.uses_remote_compaction(model) }
@@ -59,7 +66,7 @@ impl LlmClient for Client {
     }
 }
 
-async fn retry<T, F: Future<Output = Result<T, LlmError>>>(
+pub(crate) async fn retry<T, F: Future<Output = Result<T, LlmError>>>(
     recovery_window: Duration,
     scope: Option<(TaskId, AgentId)>,
     mut attempt: impl FnMut() -> F,

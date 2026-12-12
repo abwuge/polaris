@@ -17,7 +17,8 @@ mod workspace;
 
 pub use executor::{Executor, ExecutorStep};
 pub use orchestrator::{
-    CancelHandle, Orchestrator, OrchestratorConfig, ProgressSnapshot, RunReport,
+    CancelHandle, Orchestrator, OrchestratorConfig, ProgressSnapshot, RoleClient, RoleClients,
+    RunReport,
 };
 pub use qa::QualityGate;
 pub use verification::{CheckResult, FailedCheck, VerificationOutcome};

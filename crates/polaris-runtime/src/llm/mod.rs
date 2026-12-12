@@ -4,6 +4,7 @@ pub(crate) mod allowance;
 pub(crate) mod capacity;
 pub(crate) mod retry;
 pub(crate) mod durable;
+pub(crate) mod pipeline;
 #[cfg(test)]
 pub(crate) mod native_fixture;
 pub use polaris_plugin_sdk::llm::*;

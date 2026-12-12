@@ -140,19 +140,14 @@ impl MemoryService {
         role: AgentRole,
         agent: AgentId,
     ) -> Arc<dyn LlmClient> {
-        let client = crate::llm::durable::scoped_with_budget(client, self.store.clone(), task_id, agent, None, None);
-        self.enrich(client, task_id, role, agent)
+        crate::llm::pipeline::TurnPipeline::memory_only(client, self.clone(), task_id, role, agent)
     }
 
     pub(crate) fn enrich(self: &Arc<Self>, client: Arc<dyn LlmClient>, task_id: TaskId,
         role: AgentRole, agent: AgentId) -> Arc<dyn LlmClient> {
         Arc::new(MemoryClient {
-            demand_cache:Default::default(),
-            service: self.clone(),
+            enricher: MemoryEnricher::new(self.clone(), task_id, role, agent),
             inner: client,
-            task_id,
-            role,
-            agent,
         })
     }
     pub async fn enabled_for(&self, task: TaskId) -> bool {
@@ -966,13 +961,34 @@ fn lexical_score(words: &[String], text: &str) -> f32 {
     words.iter().filter(|w| text.contains(w.as_str())).count() as f32 / words.len() as f32
 }
 
-struct MemoryClient {
-    demand_cache:crate::acquisition::DemandCache,
+pub(crate) struct MemoryEnricher {
+    demand_cache: crate::acquisition::DemandCache,
     service: Arc<MemoryService>,
-    inner: Arc<dyn LlmClient>,
     task_id: TaskId,
     role: AgentRole,
     agent: AgentId,
+}
+
+impl MemoryEnricher {
+    pub(crate) fn new(
+        service: Arc<MemoryService>,
+        task_id: TaskId,
+        role: AgentRole,
+        agent: AgentId,
+    ) -> Self {
+        Self {
+            demand_cache: Default::default(),
+            service,
+            task_id,
+            role,
+            agent,
+        }
+    }
+}
+
+struct MemoryClient {
+    enricher: MemoryEnricher,
+    inner: Arc<dyn LlmClient>,
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -1000,7 +1016,7 @@ struct RecallStamp {
     refresh_at: chrono::DateTime<Utc>,
 }
 
-impl MemoryClient {
+impl MemoryEnricher {
     async fn authorized_history(&self, history: &RecallHistory, enabled: bool, project: &str) -> crate::store::Result<bool> {
         if history.known.is_empty() { return Ok(true); }
         if !enabled { return Ok(false); }
@@ -1023,7 +1039,7 @@ impl MemoryClient {
     }
 }
 
-impl MemoryClient {
+impl MemoryEnricher {
     async fn recall_revision(
         &self,
         model: &str,
@@ -1132,15 +1148,48 @@ impl From<LlmError> for AttemptError {
 impl LlmClient for MemoryClient {
     fn uses_remote_compaction(&self, model: &crate::llm::ModelId) -> bool { self.inner.uses_remote_compaction(model) }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        crate::llm::durable::in_turn(self.generate(request)).await
+        crate::llm::durable::in_turn(async {
+            let inner = &self.inner;
+            let (response, _) = self
+                .enricher
+                .execute(request, &BTreeMap::new(), |req, staged, revoked, remaining| async move {
+                    if let Some(reason) = revoked {
+                        crate::llm::durable::revoke(reason);
+                    }
+                    for (stream, value) in staged {
+                        crate::llm::durable::stage(stream, &value)?;
+                    }
+                    let call = inner.complete(req);
+                    let response = if let Ok(mut frame) = crate::acquisition::FRAME.try_with(Clone::clone) {
+                        frame.task_tokens_left = remaining;
+                        crate::acquisition::FRAME.scope(frame, call).await?
+                    } else {
+                        call.await?
+                    };
+                    Ok((response, crate::llm::durable::reused_receipt()))
+                })
+                .await?;
+            Ok(response)
+        })
+        .await
     }
 }
-impl MemoryClient {
-    async fn generate(&self, request: LlmRequest) -> Result<LlmResponse,LlmError> {
-        let mut probe=ContextProbe::default();
+
+impl MemoryEnricher {
+    pub(crate) async fn execute<F, Fut>(
+        &self,
+        request: LlmRequest,
+        base_staged: &BTreeMap<String, Value>,
+        dispatch: F,
+    ) -> Result<(LlmResponse, bool), LlmError>
+    where
+        F: Fn(LlmRequest, BTreeMap<String, Value>, Option<&'static str>, Option<u64>) -> Fut,
+        Fut: std::future::Future<Output = Result<(LlmResponse, bool), LlmError>>,
+    {
+        let mut probe = ContextProbe::default();
         loop {
-            match self.attempt(request.clone(), &probe).await {
-                Ok(response) => return Ok(response),
+            match self.attempt(request.clone(), &probe, base_staged, &dispatch).await {
+                Ok(result) => return Ok(result),
                 Err(AttemptError::Model(error)) => return Err(error),
                 Err(AttemptError::BudgetWithoutOptional { embedding_tokens }) => {
                     probe.max_optional = Some(0);
@@ -1160,9 +1209,18 @@ impl MemoryClient {
             }
         }
     }
-}
-impl MemoryClient {
-    async fn attempt(&self, mut request:LlmRequest, probe:&ContextProbe) -> Result<LlmResponse, AttemptError> {
+
+    async fn attempt<F, Fut>(
+        &self,
+        mut request: LlmRequest,
+        probe: &ContextProbe,
+        base_staged: &BTreeMap<String, Value>,
+        dispatch: &F,
+    ) -> Result<(LlmResponse, bool), AttemptError>
+    where
+        F: Fn(LlmRequest, BTreeMap<String, Value>, Option<&'static str>, Option<u64>) -> Fut,
+        Fut: std::future::Future<Output = Result<(LlmResponse, bool), LlmError>>,
+    {
         let execution = request.prompt_cache_key.is_some();
         let operation = crate::executor::REQUESTED_MEMORY.try_with(Clone::clone);
         let can_request_memory = operation.is_ok();
@@ -1189,7 +1247,8 @@ impl MemoryClient {
         }
         let fallback = request.messages.iter().find(|m| m.role == Role::User).map(|m| m.content.clone()).unwrap_or_default();
         let mut limits = self.service.models.limits_for(self.task_id, self.role, &request.model.0).await;
-        if let Some(tokens) = crate::acquisition::FRAME.try_with(|f|f.task_tokens_left).ok().flatten() {
+        let frame_tokens_left = crate::acquisition::FRAME.try_with(|f| f.task_tokens_left).ok().flatten();
+        if let Some(tokens) = frame_tokens_left {
             let budget = u32::try_from(tokens).unwrap_or(u32::MAX);
             let envelope = limits.get_or_insert_with(ModelLimits::default);
             envelope.context = Some(envelope.context.map_or(budget, |n| n.min(budget)));
@@ -1206,8 +1265,8 @@ impl MemoryClient {
         let authorized = self.authorized_history(&history, enabled, &project).await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
         let revoked = !authorized || valid_sources.len() != history.sources.len();
+        let explicit_revocation = revoked.then_some("memory/source authorization revoked");
         if revoked || crate::llm::durable::is_revoked() {
-            if revoked { crate::llm::durable::revoke("memory/source authorization revoked"); }
             history = RecallHistory::default();
             let goal = self.service.store.get_goal(task_state.goal_id).await
                 .map_err(|e| LlmError::Provider(e.to_string()))?;
@@ -1328,16 +1387,14 @@ impl MemoryClient {
         let new_optional=total.saturating_sub(base_bytes);
         let optional=request.messages.len()>acquired_base;
         let spent=embedding_tokens.saturating_add(probe.embedding_tokens);
-        if let Some(stream)=stream {
-            if probe.rejections>0 { history.optional_limit=probe.max_optional; }
-            crate::llm::durable::stage(stream,&history)?;
+        let mut staged = base_staged.clone();
+        if let Some(stream) = stream {
+            if probe.rejections > 0 { history.optional_limit = probe.max_optional; }
+            let encoded = serde_json::to_value(&history).map_err(|e| LlmError::Parse(e.to_string()))?;
+            staged.insert(stream, encoded);
         }
-        let call=self.inner.complete(request);
-        let result = if let Ok(mut frame) = crate::acquisition::FRAME.try_with(Clone::clone) {
-            frame.task_tokens_left = frame.task_tokens_left.map(|left| left.saturating_sub(u64::from(spent)));
-            crate::acquisition::FRAME.scope(frame, call).await
-        } else { call.await };
-        let mut response = match result {
+        let remaining_after_embedding = frame_tokens_left.map(|left| left.saturating_sub(u64::from(spent)));
+        let (mut response, reused) = match dispatch(request, staged, explicit_revocation, remaining_after_embedding).await {
             Err(LlmError::TaskBudget { remaining, .. }) if remaining > 0 && optional && probe.max_optional != Some(0) => {
                 return Err(AttemptError::BudgetWithoutOptional { embedding_tokens });
             }
@@ -1349,7 +1406,7 @@ impl MemoryClient {
             }
             result => result?,
         };
-        if crate::llm::durable::reused_receipt() { return Ok(response); }
+        if reused { return Ok((response, true)); }
         crate::acquisition::accept_files(&proofs);
         if !read_nodes.is_empty() {
             if let Err(error) = crate::acquisition::record_reads(&self.service.store, self.task_id, self.agent, &read_nodes,lookup.as_ref().map(|_|need.as_str())).await {
@@ -1366,7 +1423,7 @@ impl MemoryClient {
             .usage
             .embedding_tokens
             .saturating_add(embedding_tokens).saturating_add(probe.embedding_tokens);
-        Ok(response)
+        Ok((response, false))
     }
 }
 async fn maintenance_wait(

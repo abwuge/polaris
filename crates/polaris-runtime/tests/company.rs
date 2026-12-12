@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use polaris_core::*;
 use polaris_runtime::llm::*;
 use polaris_runtime::orchestrator::RoleClient;
-use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
+use polaris_runtime::{Orchestrator, OrchestratorConfig, RoleClients, Store};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -324,10 +324,12 @@ async fn setup_with_allowance(
             },
             context: ContextSettings::default(),
             max_revisions: Some(2),
-            executor: binding(worker, "gpt-6-luna"),
-            assistant: binding(root, "gpt-6.1-sol"),
-            tech_director: binding(technical, "gpt-6.1-sol"),
-            quality_gate: binding(quality, "gpt-6.1-sol"),
+            roles: RoleClients::static_roles(
+                binding(root, "gpt-6.1-sol"),
+                binding(worker, "gpt-6-luna"),
+                binding(technical, "gpt-6.1-sol"),
+                binding(quality, "gpt-6.1-sol"),
+            ),
         },
     );
     (runner, store)
@@ -408,15 +410,7 @@ async fn native_delegation_uses_discovered_models_per_child() {
     let root = Script::new(vec![json!({"step":"list_models","intent":"resolve named models"}), delegate(tasks), done()]);
     let primary_workers = Script::new(vec![done(), done()]);
     let secondary_workers = Script::new(vec![done()]);
-    let (runner, store) = setup(
-        &work,
-        &db,
-        root.clone(),
-        primary_workers.clone(),
-        root.clone(),
-        Arc::new(Quality),
-    )
-    .await;
+    let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
     let primary = ProviderProfile {
         id: "primary".into(),
         name: "First connection".into(),
@@ -451,7 +445,26 @@ async fn native_delegation_uses_discovered_models_per_child() {
             secondary: Arc::new(ReviewRoutingModel(secondary_workers.clone())),
         })],
     ));
-    let runner = runner.with_model_selection(models, settings, primary, |_| {});
+    let runner = Orchestrator::new(
+        store.clone(),
+        OrchestratorConfig {
+            workspace: work.path().into(),
+            budget: Budget {
+                max_steps: Some(50),
+                max_tokens: None,
+                max_wall_clock_secs: Some(15),
+            },
+            context: ContextSettings::default(),
+            max_revisions: Some(2),
+            roles: RoleClients::dynamic(
+                binding(root.clone(), "gpt-6.1-sol"),
+                models,
+                settings,
+                primary,
+                |_| {},
+            ),
+        },
+    );
     let task = prepare_checked_fixture(&runner, &store,
             "Use Luna and Terra for separate questions".into(),
             Verification::default(),

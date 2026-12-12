@@ -4,7 +4,7 @@ use polaris_core::*;
 use polaris_runtime::llm::{
     models::Models, LlmClient, LlmError, LlmRequest, LlmResponse, TokenUsage,
 };
-use polaris_runtime::{Orchestrator, OrchestratorConfig, Store};
+use polaris_runtime::{Orchestrator, OrchestratorConfig, RoleClients, Store};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -91,10 +91,7 @@ async fn main() -> anyhow::Result<()> {
             },
             context: settings.context,
             max_revisions: Some(3),
-            assistant,
-            executor,
-            quality_gate,
-            tech_director,
+            roles: RoleClients::static_roles(assistant, executor, tech_director, quality_gate),
         },
     );
     let start = std::time::Instant::now();

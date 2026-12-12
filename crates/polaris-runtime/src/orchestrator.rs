@@ -49,15 +49,70 @@ pub struct RoleClient {
     pub model: ModelId,
 }
 #[derive(Clone)]
+pub enum RoleClients {
+    Static {
+        assistant: RoleClient,
+        executor: RoleClient,
+        tech_director: RoleClient,
+        quality_gate: RoleClient,
+    },
+    Dynamic(Arc<DynamicRoles>),
+}
+
+pub struct DynamicRoles {
+    pub assistant: RoleClient,
+    pub models: Arc<Models>,
+    pub settings: AppSettings,
+    pub primary: ProviderProfile,
+    pub changed: Box<dyn Fn(TaskId) + Send + Sync>,
+}
+
+impl RoleClients {
+    pub fn static_roles(
+        assistant: RoleClient,
+        executor: RoleClient,
+        tech_director: RoleClient,
+        quality_gate: RoleClient,
+    ) -> Self {
+        Self::Static {
+            assistant,
+            executor,
+            tech_director,
+            quality_gate,
+        }
+    }
+
+    pub fn dynamic(
+        assistant: RoleClient,
+        models: Arc<Models>,
+        settings: AppSettings,
+        primary: ProviderProfile,
+        changed: impl Fn(TaskId) + Send + Sync + 'static,
+    ) -> Self {
+        Self::Dynamic(Arc::new(DynamicRoles {
+            assistant,
+            models,
+            settings,
+            primary,
+            changed: Box::new(changed),
+        }))
+    }
+
+    pub(crate) fn dynamic_models(&self) -> Option<&DynamicRoles> {
+        match self {
+            Self::Static { .. } => None,
+            Self::Dynamic(dynamic) => Some(dynamic),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct OrchestratorConfig {
     pub workspace: PathBuf,
     pub budget: Budget,
     pub context: ContextSettings,
     pub max_revisions: Option<u64>,
-    pub executor: RoleClient,
-    pub assistant: RoleClient,
-    pub quality_gate: RoleClient,
-    pub tech_director: RoleClient,
+    pub roles: RoleClients,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgressSnapshot {
@@ -82,17 +137,9 @@ pub struct Orchestrator {
     updating: watch::Receiver<bool>,
     active_roles: Arc<ActiveRoles>,
     memory: Option<Arc<crate::memory::MemoryService>>,
-    model_selection: Option<Arc<DeferredModels>>,
     chat_dispatch: Option<Arc<crate::conversations::ChatDispatch>>,
 }
 type DelegationModels = Vec<(ProviderProfile, Vec<ModelOption>)>;
-
-struct DeferredModels {
-    models: Arc<Models>,
-    settings: AppSettings,
-    primary: ProviderProfile,
-    changed: Box<dyn Fn(TaskId) + Send + Sync>,
-}
 
 #[derive(Clone, Default)]
 pub struct CancelHandle {
@@ -206,7 +253,6 @@ impl Orchestrator {
             updating,
             active_roles: Arc::default(),
             memory: None,
-            model_selection: None,
             chat_dispatch: None,
         }
     }
@@ -224,34 +270,10 @@ impl Orchestrator {
         self
     }
 
-    pub fn with_model_selection(
-        mut self,
-        models: Arc<Models>,
-        settings: AppSettings,
-        primary: ProviderProfile,
-        changed: impl Fn(TaskId) + Send + Sync + 'static,
-    ) -> Self {
-        self.model_selection = Some(Arc::new(DeferredModels {
-            models,
-            settings,
-            primary,
-            changed: Box::new(changed),
-        }));
-        self
-    }
-
     pub fn cancel_handle(&self) -> CancelHandle {
         CancelHandle {
             cancel: self.cancel.clone(),
             active_roles: self.active_roles.clone(),
-        }
-    }
-    fn binding(&self, role: AgentRole) -> &RoleClient {
-        match role {
-            AgentRole::Assistant => &self.config.assistant,
-            AgentRole::Executor => &self.config.executor,
-            AgentRole::TechDirector => &self.config.tech_director,
-            AgentRole::QualityGate => &self.config.quality_gate,
         }
     }
     fn scoped_client(
@@ -262,16 +284,16 @@ impl Orchestrator {
         allowance: Option<Arc<crate::llm::allowance::TaskAllowance>>,
         output_ceiling: Option<u32>,
     ) -> Arc<dyn LlmClient> {
-        let inner = crate::llm::durable::scoped_with_budget(inner, self.store.clone(), task, node.id, allowance, output_ceiling);
-        // A retransmission is a separate prospective bill and must cross the
-        // same durable pre-dispatch boundary as the first attempt.
-        let inner = crate::llm::retry::scoped(inner, task, node.id);
-        let inner = self
-            .memory
-            .as_ref()
-            .map(|m| m.enrich(inner.clone(), task, node.role, node.id))
-            .unwrap_or(inner);
-        crate::chat::guidance_client(inner, self.store.clone(), task, node.id)
+        crate::llm::pipeline::TurnPipeline::role(
+            inner,
+            self.store.clone(),
+            task,
+            node.role,
+            node.id,
+            self.memory.clone(),
+            allowance,
+            output_ceiling,
+        )
     }
     pub async fn prepare(&self, text: String) -> Result<TaskId> {
         let goal = Goal {
@@ -548,7 +570,7 @@ struct RunContext {
 impl RunContext {
     async fn output_ceiling(&self, node: &AgentNode, model: &ModelId) -> Option<u32> {
         self.allowance.as_ref()?;
-        let selection = self.runner.model_selection.as_ref()?;
+        let selection = self.runner.config.roles.dynamic_models()?;
         let limits = if let Some(binding) = &node.model_binding {
             selection.models.limits_for_profile(&binding.profile_id, &model.0).await
         } else {
@@ -558,11 +580,25 @@ impl RunContext {
     }
 
     async fn binding(&self, role: AgentRole) -> Result<RoleClient> {
-        let Some(selection) = &self.runner.model_selection else {
-            return Ok(self.runner.binding(role).clone());
+        let selection = match &self.runner.config.roles {
+            RoleClients::Static {
+                assistant,
+                executor,
+                tech_director,
+                quality_gate,
+            } => {
+                return Ok(match role {
+                    AgentRole::Assistant => assistant,
+                    AgentRole::Executor => executor,
+                    AgentRole::TechDirector => tech_director,
+                    AgentRole::QualityGate => quality_gate,
+                }
+                .clone());
+            }
+            RoleClients::Dynamic(selection) => selection,
         };
         if role == AgentRole::Assistant {
-            return Ok(self.runner.config.assistant.clone());
+            return Ok(selection.assistant.clone());
         }
         // A role initializes once, independently of other roles. Never hold
         // the registry mutex while waiting on a provider or inference.
@@ -581,7 +617,7 @@ impl RunContext {
                 let plan = self.automatic_plan.get_or_try_init(|| async {
                     let workspace = self.runner.config.workspace.to_string_lossy();
                     let use_memory = self.memory_enabled().await;
-                    let mut planner = self.runner.config.assistant.clone();
+                    let mut planner = selection.assistant.clone();
                     if self.allowance.is_some() {
                         planner.client = crate::llm::durable::scoped_with_budget(
                             planner.client, self.runner.store.clone(), self.task, self.root, self.allowance.clone(), None);
@@ -623,7 +659,7 @@ impl RunContext {
         self.delegation_models
             .get_or_try_init(|| {
                 self.wait(None, async {
-                    match &self.runner.model_selection {
+                    match self.runner.config.roles.dynamic_models() {
                         Some(selection) => selection
                             .models
                             .delegation_models()
@@ -637,7 +673,7 @@ impl RunContext {
     }
 
     async fn delegated_binding(&self, role: AgentRole, model: &str) -> Result<Option<RoleSettings>> {
-        let Some(selection) = &self.runner.model_selection else {
+        let Some(selection) = self.runner.config.roles.dynamic_models() else {
             return Ok(None);
         };
         let plan = ModelPlan::new(&selection.settings, &selection.primary);
@@ -661,8 +697,9 @@ impl RunContext {
         };
         let selection = self
             .runner
-            .model_selection
-            .as_ref()
+            .config
+            .roles
+            .dynamic_models()
             .ok_or_else(|| RoleError::new("模型连接不可用"))?;
         self.wait(None, async {
             selection
@@ -922,7 +959,7 @@ impl RunContext {
                     let tokens_used=self.usage.lock().await.tokens_used;
                     let reply=crate::chat::ReplyContext {
                         memory:self.runner.memory.as_ref(),
-                        models:self.runner.model_selection.as_ref().map(|s|s.models.as_ref()),
+                        models:self.runner.config.roles.dynamic_models().map(|s|s.models.as_ref()),
                         task_tokens_left:self.runner.config.budget.max_tokens.map(|n|n.saturating_sub(tokens_used)),
                     };
                     self.call(

@@ -344,7 +344,7 @@ impl RunContext {
         .with_context(self.runner.config.context.clone())
         .with_agent(node.id)
         .with_durable_context(self.runner.store.clone(), self.task, node.id);
-        if let Some(selection)=&self.runner.model_selection {
+        if let Some(selection) = self.runner.config.roles.dynamic_models() {
             executor.model_limits=selection.models.limits_for(self.task,node.role,&binding.model.0).await;
         }
         if node.parent_id.is_some() {
@@ -730,8 +730,8 @@ impl RunContext {
                             QualityGate::new(
                                 self.runner.scoped_client(self.task, &quality, client, self.allowance.clone(), self.output_ceiling(&quality, &binding.model).await),
                                 binding.model.clone(),self.runner.store.clone(),quality.id,
-                            ).with_limits(
-                                match &self.runner.model_selection {
+                            ).with_context(self.runner.config.context.clone()).with_limits(
+                                match self.runner.config.roles.dynamic_models() {
                                     Some(selection) => selection.models.limits_for(self.task, quality.role, &binding.model.0).await,
                                     None => None,
                                 }

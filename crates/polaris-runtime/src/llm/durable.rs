@@ -13,11 +13,20 @@ pub(crate) fn scoped(inner: Arc<dyn LlmClient>, store: Arc<Store>, task: TaskId,
     scoped_with_budget(inner, store, task, agent, None, None)
 }
 
+pub(crate) struct DurableTransport {
+    pub(crate) allowance: Option<Arc<super::allowance::TaskAllowance>>,
+    pub(crate) output_ceiling: Option<u32>,
+    pub(crate) inner: Arc<dyn LlmClient>,
+    pub(crate) store: Arc<Store>,
+    pub(crate) task: TaskId,
+    pub(crate) agent: AgentId,
+}
+
 pub(crate) fn scoped_with_budget(
     inner: Arc<dyn LlmClient>, store: Arc<Store>, task: TaskId, agent: AgentId,
     allowance: Option<Arc<super::allowance::TaskAllowance>>, output_ceiling: Option<u32>,
 ) -> Arc<dyn LlmClient> {
-    Arc::new(Client { inner, store, task, agent, allowance, output_ceiling })
+    Arc::new(DurableTransport { inner, store, task, agent, allowance, output_ceiling })
 }
 
 /// A generation transaction. Contributors may stage cursors or other domain
@@ -76,15 +85,6 @@ where F: std::future::Future<Output=Result<LlmResponse,LlmError>> {
     let usage=*turn.compaction.lock().unwrap();
     let compacted=*turn.compacted.lock().unwrap();
     (result,usage,compacted)
-}
-
-struct Client {
-    allowance: Option<Arc<super::allowance::TaskAllowance>>,
-    output_ceiling: Option<u32>,
-    inner: Arc<dyn LlmClient>,
-    store: Arc<Store>,
-    task: TaskId,
-    agent: AgentId,
 }
 
 /// Only one physical representation is active: native provider items, or
@@ -224,21 +224,31 @@ pub(crate) async fn receipt(store:&Store,task:TaskId,agent:AgentId,key:&str,id:U
     })))
 }
 
-impl Client {
+struct CompactTarget<'a> {
+    model: &'a super::ModelId,
+    prompt_cache_key: Option<&'a str>,
+    reasoning_effort: Option<polaris_core::ReasoningEffort>,
+}
+
+impl DurableTransport {
     async fn compact(
         &self,
         stream: &str,
-        model: &super::ModelId,
-        prompt_cache_key: Option<&str>,
-        reasoning_effort: Option<polaris_core::ReasoningEffort>,
+        target: CompactTarget<'_>,
         state: &mut Timeline,
         turn: &Turn,
+        remaining: Option<u64>,
     ) -> Result<(), LlmError> {
+        let CompactTarget {
+            model,
+            prompt_cache_key,
+            reasoning_effort,
+        } = target;
         if !turn.settings.enabled || !state.has_history() || *turn.compacted.lock().unwrap() {
             return Err(LlmError::ContextLength);
         }
         // A committed compaction is itself a successful window transaction.
-        if self.allowance.is_some() || crate::acquisition::FRAME.try_with(|f| f.task_tokens_left.is_some()).unwrap_or(false) {
+        if self.allowance.is_some() || remaining.is_some() {
             return Err(LlmError::Provider("有限任务额度无法事前限制压缩输出 token；原始窗口未改变。".into()));
         }
         let mut usage = TokenUsage::default();
@@ -278,8 +288,13 @@ impl Client {
         Ok(())
     }
 
-    async fn dispatch(&self, mut request: LlmRequest, state: &Timeline, added: &[Value]) -> Result<LlmResponse,LlmError> {
-        let remaining = crate::acquisition::FRAME.try_with(|f| f.task_tokens_left).ok().flatten();
+    async fn dispatch(
+        &self,
+        mut request: LlmRequest,
+        state: &Timeline,
+        added: &[Value],
+        remaining: Option<u64>,
+    ) -> Result<LlmResponse, LlmError> {
         let mut reservation = None;
         if self.allowance.is_some() || remaining.is_some() {
             if !self.inner.supports_single_dispatch() {
@@ -314,20 +329,27 @@ impl Client {
         result
     }
 
-    async fn generate(&self, addition: LlmRequest) -> Result<LlmResponse,LlmError> {
+    pub(crate) async fn execute(
+        &self,
+        addition: LlmRequest,
+        extra_updates: &BTreeMap<String, Value>,
+        explicit_revocation: Option<&'static str>,
+        task_tokens_left: Option<u64>,
+    ) -> Result<(LlmResponse, bool), LlmError> {
         let turn = TURN.with(Clone::clone);
         let Some(key) = addition.prompt_cache_key.as_ref() else {
             let items = addition.response_input();
-            return self.dispatch(addition,&Timeline::default(),&items).await;
+            let response = self.dispatch(addition, &Timeline::default(), &items, task_tokens_left).await?;
+            return Ok((response, false));
         };
         let stream = format!("model:{key}");
         let mut state: Timeline = self.store.context_state(self.task,self.agent,&stream).await.map_err(storage)?.unwrap_or_default();
-        let revoked = *turn.revocation.lock().unwrap();
+        let revoked = explicit_revocation.or(*turn.revocation.lock().unwrap());
         if revoked.is_none() {
             if let Some(receipt)=&state.receipt {
                 if receipt.id==turn.id {
                     *turn.reused.lock().unwrap()=true;
-                    return Ok(LlmResponse{text:receipt.text.clone(),usage:receipt.usage,replay:state.replay.clone()});
+                    return Ok((LlmResponse{text:receipt.text.clone(),usage:receipt.usage,replay:state.replay.clone()}, true));
                 }
             }
         }
@@ -340,13 +362,24 @@ impl Client {
             || state.replay.as_ref().is_some_and(|r|r.parameters["model"].as_str().is_some_and(|m|m != addition.model.0)) {
             return Err(LlmError::Provider("模型已改变；需要显式开启新的模型窗口，原窗口未改写".into()));
         }
-        if state.due(&turn.settings,turn.limits) {
-            self.compact(&stream, &addition.model, addition.prompt_cache_key.as_deref(), addition.reasoning_effort, &mut state, &turn).await?;
-        }
         let model = addition.model.clone();
         let system = addition.system.clone();
         let prompt_cache_key = addition.prompt_cache_key.clone();
         let reasoning_effort = addition.reasoning_effort;
+        if state.due(&turn.settings, turn.limits) {
+            self.compact(
+                &stream,
+                CompactTarget {
+                    model: &model,
+                    prompt_cache_key: prompt_cache_key.as_deref(),
+                    reasoning_effort,
+                },
+                &mut state,
+                &turn,
+                task_tokens_left,
+            )
+            .await?;
+        }
         let normalized = state.normalize(addition);
         let added = normalized.response_input();
         let response = loop {
@@ -356,9 +389,20 @@ impl Client {
                 &json!({"turn":turn.id,"input":{"prefix_items":state.count,"items":added},
                     "native_prefix_items":native_prefix,"model":model,"revocation":revoked}))
                 .await.map_err(storage)?;
-            match self.dispatch(sent, &state, &added).await {
+            match self.dispatch(sent, &state, &added, task_tokens_left).await {
                 Err(LlmError::ContextLength) if state.has_history() && turn.settings.enabled && !*turn.compacted.lock().unwrap() => {
-                    self.compact(&stream, &model, prompt_cache_key.as_deref(), reasoning_effort, &mut state, &turn).await?;
+                    self.compact(
+                        &stream,
+                        CompactTarget {
+                            model: &model,
+                            prompt_cache_key: prompt_cache_key.as_deref(),
+                            reasoning_effort,
+                        },
+                        &mut state,
+                        &turn,
+                        task_tokens_left,
+                    )
+                    .await?;
                 }
                 result => break result?,
             }
@@ -393,17 +437,25 @@ impl Client {
         });
         state.replay = response.replay.clone();
         state.receipt = Some(Receipt{id:turn.id,text:response.text.clone(),usage:response.usage});
-        let updates = turn.updates.lock().unwrap().clone();
+        let mut updates = turn.updates.lock().unwrap().clone();
+        for (k, v) in extra_updates {
+            updates.insert(k.clone(), v.clone());
+        }
         self.store.commit_context_turn(self.task,self.agent,&stream,("response",
             &json!({"turn":turn.id,"text":response.text,"provider":actual,"usage":response.usage})), &state,&updates).await.map_err(storage)?;
-        Ok(response)
+        Ok((response, false))
     }
 }
 
 #[async_trait::async_trait]
-impl LlmClient for Client {
+impl LlmClient for DurableTransport {
     fn uses_remote_compaction(&self, model: &super::ModelId) -> bool { self.inner.uses_remote_compaction(model) }
-    async fn complete(&self, addition: LlmRequest) -> Result<LlmResponse,LlmError> { in_turn(self.generate(addition)).await }
+    async fn complete(&self, addition: LlmRequest) -> Result<LlmResponse,LlmError> {
+        let task_tokens_left = crate::acquisition::FRAME.try_with(|f| f.task_tokens_left).ok().flatten();
+        in_turn(async {
+            self.execute(addition, &BTreeMap::new(), None, task_tokens_left).await.map(|(response, _)| response)
+        }).await
+    }
 }
 
 #[cfg(test)]

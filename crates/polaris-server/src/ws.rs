@@ -13,7 +13,8 @@ use polaris_protocol::{
     ServerEvent, TaskReasoning, TaskRow, PROTOCOL_VERSION, AlertKind,
 };
 use polaris_runtime::{
-    llm::models::ModelPlan, store::{InitialImages, TaskUpdate}, Orchestrator, OrchestratorConfig, Store,
+    llm::models::ModelPlan, store::{InitialImages, TaskUpdate}, Orchestrator, OrchestratorConfig,
+    RoleClients, Store,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -1167,18 +1168,23 @@ async fn task_runner(
         initial.reflection = Default::default();
     }
 
+    let model_updates = state.global_tx.clone();
     let cfg = OrchestratorConfig {
         workspace: workspace.clone(),
         budget: settings.task_budget,
         context: settings.context.clone(),
         max_revisions: settings.default_max_revisions,
-        executor: assistant.clone(),
-        assistant: assistant.clone(),
-        quality_gate: assistant.clone(),
-        tech_director: assistant,
+        roles: RoleClients::dynamic(
+            assistant,
+            state.models.clone(),
+            settings,
+            primary,
+            move |task_id| {
+                let _ = model_updates.send(ServerEvent::TaskModelsChanged { task_id });
+            },
+        ),
     };
 
-    let model_updates = state.global_tx.clone();
     let chat_state = state.clone();
     let orchestrator = Orchestrator::new(state.store.clone(), cfg)
         .with_memory(state.memory.clone())
@@ -1193,9 +1199,6 @@ async fn task_runner(
                     }
                 });
             }
-        })
-        .with_model_selection(state.models.clone(), settings, primary, move |task_id| {
-            let _ = model_updates.send(ServerEvent::TaskModelsChanged { task_id });
         });
     Ok((orchestrator, initial))
 }
