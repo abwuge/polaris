@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import type { ChatMessage } from '../src/lib/protocol/generated';
-import { openFixtureApp } from './app-fixture';
+import { openFixtureApp, runningTask } from './app-fixture';
 
 test('delivered image renders inline and opens without a host file path', async ({ page }) => {
   const taskId = 'layout-task-0';
@@ -75,17 +75,20 @@ test('hidden historical images are requested on scroll and cancelled on navigati
       return false;
     }
   }});
-  await page.locator('.task-item').first().click();
+  const recent = page.locator('[data-section="recent"] .task-item');
+  await recent.filter({ hasText: runningTask }).click();
   const attachment = page.getByText('old.png', { exact: true });
   await expect(attachment).toBeAttached();
   await expect(attachment).not.toBeInViewport();
   expect(requests).toEqual([]);
   await attachment.scrollIntoViewIfNeeded();
   await expect.poll(() => requests).toEqual([0]);
-  await page.locator('.task-item').nth(1).click();
+  await recent.filter({ hasText: 'Previous layout task 1' }).click();
   await expect(attachment).not.toBeAttached();
   reply();
-  await page.locator('.task-item').nth(2).click();
-  await expect(page.locator('.task-item').nth(2)).toHaveClass(/selected/);
+  // A status change can reorder the recent list while a snapshot arrives.
+  const destination = recent.filter({ hasText: 'Previous layout task 2' });
+  await destination.click();
+  await expect(destination).toHaveClass(/selected/);
   expect(requests).toEqual([0]);
 });
