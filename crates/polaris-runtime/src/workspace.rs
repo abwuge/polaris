@@ -5,14 +5,16 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
 mod hex32 {
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 
-    pub(super) fn serialize<S: Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: Serializer>(
+        bytes: &[u8; 32],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         let mut out = [0u8; 64];
         const HEX: &[u8; 16] = b"0123456789abcdef";
         for (i, byte) in bytes.iter().enumerate() {
@@ -22,7 +24,9 @@ mod hex32 {
         serializer.serialize_str(std::str::from_utf8(&out).expect("valid hex"))
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[u8; 32], D::Error> {
         let text = String::deserialize(deserializer)?;
         let raw = text.as_bytes();
         if raw.len() != 64 {
@@ -44,18 +48,6 @@ mod hex32 {
     }
 }
 
-fn system_time_nanos(time: SystemTime) -> Option<i128> {
-    time.duration_since(UNIX_EPOCH).ok().map(|d| d.as_nanos() as i128)
-}
-
-fn now_nanos() -> Option<i128> {
-    system_time_nanos(SystemTime::now())
-}
-
-fn meta_mtime_nanos(meta: &fs::Metadata) -> Option<i128> {
-    meta.modified().ok().and_then(system_time_nanos)
-}
-
 fn meta_executable(meta: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
@@ -69,38 +61,19 @@ fn meta_executable(meta: &fs::Metadata) -> bool {
     }
 }
 
-#[derive(Clone, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Entry {
     File {
         #[serde(with = "hex32")]
         digest: [u8; 32],
         executable: bool,
-        #[serde(default)]
-        size: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mtime_nanos: Option<i128>,
     },
     Link(PathBuf),
-}
-
-impl PartialEq for Entry {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                Self::File { digest: a, executable: ae, .. },
-                Self::File { digest: b, executable: be, .. },
-            ) => a == b && ae == be,
-            (Self::Link(a), Self::Link(b)) => a == b,
-            _ => false,
-        }
-    }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Snapshot {
     entries: BTreeMap<PathBuf, Entry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    captured_nanos: Option<i128>,
 }
 
 pub(crate) struct Changes {
@@ -125,13 +98,12 @@ impl Snapshot {
     }
 
     pub(crate) fn capture(root: &Path) -> io::Result<Self> {
-        Self::capture_including(root, std::iter::empty(), None)
+        Self::capture_including(root, std::iter::empty())
     }
 
     fn capture_including<'a>(
         root: &Path,
         included: impl IntoIterator<Item = &'a PathBuf>,
-        previous: Option<&Self>,
     ) -> io::Result<Self> {
         let mut files: BTreeSet<_> = included.into_iter().cloned().collect();
         if root.ancestors().any(|dir| dir.join(".git").exists()) {
@@ -178,7 +150,10 @@ impl Snapshot {
             }
         }
 
-        let captured_nanos = now_nanos();
+        Self::capture_paths(root, files)
+    }
+
+    fn capture_paths(root: &Path, files: impl IntoIterator<Item = PathBuf>) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
         for path in files {
             let full = root.join(&path);
@@ -187,54 +162,23 @@ impl Snapshot {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            if meta.is_file() {
-                let size = meta.len();
-                let mtime_nanos = meta_mtime_nanos(&meta);
-                let executable = meta_executable(&meta);
-                // Reuse the prior digest only when (size, mtime) match and the
-                // file's mtime was already at least 1s older than the prior
-                // snapshot capture (avoiding racy same-tick edits).
-                let cached_digest = previous.and_then(|prev| {
-                    let prev_cap = prev.captured_nanos?;
-                    let cur_mtime = mtime_nanos?;
-                    if prev_cap.saturating_sub(cur_mtime) < 1_000_000_000 {
-                        return None;
-                    }
-                    match prev.entries.get(&path) {
-                        Some(Entry::File {
-                            digest,
-                            size: prev_size,
-                            mtime_nanos: Some(prev_mtime),
-                            ..
-                        }) if *prev_size == size && *prev_mtime == cur_mtime => Some(*digest),
-                        _ => None,
-                    }
-                });
-                let digest = match cached_digest {
-                    Some(digest) => digest,
-                    None => {
-                        let mut hasher = Sha256::new();
-                        io::copy(&mut fs::File::open(&full)?, &mut hasher)?;
-                        hasher.finalize().into()
-                    }
-                };
-                entries.insert(
-                    path,
-                    Entry::File {
-                        digest,
-                        executable,
-                        size,
-                        mtime_nanos,
-                    },
-                );
+            // A checkout or restore can preserve both mtime and size. Only
+            // the actual bytes are authoritative for verification and merges.
+            let entry = if meta.is_file() {
+                let mut hasher = Sha256::new();
+                io::copy(&mut fs::File::open(&full)?, &mut hasher)?;
+                Entry::File {
+                    digest: hasher.finalize().into(),
+                    executable: meta_executable(&meta),
+                }
             } else if meta.is_symlink() {
-                entries.insert(path, Entry::Link(fs::read_link(full)?));
-            }
+                Entry::Link(fs::read_link(full)?)
+            } else {
+                continue;
+            };
+            entries.insert(path, entry);
         }
-        Ok(Self {
-            entries,
-            captured_nanos,
-        })
+        Ok(Self { entries })
     }
 
     fn changes<'a>(&'a self, after: &'a Self) -> Vec<&'a Path> {
@@ -249,7 +193,7 @@ impl Snapshot {
     }
 
     pub(crate) fn evidence(&self, root: &Path) -> io::Result<Option<Changes>> {
-        let after = Self::capture_including(root, self.entries.keys(), Some(self))?;
+        let after = Self::capture_including(root, self.entries.keys())?;
         let changed = self.changes(&after);
         if changed.is_empty() {
             return Ok(None);
@@ -260,10 +204,21 @@ impl Snapshot {
         for (index, path) in changed.iter().enumerate() {
             let digest = match (self.entries.get(*path), after.entries.get(*path)) {
                 (
-                    Some(Entry::File { executable: before, .. }),
-                    Some(Entry::File { digest, executable, .. }),
+                    Some(Entry::File {
+                        executable: before, ..
+                    }),
+                    Some(Entry::File {
+                        digest, executable, ..
+                    }),
                 ) if before == executable => Some(*digest),
-                (None, Some(Entry::File { digest, executable: false, .. })) => Some(*digest),
+                (
+                    None,
+                    Some(Entry::File {
+                        digest,
+                        executable: false,
+                        ..
+                    }),
+                ) => Some(*digest),
                 _ => None,
             };
             files.insert((*path).to_owned(), digest);
@@ -272,7 +227,9 @@ impl Snapshot {
             let action = match after.entries.get(*path) {
                 Some(entry) => {
                     match entry {
-                        Entry::File { digest, executable, .. } => {
+                        Entry::File {
+                            digest, executable, ..
+                        } => {
                             fingerprint.update([1, u8::from(*executable)]);
                             fingerprint.update(digest);
                         }
@@ -343,10 +300,7 @@ impl ChildWorkspace {
             let copied = copy_and_hash_entry(&parent.join(path), &target, entry)?;
             entries.insert(path.clone(), copied);
         }
-        let baseline = Snapshot {
-            entries,
-            captured_nanos: now_nanos(),
-        };
+        let baseline = Snapshot { entries };
         Ok(Self {
             path: directory.keep(),
             baseline,
@@ -355,19 +309,29 @@ impl ChildWorkspace {
     }
 
     pub(crate) fn state(&self) -> ChildWorkspaceState {
-        ChildWorkspaceState { path: self.path.clone(), baseline: self.baseline.clone() }
+        ChildWorkspaceState {
+            path: self.path.clone(),
+            baseline: self.baseline.clone(),
+        }
     }
 
     /// A retained, unmerged checkout is part of the role's work, not a new
     /// delegation. Its original baseline is necessary for conflict detection.
     pub(crate) fn reopen(state: ChildWorkspaceState) -> Option<Self> {
         if !state.path.is_dir()
-            || !state.path.file_name().and_then(|name| name.to_str())
+            || !state
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("polaris-worker-"))
         {
             return None;
         }
-        Some(Self { path: state.path, baseline: state.baseline, retained: true })
+        Some(Self {
+            path: state.path,
+            baseline: state.baseline,
+            retained: true,
+        })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -402,7 +366,7 @@ impl ChildWorkspace {
         let path = self.path.clone();
         let baseline = self.baseline.clone();
         let kept = tokio::task::spawn_blocking(move || {
-            if Snapshot::capture_including(&path, baseline.entries.keys(), Some(&baseline))
+            if Snapshot::capture_including(&path, baseline.entries.keys())
                 .is_ok_and(|after| baseline.changes(&after).is_empty())
                 && fs::remove_dir_all(&path).is_ok()
             {
@@ -428,7 +392,7 @@ impl ChildWorkspace {
 
     #[cfg(test)]
     pub(crate) fn recover(&mut self) -> String {
-        if Snapshot::capture_including(&self.path, self.baseline.entries.keys(), Some(&self.baseline))
+        if Snapshot::capture_including(&self.path, self.baseline.entries.keys())
             .is_ok_and(|after| self.baseline.changes(&after).is_empty())
             && fs::remove_dir_all(&self.path).is_ok()
         {
@@ -441,13 +405,14 @@ impl ChildWorkspace {
 }
 
 fn integrate_paths(child_path: &Path, baseline: &Snapshot, parent: &Path) -> io::Result<()> {
-    let after = Snapshot::capture_including(child_path, baseline.entries.keys(), Some(baseline))?;
-    let current = Snapshot::capture_including(parent, std::iter::empty(), Some(baseline))?;
+    let after = Snapshot::capture_including(child_path, baseline.entries.keys())?;
     let changes = baseline.changes(&after);
+    let current = Snapshot::capture_paths(parent, changes.iter().map(|path| path.to_path_buf()))?;
     for path in &changes {
         let target = parent.join(path);
         let current_entry = current.entries.get(*path);
-        if (current_entry != baseline.entries.get(*path) && current_entry != after.entries.get(*path))
+        if (current_entry != baseline.entries.get(*path)
+            && current_entry != after.entries.get(*path))
             || target
                 .ancestors()
                 .skip(1)
@@ -488,7 +453,6 @@ fn copy_and_hash_entry(source: &Path, target: &Path, entry: &Entry) -> io::Resul
             let mut writer = fs::File::create(target)?;
             let mut hasher = Sha256::new();
             let mut buf = [0u8; 64 * 1024];
-            let mut size = 0u64;
             loop {
                 let n = reader.read(&mut buf)?;
                 if n == 0 {
@@ -496,16 +460,12 @@ fn copy_and_hash_entry(source: &Path, target: &Path, entry: &Entry) -> io::Resul
                 }
                 writer.write_all(&buf[..n])?;
                 hasher.update(&buf[..n]);
-                size += n as u64;
             }
             drop(writer);
             fs::set_permissions(target, src_meta.permissions())?;
-            let dst_meta = fs::symlink_metadata(target)?;
             Ok(Entry::File {
                 digest: hasher.finalize().into(),
-                executable: meta_executable(&dst_meta),
-                size,
-                mtime_nanos: meta_mtime_nanos(&dst_meta),
+                executable: meta_executable(&src_meta),
             })
         }
         Entry::Link(link) => {
@@ -538,6 +498,32 @@ fn copy_entry(source: &Path, target: &Path, entry: &Entry) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserved_timestamp_does_not_hide_a_same_size_edit() {
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("input.txt");
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write = |data: &str| {
+            fs::write(&target, data).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&target)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        write("AAAA");
+        let baseline = Snapshot::capture(parent.path()).unwrap();
+        let mut worker = ChildWorkspace::create(parent.path(), &baseline).unwrap();
+        fs::write(worker.path().join("input.txt"), "CCCC").unwrap();
+        write("BBBB");
+
+        let delta = baseline.evidence(parent.path()).unwrap().unwrap();
+        assert_eq!(delta.paths, "modified: input.txt");
+        assert!(worker.integrate(parent.path()).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "BBBB");
+    }
 
     #[test]
     fn conflicting_changes_leave_the_parent_and_worker_versions_available() {
