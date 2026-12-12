@@ -217,8 +217,10 @@ async fn reflection_reuses_static_prefix_without_replaying_processed_evidence() 
     let first: serde_json::Value = serde_json::from_str(&captured[0].messages[1].content).unwrap();
     let second: serde_json::Value = serde_json::from_str(&captured[1].messages.last().unwrap().content).unwrap();
     assert_eq!(first["evidence"][0]["content"], "first observation");
-    assert_eq!(common["existing"][0]["truncated"], true);
-    assert!(existing.content.len() > common["existing"][0]["content"].as_str().unwrap().len());
+    assert!(common.get("existing").is_none());
+    assert_eq!(captured[0].messages[0].content, captured[2].messages[0].content);
+    assert_eq!(first["existing"][0]["truncated"], true);
+    assert!(existing.content.len() > first["existing"][0]["content"].as_str().unwrap().len());
     assert_eq!(second["evidence"].as_array().unwrap().len(), 1);
     assert_eq!(second["evidence"][0]["content"], "follow-up observation");
 }

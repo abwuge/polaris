@@ -265,3 +265,82 @@ async fn vector_backfill_advances_then_revisits_edits_behind_the_cursor() {
     }
     assert!(!service.index_one(&settings).await.unwrap());
 }
+
+#[tokio::test]
+async fn reflection_can_open_a_selected_original_and_ground_a_quote_in_the_middle() {
+    #[derive(Default)]
+    struct Reader(Mutex<Vec<LlmRequest>>);
+    #[async_trait::async_trait]
+    impl LlmClient for Reader {
+        async fn complete(&self, request: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+            let mut calls = self.0.lock().unwrap();
+            let data: Value = serde_json::from_str(&request.messages[1].content).unwrap();
+            let source = &data["evidence"][0];
+            let id = &source["id"];
+            assert_eq!(source["excerpted"], true);
+            assert_eq!(source["step"]["file"], "src/lookup.rs");
+            assert!(!source["content"].as_str().unwrap().contains("unique_branch"));
+            let answer = if calls.is_empty() {
+                json!({"open_evidence":[id]})
+            } else {
+                assert_eq!(calls.len(), 1);
+                assert!(request.response_input().starts_with(&calls[0].response_input()));
+                let opened: Value = serde_json::from_str(&request.messages.last().unwrap().content).unwrap();
+                let original = &opened["opened_evidence"][0];
+                assert_eq!(original["id"], *id);
+                assert!(original["content"].as_str().unwrap().contains("unique_branch"));
+                json!({"changes":[{
+                    "action":"create", "purpose":"source_navigation", "source_ids":[id],
+                    "title":"Find the branch", "content":"Inspect unique_branch for this lookup.",
+                    "confidence":0.9, "reason":"Avoid another search", "source_locator":"unique_branch",
+                    "evidence_quote":"fn unique_branch()"
+                }]})
+            };
+            calls.push(request);
+            Ok(LlmResponse { tool_calls: vec![], replay: None, text: answer.to_string(), usage: TokenUsage::default() })
+        }
+    }
+
+    let (_dir, service, task) = setup().await;
+    let text = format!("{}\nfn unique_branch() {{}}\n{}", "前文\n".repeat(2000), "后文\n".repeat(2000));
+    let observation = json!({"step":{"step":"read","file":"src/lookup.rs"},"observation":text}).to_string();
+    let source = service.store.memory_evidence(task, "tool_observation", &observation).await.unwrap();
+    service.store.memory_enqueue(task).await.unwrap();
+    let reader = Arc::new(Reader::default());
+    service.process_next_job(Some((reader.clone(), ModelId::new("reader")))).await.unwrap();
+    assert_eq!(reader.0.lock().unwrap().len(), 2);
+    let records = service.snapshot(None, None).await.unwrap().records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].source_ids, [source.id]);
+    assert_eq!(service.store.memory_task_evidence(task).await.unwrap()[0].content, observation);
+    assert!(service.store.memory_reflection_evidence(task, 1).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reflection_highlights_revisited_lines_without_accepting_them_as_independent_proof() {
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<LlmRequest>>);
+    #[async_trait::async_trait]
+    impl LlmClient for Capture {
+        async fn complete(&self, request: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+            self.0.lock().unwrap().push(request);
+            Ok(LlmResponse { tool_calls: vec![], replay: None,
+                text: json!({"changes":[]}).to_string(), usage: TokenUsage::default() })
+        }
+    }
+    let (_dir, service, task) = setup().await;
+    let key = r#"let cache_key = format!("pane-{ordinal}");"#;
+    let large = format!("{}\n{}\n{}", "前文\n".repeat(4000), key, "尾部\n".repeat(4000));
+    for (command, output) in [("cat panes.rs", large.as_str()), ("rg 'pane-{ordinal}'", key)] {
+        let observation = json!({"step":{"step":"run","command":command},"observation":output});
+        service.store.memory_evidence(task, "tool_observation", &observation.to_string()).await.unwrap();
+    }
+    service.store.memory_enqueue(task).await.unwrap();
+    let reader = Arc::new(Capture::default());
+    service.process_next_job(Some((reader.clone(), ModelId::new("reader")))).await.unwrap();
+    assert!(service.snapshot(None, None).await.unwrap().records.is_empty());
+    let calls = reader.0.lock().unwrap();
+    let data: Value = serde_json::from_str(&calls[0].messages[1].content).unwrap();
+    assert!(data["evidence"][0]["content"].as_str().unwrap().contains(key));
+    assert!(calls[0].messages[1].content.len() < large.len() / 4);
+}
