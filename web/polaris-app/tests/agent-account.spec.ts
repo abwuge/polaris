@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import type { ServerEvent } from '../src/lib/protocol/generated';
 import { openFixtureApp } from './app-fixture';
 import { expectNoHorizontalOverflow, expectUnobstructed } from './layout';
-import { openModels, plugin, provider, providerId } from './agent-fixture';
+import { agentModels, openModels, plugin, provider, providerId } from './agent-fixture';
 
 for (const width of [1280, 390]) test(`local sign-in shows quota on demand and disconnects only Polaris at ${width}px`, async ({ page }) => {
   await page.setViewportSize({ width, height: 780 });
@@ -24,6 +24,8 @@ for (const width of [1280, 390]) test(`local sign-in shows quota on demand and d
         case 'begin_account_login':
           expect(command.protocol).toBe('team');
           return { type: 'account_login_started', url: null };
+        case 'list_provider_models':
+          return { type: 'provider_models', provider_id: providerId, models: agentModels };
         case 'get_agent_usage':
           expect(command.provider_id).toBe(providerId);
           if (++usageCalls === 2) return { type: 'err', correlation: seq, message: '读取额度失败' };
@@ -51,7 +53,10 @@ for (const width of [1280, 390]) test(`local sign-in shows quota on demand and d
   ready = true;
   push({ type: 'providers_changed' });
   push({ type: 'account_login_finished', provider_id: providerId, error: null });
-  await page.getByRole('button', { name: /Team profile.*已连接/ }).click();
+  const card = page.getByRole('button', { name: /Team profile.*已连接/ });
+  await expect(card.getByText('Team profile', { exact: true })).toHaveCount(1);
+  await expect(card).toContainText('Team Suite');
+  await card.click();
   const disclosure = page.getByText('订阅余量', { exact: true });
   await expect(disclosure).toBeVisible();
   expect(usageCalls).toBe(0);
@@ -117,10 +122,7 @@ test('pinning all roles preserves the selected model and effort for just this ta
         case 'list_providers':
           return { type: 'provider_list', pending_login: null, protocols: ['team'], providers: [provider(true)] };
         case 'list_provider_models':
-          return { type: 'provider_models', provider_id: providerId, models: [{
-            id: 'suite', name: 'Team Suite', capabilities: null, cost_hint: null,
-            reasoning_efforts: ['fast', 'careful'], default_reasoning_effort: 'fast',
-          }] };
+          return { type: 'provider_models', provider_id: providerId, models: agentModels };
         case 'set_primary_model':
         case 'save_settings':
           writes.push(command.type);

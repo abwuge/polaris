@@ -1,13 +1,9 @@
 import { expect, test, type Page } from '@playwright/test';
 import type { AppSettings, Command, ModelOption, ProviderListItem } from '../src/lib/protocol/generated';
 import { openFixtureApp, respond } from './app-fixture';
-import { openModels, plugin, provider, providerId } from './agent-fixture';
+import { agentModels, openModels, plugin, provider, providerId } from './agent-fixture';
 import { expectNoHorizontalOverflow, expectUnobstructed } from './layout';
 
-const agentModels: ModelOption[] = [
-  { id: 'suite', name: 'Team Suite', capabilities: null, cost_hint: null, reasoning_efforts: ['fast', 'careful'], default_reasoning_effort: 'fast' },
-  { id: 'special', name: 'Specialized model', capabilities: null, cost_hint: null, reasoning_efforts: ['focused', 'thorough'], default_reasoning_effort: 'thorough' },
-];
 const apiModels: ModelOption[] = [
   { id: 'suite', name: 'API Suite', capabilities: null, cost_hint: null, reasoning_efforts: ['low', 'high'], default_reasoning_effort: 'high' },
 ];

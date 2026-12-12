@@ -327,6 +327,8 @@
               <div class="provider-list">
                 {#each session.providers as p (p.profile.id)}
                   {@const agent = session.isAgent(p.profile.protocol)}
+                  {@const protocol = protocolLabel(p.profile.protocol, availablePlugins)}
+                  {@const model = session.modelCatalogs[p.profile.id]?.models.find((m) => m.id === p.profile.default_model)}
                   <div
                     class="provider-card"
                     class:selected={selected === p.profile.id}
@@ -338,13 +340,13 @@
                     >
                       <div class="provider-title-row">
                         <strong>{p.profile.name}</strong>
-                        <span class="pill sm-pill">
-                          {protocolLabel(p.profile.protocol, availablePlugins)}
-                        </span>
+                        {#if protocol !== p.profile.name}
+                          <span class="pill sm-pill">{protocol}</span>
+                        {/if}
                         {#if p.account}
                           <span
                             class="pill sm-pill"
-                            class:success={p.account.authorized}
+                            class:success={agent ? p.ready : p.account.authorized}
                             class:warn={p.account.signed_in && !p.account.authorized}
                           >
                             {agent ? (p.ready ? "已连接" : "已断开") :
@@ -354,8 +356,8 @@
                           <span class="pill sm-pill success">密钥已配置</span>
                         {/if}
                       </div>
-                      <span class="provider-sub">
-                        {p.profile.default_model || "未指定默认模型"}
+                      <span class="provider-sub" title={p.profile.default_model}>
+                        {model?.name || p.profile.default_model || "未指定默认模型"}
                         {#if p.account?.email}
                           · {p.account.email}
                         {/if}

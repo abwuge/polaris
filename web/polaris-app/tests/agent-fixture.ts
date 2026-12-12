@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import type { PluginInfo, ProviderListItem } from '../src/lib/protocol/generated';
+import type { ModelOption, PluginInfo, ProviderListItem } from '../src/lib/protocol/generated';
 
 export const providerId = 'layout-provider';
 export const plugin: PluginInfo = {
@@ -8,11 +8,16 @@ export const plugin: PluginInfo = {
     id: 'team', name: 'Team', description: 'Agent fixture', version: 3, kind: 'agent',
     embedding_space: null, settings: [], browser_extension: false,
     account: {
-      protocol: 'team', name: 'Team', login: '连接本机账号', pending: '正在连接本机账号',
+      protocol: 'team', name: 'Team profile', login: '连接本机账号', pending: '正在连接本机账号',
       usage_url: null, cost_description: 'subscription',
     },
   },
 };
+
+export const agentModels: ModelOption[] = [
+  { id: 'suite', name: 'Team Suite', capabilities: null, cost_hint: null, reasoning_efforts: ['fast', 'careful'], default_reasoning_effort: 'fast' },
+  { id: 'special', name: 'Specialized model', capabilities: null, cost_hint: null, reasoning_efforts: ['focused', 'thorough'], default_reasoning_effort: 'thorough' },
+];
 
 export function provider(ready: boolean): ProviderListItem {
   return {
