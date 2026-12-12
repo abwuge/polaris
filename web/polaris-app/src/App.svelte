@@ -430,31 +430,28 @@
 
     <div class="sidebar-tasks" role="list" aria-label="任务列表">
       {#each filteredTasks as task (task.id)}
+        {@const title = task.title || task.goal_text || "图片对话"}
         <div class="task-row" role="listitem">
           <button
             class="task-item"
+            title={`${title}\n${taskStatusLabel(task.status)}`}
             class:selected={session.view === "tasks" && selectedRoot === task.id}
             onclick={() => selectTask(task.id)}
             oncontextmenu={(event) => openTaskMenu(task, event)}
           >
-            <div class="task-item-top">
-              <span
-                class="status-dot"
-                class:running={task.status === "running"}
-                class:succeeded={task.status === "succeeded"}
-                class:failed={task.status === "failed"}
-                class:halted={task.status === "halted"}
-              ></span>
-              <span class="task-item-title">{task.title || task.goal_text || "图片对话"}</span>
-            </div>
-            <div class="task-item-meta">
-              <span>{taskStatusLabel(task.status)}</span>
-            </div>
+            <span
+              class="status-dot"
+              class:running={task.status === "running"}
+              class:succeeded={task.status === "succeeded"}
+              class:failed={task.status === "failed"}
+              class:halted={task.status === "halted"}
+            ></span>
+            <span class="task-item-title"><span>{title}</span></span>
           </button>
           <button
             class="icon-btn task-actions"
             type="button"
-            aria-label={`对话操作：${task.title || task.goal_text || "图片对话"}`}
+            aria-label={`对话操作：${title}`}
             aria-haspopup="menu"
             aria-expanded={taskMenu?.task.id === task.id}
             onclick={(event) => openTaskMenu(task, event)}
@@ -614,10 +611,9 @@
 
 <style>
   .task-row { position: relative; }
-  .task-row .task-item { padding-right: 37px; }
   button.task-actions {
     position: absolute;
-    inset-block-start: 5px;
+    inset-block-start: calc(50% - 14px);
     inset-inline-end: 4px;
     width: 28px;
     height: 28px;

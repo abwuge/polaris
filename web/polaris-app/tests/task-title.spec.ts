@@ -42,4 +42,41 @@ test('task title replaces the fallback without changing the selected conversatio
   await expect(row).toContainText(title);
   await expect(row).toHaveClass(/\bselected\b/);
   await expect(conversation.locator('article.msg').filter({ hasText: runningTask })).toBeVisible();
+  await expect(row).toHaveAttribute('title', `${title}\n运行中`);
+  await expect(row).toHaveText(title);
+});
+
+test('only overflowing task titles scroll, without adding a status line', async ({ page }) => {
+  const titles = ['短标题', '这是需要滚动显示的任务标题'.repeat(8)];
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'list_tasks') return { type: 'task_list', tasks: titles.map((title, i) => ({
+        id: `layout-task-${i}`, owner: null, title, goal_text: runningTask,
+        status: 'running' as const, workspace: '/workspace/layout',
+      })) };
+    },
+  });
+  for (const title of titles) {
+    const row = page.locator('.task-item').filter({ hasText: title });
+    await row.hover();
+    await expect(row).toHaveAttribute('title', `${title}\n运行中`);
+    await expect(row).toHaveText(title);
+    const metrics = await row.locator('.task-item-title > span').evaluate(text => {
+      const clip = text.parentElement!;
+      const animation = text.getAnimations()[0];
+      animation.pause();
+      animation.currentTime = 0;
+      const start = text.getBoundingClientRect();
+      animation.currentTime = Number(animation.effect!.getTiming().duration);
+      const end = text.getBoundingClientRect();
+      return { moved: start.left - end.left, gap: end.right - clip.getBoundingClientRect().right,
+        lines: start.height / parseFloat(getComputedStyle(text).lineHeight) };
+    });
+    expect(metrics.lines).toBeCloseTo(1, 1);
+    expect(metrics.gap).toBeCloseTo(0, 0);
+    if (title === titles[0]) expect(metrics.moved).toBe(0);
+    else expect(metrics.moved).toBeGreaterThan(0);
+  }
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await expect(page.locator('.task-item-title > span').last()).toHaveCSS('animation-name', 'none');
 });
