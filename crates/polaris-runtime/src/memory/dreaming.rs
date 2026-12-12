@@ -1,6 +1,6 @@
 //! Idle, evidence-grounded consolidation over small groups of existing memories.
 use super::{
-    cosine, lexical_score, query_words, reflection::json_response, valid,
+    cosine, lexical_score, query_words, reflection::maintenance_json, valid,
     MemoryService,
 };
 use crate::{
@@ -465,7 +465,7 @@ impl MemoryService {
             w.evidence.truncated=true;
             request.messages[0].content=serde_json::to_string(&entries)?;
         };
-        let response: serde_json::Value=serde_json::from_str(json_response(&answer))?;
+        let response: serde_json::Value=serde_json::from_str(maintenance_json(&*client, &answer))?;
         *continue_review=response["continue_review"].as_bool().unwrap_or(false);
         let decision: Decision = serde_json::from_value(response)?;
         let find = |id: &str| {

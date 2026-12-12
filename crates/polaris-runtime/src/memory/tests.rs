@@ -1,5 +1,7 @@
 #[path = "agent_context_tests.rs"]
 mod agent_context_tests;
+#[path = "agent_maintenance_tests.rs"]
+mod agent_maintenance_tests;
 #[path = "receipt_tests.rs"]
 mod receipt_tests;
 use super::*;
