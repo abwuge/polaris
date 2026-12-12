@@ -181,3 +181,21 @@ test('task assignments stay readable above a long activity feed', async ({ page 
   await last.scrollIntoViewIfNeeded();
   await expect(last).toBeInViewport({ ratio: 0.95 });
 });
+
+test('tools can precede turn usage without showing zero consumption', async ({ page }) => {
+  const { send } = await openTask(page);
+  const progress = { ...snapshot.progress, steps: 43 };
+  send({ type: 'task_progress', task_id: task, progress });
+  await page.getByRole('button', { name: '运行详情' }).click();
+  const metrics = page.locator('.metric-value');
+  await expect(metrics).toContainText(['43 步', '待统计', '待统计']);
+  await expect(page.getByLabel('累计模型用量')).toHaveCount(0);
+  send({ type: 'task_status_changed', task_id: task, status: 'aborted' });
+  await expect(metrics).toContainText(['未记录', '未记录']);
+  const recorded = { ...usage, metered_events: 1, input_tokens: 84, output_tokens: 16 };
+  send({ type: 'task_progress', task_id: task, progress: {
+    ...progress, tokens_used: 100, recorded_usage: recorded, subtree_usage: recorded,
+  } });
+  await expect(metrics).toContainText(['100 tokens', '100 累计 tokens']);
+  await expect(page.getByLabel('累计模型用量')).toContainText('输入 84');
+});

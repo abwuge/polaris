@@ -34,6 +34,8 @@
   const ownedTasks = $derived(session.tasks.filter((task) => task.owner?.task_id === session.selected));
   let showTreeUsage = $state(true);
   const displayedUsage = $derived(showTreeUsage ? session.progress.subtree_usage : session.progress.recorded_usage);
+  // An agent may finish many tools before its first turn reports usage.
+  const missingUsage = $derived(session.status === "running" ? "待统计" : "未记录");
 
   let activeChannel = $state("assistant");
   let panel = $state<"team" | "activity" | null>(null);
@@ -514,15 +516,16 @@
               </div>
               <div class="metric-card" title="本次运行用量，包含可取得的检索开销；继续执行时重新计量">
                 <span class="metric-label"><Cpu size={11} /> 本次运行</span>
-                <strong class="metric-value tabular">{formatTokens(session.progress.tokens_used)} tokens</strong>
+                <strong class="metric-value tabular">
+                  {session.progress.tokens_used ? formatTokens(session.progress.tokens_used) + " tokens" : missingUsage}
+                </strong>
               </div>
               <div class="metric-card" title="累计已记录业务模型用量，不等于供应商账单">
                 <span class="metric-label">{showTreeUsage ? "子树累计" : "本任务累计"}</span>
                 <strong class="metric-value tabular">
-                  {formatTokens(
-                    displayedUsage.input_tokens +
-                      displayedUsage.output_tokens,
-                  )} 累计 tokens
+                  {displayedUsage.metered_events
+                    ? formatTokens(displayedUsage.input_tokens + displayedUsage.output_tokens) + " 累计 tokens"
+                    : missingUsage}
                 </strong>
               </div>
             </div>
@@ -544,19 +547,21 @@
               <button type="button" class="sm ghost" aria-pressed={showTreeUsage}
                 onclick={() => showTreeUsage = !showTreeUsage}>{showTreeUsage ? "仅本任务" : "包含下级任务"}</button>
             {/if}
-            <div class="ws-metrics" aria-label="累计模型用量">
-              <span class="metric-chip tabular">输入 {formatTokens(displayedUsage.input_tokens)}</span>
-              <span class="metric-chip tabular">输出 {formatTokens(displayedUsage.output_tokens)}</span>
-              <span class="metric-chip tabular">缓存 {formatTokens(displayedUsage.cached_input_tokens)}</span>
-              {#if displayedUsage.input_tokens_without_cache_breakdown > 0}
-                <span
-                  class="metric-chip tabular"
-                  title="这些输入没有提供缓存命中量，不能视为未缓存"
-                >
-                  缓存未知 {formatTokens(displayedUsage.input_tokens_without_cache_breakdown)}
-                </span>
-              {/if}
-            </div>
+            {#if displayedUsage.metered_events}
+              <div class="ws-metrics" aria-label="累计模型用量">
+                <span class="metric-chip tabular">输入 {formatTokens(displayedUsage.input_tokens)}</span>
+                <span class="metric-chip tabular">输出 {formatTokens(displayedUsage.output_tokens)}</span>
+                <span class="metric-chip tabular">缓存 {formatTokens(displayedUsage.cached_input_tokens)}</span>
+                {#if displayedUsage.input_tokens_without_cache_breakdown > 0}
+                  <span
+                    class="metric-chip tabular"
+                    title="这些输入没有提供缓存命中量，不能视为未缓存"
+                  >
+                    缓存未知 {formatTokens(displayedUsage.input_tokens_without_cache_breakdown)}
+                  </span>
+                {/if}
+              </div>
+            {/if}
 
             <TaskAssignments {session} />
 
