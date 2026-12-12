@@ -1,0 +1,469 @@
+//! One unmodified agy ACP process owns one assignment and its follow-ups.
+use std::{collections::HashSet, time::Duration};
+
+use anyhow::{bail, ensure, Context, Result};
+use futures_util::StreamExt;
+use polaris_core::{ImageAttachment, ModelOption, ReasoningEffort};
+use polaris_plugin_sdk::{
+    agent::{AgentAssignment, AgentEvent},
+    llm::{ModelId, TokenUsage},
+};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::{
+    io::AsyncWriteExt,
+    process::{Child, ChildStdin, ChildStdout},
+    sync::{mpsc, oneshot},
+    time::{sleep_until, timeout, Instant},
+};
+use tokio_util::codec::{FramedRead, LinesCodec};
+
+use crate::{cli, mcp::Server};
+
+const OPEN_TIMEOUT: Duration = Duration::from_secs(45);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const LOST: &str = "Antigravity 会话中断，请检查 agy 登录和网络连接";
+const MODEL: &str = "Antigravity 未确认所选模型和思考强度，请刷新模型列表";
+const PROTOCOL: &str = "当前 agy 未提供所需的 ACP 功能，请更新 Antigravity CLI";
+pub type Message = (String, Vec<ImageAttachment>);
+
+pub async fn models() -> Result<Vec<ModelOption>> {
+    timeout(OPEN_TIMEOUT, async {
+        let (mut client, config) = Client::open("", None).await?;
+        let catalog = client.catalog(&config).await;
+        client.close(false).await;
+        catalog
+    })
+    .await
+    .context("读取 Antigravity 模型列表超时")?
+}
+
+pub async fn run(
+    assignment: AgentAssignment,
+    server: &Server,
+    events: &mpsc::Sender<AgentEvent>,
+    mut messages: mpsc::Receiver<Message>,
+    mut stop: oneshot::Receiver<()>,
+    email: &str,
+) -> Result<()> {
+    let opening = timeout(OPEN_TIMEOUT, async {
+        cli::verify(email).await?;
+        let (mut client, options) = Client::open(&assignment.instructions, Some(server)).await?;
+        client.bind(&options, &assignment.model).await?;
+        cli::verify(email).await?;
+        server.bind(&client.session)?;
+        Ok::<_, anyhow::Error>(client)
+    });
+    // Revoke the endpoint, including outstanding callbacks, before waiting
+    // for a cooperative ACP shutdown.
+    let mut client;
+    let result = {
+        let serving = server.serve();
+        tokio::pin!(serving);
+        client = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            result = &mut serving => return result,
+            response = opening => response.context("启动 Antigravity 会话超时")??,
+        };
+        tokio::select! {
+            biased;
+            _ = stop => Ok(()),
+            result = &mut serving => result,
+            result = client.drive(assignment, server, events, &mut messages) => result,
+        }
+    };
+    client.close(true).await;
+    result
+}
+
+struct Client {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: FramedRead<ChildStdout, LinesCodec>,
+    _dir: TempDir,
+    session: String,
+    next_id: u64,
+    images: bool,
+}
+
+impl Client {
+    async fn open(instructions: &str, server: Option<&Server>) -> Result<(Self, Value)> {
+        let (mut command, dir) = cli::acp(instructions)?;
+        let cwd = command
+            .as_std()
+            .get_current_dir()
+            .context("会话工作目录缺失")?
+            .to_owned();
+        let mut child = command.spawn().context("启动 agy acp 失败")?;
+        let mut client = Self {
+            stdin: child.stdin.take().context(LOST)?,
+            stdout: FramedRead::new(
+                child.stdout.take().context(LOST)?,
+                LinesCodec::new_with_max_length(16 * 1024 * 1024),
+            ),
+            child,
+            _dir: dir,
+            session: String::new(),
+            next_id: 0,
+            images: false,
+        };
+        let hello = client
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion":1, "clientCapabilities":{},
+                    "clientInfo":{"name":"polaris","version":env!("CARGO_PKG_VERSION")}
+                }),
+            )
+            .await?;
+        ensure!(hello["protocolVersion"] == 1, PROTOCOL);
+        let capabilities = &hello["agentCapabilities"];
+        client.images = capabilities["promptCapabilities"]["image"] == true;
+        let servers = server.map_or_else(|| json!([]), Server::servers);
+        ensure!(
+            servers == json!([]) || capabilities["mcpCapabilities"]["http"] == true,
+            PROTOCOL
+        );
+        let opened = client
+            .call("session/new", json!({"cwd":cwd, "mcpServers":servers}))
+            .await?;
+        client.session = opened["sessionId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context(PROTOCOL)?
+            .to_owned();
+        Ok((client, opened))
+    }
+
+    async fn catalog(&mut self, initial: &Value) -> Result<Vec<ModelOption>> {
+        let selection = option(initial, "model").context(PROTOCOL)?;
+        let mut catalog = Vec::new();
+        for model in selection["options"].as_array().context(PROTOCOL)? {
+            let id = model["value"].as_str().context(PROTOCOL)?;
+            let options = self.set("model", id).await?;
+            if let Some(entry) = model_option(model, &options) {
+                catalog.push(entry);
+            }
+        }
+        ensure!(
+            !catalog.is_empty(),
+            "此 Google 账号没有可选择思考强度的模型"
+        );
+        catalog.sort_by_key(|model| selection["currentValue"] != model.id);
+        Ok(catalog)
+    }
+
+    async fn bind(&mut self, initial: &Value, model: &ModelId) -> Result<()> {
+        ensure!(available(initial, "model", &model.id), MODEL);
+        let options = self.set("model", &model.id).await?;
+        let effort = model.effort.as_str();
+        ensure!(available(&options, "thought_level", effort), MODEL);
+        let applied = self.set("thought_level", effort).await?;
+        check_binding(&applied, model)
+    }
+
+    async fn set(&mut self, key: &str, value: &str) -> Result<Value> {
+        let result = self
+            .call(
+                "session/set_config_option",
+                json!({
+                    "sessionId":self.session, "configId":key, "value":value
+                }),
+            )
+            .await?;
+        ensure!(
+            option(&result, key).is_some_and(|item| item["currentValue"] == value),
+            MODEL
+        );
+        Ok(result)
+    }
+
+    async fn write(&mut self, frame: Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&frame)?;
+        bytes.push(b'\n');
+        timeout(Duration::from_secs(15), self.stdin.write_all(&bytes))
+            .await
+            .context(LOST)?
+            .context(LOST)
+    }
+
+    async fn send(&mut self, method: &str, params: Value) -> Result<u64> {
+        self.next_id += 1;
+        self.write(json!({"jsonrpc":"2.0","id":self.next_id,"method":method,"params":params}))
+            .await?;
+        Ok(self.next_id)
+    }
+
+    async fn read(&mut self) -> Result<Value> {
+        let line = self.stdout.next().await.context(LOST)?.context(LOST)?;
+        serde_json::from_str(&line).context("agy 返回无效 ACP 数据")
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.send(method, params).await?;
+        loop {
+            let mut frame = self.read().await?;
+            if frame.get("method").is_some() {
+                self.answer(&frame, None).await?;
+            } else if frame["id"] == id {
+                check_error(&frame)?;
+                return Ok(frame["result"].take());
+            }
+        }
+    }
+
+    async fn answer(&mut self, request: &Value, server: Option<&Server>) -> Result<()> {
+        let Some(id) = request.get("id") else {
+            return Ok(());
+        };
+        let mut response = json!({"jsonrpc":"2.0","id":id});
+        if request["method"] == "session/request_permission" {
+            let params = &request["params"];
+            let allow = server.is_some_and(|s| s.permits(params));
+            response["result"] = permission(params, allow);
+        } else {
+            response["error"] = json!({"code":-32601,"message":"Method not found"});
+        }
+        self.write(response).await
+    }
+
+    async fn prompt(&mut self, text: String, images: Vec<ImageAttachment>) -> Result<u64> {
+        ensure!(images.is_empty() || self.images, "当前 agy 不支持图片输入");
+        let mut prompt = vec![json!({"type":"text","text":text})];
+        for image in images {
+            prompt.push(json!({"type":"image", "mimeType":image.mime.as_str(), "data":image.data}));
+        }
+        self.send(
+            "session/prompt",
+            json!({"sessionId":self.session,"prompt":prompt}),
+        )
+        .await
+    }
+
+    async fn drive(
+        &mut self,
+        assignment: AgentAssignment,
+        server: &Server,
+        events: &mpsc::Sender<AgentEvent>,
+        messages: &mut mpsc::Receiver<Message>,
+    ) -> Result<()> {
+        let first = self.prompt(assignment.goal, assignment.images).await?;
+        let mut prompts = HashSet::from([first]);
+        let mut usage: Option<TokenUsage> = None;
+        let mut warning = false;
+        let mut progress = Instant::now();
+        loop {
+            let frame = tokio::select! {
+                biased;
+                message = messages.recv() => {
+                    let Some((text, images)) = message else { return Ok(()) };
+                    let id = self.prompt(text, images).await?;
+                    prompts.insert(id);
+                    progress = Instant::now();
+                    continue;
+                }
+                _ = sleep_until(progress + IDLE_TIMEOUT), if !prompts.is_empty() => {
+                    // CLI quota retries can otherwise keep returning empty
+                    // polls indefinitely. Host tools have their own deadlines.
+                    ensure!(server.awaiting_host(), "Antigravity 5 分钟没有返回进度，请检查额度和网络连接");
+                    progress = Instant::now();
+                    continue;
+                }
+                frame = self.read() => frame?,
+            };
+            if frame["method"] == "session/update" {
+                let params = &frame["params"];
+                if params["sessionId"] != self.session {
+                    continue;
+                }
+                let update = &params["update"];
+                match update["sessionUpdate"].as_str() {
+                    Some("agent_message_chunk") => {
+                        progress = Instant::now();
+                        if let Some(text) = update["content"]["text"].as_str() {
+                            warning |= text.trim_start().starts_with('⚠');
+                            events.send(AgentEvent::Text(text.to_owned())).await?;
+                        }
+                    }
+                    Some("agent_thought_chunk" | "tool_call" | "tool_call_update") => {
+                        progress = Instant::now();
+                    }
+                    Some("config_option_update") => check_binding(update, &assignment.model)?,
+                    _ => {}
+                }
+            } else if frame.get("method").is_some() {
+                self.answer(&frame, Some(server)).await?;
+            } else if frame["id"].as_u64().is_some_and(|id| prompts.remove(&id)) {
+                check_error(&frame)?;
+                let response = &frame["result"];
+                if let Some(delta) = token_usage(&response["usage"]) {
+                    usage.get_or_insert_default().add(delta);
+                }
+                // Steering a running turn can resolve the previous request
+                // before the new request has executed any of its tools.
+                if !prompts.is_empty() {
+                    continue;
+                }
+                match response["stopReason"].as_str() {
+                    Some("end_turn") => {}
+                    Some("cancelled") => bail!("Antigravity 已取消任务"),
+                    Some("max_tokens" | "max_turn_requests") => {
+                        bail!("Antigravity 达到本轮生成上限")
+                    }
+                    _ => bail!("Antigravity 未完成本轮任务"),
+                }
+                ensure!(
+                    !(warning && usage.is_none()),
+                    "Antigravity 返回警告，未完成本轮任务，请检查额度与登录状态"
+                );
+                events
+                    .send(AgentEvent::Finished {
+                        usage: usage.take(),
+                    })
+                    .await?;
+                warning = false;
+            }
+        }
+    }
+
+    async fn close(mut self, cancel: bool) {
+        let _ = timeout(Duration::from_secs(1), async move {
+            if cancel {
+                self.write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}})).await?;
+            }
+            self.call("session/close", json!({"sessionId":self.session})).await?;
+            drop(self.stdin);
+            self.child.wait().await?;
+            Ok::<(), anyhow::Error>(())
+        }).await;
+        // kill_on_drop covers a stalled close or a cancelled handshake.
+    }
+}
+
+fn option<'a>(config: &'a Value, name: &str) -> Option<&'a Value> {
+    config["configOptions"]
+        .as_array()?
+        .iter()
+        .find(|item| item["id"] == name)
+}
+
+fn available(config: &Value, key: &str, value: &str) -> bool {
+    option(config, key)
+        .and_then(|o| o["options"].as_array())
+        .is_some_and(|values| values.iter().any(|entry| entry["value"] == value))
+}
+
+fn check_binding(config: &Value, model: &ModelId) -> Result<()> {
+    for (key, expected) in [
+        ("model", model.id.as_str()),
+        ("thought_level", model.effort.as_str()),
+        ("mode", "default"),
+    ] {
+        ensure!(
+            option(config, key).is_some_and(|item| item["currentValue"] == expected),
+            MODEL
+        );
+    }
+    Ok(())
+}
+
+fn model_option(model: &Value, options: &Value) -> Option<ModelOption> {
+    let thought = option(options, "thought_level")?;
+    let levels: Vec<String> = thought["options"]
+        .as_array()?
+        .iter()
+        .filter_map(|item| item["value"].as_str())
+        .filter(|level| ReasoningEffort::new(*level).is_ok())
+        .map(str::to_owned)
+        .collect();
+    if levels.is_empty() {
+        return None;
+    }
+    let default = thought["currentValue"]
+        .as_str()
+        .filter(|v| levels.iter().any(|s| s == v));
+    Some(ModelOption {
+        id: model["value"].as_str()?.to_owned(),
+        name: model["name"].as_str()?.to_owned(),
+        capabilities: None,
+        cost_hint: None,
+        limits: None,
+        reasoning_efforts: Some(levels),
+        default_reasoning_effort: default.map(str::to_owned),
+    })
+}
+
+fn permission(params: &Value, allow: bool) -> Value {
+    let kind = if allow { "allow_once" } else { "reject_once" };
+    let choice = params["options"]
+        .as_array()
+        .and_then(|options| options.iter().find(|item| item["kind"] == kind))
+        .and_then(|item| item["optionId"].as_str());
+    match choice {
+        Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
+        None => json!({"outcome":{"outcome":"cancelled"}}),
+    }
+}
+
+fn check_error(frame: &Value) -> Result<()> {
+    if let Some(error) = frame.get("error") {
+        match error["code"].as_i64() {
+            Some(-32000) => bail!("Antigravity 需要 Google 登录，请重新连接"),
+            Some(-32602) => bail!(MODEL),
+            _ => bail!(
+                "Antigravity 请求失败（ACP {}），请检查登录、额度和网络",
+                error["code"].as_i64().unwrap_or_default()
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn token_usage(usage: &Value) -> Option<TokenUsage> {
+    // agy excludes cache hits from inputTokens and already counts thought
+    // tokens in outputTokens. Polaris includes cached tokens in input_tokens.
+    let count = |key: &str| usage[key].as_u64().map(|n| n.min(u32::MAX as u64) as u32);
+    let cached_input_tokens = count("cachedReadTokens");
+    Some(TokenUsage {
+        input_tokens: count("inputTokens")?
+            .saturating_add(cached_input_tokens.unwrap_or_default())
+            .saturating_add(count("cachedWriteTokens").unwrap_or_default()),
+        cached_input_tokens,
+        output_tokens: count("outputTokens")?,
+        embedding_tokens: 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permissions_never_widen_to_a_persistent_grant() {
+        let params = json!({"options":[{"kind":"allow_always","optionId":"always"}]});
+        for allowed in [true, false] {
+            assert_eq!(
+                permission(&params, allowed)["outcome"]["outcome"],
+                "cancelled"
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_of_model_or_mode_invalidates_the_binding() {
+        let mut config = json!({"configOptions":[
+            {"id":"model","currentValue":"active"},
+            {"id":"thought_level","currentValue":"deep"},
+            {"id":"mode","currentValue":"default"}
+        ]});
+        let model = ModelId::new("active").with_effort(ReasoningEffort::new("deep").unwrap());
+        check_binding(&config, &model).unwrap();
+        for i in 0..3 {
+            let previous = config["configOptions"][i]["currentValue"].take();
+            config["configOptions"][i]["currentValue"] = json!("other");
+            assert!(check_binding(&config, &model).is_err());
+            config["configOptions"][i]["currentValue"] = previous;
+        }
+    }
+}

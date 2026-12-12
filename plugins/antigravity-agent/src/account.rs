@@ -1,0 +1,181 @@
+use std::{fs, path::PathBuf};
+
+use anyhow::{ensure, Context, Result};
+use polaris_core::{ProviderAccount, ProviderProfile};
+use polaris_plugin_sdk::llm::models::ConnectedAccount;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{acp, cli};
+
+const NOT_CONNECTED: &str = "请先连接本机 Antigravity 账号";
+const STALE: &str = "此登录请求已失效，请重新连接";
+
+/// One local agy login. Only the identity selected by the user is retained.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Account {
+    id: String,
+    email: String,
+    connected: bool,
+}
+
+impl Account {
+    pub async fn status(&self) -> ProviderAccount {
+        let signed_in = self.connected && cli::verify(&self.email).await.is_ok();
+        ProviderAccount {
+            email: self.email.clone(),
+            client_id: "agy".into(),
+            signed_in,
+            authorized: signed_in,
+        }
+    }
+}
+
+pub struct Registration {
+    root: PathBuf,
+    account: Option<Account>,
+    pending: Option<Uuid>,
+}
+
+impl Registration {
+    pub fn load(root: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&root)?;
+        let path = root.join("connection.json");
+        let account = if path.try_exists()? {
+            serde_json::from_slice(&fs::read(path)?)?
+        } else {
+            None
+        };
+        Ok(Self {
+            root,
+            account,
+            pending: None,
+        })
+    }
+
+    fn save(&mut self, account: Option<Account>) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
+        serde_json::to_writer(&mut file, &account)?;
+        file.persist(self.root.join("connection.json"))?;
+        self.account = account;
+        self.pending = None;
+        Ok(())
+    }
+
+    pub fn account(&self, id: &str) -> Option<Account> {
+        self.account.as_ref().filter(|a| a.id == id).cloned()
+    }
+
+    pub fn email(&self, id: &str) -> Result<String> {
+        Ok(self
+            .account(id)
+            .filter(|a| a.connected)
+            .context(NOT_CONNECTED)?
+            .email)
+    }
+
+    pub fn begin(&mut self, id: Option<String>) -> Result<Uuid> {
+        if let Some(id) = id {
+            ensure!(self.account(&id).is_some(), NOT_CONNECTED);
+        }
+        let attempt = Uuid::new_v4();
+        self.pending = Some(attempt);
+        Ok(attempt)
+    }
+
+    pub fn check_attempt(&self, id: Uuid) -> Result<()> {
+        ensure!(self.pending == Some(id), STALE);
+        Ok(())
+    }
+
+    pub async fn connect() -> Result<(String, Vec<polaris_core::ModelOption>)> {
+        let email = cli::login().await?;
+        let catalog = acp::models().await?;
+        cli::verify(&email).await?;
+        Ok((email, catalog))
+    }
+
+    pub fn finish(
+        &mut self,
+        attempt: Uuid,
+        email: String,
+        models: Vec<polaris_core::ModelOption>,
+    ) -> Result<ConnectedAccount> {
+        self.check_attempt(attempt)?;
+        let default_model = models
+            .first()
+            .context("Antigravity 没有可用的模型")?
+            .id
+            .clone();
+        let id = if let Some(account) = &self.account {
+            ensure!(
+                account.email == email,
+                "本机 agy 已切换 Google 账号，请先删除旧连接"
+            );
+            account.id.clone()
+        } else {
+            format!("antigravity-{}", Uuid::new_v4())
+        };
+        self.save(Some(Account {
+            id: id.clone(),
+            email,
+            connected: true,
+        }))?;
+        Ok(ConnectedAccount {
+            profile: ProviderProfile {
+                id,
+                name: "Antigravity".into(),
+                protocol: "antigravity".into(),
+                endpoint: String::new(),
+                model_catalog_url: None,
+                default_model,
+            },
+            models: Some(models),
+        })
+    }
+
+    pub fn disconnect(&mut self, id: &str, forget: bool) -> Result<bool> {
+        let Some(mut account) = self.account(id) else {
+            return Ok(false);
+        };
+        account.connected = false;
+        self.save((!forget).then_some(account))?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Vec<polaris_core::ModelOption> {
+        vec![serde_json::from_value(serde_json::json!({"id":"model","name":"Model"})).unwrap()]
+    }
+
+    #[test]
+    fn connection_survives_restart_without_rebinding_to_another_account() {
+        let data = tempfile::tempdir().unwrap();
+        let load = || Registration::load(data.path().to_owned()).unwrap();
+        let mut accounts = load();
+        let first = accounts.begin(None).unwrap();
+        let second = accounts.begin(None).unwrap();
+        let original = "owner@example.invalid";
+        assert!(accounts.finish(first, original.into(), sample()).is_err());
+        let id = accounts
+            .finish(second, original.into(), sample())
+            .unwrap()
+            .profile
+            .id;
+        assert_eq!(load().email(&id).unwrap(), original);
+        let pending = accounts.begin(Some(id.clone())).unwrap();
+        accounts.disconnect(&id, false).unwrap();
+        assert!(accounts.finish(pending, original.into(), sample()).is_err());
+        let reconnect = accounts.begin(Some(id.clone())).unwrap();
+        assert!(accounts
+            .finish(reconnect, "other@example.invalid".into(), sample())
+            .is_err());
+        assert!(load().email(&id).is_err());
+        accounts.disconnect(&id, true).unwrap();
+        assert!(load().account(&id).is_none());
+    }
+}

@@ -1,0 +1,240 @@
+//! Exercise the shipping worker over its actual SDK framing with no network
+//! access outside the scoped HTTP connection to a local fixture.
+#![cfg(unix)]
+
+use std::{fs, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    time::timeout,
+};
+use uuid::Uuid;
+
+struct Worker {
+    _process: Child,
+    home: TempDir,
+    input: ChildStdin,
+    output: Lines<BufReader<ChildStdout>>,
+    profile: Value,
+    seq: usize,
+}
+
+impl Worker {
+    async fn connect() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let agy = home.path().join("agy");
+        fs::write(&agy, include_str!("fixtures/agy.py")).unwrap();
+        fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut process = Command::new(env!("CARGO_BIN_EXE_polaris-antigravity-agent"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env("POLARIS_PLUGIN_DATA", home.path().join("plugin"))
+            .env("POLARIS_CREDENTIALS_DIR", "private")
+            .env("GEMINI_API_KEY", "not-for-agy")
+            .env("GOOGLE_API_KEY", "not-for-agy")
+            .env("GOOGLE_GEMINI_BASE_URL", "not-for-agy")
+            .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut worker = Self {
+            input: process.stdin.take().unwrap(),
+            output: BufReader::new(process.stdout.take().unwrap()).lines(),
+            _process: process,
+            home,
+            seq: 0,
+            profile: Value::Null,
+        };
+        assert_eq!(
+            worker.call("describe", Value::Null).await,
+            json!([polaris_plugin_sdk::plugin_io::VERSION, "antigravity-agent"])
+        );
+        let begin = worker.call("begin_login", Value::Null).await;
+        assert_eq!(begin[1], "");
+        let login = worker.call("finish_login", begin[0].clone()).await;
+        assert_eq!(login["models"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            login["models"][0]["reasoning_efforts"],
+            json!(["normal", "deep"])
+        );
+        assert_eq!(login["models"][1]["reasoning_efforts"], json!(["light"]));
+        assert_eq!(login["profile"]["default_model"], "active");
+        worker.profile = login["profile"].clone();
+        worker
+    }
+
+    async fn request(&mut self, method: &str, data: Value) -> Result<Value, String> {
+        self.seq += 1;
+        let message = json!({"Request":{"id":self.seq,"method":method,"data":data,"model":null}});
+        self.input
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = timeout(Duration::from_secs(15), self.output.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["id"], self.seq);
+        serde_json::from_value(frame["result"].clone()).unwrap()
+    }
+
+    async fn call(&mut self, method: &str, data: Value) -> Value {
+        self.request(method, data).await.unwrap()
+    }
+
+    async fn start(&mut self, tool: &str, goal: &str) -> Value {
+        let id = json!(Uuid::new_v4());
+        let tools = if goal == "tool" {
+            json!([{"type":"function","name":tool,"description":"role-specific",
+                "parameters":{"type":"object","properties":{"file":{"type":"string"},"intent":{"type":"string"}},
+                             "required":["file","intent"],"additionalProperties":false}}])
+        } else {
+            json!([])
+        };
+        let assignment = json!({
+            "model":{"model":"active","reasoning_effort":"deep"},
+            "instructions":format!("role-{tool}"),
+            "goal":goal, "tools":tools,
+            "images":[{"mime":"png","data":"ZGF0YQ=="}]
+        });
+        self.call("agent_start", json!([id, self.profile, assignment]))
+            .await;
+        id
+    }
+
+    async fn until(&mut self, id: &Value, key: &str) -> Vec<Value> {
+        let mut events = vec![];
+        for _ in 0..6 {
+            let batch = self.call("agent_poll", id.clone()).await;
+            events.extend(batch.as_array().unwrap().iter().cloned());
+            if events.iter().any(|e| e.get(key).is_some()) {
+                return events;
+            }
+            assert!(
+                events.iter().all(|e| e.get("failed").is_none()),
+                "{events:?}"
+            );
+        }
+        panic!("missing {key} event")
+    }
+
+    async fn close(&mut self, id: Value) {
+        self.call("agent_close", id).await;
+    }
+}
+
+#[tokio::test]
+async fn account_follows_google_identity_and_never_serves_raw_inference() {
+    let mut worker = Worker::connect().await;
+    let profile = worker.profile.clone();
+    let id = profile["id"].clone();
+    assert_eq!(worker.call("ready", profile.clone()).await, true);
+    let quota = worker.call("agent_usage", id.clone()).await;
+    assert_eq!(quota[0]["buckets"][0]["remaining_fraction"], 0.7);
+    for method in ["model_binding", "complete", "compact"] {
+        assert!(worker.request(method, Value::Null).await.is_err());
+    }
+    let account = worker.home.path().join("account");
+    fs::write(&account, "other@example.invalid").unwrap();
+    assert_eq!(worker.call("ready", profile.clone()).await, false);
+    assert!(worker.request("agent_usage", id.clone()).await.is_err());
+    let stale = worker.start("", "not sent").await;
+    worker.until(&stale, "failed").await;
+    assert!(!worker.home.path().join("prompts").exists());
+    worker.close(stale).await;
+    fs::write(&account, "fixture@example.invalid").unwrap();
+    assert_eq!(worker.call("sign_out", id.clone()).await, false);
+    assert_eq!(worker.call("ready", profile).await, false);
+    assert!(account.exists());
+    let begin = worker.call("begin_login", id.clone()).await;
+    let login = worker.call("finish_login", begin[0].clone()).await;
+    assert_eq!(login["profile"]["id"], id);
+    worker.call("forget", id.clone()).await;
+    assert_eq!(worker.call("account", id).await, Value::Null);
+    assert!(account.exists());
+}
+
+#[tokio::test]
+async fn concurrent_roles_only_accept_their_own_exactly_once_tool_results() {
+    let mut worker = Worker::connect().await;
+    let first = worker.start("read", "tool").await;
+    let second = worker.start("inspect", "tool").await;
+    for (role, other, name) in [(&first, &second, "read"), (&second, &first, "inspect")] {
+        let calls = worker.until(role, "tool").await;
+        assert_eq!(calls.len(), 1); // no thoughts, bogus notifications or foreign events
+        assert_eq!(calls[0]["tool"]["name"], name);
+        let args: Value =
+            serde_json::from_str(calls[0]["tool"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args, json!({"file":"project.txt","intent":"check"}));
+        let reply = json!({"tool_result":{
+            "call_id":calls[0]["tool"]["call_id"], "content":format!("answer-{name}"),
+            "is_error":name == "inspect"
+        }});
+        assert!(worker
+            .request("agent_input", json!([other, reply]))
+            .await
+            .is_err());
+        worker.call("agent_input", json!([role, reply])).await;
+        assert!(worker
+            .request("agent_input", json!([role, reply]))
+            .await
+            .is_err());
+        let events = worker.until(role, "finished").await;
+        assert_eq!(events[0]["text"], "received-tool");
+        assert_eq!(
+            events[1]["finished"]["usage"],
+            json!({
+                "input_tokens":120,"output_tokens":22,"cached_input_tokens":33,"embedding_tokens":0
+            })
+        );
+    }
+    worker.close(first).await;
+    worker.close(second).await;
+}
+
+#[tokio::test]
+async fn steering_suppresses_early_end_turn_and_disconnect_cancels_work() {
+    let mut worker = Worker::connect().await;
+    let id = worker.start("", "hold").await;
+    assert_eq!(worker.until(&id, "text").await[0]["text"], "ready");
+    for (text, total) in [("steer", 240), ("follow-up", 120)] {
+        worker
+            .call(
+                "agent_input",
+                json!([id,{"message":{"text":text,"images":[]}}]),
+            )
+            .await;
+        let events = worker.until(&id, "finished").await;
+        assert_eq!(events[0]["text"], format!("received-{text}"));
+        assert_eq!(events[1]["finished"]["usage"]["input_tokens"], total);
+    }
+    worker.close(id.clone()).await;
+    worker.close(id).await;
+    let active = worker.start("", "hold").await;
+    worker.until(&active, "text").await;
+    worker.call("sign_out", worker.profile["id"].clone()).await;
+    assert!(worker.home.path().join("cancelled").exists());
+    assert!(worker.request("agent_poll", active).await.is_err());
+}
+
+#[tokio::test]
+async fn an_unconfirmed_effort_or_a_cli_warning_cannot_succeed() {
+    let mut worker = Worker::connect().await;
+    let session = worker.start("refuse-effort", "not sent").await;
+    let failure = worker.until(&session, "failed").await;
+    assert!(failure[0]["failed"].as_str().unwrap().contains("思考强度"));
+    assert!(!worker.home.path().join("prompts").exists());
+    worker.close(session).await;
+    let session = worker.start("", "warning").await;
+    let events = worker.until(&session, "failed").await;
+    assert!(events.iter().all(|e| e.get("finished").is_none()));
+    worker.close(session).await;
+}

@@ -1,0 +1,17 @@
+{
+  "version": 3,
+  "id": "antigravity-agent",
+  "name": "Antigravity",
+  "description": "通过本机的官方 agy CLI 使用 Google 订阅额度，任务工具由 Polaris 提供。",
+  "kind": "agent",
+  "account": {
+    "protocol": "antigravity",
+    "name": "Antigravity",
+    "login": "连接本机 Google 账号",
+    "pending": "正在连接 Antigravity。若需授权，请在运行 Polaris 服务的电脑上完成 Google 登录。",
+    "usage_url": null,
+    "cost_description": "Antigravity subscription quota"
+  },
+  "settings": [],
+  "browser_extension": false
+}

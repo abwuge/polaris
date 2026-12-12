@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Offline peer for the actual plugin executable. Only talks to localhost."""
+import http.client
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.parse import urlparse
+import uuid
+
+home = Path.home()
+account = home / 'account'
+for key in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL',
+            'POLARIS_CREDENTIALS_DIR', 'POLARIS_PLUGIN_DATA'):
+    assert key not in os.environ
+
+args = sys.argv[1:]
+if args == ['login', '--status']:
+    if not account.exists():
+        sys.exit("Error: not signed in; run 'agy login' to sign in")
+    print(f'Signed in as {account.read_text()} (Google OAuth).')
+    sys.exit()
+if args == ['login']:
+    account.write_text('fixture@example.invalid')
+    sys.exit()
+if args == ['usage', '--json']:
+    print(json.dumps({'command': {'data': {'groups': [
+        {'name': 'Fleet', 'buckets': [{'window': '5h', 'remaining_fraction': 0.7}]}
+    ]}}}))
+    sys.exit()
+
+assert args[0] == 'acp'
+assert '--dangerously-skip-permissions' not in args and '--sandbox' in args
+assert '--include-default-customizations=false' in args
+assert args[args.index('--agent') + 1] == 'polaris-agent'
+profile = Path(args[args.index('--gemini-dir') + 1])
+settings = json.loads((profile / 'antigravity-cli/settings.json').read_text())
+assert settings['useG1Credits'] is False and settings['toolPermission'] == 'strict'
+assert profile.parent.stat().st_mode & 0o077 == 0
+role = Path('.agents/agents/polaris-agent.md').read_text()
+assert 'tools:\n  - manage_task\nmainAgent: true' in role
+
+sid = str(uuid.uuid4())
+model = 'active'
+effort = 'auto'
+levels = {'active': ['normal', 'deep'], 'other': ['light'], 'fixed': []}
+pending = None
+
+
+def send(**body):
+    print(json.dumps({'jsonrpc': '2.0', **body}), flush=True)
+
+
+def update(kind, text, target=sid):
+    send(method='session/update', params={
+        'sessionId': target, 'update': {
+            'sessionUpdate': kind, 'content': {'type': 'text', 'text': text}
+        }
+    })
+
+
+def option(key, current, values):
+    return {'id': key, 'currentValue': current, 'options': [
+        {'name': value.title(), 'value': value} for value in values
+    ]}
+
+
+def config():
+    options = [option('model', model, ['fixed', 'other', 'active']),
+               option('mode', 'default', ['default'])]
+    if levels[model]:
+        options.append(option('thought_level', effort, levels[model]))
+    return {'configOptions': options}
+
+
+def permission(name, tool, allowed, session=sid):
+    send(method='session/request_permission', id='approval', params={
+        'sessionId': session,
+        'toolCall': {'name': name, 'rawInput': {'ServerName': 'polaris', 'ToolName': tool}},
+        'options': [{'kind': 'allow_always', 'optionId': 'all'},
+                    {'kind': 'allow_once', 'optionId': 'once'},
+                    {'kind': 'reject_once', 'optionId': 'reject'}],
+    })
+    response = json.loads(sys.stdin.readline())
+    assert response['id'] == 'approval'
+    assert response['result']['outcome']['optionId'] == ('once' if allowed else 'reject')
+
+
+def mcp(method, params=None, authorized=True):
+    assert server.hostname == '127.0.0.1'
+    conn = http.client.HTTPConnection(server.hostname, server.port, timeout=5)
+    data = json.dumps({'jsonrpc': '2.0', 'method': method, 'id': 2, 'params': params or {}})
+    conn.request('POST', server.path if authorized else '/mcp/other', data,
+                 {'Content-Type': 'application/json'})
+    res = conn.getresponse()
+    assert res.status == (200 if authorized else 404)
+    body = res.read()
+    conn.close()
+    return json.loads(body) if authorized else None
+
+
+def receipt(request_id):
+    send(id=request_id, result={'stopReason': 'end_turn', 'usage': {
+        'inputTokens': 87, 'cachedReadTokens': 33, 'outputTokens': 22,
+        'thoughtTokens': 12, 'totalTokens': 142
+    }})
+
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    method, params = frame['method'], frame['params']
+    if method == 'initialize':
+        result = {'protocolVersion': 1, 'agentCapabilities': {
+            'mcpCapabilities': {'http': True}, 'promptCapabilities': {'image': True}}}
+    elif method == 'session/new':
+        assert params['cwd'] == os.getcwd()
+        if params['mcpServers']:
+            server = urlparse(params['mcpServers'][0]['url'])
+            mcp('tools/list', authorized=False)
+            mcp('initialize', {'protocolVersion': '2025-03-26'})
+            tools = mcp('tools/list')['result']['tools']
+            assert len(tools) == 1 and tools[0]['inputSchema']['required'] == ['file', 'intent']
+            tool = tools[0]['name']
+            assert 'role-' + tool in role and '"required":["file","intent"]' in role
+        result = dict(config(), sessionId=sid)
+    elif method == 'session/set_config_option':
+        assert params['sessionId'] == sid
+        if params['configId'] == 'model':
+            model = params['value']
+            effort = levels[model][0] if levels[model] else None
+        else:
+            assert params['configId'] == 'thought_level' and params['value'] in levels[model]
+            if 'refuse-effort' not in role:
+                effort = params['value']
+        result = config()
+    elif method == 'session/prompt':
+        assert params['sessionId'] == sid
+        assert model == 'active' and effort == 'deep'
+        prompt = params['prompt']
+        goal = prompt[0]['text']
+        with (home / 'prompts').open('a') as out:
+            out.write(goal + '\n')
+        if goal == 'hold':
+            pending = frame['id']
+            update('agent_message_chunk', 'ready')
+            continue
+        if pending:
+            receipt(pending)
+            pending = None
+        if goal == 'tool':
+            assert prompt[1] == {'type': 'image', 'mimeType': 'image/png', 'data': 'ZGF0YQ=='}
+            update('agent_thought_chunk', 'never publish')
+            update('agent_message_chunk', 'wrong assignment', 'other')
+            update('tool_call', 'not a callback')
+            permission('run_command', tool, False)
+            permission('call_mcp_tool', tool, False, 'foreign')
+            permission('call_mcp_tool', 'unavailable', False)
+            permission('call_mcp_tool', tool, True)
+            call = {'name': tool, 'arguments': {'file': 'project.txt', 'intent': 'check'},
+                    '_meta': {'antigravity.google/conversation_id': sid}}
+            assert 'error' in mcp('tools/call', dict(call, _meta={}))
+            assert 'error' in mcp('tools/call', dict(call, name='unavailable'))
+            answer = mcp('tools/call', call)['result']
+            assert answer['content'][0]['text'] == 'answer-' + tool
+            assert answer['isError'] == (tool == 'inspect')
+        if goal == 'warning':
+            update('agent_message_chunk', '⚠ API error')
+            send(id=frame['id'], result={'stopReason': 'end_turn'})
+            continue
+        update('agent_message_chunk', 'received-' + goal)
+        receipt(frame['id'])
+        continue
+    elif method == 'session/cancel':
+        if pending:
+            (home / 'cancelled').write_text(sid)
+        continue
+    elif method == 'session/close':
+        send(id=frame['id'], result={})
+        sys.exit()
+    else:
+        raise ValueError(method)
+    send(id=frame['id'], result=result)

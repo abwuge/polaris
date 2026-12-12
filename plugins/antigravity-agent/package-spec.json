@@ -1,0 +1,6 @@
+{
+  "worker": "polaris-antigravity-agent",
+  "features": [],
+  "client": null,
+  "extra_binaries": []
+}

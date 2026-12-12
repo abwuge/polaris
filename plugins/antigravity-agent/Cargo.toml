@@ -1,0 +1,36 @@
+[package]
+name = "polaris-antigravity-agent"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "AGPL-3.0-only"
+
+[dependencies]
+polaris-core = { path = "../../crates/polaris-core" }
+polaris-plugin-sdk = { path = "../../crates/polaris-plugin-sdk" }
+anyhow = "1.0"
+dirs = "6.0"
+futures-util = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.10"
+tokio = { version = "1.40", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+uuid = { version = "1.10", features = ["v4", "serde"] }
+
+[workspace]
+resolver = "2"
+
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

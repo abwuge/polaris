@@ -1,0 +1,361 @@
+//! A disposable, role-scoped Streamable HTTP endpoint. ACP tool notifications
+//! and permission requests are never interpreted as host tool invocations.
+use std::{
+    collections::{BTreeMap, HashMap},
+    convert::Infallible,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+
+use anyhow::{ensure, Context, Result};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    body::{Bytes, Incoming},
+    header::{CONTENT_TYPE, HOST, ORIGIN},
+    server::conn::http1,
+    service::service_fn,
+    Method, Request, Response, StatusCode,
+};
+use hyper_util::rt::TokioIo;
+use polaris_plugin_sdk::{agent::AgentEvent, llm::FunctionCall};
+use serde_json::{json, Value};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+    time::timeout,
+};
+use uuid::Uuid;
+
+pub struct Server {
+    listener: TcpListener,
+    endpoint: Arc<Endpoint>,
+}
+
+struct Endpoint {
+    host: String,
+    path: String,
+    tools: BTreeMap<String, Value>,
+    session: OnceLock<String>,
+    events: mpsc::Sender<AgentEvent>,
+    pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+}
+
+impl Server {
+    pub async fn open(functions: Vec<Value>, events: mpsc::Sender<AgentEvent>) -> Result<Self> {
+        let mut tools = BTreeMap::new();
+        for function in functions {
+            let name = function["name"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .context("工具名缺失")?;
+            ensure!(
+                function["parameters"].is_object(),
+                "工具 {name} 缺少参数说明"
+            );
+            let tool = json!({
+                "name":name, "description":function["description"].as_str().unwrap_or_default(),
+                "inputSchema":function["parameters"]
+            });
+            ensure!(tools.insert(name.to_owned(), tool).is_none(), "工具名重复");
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = Arc::new(Endpoint {
+            host: listener.local_addr()?.to_string(),
+            path: format!("/mcp/{}", Uuid::new_v4()),
+            tools,
+            session: OnceLock::new(),
+            events,
+            pending: Mutex::default(),
+        });
+        Ok(Self { listener, endpoint })
+    }
+
+    pub fn servers(&self) -> Value {
+        let ep = &self.endpoint;
+        if ep.tools.is_empty() {
+            return json!([]);
+        }
+        let url = format!("http://{}{}", ep.host, ep.path);
+        json!([{"type":"http", "name":"polaris", "url":url, "headers":[]}])
+    }
+
+    /// agy presents a generic call_mcp_tool wrapper. Keep the exact schemas
+    /// visible in the role instructions as well as in MCP tools/list.
+    pub fn append_reference(&self, instructions: &mut String) {
+        if self.endpoint.tools.is_empty() {
+            return;
+        }
+        instructions.push_str("\n\n## Polaris MCP tool reference\nUse call_mcp_tool with ServerName `polaris`, ToolName equal to the exact name, and Arguments matching its inputSchema. Include every required field, including nested fields, using the names below. Do not add extra fields. Omit unused optional fields. References to #/$defs resolve to shared optional field definitions in this document.\n");
+        instructions.push_str(&reference(&self.endpoint.tools).to_string());
+        instructions.push('\n');
+    }
+
+    pub fn bind(&self, id: &str) -> Result<()> {
+        ensure!(
+            self.endpoint.session.set(id.to_owned()).is_ok(),
+            "会话已绑定"
+        );
+        Ok(())
+    }
+
+    pub fn permits(&self, params: &Value) -> bool {
+        let call = &params["toolCall"];
+        let arguments = &call["rawInput"];
+        self.endpoint.matches(&params["sessionId"])
+            && call["name"] == "call_mcp_tool"
+            && arguments["ServerName"] == "polaris"
+            && self.endpoint.has_tool(&arguments["ToolName"])
+    }
+
+    pub fn awaiting_host(&self) -> bool {
+        !self.endpoint.pending.lock().unwrap().is_empty()
+    }
+
+    pub fn reply(&self, id: &str, content: String, is_error: bool) -> Result<()> {
+        let answer = self
+            .endpoint
+            .pending
+            .lock()
+            .unwrap()
+            .remove(id)
+            .context("工具请求不存在或已结束")?;
+        answer
+            .send(json!({"content":[{"type":"text","text":content}], "isError":is_error}))
+            .map_err(|_| anyhow::anyhow!("Antigravity 已取消工具请求"))
+    }
+
+    pub async fn serve(&self) -> Result<()> {
+        let mut clients = JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(_) = clients.join_next(), if !clients.is_empty() => {}
+                accepted = self.listener.accept(), if clients.len() < 64 => {
+                    let (stream, _) = accepted?;
+                    let endpoint = self.endpoint.clone();
+                    clients.spawn(async move {
+                        let service = service_fn(|request| async {
+                            Ok::<_, Infallible>(endpoint.handle(request).await)
+                        });
+                        let _ = http1::Builder::new()
+                            .timer(hyper_util::rt::TokioTimer::new())
+                            .header_read_timeout(Duration::from_secs(10))
+                            .serve_connection(TokioIo::new(stream), service).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+// Repeated optional metadata can dominate a large tool catalog. Keep the
+// required fields inline and leave the actual MCP schemas fully expanded.
+fn reference(tools: &BTreeMap<String, Value>) -> Value {
+    let mut fields = BTreeMap::new();
+    for tool in tools.values() {
+        let schema = &tool["inputSchema"];
+        for (name, field) in schema["properties"].as_object().into_iter().flatten() {
+            if required(schema, name) {
+                continue;
+            }
+            let (first, count) = fields.entry(name).or_insert((field, 0usize));
+            if *first == field {
+                *count += 1;
+            }
+        }
+    }
+    let mut catalog: Vec<_> = tools.values().cloned().collect();
+    let mut defs = serde_json::Map::new();
+    for (name, (field, count)) in fields {
+        if count < 2 {
+            continue;
+        }
+        let pointer = name.replace('~', "~0").replace('/', "~1");
+        let link = json!({"$ref":format!("#/$defs/{pointer}")});
+        if field.to_string().len() * (count - 1) <= link.to_string().len() * count + name.len() {
+            continue;
+        }
+        defs.insert(name.to_owned(), field.clone());
+        for tool in &mut catalog {
+            let schema = &mut tool["inputSchema"];
+            if !required(schema, name) && schema["properties"].get(name) == Some(field) {
+                schema["properties"][name] = link.clone();
+            }
+        }
+    }
+    json!({"$defs":defs, "tools":catalog})
+}
+
+fn required(schema: &Value, key: &str) -> bool {
+    schema["required"]
+        .as_array()
+        .is_some_and(|keys| keys.iter().any(|k| k == key))
+}
+
+type HttpResponse = Response<Full<Bytes>>;
+
+fn status(code: StatusCode) -> HttpResponse {
+    let mut res = Response::new(Full::default());
+    *res.status_mut() = code;
+    res
+}
+
+impl Endpoint {
+    fn matches(&self, id: &Value) -> bool {
+        self.session
+            .get()
+            .is_some_and(|session| id.as_str() == Some(session.as_str()))
+    }
+
+    fn has_tool(&self, name: &Value) -> bool {
+        name.as_str().is_some_and(|n| self.tools.contains_key(n))
+    }
+
+    async fn handle(&self, request: Request<Incoming>) -> HttpResponse {
+        if request.uri().path() != self.path
+            || request.headers().contains_key(ORIGIN)
+            || request
+                .headers()
+                .get(HOST)
+                .is_none_or(|host| host != self.host.as_str())
+        {
+            return status(StatusCode::NOT_FOUND);
+        }
+        if request.method() != Method::POST {
+            return status(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        let body = Limited::new(request.into_body(), 8 * 1024 * 1024);
+        let Ok(Ok(bytes)) = timeout(Duration::from_secs(10), body.collect()).await else {
+            return status(StatusCode::BAD_REQUEST);
+        };
+        let Ok(message) = serde_json::from_slice::<Value>(&bytes.to_bytes()) else {
+            return status(StatusCode::BAD_REQUEST);
+        };
+        let Some(id) = message.get("id") else {
+            return status(StatusCode::ACCEPTED);
+        };
+        let mut reply = json!({"jsonrpc":"2.0","id":id});
+        match self.rpc(&message).await {
+            Ok(data) => reply["result"] = data,
+            Err((code, message)) => reply["error"] = json!({"code":code,"message":message}),
+        }
+        let mut res = Response::new(Full::new(Bytes::from(reply.to_string())));
+        res.headers_mut()
+            .insert(CONTENT_TYPE, "application/json".parse().unwrap());
+        res
+    }
+
+    async fn rpc(&self, message: &Value) -> Result<Value, (i32, &'static str)> {
+        let params = &message["params"];
+        Ok(match message["method"].as_str() {
+            Some("initialize") => json!({
+                "protocolVersion":params["protocolVersion"], "capabilities":{"tools":{}},
+                "serverInfo":{"name":"polaris","version":env!("CARGO_PKG_VERSION")}
+            }),
+            Some("server/discover" | "ping") => json!({}),
+            Some("tools/list") => json!({"tools":self.tools.values().collect::<Vec<_>>()}),
+            Some("tools/call") => self.call(params).await?,
+            _ => return Err((-32601, "Method not found")),
+        })
+    }
+
+    async fn call(&self, params: &Value) -> Result<Value, (i32, &'static str)> {
+        if !self.matches(&params["_meta"]["antigravity.google/conversation_id"])
+            || !self.has_tool(&params["name"])
+            || params.get("arguments").is_some_and(|v| !v.is_object())
+        {
+            return Err((-32602, "Tool or session is outside the assignment"));
+        }
+        let call_id = Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        let closed = (-32000, "Assignment closed");
+        self.pending.lock().unwrap().insert(call_id.clone(), tx);
+        let _pending = Pending {
+            endpoint: self,
+            id: &call_id,
+        };
+        let call = FunctionCall {
+            call_id: call_id.clone(),
+            name: params["name"].as_str().unwrap().to_owned(),
+            arguments: params
+                .get("arguments")
+                .map_or_else(|| "{}".into(), Value::to_string),
+        };
+        self.events
+            .send(AgentEvent::Tool(call))
+            .await
+            .map_err(|_| closed)?;
+        rx.await.map_err(|_| closed)
+    }
+}
+
+/// Clean up a cancelled or disconnected HTTP request even if no host answer arrives.
+struct Pending<'a> {
+    endpoint: &'a Endpoint,
+    id: &'a str,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        self.endpoint.pending.lock().unwrap().remove(self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_reference_preserves_required_and_nested_schemas() {
+        let nested = json!({
+            "type":"array","items":{"type":"object","properties":{"target":{"type":"string"}},
+            "required":["target"],"additionalProperties":false}
+        });
+        let tool = |required: Vec<&str>| {
+            json!({"inputSchema":{
+                "type":"object", "properties":{"metadata":nested}, "required":required
+            }})
+        };
+        let tools = BTreeMap::from([
+            ("a".into(), tool(vec![])),
+            ("b".into(), tool(vec![])),
+            ("c".into(), tool(vec!["metadata"])),
+        ]);
+        let compact = reference(&tools);
+        assert_eq!(compact["$defs"]["metadata"], nested);
+        assert_eq!(
+            compact["tools"][0]["inputSchema"]["properties"]["metadata"]["$ref"],
+            "#/$defs/metadata"
+        );
+        assert_eq!(compact["tools"][2], tools["c"]);
+        assert_eq!(tools["a"]["inputSchema"]["properties"]["metadata"], nested);
+    }
+
+    #[tokio::test]
+    async fn cancelled_tool_callbacks_revoke_the_reply_handle() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let server = Server::open(
+            vec![json!({"name":"open","parameters":{"type":"object"}})],
+            tx,
+        )
+        .await
+        .unwrap();
+        server.bind("owner").unwrap();
+        let endpoint = server.endpoint.clone();
+        let handler = tokio::spawn(async move {
+            endpoint
+                .call(
+                    &json!({"name":"open","_meta":{"antigravity.google/conversation_id":"owner"}}),
+                )
+                .await
+        });
+        let Some(AgentEvent::Tool(call)) = rx.recv().await else {
+            panic!()
+        };
+        assert!(server.awaiting_host());
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        assert!(!server.awaiting_host());
+        assert!(server.reply(&call.call_id, String::new(), false).is_err());
+    }
+}
