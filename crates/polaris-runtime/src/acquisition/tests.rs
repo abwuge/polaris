@@ -270,7 +270,7 @@ async fn history_reads_preserve_original_ranges_and_do_not_grant_a_private_origi
     assert!(wire.contains("WITNESS"));
     assert!(!wire.contains("before WITNESS after"));
     assert!(!wire.contains("PRIVATE"));
-    sqlx::query("UPDATE chat_messages SET body=json_set(body,'$.private',json('true')) WHERE id=?")
+    sqlx::query("UPDATE chat_messages SET private=1, body=json_set(body,'$.private',json('true')) WHERE id=?")
         .bind(origin.id.to_string())
         .execute(&store.pool)
         .await

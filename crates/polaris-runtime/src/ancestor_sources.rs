@@ -30,8 +30,8 @@ impl Store {
             return Ok(page);
         }
         let sql = format!("WITH RECURSIVE parents(id) AS (
-            SELECT json_extract(body,'$.parent_id') FROM agent_nodes WHERE id=?2 AND task_id=?1
-            UNION SELECT json_extract(p.body,'$.parent_id') FROM agent_nodes p JOIN parents ON p.id=parents.id WHERE p.task_id=?1
+            SELECT parent_id FROM agent_nodes WHERE id=?2 AND task_id=?1
+            UNION SELECT p.parent_id FROM agent_nodes p JOIN parents ON p.id=parents.id WHERE p.task_id=?1
         ), inherited(id) AS (
             SELECT id FROM acquisitions WHERE task_id=?1 AND agent_id IN parents
             UNION SELECT node FROM acquisition_reads WHERE task_id=?1 AND agent_id IN parents
@@ -42,14 +42,15 @@ impl Store {
             json_extract(src.body,'$.content') AS content
         FROM inherited JOIN acquisitions n ON n.id=inherited.id JOIN chat_messages m ON m.id=n.anchor AND m.task_id=n.task_id
         JOIN tasks t ON t.id=n.task_id JOIN tasks reader ON reader.id=?1
-        LEFT JOIN memory_tasks consent ON consent.task_id=t.id JOIN json_each(n.sources) j
+        JOIN json_each(n.sources) j
         JOIN chat_messages src ON src.id=CASE json_extract(j.value,'$.source')
             WHEN 'message' THEN json_extract(j.value,'$.id') WHEN 'file' THEN n.anchor END
-        JOIN tasks source_owner ON source_owner.id=src.task_id LEFT JOIN memory_tasks sc ON sc.task_id=src.task_id
-        WHERE t.workspace=reader.workspace AND source_owner.workspace=reader.workspace AND coalesce(consent.enabled,1)=1 AND coalesce(sc.enabled,1)=1
-            AND coalesce(json_extract(m.body,'$.private'),0)=0 AND json_array_length(m.body,'$.recipients')=0 AND json_extract(m.body,'$.reply_to') IS NULL
-            AND coalesce(json_extract(src.body,'$.private'),0)=0 AND json_array_length(src.body,'$.recipients')=0 AND json_extract(src.body,'$.reply_to') IS NULL
-            AND json_extract(src.body,'$.sender.type')='role' AND json_extract(src.body,'$.kind') IN ('tool','delivery','reply')
+        JOIN tasks source_owner ON source_owner.id=src.task_id
+        WHERE t.workspace=reader.workspace AND source_owner.workspace=reader.workspace
+            AND t.memory_enabled=1 AND source_owner.memory_enabled=1
+            AND m.private=0 AND m.recipient_count=0 AND m.reply_to IS NULL
+            AND src.private=0 AND src.recipient_count=0 AND src.reply_to IS NULL
+            AND src.sender_type='role' AND src.kind IN ('tool','delivery','reply')
             AND {VISIBLE_ORIGINS} AND (n.id>?3 OR (n.id=?3 AND CAST(j.key AS INTEGER)>?4))
         ORDER BY n.id,CAST(j.key AS INTEGER)");
         let mut rows = sqlx::query(&sql)
@@ -240,7 +241,7 @@ mod tests {
         listed.sort_unstable();
         assert_eq!(listed, ids[..3].iter().map(|r| r.1).collect::<Vec<_>>());
         sqlx::query(
-            "UPDATE chat_messages SET body=json_set(body,'$.private',json('true')) WHERE id=?",
+            "UPDATE chat_messages SET private=1, body=json_set(body,'$.private',json('true')) WHERE id=?",
         )
         .bind(ids[1].0.to_string())
         .execute(&store.pool)

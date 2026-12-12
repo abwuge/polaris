@@ -97,8 +97,8 @@ pub(super) async fn validate_inputs(
             "SELECT body FROM memory_records
              WHERE id=? AND version=?
                AND NOT EXISTS(SELECT 1 FROM memory_sources s JOIN memory_evidence e ON e.id=s.source_id
-                 LEFT JOIN memory_tasks m ON m.task_id=e.task_id LEFT JOIN tasks t ON t.id=e.task_id
-                 WHERE s.memory_id=? AND (m.enabled=0 OR t.id IS NULL))",
+                 LEFT JOIN tasks t ON t.id=e.task_id
+                 WHERE s.memory_id=? AND (t.id IS NULL OR t.memory_enabled=0))",
         ).bind(id).bind(version).bind(id).fetch_optional(&mut **tx).await?;
         let current = current
             .as_deref()
@@ -353,12 +353,12 @@ impl MemoryService {
     async fn dream_entry(&self, record: &MemoryRecord) -> Result<Option<Entry>> {
         let rows = sqlx::query(
             "SELECT e.body,t.workspace FROM memory_sources s JOIN memory_evidence e ON e.id=s.source_id
-             JOIN tasks t ON t.id=e.task_id LEFT JOIN memory_tasks m ON m.task_id=t.id
+             JOIN tasks t ON t.id=e.task_id
              WHERE s.memory_id=? AND e.kind IN ('user_statement','tool_observation','acceptance_result')
-               AND t.status NOT IN ('pending','running') AND COALESCE(m.enabled,1)=1
+               AND t.status NOT IN ('pending','running') AND t.memory_enabled=1
                AND NOT EXISTS(SELECT 1 FROM memory_sources h JOIN memory_evidence x ON x.id=h.source_id
-                  LEFT JOIN memory_tasks opt ON opt.task_id=x.task_id LEFT JOIN tasks history ON history.id=x.task_id
-                  WHERE h.memory_id=s.memory_id AND (opt.enabled=0 OR history.id IS NULL))
+                  LEFT JOIN tasks history ON history.id=x.task_id
+                  WHERE h.memory_id=s.memory_id AND (history.id IS NULL OR history.memory_enabled=0))
              ORDER BY e.kind='acceptance_result' DESC, e.rowid DESC",
         ).bind(&record.id).fetch_all(&self.store.pool).await?;
         if rows.is_empty() {

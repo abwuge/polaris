@@ -248,12 +248,12 @@ impl Drop for Reservation {
 
 // Charge each request to its own task. Recursive ownership is only a
 // projection for admission; no duplicate parent ledger rows are written.
-const TREE_SPENT: &str = "WITH RECURSIVE ancestors(id) AS (
-    SELECT id FROM tasks WHERE id=? UNION ALL
-    SELECT o.owner_task_id FROM task_owners o JOIN ancestors a ON o.task_id=a.id
+const TREE_SPENT: &str = "WITH RECURSIVE ancestors(id, owner) AS (
+    SELECT id, owner_task_id FROM tasks WHERE id=? UNION ALL
+    SELECT p.id, p.owner_task_id FROM tasks p JOIN ancestors a ON p.id=a.owner
 ), tree(id) AS (
-    SELECT id FROM ancestors WHERE NOT EXISTS(SELECT 1 FROM task_owners WHERE task_id=ancestors.id)
-    UNION ALL SELECT o.task_id FROM task_owners o JOIN tree ON o.owner_task_id=tree.id
+    SELECT id FROM ancestors WHERE owner IS NULL
+    UNION ALL SELECT t.id FROM tasks t JOIN tree ON t.owner_task_id=tree.id
 )
 SELECT COALESCE(SUM(c.tokens),0) FROM tree JOIN task_request_costs c ON c.task_id=tree.id";
 

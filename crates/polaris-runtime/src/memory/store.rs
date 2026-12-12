@@ -44,9 +44,8 @@ impl Store {
             "CREATE VIEW IF NOT EXISTS memory_pending_evidence AS
              SELECT e.rowid AS evidence_row,e.id,e.task_id,e.body,t.status AS task_status
              FROM memory_evidence e JOIN tasks t ON t.id=e.task_id
-             LEFT JOIN memory_tasks m ON m.task_id=t.id
              LEFT JOIN memory_reflection_progress p ON p.task_id=t.id
-             WHERE COALESCE(m.enabled,1)=1 AND e.rowid>COALESCE(p.through_row,0)
+             WHERE t.memory_enabled=1 AND e.rowid>COALESCE(p.through_row,0)
              AND e.kind IN ('user_statement','acceptance_result','tool_observation')
              AND NOT EXISTS(SELECT 1 FROM memory_reflection_consumed c WHERE c.source_id=e.id)",
             "CREATE INDEX IF NOT EXISTS memory_reflection_requests_job ON memory_reflection_requests(job_id)",
@@ -57,7 +56,6 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_usages(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,body TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_vectors(memory_id TEXT NOT NULL, content_hash TEXT NOT NULL, model_key TEXT NOT NULL, chunk INTEGER NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(memory_id,model_key,chunk))",
             "CREATE TABLE IF NOT EXISTS memory_index_failures(memory_id TEXT NOT NULL,model_key TEXT NOT NULL,next_run INTEGER NOT NULL,PRIMARY KEY(memory_id,model_key))",
-            "CREATE TABLE IF NOT EXISTS memory_tasks(task_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_feedback(usage_id TEXT NOT NULL,memory_id TEXT NOT NULL,kind TEXT NOT NULL,note TEXT NOT NULL,PRIMARY KEY(usage_id,memory_id))",
         ] { sqlx::query(sql).execute(&self.pool).await?; }
         Ok(())
@@ -104,7 +102,7 @@ impl Store {
     }
     pub async fn memory_task_enabled(&self, id: TaskId) -> Result<bool> {
         Ok(
-            sqlx::query_scalar::<_, i64>("SELECT enabled FROM memory_tasks WHERE task_id=?")
+            sqlx::query_scalar::<_, i64>("SELECT memory_enabled FROM tasks WHERE id=?")
                 .bind(id.to_string())
                 .fetch_optional(&self.pool)
                 .await?
@@ -114,8 +112,11 @@ impl Store {
     }
     pub async fn set_memory_task_enabled(&self, id: TaskId, enabled: bool) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("INSERT INTO memory_tasks VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET enabled=excluded.enabled")
-            .bind(id.to_string()).bind(enabled).execute(&mut *tx).await?;
+        sqlx::query("UPDATE tasks SET memory_enabled=? WHERE id=?")
+            .bind(enabled)
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
         if enabled {
             Self::enqueue_reflection(&mut tx, Some(id), true).await?;
         }
@@ -288,7 +289,13 @@ impl Store {
             // Split records can share evidence. Suppress new uses without
             // blocking revisions of other records that already cite it.
             if actor != "user" {
-                let source=sqlx::query("SELECT e.content_hash,t.workspace FROM memory_evidence e JOIN tasks t ON t.id=e.task_id LEFT JOIN memory_tasks m ON m.task_id=t.id WHERE e.id=? AND COALESCE(m.enabled,1)=1").bind(id).fetch_optional(&mut **tx).await?;
+                let source = sqlx::query(
+                    "SELECT e.content_hash,t.workspace FROM memory_evidence e
+                     JOIN tasks t ON t.id=e.task_id WHERE e.id=? AND t.memory_enabled=1",
+                )
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await?;
                 let Some(source) = source else {
                     return Err(StoreError::Invalid("source is missing".into()));
                 };

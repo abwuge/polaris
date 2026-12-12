@@ -11,12 +11,12 @@ async fn run_event(
 ) {
     let event =
         serde_json::json!({"type":"tool_call","tool":"run","command":command,"exit_code":code});
-    sqlx::query("INSERT INTO events(task_id,seq,timestamp,kind_json,executor_intent) VALUES(?,?,'2026-01-01T00:00:00Z',?,?)")
-      .bind(task.to_string()).bind(seq).bind(event.to_string()).bind(intent).execute(&store.pool).await.unwrap();
-    sqlx::query("INSERT INTO event_agents VALUES(?,?,?)")
+    sqlx::query("INSERT INTO events(task_id,seq,timestamp,agent_id,kind_type,kind_json,executor_intent) VALUES(?,?,'2026-01-01T00:00:00Z',?,'tool_call',?,?)")
         .bind(task.to_string())
         .bind(seq)
         .bind(agent.to_string())
+        .bind(event.to_string())
+        .bind(intent)
         .execute(&store.pool)
         .await
         .unwrap();

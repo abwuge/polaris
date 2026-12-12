@@ -304,12 +304,11 @@ impl ConversationAccess<'_> {
 
 // Conversation tools may read public history across workspaces. Directed tool
 // output and replies to a private source belong to the original exchange.
-const PUBLIC_TRANSCRIPT: &str = "coalesce(json_extract(m.body, '$.private'), 0)=0
-    AND (json_extract(m.body, '$.kind')!='tool' OR json_array_length(m.body, '$.recipients')=0)
+const PUBLIC_TRANSCRIPT: &str = "m.private=0
+    AND (m.kind!='tool' OR m.recipient_count=0)
     AND NOT EXISTS (SELECT 1 FROM chat_messages parent
-        WHERE parent.task_id=m.task_id AND parent.id=json_extract(m.body, '$.reply_to')
-          AND (json_extract(parent.body, '$.private')=1
-            OR (json_extract(parent.body, '$.kind')='tool' AND json_array_length(parent.body, '$.recipients')>0)))";
+        WHERE parent.task_id=m.task_id AND parent.id=m.reply_to
+          AND (parent.private=1 OR (parent.kind='tool' AND parent.recipient_count>0)))";
 
 fn page_envelope_size(page: &Value, room: usize) -> Result<usize> {
     let size = page.to_string().len();
@@ -433,15 +432,15 @@ impl Store {
                 substr(g.text,max(1,instr(lower(g.text),lower(?2))-120),400) AS excerpt
              FROM tasks t JOIN goals g ON g.id=t.goal_id WHERE t.id=?1 AND instr(lower(g.text),lower(?2))>0
              UNION ALL
-             SELECT m.id,m.seq,json_extract(m.body,'$.kind') AS kind,
+             SELECT m.id,m.seq,m.kind AS kind,
              json_extract(m.body,'$.sender') AS sender,
              substr(json_extract(m.body,'$.content'),
                max(1,instr(lower(json_extract(m.body,'$.content')),lower(?2))-120),400) AS excerpt
              FROM chat_messages m WHERE m.task_id=?1
                AND instr(lower(json_extract(m.body,'$.content')),lower(?2))>0
                AND (({PUBLIC_TRANSCRIPT}) OR (?3 IS NOT NULL AND (
-                    json_extract(m.body,'$.sender.role')=?3 OR
-                    EXISTS(SELECT 1 FROM json_each(m.body,'$.recipients') r WHERE r.value=?3))))
+                    m.sender_role=?3 OR
+                    EXISTS(SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?3))))
              ORDER BY seq LIMIT -1 OFFSET ?4"
         );
         let mut rows = sqlx::query(&sql).bind(task.to_string()).bind(query.trim())
@@ -480,10 +479,10 @@ impl Store {
                  FROM chat_deliveries d WHERE d.message_id=m.id
              ))
              FROM chat_messages m WHERE m.task_id=?3 AND m.seq>=?2 AND (?6 IS NULL OR m.seq<=?6)
-                 AND (?4 OR json_extract(m.body, '$.kind')!='tool')
+                 AND (?4 OR m.kind!='tool')
                  AND (({PUBLIC_TRANSCRIPT}) OR (?5 IS NOT NULL AND (
-                     json_extract(m.body, '$.sender.role')=?5 OR
-                     EXISTS (SELECT 1 FROM json_each(m.body, '$.recipients') r WHERE r.value=?5))))
+                     m.sender_role=?5 OR
+                     EXISTS (SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?5))))
              ORDER BY 1"
         );
         let rows = sqlx::query(&sql)

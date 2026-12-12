@@ -39,10 +39,12 @@ pub(super) async fn public_message(
     task: TaskId,
     id: &str,
 ) -> Result<Option<ChatMessage>> {
-    let row: Option<(i64, String)> = sqlx::query_as("SELECT m.seq, m.body FROM chat_messages m JOIN tasks t ON t.id=m.task_id
-        LEFT JOIN memory_tasks mt ON mt.task_id=t.id WHERE m.id=? AND t.workspace=(SELECT workspace FROM tasks WHERE id=?)
-        AND coalesce(mt.enabled,1)=1 AND coalesce(json_extract(m.body,'$.private'),0)=0
-        AND json_array_length(m.body,'$.recipients')=0 AND json_extract(m.body,'$.reply_to') IS NULL")
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT m.seq, m.body FROM chat_messages m JOIN tasks t ON t.id=m.task_id
+         WHERE m.id=? AND t.workspace=(SELECT workspace FROM tasks WHERE id=?)
+           AND t.memory_enabled=1 AND m.private=0
+           AND m.recipient_count=0 AND m.reply_to IS NULL",
+    )
         .bind(id).bind(task.to_string()).fetch_optional(&store.pool).await?;
     row.map(|(seq, s)| {
         let mut msg: ChatMessage = serde_json::from_str(&s)?;
@@ -61,8 +63,8 @@ pub(super) async fn branch_prefix(
     // Siblings write independent reads and can discover the same public sources.
     let ids: Vec<String> = sqlx::query_scalar(
         "WITH RECURSIVE branch(id) AS (SELECT ? UNION
-        SELECT json_extract(n.body,'$.parent_id') FROM agent_nodes n JOIN branch b ON n.id=b.id
-        WHERE n.task_id=? AND json_extract(n.body,'$.parent_id') IS NOT NULL)
+        SELECT n.parent_id FROM agent_nodes n JOIN branch b ON n.id=b.id
+        WHERE n.task_id=? AND n.parent_id IS NOT NULL)
         SELECT id FROM acquisitions WHERE task_id=? AND agent_id IN branch
         UNION SELECT node FROM acquisition_reads WHERE task_id=? AND agent_id IN branch",
     )
@@ -93,17 +95,17 @@ pub(super) async fn nodes(
         )
     } else {
         ("SELECT id,topic FROM acquisitions WHERE task_id IN (SELECT id FROM tasks WHERE workspace=(SELECT workspace FROM tasks WHERE id=?2))
-          UNION SELECT r.node,r.topic FROM acquisition_reads r JOIN tasks owner ON r.task_id=owner.id LEFT JOIN memory_tasks consent ON consent.task_id=r.task_id
-             WHERE r.topic!='' AND coalesce(consent.enabled,1)=1 AND owner.workspace=(SELECT workspace FROM tasks WHERE id=?2)","v.vector","LEFT JOIN acquisition_vectors v ON v.topic=l.topic AND v.space=?1")
+          UNION SELECT r.node,r.topic FROM acquisition_reads r JOIN tasks owner ON r.task_id=owner.id
+             WHERE r.topic!='' AND owner.memory_enabled=1 AND owner.workspace=(SELECT workspace FROM tasks WHERE id=?2)","v.vector","LEFT JOIN acquisition_vectors v ON v.topic=l.topic AND v.space=?1")
     };
     let sql=format!("WITH labels(id,topic) AS ({labels})
         SELECT n.id,n.task_id AS owner, g.text=?4 AS same_original_question,l.topic,n.sources,{vector} AS vector,
-        (n.anchor IS NULL OR json_array_length(m.body,'$.recipients')=0) AS public
-        FROM acquisitions n JOIN labels l ON l.id=n.id {joins} JOIN tasks t ON n.task_id=t.id JOIN goals g ON g.id=t.goal_id LEFT JOIN memory_tasks mt ON mt.task_id=t.id
+        (n.anchor IS NULL OR m.recipient_count=0) AS public
+        FROM acquisitions n JOIN labels l ON l.id=n.id {joins} JOIN tasks t ON n.task_id=t.id JOIN goals g ON g.id=t.goal_id
         LEFT JOIN chat_messages m ON m.id=n.anchor WHERE t.workspace=(SELECT workspace FROM tasks WHERE id=?2)
-        AND coalesce(mt.enabled,1)=1 AND (n.anchor IS NULL OR
-             (m.task_id=t.id AND coalesce(json_extract(m.body,'$.private'),0)=0 AND json_extract(m.body,'$.reply_to') IS NULL
-             AND (json_array_length(m.body,'$.recipients')=0 OR json_extract(n.sources,'$[0].source')='file')))
+        AND t.memory_enabled=1 AND (n.anchor IS NULL OR
+             (m.task_id=t.id AND m.private=0 AND m.reply_to IS NULL
+             AND (m.recipient_count=0 OR json_extract(n.sources,'$[0].source')='file')))
         ORDER BY n.id");
     let mut query = sqlx::query(&sql).bind(key).bind(task.to_string());
     if let Some(ids) = ids {
@@ -211,8 +213,8 @@ impl RunWitnesses {
         self.longest = 0;
         let events:Vec<(String,String,i64)>=sqlx::query_as(
             "SELECT json_extract(e.kind_json,'$.command'),e.executor_intent,json_extract(e.kind_json,'$.exit_code')
-             FROM event_agents a JOIN events e ON e.task_id=a.task_id AND e.seq=a.seq
-             WHERE a.task_id=? AND a.agent_id=? AND json_extract(e.kind_json,'$.type')='tool_call'
+             FROM events e
+             WHERE e.task_id=? AND e.agent_id=? AND e.kind_type='tool_call'
              AND json_extract(e.kind_json,'$.tool')='run' AND json_type(e.kind_json,'$.command')='text'
              AND json_type(e.kind_json,'$.exit_code')='integer' AND e.executor_intent IS NOT NULL")
              .bind(task.to_string()).bind(actor.to_string()).fetch_all(db).await?;
@@ -295,11 +297,11 @@ pub(crate) async fn index_history(store: &Store) -> Result<usize> {
     let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
     let db = &mut *tx;
     let rows=sqlx::query("SELECT m.seq,m.body,m.id,m.task_id FROM chat_messages m JOIN tasks t ON t.id=m.task_id
-        LEFT JOIN memory_tasks mt ON mt.task_id=t.id WHERE coalesce(mt.enabled,1)=1
-        AND json_extract(m.body,'$.kind')='tool' AND json_array_length(m.body,'$.recipients')=0
-        AND coalesce(json_extract(m.body,'$.private'),0)=0 AND json_extract(m.body,'$.reply_to') IS NULL
+        WHERE t.memory_enabled=1
+        AND m.kind='tool' AND m.recipient_count=0
+        AND m.private=0 AND m.reply_to IS NULL
         AND NOT EXISTS(SELECT 1 FROM acquisitions a WHERE a.anchor=m.id)
-        ORDER BY m.task_id,json_extract(m.body,'$.sender.role'),m.seq")
+        ORDER BY m.task_id,m.sender_role,m.seq")
         .fetch_all(&mut *db).await?;
     let mut witnesses = RunWitnesses::default();
     let mut count = 0;

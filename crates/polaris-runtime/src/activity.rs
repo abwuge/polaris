@@ -6,13 +6,12 @@ use uuid::Uuid;
 
 const PUBLIC_ACTIVITY: &str = "FROM chat_messages m
     JOIN tasks t ON t.id=m.task_id
-    LEFT JOIN memory_tasks mt ON mt.task_id=t.id
     WHERE t.workspace=(SELECT workspace FROM tasks WHERE id=?1)
-      AND coalesce(mt.enabled,1)=1
-      AND json_extract(m.body,'$.kind')='tool'
-      AND coalesce(json_extract(m.body,'$.private'),0)=0
-      AND json_array_length(m.body,'$.recipients')=0
-      AND json_extract(m.body,'$.reply_to') IS NULL";
+      AND t.memory_enabled=1
+      AND m.kind='tool'
+      AND m.private=0
+      AND m.recipient_count=0
+      AND m.reply_to IS NULL";
 
 impl Store {
     async fn activity_enabled(&self, current: TaskId) -> Result<bool> {
@@ -124,7 +123,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "UPDATE chat_messages SET body=json_set(body,'$.private',json('true')) WHERE id=?",
+            "UPDATE chat_messages SET private=1, body=json_set(body,'$.private',json('true')) WHERE id=?",
         )
         .bind(private.id.to_string())
         .execute(&store.pool)

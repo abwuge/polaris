@@ -48,9 +48,8 @@ impl ProjectPeers {
             return Ok(Vec::new());
         };
         let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>)>(
-            "SELECT t.id, t.workspace, t.status, g.text, tt.title
+            "SELECT t.id, t.workspace, t.status, g.text, t.title
              FROM tasks t JOIN goals g ON g.id = t.goal_id
-             LEFT JOIN task_titles tt ON tt.task_id = t.id
              WHERE t.id != ? AND t.status IN ('running', 'pending') ORDER BY t.id",
         )
         .bind(current.to_string())
@@ -228,9 +227,9 @@ mod tests {
         let current = task(&store, &root, TaskStatus::Running, "self").await;
         let goal = format!("Review\npassword=example-secret {}", "界".repeat(220));
         let same = task(&store, &root, TaskStatus::Running, &goal).await;
-        sqlx::query("INSERT INTO task_titles(task_id, title) VALUES (?, ?)")
-            .bind(same.to_string())
+        sqlx::query("UPDATE tasks SET title = ? WHERE id = ?")
             .bind("Fix\nBearer example-title-secret")
+            .bind(same.to_string())
             .execute(&store.pool)
             .await
             .unwrap();

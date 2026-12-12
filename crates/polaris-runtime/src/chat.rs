@@ -74,9 +74,33 @@ struct RecoveryShellAction {
 impl Store {
     pub(crate) async fn initialize_chat_schema(&self) -> Result<()> {
         for stmt in [
-            "CREATE TABLE IF NOT EXISTS chat_messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, task_id TEXT NOT NULL, body TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS chat_messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT UNIQUE NOT NULL,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                sender_type TEXT NOT NULL,
+                sender_role TEXT,
+                private INTEGER NOT NULL DEFAULT 0,
+                reply_to TEXT,
+                recipient_count INTEGER NOT NULL DEFAULT 0,
+                body TEXT NOT NULL
+            )",
             "CREATE INDEX IF NOT EXISTS chat_task ON chat_messages(task_id,seq)",
-            "CREATE TABLE IF NOT EXISTS chat_deliveries (message_id TEXT NOT NULL, role TEXT NOT NULL, status TEXT NOT NULL, error TEXT, PRIMARY KEY(message_id,role))",
+            "CREATE INDEX IF NOT EXISTS chat_task_kind ON chat_messages(task_id,kind,seq)",
+            "CREATE TABLE IF NOT EXISTS chat_recipients (
+                message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                PRIMARY KEY(message_id,role)
+            )",
+            "CREATE INDEX IF NOT EXISTS chat_recipients_role ON chat_recipients(role,message_id)",
+            "CREATE TABLE IF NOT EXISTS chat_deliveries (
+                message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT,
+                PRIMARY KEY(message_id,role)
+            )",
             "CREATE TABLE IF NOT EXISTS chat_artifacts (
                 id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
                 message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
@@ -362,11 +386,15 @@ impl Store {
     ) -> Result<Option<ChatMessage>> {
         let row: Option<(i64, String)> = sqlx::query_as(
             "SELECT seq, body FROM chat_messages WHERE task_id=? AND seq<=?
-             AND json_extract(body,'$.kind')='delivery' AND json_extract(body,'$.sender.role')=?
-             AND coalesce(json_extract(body,'$.private'),0)=0 AND json_extract(body,'$.reply_to') IS NULL
-             AND coalesce(json_array_length(body,'$.recipients'),0)=0 ORDER BY seq DESC LIMIT 1"
-        ).bind(task.to_string()).bind(i64::try_from(through).unwrap_or(i64::MAX))
-            .bind(role.to_string()).fetch_optional(&self.pool).await?;
+             AND kind='delivery' AND sender_role=?
+             AND private=0 AND reply_to IS NULL AND recipient_count=0
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(task.to_string())
+        .bind(i64::try_from(through).unwrap_or(i64::MAX))
+        .bind(role.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
         row.map(|(seq, text)| {
             let mut message: ChatMessage = serde_json::from_str(&text)?;
             message.seq = seq as u64;
@@ -384,8 +412,7 @@ impl Store {
         let outputs = sqlx::query_scalar(
             "SELECT json_extract(body, '$.content')
              FROM chat_messages
-             WHERE task_id=? AND seq>? AND json_extract(body, '$.kind')='tool'
-               AND json_extract(body, '$.sender.role')=?
+             WHERE task_id=? AND seq>? AND kind='tool' AND sender_role=?
              ORDER BY seq ASC",
         )
         .bind(task.0.to_string())
@@ -403,11 +430,15 @@ impl Store {
             "WITH RECURSIVE branch(id) AS (
                  SELECT id FROM agent_nodes WHERE task_id=? AND id=?
                  UNION
-                 SELECT a.id FROM agent_nodes a JOIN branch b ON json_extract(a.body,'$.parent_id')=b.id
+                 SELECT a.id FROM agent_nodes a JOIN branch b ON a.parent_id=b.id
                  WHERE a.task_id=?
-             ) SELECT id FROM branch"
-        ).bind(task.to_string()).bind(subject.to_string()).bind(task.to_string())
-            .fetch_all(&self.pool).await?;
+             ) SELECT id FROM branch",
+        )
+        .bind(task.to_string())
+        .bind(subject.to_string())
+        .bind(task.to_string())
+        .fetch_all(&self.pool)
+        .await?;
         ids.into_iter().map(|id| Uuid::parse_str(&id).map(AgentId)
             .map_err(|e| StoreError::Invalid(e.to_string()))).collect()
     }
@@ -422,7 +453,7 @@ impl Store {
         let branch: Vec<String> = sqlx::query_scalar(
             "WITH RECURSIVE branch(id) AS (
                  SELECT id FROM agent_nodes WHERE task_id=?1 AND id=?2
-                 UNION SELECT a.id FROM agent_nodes a JOIN branch b ON json_extract(a.body,'$.parent_id')=b.id
+                 UNION SELECT a.id FROM agent_nodes a JOIN branch b ON a.parent_id=b.id
                  WHERE a.task_id=?1
              )
              SELECT id FROM branch",
@@ -434,9 +465,9 @@ impl Store {
         let branch_json = serde_json::to_string(&branch)?;
         let owned: Vec<String> = sqlx::query_scalar(
             "WITH RECURSIVE owned(id) AS (
-                 SELECT task_id FROM task_owners WHERE owner_task_id=?1
+                 SELECT id FROM tasks WHERE owner_task_id=?1
                    AND owner_agent_id IN (SELECT value FROM json_each(?2))
-                 UNION SELECT o.task_id FROM task_owners o JOIN owned p ON o.owner_task_id=p.id
+                 UNION SELECT t.id FROM tasks t JOIN owned p ON t.owner_task_id=p.id
              )
              SELECT id FROM owned",
         )
@@ -448,13 +479,11 @@ impl Store {
         let after_i64 = after.min(i64::MAX as u64) as i64;
         let rows: Vec<(i64, String)> = sqlx::query_as(
             "SELECT m.seq, m.body FROM chat_messages m
-             WHERE m.seq>?3 AND json_extract(m.body,'$.kind')='tool'
-               AND coalesce(json_extract(m.body,'$.private'),0)=0
-               AND NOT EXISTS(SELECT 1 FROM chat_messages p WHERE p.id=json_extract(m.body,'$.reply_to')
-                   AND coalesce(json_extract(p.body,'$.private'),0)=1)
+             WHERE m.seq>?3 AND m.kind='tool' AND m.private=0
+               AND NOT EXISTS(SELECT 1 FROM chat_messages p WHERE p.id=m.reply_to AND p.private=1)
                AND ((m.task_id=?1
-                     AND json_extract(m.body,'$.sender.role') IN (SELECT value FROM json_each(?4))
-                     AND json_extract(m.body,'$.sender.role')!=?2)
+                     AND m.sender_role IN (SELECT value FROM json_each(?4))
+                     AND m.sender_role!=?2)
                     OR m.task_id IN (SELECT value FROM json_each(?5)))
              ORDER BY m.seq",
         )
@@ -479,11 +508,11 @@ impl Store {
         // the original task ID and sequence as evidence, not as parent events.
         if !owned.is_empty() {
             let events: Vec<String> = sqlx::query_scalar(
-                "SELECT json_object('task_id',e.task_id,'event_seq',e.seq,'agent_id',a.agent_id,
+                "SELECT json_object('task_id',e.task_id,'event_seq',e.seq,'agent_id',e.agent_id,
                      'timestamp',e.timestamp,'event',json(e.kind_json))
-                 FROM events e JOIN event_agents a ON a.task_id=e.task_id AND a.seq=e.seq
+                 FROM events e
                  WHERE e.task_id IN (SELECT value FROM json_each(?1))
-                   AND json_extract(e.kind_json,'$.type')='tool_call'
+                   AND e.agent_id IS NOT NULL AND e.kind_type='tool_call'
                  ORDER BY e.timestamp,e.task_id,e.seq",
             )
             .bind(&owned_json)
@@ -527,9 +556,9 @@ impl Store {
         request: &LlmRequest,
     ) -> Result<Option<ChatMessage>> {
         let raw: Option<(i64, String)> = sqlx::query_as(
-            "SELECT seq, body FROM chat_messages WHERE task_id=? AND json_extract(body,'$.kind')='delivery'
-             AND (json_extract(body,'$.sender.role')=? OR EXISTS(SELECT 1 FROM json_each(body,'$.recipients') WHERE value=?))
-             ORDER BY seq DESC LIMIT 1",
+            "SELECT m.seq, m.body FROM chat_messages m WHERE m.task_id=? AND m.kind='delivery'
+             AND (m.sender_role=? OR EXISTS(SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?))
+             ORDER BY m.seq DESC LIMIT 1",
         )
         .bind(task.to_string())
         .bind(role.to_string())
@@ -626,11 +655,10 @@ impl Store {
         // Role activity can follow a shell dispatch without recording its outcome.
         // A subsequent actual step or delivery supersedes the last shell action.
         let row = sqlx::query(
-            "SELECT e.seq, e.kind_json, e.executor_intent FROM events e
-             JOIN event_agents a ON a.task_id=e.task_id AND a.seq=e.seq
-             WHERE e.task_id=? AND a.agent_id=?
-               AND json_extract(e.kind_json, '$.type') IN ('tool_call', 'self_report', 'executor_exited')
-             ORDER BY e.seq DESC LIMIT 1",
+            "SELECT seq, kind_json, executor_intent FROM events
+             WHERE task_id=? AND agent_id=?
+               AND kind_type IN ('tool_call', 'self_report', 'executor_exited')
+             ORDER BY seq DESC LIMIT 1",
         )
         .bind(task.to_string())
         .bind(role.0.to_string())
@@ -792,15 +820,15 @@ impl Store {
                     'request_id',m.id,'request_seq',m.seq,
                     'reply_id',?1,'reply_seq',?2,'committed_at',?3,
                     'status','delivered','complete',json('true'),'verified',json('true'),
-                    'owner_status',json_extract(a.body,'$.status'),
+                    'owner_status',a.status,
                     'active_owned_tasks',json((SELECT json_group_array(t.id)
-                        FROM task_owners o JOIN tasks t ON t.id=o.task_id
-                        WHERE o.owner_task_id=m.task_id AND o.owner_agent_id=a.id
+                        FROM tasks t
+                        WHERE t.owner_task_id=m.task_id AND t.owner_agent_id=a.id
                           AND t.status IN ('pending','running'))),
                     'active_child_agents',json((SELECT json_group_array(child.id)
                         FROM agent_nodes child WHERE child.task_id=m.task_id
-                          AND json_extract(child.body,'$.parent_id')=a.id
-                          AND json_extract(child.body,'$.status') IN ('pending','running','waiting'))))
+                          AND child.parent_id=a.id
+                          AND child.status IN ('pending','running','waiting'))))
              FROM chat_messages m JOIN agent_nodes a ON a.task_id=m.task_id
              WHERE m.id=?4 AND m.task_id=?5 AND a.id=?6"
         ).bind(saved.id.to_string()).bind(saved.seq as i64).bind(Utc::now().to_rfc3339())
@@ -957,12 +985,16 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Read the authoritative round inside the delivery transaction,
         // rather than accepting another copy of its start cursor.
-        let round: Option<String> = sqlx::query_scalar("SELECT body FROM task_rounds WHERE task_id=?")
-            .bind(task.to_string()).fetch_optional(&mut *tx).await?;
+        let round: Option<Option<String>> =
+            sqlx::query_scalar("SELECT round_json FROM tasks WHERE id=?")
+                .bind(task.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
         let round: Option<crate::store::TaskRoundState> =
-            round.map(|body| serde_json::from_str(&body)).transpose()?;
+            round.flatten().map(|body| serde_json::from_str(&body)).transpose()?;
         let round_start = round.as_ref().map_or(0, |round| round.chat_start);
         let recipient = serde_json::to_string(&role)?;
+        let role_id = role.0.to_string();
         let status = prior_status.unwrap_or(TaskStatus::Succeeded);
         let status = serde_json::to_value(status)?.as_str().unwrap().to_owned();
         let reply_to: Option<Uuid> = if prior_status.is_some() {
@@ -973,18 +1005,18 @@ impl Store {
                 .fetch_optional(&mut *tx).await?.and_then(|id| Uuid::parse_str(&id).ok())
         } else { None };
         let result = sqlx::query(
-            "UPDATE tasks SET status=?,updated_at=?
+            "UPDATE tasks SET status=?,updated_at=?,round_json=NULL
              WHERE id=? AND status='running'
                AND NOT EXISTS(
-                   SELECT 1 FROM chat_messages WHERE task_id=? AND seq>?
-                     AND (json_extract(body,'$.sender.type') IN ('user','conversation')
-                          OR (json_extract(body,'$.kind')='handoff' AND EXISTS (
-                              SELECT 1 FROM json_each(body,'$.recipients') WHERE value=json_extract(?, '$')
+                   SELECT 1 FROM chat_messages m WHERE m.task_id=? AND m.seq>?
+                     AND (m.sender_type IN ('user','conversation')
+                          OR (m.kind='handoff' AND EXISTS (
+                              SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?
                           )))
                )
                AND NOT EXISTS (
-                   SELECT 1 FROM task_owners o JOIN tasks child ON child.id=o.task_id
-                   WHERE o.owner_task_id=tasks.id AND child.status IN ('pending','running')
+                   SELECT 1 FROM tasks child
+                   WHERE child.owner_task_id=tasks.id AND child.status IN ('pending','running')
                )
                AND NOT EXISTS(
                    SELECT 1 FROM chat_deliveries d JOIN chat_messages m ON m.id=d.message_id
@@ -997,7 +1029,7 @@ impl Store {
         .bind(task.0.to_string())
         .bind(task.0.to_string())
         .bind(reviewed_user_seq as i64)
-        .bind(&recipient)
+        .bind(&role_id)
         .bind(task.0.to_string())
         .bind(prior_status.is_none())
         .bind(round_start as i64)
@@ -1033,9 +1065,15 @@ impl Store {
                 node.status = AgentStatus::Succeeded;
                 node.result = content.clone();
             }
-            sqlx::query("UPDATE agent_nodes SET body=? WHERE task_id=? AND id=?")
-                .bind(serde_json::to_string(&node)?).bind(task.to_string()).bind(role.to_string())
-                .execute(&mut *tx).await?;
+            sqlx::query("UPDATE agent_nodes SET parent_id=?, role=?, status=?, body=? WHERE task_id=? AND id=?")
+                .bind(node.parent_id.map(|id| id.to_string()))
+                .bind(crate::store::agent_role_str(node.role))
+                .bind(crate::store::agent_status_str(node.status))
+                .bind(serde_json::to_string(&node)?)
+                .bind(task.to_string())
+                .bind(role.to_string())
+                .execute(&mut *tx)
+                .await?;
         }
         let message = insert_message(
             &mut tx,
@@ -1063,8 +1101,6 @@ impl Store {
                 .bind(serde_json::to_string(&artifact.reference)?).bind(&artifact.bytes)
                 .execute(&mut *tx).await?;
         }
-        sqlx::query("DELETE FROM task_rounds WHERE task_id=?")
-            .bind(task.to_string()).execute(&mut *tx).await?;
         let mut ids = chat_ids(ids)?;
         ids.push(message.id);
         tx.commit().await?;
@@ -1077,18 +1113,43 @@ impl Store {
     pub(crate) async fn latest_role_request(&self, task: TaskId, role: AgentId) -> Result<u64> {
         let seq: Option<i64> = sqlx::query_scalar(
             "SELECT MAX(m.seq) FROM chat_messages m
-             WHERE m.task_id=? AND EXISTS (SELECT 1 FROM json_each(m.body,'$.recipients') WHERE value=?)
-               AND (json_extract(m.body,'$.sender.type') IN ('user','conversation')
-                    OR json_extract(m.body,'$.kind')='handoff')"
-        ).bind(task.0.to_string()).bind(role.0.to_string()).fetch_one(&self.pool).await?;
+             WHERE m.task_id=? AND EXISTS (SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?)
+               AND (m.sender_type IN ('user','conversation') OR m.kind='handoff')",
+        )
+        .bind(task.0.to_string())
+        .bind(role.0.to_string())
+        .fetch_one(&self.pool)
+        .await?;
         Ok(seq.unwrap_or(0) as u64)
     }
 
     /// Revision of inbound requests, including peer messages that require a delivery.
     pub async fn latest_user_message(&self, task: TaskId) -> Result<u64> {
-        let seq: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM chat_messages WHERE task_id=? AND json_extract(body,'$.sender.type') IN ('user','conversation')")
-            .bind(task.0.to_string()).fetch_one(&self.pool).await?;
+        let seq: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(seq) FROM chat_messages WHERE task_id=? AND sender_type IN ('user','conversation')",
+        )
+        .bind(task.0.to_string())
+        .fetch_one(&self.pool)
+        .await?;
         Ok(seq.unwrap_or(0) as u64)
+    }
+}
+
+fn chat_kind_str(kind: ChatKind) -> &'static str {
+    match kind {
+        ChatKind::Message => "message",
+        ChatKind::Reply => "reply",
+        ChatKind::Delivery => "delivery",
+        ChatKind::Tool => "tool",
+        ChatKind::Handoff => "handoff",
+    }
+}
+
+fn chat_sender_columns(sender: &ChatSender) -> (&'static str, Option<String>) {
+    match sender {
+        ChatSender::User => ("user", None),
+        ChatSender::Role(id) => ("role", Some(id.0.to_string())),
+        ChatSender::Conversation { .. } => ("conversation", None),
     }
 }
 
@@ -1115,13 +1176,31 @@ async fn insert_message(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     mut message: ChatMessage,
 ) -> Result<ChatMessage> {
-    let seq = sqlx::query("INSERT INTO chat_messages(id,task_id,body) VALUES(?,?,?)")
-        .bind(message.id.to_string())
-        .bind(message.task_id.0.to_string())
-        .bind(serde_json::to_string(&message)?)
-        .execute(&mut **tx)
-        .await?
-        .last_insert_rowid();
+    let id = message.id.to_string();
+    let (sender_type, sender_role) = chat_sender_columns(&message.sender);
+    let seq = sqlx::query(
+        "INSERT INTO chat_messages(id,task_id,kind,sender_type,sender_role,private,reply_to,recipient_count,body)
+         VALUES(?,?,?,?,?,?,?,?,?)",
+    )
+    .bind(&id)
+    .bind(message.task_id.0.to_string())
+    .bind(chat_kind_str(message.kind))
+    .bind(sender_type)
+    .bind(sender_role)
+    .bind(message.private)
+    .bind(message.reply_to.map(|r| r.to_string()))
+    .bind(message.recipients.len() as i64)
+    .bind(serde_json::to_string(&message)?)
+    .execute(&mut **tx)
+    .await?
+    .last_insert_rowid();
+    for recipient in &message.recipients {
+        sqlx::query("INSERT OR IGNORE INTO chat_recipients(message_id,role) VALUES(?,?)")
+            .bind(&id)
+            .bind(recipient.0.to_string())
+            .execute(&mut **tx)
+            .await?;
+    }
     message.seq = seq as u64;
     Ok(message)
 }
@@ -1161,17 +1240,17 @@ pub(crate) async fn prepare_guidance(
     };
     // The initial prompt belongs to the root assistant, not delegated roles.
     if !history.initial_images_sent {
-        let initial: Option<String> = sqlx::query_scalar(
-            "SELECT i.body FROM task_initial_images i JOIN agent_nodes a ON a.task_id=i.task_id
-             WHERE i.task_id=? AND a.id=? AND json_extract(a.body,'$.parent_id') IS NULL
-                 AND json_extract(a.body,'$.role')='assistant'",
+        let initial: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT t.initial_images_json FROM tasks t JOIN agent_nodes a ON a.task_id=t.id
+             WHERE t.id=? AND a.id=? AND a.parent_id IS NULL AND a.role='assistant'
+               AND t.initial_images_json IS NOT NULL",
         )
         .bind(task.to_string())
         .bind(role.to_string())
         .fetch_optional(&store.pool)
         .await
         .map_err(|error| LlmError::Provider(error.to_string()))?;
-        if let Some(initial) = initial {
+        if let Some(initial) = initial.flatten() {
             let images = serde_json::from_str(&initial)
                 .map_err(|error| LlmError::Parse(error.to_string()))?;
             if let Some(first) = request
@@ -1196,22 +1275,21 @@ pub(crate) async fn prepare_guidance(
     // Read only addressed instructions, without tool output or mutable delivery metadata.
     let guidance_rows: Vec<(String, Option<String>, i64, String)> = sqlx::query_as(
         "SELECT json_object(
-            'id', json_extract(body, '$.id'),
-            'sender', json_extract(body, '$.sender'),
-            'kind', json_extract(body, '$.kind'),
-            'private', json_extract(body, '$.private'),
-            'content', json_extract(body, '$.content'),
-            'reply_to', json_extract(body, '$.reply_to'),
-            'quote', json_extract(body, '$.quote')), json_extract(body, '$.images'), seq, id
-         FROM chat_messages
-         WHERE task_id=? AND seq>? AND (
-             ((json_extract(body, '$.sender.type') IN ('user','conversation') OR json_extract(body, '$.kind')='handoff')
-               AND EXISTS (SELECT 1 FROM json_each(body, '$.recipients') WHERE value=?))
-             OR (json_extract(body, '$.kind')='reply' AND json_extract(body, '$.reply_to') IS NOT NULL
-                 AND json_extract(body, '$.sender.role')=?
-                 AND NOT EXISTS (SELECT 1 FROM json_each(body, '$.recipients')))
+            'id', m.id,
+            'sender', json_extract(m.body, '$.sender'),
+            'kind', m.kind,
+            'private', json_extract(m.body, '$.private'),
+            'content', json_extract(m.body, '$.content'),
+            'reply_to', m.reply_to,
+            'quote', json_extract(m.body, '$.quote')), json_extract(m.body, '$.images'), m.seq, m.id
+         FROM chat_messages m
+         WHERE m.task_id=? AND m.seq>? AND (
+             ((m.sender_type IN ('user','conversation') OR m.kind='handoff')
+               AND EXISTS (SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?))
+             OR (m.kind='reply' AND m.reply_to IS NOT NULL
+                 AND m.sender_role=? AND m.recipient_count=0)
          )
-         ORDER BY seq",
+         ORDER BY m.seq",
     )
     .bind(task.0.to_string())
     .bind(history.through)
@@ -1739,9 +1817,7 @@ async fn validate_user_quote(
     let task = message.task_id.to_string();
     const PUBLIC_RESULT: &str =
         "SELECT id, json_extract(body, '$.result') FROM agent_nodes WHERE task_id=?
-         AND json_extract(body, '$.role')='assistant'
-         AND json_extract(body, '$.parent_id') IS NULL
-         AND json_extract(body, '$.status')='succeeded'
+         AND role='assistant' AND parent_id IS NULL AND status='succeeded'
          AND json_extract(body, '$.result')<>''";
     match quote.source {
         ChatQuoteSource::Goal => {
@@ -1781,8 +1857,7 @@ async fn validate_user_quote(
             let linked_to_private = if let Some(parent) = source.reply_to {
                 let group_parent: Option<i64> = sqlx::query_scalar(
                     "SELECT 1 FROM chat_messages WHERE task_id=? AND id=?
-                     AND json_extract(body, '$.sender.type') IN ('user','conversation')
-                     AND coalesce(json_extract(body, '$.private'), 0)=0",
+                     AND sender_type IN ('user','conversation') AND private=0",
                 )
                 .bind(&task)
                 .bind(parent.to_string())

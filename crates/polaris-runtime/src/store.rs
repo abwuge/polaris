@@ -234,8 +234,39 @@ impl Store {
 
     async fn initialize_schema(&self) -> Result<()> {
         let stmts = [
-            "CREATE TABLE IF NOT EXISTS decision_agents (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS agent_nodes (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, body TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS goals (
+                id TEXT PRIMARY KEY,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )",
+            "CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                goal_id TEXT NOT NULL REFERENCES goals(id),
+                status TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                owner_task_id TEXT REFERENCES tasks(id) ON DELETE RESTRICT,
+                owner_agent_id TEXT REFERENCES agent_nodes(id) ON DELETE RESTRICT,
+                title TEXT,
+                round_json TEXT,
+                initial_images_json TEXT,
+                model_plan_json TEXT,
+                memory_enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                CHECK(owner_task_id IS NULL OR id != owner_task_id),
+                CHECK((owner_task_id IS NULL) = (owner_agent_id IS NULL))
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_task_id, owner_agent_id) WHERE owner_task_id IS NOT NULL",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON tasks(workspace)",
+            "CREATE TABLE IF NOT EXISTS agent_nodes (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                parent_id TEXT,
+                role TEXT NOT NULL,
+                status TEXT NOT NULL,
+                body TEXT NOT NULL
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_agent_nodes_task_parent ON agent_nodes(task_id, parent_id)",
             "CREATE TABLE IF NOT EXISTS context_state (
                 task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
                 agent_id TEXT NOT NULL,
@@ -252,56 +283,29 @@ impl Store {
                 body TEXT NOT NULL
             )",
             "CREATE INDEX IF NOT EXISTS context_events_stream ON context_events(task_id,agent_id,stream,seq)",
-            "CREATE TABLE IF NOT EXISTS event_agents (task_id TEXT NOT NULL, seq INTEGER NOT NULL, agent_id TEXT NOT NULL, PRIMARY KEY(task_id,seq))",
-            "CREATE TABLE IF NOT EXISTS goals (
-                id TEXT PRIMARY KEY,
-                text TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )",
-            "CREATE TABLE IF NOT EXISTS tasks (
-                id TEXT PRIMARY KEY,
-                goal_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                workspace TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                FOREIGN KEY (goal_id) REFERENCES goals(id)
-            )",
-            "CREATE TABLE IF NOT EXISTS task_owners (
-                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-                owner_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE RESTRICT,
-                owner_agent_id TEXT NOT NULL REFERENCES agent_nodes(id) ON DELETE RESTRICT,
-                CHECK(task_id != owner_task_id)
-            )",
-            "CREATE INDEX IF NOT EXISTS task_owners_parent ON task_owners(owner_task_id,owner_agent_id)",
-            "CREATE TABLE IF NOT EXISTS task_rounds (
-                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-                body TEXT NOT NULL
-            )",
-            "CREATE TABLE IF NOT EXISTS task_titles (
-                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-                title TEXT NOT NULL
-            )",
-            "CREATE TABLE IF NOT EXISTS task_initial_images (
-                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-                body TEXT NOT NULL
-            )",
             "CREATE TABLE IF NOT EXISTS task_submissions (
                 request_id TEXT NOT NULL PRIMARY KEY,
                 signature TEXT NOT NULL,
                 task_id TEXT NOT NULL
             )",
             "CREATE TABLE IF NOT EXISTS events (
-                task_id TEXT NOT NULL,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
                 seq INTEGER NOT NULL,
                 timestamp TEXT NOT NULL,
+                agent_id TEXT,
+                kind_type TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER,
                 kind_json TEXT NOT NULL,
                 executor_intent TEXT,
                 PRIMARY KEY (task_id, seq)
             )",
+            "CREATE INDEX IF NOT EXISTS idx_events_task_kind ON events(task_id, kind_type, seq)",
             "CREATE TABLE IF NOT EXISTS decisions (
                 id TEXT PRIMARY KEY,
-                task_id TEXT NOT NULL,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                agent_id TEXT NOT NULL,
                 applies_at INTEGER NOT NULL,
                 deviation TEXT NOT NULL,
                 level TEXT NOT NULL,
@@ -316,14 +320,13 @@ impl Store {
                 PRIMARY KEY(task_id,attempt)
             )",
             "CREATE TABLE IF NOT EXISTS task_progress (
-                task_id TEXT PRIMARY KEY,
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
                 steps INTEGER NOT NULL,
                 tokens_used INTEGER NOT NULL,
                 wall_clock_secs INTEGER NOT NULL,
                 pct_used INTEGER NOT NULL,
                 updated_at TEXT NOT NULL
             )",
-            "CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq)",
             "CREATE INDEX IF NOT EXISTS idx_decisions_task ON decisions(task_id)",
         ];
         for s in stmts {
@@ -375,6 +378,7 @@ impl Store {
             workspace,
             use_memory,
             TaskStatus::Pending,
+            None,
         )
         .await?;
         tx.commit().await?;
@@ -393,25 +397,28 @@ impl Store {
             tx.commit().await?;
             return Ok(id);
         }
-        let creator: Option<(String, String)> = sqlx::query_as(
-            "SELECT t.status,a.body FROM tasks t JOIN agent_nodes a ON a.task_id=t.id WHERE t.id=? AND a.id=?",
+        let creator: Option<(String, String, i64)> = sqlx::query_as(
+            "SELECT t.status, a.status, t.memory_enabled FROM tasks t JOIN agent_nodes a ON a.task_id=t.id WHERE t.id=? AND a.id=?",
         ).bind(owner.task_id.to_string()).bind(owner.agent_id.to_string())
             .fetch_optional(&mut *tx).await?;
-        let Some((status, body)) = creator else {
+        let Some((status, agent_status, parent_memory)) = creator else {
             return Err(StoreError::Invalid("子任务创建者不属于指定任务".into()));
         };
-        let creator: AgentNode = serde_json::from_str(&body)?;
-        if status != "running" || !matches!(creator.status, AgentStatus::Running | AgentStatus::Waiting) {
+        if status != "running" || !matches!(agent_status.as_str(), "running" | "waiting") {
             return Err(StoreError::Invalid("只有正在执行的角色可以创建独立子任务".into()));
         }
         if goal.trim().is_empty() { return Err(StoreError::Invalid("子任务目标不能为空".into())); }
-        let parent_memory: Option<i64> = sqlx::query_scalar("SELECT enabled FROM memory_tasks WHERE task_id=?")
-            .bind(owner.task_id.to_string()).fetch_optional(&mut *tx).await?;
         let id = TaskId::new();
-        Self::insert_task(&mut tx, id, goal, workspace, use_memory && parent_memory != Some(0), TaskStatus::Pending).await?;
-        sqlx::query("INSERT INTO task_owners(task_id,owner_task_id,owner_agent_id) VALUES(?,?,?)")
-            .bind(id.to_string()).bind(owner.task_id.to_string()).bind(owner.agent_id.to_string())
-            .execute(&mut *tx).await?;
+        Self::insert_task(
+            &mut tx,
+            id,
+            goal,
+            workspace,
+            use_memory && parent_memory != 0,
+            TaskStatus::Pending,
+            Some(owner),
+        )
+        .await?;
         sqlx::query("INSERT INTO task_submissions(request_id,signature,task_id) VALUES(?,?,?)")
             .bind(request.to_string()).bind(digest).bind(id.to_string()).execute(&mut *tx).await?;
         tx.commit().await?;
@@ -419,10 +426,19 @@ impl Store {
     }
 
     pub async fn task_owner(&self, task: TaskId) -> Result<Option<TaskOwner>> {
-        let row: Option<(String,String)> = sqlx::query_as(
-            "SELECT owner_task_id,owner_agent_id FROM task_owners WHERE task_id=?",
-        ).bind(task.to_string()).fetch_optional(&self.pool).await?;
-        row.map(|(task,agent)| Ok(TaskOwner{task_id:TaskId(parse_uuid(&task)?),agent_id:AgentId(parse_uuid(&agent)?)})).transpose()
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT owner_task_id, owner_agent_id FROM tasks WHERE id=?",
+        )
+        .bind(task.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some((Some(task), Some(agent))) => Ok(Some(TaskOwner {
+                task_id: TaskId(parse_uuid(&task)?),
+                agent_id: AgentId(parse_uuid(&agent)?),
+            })),
+            _ => Ok(None),
+        }
     }
 
     /// Includes the requested node. Ownership edges are created with the new
@@ -430,16 +446,19 @@ impl Store {
     pub async fn task_subtree(&self, task: TaskId) -> Result<Vec<TaskId>> {
         let ids: Vec<String> = sqlx::query_scalar(
             "WITH RECURSIVE tree(id) AS (SELECT id FROM tasks WHERE id=? UNION ALL
-             SELECT o.task_id FROM task_owners o JOIN tree ON o.owner_task_id=tree.id) SELECT id FROM tree",
+             SELECT t.id FROM tasks t JOIN tree ON t.owner_task_id=tree.id) SELECT id FROM tree",
         ).bind(task.to_string()).fetch_all(&self.pool).await?;
         ids.into_iter().map(|id| parse_uuid(&id).map(TaskId)).collect()
     }
 
     pub async fn task_root(&self, task: TaskId) -> Result<TaskId> {
         let id: String = sqlx::query_scalar(
-            "WITH RECURSIVE ancestors(id) AS (SELECT id FROM tasks WHERE id=? UNION ALL
-             SELECT o.owner_task_id FROM task_owners o JOIN ancestors a ON o.task_id=a.id)
-             SELECT id FROM ancestors WHERE NOT EXISTS(SELECT 1 FROM task_owners WHERE task_id=ancestors.id)",
+            "WITH RECURSIVE ancestors(id, owner) AS (
+                 SELECT id, owner_task_id FROM tasks WHERE id=?
+                 UNION ALL
+                 SELECT p.id, p.owner_task_id FROM tasks p JOIN ancestors a ON p.id=a.owner
+             )
+             SELECT id FROM ancestors WHERE owner IS NULL",
         ).bind(task.to_string()).fetch_one(&self.pool).await?;
         Ok(TaskId(parse_uuid(&id)?))
     }
@@ -451,7 +470,7 @@ impl Store {
     }
 
     pub async fn save_round_budget(&self, task: TaskId, round: &TaskRoundState) -> Result<()> {
-        sqlx::query("UPDATE task_rounds SET body=? WHERE task_id=? AND json_extract(body,'$.id')=?")
+        sqlx::query("UPDATE tasks SET round_json=? WHERE id=? AND json_extract(round_json,'$.id')=?")
             .bind(serde_json::to_string(round)?).bind(task.to_string()).bind(round.id.to_string())
             .execute(&self.pool).await?;
         Ok(())
@@ -463,7 +482,7 @@ impl Store {
         let root = self.task_root(task).await?;
         let steps: i64 = sqlx::query_scalar(
             "WITH RECURSIVE tree(id) AS (SELECT id FROM tasks WHERE id=? UNION ALL
-             SELECT o.task_id FROM task_owners o JOIN tree ON o.owner_task_id=tree.id)
+             SELECT t.id FROM tasks t JOIN tree ON t.owner_task_id=tree.id)
              SELECT COALESCE(SUM(p.steps),0) FROM tree JOIN task_progress p ON p.task_id=tree.id
              WHERE p.updated_at>=?",
         ).bind(root.to_string()).bind(started.to_rfc3339()).fetch_one(&self.pool).await?;
@@ -471,7 +490,7 @@ impl Store {
     }
 
     pub async fn owned_tasks(&self, owner: TaskOwner) -> Result<Vec<TaskState>> {
-        let rows = sqlx::query("SELECT t.id,t.goal_id,t.status FROM tasks t JOIN task_owners o ON t.id=o.task_id WHERE o.owner_task_id=? AND o.owner_agent_id=? ORDER BY t.created_at,t.id")
+        let rows = sqlx::query("SELECT id, goal_id, status FROM tasks WHERE owner_task_id=? AND owner_agent_id=? ORDER BY created_at, id")
             .bind(owner.task_id.to_string()).bind(owner.agent_id.to_string()).fetch_all(&self.pool).await?;
         rows.into_iter().map(|r| Ok(TaskState { id:TaskId(parse_uuid(r.get("id"))?),goal_id:GoalId(parse_uuid(r.get("goal_id"))?),status:parse_task_status(r.get("status"))? })).collect()
     }
@@ -577,18 +596,16 @@ impl Store {
             .bind(task_id.to_string())
             .execute(&mut *tx)
             .await?;
-        Self::insert_task(&mut tx, task_id, text, workspace, use_memory, status).await?;
-        if !images.is_empty() {
-            sqlx::query("INSERT INTO task_initial_images(task_id,body) VALUES (?,?)")
+        Self::insert_task(&mut tx, task_id, text, workspace, use_memory, status, None).await?;
+        if !images.is_empty() || model_plan.is_some() {
+            let images_json = (!images.is_empty())
+                .then(|| serde_json::to_string(images))
+                .transpose()?;
+            let plan_json = model_plan.map(serde_json::to_string).transpose()?;
+            sqlx::query("UPDATE tasks SET initial_images_json=?, model_plan_json=? WHERE id=?")
+                .bind(images_json)
+                .bind(plan_json)
                 .bind(task_id.to_string())
-                .bind(serde_json::to_string(images)?)
-                .execute(&mut *tx)
-                .await?;
-        }
-        if let Some(plan) = model_plan {
-            sqlx::query("INSERT INTO task_model_plans(task_id,body) VALUES(?,?)")
-                .bind(task_id.to_string())
-                .bind(serde_json::to_string(plan)?)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -597,11 +614,17 @@ impl Store {
     }
 
     pub async fn initial_images(&self, task: TaskId) -> Result<Vec<ImageAttachment>> {
-        let body: Option<String> = sqlx::query_scalar("SELECT body FROM task_initial_images WHERE task_id=?")
-            .bind(task.to_string())
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(body.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default())
+        let body: Option<Option<String>> =
+            sqlx::query_scalar("SELECT initial_images_json FROM tasks WHERE id=?")
+                .bind(task.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(body
+            .flatten()
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default())
     }
 
     /// Record a resume request and reopen its existing task in one transaction.
@@ -637,6 +660,7 @@ impl Store {
         workspace: &str,
         use_memory: bool,
         status: TaskStatus,
+        owner: Option<TaskOwner>,
     ) -> Result<()> {
         let goal = GoalId::new();
         let root = AgentNode {
@@ -658,24 +682,28 @@ impl Store {
             .bind(&now)
             .execute(&mut *conn)
             .await?;
-        sqlx::query("INSERT INTO tasks(id,goal_id,status,workspace,created_at,updated_at) VALUES (?,?,?,?,?,?)")
-            .bind(id.to_string())
-            .bind(goal.0.to_string())
-            .bind(task_status_str(status))
-            .bind(workspace)
-            .bind(&now)
-            .bind(&now)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("INSERT INTO agent_nodes(id,task_id,body) VALUES (?,?,?)")
+        sqlx::query(
+            "INSERT INTO tasks(id,goal_id,status,workspace,owner_task_id,owner_agent_id,memory_enabled,created_at,updated_at)
+             VALUES (?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(id.to_string())
+        .bind(goal.0.to_string())
+        .bind(task_status_str(status))
+        .bind(workspace)
+        .bind(owner.map(|o| o.task_id.to_string()))
+        .bind(owner.map(|o| o.agent_id.to_string()))
+        .bind(use_memory)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("INSERT INTO agent_nodes(id,task_id,parent_id,role,status,body) VALUES (?,?,?,?,?,?)")
             .bind(root.id.to_string())
             .bind(id.to_string())
+            .bind(Option::<String>::None)
+            .bind(agent_role_str(root.role))
+            .bind(agent_status_str(root.status))
             .bind(serde_json::to_string(&root)?)
-            .execute(&mut *conn)
-            .await?;
-        sqlx::query("INSERT INTO memory_tasks(task_id,enabled) VALUES (?,?)")
-            .bind(id.to_string())
-            .bind(use_memory)
             .execute(&mut *conn)
             .await?;
         Ok(())
@@ -725,9 +753,14 @@ impl Store {
     }
 
     pub async fn task_round(&self, task: TaskId) -> Result<Option<TaskRoundState>> {
-        let body: Option<String> = sqlx::query_scalar("SELECT body FROM task_rounds WHERE task_id=?")
-            .bind(task.to_string()).fetch_optional(&self.pool).await?;
-        body.map(|body| serde_json::from_str(&body).map_err(Into::into)).transpose()
+        let body: Option<Option<String>> =
+            sqlx::query_scalar("SELECT round_json FROM tasks WHERE id=?")
+                .bind(task.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        body.flatten()
+            .map(|body| serde_json::from_str(&body).map_err(Into::into))
+            .transpose()
     }
 
     /// Admit the next turn and its identity in the same transaction. In
@@ -737,8 +770,7 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let prior_root = if previous.is_some() {
             let body: String = sqlx::query_scalar(
-                "SELECT body FROM agent_nodes WHERE task_id=?
-                 AND json_extract(body,'$.parent_id') IS NULL AND json_extract(body,'$.role')='assistant'",
+                "SELECT body FROM agent_nodes WHERE task_id=? AND parent_id IS NULL AND role='assistant'",
             ).bind(task.to_string()).fetch_one(&mut *tx).await?;
             Some(serde_json::from_str(&body)?)
         } else { None };
@@ -749,11 +781,12 @@ impl Store {
         let round = TaskRoundState { id: Uuid::new_v4(), previous_status: previous,
             prior_root, event_start: EventSeq(event as u64), chat_start: chat as u64,
             budget: None, started_at: Some(Utc::now()) };
-        sqlx::query("INSERT INTO task_rounds(task_id,body) VALUES(?,?)
-                     ON CONFLICT(task_id) DO UPDATE SET body=excluded.body")
-            .bind(task.to_string()).bind(serde_json::to_string(&round)?).execute(&mut *tx).await?;
-        sqlx::query("UPDATE tasks SET status='running',updated_at=? WHERE id=?")
-            .bind(Utc::now().to_rfc3339()).bind(task.to_string()).execute(&mut *tx).await?;
+        sqlx::query("UPDATE tasks SET round_json=?, status='running', updated_at=? WHERE id=?")
+            .bind(serde_json::to_string(&round)?)
+            .bind(Utc::now().to_rfc3339())
+            .bind(task.to_string())
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(round)
     }
@@ -774,20 +807,20 @@ impl Store {
     }
 
     pub async fn task_title(&self, id: TaskId) -> Result<Option<String>> {
-        Ok(sqlx::query_scalar("SELECT title FROM task_titles WHERE task_id = ?")
-            .bind(id.to_string())
-            .fetch_optional(&self.pool)
-            .await?)
+        let title: Option<Option<String>> =
+            sqlx::query_scalar("SELECT title FROM tasks WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(title.flatten())
     }
 
     pub async fn list_task_summaries(&self) -> Result<Vec<TaskSummary>> {
         let rows = sqlx::query(
             "SELECT t.id, t.status, t.workspace, g.text AS goal_text,
-                    o.owner_task_id, o.owner_agent_id, tt.title
+                    t.owner_task_id, t.owner_agent_id, t.title
              FROM tasks t
              LEFT JOIN goals g ON g.id = t.goal_id
-             LEFT JOIN task_owners o ON o.task_id = t.id
-             LEFT JOIN task_titles tt ON tt.task_id = t.id
              ORDER BY t.created_at DESC",
         )
         .fetch_all(&self.pool)
@@ -853,7 +886,7 @@ impl Store {
         ) {
             return Err(StoreError::Invalid("请先停止任务，再移除对话".into()));
         }
-        let has_children: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_owners WHERE owner_task_id=?)")
+        let has_children: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks WHERE owner_task_id=?)")
             .bind(&id).fetch_one(&mut *tx).await?;
         if has_children {
             return Err(StoreError::Invalid("请先处理所属子任务，再移除父对话".into()));
@@ -869,29 +902,13 @@ impl Store {
                 "此对话正在整理记忆，完成后即可移除".into(),
             ));
         }
-        sqlx::query("DELETE FROM chat_deliveries WHERE message_id IN (SELECT id FROM chat_messages WHERE task_id = ?)")
-            .bind(&id).execute(&mut *tx).await?;
-        sqlx::query(
-            "DELETE FROM decision_agents WHERE id IN (SELECT id FROM decisions WHERE task_id = ?)",
-        )
-        .bind(&id)
-        .execute(&mut *tx)
-        .await?;
         for statement in [
-            "DELETE FROM chat_messages WHERE task_id = ?",
-            "DELETE FROM decisions WHERE task_id = ?",
-            "DELETE FROM event_agents WHERE task_id = ?",
-            "DELETE FROM events WHERE task_id = ?",
-            "DELETE FROM agent_nodes WHERE task_id = ?",
-            "DELETE FROM task_progress WHERE task_id = ?",
-            "DELETE FROM task_model_plans WHERE task_id = ?",
             "DELETE FROM memory_reflection_requests WHERE job_id IN (SELECT id FROM memory_jobs WHERE task_id = ?)",
             "DELETE FROM memory_reflection_progress WHERE task_id = ?",
             "DELETE FROM memory_reflection_consumed WHERE task_id = ?",
             "DELETE FROM memory_jobs WHERE task_id = ?",
             "DELETE FROM memory_feedback WHERE usage_id IN (SELECT id FROM memory_usages WHERE json_extract(body,'$.task_id')=?)",
             "DELETE FROM memory_usages WHERE json_extract(body,'$.task_id')=?",
-            "DELETE FROM memory_tasks WHERE task_id = ?",
             "DELETE FROM tasks WHERE id = ?",
         ] {
             sqlx::query(statement).bind(&id).execute(&mut *tx).await?;
@@ -1037,30 +1054,29 @@ impl Store {
     }
 
     pub async fn append_event(&self, event: &Event) -> Result<()> {
+        let (kind_type, input_tokens, output_tokens, cached_tokens) = event_kind_columns(&event.kind);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
-            "INSERT INTO events(task_id,seq,timestamp,kind_json,executor_intent) VALUES(?,?,?,?,?)",
+            "INSERT INTO events(task_id,seq,timestamp,agent_id,kind_type,input_tokens,output_tokens,cached_tokens,kind_json,executor_intent)
+             VALUES(?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(event.task_id.to_string())
         .bind(event.seq.0 as i64)
         .bind(event.timestamp.to_rfc3339())
+        .bind(event.agent_id.map(|id| id.to_string()))
+        .bind(kind_type)
+        .bind(input_tokens)
+        .bind(output_tokens)
+        .bind(cached_tokens)
         .bind(serde_json::to_string(&event.kind)?)
         .bind(event.executor_intent.as_deref())
         .execute(&mut *tx)
         .await?;
-        if let Some(id) = event.agent_id {
-            sqlx::query("INSERT INTO event_agents(task_id,seq,agent_id) VALUES(?,?,?)")
-                .bind(event.task_id.to_string())
-                .bind(event.seq.0 as i64)
-                .bind(id.to_string())
-                .execute(&mut *tx)
-                .await?;
-        }
         let title_updated = matches!(&event.kind, EventKind::TaskTitleChanged { .. });
         if let EventKind::TaskTitleChanged { title } = &event.kind {
-            sqlx::query("INSERT INTO task_titles(task_id,title) VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET title=excluded.title")
-                .bind(event.task_id.to_string())
+            sqlx::query("UPDATE tasks SET title=? WHERE id=?")
                 .bind(title)
+                .bind(event.task_id.to_string())
                 .execute(&mut *tx)
                 .await?;
         }
@@ -1073,9 +1089,18 @@ impl Store {
     }
 
     pub async fn put_agent(&self, node: &polaris_core::AgentNode) -> Result<()> {
-        sqlx::query("INSERT INTO agent_nodes(id,task_id,body) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body")
-            .bind(node.id.to_string()).bind(node.task_id.to_string()).bind(serde_json::to_string(node)?)
-            .execute(&self.pool).await?;
+        sqlx::query(
+            "INSERT INTO agent_nodes(id,task_id,parent_id,role,status,body) VALUES(?,?,?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id, role=excluded.role, status=excluded.status, body=excluded.body",
+        )
+        .bind(node.id.to_string())
+        .bind(node.task_id.to_string())
+        .bind(node.parent_id.map(|id| id.to_string()))
+        .bind(agent_role_str(node.role))
+        .bind(agent_status_str(node.status))
+        .bind(serde_json::to_string(node)?)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
     pub async fn agents(&self, task: TaskId) -> Result<Vec<polaris_core::AgentNode>> {
@@ -1114,7 +1139,7 @@ impl Store {
 
     pub async fn recent_events(&self, task_id: TaskId, limit: u32) -> Result<Vec<Event>> {
         let rows = sqlx::query(
-            "SELECT seq, timestamp, kind_json, executor_intent, (SELECT agent_id FROM event_agents a WHERE a.task_id=events.task_id AND a.seq=events.seq) AS agent_id
+            "SELECT seq, timestamp, kind_json, executor_intent, agent_id
              FROM events WHERE task_id = ?
              ORDER BY seq DESC LIMIT ?",
         )
@@ -1150,7 +1175,7 @@ impl Store {
     /// poll for incremental updates without rescanning the whole stream.
     pub async fn events_after(&self, task_id: TaskId, after: EventSeq) -> Result<Vec<Event>> {
         let rows = sqlx::query(
-            "SELECT seq, timestamp, kind_json, executor_intent, (SELECT agent_id FROM event_agents a WHERE a.task_id=events.task_id AND a.seq=events.seq) AS agent_id
+            "SELECT seq, timestamp, kind_json, executor_intent, agent_id
              FROM events WHERE task_id = ? AND seq > ?
              ORDER BY seq ASC",
         )
@@ -1184,14 +1209,14 @@ impl Store {
     // ----- Decisions --------------------------------------------------------
 
     pub async fn put_decision(&self, d: &Decision) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
-            "INSERT INTO decisions(id, task_id, applies_at, deviation, level, rationale, instruction, confidence, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET instruction = excluded.instruction",
+            "INSERT INTO decisions(id, task_id, agent_id, applies_at, deviation, level, rationale, instruction, confidence, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET agent_id = excluded.agent_id, instruction = excluded.instruction",
         )
         .bind(d.id.0.to_string())
         .bind(d.task_id.0.to_string())
+        .bind(d.agent_id.to_string())
         .bind(d.applies_at.0 as i64)
         .bind(deviation_str(d.deviation))
         .bind(intervention_str(d.level))
@@ -1199,19 +1224,16 @@ impl Store {
         .bind(d.instruction.as_deref())
         .bind(d.confidence)
         .bind(Utc::now().to_rfc3339())
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await?;
-        sqlx::query("INSERT INTO decision_agents(id,agent_id) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET agent_id=excluded.agent_id")
-            .bind(d.id.0.to_string()).bind(d.agent_id.to_string()).execute(&mut *tx).await?;
-        tx.commit().await?;
         let _ = self.updates.send(TaskUpdate::Decision(d.clone()));
         Ok(())
     }
 
     pub async fn list_decisions(&self, task_id: TaskId) -> Result<Vec<Decision>> {
         let rows = sqlx::query(
-            "SELECT decisions.id, applies_at, deviation, level, rationale, instruction, confidence, decision_agents.agent_id
-             FROM decisions JOIN decision_agents ON decisions.id=decision_agents.id WHERE task_id = ? ORDER BY applies_at ASC",
+            "SELECT id, applies_at, deviation, level, rationale, instruction, confidence, agent_id
+             FROM decisions WHERE task_id = ? ORDER BY applies_at ASC",
         )
         .bind(task_id.0.to_string())
         .fetch_all(&self.pool)
@@ -1236,15 +1258,28 @@ impl Store {
     /// Aggregate the recorded usage up to a sequence boundary (not the
     /// limited snapshot history or the current round's mutable budget).
     pub async fn recorded_usage(&self, task: TaskId, through: EventSeq) -> Result<polaris_core::RecordedUsage> {
-        let rows: Vec<String> = sqlx::query_scalar(
-            "SELECT kind_json FROM events WHERE task_id=? AND seq<=?
-             AND json_extract(kind_json,'$.type')='role_activity'"
-        ).bind(task.to_string()).bind(through.0.min(i64::MAX as u64) as i64).fetch_all(&self.pool).await?;
-        let mut usage = polaris_core::RecordedUsage::default();
-        for row in rows {
-            usage.observe(&serde_json::from_str(&row)?);
-        }
-        Ok(usage)
+        let row = sqlx::query(
+            "SELECT
+                 COUNT(*) AS metered_events,
+                 COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                 COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                 COALESCE(SUM(CASE WHEN cached_tokens IS NOT NULL THEN MIN(cached_tokens, input_tokens) ELSE 0 END), 0) AS cached_input_tokens,
+                 COALESCE(SUM(CASE WHEN cached_tokens IS NULL THEN input_tokens ELSE 0 END), 0) AS input_tokens_without_cache_breakdown
+             FROM events
+             WHERE task_id=? AND seq<=? AND kind_type='role_activity'
+               AND (input_tokens > 0 OR output_tokens > 0)",
+        )
+        .bind(task.to_string())
+        .bind(through.0.min(i64::MAX as u64) as i64)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(polaris_core::RecordedUsage {
+            metered_events: row.get::<i64, _>("metered_events").max(0) as u64,
+            input_tokens: row.get::<i64, _>("input_tokens").max(0) as u64,
+            output_tokens: row.get::<i64, _>("output_tokens").max(0) as u64,
+            cached_input_tokens: row.get::<i64, _>("cached_input_tokens").max(0) as u64,
+            input_tokens_without_cache_breakdown: row.get::<i64, _>("input_tokens_without_cache_breakdown").max(0) as u64,
+        })
     }
 
     pub async fn subtree_recorded_usage(&self, task: TaskId, through: EventSeq) -> Result<polaris_core::RecordedUsage> {
@@ -1256,12 +1291,22 @@ impl Store {
         task: TaskId,
         through: EventSeq,
     ) -> Result<(polaris_core::RecordedUsage, std::collections::HashMap<TaskId, EventSeq>)> {
-        let rows: Vec<(String, i64, String)> = sqlx::query_as(
+        let rows = sqlx::query(
             "WITH RECURSIVE tree(id) AS (SELECT id FROM tasks WHERE id=? UNION ALL
-             SELECT o.task_id FROM task_owners o JOIN tree ON o.owner_task_id=tree.id)
-             SELECT e.task_id, e.seq, e.kind_json FROM tree JOIN events e ON e.task_id=tree.id
-             WHERE json_extract(e.kind_json,'$.type')='role_activity'
-               AND (e.task_id!=? OR e.seq<=?)",
+             SELECT t.id FROM tasks t JOIN tree ON t.owner_task_id=tree.id)
+             SELECT
+                 e.task_id,
+                 MAX(e.seq) AS max_seq,
+                 COUNT(*) AS metered_events,
+                 COALESCE(SUM(e.input_tokens), 0) AS input_tokens,
+                 COALESCE(SUM(e.output_tokens), 0) AS output_tokens,
+                 COALESCE(SUM(CASE WHEN e.cached_tokens IS NOT NULL THEN MIN(e.cached_tokens, e.input_tokens) ELSE 0 END), 0) AS cached_input_tokens,
+                 COALESCE(SUM(CASE WHEN e.cached_tokens IS NULL THEN e.input_tokens ELSE 0 END), 0) AS input_tokens_without_cache_breakdown
+             FROM tree JOIN events e ON e.task_id=tree.id
+             WHERE e.kind_type='role_activity'
+               AND (e.input_tokens > 0 OR e.output_tokens > 0)
+               AND (e.task_id!=? OR e.seq<=?)
+             GROUP BY e.task_id",
         )
         .bind(task.to_string())
         .bind(task.to_string())
@@ -1270,12 +1315,16 @@ impl Store {
         .await?;
         let mut usage = polaris_core::RecordedUsage::default();
         let mut seqs = std::collections::HashMap::new();
-        for (task_id, seq, row) in rows {
-            usage.observe(&serde_json::from_str(&row)?);
-            let tid = TaskId(parse_uuid(&task_id)?);
-            let seq = EventSeq(seq.max(0) as u64);
-            let entry = seqs.entry(tid).or_insert(EventSeq::ZERO);
-            *entry = (*entry).max(seq);
+        for row in rows {
+            usage.metered_events += row.get::<i64, _>("metered_events").max(0) as u64;
+            usage.input_tokens += row.get::<i64, _>("input_tokens").max(0) as u64;
+            usage.output_tokens += row.get::<i64, _>("output_tokens").max(0) as u64;
+            usage.cached_input_tokens += row.get::<i64, _>("cached_input_tokens").max(0) as u64;
+            usage.input_tokens_without_cache_breakdown +=
+                row.get::<i64, _>("input_tokens_without_cache_breakdown").max(0) as u64;
+            let tid = TaskId(parse_uuid(row.get("task_id"))?);
+            let seq = EventSeq(row.get::<i64, _>("max_seq").max(0) as u64);
+            seqs.insert(tid, seq);
         }
         Ok((usage, seqs))
     }
@@ -1352,6 +1401,47 @@ impl Store {
 
 fn parse_uuid(s: &str) -> Result<Uuid> {
     Uuid::parse_str(s).map_err(|e| StoreError::Invalid(e.to_string()))
+}
+
+pub(crate) fn agent_role_str(r: AgentRole) -> &'static str {
+    match r {
+        AgentRole::Executor => "executor",
+        AgentRole::QualityGate => "quality_gate",
+        AgentRole::Assistant => "assistant",
+        AgentRole::TechDirector => "tech_director",
+    }
+}
+
+pub(crate) fn agent_status_str(s: AgentStatus) -> &'static str {
+    match s {
+        AgentStatus::Pending => "pending",
+        AgentStatus::Running => "running",
+        AgentStatus::Waiting => "waiting",
+        AgentStatus::Succeeded => "succeeded",
+        AgentStatus::Failed => "failed",
+        AgentStatus::Cancelled => "cancelled",
+    }
+}
+
+fn event_kind_columns(kind: &EventKind) -> (&'static str, i64, i64, Option<i64>) {
+    match kind {
+        EventKind::TaskTitleChanged { .. } => ("task_title_changed", 0, 0, None),
+        EventKind::AgentChanged { .. } => ("agent_changed", 0, 0, None),
+        EventKind::RoleActivity {
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+            ..
+        } => (
+            "role_activity",
+            i64::from(*input_tokens),
+            i64::from(*output_tokens),
+            cached_input_tokens.map(i64::from),
+        ),
+        EventKind::ToolCall(_) => ("tool_call", 0, 0, None),
+        EventKind::SelfReport { .. } => ("self_report", 0, 0, None),
+        EventKind::ExecutorExited { .. } => ("executor_exited", 0, 0, None),
+    }
 }
 
 fn task_status_str(s: TaskStatus) -> &'static str {
@@ -1515,7 +1605,7 @@ mod maintenance_queue_tests {
     async fn submitted_task_rolls_back_ledger_on_memory_write_failure() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("store.sqlite")).await.unwrap();
-        sqlx::query("CREATE TRIGGER reject_memory BEFORE INSERT ON memory_tasks BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+        sqlx::query("CREATE TRIGGER reject_agent BEFORE INSERT ON agent_nodes BEGIN SELECT RAISE(ABORT, 'test failure'); END")
             .execute(&store.pool).await.unwrap();
         let request = TaskId::new();
         assert!(
@@ -1542,7 +1632,6 @@ mod maintenance_queue_tests {
             "goals",
             "tasks",
             "agent_nodes",
-            "memory_tasks",
         ] {
             let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
                 .fetch_one(&store.pool)
@@ -1603,7 +1692,7 @@ mod maintenance_queue_tests {
     async fn maintenance_queue_task_creation_rolls_back_on_memory_write_failure() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("store.sqlite")).await.unwrap();
-        sqlx::query("CREATE TRIGGER reject_memory BEFORE INSERT ON memory_tasks BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+        sqlx::query("CREATE TRIGGER reject_agent BEFORE INSERT ON agent_nodes BEGIN SELECT RAISE(ABORT, 'test failure'); END")
             .execute(&store.pool)
             .await
             .unwrap();
@@ -1613,7 +1702,7 @@ mod maintenance_queue_tests {
                 .await
                 .is_err()
         );
-        for table in ["goals", "tasks", "agent_nodes", "memory_tasks"] {
+        for table in ["goals", "tasks", "agent_nodes"] {
             let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
                 .fetch_one(&store.pool)
                 .await

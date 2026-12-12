@@ -94,7 +94,13 @@ impl Store {
                 return Err(StoreError::Invalid("来源会话不属于此项目".into()));
             }
             if let Some(message) = source.message_id {
-                let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chat_messages WHERE id=? AND task_id=? AND COALESCE(json_extract(body,'$.private'),0)=0 AND (json_extract(body,'$.kind') IN ('message','handoff','delivery') OR (json_extract(body,'$.kind')='reply' AND EXISTS(SELECT 1 FROM chat_messages parent WHERE parent.task_id=chat_messages.task_id AND parent.id=json_extract(chat_messages.body,'$.reply_to') AND json_extract(parent.body,'$.sender.type')='user' AND json_extract(parent.body,'$.kind')='message' AND COALESCE(json_extract(parent.body,'$.private'),0)=0))))")
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE id=? AND task_id=? AND private=0
+                     AND (kind IN ('message','handoff','delivery')
+                          OR (kind='reply' AND EXISTS(SELECT 1 FROM chat_messages parent
+                              WHERE parent.task_id=chat_messages.task_id AND parent.id=chat_messages.reply_to
+                                AND parent.sender_type='user' AND parent.kind='message' AND parent.private=0))))",
+                )
                     .bind(message.to_string()).bind(&task).fetch_one(&mut *tx).await?;
                 if !exists {
                     return Err(StoreError::Invalid("来源消息不存在或不可共享".into()));

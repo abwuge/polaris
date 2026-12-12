@@ -420,8 +420,7 @@ impl MemoryService {
              AND status IN ('active','tentative','conflict')
              AND NOT EXISTS(SELECT 1 FROM memory_sources s
                LEFT JOIN memory_evidence e ON e.id=s.source_id LEFT JOIN tasks t ON t.id=e.task_id
-               LEFT JOIN memory_tasks m ON m.task_id=t.id
-               WHERE s.memory_id=r.id AND (t.id IS NULL OR m.enabled=0))",
+               WHERE s.memory_id=r.id AND (t.id IS NULL OR t.memory_enabled=0))",
         ).bind(&project).fetch_all(&self.store.pool).await?.into_iter()
             .map(|body| serde_json::from_str(&body)).collect::<std::result::Result<_,_>>()?;
         // Older records materialized only the newest source IDs in their JSON.
@@ -462,8 +461,8 @@ impl MemoryService {
              WHERE r.status='archived' AND r.scope IN (?,'global')
                AND COALESCE(json_array_length(r.body,'$.roles'),0)=0
                AND NOT EXISTS(SELECT 1 FROM memory_sources h LEFT JOIN memory_evidence e ON e.id=h.source_id
-                 LEFT JOIN tasks t ON t.id=e.task_id LEFT JOIN memory_tasks m ON m.task_id=t.id
-                 WHERE h.memory_id=r.id AND (t.id IS NULL OR m.enabled=0))
+                 LEFT JOIN tasks t ON t.id=e.task_id
+                 WHERE h.memory_id=r.id AND (t.id IS NULL OR t.memory_enabled=0))
              GROUP BY r.id ORDER BY COUNT(*) DESC,r.id",
         )
         .bind(serde_json::to_string(&source_ids)?)
@@ -619,8 +618,7 @@ impl MemoryService {
         }
         let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
         let enabled: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM tasks t LEFT JOIN memory_tasks m ON m.task_id=t.id
-             WHERE t.id=? AND COALESCE(m.enabled,1)=1)
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=? AND memory_enabled=1)
              AND COALESCE((SELECT json_extract(value,'$.memory.enabled')=1
                             AND json_extract(value,'$.memory.maintenance_paused')=0
                            FROM app_settings WHERE key='app'),1)",
@@ -925,8 +923,7 @@ impl MemoryService {
         // to the record must never lend authority to an unrelated new claim.
         let source_rows: Vec<String> = sqlx::query_scalar(
             "SELECT e.body FROM json_each(?) ids JOIN memory_evidence e ON e.id=ids.value
-             JOIN tasks t ON t.id=e.task_id LEFT JOIN memory_tasks m ON m.task_id=t.id
-             WHERE COALESCE(m.enabled,1)=1",
+             JOIN tasks t ON t.id=e.task_id WHERE t.memory_enabled=1",
         ).bind(serde_json::to_string(&proposed_sources)?).fetch_all(&self.store.pool).await?;
         let sources: Vec<MemoryEvidence> = source_rows.iter().map(|s| serde_json::from_str(s))
             .collect::<std::result::Result<_,_>>()?;

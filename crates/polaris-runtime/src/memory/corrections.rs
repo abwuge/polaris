@@ -95,8 +95,7 @@ impl Store {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let is_root: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM agent_nodes WHERE id=? AND task_id=?
-             AND json_extract(body,'$.role')='assistant'
-             AND json_type(body,'$.parent_id')='null')"
+             AND role='assistant' AND parent_id IS NULL)",
         ).bind(role.to_string()).bind(task.to_string()).fetch_one(&mut *tx).await?;
         if !is_root { return Ok(false); }
         let raw: Option<(i64, String)> = sqlx::query_as(
@@ -178,8 +177,7 @@ impl Store {
             return Ok(());
         }
         let workspace: Option<String> = sqlx::query_scalar(
-            "SELECT t.workspace FROM tasks t LEFT JOIN memory_tasks m ON m.task_id=t.id
-             WHERE t.id=? AND COALESCE(m.enabled,1)=1",
+            "SELECT workspace FROM tasks WHERE id=? AND memory_enabled=1",
         )
         .bind(&task)
         .fetch_optional(&mut **tx)

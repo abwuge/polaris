@@ -3,13 +3,11 @@
 use super::*;
 
 const VISIBLE_REPORTS: &str = "SELECT m.id,m.seq,m.task_id,json_extract(m.body,'$.timestamp') AS at,
-    json_extract(m.body,'$.sender.role') AS role,json_extract(m.body,'$.kind') AS kind
+    m.sender_role AS role,m.kind AS kind
     FROM chat_messages m JOIN tasks t ON t.id=m.task_id JOIN tasks reader ON reader.id=?1
-    LEFT JOIN memory_tasks owner ON owner.task_id=t.id LEFT JOIN memory_tasks consumer ON consumer.task_id=reader.id
-    WHERE t.id=?2 AND t.workspace=reader.workspace AND coalesce(owner.enabled,1)=1 AND coalesce(consumer.enabled,1)=1
-      AND json_extract(m.body,'$.sender.type')='role' AND json_extract(m.body,'$.kind') IN ('delivery','reply')
-      AND coalesce(json_extract(m.body,'$.private'),0)=0 AND json_array_length(m.body,'$.recipients')=0
-      AND json_extract(m.body,'$.reply_to') IS NULL";
+    WHERE t.id=?2 AND t.workspace=reader.workspace AND t.memory_enabled=1 AND reader.memory_enabled=1
+      AND m.sender_type='role' AND m.kind IN ('delivery','reply')
+      AND m.private=0 AND m.recipient_count=0 AND m.reply_to IS NULL";
 
 // A tool receipt can refer to results originally read from another task.
 // Evaluate dependencies in this same SQL read, including referrals of referrals.
@@ -21,13 +19,10 @@ pub(super) const VISIBLE_ORIGINS: &str = "NOT EXISTS (
     )
     SELECT 1 FROM refs r LEFT JOIN chat_messages origin ON origin.id=r.id
     LEFT JOIN tasks t ON t.id=origin.task_id
-    LEFT JOIN memory_tasks consent ON consent.task_id=t.id
-    WHERE r.id!=m.id AND (origin.id IS NULL OR coalesce(consent.enabled,1)=0
-        OR coalesce((SELECT enabled FROM memory_tasks WHERE task_id=?1),1)=0
+    WHERE r.id!=m.id AND (origin.id IS NULL OR coalesce(t.memory_enabled,0)=0
+        OR coalesce((SELECT memory_enabled FROM tasks WHERE id=?1),0)=0
         OR t.workspace!=(SELECT workspace FROM tasks WHERE id=?1)
-        OR coalesce(json_extract(origin.body,'$.private'),0)!=0
-        OR json_array_length(origin.body,'$.recipients')!=0
-        OR json_extract(origin.body,'$.reply_to') IS NOT NULL))";
+        OR origin.private!=0 OR origin.recipient_count!=0 OR origin.reply_to IS NOT NULL))";
 
 pub(super) enum HistorySource {
     Publications,
@@ -74,10 +69,9 @@ impl Store {
                 JOIN chat_messages m ON m.id=a.anchor AND m.task_id=anchor.task_id
                 WHERE m.seq<anchor.seq AND m.seq>coalesce((SELECT max(p.seq) FROM reports p
                     WHERE p.role=anchor.role AND p.seq<anchor.seq),0)
-                  AND (?3=0 OR m.seq<=?3) AND json_extract(m.body,'$.kind')='tool'
-                  AND json_extract(m.body,'$.sender.role')=anchor.role
-                  AND coalesce(json_extract(m.body,'$.private'),0)=0
-                  AND json_array_length(m.body,'$.recipients')=0 AND json_extract(m.body,'$.reply_to') IS NULL
+                  AND (?3=0 OR m.seq<=?3) AND m.kind='tool'
+                  AND m.sender_role=anchor.role
+                  AND m.private=0 AND m.recipient_count=0 AND m.reply_to IS NULL
                 AND {VISIBLE_ORIGINS} ORDER BY m.seq DESC")
             }
             HistorySource::Publications => {
@@ -92,17 +86,16 @@ impl Store {
                 // Within a task an observation belongs to its own exchange. A
                 // cross-task lookup is shared project evidence and needs live consent.
                 format!("SELECT m.id,m.seq,json_extract(m.body,'$.timestamp') AS at,
-                json_extract(m.body,'$.sender.role') AS role,json_extract(m.body,'$.kind') AS kind,
+                m.sender_role AS role,m.kind AS kind,
                 json_extract(m.body,'$.content') AS content
                 FROM chat_messages m JOIN tasks t ON t.id=m.task_id JOIN tasks reader ON reader.id=?1
-                LEFT JOIN memory_tasks owner ON owner.task_id=t.id LEFT JOIN memory_tasks consumer ON consumer.task_id=reader.id
-                WHERE t.id=?2 AND m.seq=?3 AND json_extract(m.body,'$.kind') IN ('tool','delivery','reply') AND {VISIBLE_ORIGINS}
-                AND json_extract(m.body,'$.sender.type')='role' AND (
-                    (reader.id=t.id AND (({PUBLIC_TRANSCRIPT}) OR json_extract(m.body,'$.sender.role')=?4 OR
-                        EXISTS(SELECT 1 FROM json_each(m.body,'$.recipients') r WHERE r.value=?4)))
-                    OR (reader.id!=t.id AND t.workspace=reader.workspace AND coalesce(owner.enabled,1)=1
-                        AND coalesce(consumer.enabled,1)=1 AND coalesce(json_extract(m.body,'$.private'),0)=0
-                        AND json_array_length(m.body,'$.recipients')=0 AND json_extract(m.body,'$.reply_to') IS NULL))")
+                WHERE t.id=?2 AND m.seq=?3 AND m.kind IN ('tool','delivery','reply') AND {VISIBLE_ORIGINS}
+                AND m.sender_type='role' AND (
+                    (reader.id=t.id AND (({PUBLIC_TRANSCRIPT}) OR m.sender_role=?4 OR
+                        EXISTS(SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?4)))
+                    OR (reader.id!=t.id AND t.workspace=reader.workspace AND t.memory_enabled=1
+                        AND reader.memory_enabled=1 AND m.private=0
+                        AND m.recipient_count=0 AND m.reply_to IS NULL))")
             }
         };
         let mut query = sqlx::query(&statement)
@@ -177,7 +170,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "UPDATE chat_messages SET body=json_set(body,'$.private',json('true')) WHERE id=?",
+            "UPDATE chat_messages SET private=1, body=json_set(body,'$.private',json('true')) WHERE id=?",
         )
         .bind(private.id.to_string())
         .execute(&store.pool)
@@ -390,7 +383,7 @@ mod investigation_window_tests {
             .is_empty());
         store.set_memory_task_enabled(reader, true).await.unwrap();
         sqlx::query(
-            "UPDATE chat_messages SET body=json_set(body,'$.private',json('true')) WHERE id=?",
+            "UPDATE chat_messages SET private=1, body=json_set(body,'$.private',json('true')) WHERE id=?",
         )
         .bind(publication.id.to_string())
         .execute(&store.pool)
@@ -550,7 +543,7 @@ mod observation_tests {
             .as_array()
             .unwrap()
             .is_empty());
-        sqlx::query("INSERT INTO memory_tasks(task_id,enabled) VALUES(?,0) ON CONFLICT(task_id) DO UPDATE SET enabled=0").bind(owner.to_string()).execute(&store.pool).await.unwrap();
+        sqlx::query("UPDATE tasks SET memory_enabled=0 WHERE id=?").bind(owner.to_string()).execute(&store.pool).await.unwrap();
         for (task, seq) in [
             (current, chain.seq),
             (current, receipt.seq),

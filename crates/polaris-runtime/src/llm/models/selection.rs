@@ -305,14 +305,11 @@ impl Store {
         task: TaskId,
         plan: &ModelPlan,
     ) -> crate::store::Result<()> {
-        sqlx::query(
-            "INSERT INTO task_model_plans(task_id,body) VALUES(?,?)
-             ON CONFLICT(task_id) DO UPDATE SET body=excluded.body",
-        )
-        .bind(task.to_string())
-        .bind(serde_json::to_string(plan)?)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("UPDATE tasks SET model_plan_json=? WHERE id=?")
+            .bind(serde_json::to_string(plan)?)
+            .bind(task.to_string())
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -327,9 +324,15 @@ impl Store {
             polaris_core::AgentRole::TechDirector => "$.tech_director",
             polaris_core::AgentRole::QualityGate => "$.quality_gate",
         };
-        let result = sqlx::query("UPDATE task_model_plans SET body=json_set(body, ?, json(?)) WHERE task_id=?")
-            .bind(path).bind(serde_json::to_string(binding)?).bind(task.to_string())
-            .execute(&self.pool).await?;
+        let result = sqlx::query(
+            "UPDATE tasks SET model_plan_json=json_set(model_plan_json, ?, json(?))
+             WHERE id=? AND model_plan_json IS NOT NULL",
+        )
+        .bind(path)
+        .bind(serde_json::to_string(binding)?)
+        .bind(task.to_string())
+        .execute(&self.pool)
+        .await?;
         if result.rows_affected() != 1 {
             return Err(crate::store::StoreError::NotFound("task model plan".into()));
         }
@@ -337,30 +340,32 @@ impl Store {
     }
 
     pub async fn task_model_plan(&self, task: TaskId) -> crate::store::Result<Option<ModelPlan>> {
-        let json: Option<String> =
-            sqlx::query_scalar("SELECT body FROM task_model_plans WHERE task_id=?")
+        let json: Option<Option<String>> =
+            sqlx::query_scalar("SELECT model_plan_json FROM tasks WHERE id=?")
                 .bind(task.to_string())
                 .fetch_optional(&self.pool)
                 .await?;
-        Ok(json.map(|body| serde_json::from_str(&body)).transpose()?)
+        Ok(json
+            .flatten()
+            .map(|body| serde_json::from_str(&body))
+            .transpose()?)
     }
 
     async fn model_outcomes(&self, workspace: &str) -> crate::store::Result<Vec<Outcome>> {
         Ok(sqlx::query(
             "WITH recent AS (
-                SELECT t.id, t.status, p.body AS plan FROM tasks t
-                JOIN memory_tasks m ON m.task_id=t.id AND m.enabled=1
-                JOIN task_model_plans p ON p.task_id=t.id
-                WHERE t.workspace=? AND t.status IN ('succeeded','failed')
+                SELECT id, status, model_plan_json AS plan FROM tasks
+                WHERE workspace=? AND memory_enabled=1 AND model_plan_json IS NOT NULL
+                  AND status IN ('succeeded','failed')
             ), activity AS (
                 SELECT recent.id, recent.status='succeeded' AS successful,
                     json_extract(events.kind_json,'$.role') AS role,
                     json_extract(recent.plan,'$.' || json_extract(events.kind_json,'$.role') || '.profile_id') AS connection_id,
                     json_extract(events.kind_json,'$.model') AS model,
-                    json_extract(events.kind_json,'$.input_tokens') AS input_tokens,
-                    json_extract(events.kind_json,'$.output_tokens') AS output_tokens
+                    events.input_tokens AS input_tokens,
+                    events.output_tokens AS output_tokens
                 FROM recent JOIN events ON events.task_id=recent.id
-                WHERE json_extract(events.kind_json,'$.type')='role_activity'
+                WHERE events.kind_type='role_activity'
                 UNION ALL
                 SELECT recent.id, memory_jobs.status='completed', 'reflection',
                     json_extract(recent.plan,'$.reflection.profile_id'),

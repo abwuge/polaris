@@ -15,10 +15,10 @@ CREATE TABLE IF NOT EXISTS acquisition_epochs(workspace TEXT PRIMARY KEY,revisio
 CREATE TRIGGER IF NOT EXISTS acq_acquisitions_insert AFTER INSERT ON acquisitions BEGIN INSERT INTO acquisition_epochs(workspace,revision) SELECT workspace,1 FROM tasks WHERE id=NEW.task_id ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
 CREATE TRIGGER IF NOT EXISTS acq_acquisitions_update AFTER UPDATE ON acquisitions BEGIN INSERT INTO acquisition_epochs(workspace,revision) SELECT workspace,1 FROM tasks WHERE id=NEW.task_id ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
 CREATE TRIGGER IF NOT EXISTS acq_acquisitions_delete AFTER DELETE ON acquisitions BEGIN INSERT INTO acquisition_epochs(workspace,revision) SELECT workspace,1 FROM tasks WHERE id=OLD.task_id ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
-CREATE TRIGGER IF NOT EXISTS acq_memory_tasks_insert AFTER INSERT ON memory_tasks BEGIN INSERT INTO acquisition_epochs(workspace,revision) SELECT workspace,1 FROM tasks WHERE id=NEW.task_id ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
-CREATE TRIGGER IF NOT EXISTS acq_memory_tasks_update AFTER UPDATE ON memory_tasks BEGIN INSERT INTO acquisition_epochs(workspace,revision) SELECT workspace,1 FROM tasks WHERE id=NEW.task_id ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
-CREATE TRIGGER IF NOT EXISTS acq_memory_tasks_delete AFTER DELETE ON memory_tasks BEGIN INSERT INTO acquisition_epochs(workspace,revision) SELECT workspace,1 FROM tasks WHERE id=OLD.task_id ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
-CREATE TRIGGER IF NOT EXISTS acq_chat_messages_update AFTER UPDATE ON chat_messages WHEN OLD.body!=NEW.body AND EXISTS(SELECT 1 FROM acquisitions WHERE anchor=NEW.id) BEGIN INSERT INTO acquisition_epochs(workspace,revision) SELECT workspace,1 FROM tasks WHERE id=NEW.task_id ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS acq_tasks_memory_insert AFTER INSERT ON tasks BEGIN INSERT INTO acquisition_epochs(workspace,revision) VALUES(NEW.workspace,1) ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS acq_tasks_memory_update AFTER UPDATE OF memory_enabled ON tasks WHEN OLD.memory_enabled!=NEW.memory_enabled BEGIN INSERT INTO acquisition_epochs(workspace,revision) VALUES(NEW.workspace,1) ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS acq_tasks_memory_delete AFTER DELETE ON tasks BEGIN INSERT INTO acquisition_epochs(workspace,revision) VALUES(OLD.workspace,1) ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
+CREATE TRIGGER IF NOT EXISTS acq_chat_messages_update AFTER UPDATE ON chat_messages WHEN (OLD.body!=NEW.body OR OLD.private!=NEW.private OR OLD.recipient_count!=NEW.recipient_count OR OLD.reply_to IS NOT NEW.reply_to) AND EXISTS(SELECT 1 FROM acquisitions WHERE anchor=NEW.id) BEGIN INSERT INTO acquisition_epochs(workspace,revision) SELECT workspace,1 FROM tasks WHERE id=NEW.task_id ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
 CREATE TRIGGER IF NOT EXISTS acq_vectors_insert AFTER INSERT ON acquisition_vectors BEGIN INSERT INTO acquisition_epochs(workspace,revision) SELECT DISTINCT t.workspace,1 FROM tasks t JOIN acquisition_labels a ON a.task_id=t.id WHERE a.topic=NEW.topic ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
 CREATE TRIGGER IF NOT EXISTS acq_vectors_update AFTER UPDATE ON acquisition_vectors BEGIN INSERT INTO acquisition_epochs(workspace,revision) SELECT DISTINCT t.workspace,1 FROM tasks t JOIN acquisition_labels a ON a.task_id=t.id WHERE a.topic=NEW.topic ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
 CREATE TRIGGER IF NOT EXISTS acq_vectors_delete AFTER DELETE ON acquisition_vectors BEGIN INSERT INTO acquisition_epochs(workspace,revision) SELECT DISTINCT t.workspace,1 FROM tasks t JOIN acquisition_labels a ON a.task_id=t.id WHERE a.topic=OLD.topic ON CONFLICT(workspace) DO UPDATE SET revision=revision+1; END;
@@ -34,21 +34,21 @@ END;
 CREATE VIEW IF NOT EXISTS acquisition_public_topics AS
 SELECT n.id,n.topic,n.task_id
 FROM acquisitions n
-LEFT JOIN memory_tasks mt ON mt.task_id=n.task_id
+JOIN tasks t ON t.id=n.task_id
 LEFT JOIN chat_messages m ON m.id=n.anchor
-WHERE coalesce(mt.enabled,1)=1 AND (n.anchor IS NULL OR
- (m.task_id=n.task_id AND coalesce(json_extract(m.body,'$.private'),0)=0 AND json_extract(m.body,'$.reply_to') IS NULL AND json_array_length(m.body,'$.recipients')=0));
+WHERE t.memory_enabled=1 AND (n.anchor IS NULL OR
+ (m.task_id=n.task_id AND m.private=0 AND m.reply_to IS NULL AND m.recipient_count=0));
 
 CREATE VIEW IF NOT EXISTS acquisition_labels AS
 SELECT id,topic,task_id FROM acquisition_public_topics
 UNION ALL SELECT r.node,r.topic,r.task_id FROM acquisition_reads r JOIN acquisition_public_topics p ON p.id=r.node
-LEFT JOIN memory_tasks mt ON mt.task_id=r.task_id WHERE r.topic!='' AND coalesce(mt.enabled,1)=1;
+JOIN tasks t ON t.id=r.task_id WHERE r.topic!='' AND t.memory_enabled=1;
 
-CREATE TRIGGER IF NOT EXISTS acquisition_anchor_changed AFTER UPDATE OF body ON chat_messages WHEN
+CREATE TRIGGER IF NOT EXISTS acquisition_anchor_changed AFTER UPDATE OF body, private, recipient_count, reply_to ON chat_messages WHEN
  json_extract(OLD.body,'$.content') IS NOT json_extract(NEW.body,'$.content')
- OR json_extract(OLD.body,'$.private') IS NOT json_extract(NEW.body,'$.private')
- OR json_extract(OLD.body,'$.recipients') IS NOT json_extract(NEW.body,'$.recipients')
- OR json_extract(OLD.body,'$.reply_to') IS NOT json_extract(NEW.body,'$.reply_to')
+ OR OLD.private != NEW.private
+ OR OLD.recipient_count != NEW.recipient_count
+ OR OLD.reply_to IS NOT NEW.reply_to
 BEGIN
  DELETE FROM acquisitions WHERE anchor=NEW.id;
 END;
