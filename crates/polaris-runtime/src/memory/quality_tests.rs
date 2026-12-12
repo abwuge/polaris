@@ -382,3 +382,156 @@ async fn review_agent_keeps_guidance_and_memory_out_of_original_receipts() {
         assert_eq!(serde_json::from_str::<Value>(content).unwrap(), expected);
     }
 }
+
+#[tokio::test]
+async fn closed_agent_chat_rebuilds_the_roles_visible_history_and_honors_memory_opt_out() {
+    use crate::chat::{
+        persistent_reply_client, respond_pending_with_context, ReplyContext, UserMessage,
+    };
+    use crate::llm::agent_evidence::fixture::{finish, Script};
+    use polaris_core::{
+        ChatQuote, ChatQuoteSource, DeliveryStatus, ImageAttachment, ImageMime, ReasoningEffort,
+    };
+    use polaris_plugin_sdk::agent::AgentEvent::Text;
+    let (dir, service, earlier) = setup().await;
+    let store = &service.store;
+    let project = dir.path().to_str().unwrap();
+    let source = store
+        .memory_evidence(earlier, "user_statement", "popover")
+        .await
+        .unwrap();
+    let mut rule = record(project, source.id);
+    rule.title = "popover layout".into();
+    rule.content = "Measure the anchor separately.".into();
+    rule.purpose = Some(MemoryPurpose::UserPreference);
+    rule.paths.clear();
+    store
+        .memory_commit(rule, 0, "user", "fixture")
+        .await
+        .unwrap();
+    let task = store
+        .queue_task("private-parent-goal".into(), project, true)
+        .await
+        .unwrap();
+    let root = store.agents(task).await.unwrap().remove(0);
+    let worker = AgentId::new();
+    let sibling = AgentId::new();
+    for (id, instruction) in [
+        (worker, "member-only assignment"),
+        (sibling, "sibling-only assignment"),
+    ] {
+        store
+            .put_agent(&AgentNode {
+                id,
+                parent_id: Some(root.id),
+                role: AgentRole::Executor,
+                instruction: instruction.into(),
+                ..root.clone()
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .set_task_status(task, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    let original = store
+        .role_message(
+            task,
+            worker,
+            vec![],
+            ChatKind::Tool,
+            "viewport measured at 318px".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    let image = ImageAttachment { mime: ImageMime::Png, data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into() };
+    let send = |recipient, text: &str| UserMessage {
+        task,
+        id: Uuid::new_v4(),
+        content: text.to_owned(),
+        recipients: vec![recipient],
+        private: true,
+        broadcast: false,
+        confirmation: None,
+        quote: None,
+        images: vec![],
+    };
+    store
+        .submit_user_message(send(sibling, "popover sibling-only message"))
+        .await
+        .unwrap();
+    let script = Script::new(vec![
+        vec![Text("```JSON\n{\"reply\":\"318px confirmed\",\"handoffs\":[]}\n```".into()), finish()],
+        vec![Text(r#"{"reply":"Resume execution to edit.","handoffs":[],"blocked_reason":"This chat cannot edit."}"#.into()),finish()],
+    ]);
+    let selected = ModelId::new("agent").with_effort(ReasoningEffort::new("extra").unwrap());
+    let binding = persistent_reply_client(store, task, worker, script.clone());
+    for (index, text) in ["popover layout explanation", "edit popover layout"]
+        .iter()
+        .enumerate()
+    {
+        let mut request = send(worker, text);
+        if index == 0 {
+            request.images.push(image.clone());
+            request.quote = Some(ChatQuote {
+                source: ChatQuoteSource::Message {
+                    message_id: original.id,
+                },
+                text: "318px".into(),
+            });
+        } else {
+            store.set_memory_task_enabled(task, false).await.unwrap();
+        }
+        let message = store.submit_user_message(request).await.unwrap();
+        let (sent, usage) = respond_pending_with_context(
+            store,
+            task,
+            worker,
+            &binding,
+            &selected,
+            ReplyContext {
+                memory: Some(&service),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(sent);
+        assert_eq!(usage.total(), 43);
+        let history = store.role_chat(task, worker).await.unwrap();
+        let status = history
+            .iter()
+            .find(|m| m.id == message.id)
+            .unwrap()
+            .deliveries[0]
+            .status;
+        assert_eq!(
+            status,
+            if index == 0 {
+                DeliveryStatus::Delivered
+            } else {
+                DeliveryStatus::Interrupted
+            }
+        );
+        assert!(history.iter().any(|m| m.reply_to == Some(message.id)));
+        assert!(store.pending_chat(task, worker).await.unwrap().is_none());
+    }
+    let assignments = script.assignments.lock().unwrap();
+    assert_eq!(assignments.len(), 2);
+    assert!(assignments[0].goal.contains("Measure the anchor"));
+    assert!(!assignments[1].goal.contains("Measure the anchor"));
+    assert!(assignments[0].goal.contains("viewport measured at 318px"));
+    assert!(assignments[1].goal.contains("318px confirmed"));
+    for assignment in &*assignments {
+        assert_eq!(assignment.model, selected);
+        assert!(assignment.tools.is_empty());
+        assert_eq!(assignment.images.as_slice(), std::slice::from_ref(&image));
+        assert!(assignment.goal.contains("member-only assignment"));
+        assert!(assignment.goal.contains("popover layout explanation"));
+        assert!(!assignment.goal.contains("sibling-only"));
+        assert!(!assignment.goal.contains(&sibling.to_string()));
+        assert!(!assignment.goal.contains("private-parent-goal"));
+    }
+}

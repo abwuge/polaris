@@ -1,4 +1,6 @@
 //! Durable role-addressed conversations shared by the UI and runtime.
+mod agent;
+
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -1591,18 +1593,29 @@ pub async fn respond_pending_with_context(
         .then_some(goal.clone());
     let goal_message=Message { role:Role::User, images:vec![], content:serde_json::json!({"role_id":role,"goal":goal}).to_string() };
     let snapshot=serde_json::json!({"agent":node,"team":roster,"task_status":state.status,"respond_to":message.id});
-    let mut timeline: ReplyTimeline = store.context_state(task,role,"reply-timeline").await
-        .map_err(|error| crate::roles::RoleError::new(error.to_string()))?.unwrap_or_default();
-    let visible: std::collections::BTreeMap<_,_> = history.iter().cloned()
-        .map(|entry| {let entry=ReplyEntry::new(entry,role); (entry.id,entry.digest())}).collect();
-    let revoked = timeline.seen.iter().any(|(id,digest)| visible.get(id) != Some(digest));
-    if revoked { timeline = ReplyTimeline::default(); }
+    let agent = client.agent();
+    let (timeline, revoked) = if agent.is_some() {
+        // A fresh agent has no replay prefix. Always rebuild from the role's
+        // currently visible entries, including the request it must answer.
+        (ReplyTimeline::default(), false)
+    } else {
+        let timeline: ReplyTimeline = store.context_state(task,role,"reply-timeline").await
+            .map_err(|error| crate::roles::RoleError::new(error.to_string()))?.unwrap_or_default();
+        let visible: std::collections::BTreeMap<_,_> = history.iter().cloned()
+            .map(|entry| {let entry=ReplyEntry::new(entry,role); (entry.id,entry.digest())}).collect();
+        let revoked = timeline.seen.iter().any(|(id,digest)| visible.get(id) != Some(digest));
+        (if revoked { ReplyTimeline::default() } else { timeline }, revoked)
+    };
     let submit=ReplyInput::new(&message,role,history);
     let base=crate::roles::message_request(model,CHAT_SYSTEM,Some(format!("polaris:chat:{role}")),
         submit.messages(&timeline,&goal_message,&snapshot,0).0);
     let base_bytes=crate::llm::capacity::ObservedContext::base_bytes(&base);
-    let measured=crate::llm::durable::observed(store,task,role,base.prompt_cache_key.as_deref()).await
-        .map_err(|e|crate::roles::RoleError::new(e.to_string()))?;
+    let measured = if agent.is_some() {
+        None
+    } else {
+        crate::llm::durable::observed(store,task,role,base.prompt_cache_key.as_deref()).await
+            .map_err(|e|crate::roles::RoleError::new(e.to_string()))?
+    };
     let mut byte_budget=crate::llm::capacity::Room::for_request(&base,limits,None,measured.as_ref()).bytes as usize;
     let allowed_bytes=byte_budget;
     let mut spent = crate::llm::TokenUsage::default();
@@ -1612,12 +1625,15 @@ pub async fn respond_pending_with_context(
         let frame=crate::acquisition::Frame {workspace:workspace.clone(),need:message.content.clone(),background_need:background_need.clone(),
             seen:Arc::new(seen.keys().map(ToString::to_string).collect()),follows_delivery:true,
             task_tokens_left:context.task_tokens_left.map(|left|left.saturating_sub(u64::from(spent.total()))),..Default::default()};
-        let request=LlmRequest{messages:messages.clone(),..base.clone()};
+        let request=LlmRequest{messages,..base.clone()};
         let current_bytes=crate::llm::capacity::ObservedContext::base_bytes(&request);
         let wire_bytes=current_bytes.saturating_sub(base_bytes) as usize;
         if wire_bytes>allowed_bytes && optional_bytes>0 {
             byte_budget=optional_bytes.saturating_sub(wire_bytes-allowed_bytes);
             continue;
+        }
+        if let Some(agent) = agent {
+            break agent::reply(agent, model, CHAT_SYSTEM, request.messages, frame).await;
         }
         let next=ReplyTimeline{goal:goal_message.content.clone(),seen};
         let call=crate::acquisition::FRAME.scope(frame,crate::llm::durable::complete_window(
