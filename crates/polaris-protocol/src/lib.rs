@@ -292,6 +292,9 @@ pub struct ModelAssignment {
     pub role: String,
     pub connection_id: String,
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string")]
+    pub reasoning_effort: Option<polaris_core::ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -473,6 +476,9 @@ pub struct TaskReasoning {
     pub model: String,
     #[ts(type = "string")]
     pub effort: polaris_core::ReasoningEffort,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub all_roles: Option<bool>,
 }
 
 #[cfg(test)]
@@ -491,6 +497,19 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn role_pinning_is_explicit_and_per_task() {
+        let mut value = serde_json::json!({"provider_id":"team","model":"suite","effort":"extra"});
+        let parsed: TaskReasoning = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(parsed.all_roles, None);
+        assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+        value["all_roles"] = true.into();
+        let parsed: TaskReasoning = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(parsed.all_roles, Some(true));
+        assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+    }
+
     #[test]
     fn frame_round_trips() {
         let f = Frame {

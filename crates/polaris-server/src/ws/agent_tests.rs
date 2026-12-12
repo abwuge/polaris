@@ -56,6 +56,7 @@ async fn submit(state: &AppState, dir: &Path, effort: &str) -> anyhow::Result<Ta
         false,
         InitialImages::Pasted(&[]),
         Some(TaskReasoning {
+            all_roles: None,
             provider_id: "local".into(),
             model: "selected".into(),
             effort: ReasoningEffort::new(effort).unwrap(),

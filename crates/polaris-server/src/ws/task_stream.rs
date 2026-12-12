@@ -86,7 +86,10 @@ pub(super) async fn task_models(
     Ok(store
         .task_model_plan(task_id)
         .await?
-        .map(|plan| {
+        .map(|mut plan| {
+            // The assistant owns the task-level effort. Other role assignments
+            // may not have resolved their inherited level yet.
+            plan.assistant.reasoning_effort = Some(plan.reasoning_effort);
             [
                 ("assistant", plan.assistant),
                 ("tech_director", plan.tech_director),
@@ -100,6 +103,7 @@ pub(super) async fn task_models(
                     role: role.into(),
                     connection_id: binding.profile_id,
                     model: binding.model_override,
+                    reasoning_effort: binding.reasoning_effort,
                 })
             })
             .collect()
@@ -231,4 +235,40 @@ pub(super) async fn stream_task_updates(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn task_models_only_reports_efforts_known_to_the_plan() {
+    use polaris_core::{ReasoningEffort, RoleSettings};
+    use polaris_runtime::{llm::models::ModelPlan, store::InitialImages};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("models.db")).await.unwrap();
+    let role = RoleSettings {
+        profile_id: "local".into(),
+        model_override: "suite".into(),
+        reasoning_effort: None,
+    };
+    let plan = ModelPlan {
+        assistant: role.clone(),
+        reasoning_effort: ReasoningEffort::new("deep").unwrap(),
+        executor: RoleSettings {
+            reasoning_effort: Some(ReasoningEffort::new("quick").unwrap()),
+            ..role.clone()
+        },
+        reflection: role,
+        ..Default::default()
+    };
+    let id = store.create_submitted_task(
+        TaskId::new(), "request", "goal".into(), "project", true, TaskStatus::Running,
+        InitialImages::Pasted(&[]), Some(&plan),
+    ).await.unwrap();
+    let models = task_models(&store, id).await.unwrap();
+    let efforts: Vec<_> = models.iter().map(|item| {
+        (item.role.as_str(), item.reasoning_effort.as_ref().map(ReasoningEffort::as_str))
+    }).collect();
+    assert_eq!(efforts, [
+        ("assistant", Some("deep")), ("executor", Some("quick")), ("reflection", None),
+    ]);
 }
