@@ -10,18 +10,17 @@ pub struct BranchCursor {
 }
 
 impl Store {
-    /// Use the same authority path for the single availability hint and for
-    /// explicit pages. Prefix ownership follows the role tree, never siblings.
+    /// Explicit pages can include authorized historical origins. Prefix
+    /// ownership follows the role tree, never siblings.
     pub(crate) async fn ancestor_sources(
         &self,
         task: TaskId,
         agent: AgentId,
         after: Option<&BranchCursor>,
         room: usize,
-        availability_only: bool,
     ) -> Result<Value> {
         let mut page = json!({"sources":[],"next":null});
-        if page.to_string().len() > room && !availability_only {
+        if page.to_string().len() > room {
             return Err(StoreError::Invalid("可用上下文不足以容纳来源目录".into()));
         }
         if !self.load_app_settings().await?.memory.enabled
@@ -76,9 +75,6 @@ impl Store {
                         != row.get::<&str, _>("digest")
                 {
                     continue;
-                }
-                if availability_only {
-                    return Ok(json!({"available":true}));
                 }
                 let topic = self.redact(row.get("topic")).await;
                 let mut item = json!({"investigated":topic,"task_id":row.get::<String,_>("task_id"),
@@ -207,12 +203,8 @@ mod tests {
         assert_eq!(full["sources"].as_array().unwrap().len(), 3);
         assert!(!full.to_string().contains("SOURCE BODY"));
         assert!(!full.to_string().contains("Investigated question 3"));
-        assert!(!store
-            .ancestor_sources(task, parent, None, usize::MAX, true)
-            .await
-            .unwrap()["available"]
-            .as_bool()
-            .unwrap_or(false));
+        assert_eq!(store.ancestor_sources(task, parent, None, usize::MAX)
+            .await.unwrap()["sources"], json!([]));
         let budget = full.to_string().len() * 2 / 3;
         let mut after = None;
         let mut listed = Vec::new();

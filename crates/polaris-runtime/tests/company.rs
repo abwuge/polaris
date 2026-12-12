@@ -587,6 +587,56 @@ async fn delegated_roles_receive_the_assignment_once_and_see_project_coordinatio
 }
 
 #[tokio::test]
+async fn named_parent_observations_are_located_without_injecting_outputs_or_commands() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(work.path().join("src/member")).unwrap();
+    std::fs::write(work.path().join("src/member/execution.rs"), "HIDDEN_BODY").unwrap();
+    std::fs::write(work.path().join("Overview.md"), "OTHER_FILE").unwrap();
+    let command = if cfg!(windows) {
+        r"type src\member\execution.rs"
+    } else {
+        "cat src/member/execution.rs"
+    };
+    let child = subtask("Review", "executor", "Inspect execution.rs independently", SUCCESS_COMMAND);
+    let root = Script::new(vec![
+        json!({"step":"run","command":command,"intent":"Trace the original observation"}),
+        json!({"step":"read","file":"Overview.md","intent":"Unrelated documentation"}),
+        delegate(vec![child]), done(),
+    ]);
+    let worker = Script::new(vec![verify(SUCCESS_COMMAND), done()]);
+    let (runner, store) = setup_with_allowance(
+        &work, &db, root.clone(), worker.clone(), root, Arc::new(Quality), None,
+    ).await;
+    let mut settings = store.load_app_settings().await.unwrap();
+    settings.memory.enabled = true;
+    settings.memory.embedding.provider = None;
+    store.save_app_settings(&settings).await.unwrap();
+    let runner = runner.with_memory(polaris_runtime::memory::MemoryService::new(store.clone(), db.path().into()));
+    let task = runner.prepare("Review workspace".into()).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
+    let messages = store.chat_messages(task).await.unwrap();
+    let original = messages.iter().find(|m| m.tool.as_ref().is_some_and(|t| t.command.as_deref()==Some(command))).unwrap();
+    let calls = worker.calls.lock().unwrap();
+    for call in calls.iter() {
+        let entries = call.messages.iter().filter_map(|message| {
+            let (_, body) = message.content.split_once('\n')?;
+            let data = serde_json::from_str::<Value>(body).ok()?;
+            data.get("ancestor_activity_id").is_some().then_some(data)
+        }).collect::<Vec<_>>();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["ancestor_activity_id"], json!(original.id));
+        assert_eq!(entries[0]["view"], "observation");
+        assert_eq!(entries[0]["task_id"], json!(task));
+        assert_eq!(entries[0]["cursor"]["seq"], original.seq);
+        assert_eq!(entries[0]["investigated"], "Trace the original observation");
+        let wire = serde_json::to_string(&call.response_input()).unwrap();
+        assert!(!wire.contains("HIDDEN_BODY") && !wire.contains(command));
+        assert!(!wire.contains("Overview.md") && !wire.contains("OTHER_FILE"));
+    }
+}
+
+#[tokio::test]
 async fn read_only_question_requires_no_shell_checks_or_git() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();

@@ -55,7 +55,9 @@ impl Executor {
             follows_delivery: self.state.followup.is_some()
                 || self.state.active_assignment.is_some(),
             task_tokens_left: self.task_tokens_left,
-            nominated: self.inherited_activity_ids.clone(),
+            opening_delegation: self.inherited_activity_ids.is_some()
+                && self.state.active_assignment.as_ref().map_or(0, |(after, _)| *after) == self.history.len(),
+            nominated: self.inherited_activity_ids.clone().unwrap_or_default(),
             seen: self.evidence.seen.clone(),
             files: self.evidence.files.clone(),
             ..Frame::default()

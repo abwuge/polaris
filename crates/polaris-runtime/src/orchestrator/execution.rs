@@ -410,15 +410,6 @@ impl RunContext {
             if let Some(need)=&self.root_need{executor.set_assignment_need(need.clone());}
             else if followup.is_some() { executor.ensure_assignment_need(goal); }
         }else{executor.set_assignment_need(node.instruction.clone());}
-        if node.parent_id.is_some() && !has_saved && self.runner.memory.is_some()
-            && self.runner.store.ancestor_sources(self.task,node.id,None,usize::MAX,true).await
-                .is_ok_and(|p|p["available"]==true) {
-            if executor.uses_native_tools() {
-                executor.append_context("Your parent already investigated sources. Use conversation_ancestor_sources to find relevant evidence, then conversation_read with view=observation if helpful.".into());
-            } else {
-                executor.append_context(r#"Your parent already investigated sources. If that can save work on this assignment, request {"step":"conversation","action":"ancestor_sources","intent":"what evidence you need"}; open a chosen result with conversation.read view=observation, or continue directly."#.into());
-            }
-        }
         if is_root && !has_saved {
             executor.append_context(format!("Current task_id: {}", self.task));
         }

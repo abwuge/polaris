@@ -1390,7 +1390,8 @@ impl MemoryEnricher {
             }
         }
         let anchor = crate::acquisition::source_anchor(&request);
-        let read_nodes: Vec<_> = selected_sources.iter().map(|source| (source.node_id.clone(), anchor.clone())).collect();
+        let read_nodes: Vec<_> = selected_sources.iter().filter(|source| !source.directory_entry)
+            .map(|source| (source.node_id.clone(), anchor.clone())).collect();
         for source in selected_sources {
             if execution {
                 history.sources.push(source.clone());

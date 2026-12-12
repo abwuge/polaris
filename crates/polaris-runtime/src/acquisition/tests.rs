@@ -127,10 +127,14 @@ async fn child_forks_without_handoff_and_rechecks_files_and_revoked_sources_afte
     let ordinary = Arc::new(Capture::default());
     let mut ordinary_executor = crate::executor::Executor::new(
         service.client(ordinary.clone(), task, AgentRole::Executor, child),
-        ModelId::from("test"), dir.path().to_owned(), "trace cache eviction".into(), vec![],
+        ModelId::from("test"), dir.path().to_owned(), "trace cache eviction in policy.toml".into(), vec![],
     );
+    ordinary_executor.inherit_activity(vec![]);
     ordinary_executor.step().await.unwrap();
-    assert!(!ordinary.0.lock().unwrap()[0].contains(text));
+    let wire = ordinary.0.lock().unwrap()[0].clone();
+    assert!(wire.contains("ancestor_activity_id") && wire.contains(&anchor.id.to_string()));
+    assert!(!wire.contains(text));
+
     let passive_reads: i64 = sqlx::query_scalar("SELECT count(*) FROM acquisition_reads")
         .fetch_one(&store.pool).await.unwrap();
     assert_eq!(passive_reads, 0);

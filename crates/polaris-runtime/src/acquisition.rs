@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod handoff;
 mod index;
 mod matching;
 #[cfg(test)]
@@ -53,6 +54,7 @@ pub(crate) struct Frame {
     pub follows_delivery: bool,
     pub files: Arc<BTreeMap<String, FileRead>>,
     pub accepted_files: std::sync::Arc<std::sync::Mutex<Vec<FileRead>>>,
+    pub opening_delegation: bool,
     pub nominated: Vec<uuid::Uuid>,
 }
 
@@ -92,6 +94,7 @@ impl Acquired {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct AcquiredSource {
     pub node_id: String,
+    pub directory_entry: bool,
     pub message: Message,
     pub file_read: Option<FileRead>,
     pub files: BTreeSet<String>,
@@ -158,8 +161,18 @@ pub(crate) async fn authorized_sources(
     let ids: Vec<_> = sources.iter().map(|source| source.node_id.clone()).collect();
     let nodes = index::nodes(service, task, &settings.embedding, Some(&ids), "").await?;
     let allowed: BTreeSet<_> = nodes.iter().map(|node| node.id.as_str()).collect();
+    let owner = task.to_string();
     let mut retained = Vec::new();
     for source in sources {
+        // A handoff locator refers only to a same-task public tool anchor.
+        // Revalidate its metadata without loading the observation body.
+        if source.directory_entry {
+            if nodes.iter().any(|n| n.id == source.node_id && n.public && n.owner == owner)
+                && service.store.redact(&source.message.content).await == source.message.content {
+                retained.push(source.clone());
+            }
+            continue;
+        }
         // A source nominated directly by the parent can lack an index node.
         if !allowed.contains(source.node_id.as_str())
             && index::public_message(&service.store.pool, task, &source.node_id).await?.is_none() {
@@ -440,6 +453,9 @@ pub(crate) async fn prepare(
     // conversation reference is a real demand; parent handoffs remain valid.
     if lookup.is_none() && owners.is_empty() {
         append_nominated(service, task, &mut result, nominated).await?;
+        if FRAME.try_with(|f| f.opening_delegation).unwrap_or(false) {
+            handoff::append_directory(&service.store, task, agent, &need, room, &mut result).await?;
+        }
         return Ok(result);
     }
     let background = FRAME
@@ -602,7 +618,7 @@ async fn append_nominated(
             .await?
             .filter(|m| m.kind == polaris_core::ChatKind::Tool)
         {
-            result.sources.push(AcquiredSource { node_id: id.to_string(),file_read:None,files:BTreeSet::new(),source_ids:BTreeSet::from([id.to_string()]),
+            result.sources.push(AcquiredSource { node_id: id.to_string(),directory_entry:false,file_read:None,files:BTreeSet::new(),source_ids:BTreeSet::from([id.to_string()]),
                 message:evidence_message(serde_json::json!({"message_id":id,"observed_at":msg.timestamp,"historical_result":msg.content}))});
         }
     }
@@ -720,6 +736,7 @@ async fn project_source(
                                 "cursor":{"seq":original.seq,"offset":0},"read_with":"conversation.read; include_activity=true"});
                             return Ok(Some(AcquiredSource {
                                 node_id: node.id.clone(),
+                                directory_entry: false,
                                 file_read: None,
                                 files: BTreeSet::new(),
                                 source_ids: BTreeSet::new(),
@@ -785,6 +802,7 @@ async fn project_source(
     };
     Ok(Some(AcquiredSource {
         node_id: node.id.clone(),
+        directory_entry: false,
         file_read,
         message: evidence_message(value),
         files,

@@ -279,7 +279,7 @@ pub struct Executor {
     last_write: Option<crate::verification::WriteReceipt>,
     last_check: Option<crate::verification::CheckResult>,
     context_changed: bool,
-    inherited_activity_ids: Vec<uuid::Uuid>,
+    inherited_activity_ids: Option<Vec<uuid::Uuid>>,
     pub(crate) task_tokens_left: Option<u64>,
     waiting_need:Option<String>,
     last_read: Option<(usize, String)>,
@@ -422,7 +422,7 @@ impl Executor {
             context: polaris_core::ContextSettings::default(),
             context_changed: false,
             durable: None,
-            inherited_activity_ids: Vec::new(),
+            inherited_activity_ids: None,
             task_tokens_left: None,
             waiting_need: None,
             last_read: None,
@@ -441,7 +441,7 @@ impl Executor {
         self.state.assignment_need.get_or_insert_with(|| goal.to_owned());
     }
 
-    pub(crate) fn inherit_activity(&mut self, ids: Vec<uuid::Uuid>) { self.inherited_activity_ids = ids; }
+    pub(crate) fn inherit_activity(&mut self, ids: Vec<uuid::Uuid>) { self.inherited_activity_ids = Some(ids); }
 
     pub(crate) fn with_agent(mut self, id: polaris_core::AgentId) -> Self {
         self.prompt_cache_key = format!("polaris:execution:{id}");
@@ -1032,8 +1032,6 @@ impl Executor {
             max_tokens: None,
         }
     }
-
-    pub(crate) fn uses_native_tools(&self) -> bool { self.client.supports_native_tools() }
 
     pub(crate) fn streaming(&self) -> bool { self.pending_stream.is_some() }
 

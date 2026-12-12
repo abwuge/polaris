@@ -144,7 +144,7 @@ impl ConversationAccess<'_> {
             ConversationAction::LocateMessages { task_id, query, offset } =>
                 self.store.locate_messages(*task_id, (*task_id == self.current).then_some(self.agent),
                     query, *offset, room).await,
-            ConversationAction::AncestorSources { after } => self.store.ancestor_sources(self.current,self.agent,after.as_ref(),room,false).await,
+            ConversationAction::AncestorSources { after } => self.store.ancestor_sources(self.current,self.agent,after.as_ref(),room).await,
             ConversationAction::TracePublication { task_id, report_id, cursor } => {
                 self.store.read_project_history(self.current, *task_id, *cursor, room, publications::HistorySource::Investigation(*report_id)).await
             }

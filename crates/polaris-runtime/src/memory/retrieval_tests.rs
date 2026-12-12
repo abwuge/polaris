@@ -825,7 +825,7 @@ async fn a_relevant_user_preference_precedes_shared_tool_text_in_one_envelope() 
     let live=service.store.memory_commit(row,0,"user","fixture").await.unwrap().after;
     let mut acquired=crate::acquisition::Acquired::default();
     acquired.sources.push(crate::acquisition::AcquiredSource {
-        node_id:"public-result".into(),file_read:None,source_ids:BTreeSet::from(["message-1".into()]),
+        node_id:"public-result".into(),directory_entry:false,file_read:None,source_ids:BTreeSet::from(["message-1".into()]),
         files:Default::default(), message:Message { role:Role::User,images:vec![],content:"x".repeat(680) },
     });
     let room=Room::from(850);
