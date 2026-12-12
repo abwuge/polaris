@@ -356,19 +356,26 @@ impl Store {
         after_seq: u64,
         pending: &[Uuid],
     ) -> Result<Vec<ChatMessage>> {
-        let rows = sqlx::query(
+        // A delivery update can name a single old message in a long task. Drive
+        // that lookup from the supplied IDs, keeping the sequence range indexed.
+        let mut query = sqlx::QueryBuilder::new(
             "SELECT m.seq, m.body,
                 (SELECT json_group_array(json_object('role', json(d.role), 'status', d.status, 'error', d.error))
                  FROM chat_deliveries d WHERE d.message_id=m.id) AS deliveries
-             FROM chat_messages m
-             WHERE m.task_id=? AND (m.seq>? OR m.id IN (SELECT value FROM json_each(?)))
-             ORDER BY m.seq",
-        )
-        .bind(task.to_string())
-        .bind(after_seq.min(i64::MAX as u64) as i64)
-        .bind(serde_json::to_string(pending)?)
-        .fetch_all(&self.pool)
-        .await?;
+             FROM chat_messages m WHERE ",
+        );
+        let task = task.to_string();
+        let after = after_seq.min(i64::MAX as u64) as i64;
+        if pending.is_empty() {
+            query.push("m.task_id=").push_bind(task).push(" AND m.seq>").push_bind(after);
+        } else {
+            query.push("m.seq IN (SELECT seq FROM chat_messages WHERE task_id=")
+                .push_bind(task.clone()).push(" AND seq>").push_bind(after)
+                .push(" UNION SELECT c.seq FROM json_each(").push_bind(serde_json::to_string(pending)?)
+                .push(") p CROSS JOIN chat_messages c ON c.id=p.value WHERE c.task_id=")
+                .push_bind(task).push(")");
+        }
+        let rows = query.push(" ORDER BY m.seq").build().fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|row| {
                 let mut message: ChatMessage = serde_json::from_str(row.get("body"))?;
@@ -1892,6 +1899,27 @@ async fn validate_user_quote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_deliveries_merge_with_new_messages_once_in_order_and_in_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("pending.sqlite")).await.unwrap();
+        let task = store.queue_task("first".into(), "/work", false).await.unwrap();
+        let other = store.queue_task("second".into(), "/work", false).await.unwrap();
+        let role = store.agents(task).await.unwrap()[0].id;
+        let mut ids = Vec::new();
+        let mut last = 0;
+        for owner in [task, task, other, task] {
+            let m = store.role_message(owner, role, vec![], ChatKind::Tool, "receipt".into(), None).await.unwrap();
+            ids.push(m.id);
+            last = m.seq;
+        }
+        let pending = [ids[3], ids[2], ids[0], ids[0]];
+        for cursor in [last - 1, u64::MAX] {
+            let result = store.chat_since(task, cursor, &pending).await.unwrap();
+            assert_eq!(result.iter().map(|m| m.id).collect::<Vec<_>>(), [ids[0], ids[3]]);
+        }
+    }
 
     #[tokio::test]
     async fn review_observes_nested_receipts_but_not_sibling_or_private_messages() {
