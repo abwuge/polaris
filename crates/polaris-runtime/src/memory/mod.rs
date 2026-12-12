@@ -168,6 +168,9 @@ impl MemoryService {
 
     pub(crate) fn enrich(self: &Arc<Self>, client: Arc<dyn LlmClient>, task_id: TaskId,
         role: AgentRole, agent: AgentId) -> Arc<dyn LlmClient> {
+        if client.agent().is_some() {
+            return self.client(client, task_id, role, agent);
+        }
         Arc::new(MemoryClient {
             enricher: MemoryEnricher::new(self.clone(), task_id, role, agent),
             inner: client,
@@ -1215,6 +1218,23 @@ impl MemoryEnricher {
         F: Fn(LlmRequest, BTreeMap<String, Value>, Option<&'static str>, Option<u64>) -> Fut,
         Fut: std::future::Future<Output = Result<(LlmResponse, bool), LlmError>>,
     {
+        let (mut response, reused, cost) = self.with_context(request, base_staged, dispatch).await?;
+        response.usage.embedding_tokens = response.usage.embedding_tokens.saturating_add(cost);
+        Ok((response, reused))
+    }
+
+    /// Only record retrievals after the recipient accepted this input. An
+    /// agent session can receive evidence without a model completion.
+    pub(crate) async fn with_context<T, F, Fut>(
+        &self,
+        request: LlmRequest,
+        base_staged: &BTreeMap<String, Value>,
+        dispatch: F,
+    ) -> Result<(T, bool, u32), LlmError>
+    where
+        F: Fn(LlmRequest, BTreeMap<String, Value>, Option<&'static str>, Option<u64>) -> Fut,
+        Fut: std::future::Future<Output = Result<(T, bool), LlmError>>,
+    {
         let mut probe = ContextProbe::default();
         loop {
             match self.attempt(request.clone(), &probe, base_staged, &dispatch).await {
@@ -1239,16 +1259,16 @@ impl MemoryEnricher {
         }
     }
 
-    async fn attempt<F, Fut>(
+    async fn attempt<T, F, Fut>(
         &self,
         mut request: LlmRequest,
         probe: &ContextProbe,
         base_staged: &BTreeMap<String, Value>,
         dispatch: &F,
-    ) -> Result<(LlmResponse, bool), AttemptError>
+    ) -> Result<(T, bool, u32), AttemptError>
     where
         F: Fn(LlmRequest, BTreeMap<String, Value>, Option<&'static str>, Option<u64>) -> Fut,
-        Fut: std::future::Future<Output = Result<(LlmResponse, bool), LlmError>>,
+        Fut: std::future::Future<Output = Result<(T, bool), LlmError>>,
     {
         let execution = request.prompt_cache_key.is_some();
         let operation = crate::executor::REQUESTED_MEMORY.try_with(Clone::clone);
@@ -1256,6 +1276,8 @@ impl MemoryEnricher {
         let lookup = operation.ok().flatten();
         let stream = request.prompt_cache_key.as_ref().map(|key| format!("memory:{key}"));
         let mut history: RecallHistory = match &stream {
+            Some(stream) if base_staged.contains_key(stream) =>
+                serde_json::from_value(base_staged[stream].clone()).map_err(|e| LlmError::Parse(e.to_string()))?,
             Some(stream) => match self.service.store.context_state(self.task_id, self.agent, stream).await {
                 Ok(history) => history.unwrap_or_default(),
                 Err(error) => return Err(LlmError::Provider(error.to_string()).into()),
@@ -1430,7 +1452,7 @@ impl MemoryEnricher {
         // A function item may be dispatched before the final usage event.
         // The executor takes these read proofs only on successful dispatch.
         crate::acquisition::accept_files(&proofs);
-        let (mut response, reused) = match dispatch(request, staged, explicit_revocation, remaining_after_embedding).await {
+        let (response, reused) = match dispatch(request, staged, explicit_revocation, remaining_after_embedding).await {
             Err(LlmError::TaskBudget { remaining, .. }) if remaining > 0 && optional && probe.max_optional != Some(0) => {
                 return Err(AttemptError::BudgetWithoutOptional { embedding_tokens });
             }
@@ -1444,7 +1466,7 @@ impl MemoryEnricher {
         };
         if reused {
             crate::acquisition::accept_files(&[]);
-            return Ok((response, true));
+            return Ok((response, true, 0));
         }
         if !read_nodes.is_empty() {
             if let Err(error) = crate::acquisition::record_reads(&self.service.store, self.task_id, self.agent, &read_nodes,lookup.as_ref().map(|_|need.as_str())).await {
@@ -1457,11 +1479,7 @@ impl MemoryEnricher {
                 tracing::warn!(%error, "unable to remember acquired revisions");
             }
         }
-        response.usage.embedding_tokens = response
-            .usage
-            .embedding_tokens
-            .saturating_add(embedding_tokens).saturating_add(probe.embedding_tokens);
-        Ok((response, false))
+        Ok((response, false, spent))
     }
 }
 async fn maintenance_wait(

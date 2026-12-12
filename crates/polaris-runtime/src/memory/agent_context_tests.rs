@@ -1,0 +1,198 @@
+use super::*;
+use crate::executor::{MemoryLookup, REQUESTED_MEMORY};
+use crate::llm::agent_evidence::fixture::Script;
+use polaris_plugin_sdk::agent::{AgentAssignment, AgentInput};
+
+fn assignment() -> AgentAssignment {
+    AgentAssignment {
+        goal: "compare measurement logs".into(),
+        instructions: "Use only authorized records.".into(),
+        images: vec![],
+        model: ModelId::new("test"),
+        tools: vec![json!({"type": "function", "name": "recall"})],
+    }
+}
+
+#[tokio::test]
+async fn agent_recall_is_scoped_and_revocation_stops_the_existing_session() {
+    let (ws, service, task) = setup().await;
+    let evidence = service
+        .store
+        .memory_evidence(task, "user_statement", "fixture")
+        .await
+        .unwrap();
+    let mut entry = record(ws.path().to_str().unwrap(), evidence.id);
+    entry.title = "sapphire".into();
+    entry.paths.clear();
+    entry.content = "sapphire isotope correction 34".into();
+    let saved = service
+        .store
+        .memory_commit(entry, 0, "user", "fixture")
+        .await
+        .unwrap()
+        .after;
+    let script = Script::new(vec![vec![], vec![]]);
+    let client = service.client(script.clone(), task, AgentRole::Executor, AgentId::new());
+    let agent = client.agent().unwrap();
+    let session = REQUESTED_MEMORY
+        .scope(None, agent.start(assignment()))
+        .await
+        .unwrap();
+    assert!(!script.assignments.lock().unwrap()[0]
+        .goal
+        .contains("sapphire"));
+    let lookup = MemoryLookup::Read {
+        memory_id: saved.id,
+        version: saved.version,
+        offset: 0,
+    };
+    let receipt = AgentInput::ToolResult {
+        call_id: "r".into(),
+        content: "lookup".into(),
+        is_error: false,
+    };
+    REQUESTED_MEMORY
+        .scope(Some(lookup), session.input(receipt.clone()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&script.replies.lock().unwrap()[0], AgentInput::ToolResult { content,.. } if content.contains("sapphire isotope"))
+    );
+    service
+        .store
+        .set_memory_task_enabled(task, false)
+        .await
+        .unwrap();
+    let error = REQUESTED_MEMORY
+        .scope(None, session.input(receipt))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("权限已变更"));
+    assert_eq!(script.replies.lock().unwrap().len(), 1);
+    let mut next = assignment();
+    next.goal = "sapphire".into();
+    let _fresh = REQUESTED_MEMORY
+        .scope(None, agent.start(next))
+        .await
+        .unwrap();
+    assert!(!script.assignments.lock().unwrap()[1]
+        .goal
+        .contains("isotope"));
+}
+
+#[derive(Clone, Default)]
+struct Waiting {
+    received: Arc<Mutex<Vec<String>>>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl LlmClient for Waiting {
+    fn agent(&self) -> Option<&dyn polaris_plugin_sdk::agent::AgentClient> {
+        Some(self)
+    }
+    async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
+        panic!("no inference")
+    }
+}
+
+#[async_trait::async_trait]
+impl polaris_plugin_sdk::agent::AgentClient for Waiting {
+    async fn start(
+        &self,
+        assignment: AgentAssignment,
+    ) -> anyhow::Result<Box<dyn polaris_plugin_sdk::agent::AgentSession>> {
+        self.received.lock().unwrap().push(assignment.goal);
+        Ok(Box::new(self.clone()))
+    }
+}
+
+#[async_trait::async_trait]
+impl polaris_plugin_sdk::agent::AgentSession for Waiting {
+    async fn input(&self, input: AgentInput) -> anyhow::Result<()> {
+        let AgentInput::Message { text, .. } = input else {
+            panic!("unexpected call")
+        };
+        self.received.lock().unwrap().push(text);
+        self.wake.notify_one();
+        Ok(())
+    }
+    async fn poll(&self) -> anyhow::Result<Vec<polaris_plugin_sdk::agent::AgentEvent>> {
+        self.wake.notified().await;
+        Ok(vec![crate::llm::agent_evidence::fixture::finish()])
+    }
+}
+
+#[tokio::test]
+async fn addressed_messages_steer_the_live_session_once_and_in_order() {
+    let (dir, service, _) = setup().await;
+    let store = &service.store;
+    let task = store
+        .queue_task("first".into(), dir.path().to_str().unwrap(), false)
+        .await
+        .unwrap();
+    let root = store.agents(task).await.unwrap().remove(0);
+    let mut child = root.clone();
+    child.parent_id = Some(root.id);
+    child.id = AgentId::new();
+    child.role = AgentRole::Executor;
+    store.put_agent(&child).await.unwrap();
+    let waiting = Arc::new(Waiting::default());
+    let client = crate::llm::pipeline::TurnPipeline::role(
+        waiting.clone(),
+        store.clone(),
+        task,
+        root.role,
+        root.id,
+        Some(service.clone()),
+        None,
+        None,
+    );
+    store
+        .send_user_message(
+            task,
+            Uuid::new_v4(),
+            "prior-note".into(),
+            vec![root.id],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let session = REQUESTED_MEMORY
+        .scope(None, client.agent().unwrap().start(assignment()))
+        .await
+        .unwrap();
+    store
+        .send_user_message(
+            task,
+            Uuid::new_v4(),
+            "not-for-root".into(),
+            vec![child.id],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .send_user_message(
+            task,
+            Uuid::new_v4(),
+            "active-instruction".into(),
+            vec![root.id],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), session.poll())
+        .await
+        .unwrap()
+        .unwrap();
+    let received = waiting.received.lock().unwrap();
+    assert_eq!(received.len(), 2);
+    assert!(received[0].contains("prior-note"));
+    assert!(received[1].contains("active-instruction"));
+    assert!(!received[1].contains("prior-note"));
+    assert!(!received[1].contains("not-for-root"));
+}

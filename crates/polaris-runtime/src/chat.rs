@@ -1266,11 +1266,15 @@ pub(crate) async fn prepare_guidance(
 ) -> std::result::Result<(), LlmError> {
     let stream = request.prompt_cache_key.as_ref().map(|key| format!("guidance:{key}"));
     let mut history: GuidanceHistory = if let Some(stream) = &stream {
-        store
-            .context_state(task, role, stream)
-            .await
-            .map_err(|e| LlmError::Provider(e.to_string()))?
-            .unwrap_or_default()
+        if let Some(cursor) = staged.get(stream) {
+            serde_json::from_value(cursor.clone()).map_err(|e| LlmError::Parse(e.to_string()))?
+        } else {
+            store
+                .context_state(task, role, stream)
+                .await
+                .map_err(|e| LlmError::Provider(e.to_string()))?
+                .unwrap_or_default()
+        }
     } else {
         GuidanceHistory::default()
     };

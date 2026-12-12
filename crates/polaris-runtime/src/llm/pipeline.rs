@@ -13,10 +13,12 @@ use super::{LlmClient, LlmError, LlmRequest, LlmResponse, ModelId};
 use crate::memory::{MemoryEnricher, MemoryService};
 use crate::Store;
 
+mod agent;
+
 pub(crate) struct TurnPipeline {
     transport: DurableTransport,
     guidance: bool,
-    memory: Option<MemoryEnricher>,
+    memory: Option<Arc<MemoryEnricher>>,
     retry: bool,
 }
 
@@ -35,7 +37,7 @@ impl TurnPipeline {
         Arc::new(Self {
             transport: DurableTransport::new(inner, store, task, agent, allowance, output_ceiling),
             guidance: true,
-            memory: memory.map(|service| MemoryEnricher::new(service, task, role, agent)),
+            memory: memory.map(|service| Arc::new(MemoryEnricher::new(service, task, role, agent))),
             retry: true,
         })
     }
@@ -65,7 +67,7 @@ impl TurnPipeline {
         Arc::new(Self {
             transport: DurableTransport::new(inner, store, task, agent, None, None),
             guidance: false,
-            memory: Some(MemoryEnricher::new(service, task, role, agent)),
+            memory: Some(Arc::new(MemoryEnricher::new(service, task, role, agent))),
             retry: false,
         })
     }
@@ -151,6 +153,9 @@ impl TurnPipeline {
 
 #[async_trait::async_trait]
 impl LlmClient for TurnPipeline {
+    fn agent(&self) -> Option<&dyn polaris_plugin_sdk::agent::AgentClient> {
+        self.transport.inner.agent().map(|_| self as _)
+    }
     fn supports_native_tools(&self) -> bool { self.transport.inner.supports_native_tools() }
     fn uses_remote_compaction(&self, model: &ModelId) -> bool {
         self.transport.inner.uses_remote_compaction(model)
