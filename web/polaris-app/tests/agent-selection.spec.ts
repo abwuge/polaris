@@ -12,14 +12,16 @@ const api: ProviderListItem = {
   account: null, has_key: true, ready: true,
 };
 
-async function setup(page: Page, { finite = false, discoveryFails = false, memory }: {
+async function setup(page: Page, { finite = false, discoveryFails = false, memory, overrides }: {
   finite?: boolean;
   discoveryFails?: boolean;
   memory?: Partial<AppSettings["memory"]>;
+  overrides?: Partial<Pick<AppSettings, 'primary_provider' | 'tech_director' | 'executor' | 'quality_gate'>>;
 } = {}) {
   const initial = respond({ type: 'get_settings' }, 0);
   if (initial.type !== 'settings') throw new Error('Settings fixture missing');
   let settings = structuredClone(initial.settings);
+  Object.assign(settings, overrides);
   if (finite) settings.task_budget.max_tokens = 800;
   if (memory) Object.assign(settings.memory, memory);
   let profiles = [provider(true), structuredClone(api)];
@@ -117,6 +119,66 @@ test('a failed catalog cannot submit a guessed effort or stale agent default', a
   await start.click();
   await expect.poll(() => submitted.length).toBe(1);
   expect(submitted[0].reasoning).toEqual({ provider_id: providerId, model: 'suite', effort: 'fast' });
+});
+
+test('a capped API task flags only incompatible manual roles and can pin the API for one task', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  const agentRole = { profile_id: providerId, model_override: 'suite' };
+  const { saved, submitted } = await setup(page, {
+    finite: true,
+    overrides: {
+      primary_provider: 'api', executor: agentRole, quality_gate: agentRole,
+      tech_director: { profile_id: 'api', model_override: 'suite' },
+    },
+  });
+  const warning = page.getByText('执行者、质检负责人使用的模型不支持任务 token 限额。');
+  const pin = page.getByRole('button', { name: '本次全用主模型' });
+  const goal = page.getByRole('textbox', { name: '任务目标' });
+  await goal.fill('keep the limit');
+  await expect(warning).toBeVisible();
+  await expectUnobstructed(pin);
+  await expectNoHorizontalOverflow(page);
+  // A task that needs neither optional role can still start.
+  const start = page.getByRole('button', { name: '开始任务' });
+  await expect(start).toBeEnabled();
+  await pin.click();
+  await expect(warning).toHaveCount(0);
+  const trigger = page.getByRole('button', { name: /切换主模型/ });
+  await expect(trigger).toContainText('全员');
+  await trigger.click();
+  await page.getByRole('switch', { name: '所有角色使用此模型和强度' }).uncheck();
+  await page.keyboard.press('Escape');
+  await expect(warning).toBeVisible();
+  await pin.click();
+  await start.click();
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0]).toMatchObject({ goal: 'keep the limit', reasoning: {
+    provider_id: 'api', model: 'suite', effort: 'high', all_roles: true,
+  } });
+  expect(saved).toEqual([]);
+});
+
+test('clearing the task cap keeps the assigned agent and separate reflection settings', async ({ page }) => {
+  const role = { profile_id: providerId, model_override: 'special', reasoning_effort: 'focused' };
+  const { saved } = await setup(page, {
+    finite: true, overrides: { primary_provider: 'api', tech_director: role },
+    memory: { reflection: role },
+  });
+  const warning = page.getByText('技术负责人使用的模型不支持任务 token 限额。');
+  await expect(warning).toBeVisible();
+  await openModels(page);
+  await page.getByRole('button', { name: '执行与上下文' }).click();
+  const hint = page.getByText(/要使用技术负责人的指定模型/);
+  await expect(hint).toBeVisible();
+  await page.getByRole('spinbutton', { name: '任务 token 限额' }).clear();
+  await expect(hint).toHaveCount(0);
+  await page.getByRole('button', { name: '保存设置' }).click();
+  await expect.poll(() => saved.length).toBe(1);
+  expect(saved[0].tech_director).toEqual(role);
+  expect(saved[0].memory.reflection).toEqual(role);
+  await page.getByRole('button', { name: '返回', exact: true }).click();
+  await expect(warning).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /切换主模型/ })).not.toContainText('全员');
 });
 
 test('reflection limits respect all-role pinning, memory opt-out and a manual API role', async ({ page }) => {

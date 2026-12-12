@@ -5,7 +5,7 @@ import { restoreTransportPlugins } from "./protocol/wire";
 import type { PendingAccountLogin, PluginInfo } from "./protocol/generated";
 import { ConnectionLost, PolarisClient } from "./protocol/client";
 import { readProfiles, type ConnectionProfile } from "./profile";
-import { connectionDetailLabel, taskStatusLabel } from "./i18n";
+import { connectionDetailLabel, roleLabel, taskStatusLabel } from "./i18n";
 import type {
   AgentId,
   AppSettings,
@@ -199,14 +199,25 @@ export class Session {
     const primary = this.primaryProvider;
     return Boolean(primary && this.isAgent(primary.profile.protocol));
   }
+  #agentProfile(id: string): boolean {
+    const provider = this.providers.find((item) => item.profile.id === id);
+    return Boolean(provider && this.isAgent(provider.profile.protocol));
+  }
+  // Automatic selection already excludes agents under a hard task limit.
+  // Only manually assigned roles can still be affected. Reflection is metered separately.
+  cappedAgentRoles(settings: AppSettings | null): string {
+    if (settings?.task_budget.max_tokens == null) return "";
+    return (["tech_director", "executor", "quality_gate"] as const)
+      .filter((role) => this.#agentProfile(settings[role].profile_id))
+      .map(roleLabel).join("、");
+  }
   reflectionBudgetConflict(memory: MemorySettings): boolean {
     if (!memory.enabled || memory.maintenance_paused || memory.reflection_daily_tokens === 0 ||
       (memory.reflection_max_tokens === null && memory.reflection_daily_tokens === null)) return false;
     // Task pinning overrides even an explicit reflection connection.
     const id = memory.reflection.profile_id;
     if (!id || this.taskDraft.allRoles) return this.primaryIsAgent;
-    const provider = this.providers.find((item) => item.profile.id === id);
-    return Boolean(provider && this.isAgent(provider.profile.protocol));
+    return this.#agentProfile(id);
   }
   async init(): Promise<void> {
     await restoreTransportPlugins();

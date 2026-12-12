@@ -41,6 +41,7 @@
   } = $props();
 
   let draft = $state<AppSettings | null>(null);
+  const cappedRoles = $derived(session.cappedAgentRoles(draft));
   let draftProfileId = $state("");
   let selected = $state("");
   let editorPluginId = $state("");
@@ -467,7 +468,8 @@
 
               <ContextSettings bind:config={draft.context} />
 
-              <details class="disclosure" open={session.primaryIsAgent && session.settings?.task_budget.max_tokens != null}>
+              <details class="disclosure" open={session.settings?.task_budget.max_tokens != null &&
+                (session.primaryIsAgent || Boolean(session.cappedAgentRoles(session.settings)))}>
                 <summary>
                   <span class="row-gap">
                     <SlidersHorizontal size={14} />
@@ -478,6 +480,8 @@
                 <div class="disclosure-body">
                   {#if session.primaryIsAgent}
                     <p class="field-hint">当前主模型需要将任务 token 限额留空，可设置时长和步数。</p>
+                  {:else if cappedRoles}
+                    <p class="field-hint">要使用{cappedRoles}的指定模型，请清空任务 token 限额，改用时长或步数。</p>
                   {:else}
                     <p class="field-hint">达到限额后将自动停止继续调用。</p>
                   {/if}

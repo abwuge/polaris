@@ -78,6 +78,7 @@
   const resolvedWorkspace = $derived(session.projectWorkspace);
   const waitingForEffort = $derived(primary && session.modelCatalogs[primary.id]?.status === "loading");
   const budgetConflict = $derived(session.primaryIsAgent && session.settings?.task_budget.max_tokens != null);
+  const cappedRoles = $derived(draft.allRoles ? "" : session.cappedAgentRoles(session.settings));
   const unavailable = $derived(session.primaryIsAgent && !waitingForEffort &&
     !primaryModel?.default_reasoning_effort && !primaryModel?.reasoning_efforts?.length);
 
@@ -209,6 +210,16 @@
           <button class="primary sm"
             onclick={() => session.primaryProvider && session.refreshModelCatalog(session.primaryProvider)}>
             重新加载
+          </button>
+        </section>
+      {:else if cappedRoles}
+        <section class="setup-callout warn">
+          <div class="setup-callout-icon"><AlertTriangle size={18} /></div>
+          <div class="setup-callout-body">
+            <strong>{cappedRoles}使用的模型不支持任务 token 限额。</strong>
+          </div>
+          <button class="primary sm" disabled={busy || changingModel} onclick={() => (draft.allRoles = true)}>
+            本次全用主模型
           </button>
         </section>
       {:else if draft.useMemory && session.reflectionBudgetConflict(session.settings.memory)}
