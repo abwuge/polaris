@@ -16,7 +16,6 @@ use embedding::{cosine, Embeddings};
 use polaris_core::*;
 pub use reflection::MemoryProposal;
 use serde_json::{json, Map, Value};
-use sqlx::Row;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
@@ -117,6 +116,7 @@ pub struct MemoryService {
     pub embeddings: Embeddings,
     pub(crate) acquisition_ready: Arc<tokio::sync::Notify>,
     models: Arc<crate::llm::models::Models>,
+    index_cursor: Arc<tokio::sync::Mutex<i64>>,
 }
 
 impl MemoryService {
@@ -125,7 +125,8 @@ impl MemoryService {
             models: Arc::new(crate::llm::models::Models::new(store.clone(), Vec::new())),
             store,
             embeddings: Embeddings::new(home),
-            acquisition_ready:Default::default(),
+            acquisition_ready: Default::default(),
+            index_cursor: Default::default(),
         })
     }
     pub fn with_models(mut self: Arc<Self>, models: Arc<crate::llm::models::Models>) -> Arc<Self> {
@@ -339,10 +340,33 @@ impl MemoryService {
             return Ok(false);
         }
         let key = self.embeddings.key(settings);
-        let row=sqlx::query("SELECT r.body FROM memory_records r WHERE r.status IN ('active','tentative','conflict') AND NOT EXISTS(SELECT 1 FROM memory_sources s JOIN memory_evidence e ON e.id=s.source_id WHERE s.memory_id=r.id AND e.kind='assistant_private_chat_correction') AND NOT EXISTS(SELECT 1 FROM memory_vectors v WHERE v.memory_id=r.id AND v.model_key=?) AND NOT EXISTS(SELECT 1 FROM memory_index_failures f WHERE f.memory_id=r.id AND f.model_key=? AND f.next_run>?) LIMIT 1")
-            .bind(&key).bind(&key).bind(Utc::now().timestamp()).fetch_optional(&self.store.pool).await?;
-        let Some(row) = row else { return Ok(false) };
-        let record: MemoryRecord = serde_json::from_str(row.get::<&str, _>("body"))?;
+        // Advance one row at a time so interactive queries can preempt backfill.
+        // Wrap once to catch earlier edits, retries, and changes of model space.
+        let mut cursor = self.index_cursor.lock().await;
+        let (rowid, body) = loop {
+            let row: Option<(i64, String)> = sqlx::query_as(
+                "SELECT r.rowid, r.body FROM memory_records r
+                 WHERE r.rowid > ? AND r.status IN ('active','tentative','conflict')
+                 AND NOT EXISTS(SELECT 1 FROM memory_vectors v WHERE v.memory_id=r.id AND v.model_key=?)
+                 AND NOT EXISTS(SELECT 1 FROM memory_index_failures f WHERE f.memory_id=r.id AND f.model_key=? AND f.next_run>?)
+                 AND NOT EXISTS(SELECT 1 FROM memory_sources s JOIN memory_evidence e ON e.id=s.source_id
+                                WHERE s.memory_id=r.id AND e.kind='assistant_private_chat_correction')
+                 ORDER BY r.rowid LIMIT 1",
+            )
+            .bind(*cursor)
+            .bind(&key)
+            .bind(&key)
+            .bind(Utc::now().timestamp())
+            .fetch_optional(&self.store.pool)
+            .await?;
+            match row {
+                Some(row) => break row,
+                None if *cursor == 0 => return Ok(false),
+                None => *cursor = 0,
+            }
+        };
+        *cursor = rowid;
+        let record: MemoryRecord = serde_json::from_str(&body)?;
         let content = format!("{}\n{}", record.title, record.content);
         let content_hash = hash(&content);
         let vectors = match self.embeddings.embed(settings, vec![content], false).await {

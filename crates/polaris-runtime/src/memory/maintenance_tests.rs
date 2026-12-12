@@ -237,3 +237,31 @@ async fn only_witnessed_events_become_facts_and_promotion_needs_independent_supp
     assert_eq!(confirmed.status, "active");
     assert!(!confirmed.inference && confirmed.content.contains("独立任务支持的建议"));
 }
+
+#[tokio::test]
+async fn vector_backfill_advances_then_revisits_edits_behind_the_cursor() {
+    let (workspace, service, task) = setup().await;
+    service.embeddings.set_providers(BTreeMap::from([(
+        "test".into(),
+        Arc::new(FixtureEmbedding) as Arc<dyn polaris_plugin_sdk::embedding::EmbeddingProvider>,
+    )]));
+    let settings = EmbeddingSettings { provider: Some("test".into()), ..Default::default() };
+    let evidence = service.store.memory_evidence(task, "user_statement", "fixture").await.unwrap();
+    let mut records = Vec::new();
+    for _ in 0..3 {
+        let row = record(workspace.path().to_str().unwrap(), evidence.id.clone());
+        records.push(service.store.memory_commit(row, 0, "user", "fixture").await.unwrap().after);
+    }
+
+    assert!(service.index_one(&settings).await.unwrap());
+    let mut first = records[0].clone();
+    first.content = "a newer revision".into();
+    service.store.memory_commit(first, 1, "user", "edit").await.unwrap();
+    for i in [1, 2, 0] {
+        assert!(service.index_one(&settings).await.unwrap());
+        let id: String = sqlx::query_scalar("SELECT memory_id FROM memory_vectors ORDER BY rowid DESC LIMIT 1")
+            .fetch_one(&service.store.pool).await.unwrap();
+        assert_eq!(id, records[i].id);
+    }
+    assert!(!service.index_one(&settings).await.unwrap());
+}

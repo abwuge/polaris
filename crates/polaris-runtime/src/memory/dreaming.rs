@@ -245,11 +245,9 @@ impl MemoryService {
                  AND json_extract(v.body,'$.actor')='dreaming' AND json_extract(v.body,'$.record.inference')=1)
                AND EXISTS(SELECT 1 FROM memory_sources s WHERE s.memory_id=r.id)
                AND NOT EXISTS(SELECT 1 FROM memory_links l JOIN memory_records n ON n.id=l.parent_id
-                 WHERE l.child_id=r.id AND l.kind='supersedes' AND n.status IN ('active','tentative','conflict'))
-             ORDER BY EXISTS(SELECT 1 FROM memory_links l WHERE l.kind='related'
-                          AND ((l.parent_id=? AND l.child_id=r.id) OR (l.child_id=? AND l.parent_id=r.id))) DESC,
-                      CASE WHEN r.scope=? THEN 0 ELSE 1 END, r.id",
-        ).bind(&anchor.id).bind(&anchor.id).bind(&anchor.id).bind(&anchor.scope)
+                 WHERE l.child_id=r.id AND l.kind='supersedes' AND n.status IN ('active','tentative','conflict'))",
+        )
+            .bind(&anchor.id)
             .fetch_all(&self.store.pool).await?.into_iter()
             .map(|body| serde_json::from_str::<MemoryRecord>(&body))
             .collect::<std::result::Result<Vec<_>, _>>()?;
