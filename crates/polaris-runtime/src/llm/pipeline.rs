@@ -80,7 +80,7 @@ impl TurnPipeline {
         if self.retry {
             // Each retransmission crosses the same durable pre-dispatch boundary.
             super::retry::retry(
-                super::retry::RECOVERY_WINDOW,
+                super::retry::MAX_RETRIES,
                 Some((self.transport.task, self.transport.agent)),
                 || {
                     self.transport.execute(

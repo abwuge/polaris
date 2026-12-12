@@ -11,9 +11,10 @@ use std::{
     hash::{BuildHasher, RandomState},
     time::Duration,
 };
-use tokio::time::{sleep_until, timeout_at, Instant};
+#[cfg(test)]
+use tokio::time::{sleep_until, Instant};
 
-pub(crate) const RECOVERY_WINDOW: Duration = Duration::from_secs(30 * 60);
+pub(crate) const MAX_RETRIES: u32 = 10;
 const BACKOFF_CAP: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
@@ -47,7 +48,7 @@ impl LlmClient for Client {
     }
 
     async fn compact(&self, request: LlmRequest) -> Result<CompactResponse, LlmError> {
-        retry(RECOVERY_WINDOW, Some((self.task, self.agent)), || {
+        retry(MAX_RETRIES, Some((self.task, self.agent)), || {
             self.inner.compact(request.clone())
         })
         .await
@@ -59,7 +60,7 @@ impl LlmClient for Client {
         self.inner.input_token_bound(request).await
     }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        retry(RECOVERY_WINDOW, Some((self.task, self.agent)), || {
+        retry(MAX_RETRIES, Some((self.task, self.agent)), || {
             self.inner.complete(request.clone())
         })
         .await
@@ -67,43 +68,33 @@ impl LlmClient for Client {
 }
 
 pub(crate) async fn retry<T, F: Future<Output = Result<T, LlmError>>>(
-    recovery_window: Duration,
+    max_retries: u32,
     scope: Option<(TaskId, AgentId)>,
     mut attempt: impl FnMut() -> F,
 ) -> Result<T, LlmError> {
-    // The transport sets its attempt deadline. The recovery window starts
-    // after the initial failure and covers both backoff and in-flight retries.
     let mut result = attempt().await;
-    if !matches!(result, Err(LlmError::Transient { .. })) {
-        return result;
-    }
-    let deadline = Instant::now() + recovery_window;
     let random = RandomState::new();
-    let mut backoff = Duration::from_secs(1);
-    let mut retries = 0_u32;
-    loop {
-        let Err(LlmError::Transient { kind, retry_after }) = &result else {
-            return result;
-        };
-        let now = Instant::now();
-        let jitter =
-            Duration::from_millis(random.hash_one(retries) % (backoff.as_millis() as u64 / 2 + 1));
-        let delay = (backoff / 2 + jitter).max(retry_after.unwrap_or_default());
-        if delay >= deadline.saturating_duration_since(now) {
-            return result;
-        }
-        retries += 1;
-        tracing::warn!(?scope, kind = %kind, retry = retries, delay_ms = delay.as_millis(), "retrying model request");
-        sleep_until(now + delay).await;
-        if Instant::now() >= deadline {
-            return result;
-        }
-        result = match timeout_at(deadline, attempt()).await {
-            Ok(next) => next,
-            Err(_) => return result,
+    let mut backoff = Duration::from_millis(200);
+    for retry in 1..=max_retries {
+        let Err(LlmError::Transient { kind, retry_after }) = &result else { break };
+        // Active streams have no wall-clock deadline. Only transport inactivity
+        // or a retryable provider error consumes an attempt.
+        let delay = retry_after.unwrap_or_else(|| {
+            let percent = 90 + random.hash_one(retry) % 21;
+            backoff * (percent as u32) / 100
+        });
+        tracing::warn!(?scope, kind = %kind, retry, delay_ms = delay.as_millis(), "retrying model request");
+        super::stream_event(super::StreamEvent::Retry(format!("{kind}，正在重试 {retry}/{max_retries}")));
+        tokio::time::sleep(delay).await;
+        // Keep the fallback inside the same retry budget.
+        result = if retry == max_retries {
+            super::HTTP_FALLBACK.scope((), attempt()).await
+        } else {
+            attempt().await
         };
         backoff = (backoff * 2).min(BACKOFF_CAP);
     }
+    result
 }
 
 #[cfg(test)]
@@ -113,19 +104,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test(start_paused = true)]
-    async fn permanent_errors_and_retry_after_outside_window_do_not_replay() {
+    async fn permanent_errors_and_incomplete_responses_do_not_replay() {
         for error in [
             LlmError::Provider("invalid credentials".into()),
             LlmError::Parse("invalid JSON".into()),
-            LlmError::Transient {
-                kind: TransientKind::Http(429),
-                retry_after: Some(Duration::from_secs(3)),
-            },
+            LlmError::Incomplete { usage: None },
+            LlmError::Repetition,
         ] {
             let original = serde_json::to_value(&error).unwrap();
             let mut error = Some(error);
             let start = Instant::now();
-            let result = retry::<(), _>(Duration::from_secs(3), None, || {
+            let result = retry::<(), _>(MAX_RETRIES, None, || {
                 std::future::ready(Err(error.take().expect("unexpected replay")))
             })
             .await;
@@ -139,7 +128,7 @@ mod tests {
         let mut calls = 0;
         let timeout = Duration::from_secs(300);
         let start = Instant::now();
-        let result = retry(RECOVERY_WINDOW, None, || {
+        let result = retry(MAX_RETRIES, None, || {
             calls += 1;
             let call = calls;
             async move {
@@ -154,44 +143,42 @@ mod tests {
         .await;
         assert_eq!(result.unwrap(), "completed response");
         assert_eq!(calls, 2);
-        assert!(start.elapsed() >= timeout + Duration::from_millis(500));
-        assert!(start.elapsed() <= timeout + Duration::from_secs(1));
+        assert!(start.elapsed() >= timeout + Duration::from_millis(180));
+        assert!(start.elapsed() <= timeout + Duration::from_millis(221));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn recovery_window_starts_after_initial_timeout_and_cancels_in_flight_retry() {
+    async fn ten_retries_honor_retry_after_and_only_fall_back_on_the_last_attempt() {
         let start = Instant::now();
-        let window = Duration::from_secs(5);
-        let attempt_timeout = Duration::from_secs(10);
         let mut calls = 0;
-        let result = retry(window, None, || {
+        let result = retry::<(), _>(MAX_RETRIES, None, || {
             calls += 1;
             let call = calls;
             async move {
-                if call == 1 {
-                    sleep_until(start + attempt_timeout).await;
-                    return Err(LlmError::Transient {
-                        kind: TransientKind::Timeout,
-                        retry_after: Some(Duration::from_secs(2)),
-                    });
-                }
-                assert_eq!(
-                    Instant::now(),
-                    start + attempt_timeout + Duration::from_secs(2)
-                );
-                std::future::pending::<Result<(), LlmError>>().await
+                assert_eq!(super::super::HTTP_FALLBACK.try_with(|_| ()).is_ok(), call == 11);
+                Err(LlmError::Transient { kind: TransientKind::Http(429),
+                    retry_after: Some(Duration::from_secs(3)) })
             }
-        })
-        .await;
+        }).await;
+        assert!(matches!(result, Err(LlmError::Transient { .. })));
+        assert_eq!(calls, 11);
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_active_retry_can_take_longer_than_the_old_recovery_window() {
+        let mut calls = 0;
+        let result = retry(MAX_RETRIES, None, || {
+            calls += 1;
+            let call = calls;
+            async move {
+                if call == 1 { return Err(LlmError::transient(TransientKind::InterruptedStream)) }
+                tokio::time::sleep(Duration::from_secs(2100)).await;
+                Ok(())
+            }
+        }).await;
+        assert!(result.is_ok());
         assert_eq!(calls, 2);
-        assert_eq!(Instant::now(), start + attempt_timeout + window);
-        assert!(matches!(
-            result,
-            Err(LlmError::Transient {
-                kind: TransientKind::Timeout,
-                ..
-            })
-        ));
     }
 
     #[tokio::test(start_paused = true)]
