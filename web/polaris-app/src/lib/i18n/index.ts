@@ -1,5 +1,6 @@
 export {
   connectionDetailLabel,
+  effortLabel,
   taskStatusLabel,
   agentStatusLabel,
   deviationLabel,

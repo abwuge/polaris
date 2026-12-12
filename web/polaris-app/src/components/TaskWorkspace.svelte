@@ -11,7 +11,7 @@
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
   import type { AgentId } from "../lib/protocol/generated";
-  import { connectionDetailLabel, roleLabel, taskStatusLabel } from "../lib/i18n";
+  import { connectionDetailLabel, taskStatusLabel } from "../lib/i18n";
   import { formatDuration, formatTokens } from "../lib/format";
   import {
     assistantMainMessages,
@@ -25,6 +25,7 @@
   import RoleTree from "./RoleTree.svelte";
   import ActivityFeed from "./ActivityFeed.svelte";
   import ChatThread from "./ChatThread.svelte";
+  import TaskAssignments from "./TaskAssignments.svelte";
   import TaskMemoryToggle from "./TaskMemoryToggle.svelte";
 
   let { session, onOpen }: { session: Session; onOpen: (id: string) => void } = $props();
@@ -557,21 +558,7 @@
               {/if}
             </div>
 
-            {#if session.taskModels.length}
-              <details class="disclosure">
-                <summary>任务模型分配</summary>
-                <dl class="disclosure-body model-dl">
-                  {#each session.taskModels as assignment (assignment.role)}
-                    <dt>{assignment.role === "reflection" ? "记忆反思" : roleLabel(assignment.role)}</dt>
-                    <dd>
-                      {assignment.model} · {session.providers.find(
-                        (p) => p.profile.id === assignment.connection_id,
-                      )?.profile.name ?? assignment.connection_id}
-                    </dd>
-                  {/each}
-                </dl>
-              </details>
-            {/if}
+            <TaskAssignments {session} />
 
             <ActivityFeed
               nodes={session.agents}
@@ -851,23 +838,6 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-  }
-
-  .model-dl {
-    margin: 0;
-    gap: 6px !important;
-  }
-
-  .model-dl dt {
-    font-size: 11.5px;
-    color: var(--text-muted);
-  }
-
-  .model-dl dd {
-    margin: 0 0 6px;
-    font-size: 12px;
-    color: var(--text-secondary);
-    overflow-wrap: anywhere;
   }
 
   @media (max-width: 900px) {

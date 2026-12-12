@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, type Snippet } from "svelte";
+  import { effortLabel } from "../lib/i18n";
 
   let {
     button = $bindable(),
@@ -30,22 +31,10 @@
   } = $props();
 
   const id = $props.id();
-  const labels: Record<string, string> = {
-    none: "关闭",
-    minimal: "极低",
-    low: "低",
-    medium: "中",
-    high: "高",
-    xhigh: "超高",
-    max: "最大",
-    ultra: "极限",
-    persistent: "持续",
-  };
-
   const lastIndex = $derived(levels.length - 1);
   const adjustable = $derived(!disabled && lastIndex > 0);
   const index = $derived(levels.indexOf(effort));
-  const levelLabel = $derived(Object.hasOwn(labels, effort) ? labels[effort] : effort);
+  const levelLabel = $derived(effortLabel(effort));
   const hint = $derived(`思考强度：${levelLabel}。横拖调档；触屏先长按。键盘按 Shift+↓。`);
 
   type ButtonPointerEvent = PointerEvent & { currentTarget: HTMLButtonElement };

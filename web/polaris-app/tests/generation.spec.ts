@@ -115,3 +115,29 @@ test('drops previews on resync, completion, task switch and connection loss', as
   await disconnect();
   await expect(live).toHaveCount(0);
 });
+
+test('task assignments show role effort separately from member overrides', async ({ page }) => {
+  const { send } = await openTask(page);
+  send({
+    ...snapshot,
+    models: [
+      { role: 'assistant', connection_id: 'layout-provider', model: 'suite', reasoning_effort: 'high' },
+      { role: 'executor', connection_id: 'layout-provider', model: 'suite', reasoning_effort: 'careful' },
+      { role: 'reflection', connection_id: 'layout-provider', model: 'unresolved' },
+    ],
+    agents: [assistant, {
+      ...worker,
+      model_binding: { profile_id: 'removed-connection', model_override: 'worker-model', reasoning_effort: 'light' },
+    }],
+  });
+  await page.getByRole('button', { name: '运行详情' }).click();
+  await page.getByText('任务模型分配').click();
+  const roles = page.locator('details').filter({ hasText: '任务模型分配' });
+  await expect(roles.locator('dt')).toHaveText(['助理', '执行者（默认）', '记忆反思', worker.title]);
+  await expect(roles.locator('dd')).toHaveText([
+    'suite · 高 · Layout test provider',
+    'suite · careful · Layout test provider',
+    'unresolved · Layout test provider',
+    'worker-model · light · removed-connection',
+  ]);
+});

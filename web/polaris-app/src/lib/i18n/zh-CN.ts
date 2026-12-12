@@ -40,6 +40,22 @@ const jobStatuses: Record<string, string> = {
   failed: "失败",
 };
 
+const efforts: Record<string, string> = {
+  none: "关闭",
+  minimal: "极低",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "超高",
+  max: "最大",
+  ultra: "极限",
+  persistent: "持续",
+};
+
+export function effortLabel(level: string): string {
+  return Object.hasOwn(efforts, level) ? efforts[level] : level;
+}
+
 export function taskStatusLabel(status: string | null | undefined): string {
   return status ? (tasks[status] ?? status) : "待开始";
 }
@@ -92,6 +108,7 @@ export function roleLabel(role: string): string {
       {
         executor: "执行者",
         quality_gate: "质检负责人",
+        reflection: "记忆反思",
         assistant: "助理",
         tech_director: "技术负责人",
       } as Record<string, string>
