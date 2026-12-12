@@ -201,6 +201,21 @@ async fn concurrent_roles_only_accept_their_own_exactly_once_tool_results() {
 }
 
 #[tokio::test]
+async fn large_result_search_only_reads_the_issued_receipt() {
+    let mut worker = Worker::connect().await;
+    let role = worker.start("large", "tool").await;
+    let calls = worker.until(&role, "tool").await;
+    let id = &calls[0]["tool"]["call_id"];
+    let content = format!("{}\nlast-marker", "普通内容".repeat(3000));
+    let reply = json!({"tool_result":{"call_id":id, "content":content, "is_error":false}});
+    worker.call("agent_input", json!([role, reply])).await;
+    let events = worker.until(&role, "finished").await;
+    assert!(events.iter().all(|event| event.get("tool").is_none()));
+    assert_eq!(events[0]["text"], "received-tool");
+    worker.close(role).await;
+}
+
+#[tokio::test]
 async fn steering_suppresses_early_end_turn_and_disconnect_cancels_work() {
     let mut worker = Worker::connect().await;
     let id = worker.start("", "hold").await;

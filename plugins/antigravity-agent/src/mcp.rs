@@ -27,6 +27,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod results;
+
 pub struct Server {
     listener: TcpListener,
     endpoint: Arc<Endpoint>,
@@ -39,6 +41,7 @@ struct Endpoint {
     session: OnceLock<String>,
     events: mpsc::Sender<AgentEvent>,
     pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    results: results::Pages,
 }
 
 impl Server {
@@ -59,6 +62,14 @@ impl Server {
             });
             ensure!(tools.insert(name.to_owned(), tool).is_none(), "工具名重复");
         }
+        if !tools.is_empty() {
+            ensure!(
+                tools
+                    .insert(results::NAME.to_owned(), results::tool())
+                    .is_none(),
+                "工具名与代理结果读取工具冲突"
+            );
+        }
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = Arc::new(Endpoint {
             host: listener.local_addr()?.to_string(),
@@ -67,6 +78,7 @@ impl Server {
             session: OnceLock::new(),
             events,
             pending: Mutex::default(),
+            results: results::Pages::default(),
         });
         Ok(Self { listener, endpoint })
     }
@@ -87,6 +99,7 @@ impl Server {
             return;
         }
         instructions.push_str("\n\n## Polaris MCP tool reference\nUse call_mcp_tool with ServerName `polaris`, ToolName equal to the exact name, and Arguments matching its inputSchema. Include every required field, including nested fields, using the names below. Do not add extra fields. Omit unused optional fields. References to #/$defs resolve to shared optional field definitions in this document.\n");
+        instructions.push_str("Long replies have a result_id and next_offset. Use read_tool_result to read more or find literal matches within that receipt. Do not repeat the original operation or open_evidence to retrieve its output. Offsets refer to the receipt, independent of source file offsets.\n");
         instructions.push_str(&reference(&self.endpoint.tools).to_string());
         instructions.push('\n');
     }
@@ -120,9 +133,13 @@ impl Server {
             .unwrap()
             .remove(id)
             .context("工具请求不存在或已结束")?;
+        let content = self.endpoint.results.first(id, content);
         answer
-            .send(json!({"content":[{"type":"text","text":content}], "isError":is_error}))
-            .map_err(|_| anyhow::anyhow!("Antigravity 已取消工具请求"))
+            .send(results::response(content, is_error))
+            .map_err(|_| {
+                self.endpoint.results.forget(id);
+                anyhow::anyhow!("Antigravity 已取消工具请求")
+            })
     }
 
     pub async fn serve(&self) -> Result<()> {
@@ -265,6 +282,9 @@ impl Endpoint {
             || params.get("arguments").is_some_and(|v| !v.is_object())
         {
             return Err((-32602, "Tool or session is outside the assignment"));
+        }
+        if params["name"] == results::NAME {
+            return Ok(self.results.read(&params["arguments"]));
         }
         let call_id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();

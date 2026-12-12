@@ -121,6 +121,7 @@ for line in sys.stdin:
             mcp('tools/list', authorized=False)
             mcp('initialize', {'protocolVersion': '2025-03-26'})
             tools = mcp('tools/list')['result']['tools']
+            assert [t['inputSchema']['required'] for t in tools if t['name'] == 'read_tool_result'] == [['result_id']]
             tools = [t for t in tools if t['name'] != 'read_tool_result']
             assert len(tools) == 1 and tools[0]['inputSchema']['required'] == ['file', 'intent']
             tool = tools[0]['name']
@@ -183,7 +184,19 @@ for line in sys.stdin:
             assert 'error' in mcp('tools/call', dict(call, _meta={}))
             assert 'error' in mcp('tools/call', dict(call, name='unavailable'))
             answer = mcp('tools/call', call)['result']
-            assert answer['content'][0]['text'] == 'answer-' + tool
+            text = answer['content'][0]['text']
+            if tool == 'large':
+                assert len(text.encode()) <= 10240 and 'last-marker' not in text
+                result_id = text.split('result_id=')[1].split(',')[0]
+                permission('call_mcp_tool', 'read_tool_result', True)
+                page = dict(call, name='read_tool_result',
+                            arguments={'result_id': result_id, 'pattern': 'last-marker'})
+                assert 'error' in mcp('tools/call', dict(page, _meta={}))
+                assert 'last-marker' in mcp('tools/call', page)['result']['content'][0]['text']
+                page['arguments']['result_id'] = str(uuid.uuid4())
+                assert mcp('tools/call', page)['result']['isError']
+            else:
+                assert text == 'answer-' + tool
             assert answer['isError'] == (tool == 'inspect')
         if goal == 'warning':
             update('agent_message_chunk', '\n⚠ agent executor error: Error 429, Status: RESOURCE_EXHAUSTED, Details: private-diagnostic\n')
