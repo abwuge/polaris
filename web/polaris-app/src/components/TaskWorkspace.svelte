@@ -372,6 +372,12 @@
         />
       {/if}
 
+      {#if session.canIgnore(session.status) && ownTask}
+        <button type="button" class="sm ghost" disabled={retrying}
+          title="仅在本机按已完成显示，不改变实际执行结果"
+          onclick={() => ownTask && session.ignoreTask(ownTask.id)}>忽略任务</button>
+      {/if}
+
       {#if session.status === "running" && selectedChild}
         <button
           type="button"

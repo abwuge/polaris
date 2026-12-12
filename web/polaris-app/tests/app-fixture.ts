@@ -25,7 +25,7 @@ const tasks: TaskRow[] = Array.from({ length: 5 }, (_, index) => ({
   updated_at: new Date(Date.UTC(2026, 11, 12, 12, 0 - index * 5)).toISOString(),
 }));
 
-function respond(command: Command, seq: number): ServerEvent {
+export function respond(command: Command, seq: number): ServerEvent {
   switch (command.type) {
     case 'hello': return { type: 'hello_accepted', server_version: 'fixture', server_id: 'layout' };
     case 'list_tasks': return { type: 'task_list', tasks };

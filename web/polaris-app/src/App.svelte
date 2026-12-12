@@ -56,7 +56,7 @@
     taskMenu = {
       task,
       x: Math.max(8, Math.min(x, window.innerWidth - 184)),
-      y: Math.max(8, Math.min(y, window.innerHeight - 92)),
+      y: Math.max(8, Math.min(y, window.innerHeight - (session.canIgnore(task.status) ? 132 : 92))),
     };
     await tick();
     menuAction?.focus();
@@ -552,6 +552,12 @@
         <Trash2 size={14} /> 移除对话
       {/if}
     </button>
+    {#if session.canIgnore(taskMenu.task.status)}
+      <button type="button" role="menuitem"
+        onclick={() => { if (taskMenu) session.ignoreTask(taskMenu.task.id); closeTaskMenu(true); }}>
+        <CheckCircle2 size={14} /> 忽略任务
+      </button>
+    {/if}
     <button type="button" role="menuitem"
       onclick={() => taskMenu && copyTaskLink(taskMenu.task)}>
       <Link size={14} /> 复制对话链接

@@ -67,11 +67,61 @@ export class Session {
   settings = $state<AppSettings | null>(null);
   settingsError = $state("");
   #workspaceChoice = $state<{ profile: string; path: string } | null>(null);
-  tasks = $state<TaskRow[]>([]);
+  #rows = $state<TaskRow[]>([]);
+  #status = $state("");
+  #ignored = new SvelteMap<string, string>();
   selected = $state<string | null>(null);
   sourceMessage = $state<string | null>(null);
   updating = $state(false);
-  status = $state("");
+
+  // Only project the current outcome as completed; never change execution history.
+  tasks = $derived(this.#rows.map((row): TaskRow =>
+    this.#ignored.get(row.id) === row.status ? { ...row, status: "succeeded" } : row));
+  status = $derived(this.selected && this.#ignored.get(this.selected) === this.#status
+    ? "succeeded" : this.#status);
+
+  canIgnore(status: string): boolean {
+    return status === "failed" || status === "halted";
+  }
+
+  #ignoreKey(id: string): string {
+    return `polaris.ignored.${this.connectionProfileId}.${id}`;
+  }
+
+  ignoreTask(id: string): void {
+    const row = this.#rows.find((item) => item.id === id);
+    if (!row || !this.canIgnore(row.status)) return;
+    this.#ignored.set(id, row.status);
+    try {
+      localStorage.setItem(this.#ignoreKey(id), `${row.status}:${row.updated_at}`);
+    } catch {
+      this.fail("无法保存忽略记录，仅在本次会话生效");
+    }
+  }
+
+  #updateRow(id: string, status: TaskRow["status"]): void {
+    const row = this.#rows.find((item) => item.id === id);
+    if (row) row.status = status;
+    if (this.#ignored.get(id) !== status && this.#ignored.delete(id)) {
+      try { localStorage.removeItem(this.#ignoreKey(id)); } catch { /* Session only. */ }
+    }
+  }
+
+  #restoreIgnored(rows: TaskRow[]): void {
+    for (const row of rows) {
+      try {
+        const key = this.#ignoreKey(row.id);
+        const saved = localStorage.getItem(key);
+        if (saved === null) continue;
+        if (this.canIgnore(row.status) && saved === `${row.status}:${row.updated_at}`) {
+          this.#ignored.set(row.id, row.status);
+        } else {
+          this.#ignored.delete(row.id);
+          localStorage.removeItem(key);
+        }
+      } catch { /* Storage may be disabled. */ }
+    }
+  }
   goal = $state("");
   taskTitle = $state<string | null>(null);
   initialImages = $state<ImageAttachment[]>([]);
@@ -169,7 +219,8 @@ export class Session {
     this.enabledProtocols = [];
     this.plugins = [];
     this.pendingLogin = null;
-    this.tasks = [];
+    this.#rows = [];
+    this.#ignored.clear();
     this.openTodoCount = 0;
     if (!resume) this.clearTask();
     this.memory = null;
@@ -360,7 +411,7 @@ export class Session {
     this.selected = null;
     this.taskMemory = null;
     this.#chatRefresh = null;
-    this.status = "";
+    this.#status = "";
     this.goal = "";
     this.taskTitle = null;
     this.initialImages = [];
@@ -512,7 +563,8 @@ export class Session {
         this.fail(event.message);
         break;
       case "task_list":
-        this.tasks = event.tasks;
+        this.#rows = event.tasks;
+        this.#restoreIgnored(event.tasks);
         if (this.selected && !this.tasks.some((task) => task.id === this.selected)) {
           this.send({ type: "unsubscribe_task", task_id: this.selected });
           this.clearTask();
@@ -568,7 +620,8 @@ export class Session {
           this.taskModels = event.models;
           this.messages = event.messages;
           this.decisions = event.decisions;
-          this.status = event.status;
+          this.#updateRow(event.task_id, event.status);
+          this.#status = event.status;
           this.goal = event.goal_text;
           this.taskTitle = event.title;
           this.initialImages = event.initial_images ?? [];
@@ -615,10 +668,9 @@ export class Session {
         }
         break;
       case "task_status_changed": {
-        const task = this.tasks.find((item) => item.id === event.task_id);
-        if (task) task.status = event.status;
+        this.#updateRow(event.task_id, event.status);
         if (this.selected === event.task_id) {
-          this.status = event.status;
+          this.#status = event.status;
           if (event.status !== "running") this.generations.clear();
         }
         break;

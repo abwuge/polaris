@@ -1,0 +1,36 @@
+import { expect, test } from '@playwright/test';
+import { openFixtureApp, respond, runningTask } from './app-fixture';
+
+for (const status of ['failed', 'halted'] as const) {
+  test(`ignore ${status} only for this outcome`, async ({ page }) => {
+    let updated_at = '2026-12-12T12:00:00Z';
+    await openFixtureApp(page, { command(command, _, socket, seq) {
+      const event = respond(command, seq);
+      if (event.type === 'task_list') {
+        return { ...event, tasks: [{ ...event.tasks[0], status, updated_at }] };
+      }
+      if (event.type === 'task_snapshot') return { ...event, status, can_resume: true };
+    } });
+    const row = page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask });
+    const ignore = page.getByRole('button', { name: '忽略任务' });
+    await row.click();
+    await expect(ignore).toBeVisible();
+    if (status === 'failed') {
+      await ignore.click();
+    } else {
+      await row.click({ button: 'right' });
+      await page.getByRole('menuitem', { name: '忽略任务' }).click();
+    }
+    await expect(row.locator('.status-dot.succeeded')).toBeVisible();
+    await expect(page.locator('.ws-status-pill')).toHaveText('已完成');
+    await expect(page.getByRole('button', { name: /重试失败任务|继续任务|忽略任务/ })).toHaveCount(0);
+    await page.reload();
+    await row.click();
+    await expect(page.locator('.ws-status-pill')).toHaveText('已完成');
+    updated_at = '2026-12-12T13:00:00Z';
+    await page.reload();
+    await row.click();
+    await expect(ignore).toBeVisible();
+    await expect(row.locator(`.status-dot.${status}`)).toBeVisible();
+  });
+}
