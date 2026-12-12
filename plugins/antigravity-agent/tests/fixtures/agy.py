@@ -164,8 +164,17 @@ for line in sys.stdin:
             assert answer['content'][0]['text'] == 'answer-' + tool
             assert answer['isError'] == (tool == 'inspect')
         if goal == 'warning':
-            update('agent_message_chunk', '⚠ API error')
+            update('agent_message_chunk', '\n⚠ agent executor error: Error 429, Status: RESOURCE_EXHAUSTED, Details: private-diagnostic\n')
             send(id=frame['id'], result={'stopReason': 'end_turn'})
+            continue
+        if goal == 'config':
+            update('agent_message_chunk', '⚠ invalid agent configuration: private-diagnostic')
+            send(id=frame['id'], result={'stopReason': 'end_turn'})
+            continue
+        if goal == 'caution':
+            update('agent_message_chunk', '⚠ Note')
+            update('agent_message_chunk', ' for the user')
+            receipt(frame['id'])
             continue
         update('agent_message_chunk', 'received-' + goal)
         receipt(frame['id'])

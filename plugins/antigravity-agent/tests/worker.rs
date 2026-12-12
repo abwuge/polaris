@@ -235,6 +235,20 @@ async fn an_unconfirmed_effort_or_a_cli_warning_cannot_succeed() {
     worker.close(session).await;
     let session = worker.start("", "warning").await;
     let events = worker.until(&session, "failed").await;
-    assert!(events.iter().all(|e| e.get("finished").is_none()));
+    assert_eq!(events.len(), 1);
+    let message = events[0]["failed"].as_str().unwrap();
+    assert!(message.contains("限流"));
+    assert!(!message.contains("private-diagnostic"));
+    worker.close(session).await;
+
+    let session = worker.start("", "config").await;
+    let events = worker.until(&session, "failed").await;
+    assert_eq!(events.len(), 1);
+    assert!(!events[0].to_string().contains("private-diagnostic"));
+    worker.close(session).await;
+
+    let session = worker.start("", "caution").await;
+    let events = worker.until(&session, "finished").await;
+    assert_eq!(events[0]["text"], "⚠ Note for the user");
     worker.close(session).await;
 }

@@ -251,7 +251,7 @@ impl Client {
         let first = self.prompt(assignment.goal, assignment.images).await?;
         let mut prompts = HashSet::from([first]);
         let mut usage: Option<TokenUsage> = None;
-        let mut warning = false;
+        let mut warning = String::new();
         let mut progress = Instant::now();
         loop {
             let frame = tokio::select! {
@@ -282,11 +282,24 @@ impl Client {
                     Some("agent_message_chunk") => {
                         progress = Instant::now();
                         if let Some(text) = update["content"]["text"].as_str() {
-                            warning |= text.trim_start().starts_with('⚠');
+                            // agy may place a provider diagnostic (including
+                            // raw request details) in a normal text event.
+                            if !warning.is_empty() || text.trim_start().starts_with('⚠') {
+                                warning.push_str(text);
+                                if let Some(problem) = cli_warning(&warning) {
+                                    bail!(problem);
+                                }
+                                continue;
+                            }
                             events.send(AgentEvent::Text(text.to_owned())).await?;
                         }
                     }
-                    Some("agent_thought_chunk" | "tool_call" | "tool_call_update") => {
+                    Some("tool_call") => {
+                        // A pre-tool warning cannot become the final answer.
+                        warning.clear();
+                        progress = Instant::now();
+                    }
+                    Some("agent_thought_chunk" | "tool_call_update") => {
                         progress = Instant::now();
                     }
                     Some("config_option_update") => check_binding(update, &assignment.model)?,
@@ -313,16 +326,20 @@ impl Client {
                     }
                     _ => bail!("Antigravity 未完成本轮任务"),
                 }
-                ensure!(
-                    !(warning && usage.is_none()),
-                    "Antigravity 返回警告，未完成本轮任务，请检查额度与登录状态"
-                );
+                if !warning.is_empty() {
+                    ensure!(
+                        usage.is_some(),
+                        "Antigravity 返回警告，未完成本轮任务，请检查额度与登录状态"
+                    );
+                    events
+                        .send(AgentEvent::Text(std::mem::take(&mut warning)))
+                        .await?;
+                }
                 events
                     .send(AgentEvent::Finished {
                         usage: usage.take(),
                     })
                     .await?;
-                warning = false;
             }
         }
     }
@@ -339,6 +356,25 @@ impl Client {
         }).await;
         // kill_on_drop covers a stalled close or a cancelled handshake.
     }
+}
+
+fn cli_warning(text: &str) -> Option<&'static str> {
+    let message = text
+        .trim_start()
+        .strip_prefix('⚠')?
+        .trim_start_matches(['\u{fe0f}', ' ']);
+    if !(message.starts_with("agent executor error") || message.starts_with("API error")) {
+        return None;
+    }
+    Some(
+        if message.contains("RESOURCE_EXHAUSTED") || message.contains("429") {
+            "Antigravity 暂时限流，请在“模型与账号”查看可用额度和恢复时间"
+        } else if message.contains("UNAUTHENTICATED") || message.contains("401") {
+            "Antigravity 登录已失效，请重新连接 Google 账号"
+        } else {
+            "Antigravity 未完成本轮任务，请检查额度、登录状态和网络连接"
+        },
+    )
 }
 
 fn option<'a>(config: &'a Value, name: &str) -> Option<&'a Value> {
