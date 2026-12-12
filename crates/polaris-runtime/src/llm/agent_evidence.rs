@@ -54,12 +54,14 @@ pub(crate) async fn run(
                     let scope = evidence
                         .filter(|_| call.name == "open_evidence")
                         .ok_or_else(|| LlmError::Provider("代理请求了未授权的工具".into()))?;
-                    let Open { ids } = serde_json::from_str(&call.arguments)
+                    let Open { mut ids } = serde_json::from_str(&call.arguments)
                         .map_err(|e| LlmError::Parse(e.to_string()))?;
-                    if call.call_id.is_empty()
+                    // Two identical observations can share a content ID.
+                    // Send each requested original once, in the requested order.
+                    ids.retain(|id| opened.insert(id.clone()));
+                    if call.call_id.trim().is_empty()
                         || !calls.insert(call.call_id.clone())
                         || ids.is_empty()
-                        || ids.iter().any(|id| !opened.insert(id.clone()))
                     {
                         return Err(LlmError::Provider("证据请求为空或重复".into()));
                     }
@@ -95,8 +97,8 @@ pub(crate) fn json_body(text: &str) -> &str {
         return text;
     };
     let inner = inner.trim();
-    if let Some((tag, body)) = inner.split_once('\n') {
-        if tag.trim().eq_ignore_ascii_case("json") {
+    if let Some((tag, body)) = inner.split_at_checked(4) {
+        if tag.eq_ignore_ascii_case("json") {
             return body.trim();
         }
     }

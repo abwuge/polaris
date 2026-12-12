@@ -43,13 +43,15 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
     let client = Script::new(vec![
         vec![
             Text("I will open the originals.".into()),
-            open("read", &[&output_id, &check_id]),
+            open("read", &[&output_id, &check_id, &output_id]),
             Text("```JSON\r\n{\"passed\":true,".into()),
             Text("\"reason\":\"Verified the original output.\"}\n```".into()),
             finish(),
         ],
         vec![
-            Text(r#"{"passed":false,"reason":"Missing proof for revised output."}"#.into()),
+            Text(
+                r#"```json{"passed":false,"reason":"Missing proof for revised output."}```"#.into(),
+            ),
             finish(),
         ],
         vec![open("stale", &[&check_id])],
@@ -117,6 +119,7 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
     };
     assert_eq!(call_id, "read");
     let body: Value = serde_json::from_str(content).unwrap();
+    assert_eq!(body["opened_evidence"].as_array().unwrap().len(), 2);
     assert_eq!(body["opened_evidence"][0]["excerpt"], outputs[0]);
     assert_eq!(body["opened_evidence"][1]["stdout"], "verified");
     assert_eq!(body["opened_evidence"][1]["stderr"], "warning");
