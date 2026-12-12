@@ -258,7 +258,7 @@ pub(crate) enum WaitingAction {
 pub struct Executor {
     pending_stream: Option<stream::Pending>,
     conversations: bool,
-    pub(crate) memory_enabled: bool,
+    memory_enabled: bool,
     system: String,
     prompt_cache_key: String,
     client: Arc<dyn LlmClient>,
@@ -576,6 +576,11 @@ impl Executor {
     pub(crate) fn continue_from_state(&mut self, instruction: String) {
         self.state.active_assignment = Some((self.history.len(), instruction.clone()));
         self.append_context(instruction);
+    }
+
+    pub(crate) fn enable_memory(&mut self) {
+        self.memory_enabled = true;
+        self.system.push_str(crate::memory::LIVE_REFLECTION_INSTRUCTIONS);
     }
 
     pub fn as_controller(mut self) -> Self {

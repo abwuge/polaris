@@ -388,7 +388,7 @@ impl RunContext {
         }
         if node.role != AgentRole::Executor { executor = executor.as_controller(); }
         executor = executor.with_conversations();
-        executor.memory_enabled = self.memory_enabled().await;
+        if self.memory_enabled().await { executor.enable_memory(); }
         let request_title = is_root && !self.review_saved_work;
         let has_saved = executor.restore_context().await?;
         if has_saved {

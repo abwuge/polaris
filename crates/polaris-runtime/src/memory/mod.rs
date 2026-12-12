@@ -3,6 +3,7 @@ use crate::llm::capacity::{Room,ObservedContext};
 mod dreaming;
 pub mod embedding;
 mod live_reflection;
+pub(crate) use live_reflection::INSTRUCTIONS as LIVE_REFLECTION_INSTRUCTIONS;
 mod reflection;
 mod retrieval;
 mod store;

@@ -199,14 +199,16 @@ async fn live_reflection_reuses_execution_prefix_and_applies_during_work() {
                     let instruction = &request.messages.last().unwrap().content;
                     let checkpoint = instruction.split_whitespace().nth(2).unwrap().trim_end_matches('.');
                     let sources: Value = serde_json::from_str(
-                        instruction.rsplit_once("Observations: ").unwrap().1,
+                        instruction.rsplit_once("Eligible step IDs: ").unwrap().1,
                     ).unwrap();
-                    assert_eq!(sources.as_array().unwrap().len(), 7);
+                    assert_eq!(sources, json!(["1","2","3","4","5","6","7"]));
+                    assert!(instruction.len() < 150);
+                    assert!(request.system.as_deref().unwrap().contains("Only retain a reusable causal lesson"));
                     assert!(!instruction.contains("fixture evidence"));
                     json!({"step":"report","current_action":"working","completed":[],"self_assessment":"continue",
                         "memory_reflection":{"checkpoint":checkpoint,"changes":[{
                             "action":"create","purpose":"causal_lesson","title":"Fixture evidence has limits","content":"Check the fixture files before claiming a result.",
-                            "confidence":0.95,"source_ids":[sources[0]["source_id"],sources[1]["source_id"]],"evidence_quote":"fixture evidence 0","consequence_quote":"fixture evidence 1","future_action":"Check the verification fixture before relying on its result.","reason":"verified tool observation"
+                            "confidence":0.95,"source_ids":[sources[0],sources[1]],"evidence_quote":"fixture evidence 0","consequence_quote":"fixture evidence 1","future_action":"Check the verification fixture before relying on its result.","reason":"verified tool observation"
                         }]}})
                 }
                 9 => {
@@ -254,6 +256,13 @@ async fn live_reflection_reuses_execution_prefix_and_applies_during_work() {
     assert_eq!(snapshot.jobs[0].tokens_used, 0);
     client.finish.notify_one();
     assert_eq!(running.await.unwrap().unwrap().status, TaskStatus::Succeeded);
+
+    let background = Script::new(vec![json!({"changes":[]})]);
+    assert!(memory.process_next_job(Some((background.clone(), ModelId::new("reflection")))).await.unwrap());
+    let pending: Value = serde_json::from_str(&background.calls.lock().unwrap()[0].messages[1].content).unwrap();
+    let remaining = pending["evidence"].as_array().unwrap();
+    assert_eq!(remaining.iter().filter(|e| e["kind"] == "tool_observation").count(), 5);
+    assert!(remaining.iter().all(|e| !e["content"].as_str().unwrap().contains("fixture evidence 0")));
 
     let requests = client.calls.lock().unwrap();
     assert_eq!(requests.len(), 10);

@@ -625,6 +625,7 @@ impl MemoryService {
         if !enabled {
             return Err(StoreError::Invalid("reflection permission changed".into()));
         }
+        let mut consumed = Vec::new();
         for (record, version, reason, direct_sources, witnesses, distinct_from) in prepared {
             // Recheck only dependencies of the proposed write while the writer lock is held.
             for id in record.supersedes.iter().chain(&record.related_ids) {
@@ -701,6 +702,11 @@ impl MemoryService {
             }
             let memory_id = record.id.clone();
             crate::Store::write_memory_change(&mut tx, record, version, "agent", reason).await?;
+            if let EvidenceProgress::Consumed(eligible) = progress {
+                // A skipped, ungrounded or only partly adopted checkpoint
+                // leaves the other observations for independent reflection.
+                consumed.extend(direct_sources.into_iter().filter(|id| eligible.contains(id)));
+            }
             for (source, start, end) in witnesses {
                 sqlx::query("INSERT OR IGNORE INTO memory_claim_witnesses VALUES(?,?,?,?)")
                     .bind(&memory_id).bind(source).bind(start).bind(end).execute(&mut *tx).await?;
@@ -723,10 +729,10 @@ impl MemoryService {
                              (SELECT id FROM memory_evidence WHERE task_id=? AND rowid<=?)")
                     .bind(task.to_string()).bind(task.to_string()).bind(row).execute(&mut *tx).await?;
             }
-            EvidenceProgress::Consumed(sources) => {
+            EvidenceProgress::Consumed(_) => {
                 sqlx::query("INSERT OR IGNORE INTO memory_reflection_consumed(source_id,task_id)
                              SELECT value,? FROM json_each(?)")
-                    .bind(task.to_string()).bind(serde_json::to_string(sources)?).execute(&mut *tx).await?;
+                    .bind(task.to_string()).bind(serde_json::to_string(&consumed)?).execute(&mut *tx).await?;
             }
         }
         tx.commit().await?;

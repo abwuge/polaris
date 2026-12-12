@@ -69,7 +69,7 @@ pub(super) fn tools(
                 }), &["message_id","quote","rule"])});
             }
             if memory {
-                // The current checkpoint supplies the proposal contract and eligible sources.
+                // The stable system instruction defines proposals. The checkpoint names eligible steps.
                 fields["memory_reflection"] = object(
                     json!({
                         "checkpoint":string(),"changes":{"type":"array","items":{"type":"object"}}
