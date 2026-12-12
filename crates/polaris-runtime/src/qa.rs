@@ -19,6 +19,7 @@ pub struct AcceptanceEvidence<'a> {
 }
 
 pub(crate) struct ReviewContext<'a> {
+    pub model: &'a ModelId,
     pub workspace: &'a Path,
     pub task_tokens_left: Option<u64>,
     pub information_need: &'a str,
@@ -104,6 +105,7 @@ impl QualityGate {
             None => self.store.load_app_settings().await.map_err(|e| RoleError::new(e.to_string()))?.context,
         };
         let cache_key=format!("polaris:quality:{}:{subject}",self.quality);
+        let model = execution.as_ref().map_or(&self.model, |context| context.model);
         let accepted = execution.as_ref().and_then(|context|context.accepted);
         let boundary = accepted.map(|message|message.id);
         let evidence_signature = crate::util::hash(
@@ -167,7 +169,7 @@ impl QualityGate {
             } else {
                 history.submission(&evidence, &checks, &outputs, accepted, by_reference)
             };
-            let request=message_request(&self.model,include_str!("../../../prompts/qa.md"),Some(cache_key.clone()),vec![submission]);
+            let request=message_request(model,include_str!("../../../prompts/qa.md"),Some(cache_key.clone()),vec![submission]);
             let turn_id=uuid::Uuid::new_v4();
             let mut next=history.clone();
             next.last_turn=Some((evidence_signature.clone(),turn_id));

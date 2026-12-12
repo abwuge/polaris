@@ -57,6 +57,7 @@ pub(super) fn tools(
             fields["review_criteria"] = strings();
             if controller {
                 fields["task_title"] = string();
+                fields["review_reasoning_effort"] = optional_string();
                 fields["project_rules"] = json!({"type":"array","items":object(json!({
                     "message_id":string(),"quote":string(),"rule":string()
                 }), &["message_id","quote","rule"])});

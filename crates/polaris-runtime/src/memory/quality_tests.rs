@@ -76,6 +76,7 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
         }
         let quality = AgentId::new();
         let wrapped = service.client(reviewer.clone(), task, AgentRole::QualityGate, quality);
+        let model = ModelId::new("reviewer").with_effort(polaris_core::ReasoningEffort::new("deep").unwrap());
         let gate = crate::qa::QualityGate::new(wrapped, ModelId::new("reviewer"),service.store.clone(),quality);
         for proposal in ["first submission", "adjusted submission"] {
             gate.evaluate_at(
@@ -90,7 +91,7 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
                     events: &[],
                 },
                 &[],
-                Some(crate::qa::ReviewContext{workspace:&workspace, task_tokens_left:Some(40000), information_need:"popover layout", accepted:None}),
+                Some(crate::qa::ReviewContext{model:&model, workspace:&workspace, task_tokens_left:Some(40000), information_need:"popover layout", accepted:None}),
             )
             .await
             .unwrap();
@@ -98,6 +99,7 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
     }
     let calls = reviewer.0.lock().unwrap();
     assert_eq!(calls.len(), 4);
+    assert!(calls.iter().all(|(_, _, call)| call.model.effort.as_str() == "deep"));
     for pair in calls.as_chunks::<2>().0 {
         assert!(pair[1].2.response_input().starts_with(&pair[0].2.response_input()));
     }

@@ -75,6 +75,7 @@ struct ReviewProgress {
     operations: crate::verification::OperationVerification,
     #[serde(default)]
     requested: Verification,
+    reasoning_effort: Option<polaris_core::ReasoningEffort>,
     repair_commands: HashSet<String>,
     ran_new_repair: bool,
     rejected: Option<RejectedDelivery>,
@@ -128,7 +129,13 @@ impl ReviewProgress {
         }
     }
 
-    fn add_review_criteria(&mut self, criteria: Vec<String>) {
+    fn apply_review_preferences(
+        &mut self, criteria: Vec<String>, effort: Option<polaris_core::ReasoningEffort>,
+    ) {
+        if effort.is_some() && effort != self.reasoning_effort {
+            self.reasoning_effort = effort;
+            self.outcome = None;
+        }
         for criterion in criteria {
             if !self.requested.criteria.contains(&criterion) {
                 self.requested.criteria.push(criterion);
@@ -744,7 +751,20 @@ impl RunContext {
                             })
                             .collect();
                         let quality = self.quality_node().await?;
-                        let binding = self.binding(quality.role).await?;
+                        let mut binding = self.binding(quality.role).await?;
+                        if let Some(effort) = &control.review.reasoning_effort {
+                            // The reviewer shares a connection across subjects. Resolve this
+                            // delivery's choice without changing another subject's binding.
+                            if let Some(selection) = self.runner.config.roles.dynamic_models() {
+                                let mut role = self.runner.store.task_model_plan(self.task).await?
+                                    .ok_or_else(|| RoleError::new("任务缺少质检模型配置"))?.quality_gate;
+                                role.reasoning_effort = Some(effort.clone());
+                                binding.model = selection.models.assigned_model(&role, &binding.model.effort).await
+                                    .map_err(|e| RoleError::new(e.to_string()))?;
+                            } else {
+                                binding.model.effort = effort.clone();
+                            }
+                        }
                         let qa = self.reviewer.get_or_init(|| async {
                             let client = binding.client.execution_session()
                                 .unwrap_or_else(|| binding.client.clone());
@@ -801,7 +821,7 @@ impl RunContext {
                                         events: &execution_events,
                                     },
                                     &check_results,
-                                    Some(crate::qa::ReviewContext{workspace:&workspace, task_tokens_left:review_tokens_left, information_need:&information_need, accepted:accepted.as_ref()}),
+                                    Some(crate::qa::ReviewContext{model:&binding.model, workspace:&workspace, task_tokens_left:review_tokens_left, information_need:&information_need, accepted:accepted.as_ref()}),
                                 ).await?;
                                 // The same reason also appears in completed role activity.
                                 verdict.reason = self.runner.store.redact(&verdict.reason).await;
@@ -1125,7 +1145,7 @@ impl RunContext {
                 WaitingAction::Plan(plan) => {
                     match plan.steps.as_slice() {
                         [ExecutorStep::Done { summary } | ExecutorStep::Reply { summary }] => {
-                            control.review.add_review_criteria(plan.review_criteria);
+                            control.review.apply_review_preferences(plan.review_criteria, plan.review_reasoning_effort);
                             Some(crate::chat::ChatReply::completed(summary.clone()))
                         }
                         [ExecutorStep::Deliver { .. }] => {
@@ -1287,7 +1307,11 @@ impl RunContext {
         mut usage: TokenUsage,
         waiting: bool,
     ) -> Result<Option<String>> {
-        control.review.add_review_criteria(plan.review_criteria);
+        let effort = match node.role {
+            AgentRole::Assistant | AgentRole::TechDirector => plan.review_reasoning_effort,
+            _ => None,
+        };
+        control.review.apply_review_preferences(plan.review_criteria, effort);
         let count = plan.steps.len();
         for (index, step) in plan.steps.into_iter().enumerate() {
             if index > 0 {

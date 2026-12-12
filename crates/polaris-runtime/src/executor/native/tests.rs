@@ -136,7 +136,7 @@ fn metadata_accompanies_the_operation_without_changing_its_arguments() {
     let available = tools(true, true, true, true, false);
     let mut expected = json!({
         "need":{"lookup":"read","memory_id":"hit","version":2},
-        "intent":"verify","phase":"Read","review_criteria":["Verified"],
+        "intent":"verify","phase":"Read","review_criteria":["Verified"],"review_reasoning_effort":"vendor-deep",
         "task_title":"Review",
         "project_rules":[{"message_id":"msg","quote":"Always","rule":"Always"}],
         "memory_reflection":{"checkpoint":"token","changes":[]}

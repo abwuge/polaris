@@ -240,6 +240,7 @@ impl From<DelegatedRole> for polaris_core::AgentRole {
 pub(crate) struct OperationPlan {
     pub steps: Vec<ExecutorStep>,
     pub review_criteria: Vec<String>,
+    pub review_reasoning_effort: Option<polaris_core::ReasoningEffort>,
     pub phase: Option<String>,
 }
 
@@ -863,7 +864,7 @@ impl Executor {
                         } else {
                             let step = if self.state.can_delegate { ExecutorStep::Reply { summary } }
                                 else { ExecutorStep::Done { summary } };
-                            ModelDecision::Plan(OperationPlan{steps:vec![step],review_criteria:vec![],phase:None})
+                            ModelDecision::Plan(OperationPlan{steps:vec![step],review_criteria:vec![],review_reasoning_effort:None,phase:None})
                         };
                         Ok((decision,None))
                     }
@@ -1676,6 +1677,9 @@ fn parse_decision(text: &str, waiting: bool) -> std::result::Result<(ModelDecisi
             let reply = serde_json::from_value(value).map_err(|e| e.to_string())?;
             return Ok((ModelDecision::Reply(reply), title));
         }
+        let review_reasoning_effort = value.get("review_reasoning_effort")
+            .filter(|level| !level.is_null()).cloned()
+            .map(serde_json::from_value).transpose().map_err(|e| e.to_string())?;
         let review_criteria = value.get("review_criteria").cloned()
             .map(serde_json::from_value::<Vec<String>>).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
         let steps = if let Some(batch) = value.get("steps") {
@@ -1686,7 +1690,7 @@ fn parse_decision(text: &str, waiting: bool) -> std::result::Result<(ModelDecisi
         } else {
             vec![serde_json::from_value(value).map_err(|e| e.to_string())?]
         };
-        Ok((ModelDecision::Plan(OperationPlan { steps, review_criteria, phase }), title))
+        Ok((ModelDecision::Plan(OperationPlan { steps, review_criteria, review_reasoning_effort, phase }), title))
     }
 
     let text = text.trim();
