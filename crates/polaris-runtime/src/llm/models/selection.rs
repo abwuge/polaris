@@ -165,7 +165,9 @@ impl Models {
             usage: TokenUsage::default(),
         };
         selection.plan.reasoning_effort = assistant.model.effort.clone();
-        if automatic.is_empty() {
+        // A host-managed role must not use an agent as a raw planning model.
+        // Keep automatic roles on the selected connection, model and effort.
+        if automatic.is_empty() || assistant.client.agent().is_some() {
             return Ok(selection);
         }
 
@@ -467,6 +469,53 @@ mod tests {
                 }).to_string(),
                 usage: TokenUsage { input_tokens: 24, output_tokens: 5, ..TokenUsage::default() },
             })
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_agent_roles_inherit_the_selected_assignment_without_inference() {
+        use polaris_plugin_sdk::agent::{AgentAssignment, AgentClient, AgentSession};
+        struct Agent;
+        #[async_trait::async_trait]
+        impl AgentClient for Agent {
+            async fn start(&self, _: AgentAssignment) -> Result<Box<dyn AgentSession>> {
+                panic!("role selection must not launch another agent")
+            }
+        }
+        #[async_trait::async_trait]
+        impl LlmClient for Agent {
+            fn agent(&self) -> Option<&dyn AgentClient> { Some(self) }
+            async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
+                panic!("no inference interface")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        let primary = ProviderProfile {
+            id: "a".into(), name: "Agent".into(), protocol: "test".into(),
+            model_catalog_url: None, endpoint: String::new(), default_model: "selected".into(),
+        };
+        store.put_provider(&primary).await.unwrap();
+        let models = Models::new(store, vec![Arc::new(MockProvider)]);
+        let settings = AppSettings {
+            quality_gate: binding(&primary, "manual"),
+            ..Default::default()
+        };
+        let assistant = RoleClient {
+            model: crate::llm::ModelId::new("selected")
+                .with_effort(polaris_core::ReasoningEffort::new("extra").unwrap()),
+            client: Arc::new(Agent),
+        };
+        let goal = Goal { id: polaris_core::GoalId::new(), text: "review UI".into() };
+        let selection = models.choose(&settings, &primary, &assistant, &goal, Some("test"),
+            &["executor", "tech_director", "quality_gate", "reflection"]).await.unwrap();
+        let plan = selection.plan;
+        assert_eq!(selection.usage.total(), 0);
+        assert_eq!(plan.quality_gate.model_override, "manual");
+        for assignment in [&plan.executor, &plan.tech_director, &plan.reflection] {
+            assert_eq!(assignment.profile_id, primary.id);
+            let role = models.binding_with_effort(assignment, &plan.reasoning_effort).await.unwrap();
+            assert_eq!(role.model, assistant.model);
         }
     }
 
