@@ -12,7 +12,7 @@ pub(crate) fn summarize<'a>(
 ) -> Pin<Box<dyn Future<Output = Result<String, LlmError>> + Send + 'a>> {
     Box::pin(async move {
         let result = client
-            .complete(LlmRequest { replay: None,
+            .complete(LlmRequest { tools: vec![], replay: None,
                 context_items: vec![],
                 prompt_cache_key: None,
                 reasoning_effort: None,
@@ -73,7 +73,7 @@ mod tests {
             if text.len() > 1500 {
                 return Err(LlmError::ContextLength);
             }
-            Ok(crate::llm::LlmResponse { replay: None,
+            Ok(crate::llm::LlmResponse { tool_calls: vec![], replay: None,
                 text: text.chars().take(40).collect(),
                 usage: TokenUsage {
                     input_tokens: 10,

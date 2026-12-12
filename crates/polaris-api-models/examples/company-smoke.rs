@@ -25,7 +25,7 @@ impl LlmClient for FirstAction {
             .starts_with("The root is the user's general-purpose assistant")
             && self.first.swap(false, Ordering::SeqCst)
         {
-            return Ok(LlmResponse { replay: None,
+            return Ok(LlmResponse { tool_calls: vec![], replay: None,
                 text: self.action.to_string(),
                 usage: TokenUsage::default(),
             });

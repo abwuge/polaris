@@ -27,6 +27,7 @@ impl ChatGptClient {
 }
 #[async_trait]
 impl LlmClient for ChatGptClient {
+    fn supports_native_tools(&self) -> bool { true }
     fn supports_image_generation(&self) -> bool { true }
     async fn generate_image(&self, request: polaris_plugin_sdk::llm::ImageGenerationRequest)
         -> Result<polaris_plugin_sdk::llm::GeneratedImage, LlmError> {

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ModelBinding {
+    pub native_tools: bool,
     pub identity: Option<u64>,
     pub sessions: bool,
     pub remote_compaction: bool,

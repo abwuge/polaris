@@ -16,7 +16,7 @@ struct Capture {
 impl LlmClient for Capture {
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         self.requests.lock().unwrap().push(request);
-        Ok(LlmResponse { replay: None,
+        Ok(LlmResponse { tool_calls: vec![], replay: None,
             text: self.reply.to_string(),
             usage: TokenUsage {
                 input_tokens: 7,
@@ -92,7 +92,7 @@ async fn team(store: &Store) -> Team {
     }
 }
 fn request() -> LlmRequest {
-    LlmRequest { replay: None,
+    LlmRequest { tools: vec![], replay: None,
         context_items: vec![],
         prompt_cache_key: None,
         reasoning_effort: None,
@@ -603,7 +603,7 @@ async fn chat_is_read_while_model_is_running_and_still_awaits_a_reply() {
         async fn complete(&self, _request: LlmRequest) -> Result<LlmResponse, LlmError> {
             self.started.notify_one();
             self.resume.notified().await;
-            Ok(LlmResponse { replay: None,
+            Ok(LlmResponse { tool_calls: vec![], replay: None,
                 text: json!({"reply":"confirmed","handoffs":[]}).to_string(),
                 usage: TokenUsage::default(),
             })

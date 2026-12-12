@@ -286,7 +286,7 @@ mod tests {
         let mut second = child_account.reserve(None, 400, 100, Some(100)).await.unwrap();
         second.mark_sending().await.unwrap();
         assert_eq!(parent.tree_available().await.unwrap(),0);
-        let usage = |input_tokens,output_tokens| Ok(super::super::LlmResponse {
+        let usage = |input_tokens,output_tokens| Ok(super::super::LlmResponse { tool_calls: vec![],
             text:String::new(),replay:None,usage:super::super::TokenUsage {
                 input_tokens, output_tokens, ..Default::default()
             },
@@ -333,7 +333,7 @@ mod tests {
         let mut grant = increased.reserve(None, 61916, 1, None).await.unwrap();
         grant.mark_sending().await.unwrap();
         grant
-            .finish(&Ok(super::super::LlmResponse {
+            .finish(&Ok(super::super::LlmResponse { tool_calls: vec![],
                 text: String::new(),
                 usage: super::super::TokenUsage {
                     input_tokens: 61916,

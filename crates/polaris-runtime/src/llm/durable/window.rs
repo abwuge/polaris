@@ -171,7 +171,7 @@ mod tests {
         let transport =
             || DurableTransport::new(provider.clone(), store.clone(), task, agent, None, None);
         let client = transport();
-        let request = |content| LlmRequest {
+        let request = |content| LlmRequest { tools: vec![],
             replay: None,
             context_items: vec![],
             prompt_cache_key: Some("test".into()),

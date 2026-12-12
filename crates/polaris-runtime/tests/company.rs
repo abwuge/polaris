@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::sync::{Barrier, Notify};
 
 fn response(value: Value) -> LlmResponse {
-    LlmResponse { replay: None,
+    LlmResponse { tool_calls: vec![], replay: None,
         text: value.to_string(),
         usage: TokenUsage {
             input_tokens: 7,

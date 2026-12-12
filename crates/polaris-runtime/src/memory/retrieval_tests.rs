@@ -118,7 +118,7 @@ async fn explicit_read_uses_exact_scoped_revision_in_real_executor_requests() {
             } else {
                 r#"{"step":"done","summary":"checked"}"#.into()
             };
-            Ok(LlmResponse {
+            Ok(LlmResponse { tool_calls: vec![],
                 replay: None,
                 text,
                 usage: TokenUsage::default(),
@@ -757,7 +757,7 @@ async fn an_unknown_model_rejecting_optional_evidence_receives_the_original_requ
             let mut seen=self.0.lock().unwrap();
             seen.push(req);
             if seen.len()==1 {return Err(LlmError::ContextLength);}
-            Ok(LlmResponse{text:"ok".into(),usage:Default::default(),replay:None})
+            Ok(LlmResponse{ tool_calls: vec![],text:"ok".into(),usage:Default::default(),replay:None})
         }
     }
     let (ws,service,task)=setup().await;
@@ -785,7 +785,7 @@ async fn provider_pressure_preserves_useful_evidence_and_the_next_prefix_avoids_
                 .map(|text|serde_json::from_str::<Value>(text).unwrap()["update"].as_array().unwrap().len()).sum::<usize>();
             self.calls.lock().unwrap().push(material);
             if material>2 {return Err(LlmError::ContextLength);}
-            Ok(LlmResponse{text:"ok".into(),usage:TokenUsage{input_tokens:148,output_tokens:21,..Default::default()},replay:None})
+            Ok(LlmResponse{ tool_calls: vec![],text:"ok".into(),usage:TokenUsage{input_tokens:148,output_tokens:21,..Default::default()},replay:None})
         }
     }
     let (ws,service,task)=setup().await;

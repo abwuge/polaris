@@ -240,7 +240,7 @@ impl ResponseStream {
         if self.text.trim().is_empty() {
             return Err(LlmError::Parse("模型未返回文本".into()));
         }
-        Ok(LlmResponse { replay: None,
+        Ok(LlmResponse { tool_calls: vec![], replay: None,
             text: self.text,
             usage: self.usage,
         })
@@ -292,7 +292,7 @@ mod tests {
             socket.shutdown().await.unwrap();
         });
         let http = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
-        let result = complete(&http, &endpoint, None, "fixture", LlmRequest { replay: None,
+        let result = complete(&http, &endpoint, None, "fixture", LlmRequest { tools: vec![], replay: None,
             model: "gpt-test".into(), system: None, messages: vec![],
             temperature: None, max_tokens: None, context_items: vec![], prompt_cache_key: None, reasoning_effort: None,
         }, None).await;

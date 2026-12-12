@@ -11,6 +11,31 @@ pub mod models;
 // same token reservation. Handshake-only fallback is still safe.
 tokio::task_local! { pub static SINGLE_ACCOUNTED_SEND: (); }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FunctionCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// Only completed provider items carry arguments. Never forward reasoning content.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum StreamEvent {
+    Reasoning,
+    Text(String),
+    ToolStarted(String),
+    ToolDone(FunctionCall),
+    Retry(String),
+}
+
+pub type StreamSink = std::sync::Arc<dyn Fn(StreamEvent) + Send + Sync>;
+tokio::task_local! { pub static HTTP_FALLBACK: (); }
+tokio::task_local! { pub static STREAM_SINK: StreamSink; }
+
+pub fn stream_event(event: StreamEvent) {
+    let _ = STREAM_SINK.try_with(|sink| sink(event));
+}
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +65,8 @@ pub enum LlmError {
     Parse(String),
     #[error("模型回复未完整生成，当前操作未执行。")]
     Incomplete { usage: Option<TokenUsage> },
+    #[error("模型持续重复输出，已中止本次生成。")]
+    Repetition,
 }
 
 fn budget_message(remaining: u64, input: Option<u64>, output: u32) -> String {
@@ -104,6 +131,7 @@ impl From<&str> for ModelId {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmRequest {
+    pub tools: Vec<serde_json::Value>,
     /// The immutable native prefix. All other input fields contain only new
     /// items to append when replay is present. Never contains credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,6 +211,7 @@ pub enum Role {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmResponse {
+    pub tool_calls: Vec<FunctionCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplayHistory>,
     pub text: String,
@@ -235,6 +264,8 @@ pub struct GeneratedImage {
 /// the lifetime of one executor without exposing it to the runtime.
 #[async_trait]
 pub trait LlmClient: Send + Sync {
+    /// Accepts function definitions and returns native calls with replayable IDs.
+    fn supports_native_tools(&self) -> bool { false }
     /// Process-local identity of a binding, including the endpoint and credential.
     fn execution_identity(&self) -> Option<u64> {
         None

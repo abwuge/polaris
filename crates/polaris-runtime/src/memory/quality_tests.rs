@@ -15,7 +15,7 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
                 (frame.need.clone(), frame.workspace.clone())
             });
             self.0.lock().unwrap().push((need, directory, request));
-            Ok(LlmResponse {
+            Ok(LlmResponse { tool_calls: vec![],
                 text: r#"{"passed":true,"reason":"checked"}"#.into(),
                 usage: Default::default(),
                 replay: None,
@@ -143,7 +143,7 @@ async fn historical_role_chat_uses_the_addressed_question_and_replans_under_real
             let limit=if request.has_images(){32_000}else{20_000};
             self.0.lock().unwrap().push((need,workspace,request));
             if bytes>limit {return Err(LlmError::ContextLength);}
-            Ok(LlmResponse{text:r#"{"reply":"Reviewed the addressed evidence","handoffs":[]}"#.into(),
+            Ok(LlmResponse{ tool_calls: vec![],text:r#"{"reply":"Reviewed the addressed evidence","handoffs":[]}"#.into(),
                 usage:Default::default(),replay:None})
         }
     }

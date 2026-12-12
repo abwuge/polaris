@@ -2007,7 +2007,7 @@ mod tests {
                 &self,
                 request: LlmRequest,
             ) -> std::result::Result<LlmResponse, LlmError> {
-                Ok(LlmResponse { replay: None,
+                Ok(LlmResponse { tool_calls: vec![], replay: None,
                     text: serde_json::to_string(&request.response_input()).unwrap(),
                     usage: TokenUsage::default(),
                 })
@@ -2076,7 +2076,7 @@ mod tests {
             .unwrap();
         assert_eq!(evidence, 0);
 
-        let request = LlmRequest { replay: None,
+        let request = LlmRequest { tools: vec![], replay: None,
             context_items: vec![],
             prompt_cache_key: None,
             reasoning_effort: None,

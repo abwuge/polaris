@@ -158,7 +158,7 @@ mod tests {
                 request: LlmRequest,
             ) -> std::result::Result<LlmResponse, LlmError> {
                 self.0.lock().unwrap().push(request);
-                Ok(LlmResponse {
+                Ok(LlmResponse { tool_calls: vec![],
                     text: r#"{"step":"reply","summary":"received"}"#.into(),
                     usage: TokenUsage::default(),
                     replay: None,

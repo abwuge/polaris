@@ -1168,6 +1168,7 @@ impl From<LlmError> for AttemptError {
 }
 #[async_trait::async_trait]
 impl LlmClient for MemoryClient {
+    fn supports_native_tools(&self) -> bool { self.inner.supports_native_tools() }
     fn uses_remote_compaction(&self, model: &crate::llm::ModelId) -> bool { self.inner.uses_remote_compaction(model) }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         crate::llm::durable::in_turn(async {

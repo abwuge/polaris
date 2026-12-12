@@ -1594,7 +1594,7 @@ mod memory_protocol_tests {
                     },
                     n => panic!("unexpected model request {n}: {:?}", request.messages.iter().map(|message| message.content.chars().take(120).collect::<String>()).collect::<Vec<_>>()),
                 };
-                Ok(LlmResponse { replay: None, text: text.into(), usage: Default::default() })
+                Ok(LlmResponse { tool_calls: vec![], replay: None, text: text.into(), usage: Default::default() })
             }
         }
 
@@ -1916,7 +1916,7 @@ mod memory_protocol_tests {
                     4 => r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#,
                     n => panic!("unexpected model request {n}"),
                 };
-                Ok(LlmResponse { replay: None, text: text.into(), usage: Default::default() })
+                Ok(LlmResponse { tool_calls: vec![], replay: None, text: text.into(), usage: Default::default() })
             }
         }
 
@@ -2095,7 +2095,7 @@ mod memory_protocol_tests {
                 } else {
                     r#"{"step":"done","summary":"recovery fixture delivered"}"#
                 };
-                Ok(LlmResponse { replay: None,
+                Ok(LlmResponse { tool_calls: vec![], replay: None,
                     text: text.into(),
                     usage: Default::default(),
                 })
@@ -2151,7 +2151,7 @@ mod memory_protocol_tests {
                 } else {
                     serde_json::json!({"step":"reply","summary":FOLLOWUP_ANSWER}).to_string()
                 };
-                Ok(LlmResponse { replay: None, text, usage: Default::default() })
+                Ok(LlmResponse { tool_calls: vec![], replay: None, text, usage: Default::default() })
             }
         }
 
@@ -2522,7 +2522,7 @@ mod memory_protocol_tests {
                     5 => r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#,
                     n => panic!("unexpected model request {n}"),
                 };
-                Ok(LlmResponse { replay: None, text: text.into(), usage: Default::default() })
+                Ok(LlmResponse { tool_calls: vec![], replay: None, text: text.into(), usage: Default::default() })
             }
         }
 
@@ -2676,7 +2676,7 @@ mod memory_protocol_tests {
                     }
                     };
                 self.1.lock().unwrap().push(request);
-                Ok(LlmResponse { replay: None,
+                Ok(LlmResponse { tool_calls: vec![], replay: None,
                     text,
                     usage: TokenUsage {
                         input_tokens: 10,
@@ -3042,7 +3042,7 @@ mod memory_protocol_tests {
     impl LlmClient for ConversationModel {
         async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
             if request.system.as_deref().unwrap_or_default().contains("independent acceptance review") {
-                return Ok(LlmResponse { replay: None,
+                return Ok(LlmResponse { tool_calls: vec![], replay: None,
                     text: serde_json::json!({"passed":true,"reason":"Conversation fixture evidence reviewed."}).to_string(),
                     usage: TokenUsage::default(),
                 });
@@ -3089,7 +3089,7 @@ mod memory_protocol_tests {
             } else {
                 json!({"step":"done","summary":"The violet result is 42."})
             };
-            Ok(LlmResponse { replay: None,
+            Ok(LlmResponse { tool_calls: vec![], replay: None,
                 text: action.to_string(),
                 usage: TokenUsage::default(),
             })
@@ -3225,7 +3225,7 @@ mod memory_protocol_tests {
                         n => panic!("unexpected owned parent step {n}"),
                     }
                 };
-                Ok(LlmResponse { replay:None,text:action.to_string(),usage:TokenUsage{input_tokens:7,output_tokens:3,..Default::default()} })
+                Ok(LlmResponse { tool_calls: vec![], replay:None,text:action.to_string(),usage:TokenUsage{input_tokens:7,output_tokens:3,..Default::default()} })
             }
         }
         let dir = tempfile::tempdir().unwrap();

@@ -106,7 +106,7 @@ async fn fixture_for_protocol(
 }
 
 fn request() -> LlmRequest {
-    LlmRequest { replay: None,
+    LlmRequest { tools: vec![], replay: None,
         context_items: vec![],
         prompt_cache_key: None,
         reasoning_effort: None,

@@ -29,7 +29,7 @@ impl LlmClient for NativeFixture {
         };
         self.requests.lock().unwrap().push(request);
         self.windows.lock().unwrap().push(replay.clone());
-        Ok(LlmResponse { text, replay: Some(replay), usage: TokenUsage {
+        Ok(LlmResponse { tool_calls: vec![], text, replay: Some(replay), usage: TokenUsage {
             input_tokens: 100, output_tokens: 10, ..Default::default()
         } })
     }

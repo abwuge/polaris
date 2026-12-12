@@ -120,7 +120,7 @@ impl LlmClient for DefaultReflection {
     async fn complete(&self, request: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
         assert!(request.max_tokens.is_none());
         assert!(request.messages[1].content.contains("长证据尾部"));
-        Ok(LlmResponse { replay: None,
+        Ok(LlmResponse { tool_calls: vec![], replay: None,
             text: r#"{"changes":[]}"#.into(),
             usage: TokenUsage {
                 input_tokens: 17,
@@ -169,7 +169,7 @@ async fn reflection_reuses_static_prefix_without_replaying_processed_evidence() 
 
         async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
             self.0.lock().unwrap().push(request);
-            Ok(LlmResponse { replay: None,
+            Ok(LlmResponse { tool_calls: vec![], replay: None,
                 text: r#"{"changes":[]}"#.into(),
                 usage: TokenUsage {
                     input_tokens: 100,
@@ -438,7 +438,7 @@ impl LlmClient for Reflect {
             content: "在临时目录运行检查，避免污染工作区。".into(),
             ..change.clone()
         };
-        Ok(LlmResponse { replay: None,
+        Ok(LlmResponse { tool_calls: vec![], replay: None,
             text: serde_json::json!({"changes":[change, independent]}).to_string(),
             usage: TokenUsage {
                 input_tokens: 50,
@@ -453,14 +453,14 @@ struct Capture(Mutex<Vec<LlmRequest>>);
 impl LlmClient for Capture {
     async fn complete(&self, r: LlmRequest) -> Result<LlmResponse, LlmError> {
         self.0.lock().unwrap().push(r);
-        Ok(LlmResponse { replay: None,
+        Ok(LlmResponse { tool_calls: vec![], replay: None,
             text: "ok".into(),
             usage: TokenUsage::default(),
         })
     }
 }
 fn request() -> LlmRequest {
-    LlmRequest { replay: None,
+    LlmRequest { tools: vec![], replay: None,
         context_items: vec![],
         prompt_cache_key: None,
         reasoning_effort: None,
@@ -1402,7 +1402,7 @@ impl LlmClient for DreamModel {
                 .await
                 .unwrap();
         }
-        Ok(LlmResponse { replay: None,
+        Ok(LlmResponse { tool_calls: vec![], replay: None,
             text: self.answer.to_string(),
             usage: TokenUsage {
                 input_tokens: 70,
@@ -1709,7 +1709,7 @@ async fn ordinary_execution_captures_natural_correction_without_extra_model_call
     impl LlmClient for RuleModel {
         async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
             self.calls.lock().unwrap().push(request);
-            Ok(LlmResponse { replay: None, text: self.output.clone(), usage: TokenUsage::default() })
+            Ok(LlmResponse { tool_calls: vec![], replay: None, text: self.output.clone(), usage: TokenUsage::default() })
         }
     }
 

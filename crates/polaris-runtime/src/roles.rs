@@ -35,7 +35,7 @@ pub(crate) fn message_request(
     prompt_cache_key: Option<String>,
     messages: Vec<Message>,
 ) -> LlmRequest {
-    LlmRequest {
+    LlmRequest { tools: vec![],
             replay: None,
             context_items: vec![],
             prompt_cache_key,

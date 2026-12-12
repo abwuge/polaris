@@ -897,7 +897,7 @@ impl Executor {
     }
 
     fn request(&self, messages: Vec<Message>) -> LlmRequest {
-        LlmRequest { replay: None,
+        LlmRequest { tools: vec![], replay: None,
             context_items: vec![],
             prompt_cache_key: Some(self.prompt_cache_key.clone()),
             reasoning_effort: None,
@@ -1891,7 +1891,7 @@ mod tests {
         }
     }
     fn response(text: &str, tokens: u32) -> std::result::Result<crate::llm::LlmResponse, LlmError> {
-        Ok(crate::llm::LlmResponse { replay: None,
+        Ok(crate::llm::LlmResponse { tool_calls: vec![], replay: None,
             text: text.into(),
             usage: TokenUsage {
                 input_tokens: tokens,

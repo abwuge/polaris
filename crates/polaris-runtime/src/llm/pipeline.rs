@@ -150,6 +150,7 @@ impl TurnPipeline {
 
 #[async_trait::async_trait]
 impl LlmClient for TurnPipeline {
+    fn supports_native_tools(&self) -> bool { self.transport.inner.supports_native_tools() }
     fn uses_remote_compaction(&self, model: &ModelId) -> bool {
         self.transport.inner.uses_remote_compaction(model)
     }

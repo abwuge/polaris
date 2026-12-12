@@ -561,7 +561,7 @@ mod tests {
         assert_eq!(client.execution_identity(), Some(42));
         let first = client.execution_session().unwrap();
         let second = client.execution_session().unwrap();
-        let request = LlmRequest { replay: None,
+        let request = LlmRequest { tools: vec![], replay: None,
             model: ModelId::from("model"), system: None, messages: vec![], temperature: None,
             max_tokens: None, reasoning_effort: None, context_items: vec![], prompt_cache_key: None,
         };

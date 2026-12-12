@@ -115,6 +115,7 @@ impl Client {
 
 #[async_trait]
 impl LlmClient for Client {
+    fn supports_native_tools(&self) -> bool { self.binding.native_tools }
     fn supports_single_dispatch(&self) -> bool { self.binding.single_dispatch }
     async fn input_token_bound(&self, request: &LlmRequest) -> Option<u64> {
         if !self.binding.single_dispatch { return None }

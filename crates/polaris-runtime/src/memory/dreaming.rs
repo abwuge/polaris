@@ -427,7 +427,7 @@ impl MemoryService {
         };
         let (client, model) = model;
         let (limits, _) = self.maintenance_limits(None, settings, &model.0).await?;
-        let mut request = LlmRequest { replay: None,
+        let mut request = LlmRequest { tools: vec![], replay: None,
             context_items: vec![],
             prompt_cache_key: None,
             reasoning_effort: None,

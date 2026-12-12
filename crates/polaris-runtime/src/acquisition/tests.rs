@@ -19,7 +19,7 @@ impl LlmClient for Capture {
             None
         };
         captured.push(wire);
-        Ok(LlmResponse {
+        Ok(LlmResponse { tool_calls: vec![],
             text: text.unwrap_or_else(|| r#"{"step":"reply","summary":"done"}"#.into()),
             replay: None,
             usage: TokenUsage::default(),
@@ -458,7 +458,7 @@ async fn orchestration_notices_guide_the_model_without_becoming_the_acquisition_
                 assert_eq!(f.need,"Verify the long press gesture");
                 assert_eq!(f.background_need.as_deref(),Some("Implement the per-model frontend control"));
             });
-            Ok(LlmResponse{ text:r#"{"step":"reply","summary":"checked"}"#.into(),replay:None,usage:Default::default() })
+            Ok(LlmResponse{ tool_calls: vec![], text:r#"{"step":"reply","summary":"checked"}"#.into(),replay:None,usage:Default::default() })
         }
     }
     let dir = tempfile::tempdir().unwrap();

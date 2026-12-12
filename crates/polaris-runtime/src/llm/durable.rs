@@ -228,7 +228,7 @@ pub(crate) async fn receipt(store:&Store,task:TaskId,agent:AgentId,key:&str,id:U
     let receipt: Option<Receipt> = store
         .context_state_json_path(task, agent, &stream, "$.receipt")
         .await.map_err(storage)?;
-    Ok(receipt.filter(|r| r.id == id).map(|r| LlmResponse {
+    Ok(receipt.filter(|r| r.id == id).map(|r| LlmResponse { tool_calls: vec![],
         text: r.text, usage: r.usage, replay: None,
     }))
 }
@@ -283,7 +283,7 @@ impl DurableTransport {
         }
         let mut usage = TokenUsage::default();
         if let Some(previous) = state.replay.as_ref().filter(|_| self.inner.uses_remote_compaction(model)) {
-            let request = LlmRequest {
+            let request = LlmRequest { tools: vec![],
                 replay: Some(previous.clone()), context_items: vec![], prompt_cache_key: prompt_cache_key.map(str::to_owned),
                 reasoning_effort, model: model.clone(),
                 system: None, messages: vec![], temperature: None, max_tokens: None,
@@ -388,7 +388,7 @@ impl DurableTransport {
         let mut state = self.window(&stream, revoked.is_some()).await?;
         if let Some(receipt) = state.receipt.as_ref().filter(|r| r.id == turn.id) {
             *turn.reused.lock().unwrap() = true;
-            let response = LlmResponse { text: receipt.text.clone(), usage: receipt.usage, replay: None };
+            let response = LlmResponse { tool_calls: vec![], text: receipt.text.clone(), usage: receipt.usage, replay: None };
             *self.cache.lock().unwrap() = Some(state);
             return Ok((response, true));
         }
@@ -486,6 +486,7 @@ impl DurableTransport {
 
 #[async_trait::async_trait]
 impl LlmClient for DurableTransport {
+    fn supports_native_tools(&self) -> bool { self.inner.supports_native_tools() }
     fn uses_remote_compaction(&self, model: &super::ModelId) -> bool { self.inner.uses_remote_compaction(model) }
     async fn complete(&self, addition: LlmRequest) -> Result<LlmResponse,LlmError> {
         let task_tokens_left = crate::acquisition::FRAME.try_with(|f| f.task_tokens_left).ok().flatten();
@@ -524,7 +525,7 @@ mod tests {
             let sent_len = input.len();
             input.push(json!({"type":"reasoning","encrypted_content":"opaque-test"}));
             input.push(json!({"role":"assistant","content":"completed output"}));
-            Ok(LlmResponse {
+            Ok(LlmResponse { tool_calls: vec![],
                 text: "completed output".into(), usage: TokenUsage::default(),
                 replay: Some(ReplayHistory {
                     scope: "fixture".into(), parameters: json!({"model":"test"}),
@@ -548,7 +549,7 @@ mod tests {
         let task = store.queue_task("summary".into(), ".", false).await.unwrap();
         let provider = Arc::new(Compatible(Default::default()));
         let client = scoped(provider.clone(), store, task, AgentId::new());
-        let mut request = LlmRequest {
+        let mut request = LlmRequest { tools: vec![],
             replay: None, context_items: vec![], prompt_cache_key: Some("stable".into()),
             reasoning_effort: None, model: "other".into(), system: Some("keep instructions".into()),
             messages: vec![Message { role: Role::User, content: "old observation".repeat(30), images: vec![] }],
@@ -589,7 +590,7 @@ mod tests {
             async fn complete(&self,r:LlmRequest)->Result<LlmResponse,LlmError> {
                 self.calls.fetch_add(1,Ordering::Relaxed);
                 assert_eq!(r.max_tokens,Some(30));
-                Ok(LlmResponse{text:"ok".into(),usage:TokenUsage{input_tokens:970,output_tokens:2,..Default::default()},replay:None})
+                Ok(LlmResponse{ tool_calls: vec![],text:"ok".into(),usage:TokenUsage{input_tokens:970,output_tokens:2,..Default::default()},replay:None})
             }
         }
         let dir=tempfile::tempdir().unwrap();
@@ -603,7 +604,7 @@ mod tests {
             for (bound,send) in [(None,false),(Some(1100),false),(Some(970),true)] {
                 let provider=Arc::new(Media{bound,calls:AtomicUsize::new(0),counts:AtomicUsize::new(0)});
                 let client=scoped_with_budget(provider.clone(),store.clone(),task,agent,Some(super::super::allowance::TaskAllowance::new(1000)),None);
-                let request=LlmRequest{replay:replay.clone(),context_items:logical.clone(),model:"model".into(),system:None,messages:vec![],reasoning_effort:None,temperature:None,prompt_cache_key:None,max_tokens:None};
+                let request=LlmRequest{ tools: vec![],replay:replay.clone(),context_items:logical.clone(),model:"model".into(),system:None,messages:vec![],reasoning_effort:None,temperature:None,prompt_cache_key:None,max_tokens:None};
                 assert_eq!(client.complete(request).await.is_ok(),send);
                 assert_eq!(provider.counts.load(Ordering::Relaxed),1);
                 assert_eq!(provider.calls.load(Ordering::Relaxed),usize::from(send));
@@ -616,7 +617,7 @@ mod tests {
         let path = dir.path().join("context.db");
         let task = TaskId::new();
         let agent = AgentId::new();
-        let mut request = LlmRequest {
+        let mut request = LlmRequest { tools: vec![],
             replay: None, context_items: vec![], prompt_cache_key: Some("stable".into()),
             reasoning_effort: None, model: "test".into(), system: Some("original system".into()),
             messages: vec![Message { role: Role::User, content: "original goal".into(), images: vec![] }],

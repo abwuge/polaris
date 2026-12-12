@@ -386,7 +386,7 @@ mod tests {
             let input: serde_json::Value =
                 serde_json::from_str(&request.messages[0].content).unwrap();
             assert_eq!(input["check_results"][0]["exit_code"], 0);
-            Ok(LlmResponse { replay: None,
+            Ok(LlmResponse { tool_calls: vec![], replay: None,
                 text: r#"{"passed":true,"criteria":["Existing tests pass"],"reason":"Verified"}"#
                     .into(),
                 usage: TokenUsage::default(),
@@ -403,7 +403,7 @@ mod tests {
         impl LlmClient for Revisions {
             async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
                 self.0.lock().unwrap().push(request);
-                Ok(LlmResponse { replay: None,
+                Ok(LlmResponse { tool_calls: vec![], replay: None,
                     text: r#"{"passed":false,"reason":"Verify the latest delta"}"#.into(),
                     usage: TokenUsage::default(),
                 })
@@ -469,7 +469,7 @@ mod tests {
                 if bytes > 11_000 {
                     return Err(LlmError::ContextLength);
                 }
-                Ok(LlmResponse {
+                Ok(LlmResponse { tool_calls: vec![],
                     replay: None,
                     text: r#"{"passed":true,"reason":"Reviewed"}"#.into(),
                     usage: TokenUsage::default(),

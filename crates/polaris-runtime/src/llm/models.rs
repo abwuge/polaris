@@ -20,6 +20,7 @@ struct ReasoningClient {
 
 #[async_trait::async_trait]
 impl LlmClient for ReasoningClient {
+    fn supports_native_tools(&self) -> bool { self.inner.supports_native_tools() }
     fn supports_image_generation(&self) -> bool { self.inner.supports_image_generation() }
     async fn generate_image(&self, request: super::ImageGenerationRequest) -> Result<super::GeneratedImage, LlmError> {
         self.inner.generate_image(request).await

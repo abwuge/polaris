@@ -17,7 +17,7 @@ async fn provider_rejection_pages_one_long_source_without_losing_the_middle_on_r
             }
             let offset = payload["first_source_offset_chars"].as_u64().unwrap() as usize;
             self.0.lock().unwrap().push((offset, page.into()));
-            Ok(LlmResponse {
+            Ok(LlmResponse { tool_calls: vec![],
                 replay: None,
                 text: r#"{"changes":[]}"#.into(),
                 usage: TokenUsage::default(),

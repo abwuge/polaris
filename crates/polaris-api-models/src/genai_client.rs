@@ -124,6 +124,7 @@ pub(crate) fn adapter_for(p: &str) -> Result<AdapterKind, LlmError> {
 
 #[async_trait]
 impl LlmClient for GenaiClient {
+    fn supports_native_tools(&self) -> bool { self.protocol == "openai" }
     fn supports_image_generation(&self) -> bool { self.protocol == "openai" }
 
     async fn generate_image(&self, request: polaris_plugin_sdk::llm::ImageGenerationRequest)
@@ -290,7 +291,7 @@ impl LlmClient for GenaiClient {
             return Err(LlmError::Parse("模型未返回文本，请重试".into()));
         }
 
-        Ok(LlmResponse { replay: None, text, usage })
+        Ok(LlmResponse { tool_calls: vec![], replay: None, text, usage })
     }
 }
 

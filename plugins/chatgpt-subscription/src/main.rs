@@ -63,7 +63,7 @@ async fn main() -> Result<()> {
                 "model_binding" => {
                     let profile: ProviderProfile = serde_json::from_value(data)?;
                     let client = provider.client(&profile).await?;
-                    json!(ModelBinding { single_dispatch: true, identity: client.execution_identity(), sessions: client.execution_session().is_some(), remote_compaction: client.uses_remote_compaction(&ModelId::new(profile.default_model.clone())), image_generation: client.supports_image_generation() })
+                    json!(ModelBinding { native_tools: client.supports_native_tools(), single_dispatch: true, identity: client.execution_identity(), sessions: client.execution_session().is_some(), remote_compaction: client.uses_remote_compaction(&ModelId::new(profile.default_model.clone())), image_generation: client.supports_image_generation() })
                 }
                 "open_session" => {
                     let (id, profile, identity): (Uuid, ProviderProfile, Option<u64>) = serde_json::from_value(data)?;
