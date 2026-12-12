@@ -238,3 +238,147 @@ async fn only_a_prior_public_delivery_by_the_reviewed_role_closes_its_evidence()
     assert_eq!(boundary.id,delivery.id);
     assert_eq!(store.recent_tool_output(task,subject,boundary.seq).await.unwrap(),vec!["current work"]);
 }
+
+#[tokio::test]
+async fn review_agent_keeps_guidance_and_memory_out_of_original_receipts() {
+    use crate::chat::UserMessage;
+    use crate::llm::agent_evidence::fixture::{finish, open, Script};
+    use crate::llm::pipeline::TurnPipeline;
+    use crate::qa::{AcceptanceEvidence, QualityGate, ReviewContext};
+    use polaris_plugin_sdk::agent::{AgentEvent::Text, AgentInput};
+
+    let (dir, service, earlier) = setup().await;
+    let project = dir.path().to_str().unwrap();
+    let store = &service.store;
+    let task = store
+        .queue_task("popover".into(), project, true)
+        .await
+        .unwrap();
+    let root = store.agents(task).await.unwrap().remove(0);
+    let quality = AgentId::new();
+    store
+        .put_agent(&AgentNode {
+            id: quality,
+            role: AgentRole::QualityGate,
+            parent_id: Some(root.id),
+            ..root.clone()
+        })
+        .await
+        .unwrap();
+    for (recipient, text) in [(quality, "reviewer-note"), (root.id, "assistant-only")] {
+        store
+            .submit_user_message(UserMessage {
+                task,
+                id: Uuid::new_v4(),
+                content: text.into(),
+                recipients: vec![recipient],
+                private: true,
+                broadcast: false,
+                confirmation: None,
+                images: vec![],
+                quote: None,
+            })
+            .await
+            .unwrap();
+    }
+    for (title, text) in [
+        (
+            "popover layout viewport",
+            "Measure the anchor before applying final geometry.",
+        ),
+        ("nginx production server", "Separate deployment note."),
+    ] {
+        let source = store
+            .memory_evidence(earlier, "user_statement", title)
+            .await
+            .unwrap();
+        let mut rule = record(project, source.id);
+        rule.title = title.into();
+        rule.content = text.into();
+        rule.purpose = Some(MemoryPurpose::UserPreference);
+        rule.paths.clear();
+        store
+            .memory_commit(rule, 0, "user", "fixture")
+            .await
+            .unwrap();
+    }
+
+    let outputs = ["nginx production server".to_owned()];
+    let id = format!("output:{}", crate::util::hash(&outputs[0]));
+    let script = Script::new(
+        ["first", "second"]
+            .into_iter()
+            .map(|name| {
+                vec![
+                    open(name, &[&id]),
+                    Text(r#"{"passed":true,"reason":"Verified the current receipt"}"#.into()),
+                    finish(),
+                ]
+            })
+            .collect(),
+    );
+    let client = TurnPipeline::role(
+        script.clone(),
+        store.clone(),
+        task,
+        AgentRole::QualityGate,
+        quality,
+        Some(service.clone()),
+        None,
+        None,
+    );
+    let model = ModelId::new("quality-reviewer");
+    let gate = QualityGate::new(client, model.clone(), store.clone(), quality);
+    let dod = Verification {
+        criteria: vec!["viewport".into()],
+        checks: vec![],
+    };
+    for (proposal, enabled) in [("prior", true), ("revision", false)] {
+        store.set_memory_task_enabled(task, enabled).await.unwrap();
+        gate.evaluate_at(
+            task,
+            AcceptanceEvidence {
+                subject: Some(root.id),
+                goal: "popover layout",
+                dod: &dod,
+                proposal,
+                workspace_changes: None,
+                tool_output: &outputs,
+                events: &[],
+            },
+            &[],
+            Some(ReviewContext {
+                model: &model,
+                workspace: dir.path(),
+                task_tokens_left: None,
+                information_need: "popover layout",
+                accepted: None,
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let assignments = script.assignments.lock().unwrap();
+    assert_eq!(assignments.len(), 2);
+    assert!(assignments[0].goal.contains("Measure the anchor"));
+    assert!(!assignments[1].goal.contains("Measure the anchor"));
+    for request in &*assignments {
+        assert!(request.goal.contains("reviewer-note"));
+        assert!(!request.goal.contains("assistant-only"));
+        assert!(!request.goal.contains("Separate deployment note."));
+    }
+    let expected = json!({"opened_evidence": [{"evidence_id": id, "excerpt": outputs[0]}]});
+    let replies = script.replies.lock().unwrap();
+    assert_eq!(replies.len(), 2);
+    for reply in &*replies {
+        let AgentInput::ToolResult {
+            content,
+            is_error: false,
+            ..
+        } = reply
+        else {
+            panic!("expected a scoped original");
+        };
+        assert_eq!(serde_json::from_str::<Value>(content).unwrap(), expected);
+    }
+}
