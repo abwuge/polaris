@@ -155,3 +155,29 @@ test('a task pin only shows reflection while task memory is enabled', async ({ p
   send({ ...snapshot, models, use_memory: true });
   await expect(roles.locator('dt')).toHaveText(['助理', '记忆反思']);
 });
+
+test('task assignments stay readable above a long activity feed', async ({ page }) => {
+  const { send } = await openTask(page);
+  send({
+    ...snapshot,
+    models: ['assistant', 'tech_director', 'executor', 'quality_gate', 'reflection'].map((role) => ({
+      role, connection_id: 'layout-provider', model: 'gemini-4-neon', reasoning_effort: 'xhigh',
+    })),
+    recent_events: Array.from({ length: 30 }, (_, seq) => ({
+      seq, task_id: task, agent_id: assistant.id, timestamp: '2026-12-13T04:42:00Z',
+      executor_intent: null,
+      kind: { type: 'self_report' as const, step: seq, current_action: '检查界面',
+        completed: [], blocked: null, self_assessment: null },
+    })),
+  });
+  await page.getByRole('button', { name: '运行详情' }).click();
+  await expect(page.locator('.event-row')).toHaveCount(30);
+  const header = page.getByText('任务模型分配');
+  await expect(header).toBeInViewport({ ratio: 0.95, timeout: 2000 });
+  await header.click();
+  const roles = page.locator('details').filter({ has: header });
+  await expect(roles.locator('dd')).toHaveCount(5);
+  const last = roles.locator('dd').last();
+  await last.scrollIntoViewIfNeeded();
+  await expect(last).toBeInViewport({ ratio: 0.95 });
+});

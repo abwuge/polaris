@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ChevronDown } from "@lucide/svelte";
   import { memberLabel } from "../lib/chat";
   import { effortLabel, roleLabel } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
@@ -27,7 +28,7 @@
 
 {#if plans.length || overrides.length}
   <details class="disclosure">
-    <summary>任务模型分配</summary>
+    <summary>任务模型分配 <ChevronDown size={14} /></summary>
     <dl class="disclosure-body">
       {#each plans as plan (plan.role)}
         <dt>
@@ -44,6 +45,8 @@
 {/if}
 
 <style>
+  details { flex-shrink: 0; }
+  details[open] summary :global(svg) { transform: rotate(180deg); }
   dl {
     margin: 0;
     gap: 6px !important;
