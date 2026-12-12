@@ -134,10 +134,13 @@ impl Models {
         catalog.options.clone().map_err(anyhow::Error::msg)
     }
 
-    pub(crate) async fn discover(&self) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {
+    async fn discover(&self, max_tokens: Option<u64>) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {
         let profiles = self.store.list_providers().await?;
         let discovered = futures_util::future::join_all(profiles.into_iter().map(|profile| async {
             let plugin = self.provider(&profile.protocol).ok()?;
+            if max_tokens.is_some() && plugin.agent_only() {
+                return None;
+            }
             if !tokio::time::timeout(DISCOVERY_TIMEOUT, plugin.ready(&profile)).await.ok()?.ok()? {
                 return None;
             }
@@ -179,8 +182,8 @@ impl Models {
         options.iter().find(|option| option.id == model)?.limits
     }
 
-    pub(crate) async fn delegation_models(&self) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {
-        let mut models = self.discover().await?;
+    pub(crate) async fn delegation_models(&self, max_tokens: Option<u64>) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {
+        let mut models = self.discover(max_tokens).await?;
         models.retain(|(_, options)| !options.is_empty());
         Ok(models)
     }
@@ -198,6 +201,11 @@ impl Models {
             .await.ok().and_then(Result::ok);
         let option = options.as_ref().and_then(|items| items.iter().find(|item| item.id == *id));
         let effort = resolve_effort(option, role.reasoning_effort.as_ref(), inherited);
+        if role.reasoning_effort.as_ref().is_some_and(|requested| requested != &effort)
+            && self.provider(&provider.protocol)?.agent_only()
+        {
+            anyhow::bail!("{} 已不提供指定的思考强度，请重新选择", id);
+        }
         Ok(ModelId { id: id.clone(), effort })
     }
 

@@ -189,7 +189,7 @@ impl Models {
         let mut seen = HashSet::from([(primary.id.clone(), primary.default_model.clone())]);
         let mut candidates = vec![(primary.clone(), primary.default_model.clone())];
         let mut levels = BTreeMap::new();
-        for (profile, models) in self.discover().await? {
+        for (profile, models) in self.discover(settings.task_budget.max_tokens).await? {
             for model in &models {
                 if let Some(options) = &model.reasoning_efforts {
                     levels.insert((profile.id.clone(), model.id.clone()), options.clone());
@@ -534,6 +534,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capped_tasks_do_not_offer_agent_connections_to_planners_or_delegates() {
+        struct Subscription;
+        #[async_trait::async_trait]
+        impl ModelProvider for Subscription {
+            fn protocols(&self) -> Vec<&str> { vec!["subscription"] }
+            fn agent_only(&self) -> bool { true }
+            async fn client(&self, _: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {
+                panic!("discovery must not instantiate an agent")
+            }
+            async fn models(&self, _: &ProviderProfile) -> Result<Vec<ModelOption>> {
+                Ok(vec![serde_json::from_value(serde_json::json!({
+                    "id":"selected", "name":"Agent", "reasoning_efforts":["normal","deep"]
+                }))?])
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        let profile = ProviderProfile {
+            id: "subscription".into(), name: "Agent".into(), protocol: "subscription".into(),
+            model_catalog_url: None, endpoint: String::new(), default_model: "selected".into(),
+        };
+        store.put_provider(&profile).await.unwrap();
+        let api = ProviderProfile { id:"api".into(), protocol:"test".into(), ..profile.clone() };
+        store.put_provider(&api).await.unwrap();
+        let models = Models::new(store, vec![Arc::new(MockProvider), Arc::new(Subscription)]);
+        let limited = models.delegation_models(Some(1000)).await.unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].0.id, "api");
+        assert_eq!(models.delegation_models(None).await.unwrap().len(), 2);
+        let inherited = polaris_core::ReasoningEffort::new("normal").unwrap();
+        let mut selected = binding(&profile, "selected");
+        selected.reasoning_effort = Some(polaris_core::ReasoningEffort::new("deep").unwrap());
+        assert_eq!(models.assigned_model(&selected, &inherited).await.unwrap().effort.as_str(), "deep");
+        selected.reasoning_effort = Some(polaris_core::ReasoningEffort::new("retired").unwrap());
+        assert!(models.assigned_model(&selected, &inherited).await.unwrap_err().to_string().contains("思考强度"));
+    }
+
+    #[tokio::test]
     async fn model_inventory_is_shared_and_invalidated_on_configuration_change() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct CountingProvider(AtomicUsize);
@@ -558,7 +596,7 @@ mod tests {
         let provider = Arc::new(CountingProvider(AtomicUsize::new(0)));
         let models = Models::new(store.clone(), vec![provider.clone()]);
         let (a, b, capacity) = tokio::join!(
-            models.discover(),
+            models.discover(None),
             models.model_options(&profile),
             models.limits_for_profile("p", "main")
         );
@@ -568,9 +606,9 @@ mod tests {
         assert_eq!(provider.0.load(Ordering::SeqCst), 1);
         profile.default_model = "next".into();
         store.put_provider(&profile).await.unwrap();
-        assert_eq!(models.discover().await.unwrap()[0].1[0].id, "next");
+        assert_eq!(models.discover(None).await.unwrap()[0].1[0].id, "next");
         models.invalidate_inventory();
-        models.discover().await.unwrap();
+        models.discover(None).await.unwrap();
         assert_eq!(provider.0.load(Ordering::SeqCst), 3);
 
         let other = ProviderProfile { id: "other".into(), ..profile.clone() };

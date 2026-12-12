@@ -29,6 +29,9 @@ pub struct ConnectedAccount {
 pub trait ModelProvider: Send + Sync {
     fn protocols(&self) -> Vec<&str>;
     fn available(&self) -> bool { true }
+    /// Lets the host filter connections before catalog discovery or login.
+    /// An external agent controls how many model calls its assignment needs.
+    fn agent_only(&self) -> bool { false }
     async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>>;
     async fn ready(&self, _profile: &ProviderProfile) -> Result<bool> {
         Ok(true)

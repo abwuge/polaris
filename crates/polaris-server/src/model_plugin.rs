@@ -25,6 +25,7 @@ pub struct AccountPlugin {
 impl ModelProvider for AccountPlugin {
     fn cost_description(&self, _profile: &ProviderProfile) -> String { self.cost_description.clone() }
     fn available(&self) -> bool { self.worker.is_alive() }
+    fn agent_only(&self) -> bool { self.agent }
     fn protocols(&self) -> Vec<&str> {
         vec![&self.protocols[0]]
     }

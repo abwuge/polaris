@@ -614,7 +614,9 @@ impl RunContext {
             let default_plan = ModelPlan::new(&selection.settings, &selection.primary);
             let default = default_plan.role(role);
             let saved = self.runner.store.task_model_plan(self.task).await?;
-            let wanted = if let Some(saved) = saved.as_ref().map(|plan| plan.role(role)).filter(|r| !r.profile_id.is_empty() && r.reasoning_effort.is_some()) {
+            let resolved = saved.as_ref().map(|plan| plan.role(role))
+                .filter(|r| !r.profile_id.is_empty() && r.reasoning_effort.is_some());
+            let wanted = if let Some(saved) = resolved {
                 saved
             } else if manual == &RoleSettings::default() {
                 let plan = self.automatic_plan.get_or_try_init(|| async {
@@ -641,14 +643,17 @@ impl RunContext {
                 default
             };
             let (mut assignment, binding) = self.wait(None, async {
-                if wanted != default {
-                    if let Ok(binding) = selection.models.binding_with_effort(wanted, &selection.assistant.model.effort).await {
-                        return Ok((wanted.clone(), binding));
+                // Only a new automatic suggestion is replaceable. A resumed
+                // role must not send its history to a different connection.
+                match selection.models.binding_with_effort(wanted, &selection.assistant.model.effort).await {
+                    Ok(binding) => Ok((wanted.clone(), binding)),
+                    Err(_) if resolved.is_none() && wanted != default => {
+                        let binding = selection.models.binding_with_effort(default, &selection.assistant.model.effort).await
+                            .map_err(|e| RoleError::new(e.to_string()))?;
+                        Ok((default.clone(), binding))
                     }
+                    Err(e) => Err(RoleError::new(e.to_string()).into()),
                 }
-                let binding = selection.models.binding_with_effort(default, &selection.assistant.model.effort).await
-                    .map_err(|e| RoleError::new(e.to_string()))?;
-                Ok((default.clone(), binding))
             }).await?;
             assignment.model_override = binding.model.id.clone();
             assignment.reasoning_effort = Some(binding.model.effort.clone());
@@ -676,7 +681,7 @@ impl RunContext {
                         }
                         Some(selection) => selection
                             .models
-                            .delegation_models()
+                            .delegation_models(self.runner.config.budget.max_tokens)
                             .await
                             .map_err(|e| RoleError::new(e.to_string()).into()),
                         None => Ok(Vec::new()),
