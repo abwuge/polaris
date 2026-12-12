@@ -1,0 +1,83 @@
+use super::*;
+use crate::model_plugin::AccountPlugin;
+use polaris_core::{ProviderProfile, ReasoningEffort};
+use polaris_plugin_sdk::plugin_io::Worker;
+use polaris_runtime::{llm::models::Models, memory::MemoryService};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use uuid::Uuid;
+
+async fn setup(dir: &Path) -> AppState {
+    let store = Arc::new(Store::open(dir.join("test.db")).await.unwrap());
+    let worker = dir.join("worker");
+    fs::write(
+        &worker,
+        include_bytes!("../../tests/fixtures/agent-worker.py"),
+    )
+    .unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let plugin = Arc::new(AccountPlugin {
+        worker: Worker::start(&worker, dir, dir).unwrap(),
+        agent: true,
+        protocols: ["local".into()],
+        cost_description: String::new(),
+    });
+    let models = Arc::new(Models::new(store.clone(), vec![plugin]));
+    store
+        .put_provider(&ProviderProfile {
+            id: "local".into(),
+            name: "Local".into(),
+            protocol: "local".into(),
+            model_catalog_url: None,
+            endpoint: String::new(),
+            default_model: "selected".into(),
+        })
+        .await
+        .unwrap();
+    AppState {
+        models: models.clone(),
+        memory: MemoryService::new(store.clone(), dir.into()).with_models(models),
+        store,
+        plugins: None,
+        login: Default::default(),
+        pool: Default::default(),
+        global_tx: tokio::sync::broadcast::channel(16).0,
+        token: "token".into(),
+        server_id: Uuid::new_v4(),
+        server_version: "test".into(),
+    }
+}
+
+async fn submit(state: &AppState, dir: &Path, effort: &str) -> anyhow::Result<TaskId> {
+    start_task(
+        state,
+        (TaskId::new(), "task"),
+        "review sample".into(),
+        dir.into(),
+        false,
+        InitialImages::Pasted(&[]),
+        Some(TaskReasoning {
+            provider_id: "local".into(),
+            model: "selected".into(),
+            effort: ReasoningEffort::new(effort).unwrap(),
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn reject_unavailable_effort_and_finite_allowance_before_agent_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = setup(dir.path()).await;
+    let error = submit(&state, dir.path(), "missing").await.unwrap_err();
+    assert!(error.to_string().contains("思考强度"));
+    let mut settings = state.store.load_app_settings().await.unwrap();
+    settings.task_budget.max_tokens = Some(1234);
+    state.store.save_app_settings(&settings).await.unwrap();
+    let error = submit(&state, dir.path(), "extra").await.unwrap_err();
+    assert!(error.to_string().contains("token"));
+    assert!(state.store.list_tasks().await.unwrap().is_empty());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "models\n"
+    );
+}

@@ -23,6 +23,8 @@ use crate::maintenance::Phase;
 use crate::plugins::PackageUpload;
 
 mod task_stream;
+#[cfg(all(test, unix))]
+mod agent_tests;
 use task_stream::{build_snapshot, stream_task_updates, task_models};
 
 // Allow one encoded frame per direction. Queue only a small number of unencoded
@@ -1126,6 +1128,14 @@ async fn task_runner(
         Some(plan) => models.binding_with_effort(&initial.assistant, &plan.reasoning_effort).await?,
         None => models.role(&initial.assistant, &primary).await?,
     };
+    if assistant.client.agent().is_some() {
+        anyhow::ensure!(settings.task_budget.max_tokens.is_none(),
+            "代理连接无法保证 token 上限。请清空任务 token 上限或选择支持该限制的连接。");
+        if let Some(plan) = selected {
+            anyhow::ensure!(assistant.model.effort == plan.reasoning_effort,
+                "所选代理模型已不提供该思考强度，请重新选择");
+        }
+    }
     initial.reasoning_effort = assistant.model.effort.clone();
     if !use_memory || !settings.memory.enabled {
         initial.reflection = Default::default();
