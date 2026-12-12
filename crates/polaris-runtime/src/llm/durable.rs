@@ -121,6 +121,8 @@ struct Timeline {
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call: Option<super::FunctionCall>,
     text: String,
     usage: TokenUsage,
 }
@@ -180,6 +182,18 @@ impl Timeline {
     /// Only the first instruction or an actual instruction update enters the
     /// append stream. A normal call supplies no historical items.
     fn normalize(&self, mut addition: LlmRequest, instruction_hash: &Option<String>) -> LlmRequest {
+        for item in &mut addition.context_items {
+            if item["type"] != "function_call_output" { continue; }
+            // A revocation or a crash between dispatch and stream completion
+            // can remove the call. Never send an orphaned call ID upstream.
+            let paired = self.replay.as_ref().is_some_and(|history| {
+                history.input[history.sent_len..].iter().any(|call|
+                    call["type"] == "function_call" && call["call_id"] == item["call_id"])
+            });
+            if !paired {
+                *item = json!({"role":"user","content":format!("Prior tool observation: {}",item["output"].as_str().unwrap_or_default())});
+            }
+        }
         if self.has_history() {
             if &self.instruction_hash == instruction_hash {
                 addition.system=None;
@@ -228,7 +242,7 @@ pub(crate) async fn receipt(store:&Store,task:TaskId,agent:AgentId,key:&str,id:U
     let receipt: Option<Receipt> = store
         .context_state_json_path(task, agent, &stream, "$.receipt")
         .await.map_err(storage)?;
-    Ok(receipt.filter(|r| r.id == id).map(|r| LlmResponse { tool_calls: vec![],
+    Ok(receipt.filter(|r| r.id == id).map(|r| LlmResponse { tool_calls: r.call.into_iter().collect(),
         text: r.text, usage: r.usage, replay: None,
     }))
 }
@@ -237,7 +251,8 @@ pub(crate) async fn receipt(store:&Store,task:TaskId,agent:AgentId,key:&str,id:U
 /// to the following message and must never enter a textual summary request.
 fn native_summary_source(input: &[Value], keep: usize) -> Result<(usize, String), LlmError> {
     let through = input.iter().enumerate().rev()
-        .filter(|(_, item)| matches!(item["role"].as_str(), Some("user" | "assistant")))
+        .filter(|(_, item)| matches!(item["role"].as_str(), Some("user" | "assistant"))
+            || item["type"] == "function_call_output")
         .nth(keep)
         .map(|(index, _)| index + 1)
         .ok_or(LlmError::ContextLength)?;
@@ -247,6 +262,7 @@ fn native_summary_source(input: &[Value], keep: usize) -> Result<(usize, String)
             Some("developer" | "system") => continue,
             Some("user" | "assistant") => messages.push(item),
             None if item["type"] == "reasoning" => continue,
+            None if matches!(item["type"].as_str(), Some("function_call" | "function_call_output")) => messages.push(item),
             _ => return Err(LlmError::ContextLength),
         }
     }
@@ -281,6 +297,13 @@ impl DurableTransport {
         if self.allowance.is_some() || remaining.is_some() {
             return Err(LlmError::Provider("有限任务额度无法事前限制压缩输出 token；原始窗口未改变。".into()));
         }
+        // The reply to this call is in the next input batch. Keep the entire
+        // last response (including encrypted reasoning) outside compaction
+        // until both halves of the exchange have been committed.
+        let pending = state.replay.as_mut().and_then(|history| {
+            history.input[history.sent_len..].iter().any(|item| item["type"] == "function_call")
+                .then(|| history.input.split_off(history.sent_len))
+        });
         let mut usage = TokenUsage::default();
         if let Some(previous) = state.replay.as_ref().filter(|_| self.inner.uses_remote_compaction(model)) {
             let request = LlmRequest { tools: vec![],
@@ -322,6 +345,9 @@ impl DurableTransport {
                 state.messages.splice(..through, [Message { role: Role::User, images: vec![], content }]);
             }
         }
+        if let (Some(history), Some(pending)) = (&mut state.replay, pending) {
+            history.input.extend(pending);
+        }
         state.measured = None;
         let event = json!({"output":state.replay.as_ref().map(|r| &r.input),"usage":usage});
         self.commit_window(stream, ("compaction", &event), state, &BTreeMap::new(), None).await?;
@@ -342,8 +368,10 @@ impl DurableTransport {
                 return Err(LlmError::Provider("当前模型连接无法逐次核算有限任务额度；请求未发送".into()));
             }
             let full = request.response_input();
-            let physical = wire_bytes(&full).saturating_add(request.replay.as_ref().map_or(0, |r|wire_bytes(&r.input)));
-            let measured = state.measured.as_ref().filter(|u| u.input > 0 && u.model == request.model.0 && u.binding == self.inner.execution_identity());
+            let schema_bytes = if request.tools.is_empty() { 0 } else { wire_bytes(&request.tools) };
+            let physical = wire_bytes(&full).saturating_add(schema_bytes).saturating_add(request.replay.as_ref().map_or(0, |r|wire_bytes(&r.input)));
+            let same_tools = state.replay.as_ref().is_none_or(|r| r.parameters["tools"].as_array().map(Vec::as_slice).unwrap_or_default() == request.tools);
+            let measured = state.measured.as_ref().filter(|u| same_tools && u.input > 0 && u.model == request.model.0 && u.binding == self.inner.execution_identity());
             let mut input = measured.map_or(physical, |u| {
                 (u64::from(u.input) + u64::from(u.output)).saturating_add(wire_bytes(&added)).min(physical)
             });
@@ -388,7 +416,7 @@ impl DurableTransport {
         let mut state = self.window(&stream, revoked.is_some()).await?;
         if let Some(receipt) = state.receipt.as_ref().filter(|r| r.id == turn.id) {
             *turn.reused.lock().unwrap() = true;
-            let response = LlmResponse { tool_calls: vec![], text: receipt.text.clone(), usage: receipt.usage, replay: None };
+            let response = LlmResponse { tool_calls: receipt.call.clone().into_iter().collect(), text: receipt.text.clone(), usage: receipt.usage, replay: None };
             *self.cache.lock().unwrap() = Some(state);
             return Ok((response, true));
         }
@@ -472,7 +500,7 @@ impl DurableTransport {
         });
         // Replay belongs to the transport. Callers consume only text and usage.
         state.replay = response.replay.take();
-        state.receipt = Some(Receipt{id:turn.id,text:response.text.clone(),usage:response.usage});
+        state.receipt = Some(Receipt{id:turn.id,call:response.tool_calls.first().cloned(),text:response.text.clone(),usage:response.usage});
         let mut updates = turn.updates.lock().unwrap().clone();
         for (k, v) in extra_updates {
             updates.insert(k.clone(), v.clone());
@@ -533,6 +561,23 @@ mod tests {
                 }),
             })
         }
+    }
+
+    #[test]
+    fn native_summary_keeps_call_output_together_and_ignores_private_reasoning() {
+        let input=vec![
+            json!({"role":"user","content":"goal"}),
+            json!({"type":"reasoning","encrypted_content":"opaque"}),
+            json!({"type":"function_call","call_id":"a","name":"read","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":"a","output":"first result"}),
+            json!({"type":"function_call","call_id":"b","name":"read","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":"b","output":"second result"}),
+        ];
+        let (end, summary) = native_summary_source(&input, 1).unwrap();
+        assert_eq!(end,4);
+        assert!(summary.contains("first result"));
+        assert!(!summary.contains("opaque"));
+        assert!(!summary.contains("second result"));
     }
 
     #[tokio::test]

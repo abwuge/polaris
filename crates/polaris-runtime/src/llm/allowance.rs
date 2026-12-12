@@ -218,7 +218,8 @@ impl Reservation {
             self.attempt = None;
             self.settle(usage.total());
         } else if self.attempt.is_none()
-            && matches!(result, Err(LlmError::Incomplete { usage: None }))
+            && matches!(result, Err(LlmError::Incomplete { usage: None } | LlmError::Repetition)
+                | Ok(super::LlmResponse { usage: super::TokenUsage { input_tokens: 0, .. }, .. }))
         {
             self.owner.state.lock().unwrap().billed += self.tokens;
         }

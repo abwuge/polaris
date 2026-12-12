@@ -32,8 +32,13 @@ pub(crate) struct ObservedContext {
 }
 impl ObservedContext {
     pub fn base_bytes(request: &LlmRequest) -> u32 {
-        serde_json::to_vec(&request.response_input()).map_or(u32::MAX, |b| u32::try_from(b.len()).unwrap_or(u32::MAX))
+        let input = serde_json::to_vec(&request.response_input()).map_or(u32::MAX, |b| u32::try_from(b.len()).unwrap_or(u32::MAX));
+        input.saturating_add(tool_bytes(request))
     }
+}
+fn tool_bytes(request: &LlmRequest) -> u32 {
+    if request.tools.is_empty() { return 0; }
+    serde_json::to_vec(&request.tools).map_or(u32::MAX, |b| u32::try_from(b.len()).unwrap_or(u32::MAX))
 }
 impl Room {
     pub fn for_request(request: &LlmRequest, limits: Option<ModelLimits>, ceiling: Option<u32>, observed: Option<&ObservedContext>) -> Self {
@@ -47,7 +52,7 @@ impl Room {
         let replay = request.replay.as_ref().map(|r| serde_json::to_vec(&r.input).map_or(0, |b|b.len())).unwrap_or_default();
         // The request is a suffix, not a full-history estimate.
         let input=compatible.map(|o|o.input_tokens.saturating_add(o.output_tokens).saturating_add(input))
-            .unwrap_or_else(||input.saturating_add(u32::try_from(replay).unwrap_or(u32::MAX)));
+            .unwrap_or_else(||input.saturating_add(tool_bytes(request)).saturating_add(u32::try_from(replay).unwrap_or(u32::MAX)));
         // A published output maximum is a ceiling, not the expected reply
         // size. Honor an explicit response contract or the last comparable
         // completion. With neither, reserve an answer the size of this input.
