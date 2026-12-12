@@ -90,13 +90,13 @@ async fn search_forks_by_current_need_and_revision_without_persisting_corpus_sco
     r.content = "amber".into();
     let old = service.store.memory_commit(r, 0, "user", "fixture").await.unwrap().after;
     let settings = EmbeddingSettings::default();
-    let (fork, _, _, _) = service.search_queries(&settings, &[&old], &["amber".into(), "indigo".into()]).await.unwrap();
+    let (fork, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&old), &["amber".into(), "indigo".into()]).await.unwrap();
     assert_eq!(fork[0][&old.id].lexical, 1.0);
     assert_eq!(fork[1][&old.id].lexical, 0.0);
     let mut edit = old.clone();
     edit.content = "indigo".into();
     let revised = service.store.memory_commit(edit, old.version, "user", "revision").await.unwrap().after;
-    let (changed, _, _, _) = service.search_queries(&settings, &[&revised], &["indigo".into()]).await.unwrap();
+    let (changed, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&revised), &["indigo".into()]).await.unwrap();
     assert_eq!(changed[0][&old.id].lexical, 1.0);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM sqlite_schema WHERE name='memory_searches'")
         .fetch_one(&service.store.pool).await.unwrap(),0);
@@ -424,6 +424,14 @@ async fn transient_embedding_failure_retries_on_unchanged_input_and_foreign_chan
         .execute(&service.store.pool)
         .await
         .unwrap();
+    for room in [Room { bytes: 0, chars: 700 }, Room { bytes: 700, chars: 0 }] {
+        let (usage, _, _, _) = service.compose_queries(
+            task, AgentRole::Executor, vec![("query", "rust memory recall")],
+            RecallInput { room, ..Default::default() },
+        ).await.unwrap();
+        assert!(usage.packet.items.is_empty());
+        assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    }
     let client = service.client(
         Arc::new(Capture(Mutex::default())),
         task,
@@ -470,7 +478,7 @@ async fn transient_embedding_failure_retries_on_unchanged_input_and_foreign_chan
         .fetch_one(&service.store.pool)
         .await
         .unwrap();
-    assert_eq!(receipts, 2);
+    assert_eq!(receipts, 4);
 }
 
 #[tokio::test]
@@ -848,4 +856,70 @@ async fn different_provenance_alone_cannot_fill_a_satisfied_need() {
     let output = calls[0].messages.last().unwrap().content.split_once('\n').unwrap().1;
     let payload: Value = serde_json::from_str(output).unwrap();
     assert_eq!(payload["items"].as_array().unwrap().len(),1);
+}
+
+#[tokio::test]
+async fn exact_reads_only_open_relevant_rows_and_still_check_supersession() {
+    let (workspace, service, task) = setup().await;
+    let store = &service.store;
+    let project = workspace.path().to_str().unwrap();
+    let evidence = store.memory_evidence(task, "user_statement", "fixture").await.unwrap();
+    let original = store.memory_commit(record(project, evidence.id.clone()), 0, "user", "fixture").await.unwrap().after;
+    let lookup = crate::executor::MemoryLookup::Read {
+        memory_id: original.id.clone(),
+        version: original.version,
+        offset: 0,
+    };
+    let read = || service.compose_queries(
+        task, AgentRole::Executor, Vec::new(),
+        RecallInput { lookup: Some(&lookup), ..Default::default() },
+    );
+
+    // A same-scope malformed but unrelated record must never be decoded.
+    sqlx::query("INSERT INTO memory_records VALUES ('other', ?, 1, 'active', '{}')")
+        .bind(&original.scope).execute(&store.pool).await.unwrap();
+    assert_eq!(read().await.unwrap().0.packet.items[0].memory_id, original.id);
+    let mut replacement = record(project, evidence.id);
+    replacement.supersedes.push(original.id);
+    replacement.roles = vec![AgentRole::QualityGate];
+    let mut current = store.memory_commit(replacement, 0, "user", "fixture").await.unwrap().after;
+    assert_eq!(read().await.unwrap().0.packet.items.len(), 1);
+    current.roles.clear();
+    store.memory_commit(current, 1, "user", "fixture").await.unwrap();
+    let (usage, validation, _, _) = read().await.unwrap();
+    assert!(usage.packet.items.is_empty());
+    assert!(validation.unavailable_read);
+}
+
+#[tokio::test]
+async fn recall_revision_tracks_changes_to_global_and_project_evidence() {
+    let (workspace, service, task) = setup().await;
+    let project = scope(workspace.path().to_str().unwrap());
+    let enricher = MemoryEnricher::new(service.clone(), task, AgentRole::Executor, AgentId::new());
+    let settings = service.store.load_app_settings().await.unwrap().memory;
+    let stamp = || enricher.recall_revision("model", &settings, &project, Room::default(), "need");
+    let initial = stamp().await.unwrap();
+    let source = service.store.memory_evidence(task, "user_statement", "fixture").await.unwrap();
+    let stored = service.store.memory_commit(record("global", source.id), 0, "user", "fixture").await.unwrap().after;
+    let created = stamp().await.unwrap();
+    assert_ne!(created, initial);
+
+    let receipt = service.compose(task, AgentRole::Executor, "rust memory recall").await.unwrap();
+    assert_eq!(stamp().await.unwrap(), created);
+    service.store.memory_usage_feedback(&receipt.id, &stored.id, "inapplicable", "").await.unwrap();
+    let feedback = stamp().await.unwrap();
+    assert_ne!(feedback, created);
+
+    service.embeddings.set_providers(BTreeMap::from([(
+        "fixture".into(), Arc::new(FixtureEmbedding) as Arc<dyn polaris_plugin_sdk::embedding::EmbeddingProvider>,
+    )]));
+    let embedding = EmbeddingSettings { provider: Some("fixture".into()), ..Default::default() };
+    assert!(service.index_one(&embedding).await.unwrap());
+    let indexed = stamp().await.unwrap();
+    assert_ne!(indexed, feedback);
+
+    let mut moved = stored;
+    moved.scope = tempfile::tempdir().unwrap().path().to_string_lossy().into_owned();
+    service.store.memory_commit(moved, 1, "user", "move").await.unwrap();
+    assert_ne!(stamp().await.unwrap(), indexed);
 }

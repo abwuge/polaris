@@ -3,7 +3,7 @@
 use super::{lexical_score, query_words, MemoryService};
 use crate::store::Result;
 use polaris_core::{EmbeddingSettings, MemoryPurpose, MemoryRecord};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Default)]
 pub(super) struct Match {
@@ -66,7 +66,7 @@ impl MemoryService {
     /// Score eligible source records for unmet needs. Vector reads are keyed to
     /// this candidate set; a failed plugin yields lexical discovery immediately.
     pub(super) async fn search_queries(
-        &self, settings: &EmbeddingSettings, records: &[&MemoryRecord], texts: &[String],
+        &self, settings: &EmbeddingSettings, records: &[MemoryRecord], texts: &[String],
     ) -> Result<(Vec<Scores>, u32, bool, Vectors)> {
         let mut docs = Vectors::new();
         let mut billed = 0;
@@ -178,19 +178,15 @@ pub(super) fn covered(text: &str, context: &[&str]) -> bool {
 pub(super) fn calibrate(
     scores: &mut Scores,
     query: &str,
-    eligible: &HashSet<&str>,
     explicit: bool,
 ) {
     let words = query_words(query);
-    if words.is_empty() || eligible.is_empty() {
+    if words.is_empty() || scores.is_empty() {
         return;
     }
     let mut df = vec![0usize; words.len()];
     let mut cosines = Vec::new();
-    for (_, found) in scores
-        .iter()
-        .filter(|(id, _)| eligible.contains(id.as_str()))
-    {
+    for found in scores.values() {
         for &i in &found.matched {
             df[i] += 1;
         }
@@ -206,7 +202,7 @@ pub(super) fn calibrate(
             .unwrap_or_default()
     };
     let (q1, median, q3, highest) = (quantile(1), quantile(2), quantile(3), quantile(4));
-    let population = eligible.len() as f32;
+    let population = scores.len() as f32;
     let information = (population + 1.0).ln();
     let weights: Vec<_> = df.iter().map(|&frequency|
         ((population + 1.0) / (frequency as f32 + 0.5)).ln().max(0.0)).collect();

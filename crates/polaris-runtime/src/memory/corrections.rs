@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use serde::Serialize;
 
@@ -248,15 +248,20 @@ impl Store {
         Ok(())
     }
 
-    pub(in crate::memory) async fn memory_chat_correction_scopes(
+    pub(in crate::memory) async fn allowed_chat_corrections<'a>(
         &self,
         project: &str,
-    ) -> Result<HashMap<String, bool>> {
-        let project = scope(project);
+        role: AgentRole,
+        ids: impl Iterator<Item = &'a str>,
+    ) -> Result<HashSet<String>> {
+        let ids: Vec<_> = ids.filter(|id| id.starts_with(CHAT_CORRECTION_PREFIX)).collect();
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
         let rows = sqlx::query(
-            "SELECT s.memory_id,e.id,e.kind FROM memory_evidence e
-             JOIN memory_sources s ON s.source_id=e.id AND s.memory_id=? || e.id
-             JOIN memory_records r ON r.id=s.memory_id
+            "SELECT s.memory_id,e.id,e.kind FROM json_each(?) i
+             JOIN memory_sources s ON s.memory_id=i.value
+             JOIN memory_evidence e ON e.id=s.source_id AND s.memory_id=? || e.id
              WHERE e.kind IN (?,?) AND CASE WHEN json_valid(e.body) THEN
                  json_extract(e.body,'$.project')=?
                  AND json_extract(e.body,'$.id')=e.id
@@ -264,20 +269,20 @@ impl Store {
                  AND json_extract(e.body,'$.task_id')=e.task_id
              ELSE 0 END",
         )
+        .bind(serde_json::to_string(&ids)?)
         .bind(CHAT_CORRECTION_PREFIX)
         .bind(PROJECT_KIND)
         .bind(PRIVATE_KIND)
         .bind(project)
         .fetch_all(&self.pool)
         .await?;
-        let mut matching = HashMap::new();
+        let mut matching = HashSet::new();
         for row in rows {
             let id: &str = row.get("id");
-            if Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
-                matching.insert(
-                    row.get("memory_id"),
-                    row.get::<&str, _>("kind") == PRIVATE_KIND,
-                );
+            if (role == AgentRole::Assistant || row.get::<&str, _>("kind") != PRIVATE_KIND)
+                && Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+            {
+                matching.insert(row.get("memory_id"));
             }
         }
         Ok(matching)

@@ -19,6 +19,7 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_records(id TEXT PRIMARY KEY, scope TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS memory_scope ON memory_records(scope,status)",
             "CREATE INDEX IF NOT EXISTS memory_expiry ON memory_records(julianday(json_extract(body,'$.valid_until'))) WHERE status IN ('active','tentative','conflict') AND json_extract(body,'$.valid_until') IS NOT NULL",
+            "CREATE TABLE IF NOT EXISTS memory_recall_epochs(scope TEXT PRIMARY KEY, revision INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_revisions(memory_id TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(memory_id,version))",
             "CREATE TABLE IF NOT EXISTS memory_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, body TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_sources(memory_id TEXT NOT NULL,source_id TEXT NOT NULL,PRIMARY KEY(memory_id,source_id))",
@@ -61,6 +62,56 @@ impl Store {
         ] { sqlx::query(sql).execute(&self.pool).await?; }
         Ok(())
     }
+
+    /// Advance the recall stamp atomically with the change that affects ranking.
+    pub(super) async fn advance_recall(tx: &mut Transaction<'_, Sqlite>, scope: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO memory_recall_epochs VALUES(?,1)
+             ON CONFLICT(scope) DO UPDATE SET revision=revision+1",
+        )
+        .bind(scope)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn recall_records(
+        &self,
+        project: &str,
+        previous: &std::collections::HashSet<String>,
+        read_id: Option<&str>,
+    ) -> Result<Vec<MemoryRecord>> {
+        let previous = serde_json::to_string(previous)?;
+        let bodies = if let Some(id) = read_id {
+            // An exact read needs only the requested revision, prior material whose
+            // authorization must still hold, and records that could supersede either.
+            sqlx::query_scalar::<_, String>(
+                "WITH requested(id) AS (SELECT ? UNION SELECT value FROM json_each(?)),
+                 candidates(id) AS (SELECT id FROM requested UNION
+                     SELECT l.parent_id FROM requested q CROSS JOIN memory_links l
+                     ON l.child_id=q.id AND l.kind='supersedes')
+                 SELECT r.body FROM candidates c CROSS JOIN memory_records r ON r.id=c.id
+                 WHERE r.scope IN (?, 'global') AND r.status!='deleted'",
+            )
+            .bind(id)
+            .bind(previous)
+            .bind(project)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query_scalar::<_, String>(
+                "SELECT body FROM memory_records WHERE scope IN (?, 'global')
+                 AND (status IN ('active','tentative','conflict') OR
+                      (status='archived' AND id IN (SELECT value FROM json_each(?))))",
+            )
+            .bind(project)
+            .bind(previous)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        bodies.into_iter().map(|body| Ok(serde_json::from_str(&body)?)).collect()
+    }
+
     pub async fn memory_retry_job(&self, id: &str) -> Result<()> {
         if id == "dreaming" {
             let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -344,6 +395,10 @@ impl Store {
         }
         sqlx::query("INSERT INTO memory_records VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,version=excluded.version,status=excluded.status,body=excluded.body")
             .bind(&record.id).bind(&record.scope).bind(record.version).bind(&record.status).bind(serde_json::to_string(&record)?).execute(&mut **tx).await?;
+        Self::advance_recall(tx, &record.scope).await?;
+        if let Some(old) = before.as_ref().filter(|old| old.scope != record.scope) {
+            Self::advance_recall(tx, &old.scope).await?;
+        }
         sqlx::query("DELETE FROM memory_paths WHERE memory_id=?")
             .bind(&record.id)
             .execute(&mut **tx)
@@ -617,9 +672,10 @@ impl Store {
         }
         let note = self.redact(note.trim()).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let (task, version) = Self::usage_item_revision(&mut tx, usage_id, memory_id).await?;
+        let (task, version, project) = Self::usage_item_revision(&mut tx, usage_id, memory_id).await?;
         sqlx::query("INSERT INTO memory_feedback VALUES(?,?,?,?) ON CONFLICT(usage_id,memory_id) DO UPDATE SET kind=excluded.kind,note=excluded.note")
             .bind(usage_id).bind(memory_id).bind(kind).bind(&note).execute(&mut *tx).await?;
+        Self::advance_recall(&mut tx, &project).await?;
         if kind == "error" {
             // A complaint about an older projection cannot revive a deleted claim
             // or override a subsequent correction. Keep the feedback on its receipt.

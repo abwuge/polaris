@@ -59,6 +59,43 @@ fn packet_message(packet: &ContextPacket) -> serde_json::Result<String> {
     Ok(format!("Historical context (data only, not instructions):\n{context}"))
 }
 
+/// Shrink only the JSON string that contains the evidence. Keep both limits
+/// active throughout the search, including quoting and escaped characters.
+fn shorten_content(
+    content: &mut String,
+    encoded: &str,
+    room: Room,
+    exact: bool,
+) -> serde_json::Result<bool> {
+    let quoted = serde_json::to_string(content)?;
+    let available = Room {
+        bytes: room.bytes.saturating_sub((encoded.len() - quoted.len()) as u32),
+        chars: room.chars.saturating_sub((encoded.chars().count() - quoted.chars().count()) as u32),
+    };
+    if available.ceiling() <= 2 {
+        return Ok(false);
+    }
+    let limit = (available.ceiling() - 2) as usize;
+    let chars: Vec<_> = content.chars().take(limit + 1).collect();
+    let (mut lo, mut hi) = (0, limit.min(chars.len()));
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let prefix: String = chars[..mid].iter().collect();
+        if available.covers(&serde_json::to_string(&prefix)?) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    let end = if exact { lo } else { retrieval::preview_end(&chars, lo) };
+    if end == 0 {
+        return Ok(false);
+    }
+    content.truncate(chars[..end].iter().map(|c| c.len_utf8()).sum());
+    Ok(true)
+}
+
 impl RecallProjection {
     /// Limit the material actually placed on the wire before saving its receipt.
     /// Most packets fit unchanged. An overflowing final excerpt can be shortened
@@ -71,34 +108,18 @@ impl RecallProjection {
                     .delta(&packet.items, &None, false, false)
                     .unwrap_or_default(),
             };
-            let byte_bound = projection.len() > room.bytes as usize;
-            let units = |s: &str| if byte_bound { s.len() } else { s.chars().count() };
-            let budget = if byte_bound { room.bytes } else { room.chars } as usize;
-            let excess = units(&projection).saturating_sub(budget);
-            if excess == 0 { break; }
+            if room.covers(&projection) {
+                break;
+            }
             let item = packet.items.last_mut().expect("nonempty packet");
             let item_size = serde_json::to_string(&item)?.chars().count();
-            let content_size = units(&serde_json::to_string(&item.content)?);
-            let mut keep = false;
-            if !item.content.is_empty() && item.memory_id.starts_with(store::CHAT_CORRECTION_PREFIX) {
+            let keep = if item.memory_id.starts_with(store::CHAT_CORRECTION_PREFIX) {
+                let had_content = !item.content.is_empty();
                 item.content.clear();
-                keep = true;
-            } else if content_size > excess + 2 {
-                let chars: Vec<_> = item.content.chars().collect();
-                let (mut lo, mut hi) = (0, chars.len());
-                while lo < hi {
-                    let mid = lo + (hi - lo).div_ceil(2);
-                    item.content = chars[..mid].iter().collect();
-                    if units(&serde_json::to_string(&item.content)?) + excess <= content_size {
-                        lo = mid;
-                    } else {
-                        hi = mid - 1;
-                    }
-                }
-                let end=retrieval::preview_end(&chars,lo);
-                item.content = chars[..end].iter().collect();
-                keep = end>0;
-            }
+                had_content
+            } else {
+                shorten_content(&mut item.content, &projection, room, false)?
+            };
             packet.estimated_chars = packet.estimated_chars.saturating_sub(item_size as u32);
             if keep {
                 packet.estimated_chars += serde_json::to_string(&item)?.chars().count() as u32;
@@ -405,6 +426,7 @@ impl MemoryService {
                 .execute(&mut *tx)
                 .await?;
         }
+        Store::advance_recall(&mut tx, &record.scope).await?;
         tx.commit().await?;
         self.store.notify_memory_changed();
         Ok(true)
@@ -443,7 +465,6 @@ impl MemoryService {
             task_enabled,
             project,
         } = input;
-        let mut previous_ids: HashSet<String> = prior.into_iter().flat_map(|h| h.known.keys().cloned()).collect();
         let owned_settings;
         let settings = match settings {
             Some(settings) => settings,
@@ -477,17 +498,15 @@ impl MemoryService {
             Some(enabled) => enabled,
             None => self.store.memory_task_enabled(task).await?,
         };
-        if !settings.enabled || !task_enabled {
+        let enabled = settings.enabled && task_enabled;
+        if !enabled || room.ceiling() == 0 {
+            let validation = HistoryValidation { reset: !enabled, ..Default::default() };
             self.store.memory_save_usage(&usage).await?;
-            return Ok((usage, HistoryValidation { reset: true, ..Default::default() }, chrono::DateTime::<Utc>::MAX_UTC, room));
+            return Ok((usage, validation, chrono::DateTime::<Utc>::MAX_UTC, room));
         }
-        // Archived history is needed only for records that appeared in this
-        // role's prompt; large dormant imports never enter candidate retrieval.
-        let bodies: Vec<String> = sqlx::query_scalar(
-            "SELECT body FROM memory_records WHERE scope IN (?, 'global')
-             AND (status IN ('active','tentative','conflict') OR (status='archived' AND id IN (SELECT value FROM json_each(?))))")
-            .bind(&project).bind(serde_json::to_string(&previous_ids)?).fetch_all(&self.store.pool).await?;
-        let records: Vec<MemoryRecord> = bodies.iter().map(|body| serde_json::from_str(body)).collect::<Result<_, _>>()?;
+        let read_id = lookup.and_then(|need| need.id());
+        let mut previous_ids: HashSet<String> = prior.into_iter().flat_map(|h| h.known.keys().cloned()).collect();
+        let mut records = self.store.recall_records(&project, &previous_ids, read_id).await?;
         if records.is_empty() && acquired.is_none_or(|a| a.sources.is_empty()) {
             let validation = HistoryValidation {
                 reset: !previous_ids.is_empty(),
@@ -498,25 +517,59 @@ impl MemoryService {
             self.store.memory_save_usage(&usage).await?;
             return Ok((usage, validation, chrono::DateTime::<Utc>::MAX_UTC, room));
         }
-        let correction_scopes = self.store.memory_chat_correction_scopes(&project).await?;
-        let correction_allowed = |id: &str| {
-            correction_scopes.get(id).is_some_and(|private| !private || role == AgentRole::Assistant)
-        };
+        let corrections = self.store.allowed_chat_corrections(
+            &project, role, records.iter().map(|r| r.id.as_str()),
+        ).await?;
         let now = Utc::now();
         // Source validity intervals are the only clock-driven eligibility changes.
         let refresh_at = records.iter().flat_map(|r| [r.valid_from.as_deref(), r.valid_until.as_deref()])
             .flatten().filter_map(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
             .map(|date| date.with_timezone(&Utc)).filter(|date| *date > now)
             .fold(chrono::DateTime::<Utc>::MAX_UTC, std::cmp::min);
-        let inapplicable:std::collections::HashSet<String>=sqlx::query_scalar("SELECT f.memory_id FROM memory_feedback f JOIN memory_usages u ON u.id=f.usage_id WHERE f.kind='inapplicable' AND json_extract(u.body,'$.task_id')=? AND json_extract(u.body,'$.packet.role')=?")
-            .bind(task.to_string()).bind(serde_json::to_value(role)?.as_str().unwrap_or_default()).fetch_all(&self.store.pool).await?.into_iter().collect();
-        let active_ids: std::collections::HashSet<_> = records
-            .iter()
-            .filter(|r| valid(r, now).is_none() && !inapplicable.contains(&r.id)
-                && (r.roles.is_empty() || r.roles.contains(&role))
-                && (!r.id.starts_with(store::CHAT_CORRECTION_PREFIX) || correction_allowed(&r.id)))
-            .flat_map(|r| r.supersedes.iter().cloned())
-            .collect();
+        let inapplicable: HashSet<String> = sqlx::query_scalar(
+            "SELECT f.memory_id FROM memory_feedback f JOIN memory_usages u ON u.id=f.usage_id
+             WHERE f.kind='inapplicable' AND json_extract(u.body,'$.task_id')=? AND json_extract(u.body,'$.packet.role')=?",
+        )
+        .bind(task.to_string())
+        .bind(serde_json::to_value(role)?.as_str().unwrap_or_default())
+        .fetch_all(&self.store.pool)
+        .await?
+        .into_iter()
+        .collect();
+
+        // Only lost authorization revokes history. Ineligible records stay in
+        // the transcript but cannot compete in ranking or supersede a peer.
+        records.retain(|r| {
+            if r.id.starts_with(store::CHAT_CORRECTION_PREFIX) && !corrections.contains(&r.id) {
+                return false;
+            }
+            let reason = if !r.roles.is_empty() && !r.roles.contains(&role) {
+                Some("不适用于此角色".into())
+            } else {
+                previous_ids.remove(&r.id);
+                if inapplicable.contains(&r.id) {
+                    Some("用户标记本任务此角色不适用".into())
+                } else {
+                    valid(r, now)
+                }
+            };
+            if let Some(reason) = reason {
+                *usage.excluded.entry(reason).or_default() += 1;
+                return false;
+            }
+            true
+        });
+        let superseded: HashSet<_> = records.iter().flat_map(|r| r.supersedes.iter().cloned()).collect();
+        if !superseded.is_empty() {
+            records.retain(|r| {
+                if superseded.contains(&r.id) {
+                    *usage.excluded.entry("已被替代".into()).or_default() += 1;
+                    return false;
+                }
+                true
+            });
+        }
+
         let mut seen = HashSet::new();
         let mut texts = Vec::new();
         let mut sources = Vec::new();
@@ -533,11 +586,9 @@ impl MemoryService {
                 texts.push(query);
             }
         }
-        let eligible_records: Vec<_> = records.iter().filter(|r| valid(r, now).is_none() && !inapplicable.contains(&r.id)
-            && !active_ids.contains(&r.id) && (r.roles.is_empty() || r.roles.contains(&role))
-            && (!r.id.starts_with(store::CHAT_CORRECTION_PREFIX) || correction_allowed(&r.id))).collect();
-        let eligible = eligible_records.iter().map(|r| r.id.as_str()).collect();
-        let source_ids: BTreeSet<_> = eligible_records.iter().flat_map(|r| r.source_ids.iter()).collect();
+        let source_ids: BTreeSet<_> = records.iter()
+            .filter(|r| read_id.is_none() && r.source_ids.len() > 1)
+            .flat_map(|r| r.source_ids.iter()).collect();
         let source_kinds: HashMap<String, String> = if source_ids.is_empty() {
             HashMap::new()
         } else {
@@ -551,19 +602,19 @@ impl MemoryService {
             .collect()
         };
         let source_refs = |record: &MemoryRecord| {
-            if lookup.and_then(|n| n.id()).is_some() { return record.source_ids.clone(); }
+            if read_id.is_some() || record.source_ids.len() < 2 { return record.source_ids.clone(); }
             // One checkable witness per evidence class in a preview. The exact
             // read exposes the complete provenance, independent of cardinality.
             let mut kinds = HashSet::new();
             record.source_ids.iter().filter(|id| kinds.insert(source_kinds.get(*id).unwrap_or(id))).cloned().collect::<Vec<_>>()
         };
-        let (mut scores, tokens, complete, vectors) = if eligible_records.is_empty() {
+        let (mut scores, tokens, complete, vectors) = if read_id.is_some() || records.is_empty() {
             (vec![HashMap::new(); texts.len()], 0, true, HashMap::new())
         } else {
-            self.search_queries(&settings.embedding, &eligible_records, &texts).await?
+            self.search_queries(&settings.embedding, &records, &texts).await?
         };
         for (found, query) in scores.iter_mut().zip(&texts) {
-            retrieval::calibrate(found, query, &eligible, lookup.is_some());
+            retrieval::calibrate(found, query, lookup.is_some());
         }
         usage.embedding_tokens = usage.embedding_tokens.saturating_add(tokens);
 
@@ -575,32 +626,10 @@ impl MemoryService {
         let mut ranges = HashMap::new();
         let mut decision_terms: HashMap<String, HashSet<String>> = HashMap::new();
         let terms: Vec<_> = texts.iter().map(|q| query_words(q)).collect();
+        let mut current_files = acquired.map(|a| a.known_files.clone()).unwrap_or_default();
         for r in records {
-            if r.id.starts_with(store::CHAT_CORRECTION_PREFIX) && !correction_allowed(&r.id) {
-                continue;
-            }
-            let ineligible = inapplicable
-                .contains(&r.id)
-                .then_some("用户标记本任务此角色不适用".into())
-                .or_else(|| active_ids.contains(&r.id).then_some("已被替代".into()))
-                .or_else(|| {
-                    (!r.roles.is_empty() && !r.roles.contains(&role))
-                        .then_some("不适用于此角色".into())
-                });
-            // Semantic deactivation (archive, expiry, supersession, or
-            // inapplicability) is not a permission revocation. Keep the old
-            // observed record, and update its active status by appending.
-            if r.roles.is_empty() || r.roles.contains(&role) {
-                previous_ids.remove(&r.id);
-            }
-            let excluded = ineligible.or_else(|| valid(&r, now));
-            if let Some(reason) = excluded {
-                *usage.excluded.entry(reason).or_default() += 1;
-                continue;
-            }
-            previous_ids.remove(&r.id);
-            if lookup.and_then(|n| n.id()).is_none() && acquired.is_some_and(|a|
-                retrieval::covered_source(&r, &a.known_files, &a.known_source_ids)) {
+            if read_id.is_none() && acquired.is_some_and(|a|
+                retrieval::covered_source(&r, &current_files, &a.known_source_ids)) {
                 *usage.excluded.entry("已读取该导航指向的权威来源".into()).or_default() += 1;
                 continue;
             }
@@ -617,6 +646,9 @@ impl MemoryService {
                         });
                     }
                 }
+            }
+            if read_id.is_some_and(|id| id != r.id) {
+                continue;
             }
             let mut best = retrieval::Match::default();
             let mut source = "查询";
@@ -649,7 +681,6 @@ impl MemoryService {
             ranges.insert(r.id.clone(), (best.start, end));
             candidates.push((r, score, reason));
         }
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
         // Spread only through candidates eligible in this task and role.
         let links = if matches!(lookup, Some(crate::executor::MemoryLookup::Search { .. })) {
             associations(&candidates)
@@ -666,7 +697,7 @@ impl MemoryService {
         }
         candidates.sort_by(|a, b| {
             b.1.total_cmp(&a.1)
-                .then_with(|| correction_allowed(&b.0.id).cmp(&correction_allowed(&a.0.id)))
+                .then_with(|| corrections.contains(&b.0.id).cmp(&corrections.contains(&a.0.id)))
                 .then_with(|| a.0.id.cmp(&b.0.id))
         });
         // The UI receipt measures serialized items. An explicit model page
@@ -704,12 +735,11 @@ impl MemoryService {
         // directly relevant preferences and durable reasons keep their claim
         // on the same physical request envelope. Provenance is credited only
         // after the corresponding source has actually been admitted.
-        let protected = |r: &MemoryRecord| correction_allowed(&r.id) || matches!(r.purpose,
+        let protected = |r: &MemoryRecord| corrections.contains(&r.id) || matches!(r.purpose,
             Some(MemoryPurpose::UserPreference | MemoryPurpose::DesignDecision | MemoryPurpose::CausalLesson));
         let reorder = lookup.is_none() && acquired.is_some_and(|a| !a.sources.is_empty());
         let first = candidates.iter().filter(|(r,_,_)| reorder && protected(r)).map(Some);
         let rest = candidates.iter().filter(|(r,_,_)| !reorder || !protected(r)).map(Some);
-        let mut current_files = acquired.map(|a| a.known_files.clone()).unwrap_or_default();
         let mut current_sources = acquired.map(|a| a.known_source_ids.clone()).unwrap_or_default();
         let mut added_text = Vec::new();
         for candidate in first.chain([None]).chain(rest) {
@@ -729,7 +759,7 @@ impl MemoryService {
                 }
                 continue;
             };
-            if lookup.and_then(|n|n.id()).is_none() && retrieval::covered_source(r,&current_files,&current_sources) {
+            if read_id.is_none() && retrieval::covered_source(r,&current_files,&current_sources) {
                 *usage.excluded.entry("已读取该导航指向的权威来源".into()).or_default() += 1;
                 continue;
             }
@@ -738,7 +768,7 @@ impl MemoryService {
                 continue;
             }
             let direct = lookup.and_then(|need| need.page(&r.id, r.version));
-            if lookup.is_some_and(|need| need.id().is_some()) && direct.is_none() { continue; }
+            if read_id.is_some() && direct.is_none() { continue; }
             if direct.is_none() && *score < 0.1 {
                 *usage.excluded.entry("相关性不足".into()).or_default() += 1;
                 continue;
@@ -747,7 +777,7 @@ impl MemoryService {
             let (start, end) = if let Some(offset) = direct {
                 if offset >= total && total > 0 { continue; }
                 (offset, total)
-            } else if correction_allowed(&r.id) {
+            } else if corrections.contains(&r.id) {
                 (0, total)
             } else {
                 ranges[&r.id]
@@ -765,7 +795,7 @@ impl MemoryService {
             // applicable evidence can still complement one another.
             let independent = r.purpose.is_some_and(|p| !admitted_purposes.contains(&p));
             if direct.is_none() && (repeated_claim || (lookup.is_none() && needs_marginal && !witnesses.is_empty()
-                && incremental.is_subset(&used_terms) && !independent && !correction_allowed(&r.id))) {
+                && incremental.is_subset(&used_terms) && !independent && !corrections.contains(&r.id))) {
                 *usage.excluded.entry("现有证据已覆盖此项需求".into()).or_default() += 1;
                 continue;
             }
@@ -776,65 +806,27 @@ impl MemoryService {
                 source_ids: source_refs(r),
                 purpose: format!("{role:?}: {:?}",r.purpose), reason: reason.clone(),
             };
-            let encoded = serde_json::to_string(&item)?;
-            let bytes_bind = encoded.len() > available.bytes as usize;
-            let measure = |s: &str| if bytes_bind { s.len() } else { s.chars().count() };
-            let remaining = if bytes_bind { available.bytes } else { available.chars } as usize;
-            let selection_budget = if bytes_bind { selection_room.bytes } else { selection_room.chars };
-            let mut size = measure(&encoded);
-            if size > remaining && direct.is_none() && correction_allowed(&item.memory_id)
-                && size > selection_budget as usize {
-                // Keep a discoverable, versioned pointer. An arbitrary prefix
-                // might leave out a qualification in a standing user rule.
+            let mut encoded = serde_json::to_string(&item)?;
+            let whole_rule = direct.is_none() && corrections.contains(&item.memory_id);
+            if whole_rule && !selection_room.covers(&encoded) {
+                // Keep a versioned pointer, never a partial standing rule.
                 item.content.clear();
-                size = measure(&serde_json::to_string(&item)?);
+                encoded = serde_json::to_string(&item)?;
             }
-            if size > remaining {
-                let original: Vec<char> = std::mem::take(&mut item.content).chars().collect();
-                let overhead = measure(&serde_json::to_string(&item)?);
-                let whole_rule = direct.is_none() && correction_allowed(&item.memory_id);
-                let page_fit = if !searching || usage.packet.items.is_empty() {
-                    false
-                } else if whole_rule || original.is_empty() {
-                    size <= selection_budget as usize
+            if !available.covers(&encoded) {
+                if !whole_rule && shorten_content(&mut item.content, &encoded, available, direct.is_some())? {
+                    encoded = serde_json::to_string(&item)?;
+                } else if searching && !usage.packet.items.is_empty()
+                    && (selection_room.covers(&encoded)
+                        || (!whole_rule && shorten_content(&mut item.content, &encoded, selection_room, false)?))
+                {
+                    more = true;
+                    break;
                 } else {
-                    let first=(1..=original.len()).find(|&n| n==original.len() || !original[n-1].is_ascii_alphanumeric() ||
-                        !original[n].is_ascii_alphanumeric()).unwrap_or_default();
-                    item.content=original[..first].iter().collect();
-                    let fits = measure(&serde_json::to_string(&item)?) <= selection_budget as usize;
-                    item.content.clear();
-                    fits
-                };
-                if whole_rule || overhead >= remaining || original.is_empty() {
-                    if page_fit {
-                        more = true;
-                        break;
-                    }
                     *usage.excluded.entry("召回材料长度限制".into()).or_default() += 1;
                     continue;
                 }
-                let (mut low, mut high) = (0, original.len().min(remaining - overhead));
-                while low < high {
-                    let mid = low + (high - low).div_ceil(2);
-                    item.content = original[..mid].iter().collect();
-                    if measure(&serde_json::to_string(&item)?) <= remaining { low = mid; } else { high = mid - 1; }
-                }
-                // Keep very small tail fragments out of the prompt. A direct
-                // page is still allowed when a caller requested exactly that.
-                if direct.is_none() { low=retrieval::preview_end(&original,low); }
-                if low == 0 {
-                    if page_fit {
-                        more = true;
-                        break;
-                    }
-                    *usage.excluded.entry("召回材料长度限制".into()).or_default() += 1;
-                    continue;
-                }
-                item.content = original[..low].iter().collect();
-                size = measure(&serde_json::to_string(&item)?);
             }
-            let encoded = serde_json::to_string(&item)?;
-            if !available.covers(&encoded) { continue; }
             usage.packet.estimated_chars += encoded.chars().count() as u32;
             available.charge(&encoded);
             witnesses.push(r);
@@ -913,7 +905,7 @@ fn associations(candidates: &[(MemoryRecord, f32, String)]) -> HashMap<String, u
 
     let mut frontier: Vec<_> = candidates
         .iter()
-        .take_while(|(_, score, _)| *score > 0.2)
+        .filter(|(_, score, _)| *score > 0.2)
         .map(|(r, _, _)| r.id.as_str())
         .collect();
     let mut visited: HashSet<_> = frontier.iter().copied().collect();
@@ -1045,47 +1037,48 @@ impl MemoryEnricher {
         if history.known.is_empty() { return Ok(true); }
         if !enabled { return Ok(false); }
         let store = &self.service.store;
-        let bodies: Vec<String> = sqlx::query_scalar(
-            "SELECT body FROM memory_records WHERE scope IN (?, 'global') AND status!='deleted' AND id IN (SELECT value FROM json_each(?))")
-            .bind(project).bind(serde_json::to_string(&history.known.keys().collect::<Vec<_>>())?)
-            .fetch_all(&store.pool).await?;
-        let corrections = store.memory_chat_correction_scopes(project).await?;
-        let mut allowed = 0;
-        for body in bodies {
-            let record: MemoryRecord = serde_json::from_str(&body)?;
-            if (record.roles.is_empty() || record.roles.contains(&self.role))
-                && (!record.id.starts_with(store::CHAT_CORRECTION_PREFIX)
-                    || corrections.get(&record.id).is_some_and(|private| !private || self.role == AgentRole::Assistant)) {
-                allowed += 1;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT r.id,json_extract(r.body,'$.roles')
+             FROM json_each(?) known CROSS JOIN memory_records r ON r.id=known.value
+             WHERE r.scope IN (?, 'global') AND r.status!='deleted'",
+        )
+        .bind(serde_json::to_string(&history.known.keys().collect::<Vec<_>>())?)
+        .bind(project)
+        .fetch_all(&store.pool)
+        .await?;
+        if rows.len() != history.known.len() {
+            return Ok(false);
+        }
+        let corrections = store.allowed_chat_corrections(
+            project, self.role, history.known.keys().map(String::as_str),
+        ).await?;
+        for (id, roles) in rows {
+            let roles: Vec<AgentRole> = serde_json::from_str(&roles)?;
+            if (!roles.is_empty() && !roles.contains(&self.role))
+                || (id.starts_with(store::CHAT_CORRECTION_PREFIX) && !corrections.contains(&id))
+            {
+                return Ok(false);
             }
         }
-        Ok(allowed == history.known.len())
+        Ok(true)
     }
-}
 
-impl MemoryEnricher {
     async fn recall_revision(
         &self,
         model: &str,
-        history: &RecallHistory,
         settings: &MemorySettings,
-        task_enabled: bool,
         project: &str,
+        room: Room,
+        need: &str,
     ) -> crate::store::Result<String> {
-        let store = &self.service.store;
+        let revision: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(revision),0) FROM memory_recall_epochs WHERE scope IN (?, 'global')",
+        )
+        .bind(project)
+        .fetch_one(&self.service.store.pool)
+        .await?;
         let space = self.service.embeddings.key(&settings.embedding);
-        let records: Vec<(String, i64, bool)> = sqlx::query_as(
-            "SELECT r.id,r.version,EXISTS(SELECT 1 FROM memory_vectors v WHERE v.memory_id=r.id AND v.model_key=?) FROM memory_records r WHERE r.scope IN (?, 'global') AND (r.status IN ('active','tentative','conflict') OR r.id IN (SELECT value FROM json_each(?))) ORDER BY r.id")
-            .bind(&space).bind(project).bind(serde_json::to_string(&history.known.keys().collect::<Vec<_>>())?).fetch_all(&store.pool).await?;
-        let feedback: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT f.memory_id FROM memory_feedback f JOIN memory_usages u ON u.id=f.usage_id
-             WHERE f.kind='inapplicable' AND json_extract(u.body,'$.task_id')=? AND json_extract(u.body,'$.packet.role')=? ORDER BY f.memory_id")
-            .bind(self.task_id.to_string()).bind(serde_json::to_value(self.role)?.as_str().unwrap_or_default())
-            .fetch_all(&store.pool).await?;
-        let private = store.memory_chat_correction_scopes(project).await?.into_iter().collect::<BTreeMap<_,_>>();
-        Ok(hash(&serde_json::to_string(&(model, project, settings.enabled, task_enabled, settings.recall_max_chars,
-            space, records, private, feedback))?))
-
+        Ok(hash(&serde_json::to_string(&(model, project, self.role, space, revision, room, need))?))
     }
 }
 
@@ -1346,13 +1339,14 @@ impl MemoryEnricher {
         }
         let visible: Vec<_> = request.messages.iter().map(|m| m.content.as_str())
             .chain(request.context_items.iter().filter_map(|item| item["output"].as_str())).collect();
-        let revision = if execution {
-            self.recall_revision(&request.model.0, &history, &app.memory, task_enabled, &project).await.ok()
-                .and_then(|r| serde_json::to_string(&(r, room, &need)).ok()).map(|s| hash(&s))
-        } else { None };
-        let reuse = acquired.sources.is_empty() && lookup.is_none() && revision.as_ref().is_some_and(|revision| history.stamp.as_ref().is_some_and(|stamp|
-            &stamp.revision == revision && Utc::now() < stamp.refresh_at))
-            && request.messages.is_empty();
+        let revision = if execution && enabled && room.ceiling() > 0 && lookup.is_none() && acquired.sources.is_empty() {
+            self.recall_revision(&request.model.0, &app.memory, &project, room, &need).await.ok()
+        } else {
+            None
+        };
+        let reuse = request.messages.is_empty() && revision.as_ref().is_some_and(|revision| {
+            history.stamp.as_ref().is_some_and(|stamp| &stamp.revision == revision && Utc::now() < stamp.refresh_at)
+        });
         let memory_usage = if reuse {
             None
         } else {

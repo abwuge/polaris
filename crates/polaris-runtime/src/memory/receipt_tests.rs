@@ -160,3 +160,31 @@ async fn incompatible_memory_projection_is_not_silently_rebuilt() {
     let retained: serde_json::Value = store.context_state(task,agent,stream).await.unwrap().unwrap();
     assert_eq!(retained,old);
 }
+
+#[tokio::test]
+async fn exact_read_fits_character_and_byte_limits_together() {
+    let (workspace, service, task) = setup().await;
+    let source = service.store.memory_evidence(task, "user_statement", "fixture").await.unwrap();
+    let mut row = record(workspace.path().to_str().unwrap(), source.id);
+    row.content = "abc\\\"\n".repeat(500);
+    let saved = service.store.memory_commit(row, 0, "user", "fixture").await.unwrap().after;
+    let lookup = crate::executor::MemoryLookup::Read {
+        memory_id: saved.id,
+        version: saved.version,
+        offset: 3,
+    };
+    let mut sizes = Vec::new();
+    for bytes in [700, 1200, 3000] {
+        let room = Room { chars: 700, bytes };
+        let input = RecallInput { lookup: Some(&lookup), room, ..Default::default() };
+        let (usage, validation, _, _) = service.compose_queries(task, AgentRole::Executor, vec![], input).await.unwrap();
+        let item = &usage.packet.items[0];
+        assert!(!validation.unavailable_read);
+        assert_eq!(item.content_start, 3);
+        assert!(saved.content[3..].starts_with(&item.content));
+        assert!(room.covers(&serde_json::to_string(item).unwrap()));
+        sizes.push(item.content.len());
+    }
+    assert!(sizes[0] > 0 && sizes[0] <= sizes[1]);
+    assert_eq!(sizes[1], sizes[2]);
+}

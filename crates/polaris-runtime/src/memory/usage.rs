@@ -195,7 +195,7 @@ impl Store {
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         usage: &str,
         memory: &str,
-    ) -> Result<(TaskId, u32)> {
+    ) -> Result<(TaskId, u32, String)> {
         let body: String = sqlx::query_scalar("SELECT body FROM memory_usages WHERE id=?")
             .bind(usage)
             .fetch_one(&mut **tx)
@@ -207,7 +207,7 @@ impl Store {
             .iter()
             .find(|i| i.memory_id == memory)
             .ok_or_else(|| StoreError::Invalid("memory was not used in this call".into()))?;
-        Ok((receipt.task_id, selected.version))
+        Ok((receipt.task_id, selected.version, receipt.packet.scope))
     }
 }
 
