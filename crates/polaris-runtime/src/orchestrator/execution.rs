@@ -4,6 +4,32 @@ use sha2::Digest;
 
 use super::*;
 
+struct GenerationStatusGuard {
+    store: Arc<crate::Store>,
+    task: TaskId,
+    agent: AgentId,
+}
+
+impl GenerationStatusGuard {
+    fn new(
+        store: Arc<crate::Store>,
+        task: TaskId,
+        agent: AgentId,
+        status: String,
+        detail: Option<String>,
+    ) -> Self {
+        store.generation_progress(task, agent, status, String::new(), detail);
+        Self { store, task, agent }
+    }
+}
+
+impl Drop for GenerationStatusGuard {
+    fn drop(&mut self) {
+        self.store
+            .generation_progress(self.task, self.agent, String::new(), String::new(), None);
+    }
+}
+
 fn pending_effect(step: &crate::executor::ExecutorStep) -> Option<String> {
     use crate::executor::ExecutorStep;
     match step {
@@ -705,10 +731,42 @@ impl RunContext {
                             let description = self.runner.store.redact(&format!("acceptance check {cmd:?}")).await;
                             control.pending_effects.push(PendingEffect { description, step: None });
                             executor.checkpoint(Some(&control), None).await?;
+                            let secrets = self.runner.store.cached_secrets().await;
+                            let live_cmd = crate::secrets::redact_with_secrets(cmd, secrets.as_deref());
+                            let _check_guard = GenerationStatusGuard::new(
+                                self.runner.store.clone(),
+                                self.task,
+                                node.id,
+                                "正在运行验收检查".into(),
+                                Some(format!("$ {live_cmd}")),
+                            );
+                            let live_store = self.runner.store.clone();
+                            let live_task = self.task;
+                            let live_agent = node.id;
+                            let progress: crate::command::ProgressCallback = Arc::new(move |stdout: &str, stderr: &str| {
+                                let mut detail = format!("$ {live_cmd}");
+                                if !stdout.is_empty() {
+                                    detail.push_str("\n\n");
+                                    detail.push_str(stdout);
+                                }
+                                if !stderr.is_empty() {
+                                    detail.push_str("\n\n[stderr]\n");
+                                    detail.push_str(stderr);
+                                }
+                                let detail = crate::secrets::redact_with_secrets(&detail, secrets.as_deref());
+                                live_store.generation_progress(
+                                    live_task,
+                                    live_agent,
+                                    "正在运行验收检查".into(),
+                                    String::new(),
+                                    Some(detail),
+                                );
+                            });
                             let out = self.wait(Some(stop), async {
-                                crate::command::run(&workspace, cmd).await
+                                crate::command::run_with_progress(&workspace, cmd, Some(progress)).await
                                     .map_err(|error| RoleError::new(error.to_string()).into())
                             }).await?;
+                            drop(_check_guard);
                             let result = crate::verification::CheckResult::from_output(cmd, &out);
                             // A command can generate files; store the actual
                             // post-check revision together with its receipt.
@@ -799,6 +857,13 @@ impl RunContext {
                         // Serialize the shared role's running/completed pair and verdict,
                         // not just the model calls inside QualityGate.
                         let _review = self.qa_node.lock().await;
+                        let _review_guard = GenerationStatusGuard::new(
+                            self.runner.store.clone(),
+                            self.task,
+                            node.id,
+                            "正在独立质检交付内容".into(),
+                            None,
+                        );
                         let tokens_used = self.usage.lock().await.tokens_used;
                         let review_tokens_left = self.runner.config.budget.max_tokens
                             .map(|limit| limit.saturating_sub(tokens_used));
@@ -899,6 +964,14 @@ impl RunContext {
                     if exhausted {
                         return Err(OrchestratorError::Incomplete(outcome.reason));
                     }
+                    let notice = self.runner.store.redact(&outcome.reason).await;
+                    self.runner.store.generation_progress(
+                        self.task,
+                        node.id,
+                        "验收未通过，正在修订".into(),
+                        String::new(),
+                        (!notice.trim().is_empty()).then_some(notice),
+                    );
                 }
             }
         }.await;
@@ -1270,8 +1343,42 @@ impl RunContext {
             let _ = self.runner.store.memory_evidence_bounded(self.task, "acceptance_result",
                 &serde_json::to_string(result).expect("check result is serializable"), result.truncated).await;
         }
-        self.runner.store.role_message(self.task, agent, vec![], ChatKind::Tool,
-            format!("$ {}\n退出码：{}\n\n{}\n{}", result.command, result.exit_code, result.stdout, result.stderr), None).await?;
+        let mut message = self.runner.store.role_draft(
+            self.task,
+            agent,
+            vec![],
+            ChatKind::Tool,
+            format!("$ {}\n退出码：{}\n\n{}\n{}", result.command, result.exit_code, result.stdout, result.stderr),
+            None,
+        ).await;
+        let stdout = (!result.stdout.trim_end_matches(['\r', '\n']).is_empty())
+            .then(|| result.stdout.trim_end_matches(['\r', '\n']).to_owned());
+        let stderr = (!result.stderr.trim_end_matches(['\r', '\n']).is_empty())
+            .then(|| result.stderr.trim_end_matches(['\r', '\n']).to_owned());
+        let error = (result.exit_code != 0).then(|| {
+            stderr
+                .as_deref()
+                .map(|s| s.lines().next().unwrap_or_default().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("命令退出码 {}", result.exit_code))
+        });
+        self.runner.store.attach_tool_step(&mut message, polaris_core::ToolStep {
+            kind: polaris_core::ToolStepKind::Run,
+            intent: "验收检查".into(),
+            phase: Some("独立验收".into()),
+            target: None,
+            command: Some(result.command.clone()),
+            exit_code: Some(result.exit_code),
+            lines_changed: None,
+            duration_ms: None,
+            required: true,
+            stdout,
+            stderr,
+            output: None,
+            diff: None,
+            error,
+        }).await;
+        self.runner.store.append_chat(message).await?;
         Ok(())
     }
 
@@ -1312,6 +1419,13 @@ impl RunContext {
             _ => None,
         };
         control.review.apply_review_preferences(plan.review_criteria, effort);
+        if let Some(commentary) = plan.assistant_text.filter(|text| !text.trim().is_empty()) {
+            let recipients = node.parent_id.into_iter().collect();
+            self.runner
+                .store
+                .role_message(self.task, node.id, recipients, ChatKind::Reply, commentary, None)
+                .await?;
+        }
         let count = plan.steps.len();
         for (index, step) in plan.steps.into_iter().enumerate() {
             if index > 0 {

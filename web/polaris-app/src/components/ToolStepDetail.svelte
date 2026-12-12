@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Check, Copy, X } from "@lucide/svelte";
   import type { ToolStepView } from "../lib/tool-steps";
-  import { toolKindLabel } from "../lib/tool-steps";
+  import { parseDiffLines, toolKindLabel } from "../lib/tool-steps";
   import { formatShortTime } from "../lib/format";
 
   let {
@@ -17,9 +17,11 @@
   let copied = $state(false);
   let copyTimer = 0;
 
-  async function copyCommand(command: string): Promise<void> {
+  const diffLines = $derived(step.tool?.diff ? parseDiffLines(step.tool.diff) : []);
+
+  async function copyText(text: string): Promise<void> {
     try {
-      await navigator.clipboard.writeText(command);
+      await navigator.clipboard.writeText(text);
     } catch {
       // Clipboard may be unavailable in restricted contexts.
     }
@@ -70,7 +72,7 @@
           class="copy-btn"
           onclick={(event) => {
             event.stopPropagation();
-            if (step.tool?.command) void copyCommand(step.tool.command);
+            if (step.tool?.command) void copyText(step.tool.command);
           }}
         >
           {#if copied}
@@ -105,12 +107,41 @@
     </div>
   {:else if step.tool}
     <div class="code-box">
-      {#if step.tool.target || step.tool.lines_changed !== undefined}
+      {#if step.tool.target || step.tool.lines_changed !== undefined || step.diffStats}
         <div class="code-bar">
           <span class="target-path" title={step.tool.target ?? ""}>{step.tool.target ?? toolKindLabel(step.kind)}</span>
-          {#if step.tool.lines_changed !== undefined}
-            <span class="step-pill tone-info tabular">变更 {step.tool.lines_changed} 行</span>
-          {/if}
+          <div class="bar-right">
+            {#if step.diffStats}
+              <span class="diff-counts tabular">
+                {#if step.diffStats.added > 0}
+                  <span class="diff-count-add">+{step.diffStats.added}</span>
+                {/if}
+                {#if step.diffStats.removed > 0}
+                  <span class="diff-count-del">-{step.diffStats.removed}</span>
+                {/if}
+              </span>
+            {:else if step.tool.lines_changed !== undefined}
+              <span class="step-pill tone-info tabular">变更 {step.tool.lines_changed} 行</span>
+            {/if}
+            {#if step.tool.diff}
+              <button
+                type="button"
+                class="copy-btn"
+                onclick={(event) => {
+                  event.stopPropagation();
+                  if (step.tool?.diff) void copyText(step.tool.diff);
+                }}
+              >
+                {#if copied}
+                  <Check size={12} />
+                  <span>已复制</span>
+                {:else}
+                  <Copy size={12} />
+                  <span>复制变更</span>
+                {/if}
+              </button>
+            {/if}
+          </div>
         </div>
       {/if}
       {#if step.tool.error}
@@ -120,7 +151,13 @@
           </div>
         </div>
       {/if}
-      {#if step.tool.output}
+      {#if step.tool.diff}
+        <div class="diff-view" data-quote-content>
+          {#each diffLines as line, idx (idx)}
+            <div class="diff-line" data-kind={line.kind}>{line.text || " "}</div>
+          {/each}
+        </div>
+      {:else if step.tool.output}
         <div class="code-streams">
           <pre class="stream-out" data-quote-content>{step.tool.output}</pre>
         </div>
@@ -218,6 +255,13 @@
     min-width: 0;
   }
 
+  .bar-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
   .cmd-line {
     display: flex;
     align-items: baseline;
@@ -263,6 +307,62 @@
   .copy-btn:hover {
     background: var(--bg-surface-2);
     color: var(--text-primary);
+  }
+
+  .diff-counts {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .diff-count-add {
+    color: var(--status-success);
+  }
+
+  .diff-count-del {
+    color: var(--status-danger);
+  }
+
+  .diff-view {
+    max-height: 360px;
+    overflow: auto;
+    padding: 6px 0;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.54;
+  }
+
+  .diff-line {
+    padding: 0 11px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--text-secondary);
+  }
+
+  .diff-line[data-kind="hunk"] {
+    padding: 2px 11px;
+    margin: 2px 0;
+    color: var(--status-running);
+    background: color-mix(in srgb, var(--status-running) 8%, transparent);
+    font-size: 11.5px;
+  }
+
+  .diff-line[data-kind="add"] {
+    color: var(--status-success);
+    background: color-mix(in srgb, var(--status-success) 11%, transparent);
+  }
+
+  .diff-line[data-kind="del"] {
+    color: var(--status-danger);
+    background: color-mix(in srgb, var(--status-danger) 11%, transparent);
+  }
+
+  .diff-line[data-kind="meta"] {
+    color: var(--text-muted);
+    font-style: italic;
   }
 
   .code-streams {

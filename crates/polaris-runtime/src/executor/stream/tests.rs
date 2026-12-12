@@ -236,3 +236,108 @@ fn preview_keeps_partial_and_complete_credentials_out_of_every_snapshot() {
     let bounded = preview_text(&"语言".repeat(10000), Some(&secrets));
     assert!(bounded.len() <= 16384 && bounded.ends_with("语言"));
 }
+
+#[test]
+fn partial_json_extractor_and_tool_preview_expose_streaming_fields() {
+    let raw = r#"{"file":"web/src/App.svelte","intent":"更新状态","old":"old\nline","new":"new\nli"#;
+    assert_eq!(
+        extract_partial_json_string(raw, "file").as_deref(),
+        Some("web/src/App.svelte")
+    );
+    assert_eq!(
+        extract_partial_json_string(raw, "new").as_deref(),
+        Some("new\nli")
+    );
+    let (status, detail) = render_tool_preview("replace", raw, false);
+    assert!(status.contains("正在准备修改文件 App.svelte"));
+    assert!(status.contains("更新状态"));
+    let detail = detail.expect("replace preview detail");
+    assert!(detail.contains("-old\n-line"));
+    assert!(detail.contains("+new\n+li"));
+
+    let (run_status, run_detail) = render_tool_preview(
+        "run",
+        r#"{"command":"cargo test --lib","intent":"验证单测"}"#,
+        false,
+    );
+    assert!(run_status.contains("正在准备运行命令"));
+    assert_eq!(run_detail.as_deref(), Some("$ cargo test --lib"));
+}
+
+#[tokio::test]
+async fn streaming_preserves_assistant_commentary_and_emits_live_tool_details() {
+    struct CommentaryModel;
+    #[async_trait::async_trait]
+    impl LlmClient for CommentaryModel {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+        async fn complete(&self, _request: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+            let args = r#"{"command":"printf 'live-line\\n'","intent":"验证实时输出"}"#;
+            let call = FunctionCall {
+                call_id: "call_live".into(),
+                name: "run".into(),
+                arguments: args.into(),
+            };
+            stream_event(StreamEvent::Text("我会先运行测试确认结果。".into()));
+            stream_event(StreamEvent::ToolStarted("run".into()));
+            stream_event(StreamEvent::ToolDelta(args[..28].into()));
+            stream_event(StreamEvent::ToolDelta(args[28..].into()));
+            stream_event(StreamEvent::ToolDone(call.clone()));
+            Ok(LlmResponse {
+                tool_calls: vec![call],
+                text: "我会先运行测试确认结果。".into(),
+                usage: TokenUsage {
+                    input_tokens: 20,
+                    output_tokens: 10,
+                    ..Default::default()
+                },
+                replay: None,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        crate::Store::open(&dir.path().join("commentary.db"))
+            .await
+            .unwrap(),
+    );
+    let task = store
+        .queue_task("verify commentary".into(), dir.path().to_str().unwrap(), false)
+        .await
+        .unwrap();
+    let agent = store.agents(task).await.unwrap()[0].id;
+    let mut updates = store.subscribe_updates();
+
+    let mut ex = executor(Arc::new(CommentaryModel), dir.path())
+        .with_agent(agent)
+        .with_durable_context(store.clone(), task, agent);
+    let (plan, _) = ex.decide_step(None).await.unwrap();
+    assert_eq!(
+        plan.assistant_text.as_deref(),
+        Some("我会先运行测试确认结果。")
+    );
+    ex.execute_step(plan.steps.into_iter().next().unwrap(), None)
+        .await
+        .unwrap();
+
+    let mut saw_tool_prep_detail = false;
+    let mut saw_live_stdout = false;
+    while let Ok(update) = updates.try_recv() {
+        if let crate::store::TaskUpdate::Generation { status, detail, .. } = update {
+            if status.contains("正在处理运行命令")
+                && detail.as_deref().is_some_and(|d| d.contains("$ printf 'live-line\\n'"))
+            {
+                saw_tool_prep_detail = true;
+            }
+            if status.contains("正在运行")
+                && detail.as_deref().is_some_and(|d| d.contains("live-line"))
+            {
+                saw_live_stdout = true;
+            }
+        }
+    }
+    assert!(saw_tool_prep_detail, "expected streaming tool call detail preview");
+    assert!(saw_live_stdout, "expected live stdout detail during command execution");
+}

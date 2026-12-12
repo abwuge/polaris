@@ -100,6 +100,7 @@ pub enum TaskUpdate {
         agent_id: AgentId,
         status: String,
         text: String,
+        detail: Option<String>,
     },
     Chat(TaskId, Vec<Uuid>),
     Status(TaskId, TaskStatus),
@@ -221,12 +222,14 @@ impl Store {
         agent: AgentId,
         status: String,
         text: String,
+        detail: Option<String>,
     ) {
         let _ = self.updates.send(TaskUpdate::Generation {
             task_id: task,
             agent_id: agent,
             status,
             text,
+            detail,
         });
     }
 
@@ -1612,13 +1615,17 @@ mod generation_tests {
         let events = store.events_after(task, EventSeq::ZERO).await.unwrap().len();
         let mut updates = store.subscribe_updates();
 
-        for (status, text) in [("正在思考", ""), ("正在生成回复", "草稿"), ("", "")] {
-            store.generation_progress(task, agent, status.into(), text.into());
+        for (status, text, detail) in [
+            ("正在思考", "", None),
+            ("正在生成回复", "草稿", Some("$ cargo test")),
+            ("", "", None),
+        ] {
+            store.generation_progress(task, agent, status.into(), text.into(), detail.map(str::to_owned));
             let update = updates.try_recv().unwrap();
             assert_eq!(update.task_id(), task);
             assert!(matches!(update, TaskUpdate::Generation {
-                agent_id, status: actual_status, text: actual_text, ..
-            } if agent_id == agent && actual_status == status && actual_text == text));
+                agent_id, status: actual_status, text: actual_text, detail: actual_detail, ..
+            } if agent_id == agent && actual_status == status && actual_text == text && actual_detail.as_deref() == detail));
         }
         assert!(store.chat_messages(task).await.unwrap().is_empty());
         assert_eq!(store.events_after(task, EventSeq::ZERO).await.unwrap().len(), events);

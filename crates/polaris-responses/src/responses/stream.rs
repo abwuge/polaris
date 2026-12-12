@@ -264,6 +264,9 @@ impl<'a> ResponseStream<'a> {
         if self.argument_watch.repeated(delta, true) {
             return Err(LlmError::Repetition);
         }
+        if !delta.is_empty() {
+            stream_event(StreamEvent::ToolDelta(delta.to_owned()));
+        }
         Ok(())
     }
 

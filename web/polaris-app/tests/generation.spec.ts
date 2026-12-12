@@ -41,8 +41,8 @@ async function openTask(page: Page) {
   return {
     send,
     disconnect: () => socket.close({ code: 1012 }),
-    preview: (agent_id: string, status: string, text = '', task_id = task) =>
-      send({ type: 'task_generation', task_id, agent_id, status, text }),
+    preview: (agent_id: string, status: string, text = '', task_id = task, detail?: string) =>
+      send({ type: 'task_generation', task_id, agent_id, status, text, ...(detail !== undefined ? { detail } : {}) }),
   };
 }
 
@@ -74,6 +74,24 @@ test('replaces the preview in its own conversation and keeps it out of group cha
   preview(assistant.id, '');
   await expect(stream.locator('.generation')).toHaveCount(0);
   await expect(member).toContainText('正在准备工具');
+});
+
+test('shows live tool details alongside streaming assistant text and clears cleanly', async ({ page }) => {
+  const { preview } = await openTask(page);
+  const stream = page.locator('.chat-stream');
+  preview(
+    assistant.id,
+    '正在准备运行命令 · 验证测试',
+    '我会先运行测试确认结果。',
+    task,
+    '$ npm run check\n\nsvelte-check running...',
+  );
+  await expect(stream.getByRole('status')).toHaveText('正在准备运行命令 · 验证测试');
+  await expect(stream.locator('.generation p')).toHaveText('我会先运行测试确认结果。');
+  await expect(stream.locator('.generation-detail')).toContainText('$ npm run check');
+  await expect(stream.locator('.generation-detail')).toContainText('svelte-check running...');
+  preview(assistant.id, '');
+  await expect(stream.locator('.generation')).toHaveCount(0);
 });
 
 test('drops previews on resync, completion, task switch and connection loss', async ({ page }) => {

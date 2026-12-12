@@ -158,11 +158,13 @@ pub(super) async fn stream_task_updates(
                     agent_id,
                     status,
                     text,
+                    detail,
                 } => Some(ServerEvent::TaskGeneration {
                     task_id,
                     agent_id,
                     status,
                     text,
+                    detail,
                 }),
                 TaskUpdate::Chat(_, ids) => {
                     let messages = store.chat_since(task, u64::MAX, &ids).await?;

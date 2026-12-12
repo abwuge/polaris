@@ -196,6 +196,15 @@
                 ? "通过"
                 : `exit ${step.tool.exit_code}`}
             </span>
+          {:else if step.diffStats}
+            <span class="step-diff-badge tabular">
+              {#if step.diffStats.added > 0}
+                <span class="step-diff-add">+{step.diffStats.added}</span>
+              {/if}
+              {#if step.diffStats.removed > 0}
+                <span class="step-diff-del">-{step.diffStats.removed}</span>
+              {/if}
+            </span>
           {:else if step.tool?.lines_changed !== undefined}
             <span class="step-badge tabular" data-tone="accent">
               {step.tool.lines_changed} 行
@@ -1028,6 +1037,27 @@
     font-size: 11px;
     color: var(--status-running);
     flex-shrink: 0;
+  }
+
+  .step-diff-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface-2);
+    flex-shrink: 0;
+  }
+
+  .step-diff-add {
+    color: var(--status-success);
+  }
+
+  .step-diff-del {
+    color: var(--status-danger);
   }
 
   .pulse-ring {

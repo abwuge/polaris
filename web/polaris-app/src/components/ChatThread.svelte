@@ -106,6 +106,7 @@
   let resendError = $state<{ key: string; message: string } | null>(null);
   let showBrief = $state(false);
   let viewport: HTMLDivElement;
+  let detailViewport = $state<HTMLPreElement>();
   const qualityDM = $derived(mode === "dm" && agentNode?.role === "quality_gate");
   // A new channel mounts a new thread. Start quality DMs at the report until
   // the reader scrolls to the conversation or sends a follow-up.
@@ -157,7 +158,9 @@
     initialMessage;
     initialImages;
     messages.length;
-    generation;
+    generation?.status;
+    generation?.text;
+    generation?.detail;
     result;
     failedTask;
     failure;
@@ -165,6 +168,7 @@
     if (following) {
       void tick().then(() => {
         if (viewport) viewport.scrollTop = viewport.scrollHeight;
+        if (detailViewport) detailViewport.scrollTop = detailViewport.scrollHeight;
       });
     }
   });
@@ -568,6 +572,9 @@
           {#if generation.text}
             <p>{generation.text}</p>
           {/if}
+          {#if generation.detail}
+            <pre class="generation-detail" bind:this={detailViewport}>{generation.detail}</pre>
+          {/if}
         </div>
       {/if}
 
@@ -662,7 +669,7 @@
       {/if}
     </div>
 
-    {#if !following && (messages.length > 3 || generation?.text)}
+    {#if !following && (messages.length > 3 || generation?.text || generation?.detail)}
       <button
         type="button"
         class="jump-bottom"
@@ -889,6 +896,23 @@
     white-space: pre-wrap;
     font-size: 14px;
     line-height: 1.62;
+  }
+
+  .generation-detail {
+    margin: 8px 0 0;
+    max-width: 860px;
+    max-height: 240px;
+    overflow: auto;
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-code);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.54;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   .date-divider {

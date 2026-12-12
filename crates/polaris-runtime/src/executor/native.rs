@@ -49,11 +49,17 @@ pub(super) fn tools(
     let mut add = |name: &str, description: &str, mut fields: Value, required: &[&str]| {
         let mut required = required.to_vec();
         if !matches!(name, "report" | "done" | "deliver" | "blocked" | "handoff") {
-            fields["intent"] = string();
+            fields["intent"] = json!({
+                "type": "string",
+                "description": "One concise phrase in the user's language stating what this step achieves, without repeating the raw command or path."
+            });
             required.push("intent");
         }
         if !matches!(name, "blocked" | "handoff") {
-            fields["phase"] = string();
+            fields["phase"] = json!({
+                "type": "string",
+                "description": "Short stage name in the user's language (at most 24 characters) when starting or switching to a distinct multi-step work stage (e.g. 排查定位, 实现修改, 验证测试). Omit to continue the current stage."
+            });
             fields["review_criteria"] = strings();
             if controller {
                 fields["task_title"] = string();

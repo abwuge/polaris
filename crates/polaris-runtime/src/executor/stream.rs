@@ -2,6 +2,7 @@
 //! reporting usage. Both futures belong to the caller, so cancellation drops
 //! the model stream and the operation together.
 use super::*;
+use crate::command::ProgressCallback;
 use crate::llm::{FunctionCall, LlmResponse, StreamEvent, StreamSink, STREAM_SINK};
 use futures_util::future::BoxFuture;
 use std::sync::Mutex;
@@ -16,6 +17,8 @@ type Target = (
     polaris_core::AgentId,
 );
 
+const MAX_TOOL_ARGS_PREVIEW: usize = 65_536;
+
 pub(super) struct Pending {
     // Polled exclusively by execute_step. The mutex keeps Executor Sync
     // without spawning a detached request that could outlive its caller.
@@ -28,10 +31,79 @@ struct Preview {
     target: Option<Target>,
     secrets: Option<Vec<String>>,
     text: String,
+    tool_name: Option<String>,
+    tool_args: String,
     last: Option<Instant>,
+    active: bool,
 }
 
-fn preview_text(text: &str, secrets: Option<&[String]>) -> String {
+pub(super) struct LiveStepGuard {
+    target: Target,
+    secrets: Option<Vec<String>>,
+    status: String,
+}
+
+impl LiveStepGuard {
+    pub(super) async fn start(
+        durable: Option<&Target>,
+        step: &ExecutorStep,
+    ) -> Option<Self> {
+        let target = durable?.clone();
+        let (status, detail) = format_live_step(step)?;
+        let secrets = target.0.cached_secrets().await;
+        let detail = detail
+            .map(|d| preview_text(&d, secrets.as_deref()))
+            .filter(|d| !d.is_empty());
+        let status = preview_text(&status, secrets.as_deref());
+        target
+            .0
+            .generation_progress(target.1, target.2, status.clone(), String::new(), detail);
+        Some(Self {
+            target,
+            secrets,
+            status,
+        })
+    }
+
+    pub(super) fn run_progress(&self, command: String) -> ProgressCallback {
+        let target = self.target.clone();
+        let secrets = self.secrets.clone();
+        let status = self.status.clone();
+        Arc::new(move |stdout: &str, stderr: &str| {
+            let mut detail = format!("$ {command}");
+            if !stdout.is_empty() {
+                detail.push_str("\n\n");
+                detail.push_str(stdout);
+            }
+            if !stderr.is_empty() {
+                detail.push_str("\n\n[stderr]\n");
+                detail.push_str(stderr);
+            }
+            let detail = preview_text(&detail, secrets.as_deref());
+            target.0.generation_progress(
+                target.1,
+                target.2,
+                status.clone(),
+                String::new(),
+                (!detail.is_empty()).then_some(detail),
+            );
+        })
+    }
+}
+
+impl Drop for LiveStepGuard {
+    fn drop(&mut self) {
+        self.target.0.generation_progress(
+            self.target.1,
+            self.target.2,
+            String::new(),
+            String::new(),
+            None,
+        );
+    }
+}
+
+pub(super) fn preview_text(text: &str, secrets: Option<&[String]>) -> String {
     let redacted = crate::secrets::redact_with_secrets(text, secrets);
     // Redact complete matches first, then withhold any unfinished credential
     // at the edge of the latest chunk, including overlapping prefixes.
@@ -55,8 +127,392 @@ fn preview_text(text: &str, secrets: Option<&[String]>) -> String {
     redacted[start..end].to_owned()
 }
 
+fn tool_action_label(name: &str) -> &'static str {
+    match name {
+        "read" => "读取文件",
+        "inspect" => "检查工作区",
+        "edit" => "写入文件",
+        "replace" => "修改文件",
+        "run" => "运行命令",
+        "delegate" => "委派子任务",
+        "recall" => "查阅记忆",
+        "list_models" => "查询模型",
+        "generate_image" => "生成图像",
+        "deliver" => "交付文件",
+        "done" => "整理结果",
+        "report" => "汇报进度",
+        "blocked" => "说明阻塞",
+        "handoff" => "回复与交接",
+        n if n.starts_with("conversation_") => "处理对话与待办",
+        _ => "调用工具",
+    }
+}
+
+fn short_name(path: &str) -> &str {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+}
+
+fn single_line_excerpt(text: &str, max_chars: usize) -> String {
+    let compact: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = compact.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn tail_excerpt(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while !text.is_char_boundary(start) && start < text.len() {
+        start += 1;
+    }
+    &text[start..]
+}
+
+fn format_replace_preview(file: Option<&str>, old: Option<&str>, new: Option<&str>) -> Option<String> {
+    let mut out = String::new();
+    if let Some(file) = file.filter(|f| !f.trim().is_empty()) {
+        out.push_str(file.trim());
+    }
+    let has_diff = old.is_some_and(|s| !s.is_empty()) || new.is_some_and(|s| !s.is_empty());
+    if has_diff {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        if let Some(old) = old.filter(|s| !s.is_empty()) {
+            for line in old.lines() {
+                out.push('-');
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        if let Some(new) = new.filter(|s| !s.is_empty()) {
+            for line in new.lines() {
+                out.push('+');
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        if out.ends_with('\n') {
+            out.pop();
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn format_live_step(step: &ExecutorStep) -> Option<(String, Option<String>)> {
+    let status_with_intent = |verb: &str, target: Option<&str>, intent: &str| {
+        let mut s = String::from(verb);
+        if let Some(t) = target.filter(|t| !t.trim().is_empty()) {
+            s.push(' ');
+            s.push_str(short_name(t));
+        }
+        let intent = intent.trim();
+        if !intent.is_empty() {
+            s.push_str(" · ");
+            s.push_str(&single_line_excerpt(intent, 48));
+        }
+        s
+    };
+    match step {
+        ExecutorStep::Run { command, intent, .. } => Some((
+            status_with_intent("正在运行", None, intent),
+            Some(format!("$ {command}")),
+        )),
+        ExecutorStep::Replace { file, old, new, intent } => Some((
+            status_with_intent("正在修改", Some(file), intent),
+            format_replace_preview(Some(file), Some(old), Some(new)),
+        )),
+        ExecutorStep::Edit { file, contents, intent } => {
+            let preview = if contents.is_empty() {
+                file.clone()
+            } else {
+                format!("{file}\n\n{}", tail_excerpt(contents, 4096))
+            };
+            Some((
+                status_with_intent("正在写入", Some(file), intent),
+                Some(preview),
+            ))
+        }
+        ExecutorStep::Read { file, intent, .. } => Some((
+            status_with_intent("正在读取", Some(file), intent),
+            Some(file.clone()),
+        )),
+        ExecutorStep::Inspect { path, pattern, intent, .. } => {
+            let detail = match pattern.as_deref().filter(|p| !p.is_empty()) {
+                Some(pattern) => format!("{path} ({pattern})"),
+                None => path.clone(),
+            };
+            Some((
+                status_with_intent("正在检查", Some(path), intent),
+                Some(detail),
+            ))
+        }
+        ExecutorStep::GenerateImage { filename, intent, prompt, .. } => Some((
+            status_with_intent("正在生成图像", Some(filename), intent),
+            Some(format!("{filename}\n\n{}", single_line_excerpt(prompt, 240))),
+        )),
+        ExecutorStep::ListModels { intent } => {
+            Some((status_with_intent("正在查询模型", None, intent), None))
+        }
+        ExecutorStep::Conversation { intent, .. } => {
+            Some((status_with_intent("正在处理对话与待办", None, intent), None))
+        }
+        _ => None,
+    }
+}
+
+/// Extract a top-level string field from a possibly incomplete JSON object stream.
+pub(super) fn extract_partial_json_string(raw: &str, target_key: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let skip_ws = |i: &mut usize| {
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    };
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+
+    loop {
+        skip_ws(&mut i);
+        if i >= bytes.len() || bytes[i] == b'}' {
+            return None;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] != b'"' {
+            return None;
+        }
+        let (key, closed) = parse_json_string(raw, &mut i)?;
+        if !closed {
+            return None;
+        }
+        skip_ws(&mut i);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b'"' {
+            let (value, _) = parse_json_string(raw, &mut i)?;
+            if key == target_key {
+                return Some(value);
+            }
+        } else {
+            if key == target_key {
+                return None;
+            }
+            skip_json_value(raw, &mut i)?;
+        }
+    }
+}
+
+fn parse_json_string(raw: &str, i: &mut usize) -> Option<(String, bool)> {
+    let bytes = raw.as_bytes();
+    if bytes.get(*i) != Some(&b'"') {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    while *i < bytes.len() {
+        let ch = raw[*i..].chars().next()?;
+        *i += ch.len_utf8();
+        match ch {
+            '"' => return Some((out, true)),
+            '\\' => {
+                if *i >= bytes.len() {
+                    return Some((out, false));
+                }
+                let esc = raw[*i..].chars().next()?;
+                *i += esc.len_utf8();
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000c}'),
+                    'u' => {
+                        if *i + 4 > bytes.len() {
+                            return Some((out, false));
+                        }
+                        let hex = &raw[*i..*i + 4];
+                        let Ok(code) = u16::from_str_radix(hex, 16) else {
+                            return Some((out, false));
+                        };
+                        *i += 4;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if *i + 6 <= bytes.len() && &raw[*i..*i + 2] == "\\u" {
+                                if let Ok(low) = u16::from_str_radix(&raw[*i + 2..*i + 6], 16) {
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        *i += 6;
+                                        let combined = 0x10000
+                                            + (((u32::from(code) - 0xD800) << 10)
+                                                | (u32::from(low) - 0xDC00));
+                                        if let Some(c) = char::from_u32(combined) {
+                                            out.push(c);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            } else if *i + 6 > bytes.len() {
+                                return Some((out, false));
+                            }
+                        } else if let Some(c) = char::from_u32(u32::from(code)) {
+                            out.push(c);
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Some((out, false))
+}
+
+fn skip_json_value(raw: &str, i: &mut usize) -> Option<()> {
+    let bytes = raw.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if in_string {
+            *i += 1;
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = true;
+                *i += 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                *i += 1;
+            }
+            b'}' | b']' => {
+                if depth == 0 {
+                    return Some(());
+                }
+                depth -= 1;
+                *i += 1;
+                if depth == 0 {
+                    return Some(());
+                }
+            }
+            b',' if depth == 0 => return Some(()),
+            _ => *i += 1,
+        }
+    }
+    None
+}
+
+fn render_tool_preview(name: &str, args: &str, done: bool) -> (String, Option<String>) {
+    let prefix = if done { "正在处理" } else { "正在准备" };
+    let intent = extract_partial_json_string(args, "intent")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let file = extract_partial_json_string(args, "file")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let path = extract_partial_json_string(args, "path")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let mut status = format!("{prefix}{}", tool_action_label(name));
+    if let Some(target) = file.as_deref().or(path.as_deref()) {
+        status.push(' ');
+        status.push_str(short_name(target));
+    }
+    if let Some(intent) = &intent {
+        status.push_str(" · ");
+        status.push_str(&single_line_excerpt(intent, 48));
+    }
+
+    let detail = match name {
+        "run" => extract_partial_json_string(args, "command")
+            .filter(|c| !c.trim().is_empty())
+            .map(|cmd| format!("$ {cmd}")),
+        "replace" => {
+            let old = extract_partial_json_string(args, "old");
+            let new = extract_partial_json_string(args, "new");
+            format_replace_preview(file.as_deref(), old.as_deref(), new.as_deref())
+        }
+        "edit" => {
+            let contents = extract_partial_json_string(args, "contents");
+            match (file.as_deref(), contents.as_deref().filter(|c| !c.is_empty())) {
+                (Some(f), Some(c)) => Some(format!("{f}\n\n{}", tail_excerpt(c, 4096))),
+                (Some(f), None) => Some(f.to_owned()),
+                (None, Some(c)) => Some(tail_excerpt(c, 4096).to_owned()),
+                (None, None) => None,
+            }
+        }
+        "read" => file,
+        "inspect" => {
+            let pattern = extract_partial_json_string(args, "pattern")
+                .filter(|p| !p.trim().is_empty());
+            match (path, pattern) {
+                (Some(p), Some(pat)) => Some(format!("{p} ({pat})")),
+                (Some(p), None) => Some(p),
+                (None, Some(pat)) => Some(pat),
+                (None, None) => None,
+            }
+        }
+        "done" | "deliver" => extract_partial_json_string(args, "summary")
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| tail_excerpt(&s, 4096).to_owned()),
+        "blocked" => extract_partial_json_string(args, "reason")
+            .filter(|s| !s.trim().is_empty()),
+        "handoff" => extract_partial_json_string(args, "reply")
+            .filter(|s| !s.trim().is_empty()),
+        _ => extract_partial_json_string(args, "query")
+            .or_else(|| extract_partial_json_string(args, "content"))
+            .or_else(|| extract_partial_json_string(args, "prompt"))
+            .or_else(|| extract_partial_json_string(args, "goal"))
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| tail_excerpt(&s, 2048).to_owned()),
+    };
+
+    (status, detail)
+}
+
 impl Preview {
-    fn send(&mut self, status: String, partial: bool) {
+    fn send(&mut self, status: String, detail: Option<String>, partial: bool) {
+        if !self.active {
+            return;
+        }
         let Some((store, task, agent)) = &self.target else {
             return;
         };
@@ -72,24 +528,62 @@ impl Preview {
         } else {
             preview_text(&self.text, self.secrets.as_deref())
         };
-        store.generation_progress(*task, *agent, status, visible);
+        let status = preview_text(&status, self.secrets.as_deref());
+        let detail = detail
+            .map(|d| preview_text(&d, self.secrets.as_deref()))
+            .filter(|d| !d.is_empty());
+        store.generation_progress(*task, *agent, status, visible, detail);
         self.last = partial.then(Instant::now);
     }
 
+    fn deactivate(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some((store, task, agent)) = &self.target {
+            store.generation_progress(*task, *agent, String::new(), String::new(), None);
+        }
+    }
+
     fn event(&mut self, event: StreamEvent) {
+        if !self.active {
+            return;
+        }
         match event {
-            StreamEvent::Reasoning => self.send("正在思考".into(), false),
+            StreamEvent::Reasoning => self.send("正在思考".into(), None, false),
             StreamEvent::Text(delta) => {
                 self.text.push_str(&delta);
-                self.send("正在生成回复".into(), true);
+                self.send("正在生成回复".into(), None, true);
             }
-            StreamEvent::ToolStarted(name) => self.send(format!("正在准备工具 {name}"), false),
+            StreamEvent::ToolStarted(name) => {
+                let status = format!("正在准备{}", tool_action_label(&name));
+                self.tool_name = Some(name);
+                self.tool_args.clear();
+                self.send(status, None, false);
+            }
+            StreamEvent::ToolDelta(delta) => {
+                if self.tool_args.len() < MAX_TOOL_ARGS_PREVIEW {
+                    let room = MAX_TOOL_ARGS_PREVIEW - self.tool_args.len();
+                    let take = truncate(&delta, room);
+                    self.tool_args.push_str(take);
+                }
+                if let Some(name) = self.tool_name.clone() {
+                    let (status, detail) = render_tool_preview(&name, &self.tool_args, false);
+                    self.send(status, detail, true);
+                }
+            }
             StreamEvent::ToolDone(call) => {
-                self.send(format!("正在处理工具调用 {}", call.name), false)
+                self.tool_name = Some(call.name.clone());
+                self.tool_args = call.arguments.clone();
+                let (status, detail) = render_tool_preview(&call.name, &call.arguments, true);
+                self.send(status, detail, false);
             }
             StreamEvent::Retry(status) => {
                 self.text.clear();
-                self.send(status, false);
+                self.tool_name = None;
+                self.tool_args.clear();
+                self.send(status, None, false);
             }
         }
     }
@@ -97,9 +591,7 @@ impl Preview {
 
 impl Drop for Preview {
     fn drop(&mut self) {
-        if let Some((store, task, agent)) = &self.target {
-            store.generation_progress(*task, *agent, String::new(), String::new());
-        }
+        self.deactivate();
     }
 }
 
@@ -150,16 +642,20 @@ impl Executor {
             target: self.durable.clone(),
             secrets,
             text: String::new(),
+            tool_name: None,
+            tool_args: String::new(),
             last: None,
+            active: true,
         };
-        preview.send("等待模型响应".into(), false);
-        let preview = Mutex::new(preview);
+        preview.send("等待模型响应".into(), None, false);
+        let preview = Arc::new(Mutex::new(preview));
+        let sink_preview = preview.clone();
         let (tx, mut rx) = mpsc::channel(1);
         let sink: StreamSink = Arc::new(move |event| {
             if let StreamEvent::ToolDone(call) = &event {
                 let _ = tx.try_send(call.clone());
             }
-            if let Ok(mut view) = preview.lock() {
+            if let Ok(mut view) = sink_preview.lock() {
                 view.event(event);
             }
         });
@@ -175,12 +671,24 @@ impl Executor {
                 let dispatch = !linked && native::decision(&call, tools)
                         .and_then(|value| self.decode(&value.to_string(), waiting)).is_ok();
                 if dispatch {
+                    let commentary = preview
+                        .lock()
+                        .ok()
+                        .map(|mut view| {
+                            let text = std::mem::take(&mut view.text);
+                            view.deactivate();
+                            text
+                        })
+                        .unwrap_or_default();
                     self.pending_stream = Some(Pending {future: Mutex::new(future), call:call.clone(), context});
-                    return Ok(LlmResponse{tool_calls:vec![call], text:String::new(), usage:TokenUsage::default(),replay:None});
+                    return Ok(LlmResponse{tool_calls:vec![call], text:commentary, usage:TokenUsage::default(),replay:None});
                 }
                 future.await
             }
         };
+        if let Ok(mut view) = preview.lock() {
+            view.deactivate();
+        }
         self.finish_inference(result, context)
     }
 

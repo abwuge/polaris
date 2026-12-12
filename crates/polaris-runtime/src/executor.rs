@@ -30,7 +30,7 @@ const EXECUTOR_SYSTEM: &str = include_str!("../../../prompts/executor.md");
 mod files;
 mod native;
 mod stream;
-use files::{read_page, structured_file_io, FileObservation, FileVersion, FileVersions};
+use files::{read_page, structured_file_io, unified_diff, FileObservation, FileVersion, FileVersions};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutorError {
@@ -242,6 +242,7 @@ pub(crate) struct OperationPlan {
     pub review_criteria: Vec<String>,
     pub review_reasoning_effort: Option<polaris_core::ReasoningEffort>,
     pub phase: Option<String>,
+    pub assistant_text: Option<String>,
 }
 
 enum ModelDecision {
@@ -283,6 +284,7 @@ pub struct Executor {
     waiting_need:Option<String>,
     last_read: Option<(usize, String)>,
     last_run_streams: Option<(String, String)>,
+    last_edit_diff: Option<String>,
     last_tool: Option<polaris_core::ToolStep>,
     pub(crate) model_limits: Option<polaris_core::ModelLimits>,
     durable: Option<(Arc<crate::Store>, polaris_core::TaskId, polaris_core::AgentId)>,
@@ -425,6 +427,7 @@ impl Executor {
             waiting_need: None,
             last_read: None,
             last_run_streams: None,
+            last_edit_diff: None,
             last_tool: None,
             model_limits: None,
         }
@@ -853,6 +856,24 @@ impl Executor {
                         native::decision(call,&tools).and_then(|value| {
                             metadata = value.to_string();
                             self.decode(&metadata,waiting)
+                        }).map(|(mut decision, title)| {
+                            let commentary = response.text.trim();
+                            if !commentary.is_empty() {
+                                if let ModelDecision::Plan(plan) = &mut decision {
+                                    if plan.steps.iter().any(|step| {
+                                        !matches!(
+                                            step,
+                                            ExecutorStep::Done { .. }
+                                                | ExecutorStep::Deliver { .. }
+                                                | ExecutorStep::Reply { .. }
+                                                | ExecutorStep::Blocked { .. }
+                                        )
+                                    }) {
+                                        plan.assistant_text = Some(commentary.to_owned());
+                                    }
+                                }
+                            }
+                            (decision, title)
                         })
                     }
                     [] if !response.text.trim().is_empty() => {
@@ -864,7 +885,7 @@ impl Executor {
                         } else {
                             let step = if self.state.can_delegate { ExecutorStep::Reply { summary } }
                                 else { ExecutorStep::Done { summary } };
-                            ModelDecision::Plan(OperationPlan{steps:vec![step],review_criteria:vec![],review_reasoning_effort:None,phase:None})
+                            ModelDecision::Plan(OperationPlan{steps:vec![step],review_criteria:vec![],review_reasoning_effort:None,phase:None,assistant_text:None})
                         };
                         Ok((decision,None))
                     }
@@ -928,6 +949,7 @@ impl Executor {
         self.last_check = None;
         self.last_read = None;
         self.last_run_streams = None;
+        self.last_edit_diff = None;
         self.last_tool = None;
         let started = std::time::Instant::now();
         if matches!(step, ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. }) {
@@ -936,11 +958,13 @@ impl Executor {
         let (observation, telemetry_line, truncated) = self.run_operation(&step, conversations).await?;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let run_streams = self.last_run_streams.take();
+        let edit_diff = self.last_edit_diff.take();
         self.last_tool = build_tool_step(
             &step,
             &observation,
             &telemetry_line,
             run_streams,
+            edit_diff,
             duration_ms,
             self.state.current_phase.clone(),
         );
@@ -1337,6 +1361,7 @@ impl Executor {
         step: &ExecutorStep,
         conversations: Option<&ConversationAccess<'_>>,
     ) -> Result<(String, StepEvent, bool)> {
+        let _live_guard = stream::LiveStepGuard::start(self.durable.as_ref(), step).await;
         match step {
             ExecutorStep::Delegate { intent, .. } => {
                 if !self.state.can_delegate {
@@ -1414,15 +1439,11 @@ impl Executor {
                             return Ok(Err("File changed since the last observation; re-read before editing.".to_owned()));
                         }
                     }
-                    let (bytes, new_lines, old_lines) = match action {
+                    let (bytes, diff, lines) = match action {
                         ExecutorStep::Edit { contents, .. } => {
-                            let new_lines = contents.lines().count() as i64;
-                            (
-                                contents.into_bytes(),
-                                new_lines,
-                                previous.as_ref().ok().and_then(|b| std::str::from_utf8(b).ok())
-                                    .map_or(0, |text| text.lines().count() as i64),
-                            )
+                            let before_text = previous.as_ref().ok().and_then(|b| std::str::from_utf8(b).ok());
+                            let (diff, lines) = unified_diff(before_text, &contents, 24 * 1024);
+                            (contents.into_bytes(), diff, lines)
                         }
                         ExecutorStep::Replace { old, new, .. } => {
                             let before = previous?;
@@ -1432,8 +1453,8 @@ impl Executor {
                                 return Ok(Err("Exact replacement requires one unique match and a bounded different replacement. No write was made.".into()));
                             }
                             let replaced = text.replacen(&old, &new, 1);
-                            let new_lines = replaced.lines().count() as i64;
-                            (replaced.into_bytes(), new_lines, text.lines().count() as i64)
+                            let (diff, lines) = unified_diff(Some(text), &replaced, 24 * 1024);
+                            (replaced.into_bytes(), diff, lines)
                         }
                         _ => unreachable!(),
                     };
@@ -1450,11 +1471,10 @@ impl Executor {
                     let receipt = crate::verification::WriteReceipt {
                         path: relative, digest, exact_replacement, replacement_bytes,
                     };
-                    let lines = (new_lines - old_lines).unsigned_abs().max(1) as u32;
-                    Ok(Ok((path, target, FileVersion::Present(digest), receipt, bytes.len(), lines)))
+                    Ok(Ok((path, target, FileVersion::Present(digest), receipt, bytes.len(), lines, diff)))
                 }).await??;
                 let tool = if exact_replacement { "replace" } else { "edit" };
-                let (path, target, version, receipt, bytes, lines_changed) = match written {
+                let (path, target, version, receipt, bytes, lines_changed, diff) = match written {
                     Ok(value) => value,
                     Err(error) => {
                         let observation = format!("Edit conflict: {file}: {error}");
@@ -1465,6 +1485,7 @@ impl Executor {
                 tracing::trace!(target: "polaris::executor::dispatch", action = "edit", "dispatching executor action");
                 self.observe_file(path, target, version);
                 self.last_write = Some(receipt);
+                self.last_edit_diff = Some(diff);
                 let line = StepEvent::tool(tool, intent, Some(file), None, Some(lines_changed), None, None);
                 Ok((format!("wrote {bytes} bytes to {file}; exact byte read-back verified"), line, false))
             }
@@ -1502,7 +1523,8 @@ impl Executor {
                 Ok((result.unwrap_or_else(|error| format!("Image generation failed: {error}. No new file was delivered.")), line, false))
             }
             ExecutorStep::Run { command, intent, required } => {
-                let output = command::run(&self.state.workspace, command).await?;
+                let progress = _live_guard.as_ref().map(|guard| guard.run_progress(command.clone()));
+                let output = command::run_with_progress(&self.state.workspace, command, progress).await?;
                 if *required {
                     self.last_check = Some(crate::verification::CheckResult::from_output(command, &output));
                 }
@@ -1690,7 +1712,7 @@ fn parse_decision(text: &str, waiting: bool) -> std::result::Result<(ModelDecisi
         } else {
             vec![serde_json::from_value(value).map_err(|e| e.to_string())?]
         };
-        Ok((ModelDecision::Plan(OperationPlan { steps, review_criteria, review_reasoning_effort, phase }), title))
+        Ok((ModelDecision::Plan(OperationPlan { steps, review_criteria, review_reasoning_effort, phase, assistant_text: None }), title))
     }
 
     let text = text.trim();
@@ -1780,6 +1802,7 @@ fn build_tool_step(
     observation: &str,
     event: &StepEvent,
     run_streams: Option<(String, String)>,
+    edit_diff: Option<String>,
     duration_ms: u64,
     phase: Option<String>,
 ) -> Option<polaris_core::ToolStep> {
@@ -1808,6 +1831,7 @@ fn build_tool_step(
             stdout: None,
             stderr: None,
             output: non_empty_string(observation),
+            diff: None,
             error,
         }),
         ExecutorStep::Read { file, intent, .. } => Some(ToolStep {
@@ -1823,6 +1847,7 @@ fn build_tool_step(
             stdout: None,
             stderr: None,
             output: non_empty_string(observation),
+            diff: None,
             error,
         }),
         ExecutorStep::Edit { file, intent, .. } => Some(ToolStep {
@@ -1838,6 +1863,7 @@ fn build_tool_step(
             stdout: None,
             stderr: None,
             output: non_empty_string(observation),
+            diff: edit_diff.and_then(|d| non_empty_string(&d)),
             error,
         }),
         ExecutorStep::Replace { file, intent, .. } => Some(ToolStep {
@@ -1853,6 +1879,7 @@ fn build_tool_step(
             stdout: None,
             stderr: None,
             output: non_empty_string(observation),
+            diff: edit_diff.and_then(|d| non_empty_string(&d)),
             error,
         }),
         ExecutorStep::Run { command, intent, required } => {
@@ -1872,6 +1899,7 @@ fn build_tool_step(
                 stdout,
                 stderr,
                 output: None,
+                diff: None,
                 error,
             })
         }
@@ -1888,6 +1916,7 @@ fn build_tool_step(
             stdout: None,
             stderr: None,
             output: non_empty_string(observation),
+            diff: None,
             error,
         }),
         ExecutorStep::ListModels { intent } => Some(ToolStep {
@@ -1903,6 +1932,7 @@ fn build_tool_step(
             stdout: None,
             stderr: None,
             output: non_empty_string(observation),
+            diff: None,
             error,
         }),
         ExecutorStep::Conversation { action, intent } => Some(ToolStep {
@@ -1918,6 +1948,7 @@ fn build_tool_step(
             stdout: None,
             stderr: None,
             output: non_empty_string(observation),
+            diff: None,
             error,
         }),
         ExecutorStep::Delegate { .. }
@@ -2829,5 +2860,52 @@ mod tests {
         assert!(normalize_phase("`bad`").is_none());
         assert!(normalize_phase("line1\nline2").is_none());
         assert!(normalize_phase(&"a".repeat(40)).is_none());
+    }
+
+    #[tokio::test]
+    async fn edit_and_replace_record_structured_unified_diff_without_bloating_observation() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut ex = Executor::new(
+            Scripted::new(vec![]),
+            ModelId::from("test"),
+            ws.path().to_owned(),
+            "goal".into(),
+            vec![],
+        );
+
+        ex.execute_step(
+            ExecutorStep::Edit {
+                file: "notes.txt".into(),
+                contents: "first\nsecond\nthird\n".into(),
+                intent: "创建笔记文件".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let created = ex.latest_chat_tool().expect("edit tool receipt");
+        assert_eq!(created.kind, polaris_core::ToolStepKind::Edit);
+        assert!(created.output.as_deref().unwrap().contains("wrote "));
+        let create_diff = created.diff.as_deref().expect("edit diff");
+        assert!(create_diff.contains("@@ -0,0 +1,3 @@"));
+        assert!(create_diff.contains("+second"));
+
+        ex.execute_step(
+            ExecutorStep::Replace {
+                file: "notes.txt".into(),
+                old: "second".into(),
+                new: "second-revised".into(),
+                intent: "更新第二行".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let replaced = ex.latest_chat_tool().expect("replace tool receipt");
+        assert_eq!(replaced.kind, polaris_core::ToolStepKind::Replace);
+        assert!(replaced.output.as_deref().unwrap().contains("wrote "));
+        let replace_diff = replaced.diff.as_deref().expect("replace diff");
+        assert!(replace_diff.contains("-second\n+second-revised"));
+        assert!(replace_diff.contains(" first"));
     }
 }

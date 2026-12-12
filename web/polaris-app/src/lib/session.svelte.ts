@@ -677,7 +677,7 @@ export class Session {
       }
       case "task_generation":
         if (this.selected === event.task_id) {
-          if (event.status || event.text) this.generations.set(event.agent_id, event);
+          if (event.status || event.text || event.detail) this.generations.set(event.agent_id, event);
           else this.generations.delete(event.agent_id);
         }
         break;

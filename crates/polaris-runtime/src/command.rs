@@ -1,13 +1,48 @@
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const LIVE_TAIL_BYTES: usize = 16 * 1024;
+const LIVE_THROTTLE: Duration = Duration::from_millis(80);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
+
+pub(crate) type ProgressCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+struct LiveOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    last_emit: Option<Instant>,
+    callback: ProgressCallback,
+}
+
+impl LiveOutput {
+    fn push(&mut self, is_stderr: bool, chunk: &[u8]) {
+        let buf = if is_stderr { &mut self.stderr } else { &mut self.stdout };
+        if chunk.len() >= LIVE_TAIL_BYTES {
+            buf.clear();
+            buf.extend_from_slice(&chunk[chunk.len() - LIVE_TAIL_BYTES..]);
+        } else {
+            let overflow = buf.len().saturating_add(chunk.len()).saturating_sub(LIVE_TAIL_BYTES);
+            if overflow > 0 {
+                buf.drain(..overflow);
+            }
+            buf.extend_from_slice(chunk);
+        }
+        if self.last_emit.is_some_and(|t| t.elapsed() < LIVE_THROTTLE) {
+            return;
+        }
+        self.last_emit = Some(Instant::now());
+        let out = String::from_utf8_lossy(&self.stdout);
+        let err = String::from_utf8_lossy(&self.stderr);
+        (self.callback)(&out, &err);
+    }
+}
 
 pub(crate) struct ExecOutput {
     pub(crate) exit_code: i32,
@@ -42,14 +77,24 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn run(workspace: &Path, command: &str) -> io::Result<ExecOutput> {
-    run_with_timeout(workspace, command, COMMAND_TIMEOUT).await
+    run_with_timeout(workspace, command, COMMAND_TIMEOUT, None).await
+}
+
+pub(crate) async fn run_with_progress(
+    workspace: &Path,
+    command: &str,
+    on_progress: Option<ProgressCallback>,
+) -> io::Result<ExecOutput> {
+    run_with_timeout(workspace, command, COMMAND_TIMEOUT, on_progress).await
 }
 
 async fn run_with_timeout(
     workspace: &Path,
     command: &str,
     timeout: Duration,
+    on_progress: Option<ProgressCallback>,
 ) -> io::Result<ExecOutput> {
     #[cfg(unix)]
     let mut cmd = {
@@ -81,17 +126,27 @@ async fn run_with_timeout(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let live = on_progress.map(|callback| {
+        Arc::new(Mutex::new(LiveOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            last_emit: None,
+            callback,
+        }))
+    });
 
     let exec = async {
+        let stdout_live = live.clone();
         let stdout_task = tokio::spawn(async move {
             match stdout_pipe {
-                Some(pipe) => read_bounded(pipe, MAX_OUTPUT_BYTES).await,
+                Some(pipe) => read_bounded(pipe, MAX_OUTPUT_BYTES, stdout_live, false).await,
                 None => Ok((String::new(), false)),
             }
         });
+        let stderr_live = live;
         let stderr_task = tokio::spawn(async move {
             match stderr_pipe {
-                Some(pipe) => read_bounded(pipe, MAX_OUTPUT_BYTES).await,
+                Some(pipe) => read_bounded(pipe, MAX_OUTPUT_BYTES, stderr_live, true).await,
                 None => Ok((String::new(), false)),
             }
         });
@@ -125,7 +180,12 @@ async fn run_with_timeout(
     }
 }
 
-async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> io::Result<(String, bool)> {
+async fn read_bounded<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    live: Option<Arc<Mutex<LiveOutput>>>,
+    is_stderr: bool,
+) -> io::Result<(String, bool)> {
     let mut kept = Vec::new();
     let mut truncated = false;
     let mut buf = [0u8; 8192];
@@ -133,6 +193,11 @@ async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> io::
         let n = reader.read(&mut buf).await?;
         if n == 0 {
             break;
+        }
+        if let Some(live) = &live {
+            if let Ok(mut state) = live.lock() {
+                state.push(is_stderr, &buf[..n]);
+            }
         }
         let remaining = limit.saturating_sub(kept.len());
         if remaining > 0 {
@@ -190,7 +255,7 @@ mod tests {
         } else {
             "sleep 10"
         };
-        let err = run_with_timeout(dir.path(), cmd, Duration::from_millis(150))
+        let err = run_with_timeout(dir.path(), cmd, Duration::from_millis(150), None)
             .await
             .err()
             .expect("should time out");

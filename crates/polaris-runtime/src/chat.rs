@@ -354,6 +354,7 @@ impl Store {
         if let Some(stdout) = step.stdout { step.stdout = Some(self.redact(&stdout).await); }
         if let Some(stderr) = step.stderr { step.stderr = Some(self.redact(&stderr).await); }
         if let Some(output) = step.output { step.output = Some(self.redact(&output).await); }
+        if let Some(diff) = step.diff { step.diff = Some(self.redact(&diff).await); }
         if let Some(error) = step.error { step.error = Some(self.redact(&error).await); }
         step
     }

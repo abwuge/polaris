@@ -46,12 +46,21 @@ async fn sse_dispatches_a_complete_item_once_and_replays_portable_ids() {
             stream.line(&format!("data: {event}")).unwrap();
             stream.line("").unwrap();
         }
-        assert!(matches!(&events.lock().unwrap()[..], [StreamEvent::Reasoning,StreamEvent::Text(s),StreamEvent::ToolStarted(n)] if s == "Checking." && n == "inspect"));
+        assert!(matches!(
+            &events.lock().unwrap()[..],
+            [
+                StreamEvent::Reasoning,
+                StreamEvent::Text(s),
+                StreamEvent::ToolStarted(n),
+                StreamEvent::ToolDelta(d1),
+                StreamEvent::ToolDelta(d2),
+            ] if s == "Checking." && n == "inspect" && d1 == r#"{"path":"# && d2 == r#""file"}"#
+        ));
         stream.event(&done(call())).unwrap();
         assert!(matches!(events.lock().unwrap().last(), Some(StreamEvent::ToolDone(c)) if c.call_id == "call_one"));
         stream.event(&done(call())).unwrap();
         stream.event(&completed(vec![reasoning,message,call()])).unwrap();
-        assert_eq!(events.lock().unwrap().len(), 4);
+        assert_eq!(events.lock().unwrap().len(), 6);
         let output = stream.take_output();
         assert_eq!(output.len(), 3);
         assert!(output.iter().all(|item| item.get("id").is_none()));

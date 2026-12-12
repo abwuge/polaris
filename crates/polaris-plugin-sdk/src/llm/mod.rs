@@ -19,12 +19,14 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
-/// Only completed provider items carry arguments. Never forward reasoning content.
+/// Streaming updates during generation. Never forward reasoning content, and
+/// only completed `ToolDone` items authorize execution.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum StreamEvent {
     Reasoning,
     Text(String),
     ToolStarted(String),
+    ToolDelta(String),
     ToolDone(FunctionCall),
     Retry(String),
 }

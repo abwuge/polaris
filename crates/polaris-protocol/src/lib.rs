@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.48";
+pub const PROTOCOL_VERSION: &str = "0.49";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -386,12 +386,15 @@ pub enum ServerEvent {
         task_id: TaskId,
         progress: ProgressView,
     },
-    /// Replaces the agent's transient preview. Two empty fields clear it.
+    /// Replaces the agent's transient preview. All empty fields clear it.
     TaskGeneration {
         task_id: TaskId,
         agent_id: polaris_core::AgentId,
         status: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        detail: Option<String>,
     },
 
     TaskModels { task_id: TaskId, models: Vec<ModelAssignment> },
