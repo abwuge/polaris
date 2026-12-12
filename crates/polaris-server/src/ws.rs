@@ -1144,7 +1144,9 @@ async fn task_runner(
     if pinned {
         initial.pin_to_assistant();
     }
-    if !use_memory || !settings.memory.enabled {
+    // A user can enable memory later without starting another turn. Keep
+    // their task-level pin independent of the current permission to reflect.
+    if !pinned && (!use_memory || !settings.memory.enabled) {
         initial.reflection = Default::default();
     }
 

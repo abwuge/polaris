@@ -141,3 +141,17 @@ test('task assignments show role effort separately from member overrides', async
     'worker-model · light · removed-connection',
   ]);
 });
+
+test('a task pin only shows reflection while task memory is enabled', async ({ page }) => {
+  const { send } = await openTask(page);
+  const models = ['assistant', 'reflection'].map((role) => ({
+    role, connection_id: 'layout-provider', model: 'suite', reasoning_effort: 'high',
+  }));
+  send({ ...snapshot, models, use_memory: false });
+  await page.getByRole('button', { name: '运行详情' }).click();
+  await page.getByText('任务模型分配').click();
+  const roles = page.locator('details').filter({ hasText: '任务模型分配' });
+  await expect(roles.locator('dt')).toHaveText(['助理']);
+  send({ ...snapshot, models, use_memory: true });
+  await expect(roles.locator('dt')).toHaveText(['助理', '记忆反思']);
+});

@@ -5,11 +5,14 @@
 
   let { session }: { session: Session } = $props();
 
+  const plans = $derived(session.taskModels.filter((plan) =>
+    plan.role !== "reflection" || (session.taskMemory && session.settings?.memory.enabled)));
+
   // A delegated member may have a different binding from its role's plan.
   const overrides = $derived.by(() => session.agents.flatMap((node) => {
     const binding = node.model_binding;
     if (!binding?.profile_id || !binding.model_override) return [];
-    const plan = session.taskModels.find((entry) => entry.role === node.role);
+    const plan = plans.find((entry) => entry.role === node.role);
     if (plan?.connection_id === binding.profile_id && plan.model === binding.model_override &&
       plan.reasoning_effort === binding.reasoning_effort) return [];
     return [{ id: node.id, role: node.role, binding }];
@@ -22,11 +25,11 @@
   <dd title={model}>{[name || model, effort && effortLabel(effort), connection || id].filter(Boolean).join(" · ")}</dd>
 {/snippet}
 
-{#if session.taskModels.length || overrides.length}
+{#if plans.length || overrides.length}
   <details class="disclosure">
     <summary>任务模型分配</summary>
     <dl class="disclosure-body">
-      {#each session.taskModels as plan (plan.role)}
+      {#each plans as plan (plan.role)}
         <dt>
           {roleLabel(plan.role)}{#if plan.role === "quality_gate" || overrides.some((node) => node.role === plan.role)}（默认）{/if}
         </dt>

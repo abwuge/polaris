@@ -133,6 +133,25 @@ async fn task_pin_overrides_role_settings_and_survives_followup_without_global_c
         state.store.load_app_settings().await.unwrap().executor,
         different
     );
+    let (_, opted_out) = task_runner(&state, dir.path().into(), false, Some(&selected), false)
+        .await
+        .unwrap();
+    let id = state
+        .store
+        .queue_task("private".into(), dir.path().to_str().unwrap(), false)
+        .await
+        .unwrap();
+    state
+        .store
+        .save_task_model_plan(id, &opted_out)
+        .await
+        .unwrap();
+    assert!(!state.store.memory_task_enabled(id).await.unwrap());
+    state.store.set_memory_task_enabled(id, true).await.unwrap();
+    let reflection = state.models.reflection(id, &settings.memory).await.unwrap();
+    assert!(reflection.client.agent().is_some());
+    assert_eq!(reflection.model.id, "selected");
+    assert_eq!(reflection.model.effort.as_str(), "extra");
 }
 
 #[tokio::test]
