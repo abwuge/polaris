@@ -6,9 +6,10 @@ use crate::{orchestrator::RoleClient, Store};
 use anyhow::{Context, Result};
 use polaris_core::{AppSettings, ModelOption, ProviderProfile, ReasoningEffort, RoleSettings};
 pub use selection::{ModelPlan, ModelSelection};
-use std::sync::{Arc, RwLock, atomic::{AtomicU64, Ordering}};
-use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::{sync::OnceCell, time::Instant};
 
 pub use polaris_plugin_sdk::llm::models::{AccountLogin, ConnectedAccount, ModelProvider};
 
@@ -53,22 +54,27 @@ impl LlmClient for ReasoningClient {
     }
 }
 
-struct Inventory {
-    generation: u64,
-    profiles: String,
+const CATALOG_TTL: Duration = Duration::from_secs(30);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Catalog {
     fetched: Instant,
-    models: Vec<(ProviderProfile, Vec<ModelOption>)>,
+    options: Result<Arc<Vec<ModelOption>>, String>,
+}
+
+struct Inventory {
+    signature: String,
+    catalog: Arc<OnceCell<Catalog>>,
 }
 
 pub struct Models {
     providers: RwLock<Vec<Arc<dyn ModelProvider>>>,
     store: Arc<Store>,
-    inventory_generation: AtomicU64,
-    inventory: Mutex<Option<Inventory>>,
+    inventory: Mutex<HashMap<String, Inventory>>,
 }
 impl Models {
     pub fn new(store: Arc<Store>, providers: Vec<Arc<dyn ModelProvider>>) -> Self {
-        Self { providers: RwLock::new(providers), store, inventory_generation: AtomicU64::new(0), inventory: Mutex::new(None) }
+        Self { providers: RwLock::new(providers), store, inventory: Mutex::default() }
     }
 
     pub fn set_providers(&self, providers: Vec<Arc<dyn ModelProvider>>) {
@@ -77,7 +83,11 @@ impl Models {
     }
 
     pub fn invalidate_inventory(&self) {
-        self.inventory_generation.fetch_add(1, Ordering::AcqRel);
+        self.inventory.lock().unwrap().clear();
+    }
+
+    pub fn invalidate_provider(&self, id: &str) {
+        self.inventory.lock().unwrap().remove(id);
     }
 
     pub fn protocols(&self) -> Vec<String> {
@@ -121,41 +131,44 @@ impl Models {
         }
         anyhow::bail!("请在设置中连接并选择主模型")
     }
-    pub(crate) async fn discover(&self) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {
-        // One discovery per configuration and short TTL, shared by tasks
-        // and by explicit delegation/model selection. Only discovery waits on
-        // this mutex; ordinary provider connections remain independent.
-        let mut inventory = self.inventory.lock().await;
-        let generation = self.inventory_generation.load(Ordering::Acquire);
-        let profiles = self.store.list_providers().await?;
-        let signature = serde_json::to_string(&profiles)?;
-        if let Some(cached) = inventory.as_ref() {
-            if cached.generation == generation && cached.profiles == signature
-                && cached.fetched.elapsed() < Duration::from_secs(30) {
-                return Ok(cached.models.clone());
+    // Each connection shares one in-flight fetch. Invalidating its slot detaches
+    // any outstanding fetch, so an old response cannot repopulate the cache.
+    async fn catalog(&self, profile: &ProviderProfile) -> Result<Arc<Vec<ModelOption>>> {
+        let signature = serde_json::to_string(profile)?;
+        let slot = {
+            let mut inventory = self.inventory.lock().unwrap();
+            let entry = inventory.entry(profile.id.clone()).or_insert_with(|| Inventory {
+                signature: signature.clone(),
+                catalog: Arc::default(),
+            });
+            if entry.signature != signature
+                || entry.catalog.get().is_some_and(|c| c.fetched.elapsed() >= CATALOG_TTL)
+            {
+                entry.signature = signature;
+                entry.catalog = Arc::default();
             }
-        }
+            entry.catalog.clone()
+        };
+        let plugin = self.provider(&profile.protocol)?;
+        let catalog = slot.get_or_init(|| async {
+            let options = plugin.models(profile).await.map(Arc::new).map_err(|e| e.to_string());
+            Catalog { fetched: Instant::now(), options }
+        }).await;
+        catalog.options.clone().map_err(anyhow::Error::msg)
+    }
+
+    pub(crate) async fn discover(&self) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {
+        let profiles = self.store.list_providers().await?;
         let discovered = futures_util::future::join_all(profiles.into_iter().map(|profile| async {
             let plugin = self.provider(&profile.protocol).ok()?;
-            if !tokio::time::timeout(std::time::Duration::from_secs(5), plugin.ready(&profile)).await.ok().and_then(Result::ok).unwrap_or(false) {
+            if !tokio::time::timeout(DISCOVERY_TIMEOUT, plugin.ready(&profile)).await.ok()?.ok()? {
                 return None;
             }
-            let models = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                plugin.models(&profile),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
+            let models = tokio::time::timeout(DISCOVERY_TIMEOUT, self.catalog(&profile))
+                .await.ok().and_then(Result::ok).map(|v| (*v).clone()).unwrap_or_default();
             Some((profile, models))
-        }))
-        .await;
-        let models: Vec<_> = discovered.into_iter().flatten().collect();
-        if self.inventory_generation.load(Ordering::Acquire) == generation {
-            *inventory = Some(Inventory { generation, profiles: signature, fetched: Instant::now(), models: models.clone() });
-        }
-        Ok(models)
+        })).await;
+        Ok(discovered.into_iter().flatten().collect())
     }
 
     /// Capacity belongs to a model on a particular connection. Reuse an
@@ -183,17 +196,10 @@ impl Models {
     }
 
     pub(crate) async fn limits_for_profile(&self, profile: &str, model: &str) -> Option<polaris_core::ModelLimits> {
-        let find = |inventory: &[(ProviderProfile, Vec<ModelOption>)]| {
-            inventory.iter().find(|(p, _)| p.id == profile)?.1.iter()
-                .find(|option| option.id == model)?.limits
-        };
-        {
-            let inventory = self.inventory.lock().await;
-            if let Some(inventory) = inventory.as_ref().filter(|i| i.generation == self.inventory_generation.load(Ordering::Acquire)) {
-                return find(&inventory.models);
-            }
-        }
-        find(&self.discover().await.ok()?)
+        let profile = self.profile(profile).await.ok()?;
+        let options = tokio::time::timeout(DISCOVERY_TIMEOUT, self.catalog(&profile))
+            .await.ok()?.ok()?;
+        options.iter().find(|option| option.id == model)?.limits
     }
 
     pub(crate) async fn delegation_models(&self) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {

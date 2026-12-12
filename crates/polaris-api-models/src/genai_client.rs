@@ -501,6 +501,7 @@ impl polaris_plugin_sdk::llm::models::ModelProvider for ApiProvider {
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("模型列表格式无法识别"))?;
         let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for item in models {
             if profile.protocol == "gemini"
                 && !item["supportedGenerationMethods"]
@@ -527,9 +528,7 @@ impl polaris_plugin_sdk::llm::models::ModelProvider for ApiProvider {
                 || ["-realtime", "-audio", "-transcribe"]
                     .iter()
                     .any(|suffix| id.contains(suffix))
-                || result
-                    .iter()
-                    .any(|m: &polaris_core::ModelOption| m.id == id)
+                || !seen.insert(id)
             {
                 continue;
             }

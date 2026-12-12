@@ -7,7 +7,7 @@ use anyhow::Result;
 use polaris_core::{AppSettings, ProviderProfile, RoleSettings, TaskId};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 const SYSTEM: &str = r#"You are the primary model for a Polaris task. Choose models for optional delegated roles.
@@ -120,8 +120,7 @@ impl Models {
         &self,
         profile: &ProviderProfile,
     ) -> Result<Vec<polaris_core::ModelOption>> {
-        let plugin = self.provider(&profile.protocol)?;
-        let mut options = plugin.models(profile).await?;
+        let mut options = (*self.catalog(profile).await?).clone();
         for option in &mut options {
             if let Some(notes) = MODEL_CATALOG.get(&option.id) {
                 option.capabilities = Some(notes.capabilities.clone());
@@ -165,15 +164,12 @@ impl Models {
         }
 
         let catalog = &*MODEL_CATALOG;
+        let mut seen = HashSet::from([(primary.id.clone(), primary.default_model.clone())]);
         let mut candidates = vec![(primary.clone(), primary.default_model.clone())];
         for (profile, models) in self.discover().await? {
             let listed = models.into_iter().map(|model| model.id);
             for model in std::iter::once(profile.default_model.clone()).chain(listed) {
-                if !model.is_empty()
-                    && !candidates
-                        .iter()
-                        .any(|(p, id)| p.id == profile.id && id == &model)
-                {
+                if !model.is_empty() && seen.insert((profile.id.clone(), model.clone())) {
                     candidates.push((profile.clone(), model));
                 }
             }
@@ -212,7 +208,7 @@ impl Models {
         {
             self.store.model_outcomes(workspace).await?.into_iter().filter(|row|
                 automatic.contains(&row.role.as_str()) &&
-                candidates.iter().any(|(profile,model)| profile.id==row.connection_id && model==&row.model)
+                seen.contains(&(row.connection_id.clone(), row.model.clone()))
             ).collect()
         } else {
             Vec::new()
@@ -465,8 +461,11 @@ mod tests {
             fn protocols(&self) -> Vec<&str> { vec!["test"] }
             async fn client(&self, _: &ProviderProfile) -> Result<Arc<dyn LlmClient>> { Ok(Arc::new(Planner)) }
             async fn models(&self, profile: &ProviderProfile) -> Result<Vec<ModelOption>> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(vec![ModelOption { limits: None, id: profile.default_model.clone(), name: "Model".into(),
+                let count = self.0.fetch_add(1, Ordering::SeqCst) as u32 + 1;
+                tokio::task::yield_now().await;
+                Ok(vec![ModelOption {
+                    limits: Some(polaris_core::ModelLimits { input: Some(count), ..Default::default() }),
+                    id: profile.default_model.clone(), name: "Model".into(),
                     capabilities: None, cost_hint: None, reasoning_efforts: None }])
             }
         }
@@ -477,9 +476,14 @@ mod tests {
         store.put_provider(&profile).await.unwrap();
         let provider = Arc::new(CountingProvider(AtomicUsize::new(0)));
         let models = Models::new(store.clone(), vec![provider.clone()]);
-        let (a, b) = tokio::join!(models.discover(), models.discover());
+        let (a, b, capacity) = tokio::join!(
+            models.discover(),
+            models.model_options(&profile),
+            models.limits_for_profile("p", "main")
+        );
         assert_eq!(a.unwrap()[0].1[0].id, "main");
-        assert_eq!(b.unwrap()[0].1[0].id, "main");
+        assert_eq!(b.unwrap()[0].id, "main");
+        assert_eq!(capacity.unwrap().input, Some(1));
         assert_eq!(provider.0.load(Ordering::SeqCst), 1);
         profile.default_model = "next".into();
         store.put_provider(&profile).await.unwrap();
@@ -487,6 +491,17 @@ mod tests {
         models.invalidate_inventory();
         models.discover().await.unwrap();
         assert_eq!(provider.0.load(Ordering::SeqCst), 3);
+
+        let other = ProviderProfile { id: "other".into(), ..profile.clone() };
+        store.put_provider(&other).await.unwrap();
+        models.invalidate_provider("p");
+        assert_eq!(models.limits_for_profile("p", "next").await.unwrap().input, Some(4));
+        assert_eq!(provider.0.load(Ordering::SeqCst), 4, "capacity queried an unrelated connection");
+        tokio::time::pause();
+        tokio::time::advance(super::super::CATALOG_TTL).await;
+        tokio::time::resume();
+        assert_eq!(models.limits_for_profile("p", "next").await.unwrap().input, Some(5));
+        assert_eq!(models.model_options(&profile).await.unwrap()[0].limits.unwrap().input, Some(5));
     }
 
     #[tokio::test]
