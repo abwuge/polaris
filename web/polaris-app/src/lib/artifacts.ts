@@ -9,7 +9,8 @@ export function inlineArtifact(artifact: ArtifactRef): boolean {
 }
 
 /** The only content address is a task-scoped opaque ID, not a local path. */
-export async function readArtifact(session: Session, taskId: string, artifact: ArtifactRef): Promise<Blob> {
+export async function readArtifact(session: Session, taskId: string, artifact: ArtifactRef, signal: AbortSignal): Promise<Blob> {
+  signal.throwIfAborted();
   if (!Number.isInteger(artifact.size_bytes) || artifact.size_bytes <= 0 || artifact.size_bytes > maxBytes) {
     throw new Error("附件大小无效");
   }
@@ -17,6 +18,7 @@ export async function readArtifact(session: Session, taskId: string, artifact: A
   let offset = 0;
   while (offset < bytes.length) {
     const response = await session.request({ type: "get_artifact_chunk", task_id: taskId, artifact_id: artifact.id, offset });
+    signal.throwIfAborted();
     if (response.type !== "artifact_chunk" || response.task_id !== taskId ||
         response.artifact_id !== artifact.id || response.offset !== offset ||
         response.data.length > 350_000) {
@@ -30,6 +32,7 @@ export async function readArtifact(session: Session, taskId: string, artifact: A
   }
   if (globalThis.crypto?.subtle) {
     const digest = await crypto.subtle.digest("SHA-256", bytes);
+    signal.throwIfAborted();
     const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
     if (hash !== artifact.sha256) throw new Error("附件校验失败");
   }

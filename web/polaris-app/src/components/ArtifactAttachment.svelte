@@ -10,7 +10,8 @@
   let url = $state("");
   let loading = $state(false);
   let error = $state("");
-  let disposed = false;
+  const controller = new AbortController();
+  let figure: HTMLElement;
   let dialog = $state<HTMLDialogElement>();
 
   async function load(): Promise<string> {
@@ -18,12 +19,12 @@
     loading = true;
     error = "";
     try {
-      const blob = await readArtifact(session, taskId, artifact);
-      if (disposed) return "";
+      const blob = await readArtifact(session, taskId, artifact, controller.signal);
+      if (controller.signal.aborted) return "";
       url = URL.createObjectURL(blob);
       return url;
     } catch (cause) {
-      if (!disposed) error = cause instanceof Error ? cause.message : String(cause);
+      if (!controller.signal.aborted) error = cause instanceof Error ? cause.message : String(cause);
       return "";
     } finally {
       loading = false;
@@ -32,7 +33,7 @@
 
   async function download() {
     const source = url || await load();
-    if (!source || disposed) return;
+    if (!source || controller.signal.aborted) return;
     const anchor = document.createElement("a");
     anchor.href = source;
     anchor.download = artifact.name;
@@ -40,15 +41,21 @@
   }
 
   onMount(() => {
-    if (visual) void load();
+    const observer = visual ? new IntersectionObserver(([entry], observer) => {
+      if (!entry.isIntersecting) return;
+      observer.disconnect();
+      void load();
+    }) : null;
+    observer?.observe(figure);
     return () => {
-      disposed = true;
+      observer?.disconnect();
+      controller.abort();
       if (url) URL.revokeObjectURL(url);
     };
   });
 </script>
 
-<figure class="artifact">
+<figure class="artifact" bind:this={figure}>
   {#if visual && url}
     <button type="button" class="image" aria-label={`查看原图 ${artifact.name}`} onclick={() => dialog?.showModal()}>
       <img src={url} alt={artifact.name} />

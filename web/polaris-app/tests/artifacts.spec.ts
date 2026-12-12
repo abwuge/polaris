@@ -45,3 +45,47 @@ test('delivered image renders inline and opens without a host file path', async 
   await page.locator('.task-item').first().click();
   await expect(preview).toBeVisible();
 });
+
+test('hidden historical images are requested on scroll and cancelled on navigation', async ({ page }) => {
+  const image = { id: 'old', name: 'old.png', mime: 'image/png', size_bytes: 2, sha256: '' };
+  const requests: number[] = [];
+  let reply!: () => void;
+  await openFixtureApp(page, { command(command, _, socket, seq) {
+    if (command.type === 'subscribe_task' && command.task_id === 'layout-task-0') {
+      const usage = { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 };
+      const messages: ChatMessage[] = [1, 2].map(id => ({
+        id: String(id), task_id: command.task_id, seq: id, timestamp: new Date().toISOString(),
+        sender: { type: 'role', role: 'assistant-id' }, recipients: [], kind: 'delivery',
+        content: id === 1 ? 'Previous drawing' : 'Long result\n\n'.repeat(100),
+        reply_to: null, quote: null, private: false, artifacts: id === 1 ? [image] : [], deliveries: [],
+      }));
+      return {
+        type: 'task_snapshot', task_id: command.task_id, title: null, goal_text: 'Design',
+        status: 'succeeded', agents: [], messages, recent_events: [], models: [], initial_images: [],
+        use_memory: false, decisions: [], can_resume: false,
+        progress: { steps: 0, tokens_used: 0, wall_clock_secs: 0, pct_used: 0, recorded_usage: usage, subtree_usage: usage },
+      };
+    }
+    if (command.type === 'get_artifact_chunk') {
+      requests.push(command.offset);
+      reply = () => socket.send(JSON.stringify({ seq, correlation: seq, payload: {
+        type: 'artifact_chunk', task_id: command.task_id, artifact_id: image.id,
+        offset: 0, data: 'YQ==', eof: false,
+      }}));
+      return false;
+    }
+  }});
+  await page.locator('.task-item').first().click();
+  const attachment = page.getByText('old.png', { exact: true });
+  await expect(attachment).toBeAttached();
+  await expect(attachment).not.toBeInViewport();
+  expect(requests).toEqual([]);
+  await attachment.scrollIntoViewIfNeeded();
+  await expect.poll(() => requests).toEqual([0]);
+  await page.locator('.task-item').nth(1).click();
+  await expect(attachment).not.toBeAttached();
+  reply();
+  await page.locator('.task-item').nth(2).click();
+  await expect(page.locator('.task-item').nth(2)).toHaveClass(/selected/);
+  expect(requests).toEqual([0]);
+});
