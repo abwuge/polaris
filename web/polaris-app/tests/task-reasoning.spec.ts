@@ -8,7 +8,7 @@ const models = [
   { id: 'alternate-model', name: 'Alternate Model', capabilities: null, cost_hint: null, reasoning_efforts: ['medium', 'xhigh', 'max'] },
 ] satisfies ModelOption[];
 
-test('model effort stays inline, does not select on drag, and persists per model for submission', async ({ page }) => {
+test('model effort stays inline, does not select on drag, and persists per model for submission', async ({ page, browserName }) => {
   const [first, second] = models;
   let currentModel = first.id;
   let eventSeq = 1000;
@@ -139,22 +139,34 @@ test('model effort stays inline, does not select on drag, and persists per model
   await expectPrimary(first);
   expect(selections, 'Dragging an unselected model must not send set_primary_model').toEqual([]);
 
-  // One touch stays down from the long press through both ends of the row.
+  // Hold one pointer through both ends. Chromium supports continuous touch
+  // via CDP. On desktop WebKit use a mouse and wait for the long press.
   await goalInput.hover();
   const row = (await modelOption(second).boundingBox())!;
-  const finger = await page.context().newCDPSession(page);
-  const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', x?: number) =>
-    finger.send('Input.dispatchTouchEvent', {
-      type, touchPoints: x === undefined ? [] : [{ x, y: row.y + row.height / 2 }],
-    });
-  await touch('touchStart', row.x + row.width / 2);
+  const y = row.y + row.height / 2;
+  const finger = browserName === 'chromium' ? await page.context().newCDPSession(page) : undefined;
+  const move = (x: number) => finger
+    ? finger.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y }] })
+    : page.mouse.move(x, y);
+  const x = row.x + row.width / 2;
+  if (finger) {
+    await finger.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+  } else {
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+  }
+  await expect(modelOption(second)).toHaveClass(/\bdragging\b/);
   await expect(slider).toBeVisible();
-  await touch('touchMove', row.x + 2);
+  await move(row.x + 2);
   await expectEndpoint('min');
-  await touch('touchMove', row.x + row.width - 2);
+  await move(row.x + row.width - 2);
   await expectEndpoint('max');
-  await touch('touchEnd');
-  await finger.detach();
+  if (finger) {
+    await finger.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await finger.detach();
+  } else {
+    await page.mouse.up();
+  }
   await expect(modelOption(second)).toBeVisible();
   await expectPrimary(first);
   expect(selections).toEqual([]);
