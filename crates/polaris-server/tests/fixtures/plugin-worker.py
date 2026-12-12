@@ -19,6 +19,12 @@ for line in sys.stdin:
             value = "ready"
         elif method == "deactivate":
             value = None
+        elif method == "agent_usage":
+            assert data == "agent-profile"
+            value = [{"name": "model group", "buckets": [
+                {"name": "weekly", "remaining_fraction": 0.0, "reset_time": "2026-12-23T00:00:00Z"},
+                {"name": "hourly", "remaining_fraction": None, "reset_time": None},
+            ]}]
         elif method == "embed":
             calls += 1
             value = {"vectors": [[3.0, 4.0] for _ in data["texts"]], "tokens": calls}

@@ -103,7 +103,7 @@ pub async fn handle_text_connection(
 ) {
     let conn_started = Instant::now();
 
-    let mut catalog_requests = tokio::task::JoinSet::new();
+    let mut provider_requests = tokio::task::JoinSet::new();
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(EVENT_QUEUE);
     let writer = tokio::spawn(async move {
         let mut seq = 0;
@@ -406,11 +406,9 @@ pub async fn handle_text_connection(
                 match begin {
                     Ok(attempt) => {
                         let attempt_id = uuid::Uuid::new_v4();
-                        reply.send(ServerEvent::AccountLoginStarted {
-                            url: attempt.url.clone(),
-                        });
+                        let url = (!attempt.url.is_empty()).then_some(attempt.url);
+                        reply.send(ServerEvent::AccountLoginStarted { url: url.clone() });
                         let app = state.clone();
-                        let url = attempt.url.clone();
                         let task = tokio::spawn(async move {
                             let result = async {
                                 let connected = attempt.finish.await?;
@@ -484,30 +482,38 @@ pub async fn handle_text_connection(
                     Err(e) => reply.error(e),
                 }
             }
-            Command::ListProviderModels { provider_id } => {
-                // Remote discovery must not occupy a response slot while waiting for I/O.
+            command @ (Command::ListProviderModels { .. } | Command::GetAgentUsage { .. }) => {
+                // Provider I/O must not reserve a response slot while waiting.
                 drop(reply);
-                while catalog_requests.try_join_next().is_some() {}
-                if catalog_requests.len() >= EVENT_QUEUE {
-                    catalog_requests.join_next().await;
+                while provider_requests.try_join_next().is_some() {}
+                if provider_requests.len() >= EVENT_QUEUE {
+                    provider_requests.join_next().await;
                 }
                 let models_service = state.models.clone();
+                let plugins = state.plugins.clone();
                 let out_tx = out_tx.clone();
-                catalog_requests.spawn(async move {
+                provider_requests.spawn(async move {
                     let result = async {
-                        let profile = models_service.profile(&provider_id).await?;
-                        models_service.model_options(&profile).await
+                        Ok::<_, anyhow::Error>(match command {
+                            Command::ListProviderModels { provider_id } => {
+                                let profile = models_service.profile(&provider_id).await?;
+                                let models = models_service.model_options(&profile).await?;
+                                ServerEvent::ProviderModels { provider_id, models }
+                            }
+                            Command::GetAgentUsage { provider_id } => {
+                                let profile = models_service.profile(&provider_id).await?;
+                                let manager = plugins.ok_or_else(|| anyhow::anyhow!("插件管理未启用"))?;
+                                let groups = manager.agent_usage(&profile).await?;
+                                ServerEvent::AgentUsage { provider_id, groups }
+                            }
+                            _ => unreachable!(),
+                        })
                     }
                     .await;
                     let Ok(permit) = out_tx.reserve().await else { return };
                     let reply = Reply { permit, correlation };
                     match result {
-                        Ok(models) => {
-                            reply.send(ServerEvent::ProviderModels {
-                                provider_id,
-                                models,
-                            });
-                        }
+                        Ok(event) => reply.send(event),
                         Err(e) => reply.error(e),
                     }
                 });
@@ -863,7 +869,7 @@ pub async fn handle_text_connection(
     if let Some(g) = global_pump {
         g.abort();
     }
-    catalog_requests.shutdown().await;
+    provider_requests.shutdown().await;
     drop(out_tx);
     let _ = writer.await;
     info!(

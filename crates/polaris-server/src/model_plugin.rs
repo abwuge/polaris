@@ -12,10 +12,13 @@ use polaris_plugin_sdk::{
 };
 use uuid::Uuid;
 
+mod agent;
+
 pub struct AccountPlugin {
     pub worker: Arc<Worker>,
     pub protocols: [String; 1],
     pub cost_description: String,
+    pub agent: bool,
 }
 
 #[async_trait]
@@ -27,6 +30,12 @@ impl ModelProvider for AccountPlugin {
     }
 
     async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {
+        if self.agent {
+            return Ok(Arc::new(agent::Binding {
+                worker: self.worker.clone(),
+                profile: profile.clone(),
+            }));
+        }
         let binding: polaris_plugin_sdk::llm::models::ModelBinding = self.worker.call("model_binding", profile).await?;
         Ok(Arc::new(Client {
             worker: self.worker.clone(),

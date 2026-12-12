@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.49";
+pub const PROTOCOL_VERSION: &str = "0.50";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -125,6 +125,9 @@ pub enum Command {
     ListProviderModels {
         provider_id: String,
     },
+    GetAgentUsage {
+        provider_id: String,
+    },
     GetTaskSnapshot {
         task_id: TaskId,
     },
@@ -209,7 +212,21 @@ pub struct TaskRow {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct PendingAccountLogin {
     pub protocol: String,
-    pub url: String,
+    /// None when the plugin handles sign-in on the server machine.
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AgentUsageGroup {
+    pub name: String,
+    pub buckets: Vec<AgentUsageBucket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct AgentUsageBucket {
+    pub name: String,
+    pub remaining_fraction: Option<f64>,
+    pub reset_time: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -226,6 +243,7 @@ pub struct AccountPluginUi {
 #[serde(rename_all = "snake_case")]
 pub enum PluginKind {
     Account,
+    Agent,
     Embedding,
     Transport,
 }
@@ -337,7 +355,7 @@ pub enum ServerEvent {
         settings: Box<AppSettings>,
     },
     AccountLoginStarted {
-        url: String,
+        url: Option<String>,
     },
     AccountLoginFinished {
         provider_id: Option<String>,
@@ -349,6 +367,10 @@ pub enum ServerEvent {
     ProviderModels {
         provider_id: String,
         models: Vec<polaris_core::ModelOption>,
+    },
+    AgentUsage {
+        provider_id: String,
+        groups: Vec<AgentUsageGroup>,
     },
     TaskSnapshot {
         task_id: TaskId,

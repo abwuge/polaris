@@ -4,6 +4,8 @@ export * from "./AgentId";
 export * from "./AgentNode";
 export * from "./AgentRole";
 export * from "./AgentStatus";
+export * from "./AgentUsageBucket";
+export * from "./AgentUsageGroup";
 export * from "./AlertKind";
 export * from "./AppSettings";
 export * from "./ArtifactRef";

@@ -356,6 +356,7 @@ export class Session {
     if (!this.client) throw new Error("请先连接 Polaris");
     const timeout =
       command.type === "list_provider_models" ||
+      command.type === "get_agent_usage" ||
       command.type === "sign_out_account" ||
       command.type === "delete_provider"
         ? 125_000
@@ -532,7 +533,7 @@ export class Session {
       });
       if (result.type === "account_login_started") {
         this.pendingLogin = { protocol, url: result.url };
-        openExternal(result.url);
+        if (result.url) openExternal(result.url);
       }
     });
   }

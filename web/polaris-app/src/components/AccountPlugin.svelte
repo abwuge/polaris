@@ -40,21 +40,23 @@
   <div class="oauth-banner">
     <div>
       <strong>{ui.pending}</strong>
-      {#if !window.__POLARIS_BOOTSTRAP__}
+      {#if session.pendingLogin.url && !window.__POLARIS_BOOTSTRAP__}
         <p class="field-hint">
           请在运行 Polaris 服务的电脑上打开登录页完成回调。
         </p>
       {/if}
     </div>
     <div class="row-gap">
-      <button
-        type="button"
-        class="sm primary"
-        onclick={() => session.pendingLogin && openExternal(session.pendingLogin.url)}
-      >
-        打开登录页
-        <ExternalLink size={13} />
-      </button>
+      {#if session.pendingLogin.url}
+        <button
+          type="button"
+          class="sm primary"
+          onclick={() => session.pendingLogin?.url && openExternal(session.pendingLogin.url)}
+        >
+          打开登录页
+          <ExternalLink size={13} />
+        </button>
+      {/if}
       <button
         type="button"
         class="sm"

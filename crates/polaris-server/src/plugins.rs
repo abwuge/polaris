@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use polaris_protocol::{PluginInfo, PluginKind, PluginManifest};
+use polaris_protocol::{AgentUsageGroup, PluginInfo, PluginKind, PluginManifest};
 use polaris_runtime::{
     llm::models::{ModelProvider, Models},
     memory::embedding::Embeddings,
@@ -327,6 +327,23 @@ impl Plugins {
         Ok(fs::read_to_string(file)?)
     }
 
+    pub async fn agent_usage(&self, profile: &polaris_core::ProviderProfile) -> Result<Vec<AgentUsageGroup>> {
+        let worker = self.entries.lock().await.values()
+            .find(|entry| entry.manifest.kind == PluginKind::Agent &&
+                entry.manifest.account.as_ref().is_some_and(|account| account.protocol == profile.protocol))
+            .and_then(|entry| entry.worker.clone())
+            .context("此连接未启用代理插件")?;
+        let groups: Vec<AgentUsageGroup> = worker
+            .call_with_timeout("agent_usage", &profile.id, Duration::from_secs(30)).await?;
+        anyhow::ensure!(
+            groups.iter().flat_map(|group| &group.buckets)
+                .filter_map(|bucket| bucket.remaining_fraction)
+                .all(|fraction| (0.0..=1.0).contains(&fraction)),
+            "插件返回的额度比例无效"
+        );
+        Ok(groups)
+    }
+
     async fn start(
         &self, path: &Path, manifest: &PluginManifest, config: &BTreeMap<String, String>,
     ) -> Result<Arc<Worker>> {
@@ -359,7 +376,12 @@ impl Plugins {
         for entry in entries.values() {
             let Some(worker) = &entry.worker else { continue; };
             if let Some(account) = &entry.manifest.account {
-                providers.push(Arc::new(AccountPlugin { worker: worker.clone(), protocols: [account.protocol.clone()], cost_description: account.cost_description.clone() }));
+                providers.push(Arc::new(AccountPlugin {
+                    worker: worker.clone(),
+                    protocols: [account.protocol.clone()],
+                    cost_description: account.cost_description.clone(),
+                    agent: entry.manifest.kind == PluginKind::Agent,
+                }));
             }
             if let Some(space) = &entry.manifest.embedding_space {
                 embeddings.insert(entry.manifest.id.clone(), Arc::new(WorkerEmbedding { worker: worker.clone(), space: format!("{}:{}", space, polaris_runtime::util::hash(&serde_json::to_string(&entry.settings.config).unwrap())) }) as Arc<dyn EmbeddingProvider>);
@@ -438,7 +460,7 @@ fn read_manifest(path: &Path) -> Result<PluginManifest> {
         "不支持此插件清单"
     );
     anyhow::ensure!(
-        manifest.account.is_some() == (manifest.kind == PluginKind::Account)
+        manifest.account.is_some() == matches!(manifest.kind, PluginKind::Account | PluginKind::Agent)
             && manifest.embedding_space.is_some() == (manifest.kind == PluginKind::Embedding)
             && manifest.browser_extension == (manifest.kind == PluginKind::Transport),
         "插件清单与功能类型不匹配"
@@ -547,6 +569,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_packages_publish_scoped_agents_and_live_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plugins, _, models) = setup(tmp.path()).await;
+        let profile = ProviderProfile {
+            id: "agent-profile".into(), name: "Agent".into(), protocol: "agent-test".into(),
+            model_catalog_url: None, endpoint: String::new(), default_model: "model".into(),
+        };
+        plugins.install(package("agent-test", "agent", VERSION)).await.unwrap();
+        let provider = models.provider(&profile.protocol).unwrap();
+        let client = provider.client(&profile).await.unwrap();
+        assert!(client.agent().is_some());
+        assert!(!client.supports_single_dispatch());
+        let groups = plugins.agent_usage(&profile).await.unwrap();
+        assert_eq!(groups[0].buckets[0].remaining_fraction, Some(0.0));
+        assert!(groups[0].buckets[0].reset_time.is_some());
+        assert_eq!(groups[0].buckets[1].remaining_fraction, None);
+        plugins.set_enabled("agent-test", false).await.unwrap();
+        assert!(models.provider(&profile.protocol).is_err());
+        assert!(plugins.agent_usage(&profile).await.is_err());
+        plugins.set_enabled("agent-test", true).await.unwrap();
+        assert!(plugins.agent_usage(&profile).await.is_ok());
+        plugins.remove("agent-test").await.unwrap();
+        assert!(plugins.agent_usage(&profile).await.is_err());
+    }
+
+    #[tokio::test]
     async fn account_proxy_preserves_isolated_execution_sessions() {
         let tmp = tempfile::tempdir().unwrap();
         let (plugins, _, models) = setup(tmp.path()).await;
@@ -558,6 +606,8 @@ mod tests {
         let provider = models.provider(&profile.protocol).unwrap();
         assert_eq!(provider.cost_description(&profile), "test quota");
         let client = provider.client(&profile).await.unwrap();
+        assert!(client.agent().is_none());
+        assert!(plugins.agent_usage(&profile).await.is_err());
         assert_eq!(client.execution_identity(), Some(42));
         let first = client.execution_session().unwrap();
         let second = client.execution_session().unwrap();
