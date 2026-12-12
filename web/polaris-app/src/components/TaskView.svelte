@@ -71,8 +71,12 @@
 
   const resolvedWorkspace = $derived(session.projectWorkspace);
 
+  const waitingForEffort = $derived(primary &&
+    typeof preferences[modelKey(primary.id, primary.default_model)] === "string" &&
+    session.modelCatalogs[primary.id]?.status === "loading");
+
   const canStart = $derived(
-    session.ready && !session.updating && Boolean(goal.trim() || clipboard.images.length) && !clipboard.reading && Boolean(resolvedWorkspace) && !busy && !changingModel,
+    session.ready && !session.updating && !waitingForEffort && Boolean(goal.trim() || clipboard.images.length) && !clipboard.reading && Boolean(resolvedWorkspace) && !busy && !changingModel,
   );
 
   async function start(): Promise<void> {
@@ -221,7 +225,7 @@
             {#if session.updating}<span role="status">Polaris 正在更新，暂时无法启动任务。</span>{/if}
             <button type="submit" class="primary launch-btn" disabled={!canStart}>
               <Play size={14} />
-              <span>{busy ? "正在启动…" : "开始任务"}</span>
+              <span>{busy ? "正在启动…" : waitingForEffort ? "正在读取思考档位…" : "开始任务"}</span>
             </button>
           </div>
         </div>

@@ -220,3 +220,52 @@ test('unreported levels leave reasoning at the provider default', async ({ page 
   await expect(page.getByRole('heading', { name: runningTask })).toBeVisible();
   expect(submitted[0]).not.toHaveProperty('reasoning');
 });
+
+test('a slow catalog preserves the saved effort and the editor saves and clears its URL', async ({ page }) => {
+  let respond!: () => void;
+  const url = 'https://provider.invalid/catalog?version=1';
+  const saved: (string | undefined)[] = [];
+  await page.addInitScript(() => {
+    localStorage.setItem('polaris.task-reasoning', JSON.stringify({
+      [JSON.stringify(['layout', 'layout-provider', 'layout-model'])]: 'future',
+    }));
+  });
+  await openFixtureApp(page, {
+    command(command, _attempt, socket, seq) {
+      switch (command.type) {
+        case 'list_providers': return {
+          type: 'provider_list', pending_login: null, protocols: ['openai'], providers: [{
+            profile: { id: providerId, name: 'Gateway', protocol: 'openai', endpoint: 'https://provider.invalid/v1',
+              default_model: models[0].id, model_catalog_url: url },
+            ready: true, has_key: true, account: null,
+          }],
+        };
+        case 'list_provider_models':
+          respond = () => socket.send(JSON.stringify({ seq, correlation: seq, payload: {
+            type: 'provider_models', provider_id: providerId, models,
+          } }));
+          return false;
+        case 'upsert_provider':
+          saved.push(command.model_catalog_url);
+          return { type: 'ok', correlation: seq };
+      }
+    },
+  });
+  await page.getByRole('textbox', { name: '任务目标' }).fill('使用已保存的档位');
+  await expect(page.getByRole('button', { name: /正在读取思考档位/ })).toBeDisabled();
+  respond();
+  await expect(page.getByRole('button', { name: '开始任务' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: /切换主模型/ })).toContainText('future');
+  await page.locator('.sidebar').getByRole('button', { name: '设置', exact: true }).click();
+  await page.getByRole('button', { name: '模型与账号', exact: true }).click();
+  await page.locator('.provider-main').click();
+  await page.getByText('显示名称、接口协议与模型目录').click();
+  const field = page.getByLabel('模型目录 URL', { exact: false });
+  await expect(field).toHaveValue(url);
+  for (const value of [url + '&next=2', '']) {
+    await field.fill(value);
+    await page.getByRole('button', { name: '保存 API 配置' }).click();
+    await expect.poll(() => saved.length).toBe(value ? 1 : 2);
+    expect(saved.at(-1)).toBe(value || undefined);
+  }
+});

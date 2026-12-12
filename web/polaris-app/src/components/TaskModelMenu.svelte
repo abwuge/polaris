@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Check, ChevronDown, Sparkles } from "@lucide/svelte";
+  import { Check, ChevronDown, LoaderCircle, Sparkles } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
   import TaskModelEffort from "./TaskModelEffort.svelte";
 
@@ -86,7 +86,12 @@
       effort={primary && getEffort(primary.id, primary.default_model)}
       onEffortChange={(effort) => { if (primary) onEffortChange(primary.id, primary.default_model, effort); }}
       onclick={() => { open = !open; }}>
-      <Sparkles size={13} /> <span>{primaryModel?.name ?? primary?.default_model}</span> <ChevronDown size={12} />
+      {#if primary && session.modelCatalogs[primary.id]?.status === "loading"}
+        <LoaderCircle size={13} class="spin" aria-label="正在加载模型目录" />
+      {:else}
+        <Sparkles size={13} />
+      {/if}
+      <span>{primaryModel?.name ?? primary?.default_model}</span> <ChevronDown size={12} />
     </TaskModelEffort>
   {/key}
   {#if open}
