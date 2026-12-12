@@ -1,0 +1,56 @@
+//! A role assignment runs inside the provider's agent, with scoped host tools.
+//! An agent never receives a raw inference request or replay history.
+use crate::llm::{FunctionCall, ModelId, TokenUsage};
+use anyhow::Result;
+use async_trait::async_trait;
+use polaris_core::ImageAttachment;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentAssignment {
+    pub model: ModelId,
+    pub instructions: String,
+    pub goal: String,
+    pub images: Vec<ImageAttachment>,
+    /// Named functions with description and JSON Schema parameters.
+    pub tools: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentInput {
+    ToolResult {
+        call_id: String,
+        content: String,
+        is_error: bool,
+    },
+    Message {
+        text: String,
+        images: Vec<ImageAttachment>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentEvent {
+    Text(String),
+    /// Only an actual call to the scoped tool service can emit this event.
+    Tool(FunctionCall),
+    /// One prompt completed. A follow-up can continue this assignment.
+    Finished {
+        usage: Option<TokenUsage>,
+    },
+    Failed(String),
+}
+
+#[async_trait]
+pub trait AgentSession: Send + Sync {
+    async fn input(&self, input: AgentInput) -> Result<()>;
+    async fn poll(&self) -> Result<Vec<AgentEvent>>;
+}
+
+#[async_trait]
+pub trait AgentClient: Send + Sync {
+    async fn start(&self, assignment: AgentAssignment) -> Result<Box<dyn AgentSession>>;
+}

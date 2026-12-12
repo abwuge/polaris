@@ -272,6 +272,8 @@ pub struct GeneratedImage {
 /// the lifetime of one executor without exposing it to the runtime.
 #[async_trait]
 pub trait LlmClient: Send + Sync {
+    /// Whole assignments use this capability exclusively.
+    fn agent(&self) -> Option<&dyn crate::agent::AgentClient> { None }
     /// Accepts function definitions and returns native calls with replayable IDs.
     fn supports_native_tools(&self) -> bool { false }
     /// Process-local identity of a binding, including the endpoint and credential.
