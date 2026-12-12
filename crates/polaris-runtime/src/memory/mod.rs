@@ -612,7 +612,7 @@ impl MemoryService {
         let (mut scores, tokens, complete, vectors) = if read_id.is_some() || records.is_empty() {
             (vec![HashMap::new(); texts.len()], 0, true, HashMap::new())
         } else {
-            self.search_queries(&settings.embedding, &records, &texts).await?
+            self.search_queries(&settings.embedding, &records, &texts, lookup.is_some()).await?
         };
         for (found, query) in scores.iter_mut().zip(&texts) {
             retrieval::calibrate(found, query, lookup.is_some());
@@ -964,6 +964,11 @@ pub(crate) fn query_words(query: &str) -> Vec<String> {
         .filter(|w| w.len() > 1)
         .map(str::to_owned)
         .collect();
+    // In a mixed-script query a technical name may directly adjoin prose.
+    if !q.is_ascii() {
+        words.extend(q.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| word.len() > 1).map(str::to_owned));
+    }
     let chars: Vec<_> = q.chars().collect();
     for size in [2, 3] {
         for w in chars.windows(size) {

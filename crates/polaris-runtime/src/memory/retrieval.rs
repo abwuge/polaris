@@ -1,6 +1,6 @@
 //! Candidate discovery is transient. Reusable evidence is keyed by immutable
 //! source identity in acquisition, not by an entire scored corpus per query.
-use super::{lexical_score, query_words, MemoryService};
+use super::{query_words, MemoryService};
 use crate::store::Result;
 use polaris_core::{EmbeddingSettings, MemoryPurpose, MemoryRecord};
 use std::collections::{BTreeSet, HashMap};
@@ -14,16 +14,36 @@ pub(super) struct Match {
     pub matched: Vec<usize>,
     pub entrance: f32,
     title_terms: Vec<usize>,
+    global: bool,
+    named_topic: bool,
     indexed: bool,
 }
 
 type Scores = HashMap<String, Match>;
 pub(super) type Vectors = HashMap<String, Vec<f32>>;
 
-fn search_text(record: &MemoryRecord, words: &[String]) -> Match {
-    let title = lexical_score(words, &record.title.to_lowercase());
+// Match complete Latin tokens in unsolicited results. In particular a short
+// field name in source code must not match the middle of an unrelated word.
+fn contains_term(text: &str, word: &str) -> bool {
+    if !word.is_ascii() {
+        return text.contains(word);
+    }
+    let bytes = text.as_bytes();
+    text.match_indices(word).any(|(start, _)| {
+        (start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
+            && !bytes.get(start + word.len()).is_some_and(u8::is_ascii_alphanumeric)
+    })
+}
+
+fn search_text(record: &MemoryRecord, words: &[String], explicit: bool) -> Match {
+    let hit = |text: &str, word: &str| if explicit { text.contains(word) } else { contains_term(text, word) };
+    let coverage = |text: &str| {
+        words.iter().filter(|word| hit(text, word)).count() as f32 / words.len().max(1) as f32
+    };
+    let heading = record.title.to_lowercase();
+    let title = coverage(&heading);
     let entrance = record.paths.iter().filter(|p| !p.disclosure.is_empty() &&
-        lexical_score(words, &p.disclosure.to_lowercase()) > 0.2)
+        coverage(&p.disclosure.to_lowercase()) > 0.2)
         .map(|p| p.priority.clamp(0, 100) as f32 / 100.0).fold(0.0, f32::max);
     let mut best = Match { entrance, ..Default::default() };
     // A reviewed decision/lesson is one knowledge unit with its qualifications.
@@ -50,15 +70,26 @@ fn search_text(record: &MemoryRecord, words: &[String]) -> Match {
     for stop in cuts {
         let part=&record.content[byte_start..stop];
         let end=offset + part.chars().count();
-        let score=lexical_score(words,&part.to_lowercase());
+        let score=coverage(&part.to_lowercase());
         if best.end == 0 || score>best.lexical { best.start=offset;best.end=end;best.lexical=score; }
         offset=end;byte_start=stop;
     }
-    let heading = record.title.to_lowercase();
-    best.title_terms = words.iter().enumerate().filter(|(_, w)| heading.contains(w.as_str())).map(|(i, _)| i).collect();
+    best.title_terms = words.iter().enumerate().filter(|(_, w)| hit(&heading, w)).map(|(i, _)| i).collect();
+    best.global = record.scope == "global";
+    if best.global && !explicit {
+        // A named subject at the start of a title or a distinctive identifier
+        // (including acronyms) is useful even inside a long mixed-language goal.
+        best.named_topic = record.title.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty()).any(|name| {
+                name.len() >= 3 && (record.title.starts_with(name)
+                    || name.bytes().skip(1).any(|b| b.is_ascii_uppercase()))
+                    && name.bytes().any(|b| b.is_ascii_alphabetic())
+                    && words.binary_search(&name.to_ascii_lowercase()).is_ok()
+            });
+    }
     best.lexical = title.max(best.lexical);
     let evidence = format!("{} {}",record.title,passage(&record.content,best.start,best.end)).to_lowercase();
-    best.matched = words.iter().enumerate().filter(|(_,w)| evidence.contains(w.as_str())).map(|(i,_)| i).collect();
+    best.matched = words.iter().enumerate().filter(|(_,w)| hit(&evidence, w)).map(|(i,_)| i).collect();
     best
 }
 
@@ -66,7 +97,7 @@ impl MemoryService {
     /// Score eligible source records for unmet needs. Vector reads are keyed to
     /// this candidate set; a failed plugin yields lexical discovery immediately.
     pub(super) async fn search_queries(
-        &self, settings: &EmbeddingSettings, records: &[MemoryRecord], texts: &[String],
+        &self, settings: &EmbeddingSettings, records: &[MemoryRecord], texts: &[String], explicit: bool,
     ) -> Result<(Vec<Scores>, u32, bool, Vectors)> {
         let mut docs = Vectors::new();
         let mut billed = 0;
@@ -101,7 +132,7 @@ impl MemoryService {
             let words = query_words(query);
             let mut found = HashMap::new();
             for r in records {
-                let mut m = search_text(r, &words);
+                let mut m = search_text(r, &words, explicit);
                 if let Some(value) = encoded.get(i).zip(docs.get(&r.id)).and_then(|(q,v)| super::cosine(q,v)) {
                     m.semantic = value; m.indexed = true;
                 }
@@ -234,8 +265,19 @@ pub(super) fn calibrate(
         // A lone incidental word in a long request is common. A complete
         // short query or several terms identifying a small part of this corpus
         // can justify unsolicited memory. Explicit search can be broader.
-        let grounded = count > 0
-            && (full_match
+        let unusual = found.semantic > q3 + 1.5 * (q3 - q1) && cosines.len() >= 4;
+        // Across workspaces require evidence of the decision's topic. Sparse
+        // coincidence in a long body cannot establish that its conditions apply.
+        let shared_topic = found.title_terms.iter().filter(|&&i| {
+            let word = &words[i];
+            if word.is_ascii() { word.len() >= 4 && word.bytes().any(|b| b.is_ascii_alphabetic()) }
+            else { word.chars().count() >= 3 }
+        }).take(2).count() == 2;
+        let named = found.global && found.named_topic;
+        let relevant = !found.global || explicit || named || shared_topic || unusual
+            || (full_match && topic_anchor);
+        let grounded = relevant && count > 0
+            && (named || full_match
                 || salient_short_query
                 || (count >= 2 && mass >= information * 0.5
                     && (explicit || topic_anchor || mass >= attainable * 0.5))
@@ -246,7 +288,6 @@ pub(super) fn calibrate(
         } else {
             0.0
         };
-        let unusual = found.semantic > q3 + 1.5 * (q3 - q1) && cosines.len() >= 4;
         found.semantic = if found.indexed && highest > median && (grounded || explicit && unusual) {
             ((found.semantic - median) / (highest - median)).clamp(0.0, 1.0)
         } else {

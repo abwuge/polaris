@@ -90,13 +90,13 @@ async fn search_forks_by_current_need_and_revision_without_persisting_corpus_sco
     r.content = "amber".into();
     let old = service.store.memory_commit(r, 0, "user", "fixture").await.unwrap().after;
     let settings = EmbeddingSettings::default();
-    let (fork, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&old), &["amber".into(), "indigo".into()]).await.unwrap();
+    let (fork, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&old), &["amber".into(), "indigo".into()], false).await.unwrap();
     assert_eq!(fork[0][&old.id].lexical, 1.0);
     assert_eq!(fork[1][&old.id].lexical, 0.0);
     let mut edit = old.clone();
     edit.content = "indigo".into();
     let revised = service.store.memory_commit(edit, old.version, "user", "revision").await.unwrap().after;
-    let (changed, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&revised), &["indigo".into()]).await.unwrap();
+    let (changed, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&revised), &["indigo".into()], false).await.unwrap();
     assert_eq!(changed[0][&old.id].lexical, 1.0);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM sqlite_schema WHERE name='memory_searches'")
         .fetch_one(&service.store.pool).await.unwrap(),0);
@@ -921,4 +921,49 @@ async fn recall_revision_tracks_changes_to_global_and_project_evidence() {
     moved.scope = tempfile::tempdir().unwrap().path().to_string_lossy().into_owned();
     service.store.memory_commit(moved, 1, "user", "move").await.unwrap();
     assert_ne!(stamp().await.unwrap(), indexed);
+}
+
+#[tokio::test]
+async fn global_recall_requires_a_topic_but_explicit_search_can_find_incidental_terms() {
+    let (_workspace, service, task) = setup().await;
+    let source = service.store.memory_evidence(task, "user_statement", "test condition").await.unwrap();
+    let mut records = Vec::new();
+    for (title, content) in [
+        ("FetchBox handles browser events", "A browser may miss events when FetchBox owns downloads."),
+        ("Scientific production completion evidence", "After interruption verify production samples and completion records."),
+        ("GridPool 并行作业和机器数", "批处理任务应核对物理机器数和完成记录。"),
+        ("测试验证与物理分析样本", "小样本的验证结果不能代替物理分析。"),
+    ] {
+        let mut item = record("global", source.id.clone());
+        item.purpose = Some(MemoryPurpose::CausalLesson);
+        item.title = title.into();
+        item.content = content.into();
+        item.paths[0].disclosure = "events".into();
+        item.paths[0].priority = 100;
+        records.push(service.store.memory_commit(item, 0, "user", "fixture").await.unwrap().after.id);
+    }
+    let assignment = "在组件展示已完成任务的质检记录，核对用户所需的验证结果。session.events includes event id, checks and evidence fields.";
+    let auto = service.compose(task, AgentRole::Executor, assignment).await.unwrap();
+    assert!(auto.packet.items.is_empty(), "{:?}", auto.packet.items);
+    for (index, topic) in ["处理FetchBox下载", "scientific production", "核对GridPool并行作业","物理分析样本"].iter().enumerate() {
+        let usage = service.compose(task, AgentRole::QualityGate, topic).await.unwrap();
+        assert!(usage.packet.items.iter().any(|i| i.memory_id == records[index]), "{topic}");
+    }
+    let query = "events";
+    let lookup = crate::executor::MemoryLookup::Search { query: query.into(), after: None };
+    let (usage, _, _, _) = service.compose_queries(task, AgentRole::Executor, vec![("explicit", query)],
+        RecallInput { lookup: Some(&lookup), ..Default::default() }).await.unwrap();
+    assert!(usage.packet.items.iter().any(|i| i.memory_id == records[0]));
+}
+
+#[tokio::test]
+async fn short_field_names_do_not_match_inside_other_ascii_words() {
+    let (workspace, service, task) = setup().await;
+    let source = service.store.memory_evidence(task, "user_statement", "fact").await.unwrap();
+    let mut item = record(workspace.path().to_str().unwrap(), source.id);
+    item.title = "Validation evidence".into();
+    item.content = "A valid measurement".into();
+    item.paths.clear();
+    service.store.memory_commit(item, 0, "user", "fixture").await.unwrap();
+    assert!(service.compose(task, AgentRole::Executor, "id").await.unwrap().packet.items.is_empty());
 }

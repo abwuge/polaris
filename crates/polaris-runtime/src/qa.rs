@@ -206,8 +206,9 @@ impl QualityGate {
                 self.client.complete(request).await
             });
             let (result, compact_usage,_) = if let Some(context) = &execution {
+                // Shell bodies are review evidence, not a second historical query.
                 let need = std::iter::once(context.information_need)
-                    .chain(dod.criteria.iter().chain(&dod.checks).map(String::as_str))
+                    .chain(dod.criteria.iter().map(String::as_str))
                     .collect::<Vec<_>>().join("\n");
                 let frame = crate::acquisition::Frame {
                     workspace: context.workspace.to_owned(), need,

@@ -62,7 +62,7 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
     let reviewer = Arc::new(Reviewer::default());
     let dod = Verification {
         criteria: vec!["viewport geometry".into()],
-        checks: vec![],
+        checks: vec!["printf 'nginx production deployment server'".into()],
     };
     let outputs = vec!["nginx production deployment server".to_owned()];
     let subject = Some(AgentId::new());
