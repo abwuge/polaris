@@ -725,7 +725,7 @@ impl RunContext {
                             .into_iter()
                             .filter(|e| {
                                 e.agent_id.is_some_and(|id| review_roles.contains(&id))
-                                    && !matches!(e.kind, EventKind::RoleActivity { .. } | EventKind::ExecutorExited { .. })
+                                    && !matches!(e.kind, EventKind::RoleActivity { .. } | EventKind::QualityReview { .. } | EventKind::ExecutorExited { .. })
                                     && !(e.agent_id == Some(node.id) && matches!(e.kind, EventKind::AgentChanged { .. }))
                             })
                             .map(|mut event| {
@@ -771,16 +771,20 @@ impl RunContext {
                         current_reasons.sort();
                         current_reasons.dedup();
                         review_goal.push_str(&format!("\nRequired independent review scope: {}", current_reasons.join("; ")));
+                        // Serialize the shared role's running/completed pair and verdict,
+                        // not just the model calls inside QualityGate.
+                        let _review = self.qa_node.lock().await;
                         let tokens_used = self.usage.lock().await.tokens_used;
                         let review_tokens_left = self.runner.config.budget.max_tokens
                             .map(|limit| limit.saturating_sub(tokens_used));
-                        self
+                        let outcome = self
                             .call(
                                 &quality,
                                 &binding.model,
                                 "独立核对当前交付与实际证据",
                                 Some(stop),
-                                qa.evaluate_at(
+                                async {
+                                let (mut verdict, usage) = qa.evaluate_at(
                                     self.task,
                                     crate::qa::AcceptanceEvidence {
                                         subject: Some(node.id),
@@ -793,9 +797,16 @@ impl RunContext {
                                     },
                                     &check_results,
                                     Some(crate::qa::ReviewContext{workspace:&workspace, task_tokens_left:review_tokens_left, information_need:&information_need, accepted:accepted.as_ref()}),
-                                ),
+                                ).await?;
+                                // The same reason also appears in completed role activity.
+                                verdict.reason = self.runner.store.redact(&verdict.reason).await;
+                                Ok((verdict, usage))
+                                },
                             )
-                            .await?
+                            .await?;
+                        self.publish_review(quality.id, node.id, &outcome, &execution_events,
+                            evidence.as_ref().map(|changes| changes.paths.as_str())).await?;
+                        outcome
                         };
                         control.review.reviewed_text_revision |= text_revision;
                         control.review.outcome = Some(outcome.clone());
@@ -1171,6 +1182,59 @@ impl RunContext {
                 return Ok(());
             }
         }
+    }
+
+    async fn publish_review(
+        &self,
+        reviewer: AgentId,
+        subject: AgentId,
+        outcome: &VerificationOutcome,
+        events: &[Event],
+        paths: Option<&str>,
+    ) -> Result<()> {
+        if !outcome.independent_reviewed {
+            return Ok(());
+        }
+        let store = &self.runner.store;
+        // A crash can leave a durable QA verdict but no executor checkpoint.
+        // Use the final model turn, not usage or verdict text: two genuine
+        // reviews may be identical. Keep this private key out of telemetry.
+        let turn = store.context_state_text_field(
+            self.task, reviewer, &format!("review:{subject}"), "$.last_turn[1]",
+        ).await?;
+        let stream = format!("published-review:{subject}");
+        if let Some(turn) = turn {
+            if let Some((previous, after)) = store.context_state::<(String, EventSeq)>(
+                self.task, reviewer, &stream,
+            ).await? {
+                if previous == turn && store.events_after(self.task, after).await?.iter().any(|event| {
+                    event.agent_id == Some(reviewer)
+                        && matches!(event.kind, EventKind::QualityReview { subject: id, .. } if id == subject)
+                }) {
+                    return Ok(());
+                }
+            }
+            // Persist the lower bound first so a restart on either side of
+            // append_event can distinguish a missing event from a replay.
+            let after = store.last_event_seq(self.task).await?;
+            store.put_context_state(self.task, reviewer, &stream, &(turn, after)).await?;
+        }
+        let secrets = store.cached_secrets().await;
+        let redact = |s: &str| crate::secrets::redact_with_secrets(s, secrets.as_deref());
+        let checks = outcome.check_results.iter().map(|check| {
+            format!("{}（退出码：{}）", redact(&check.command), check.exit_code)
+        }).collect();
+        let mut evidence: Vec<_> = events.iter().map(|event| format!("事件 #{}", event.seq)).collect();
+        evidence.extend(paths.unwrap_or_default().lines().map(redact));
+        self.emit(reviewer, EventKind::QualityReview {
+            subject,
+            passed: outcome.passed,
+            reason: outcome.reason.clone(),
+            criteria: outcome.criteria.iter().map(|s| redact(s)).collect(),
+            checks,
+            evidence,
+        }, None).await?;
+        Ok(())
     }
 
     async fn publish_check(&self, agent: AgentId, result: &crate::verification::CheckResult) -> Result<()> {

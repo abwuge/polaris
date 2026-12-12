@@ -28,6 +28,7 @@
   import ToolStepGroup from "./ToolStepGroup.svelte";
   import ChatMessageRow from "./ChatMessageRow.svelte";
   import ChatComposer from "./ChatComposer.svelte";
+  import QualityHistory from "./QualityHistory.svelte";
 
   let {
     session,
@@ -102,7 +103,11 @@
   let resendError = $state<{ key: string; message: string } | null>(null);
   let showBrief = $state(false);
   let viewport: HTMLDivElement;
-  let follow = $state(true);
+  const qualityDM = $derived(mode === "dm" && agentNode?.role === "quality_gate");
+  // A new channel mounts a new thread. Start quality DMs at the report until
+  // the reader scrolls to the conversation or sends a follow-up.
+  let follow = $state<boolean>();
+  const following = $derived(follow ?? !qualityDM);
 
   let contextMenu = $state<{
     x: number;
@@ -153,7 +158,7 @@
     failedTask;
     failure;
     retryError;
-    if (follow) {
+    if (following) {
       void tick().then(() => {
         if (viewport) viewport.scrollTop = viewport.scrollHeight;
       });
@@ -414,7 +419,7 @@
           class:failed={agentNode.status === "failed"}
           class:waiting={agentNode.status === "waiting"}
         >
-          {agentStatusLabel(agentNode.status)}
+          {qualityDM ? "执行状态：" : ""}{agentStatusLabel(agentNode.status)}
         </span>
       </div>
       {#if hasBrief}
@@ -479,6 +484,10 @@
           viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 90;
       }}
     >
+      {#if qualityDM && agentNode}
+        <QualityHistory {session} reviewer={agentNode} />
+      {/if}
+
       {#if initialMessage || initialImages.length}
         <article
           class="msg static-msg from-user"
@@ -637,7 +646,7 @@
       {/if}
     </div>
 
-    {#if !follow && messages.length > 3}
+    {#if !following && messages.length > 3}
       <button
         type="button"
         class="jump-bottom"

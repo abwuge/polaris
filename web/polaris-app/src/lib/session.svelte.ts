@@ -573,16 +573,15 @@ export class Session {
         if (this.selected === event.task_id) {
           const incoming = event.event;
           const last = this.events.at(-1);
-          if (!last || incoming.seq > last.seq) {
-            const next = this.events.length >= 500
-              ? [...this.events.slice(-499), incoming]
-              : [...this.events, incoming];
-            this.events = next;
-          } else if (!this.events.some((e) => e.seq === incoming.seq)) {
-            this.events = [...this.events, incoming].sort((a, b) => a.seq - b.seq).slice(-500);
-          } else {
-            break;
-          }
+          const outOfOrder = last && incoming.seq <= last.seq;
+          if (outOfOrder && this.events.some((e) => e.seq === incoming.seq)) break;
+          const next = [...this.events, incoming];
+          if (outOfOrder) next.sort((a, b) => a.seq - b.seq);
+          // Match Store::recent_events: review history survives telemetry churn.
+          this.events = next.length <= 500 ? next : next.filter(({ kind }, i) =>
+            i >= next.length - 500 ||
+            (kind.type === 'role_activity' && kind.role === 'quality_gate'),
+          );
           if (incoming.kind.type === 'task_title_changed') {
             this.taskTitle = incoming.kind.title;
           } else if (incoming.kind.type === 'agent_changed') {

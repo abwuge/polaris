@@ -934,6 +934,33 @@ async fn revised_cache_explanation_is_reviewed_and_delivered_without_new_tool_ev
 }
 
 #[tokio::test]
+async fn quality_review_records_rejection_and_repair_in_order() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![edit("result.txt", "draft"), done(), edit("result.txt", "final"), done()]);
+    let quality = Script::new(vec![
+        json!({"passed":false,"reason":"draft remains"}),
+        json!({"passed":true,"reason":"final verified"}),
+    ]);
+    let (runner, store) = setup(&work, &db, root.clone(), root.clone(), root, quality).await;
+    let report = run_checked_fixture(&runner, &store, "write final result".into(), dod(&[])).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    let agents = store.agents(report.task_id).await.unwrap();
+    let reviewer = agents.iter().find(|n| n.role == AgentRole::QualityGate).unwrap();
+    let assistant = agents.iter().find(|n| n.role == AgentRole::Assistant).unwrap();
+    let mut reviews = vec![];
+    for e in store.recent_events(report.task_id, 1).await.unwrap() {
+        if let EventKind::QualityReview { subject, passed, reason, evidence, .. } = e.kind {
+            assert_eq!(e.agent_id, Some(reviewer.id));
+            assert_eq!(subject, assistant.id);
+            assert!(!evidence.is_empty());
+            reviews.push((passed, reason));
+        }
+    }
+    assert_eq!(reviews, [(false, "draft remains".to_string()), (true, "final verified".to_string())]);
+}
+
+#[tokio::test]
 async fn unchanged_rejected_delivery_does_not_trigger_another_model_review() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();

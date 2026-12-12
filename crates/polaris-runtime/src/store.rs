@@ -1192,11 +1192,17 @@ impl Store {
         Ok(EventSeq(s.unwrap_or(0) as u64))
     }
 
+    /// Keep review rounds and their activity (including summary-only tasks)
+    /// outside the rolling window, in the same snapshot as the live cursor.
     pub async fn recent_events(&self, task_id: TaskId, limit: u32) -> Result<Vec<Event>> {
         let rows = sqlx::query(
             "SELECT seq, timestamp, kind_json, executor_intent, agent_id
-             FROM events WHERE task_id = ?
-             ORDER BY seq DESC LIMIT ?",
+             FROM events WHERE task_id = ?1 AND (
+                 seq IN (SELECT seq FROM events WHERE task_id = ?1 ORDER BY seq DESC LIMIT ?2)
+                 OR kind_type = 'quality_review'
+                 OR (kind_type = 'role_activity'
+                     AND json_extract(kind_json, '$.role') = 'quality_gate')
+             ) ORDER BY seq DESC",
         )
         .bind(task_id.0.to_string())
         .bind(limit as i64)
@@ -1493,6 +1499,7 @@ fn event_kind_columns(kind: &EventKind) -> (&'static str, i64, i64, Option<i64>)
             i64::from(*output_tokens),
             cached_input_tokens.map(i64::from),
         ),
+        EventKind::QualityReview { .. } => ("quality_review", 0, 0, None),
         EventKind::ToolCall(_) => ("tool_call", 0, 0, None),
         EventKind::SelfReport { .. } => ("self_report", 0, 0, None),
         EventKind::ExecutorExited { .. } => ("executor_exited", 0, 0, None),

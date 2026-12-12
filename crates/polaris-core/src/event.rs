@@ -105,6 +105,15 @@ pub enum EventKind {
         output_tokens: u32,
         cached_input_tokens: Option<u32>,
     },
+    /// One independent verdict. The event agent is the reviewer, not the subject.
+    QualityReview {
+        subject: super::AgentId,
+        passed: bool,
+        reason: String,
+        criteria: Vec<String>,
+        checks: Vec<String>,
+        evidence: Vec<String>,
+    },
     ToolCall(ToolCall),
     /// Executor reported its own progress / self-assessment. Advisory only;
     /// completion authority lives in QA.

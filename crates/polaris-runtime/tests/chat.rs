@@ -218,6 +218,41 @@ async fn new_user_guidance_appends_to_an_execution_prompt() {
 }
 
 #[tokio::test]
+async fn quality_history_survives_reopen_outside_recent_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let store = Store::open(&path).await.unwrap();
+    let t = team(&store).await;
+    let other = team(&store).await;
+    let start = store.last_event_seq(t.task).await.unwrap().0;
+    let activity = |role| EventKind::RoleActivity {
+        role, status: RoleStatus::Completed, model: "test".into(),
+        summary: "summary only".into(), input_tokens: 0, output_tokens: 0,
+        cached_input_tokens: None,
+    };
+    let review = |passed| EventKind::QualityReview {
+        subject: t.root, passed, reason: "review reason".into(),
+        criteria: vec![], checks: vec![], evidence: vec![],
+    };
+    for (i, kind) in [activity(AgentRole::QualityGate), review(false),
+        activity(AgentRole::Assistant), review(true), activity(AgentRole::Assistant)]
+        .into_iter().enumerate()
+    {
+        store.append_event(&Event {
+            task_id: t.task, seq: EventSeq(start + i as u64 + 1), timestamp: chrono::Utc::now(),
+            agent_id: Some(t.quality), kind, executor_intent: None,
+        }).await.unwrap();
+    }
+    drop(store);
+    let reopened = Store::open(&path).await.unwrap();
+    let snapshot = reopened.recent_events(t.task, 2).await.unwrap();
+    assert_eq!(snapshot.iter().map(|e| e.seq.0 - start).collect::<Vec<_>>(), [1, 2, 4, 5]);
+    assert!(matches!(snapshot[1].kind, EventKind::QualityReview { passed: false, .. }));
+    assert!(matches!(snapshot[2].kind, EventKind::QualityReview { passed: true, .. }));
+    assert!(reopened.recent_events(other.task, 2).await.unwrap().iter().all(|e| e.agent_id != Some(t.quality)));
+}
+
+#[tokio::test]
 async fn broadcast_requires_confirmation_and_cannot_address_other_task_members() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("db")).await.unwrap();
