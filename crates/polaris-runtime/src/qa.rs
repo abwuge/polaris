@@ -1,5 +1,9 @@
 //! Independent review. Only a fresh, explicit decision can request a workspace check.
 
+mod agent;
+
+const PROMPT: &str = include_str!("../../../prompts/qa.md");
+
 use crate::verification::{CheckResult, FailedCheck, VerificationOutcome};
 use crate::llm::{LlmClient, LlmError, Message, ModelId, Role, TokenUsage};
 use crate::roles::{message_request, parse_response, RoleError, RoleResult};
@@ -24,6 +28,21 @@ pub(crate) struct ReviewContext<'a> {
     pub task_tokens_left: Option<u64>,
     pub information_need: &'a str,
     pub accepted: Option<&'a polaris_core::ChatMessage>,
+}
+
+impl ReviewContext<'_> {
+    fn frame(&self, dod: &Verification, spent: TokenUsage) -> crate::acquisition::Frame {
+        // Shell bodies are review evidence, not a second historical query.
+        let need = std::iter::once(self.information_need)
+            .chain(dod.criteria.iter().map(String::as_str))
+            .collect::<Vec<_>>().join("\n");
+        crate::acquisition::Frame {
+            workspace: self.workspace.to_owned(),
+            need,
+            task_tokens_left: self.task_tokens_left.map(|left| left.saturating_sub(u64::from(spent.total()))),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -134,6 +153,12 @@ impl QualityGate {
                 return Ok((ReviewStep::Verdict(verdict.clone()), TokenUsage::default()));
             }
         }
+        let reviewer = self.client.agent();
+        if reviewer.is_some() {
+            // An independent agent owns its own context. Never suppress evidence
+            // based on receipts or replay a decision from a previous session.
+            history = ReviewHistory::default();
+        }
         let mut recovered=if let Some((signature,id))=&history.last_turn {
             if signature==&evidence_signature {
                 crate::llm::durable::receipt(&self.store,task_id,self.quality,&cache_key,*id)
@@ -176,71 +201,69 @@ impl QualityGate {
         let mut unconfirmed = false;
         let parsed = loop {
             let from_history = recovered.is_some();
-            let response=if let Some(response)=recovered.take() { response } else {
-            let submission = if let Some(ids) = &requested {
-                Message { role: Role::User, images: vec![],
-                    content: serde_json::json!({
-                        "opened_evidence": outputs.iter().chain(&checks).filter(|(id,_)|ids.contains(id))
-                            .map(|(_,body)|body).collect::<Vec<_>>(),
-                        "review": "Continue the same acceptance review using these requested original receipts."
-                    }).to_string() }
+            let submission = || history.submission(&evidence, &checks, &missing_checks, new_outputs, accepted,
+                SubmissionOptions { by_reference, workspace: execution.is_some(), unconfirmed });
+            let (decision, usage) = if let Some(response) = recovered.take() {
+                parse_response::<ReviewDecision>(response)?
+            } else if let Some(reviewer) = reviewer {
+                agent::review(
+                    reviewer, model, submission(), agent::Receipts { outputs: &outputs, checks: &checks },
+                    execution.as_ref().map(|context| context.frame(dod, spent)),
+                ).await?
             } else {
-                history.submission(&evidence, &checks, &missing_checks, new_outputs, accepted,
-                    SubmissionOptions { by_reference, workspace: execution.is_some(), unconfirmed })
-            };
-            let request=message_request(model,include_str!("../../../prompts/qa.md"),Some(cache_key.clone()),vec![submission]);
-            let turn_id=uuid::Uuid::new_v4();
-            let mut next=history.clone();
-            next.last_turn=Some((evidence_signature.clone(),turn_id));
-            if let Some(ids)=&requested {
-                next.evidence_ids.extend(ids.iter().cloned());
-            } else {
-                next.accepted_boundary=boundary;
-                next.task=Some(task_id);
-                next.subject=evidence.subject;
-                next.goal=evidence.goal.to_owned();
-                next.last_event=evidence.events.last().map(|event|event.seq).or(history.last_event);
-                // Listing a receipt and opening its body are distinct. Keep the
-                // listing stable even if the first review only saw references.
-                next.last_output_ids=outputs.iter().map(|(id,_)|id.clone()).collect();
-                if !by_reference {next.evidence_ids.extend(new_outputs.iter().map(|(id,_)|id.clone()));}
-            }
-            let call=crate::llm::durable::complete_window(&context_settings,self.limits,turn_id,async {
-                crate::llm::durable::stage(stream.clone(),&next)?;
-                self.client.complete(request).await
-            });
-            let (result, compact_usage,_) = if let Some(context) = &execution {
-                // Shell bodies are review evidence, not a second historical query.
-                let need = std::iter::once(context.information_need)
-                    .chain(dod.criteria.iter().map(String::as_str))
-                    .collect::<Vec<_>>().join("\n");
-                let frame = crate::acquisition::Frame {
-                    workspace: context.workspace.to_owned(), need,
-                    task_tokens_left:context.task_tokens_left.map(|left|left.saturating_sub(u64::from(spent.total()))),
-                    ..Default::default()
+                let submission = if let Some(ids) = &requested {
+                    Message { role: Role::User, images: vec![],
+                        content: serde_json::json!({
+                            "opened_evidence": outputs.iter().chain(&checks).filter(|(id,_)|ids.contains(id))
+                                .map(|(_,body)|body).collect::<Vec<_>>(),
+                            "review": "Continue the same acceptance review using these requested original receipts."
+                        }).to_string() }
+                } else {
+                    submission()
                 };
-                crate::acquisition::FRAME.scope(frame,call).await
-            } else {call.await};
-            spent.add(compact_usage);
-            match result {
-                Ok(response) => {
-                    history=next;
-                    if let Some(ids)=requested.take() {opened.extend(ids);}
-                    response
+                let request=message_request(model,PROMPT,Some(cache_key.clone()),vec![submission]);
+                let turn_id=uuid::Uuid::new_v4();
+                let mut next=history.clone();
+                next.last_turn=Some((evidence_signature.clone(),turn_id));
+                if let Some(ids)=&requested {
+                    next.evidence_ids.extend(ids.iter().cloned());
+                } else {
+                    next.accepted_boundary=boundary;
+                    next.task=Some(task_id);
+                    next.subject=evidence.subject;
+                    next.goal=evidence.goal.to_owned();
+                    next.last_event=evidence.events.last().map(|event|event.seq).or(history.last_event);
+                    // Listing a receipt and opening its body are distinct. Keep the
+                    // listing stable even if the first review only saw references.
+                    next.last_output_ids=outputs.iter().map(|(id,_)|id.clone()).collect();
+                    if !by_reference {next.evidence_ids.extend(new_outputs.iter().map(|(id,_)|id.clone()));}
                 }
-                // Only the as-yet unsent submission may be reduced to source
-                // references. Never throw away the accepted review timeline.
-                Err(error @ LlmError::TaskBudget { remaining, embedding_tokens, .. }) => {
-                    spent.embedding_tokens = spent.embedding_tokens.saturating_add(embedding_tokens);
-                    if remaining > 0 && requested.is_none() && !by_reference && !new_outputs.is_empty() {
-                        by_reference = true; continue;
-                    } else { return Err(RoleError::from_model(error, spent)); }
+                let call=crate::llm::durable::complete_window(&context_settings,self.limits,turn_id,async {
+                    crate::llm::durable::stage(stream.clone(),&next)?;
+                    self.client.complete(request).await
+                });
+                let (result, compact_usage,_) = if let Some(context) = &execution {
+                    crate::acquisition::FRAME.scope(context.frame(dod, spent),call).await
+                } else {call.await};
+                spent.add(compact_usage);
+                match result {
+                    Ok(response) => {
+                        history=next;
+                        if let Some(ids)=requested.take() {opened.extend(ids);}
+                        parse_response::<ReviewDecision>(response)?
+                    }
+                    // Only the as-yet unsent submission may be reduced to source
+                    // references. Never throw away the accepted review timeline.
+                    Err(error @ LlmError::TaskBudget { remaining, embedding_tokens, .. }) => {
+                        spent.embedding_tokens = spent.embedding_tokens.saturating_add(embedding_tokens);
+                        if remaining > 0 && requested.is_none() && !by_reference && !new_outputs.is_empty() {
+                            by_reference = true; continue;
+                        } else { return Err(RoleError::from_model(error, spent)); }
+                    }
+                    Err(LlmError::ContextLength) if requested.is_none() && !by_reference && !new_outputs.is_empty() => {by_reference=true;continue;},
+                    Err(error) => return Err(RoleError::from_model(error, spent)),
                 }
-                Err(LlmError::ContextLength) if requested.is_none() && !by_reference && !new_outputs.is_empty() => {by_reference=true;continue;},
-                Err(error) => return Err(RoleError::from_model(error, spent)),
-            }
             };
-            let (decision,usage)=parse_response::<ReviewDecision>(response)?;
             spent.add(usage);
             match decision {
                 ReviewDecision::Verdict(verdict)=>break verdict,
@@ -406,7 +429,7 @@ impl ReviewHistory {
             update["interrupted_review"] = "A prior check decision has no confirmed result. Reassess the actual state before choosing your next action.".into();
         }
         if by_reference {
-            update["available_evidence"] = "Some authorized tool receipts are represented by their ID and operation. If a missing body is necessary for acceptance, return {\"open_evidence\":[\"evidence_id\"]} before deciding. Operation labels never prove an omitted result. Other original criteria and check results still apply.".into();
+            update["available_evidence"] = "Some authorized tool receipts are represented by their ID and operation. If a missing body is necessary for acceptance, use open_evidence before deciding. Operation labels never prove an omitted result. Other original criteria and check results still apply.".into();
         }
         if let Some(message) = accepted.filter(|_|new_subject) {
             update["previously_accepted_delivery"] = serde_json::json!({

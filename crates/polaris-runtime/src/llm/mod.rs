@@ -1,5 +1,6 @@
 //! Runtime request orchestration and shared model contracts.
 pub mod models;
+pub(crate) mod agent_evidence;
 pub(crate) mod allowance;
 pub(crate) mod capacity;
 pub(crate) mod retry;
