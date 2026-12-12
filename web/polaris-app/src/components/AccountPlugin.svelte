@@ -2,6 +2,7 @@
   import { ExternalLink, LogOut, Sparkles } from "@lucide/svelte";
   import { openExternal, type Session } from "../lib/session.svelte";
   import type { AccountPluginUi, ProviderListItem } from "../lib/protocol/generated";
+  import AgentUsage from "./AgentUsage.svelte";
 
   let {
     session, ui, item = null, mode,
@@ -12,15 +13,19 @@
     mode: "connect" | "pending" | "edit";
   } = $props();
 
+  const agent = $derived(ui && session.isAgent(ui.protocol));
+
   async function signOut(id: string): Promise<void> {
-    await session.perform(async () => {
+    let notice = "";
+    const ok = await session.perform(async () => {
       const result = await session.request({ type: "sign_out_account", provider_id: id });
       if (result.type === "account_signed_out") {
-        session.notice = result.revocation_confirmed
-          ? "已退出账号"
-          : "已在本机退出；远程撤销未确认，请在账号服务的设置中断开 Polaris。";
+        notice = agent ? "Polaris 已断开连接，本机账号仍保持登录。" :
+          result.revocation_confirmed ? "已退出账号" :
+          "已在本机退出。远程撤销未确认，请在账号服务的设置中断开 Polaris。";
       }
     });
+    if (ok) session.notice = notice;
   }
 
 </script>
@@ -83,18 +88,18 @@
         disabled={session.pendingLogin !== null}
         onclick={() => session.login(item!.profile.protocol, item!.profile.id)}
       >
-        {item.account?.authorized
-          ? "重新授权"
-          : "登录并授权"}
+        {agent ? (item.ready ? "重新连接" : "连接账号") :
+          (item.account?.authorized ? "重新授权" : "登录并授权")}
       </button>
       {#if item.account?.signed_in}
         <button
           type="button"
           class="sm"
+          disabled={session.pendingLogin !== null}
           onclick={() => signOut(item!.profile.id)}
         >
           <LogOut size={13} />
-          退出账号
+          {agent ? "断开连接" : "退出账号"}
         </button>
       {/if}
       {#if ui.usage_url}
@@ -110,12 +115,17 @@
       {/if}
     </div>
   </div>
-
+  {#if agent && item.ready && session.pendingLogin?.protocol !== ui.protocol}
+    {#key item.account?.email}
+      <AgentUsage {session} providerId={item.profile.id} />
+    {/key}
+  {/if}
 </section>
 {/if}
 
 <style>
   .settings-card { display: flex; flex-direction: column; gap: 16px; }
+  .row-between { flex-wrap: wrap; overflow-wrap: anywhere; }
   .account-cta {
     background: var(--text-primary);
     border-color: var(--text-primary);

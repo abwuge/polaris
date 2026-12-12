@@ -127,7 +127,7 @@
     busy = false;
   }
 
-  async function remove(id: string): Promise<void> {
+  async function remove(id: string, agent: boolean): Promise<void> {
     busy = true;
     let revocationConfirmed = true;
     const ok = await session.perform(async () => {
@@ -139,7 +139,7 @@
       await session.request({ type: "get_settings" });
     }, "模型配置已移除");
     if (ok) {
-      if (!revocationConfirmed) {
+      if (!agent && !revocationConfirmed) {
         session.notice =
           "账号已移除；远程撤销未确认，请在账号服务的设置中断开 Polaris。";
       }
@@ -326,6 +326,7 @@
 
               <div class="provider-list">
                 {#each session.providers as p (p.profile.id)}
+                  {@const agent = session.isAgent(p.profile.protocol)}
                   <div
                     class="provider-card"
                     class:selected={selected === p.profile.id}
@@ -346,11 +347,8 @@
                             class:success={p.account.authorized}
                             class:warn={p.account.signed_in && !p.account.authorized}
                           >
-                            {p.account.authorized
-                              ? "已授权"
-                              : p.account.signed_in
-                                ? "未授权"
-                                : "已退出"}
+                            {agent ? (p.ready ? "已连接" : "已断开") :
+                              p.account.authorized ? "已授权" : p.account.signed_in ? "未授权" : "已退出"}
                           </span>
                         {:else if p.has_key}
                           <span class="pill sm-pill success">密钥已配置</span>
@@ -369,7 +367,7 @@
                       class="sm ghost danger-hover"
                       aria-label={`移除 ${p.profile.name}`}
                       disabled={busy}
-                      onclick={() => remove(p.profile.id)}
+                      onclick={() => remove(p.profile.id, agent)}
                     >
                       <Trash2 size={14} />
                     </button>

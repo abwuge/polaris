@@ -183,6 +183,10 @@ export class Session {
       ? this.providers.find((p) => p.profile.id === id)
       : this.providers.find((p) => p.ready && p.profile.default_model);
   }
+  isAgent(protocol: string): boolean {
+    return this.plugins.some(({ enabled, manifest }) =>
+      enabled && manifest.kind === "agent" && manifest.account?.protocol === protocol);
+  }
   async init(): Promise<void> {
     await restoreTransportPlugins();
     this.profiles = readProfiles();
