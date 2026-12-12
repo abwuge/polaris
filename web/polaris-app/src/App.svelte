@@ -246,7 +246,15 @@
       if (event.defaultPrevented) return;
       const target = event.target;
       if (target instanceof Element && target.closest("input, textarea, a[href], [contenteditable=true]")) return;
-      if (window.getSelection()?.isCollapsed === false) return;
+      const selection = window.getSelection();
+      if (
+        selection &&
+        !selection.isCollapsed &&
+        target instanceof Node &&
+        selection.containsNode(target, true)
+      ) {
+        return;
+      }
       event.preventDefault();
     };
     const closeOutsideMenu = (event: PointerEvent) => {
