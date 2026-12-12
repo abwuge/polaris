@@ -1,20 +1,25 @@
 <script lang="ts">
   import { Check, ChevronDown, LoaderCircle, Sparkles } from "@lucide/svelte";
+  import type { ModelOption, TaskReasoning } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import TaskModelEffort from "./TaskModelEffort.svelte";
 
   let {
     session,
+    reasoning,
+    primaryModel,
     busy = $bindable(false),
     disabled = false,
     getEffort,
     onEffortChange,
   }: {
     session: Session;
+    reasoning: TaskReasoning;
+    primaryModel: ModelOption | undefined;
     busy?: boolean;
     disabled?: boolean;
-    getEffort: (providerId: string, model: string) => string | undefined;
-    onEffortChange: (providerId: string, model: string, effort: string | undefined) => void;
+    getEffort: (providerId: string, model: ModelOption) => string;
+    onEffortChange: (providerId: string, model: string, effort: string) => void;
   } = $props();
 
   const id = $props.id();
@@ -23,10 +28,7 @@
   let root: HTMLDivElement;
   let trigger = $state<HTMLButtonElement>();
 
-  const primary = $derived(session.primaryProvider?.profile);
   const connections = $derived(session.providers.filter((provider) => provider.ready));
-  const primaryModel = $derived(primary && session.modelCatalogs[primary.id]?.models
-    .find((model) => model.id === primary.default_model));
   const blocked = $derived(disabled || busy);
 
   $effect(() => {
@@ -67,7 +69,7 @@
     if (blocked) return;
     open = false;
     trigger?.focus();
-    if (primary?.id === providerId && primary.default_model === model) return;
+    if (reasoning.provider_id === providerId && reasoning.model === model) return;
     busy = true;
     try {
       await session.perform(() => session.request({type: "set_primary_model", provider_id: providerId, model}));
@@ -79,19 +81,19 @@
 
 <svelte:window onpointerdown={dismissOutside} onclick={dismissOutside} onkeydown={navigate} />
 <div class="task-control" role="group" bind:this={root}>
-  {#key JSON.stringify([session.connectionProfileId, primary?.id, primary?.default_model])}
+  {#key JSON.stringify([session.connectionProfileId, reasoning.provider_id, reasoning.model])}
     <TaskModelEffort bind:button={trigger} buttonClass="task-control-trigger"
-      label={`切换主模型，当前 ${primary?.default_model ?? ""}`} {listId} expanded={open} disabled={blocked}
+      label={`切换主模型，当前 ${reasoning.model}`} {listId} expanded={open} disabled={blocked}
       levels={primaryModel?.reasoning_efforts ?? []}
-      effort={primary && getEffort(primary.id, primary.default_model)}
-      onEffortChange={(effort) => { if (primary) onEffortChange(primary.id, primary.default_model, effort); }}
+      effort={reasoning.effort}
+      onEffortChange={(effort) => onEffortChange(reasoning.provider_id, reasoning.model, effort)}
       onclick={() => { open = !open; }}>
-      {#if primary && session.modelCatalogs[primary.id]?.status === "loading"}
+      {#if session.modelCatalogs[reasoning.provider_id]?.status === "loading"}
         <LoaderCircle size={13} class="spin" aria-label="正在加载模型目录" />
       {:else}
         <Sparkles size={13} />
       {/if}
-      <span>{primaryModel?.name ?? primary?.default_model}</span> <ChevronDown size={12} />
+      <span>{primaryModel?.name ?? reasoning.model}</span> <ChevronDown size={12} />
     </TaskModelEffort>
   {/key}
   {#if open}
@@ -103,26 +105,17 @@
         {#if connections.length > 1}<div class="task-control-group">{provider.profile.name}</div>{/if}
         {#if current && !catalog?.models.some((item) => item.id === current)}
           <button type="button" class="task-control-option" onclick={() => select(id, current)}>
-            <span>{current}</span>{#if primary?.id === id && primary.default_model === current}<Check size={14} />{/if}
+            <span>{current}</span>{#if reasoning.provider_id === id && reasoning.model === current}<Check size={14} />{/if}
           </button>
         {/if}
         {#each catalog?.models ?? [] as model (model.id)}
-          {@const selected = primary?.id === id && primary.default_model === model.id}
-          {#snippet content()}
+          {@const selected = reasoning.provider_id === id && reasoning.model === model.id}
+          <TaskModelEffort buttonClass="task-control-option" label={model.name} modelName={model.name}
+            levels={model.reasoning_efforts ?? []} effort={getEffort(id, model)}
+            onEffortChange={(effort) => onEffortChange(id, model.id, effort)}
+            onclick={() => select(id, model.id)}>
             <span>{model.name}</span>{#if selected}<Check size={14} />{/if}
-          {/snippet}
-          {#if model.reasoning_efforts?.length}
-            <TaskModelEffort buttonClass="task-control-option" label={model.name} modelName={model.name}
-              levels={model.reasoning_efforts} effort={getEffort(id, model.id)}
-              onEffortChange={(effort) => onEffortChange(id, model.id, effort)}
-              onclick={() => select(id, model.id)}>
-              {@render content()}
-            </TaskModelEffort>
-          {:else}
-            <button type="button" class="task-control-option" onclick={() => select(id, model.id)}>
-              {@render content()}
-            </button>
-          {/if}
+          </TaskModelEffort>
         {/each}
         {#if catalog?.status === "loading"}
           <div class="task-control-group">正在加载…</div>

@@ -9,7 +9,7 @@
     listId,
     expanded,
     disabled = false,
-    levels = [],
+    levels,
     effort,
     onEffortChange,
     onclick,
@@ -22,9 +22,9 @@
     listId?: string;
     expanded?: boolean;
     disabled?: boolean;
-    levels?: string[];
-    effort?: string;
-    onEffortChange?: (value: string | undefined) => void;
+    levels: string[];
+    effort: string;
+    onEffortChange: (value: string) => void;
     onclick: () => void;
     children: Snippet;
   } = $props();
@@ -42,9 +42,10 @@
     persistent: "持续",
   };
 
-  const adjustable = $derived(!disabled && levels.length > 0);
-  const index = $derived(effort === undefined ? 0 : levels.indexOf(effort) + 1);
-  const levelLabel = $derived(effort && Object.hasOwn(labels, effort) ? labels[effort] : effort ?? "默认");
+  const lastIndex = $derived(levels.length - 1);
+  const adjustable = $derived(!disabled && lastIndex > 0);
+  const index = $derived(levels.indexOf(effort));
+  const levelLabel = $derived(Object.hasOwn(labels, effort) ? labels[effort] : effort);
   const hint = $derived(`思考强度：${levelLabel}。横拖调档；触屏先长按。键盘按 Shift+↓。`);
 
   type ButtonPointerEvent = PointerEvent & { currentTarget: HTMLButtonElement };
@@ -62,7 +63,7 @@
   const visible = $derived(adjustable && (hovered || focused || dragging));
 
   const snappedPct = $derived(
-    levels.length > 0 ? Math.round((index / levels.length) * 100) : 0,
+    adjustable ? Math.round((index / lastIndex) * 100) : 0,
   );
   const fillPct = $derived(dragging && dragPct !== null ? dragPct : snappedPct);
 
@@ -102,7 +103,7 @@
     if (!bounds.width) return;
     const fraction = Math.max(0, Math.min(1, (x - bounds.left) / bounds.width));
     dragPct = Math.round(fraction * 100);
-    onEffortChange?.(levels[Math.round(fraction * levels.length) - 1]);
+    onEffortChange(levels[Math.round(fraction * lastIndex)]);
   }
 
   function pointerMove(event: PointerEvent): void {
@@ -194,7 +195,6 @@
     class={buttonClass}
     class:adjustable
     class:dragging
-    class:has-effort={adjustable && index > 0}
     style:--effort-pct={`${fillPct}%`}
     type="button"
     bind:this={button}
@@ -224,16 +224,14 @@
     {#if adjustable}
       <span class="effort-fill" aria-hidden="true"></span>
       <span class="effort-notches" aria-hidden="true">
-        {#each Array(levels.length + 1) as _, dotIdx (dotIdx)}
+        {#each levels as _, dotIdx (dotIdx)}
           <span class="effort-notch" class:filled={dotIdx <= index}></span>
         {/each}
       </span>
     {/if}
     <span class="effort-inner">
       {@render children()}
-      {#if effort || dragging}
-        <span class="effort-pill-tag">{levelLabel}</span>
-      {/if}
+      <span class="effort-pill-tag">{levelLabel}</span>
     </span>
   </button>
 
@@ -244,7 +242,7 @@
       type="range"
       tabindex="-1"
       min="0"
-      max={levels.length}
+      max={lastIndex}
       step="1"
       value={index}
       aria-label={modelName ? `思考强度 · ${modelName}` : "思考强度"}
@@ -258,7 +256,7 @@
       }}
       onkeydown={escapeRange}
       oninput={(event) =>
-        onEffortChange?.(levels[event.currentTarget.valueAsNumber - 1])}
+        onEffortChange(levels[event.currentTarget.valueAsNumber])}
     />
   {/if}
 </div>
@@ -304,15 +302,11 @@
       color-mix(in srgb, var(--link-color) 42%, transparent)
     );
     border-right: 1.5px solid color-mix(in srgb, var(--link-color) 70%, transparent);
-    opacity: 0;
+    opacity: 0.35;
     pointer-events: none;
     transition:
       width 0.18s cubic-bezier(0.22, 1, 0.36, 1),
       opacity 0.16s ease;
-  }
-
-  .adjustable.has-effort .effort-fill {
-    opacity: 0.35;
   }
 
   .adjustable:hover .effort-fill,

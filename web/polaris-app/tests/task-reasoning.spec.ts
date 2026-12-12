@@ -4,7 +4,7 @@ import { openFixtureApp, runningTask } from './app-fixture';
 
 const providerId = 'layout-provider';
 const models = [
-  { id: 'layout-model', name: 'Layout Model', capabilities: null, cost_hint: null, reasoning_efforts: ['low', 'future'] },
+  { id: 'layout-model', name: 'Layout Model', capabilities: null, cost_hint: null, reasoning_efforts: ['low', 'future'], default_reasoning_effort: 'low' },
   { id: 'alternate-model', name: 'Alternate Model', capabilities: null, cost_hint: null, reasoning_efforts: ['medium', 'xhigh', 'max'] },
 ] satisfies ModelOption[];
 
@@ -110,16 +110,12 @@ test('model effort stays inline, does not select on drag, and persists per model
     await expectEndpoint(direction === 'right' ? 'max' : 'min');
   }
 
-  async function submit(goal: string, reasoning?: (typeof submitted)[number]['reasoning']) {
+  async function submit(goal: string, reasoning: NonNullable<(typeof submitted)[number]['reasoning']>) {
     const index = submitted.length;
     await goalInput.fill(goal);
     await page.getByRole('button', { name: '开始任务' }).click();
     await expect.poll(() => submitted[index]?.goal).toBe(goal);
-    if (reasoning) {
-      expect(submitted[index].reasoning).toEqual(reasoning);
-    } else {
-      expect(submitted[index]).not.toHaveProperty('reasoning');
-    }
+    expect(submitted[index].reasoning).toEqual(reasoning);
     await expect(page.getByRole('heading', { name: runningTask })).toBeVisible();
   }
 
@@ -131,7 +127,9 @@ test('model effort stays inline, does not select on drag, and persists per model
   await hoverInline(trigger);
   await expect(page.getByRole('combobox', { name: '思考强度', exact: true }),
     'POLARIS_LEGACY_REASONING_COMBOBOX: legacy reasoning combobox must be absent').toHaveCount(0);
+  await slider.press('Home');
   await expectEndpoint('min');
+  await expect(slider).toHaveAttribute('aria-valuetext', '低');
   await slider.press('End');
   await expect(slider).toHaveAttribute('aria-valuetext', 'future');
   await expectEndpoint('max');
@@ -180,7 +178,7 @@ test('model effort stays inline, does not select on drag, and persists per model
   await expectPrimary(second);
   expect(selections).toEqual([second.id]);
   await goalInput.click();
-  await submit('拖回最左侧使用模型默认思考强度');
+  await submit('拖回最左侧使用模型的第一个档位', { provider_id: providerId, model: second.id, effort: 'medium' });
   await newTask.click();
 
   await openList();
@@ -191,8 +189,16 @@ test('model effort stays inline, does not select on drag, and persists per model
   await submit('刷新后保留第一个模型独立设置的思考强度', { provider_id: providerId, model: first.id, effort: 'future' });
 });
 
-test('unreported levels leave reasoning at the provider default', async ({ page }) => {
-  const model = { ...models[0], reasoning_efforts: null };
+for (const [name, levels, preferred, expected] of [
+  ['unreported levels', null, undefined, 'medium'],
+  ['empty levels', [], undefined, 'medium'],
+  ['a single level', ['future'], undefined, 'future'],
+  ['a catalog default', ['medium', 'future'], 'future', 'future'],
+  ['a catalog default without levels', null, 'future', 'future'],
+  ['medium before the middle level', ['medium', 'xhigh', 'max'], undefined, 'medium'],
+  ['an unavailable default', ['low', 'future', 'max', 'ultra'], 'high', 'max'],
+] as const) test(`submits an explicit reasoning effort with ${name}`, async ({ page }) => {
+  const model = { ...models[0], reasoning_efforts: levels ? [...levels] : null, default_reasoning_effort: preferred };
   const submitted: Extract<Command, { type: 'start_task' }>[] = [];
   await openFixtureApp(page, {
     command(command) {
@@ -213,12 +219,14 @@ test('unreported levels leave reasoning at the provider default', async ({ page 
   await page.getByRole('button', { name: /切换主模型/ }).click();
   await expect(page.getByRole('button', { name: model.name, exact: true })).toBeVisible();
   await expect(page.getByRole('textbox', { name: '思考强度' })).toHaveCount(0);
-  await expect(page.getByRole('slider', { name: /思考强度/ })).toHaveCount(0);
+  if (!levels || levels.length < 2) {
+    await expect(page.locator('input[type="range"][aria-label^="思考强度"]')).toHaveCount(0);
+  }
   await page.keyboard.press('Escape');
   await page.getByRole('textbox', { name: '任务目标' }).fill('使用默认强度');
   await page.getByRole('button', { name: '开始任务' }).click();
   await expect(page.getByRole('heading', { name: runningTask })).toBeVisible();
-  expect(submitted[0]).not.toHaveProperty('reasoning');
+  expect(submitted[0].reasoning).toEqual({ provider_id: providerId, model: model.id, effort: expected });
 });
 
 test('a slow catalog preserves the saved effort and the editor saves and clears its URL', async ({ page }) => {
@@ -253,6 +261,7 @@ test('a slow catalog preserves the saved effort and the editor saves and clears 
   });
   await page.getByRole('textbox', { name: '任务目标' }).fill('使用已保存的档位');
   await expect(page.getByRole('button', { name: /正在读取思考档位/ })).toBeDisabled();
+  await expect(page.getByRole('button', { name: /切换主模型/ })).toContainText('future');
   respond();
   await expect(page.getByRole('button', { name: '开始任务' })).toBeEnabled();
   await expect(page.getByRole('button', { name: /切换主模型/ })).toContainText('future');

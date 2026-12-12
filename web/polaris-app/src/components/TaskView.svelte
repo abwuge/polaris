@@ -8,7 +8,7 @@
     WifiOff,
     LoaderCircle,
   } from "@lucide/svelte";
-  import type { TaskReasoning } from "../lib/protocol/generated";
+  import type { ModelOption, TaskReasoning } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
   import { ClipboardImages } from "../lib/clipboard-images.svelte";
@@ -26,20 +26,30 @@
   const reasoningStorageKey = "polaris.task-reasoning";
   let preferences = $state(readReasoningPreferences());
   const primary = $derived(session.primaryProvider?.profile);
+  const primaryModel = $derived(primary && session.modelCatalogs[primary.id]?.models
+    .find((entry) => entry.id === primary.default_model));
+
   function modelKey(providerId: string, model: string): string {
     return JSON.stringify([session.connectionProfileId, providerId, model]);
   }
 
-  function getEffort(providerId: string, model: string): string | undefined {
+  function getEffort(providerId: string, model: string, option: ModelOption | undefined): string {
     const saved = preferences[modelKey(providerId, model)];
-    return session.modelCatalogs[providerId]?.models.find((entry) => entry.id === model)
-      ?.reasoning_efforts?.find((level) => level === saved);
+    const levels = option?.reasoning_efforts;
+    if (typeof saved === "string" && saved &&
+      (session.modelCatalogs[providerId]?.status === "loading" || levels?.includes(saved))) {
+      return saved;
+    }
+    const preferred = option?.default_reasoning_effort;
+    if (preferred && (!levels?.length || levels.includes(preferred))) return preferred;
+    if (!levels?.length || levels.includes("medium")) return "medium";
+    return levels[Math.floor(levels.length / 2)];
   }
 
-  const reasoning = $derived.by((): TaskReasoning | undefined => {
-    if (!primary) return;
-    const effort = getEffort(primary.id, primary.default_model);
-    if (effort) return { provider_id: primary.id, model: primary.default_model, effort };
+  const reasoning: TaskReasoning | undefined = $derived(primary && {
+    provider_id: primary.id,
+    model: primary.default_model,
+    effort: getEffort(primary.id, primary.default_model, primaryModel),
   });
 
   function readReasoningPreferences(): Record<string, unknown> {
@@ -54,15 +64,12 @@
     return {};
   }
 
-  function chooseReasoning(providerId: string, model: string, effort: string | undefined): void {
+  function chooseReasoning(providerId: string, model: string, effort: string): void {
     const key = modelKey(providerId, model);
     if (preferences[key] === effort) return;
-    const next = { ...preferences };
-    if (effort === undefined) delete next[key];
-    else next[key] = effort;
-    preferences = next;
+    preferences[key] = effort;
     try {
-      localStorage.setItem(reasoningStorageKey, JSON.stringify(next));
+      localStorage.setItem(reasoningStorageKey, JSON.stringify(preferences));
     } catch {
       // Keep the choice in memory if it cannot be saved.
     }
@@ -71,9 +78,7 @@
 
   const resolvedWorkspace = $derived(session.projectWorkspace);
 
-  const waitingForEffort = $derived(primary &&
-    typeof preferences[modelKey(primary.id, primary.default_model)] === "string" &&
-    session.modelCatalogs[primary.id]?.status === "loading");
+  const waitingForEffort = $derived(primary && session.modelCatalogs[primary.id]?.status === "loading");
 
   const canStart = $derived(
     session.ready && !session.updating && !waitingForEffort && Boolean(goal.trim() || clipboard.images.length) && !clipboard.reading && Boolean(resolvedWorkspace) && !busy && !changingModel,
@@ -89,7 +94,7 @@
         goal: goal.trim(),
         workspace: resolvedWorkspace,
         use_memory: useMemory,
-        ...(reasoning ? { reasoning } : {}),
+        reasoning,
         ...(clipboard.images.length ? { images: [...clipboard.images] } : {}),
       }),
     );
@@ -210,9 +215,9 @@
 
         <div class="composer-footer">
           <div class="composer-meta">
-            {#if session.primaryProvider?.profile.default_model}
-              <TaskModelMenu {session} bind:busy={changingModel} disabled={busy}
-                {getEffort} onEffortChange={chooseReasoning} />
+            {#if reasoning?.model}
+              <TaskModelMenu {session} {reasoning} {primaryModel} bind:busy={changingModel} disabled={busy}
+                getEffort={(id, model) => getEffort(id, model.id, model)} onEffortChange={chooseReasoning} />
             {/if}
             <WorkspacePicker {session} current={resolvedWorkspace} onChoose={(path) => session.chooseProjectWorkspace(path)} />
             {#if session.settings?.memory.enabled}
