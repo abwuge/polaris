@@ -85,7 +85,6 @@ export class Session {
     recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
     subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
   });
-  taskCanResume = $state(false);
   taskMemory = $state<boolean | null>(null);
   openTodoCount = $state<number>(0);
   memory = $state<MemorySnapshot | null>(null);
@@ -93,7 +92,6 @@ export class Session {
   client: PolarisClient | null = null;
   #generation = 0;
   #catalogRevision = 0;
-  #memoryId: string | null = null;
   memoryHistoryRows = $state(0);
   memoryPageRows(): number {
     const style=window.getComputedStyle(document.documentElement);
@@ -208,13 +206,7 @@ export class Session {
       this.#resuming = false;
       this.connection = "connected";
       this.detail = "";
-      for (const command of [
-        { type: "list_tasks" },
-        { type: "list_providers" },
-        { type: "list_plugins" },
-        { type: "get_settings" },
-      ] as Command[])
-        this.send(command);
+      this.#refreshState();
       if (resume?.task && this.selected === resume.task) this.#subscribeTask(resume.task);
       for (const work of this.#unconfirmedWork) void this.#transmitWork(client, work);
       return true;
@@ -257,6 +249,13 @@ export class Session {
     })();
     this.#inflight.set(key, entry);
     return entry.promise;
+  }
+  #refreshState(): void {
+    this.#refreshCommand({ type: "list_tasks" });
+    this.#refreshCommand({ type: "list_providers" });
+    this.#refreshCommand({ type: "list_plugins" });
+    this.#refreshCommand({ type: "get_settings" });
+    if (this.view === "memory") void this.perform(() => this.refreshMemory());
   }
   #refreshCommand(command: Extract<Command, { type: "list_tasks" | "list_providers" | "list_plugins" | "get_settings" }>): void {
     void this.#coalesce(command.type, () => this.request(command)).catch((error) => {
@@ -353,7 +352,6 @@ export class Session {
   clearTask(): void {
     this.selected = null;
     this.taskMemory = null;
-    this.taskCanResume = false;
     this.#chatRefresh = null;
     this.status = "";
     this.goal = "";
@@ -395,14 +393,7 @@ export class Session {
     this.#subscribeTask(id);
   }
   #subscribeTask(id: string): void {
-    void this.request({ type: "get_task_snapshot", task_id: id })
-      .then((response) => {
-        if (this.selected !== id || response.type !== "task_snapshot") return;
-        const lastSeq = response.recent_events.at(-1)?.seq ?? null;
-        this.send({ type: "subscribe_task", task_id: id, since_seq: lastSeq,
-          chat_after_seq: response.messages.at(-1)?.seq ?? 0,
-          chat_pending: response.messages.filter(message => message.deliveries.some(d => d.status !== "delivered")).map(message => message.id) });
-      })
+    void this.request({ type: "subscribe_task", task_id: id })
       .catch((error) => {
         if (this.selected === id) this.fail(error);
       });
@@ -459,16 +450,14 @@ export class Session {
       // Background badge refresh should not surface an error toast.
     }
   }
-  async refreshMemory(id?: string, more = false): Promise<void> {
+  async refreshMemory(more = false): Promise<void> {
     if (!this.memoryHistoryRows) this.memoryHistoryRows = this.memoryPageRows();
     if (more) this.memoryHistoryRows += this.memoryPageRows();
-    this.#memoryId = id ?? null;
     await this.#coalesce("get_memories", () =>
       this.request({
         type: "get_memories",
         history_limit: this.memoryHistoryRows,
         workspace: null,
-        memory_id: this.#memoryId,
       }),
     );
   }
@@ -498,7 +487,12 @@ export class Session {
     switch (event.type) {
       case "hello_accepted":
         break;
+      case "refresh_state":
       case "update_status":
+        if (event.type === "refresh_state") {
+          this.#refreshState();
+          if (this.selected) this.#subscribeTask(this.selected);
+        }
         this.updating = event.updating;
         if (event.updating) this.#rejectUnconfirmedWork(new Error("Polaris 正在更新，未收到提交确认"));
         break;
@@ -571,7 +565,6 @@ export class Session {
           this.initialImages = event.initial_images ?? [];
           this.progress = event.progress;
           this.taskMemory = event.use_memory;
-          this.taskCanResume = event.can_resume;
         }
         break;
       case "task_event":
@@ -604,29 +597,30 @@ export class Session {
         }
         break;
       case "task_decision":
-        if (this.selected === event.task_id)
-          this.decisions = [
-            ...this.decisions.filter((d) => d.id !== event.decision.id),
-            event.decision,
-          ];
-        break;
-      case "task_status_changed":
-        this.tasks = this.tasks.map((t) =>
-          t.id === event.task_id ? { ...t, status: event.status } : t,
-        );
         if (this.selected === event.task_id) {
-          this.status = event.status;
-          if (event.status === "failed") this.send({ type: "get_task_snapshot", task_id: event.task_id });
-          else {
-            this.taskCanResume = false;
-          }
+          const index = this.decisions.findIndex((d) => d.id === event.decision.id);
+          if (index < 0) this.decisions.push(event.decision);
+          else this.decisions[index] = event.decision;
         }
         break;
+      case "task_status_changed": {
+        const task = this.tasks.find((item) => item.id === event.task_id);
+        if (task) task.status = event.status;
+        if (this.selected === event.task_id) this.status = event.status;
+        break;
+      }
       case "task_progress":
         if (this.selected === event.task_id) this.progress = event.progress;
         break;
       case "task_models_changed":
-        if (this.selected === event.task_id) this.send({ type: "get_task_snapshot", task_id: event.task_id });
+        if (this.selected === event.task_id) {
+          void this.#coalesce(`models:${event.task_id}`, () =>
+            this.request({ type: "get_task_models", task_id: event.task_id }),
+          ).catch((error) => this.fail(error));
+        }
+        break;
+      case "task_models":
+        if (this.selected === event.task_id) this.taskModels = event.models;
         break;
       case "task_chat":
         if (this.selected === event.task_id && event.messages.length) {
@@ -651,9 +645,17 @@ export class Session {
       case "memory_snapshot":
         this.memory = event.snapshot;
         break;
+      case "memory_saved": {
+        const records = this.memory?.records;
+        if (!records) break;
+        const index = records.findIndex((item) => item.id === event.record.id);
+        if (index < 0) records.push(event.record);
+        else if (event.record.version > records[index].version) records[index] = event.record;
+        break;
+      }
       case "memory_changed":
         if (this.view === "memory")
-          void this.refreshMemory(this.#memoryId ?? undefined).catch((e) =>
+          void this.refreshMemory().catch((e) =>
             this.fail(e),
           );
         break;

@@ -13,7 +13,7 @@ test('copies a conversation link and opens its task after browser reload', async
           id, owner: null, title, goal_text: title, status: 'succeeded', workspace: '/workspace/layout',
         }] };
       }
-      if (command.type === 'get_task_snapshot') {
+      if (command.type === 'subscribe_task') {
         snapshots.push(command.task_id);
         return {
           type: 'task_snapshot', task_id: command.task_id, title, goal_text: title,

@@ -29,7 +29,7 @@ test('project backlog registers without starting a task and opens the source mes
       todos.push(command.todo);
       return { type: 'project_todo_saved', todo: command.todo };
     }
-    if (command.type === 'get_task_snapshot') return {
+    if (command.type === 'subscribe_task') return {
       type: 'task_snapshot', task_id: source.task_id, title: null, can_resume: false,
       recent_events: [], models: [], agents: [], messages: [source], use_memory: true,
       decisions: [], status: 'succeeded', goal_text: 'Original conversation', initial_images: [],

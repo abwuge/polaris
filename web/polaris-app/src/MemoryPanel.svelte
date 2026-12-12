@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { untrack } from "svelte";
   import {
     RefreshCw,
     Plus,
@@ -49,7 +49,9 @@
     settings,
     connected,
     request,
-    refresh,historyRows,pageRows,
+    refresh,
+    historyRows,
+    pageRows,
     onOpenSettings,
     onBack,
   }: {
@@ -57,9 +59,9 @@
     settings: AppSettings | null;
     connected: boolean;
     request: (command: Command) => Promise<ServerEvent>;
-    refresh: (id?: string, more?:boolean) => Promise<void>;
-    historyRows:number;
-    pageRows:number;
+    refresh: (more?: boolean) => Promise<boolean>;
+    historyRows: number;
+    pageRows: number;
     onOpenSettings?: (tab: SettingsTab) => void;
     onBack?: () => void;
   } = $props();
@@ -194,12 +196,55 @@
 
   const current = $derived(snapshot?.records.find((r) => r.id === selectedId));
 
-  function pick(record: MemoryRecord): void {
-    selectedId = record.id;
-    draft = structuredClone($state.snapshot(record));
+  type HistoryResponse = Extract<ServerEvent, { type: "memory_history" }>;
+  let history = $state.raw<HistoryResponse | null>(null);
+  let historyError = $state("");
+  let historyRowsShown = $state(0);
+  let historyOpen = $state(false);
+  const currentVersion = $derived(current?.version);
+  const detailLimit = $derived(historyRowsShown || pageRows);
+  const moreHistory = $derived.by(() => {
+    if (!snapshot || !historyRows) return false;
+    switch (tab) {
+      case "changes": return snapshot.changes.length >= historyRows;
+      case "recall": return snapshot.usages.length >= historyRows;
+      case "jobs": return snapshot.jobs.filter(j => j.id !== "dreaming").length >= historyRows;
+      case "library": return historyOpen && history &&
+        Math.max(history.revisions.length, history.evidence.length) >= detailLimit;
+    }
+  });
+
+  $effect(() => {
+    history = null;
+    historyError = "";
+    if (!historyOpen || !connected || tab !== "library" || !currentVersion) return;
+    const id = selectedId;
+    const limit = detailLimit;
+    let active = true;
+    untrack(() => request({ type: "get_memory_history", memory_id: id, history_limit: limit }))
+      .then((response) => {
+        if (!active) return;
+        if (response.type !== "memory_history" || response.memory_id !== id) {
+          throw new Error("记忆历史响应不匹配");
+        }
+        history = response;
+      })
+      .catch((cause) => {
+        if (active) historyError = cause instanceof Error ? cause.message : String(cause);
+      });
+    return () => { active = false; };
+  });
+
+  function edit(record: MemoryRecord): void {
+    draft = $state.snapshot(record);
     paths = JSON.stringify(record.paths, null, 2);
     relations = record.related_ids.join("\n");
-    void refresh(record.id);
+  }
+
+  function pick(record: MemoryRecord): void {
+    selectedId = record.id;
+    historyRowsShown = 0;
+    edit(record);
   }
 
   function create(): void {
@@ -242,16 +287,11 @@
     message = "";
     messageIsError = false;
     try {
-      await request(command);
-      await refresh(selectedId || undefined);
-      await tick();
-      if (reload && selectedId) {
-        const r = snapshot?.records.find((item) => item.id === selectedId);
-        if (r) {
-          draft = structuredClone($state.snapshot(r));
-          paths = JSON.stringify(r.paths, null, 2);
-          relations = r.related_ids.join("\n");
-        }
+      const submitted = draft;
+      const result = await request(command);
+      if (reload && result.type === "memory_saved" &&
+          draft === submitted && result.record.id === selectedId) {
+        edit(result.record);
       }
       message = okText;
     } catch (error) {
@@ -265,7 +305,7 @@
   async function save(): Promise<void> {
     if (!draft) return;
     try {
-      const record = structuredClone($state.snapshot(draft));
+      const record = $state.snapshot(draft);
       record.paths = JSON.parse(paths);
       record.related_ids = relations
         .split(/\n/)
@@ -378,14 +418,17 @@
       </div>
 
       <div class="row-gap">
-        {#if snapshot && historyRows>0 && (tab==="changes" ? snapshot.changes.length>=historyRows : tab==="recall" ? snapshot.usages.length>=historyRows : tab==="jobs" ? snapshot.jobs.filter(j=>j.id!=="dreaming").length>=historyRows : selectedId && Math.max(snapshot.evidence.length,snapshot.revisions.length)>=historyRows)}
-          <button type="button" class="sm" disabled={!connected || busy} onclick={()=>refresh(selectedId || undefined,true)}>加载更早记录</button>
+        {#if moreHistory}
+          <button type="button" class="sm" disabled={!connected || busy}
+            onclick={() => tab === "library" ? historyRowsShown = detailLimit + pageRows : refresh(true)}>
+            加载更早记录
+          </button>
         {/if}
         <button
           type="button"
           class="sm"
           disabled={!connected || busy}
-          onclick={() => refresh(selectedId || undefined)}
+          onclick={() => refresh()}
         >
           <RefreshCw size={13} class={busy ? "spin" : ""} />
           <span>刷新</span>
@@ -831,22 +874,22 @@
               </div>
 
               {#if current}
-                <details class="disclosure">
+                <details class="disclosure" bind:open={historyOpen}>
                   <summary>
                     <span class="row-gap">
                       <History size={14} />
                       <span>
-                        来源证据（{snapshot?.evidence.length ?? 0}）与版本历史（{snapshot
-                          ?.revisions.length ?? 0}）
+                        来源证据与版本历史
+                        {#if history}（{history.evidence.length} / {history.revisions.length}）{/if}
                       </span>
                     </span>
                     <ChevronDown size={14} />
                   </summary>
                   <div class="disclosure-body">
-                    {#if (snapshot?.evidence.length ?? 0) > 0}
+                    {#if (history?.evidence.length ?? 0) > 0}
                       <div class="sub-list">
                         <span class="sub-heading">来源证据</span>
-                        {#each snapshot?.evidence ?? [] as e}
+                        {#each history?.evidence ?? [] as e}
                           <article class="sub-card">
                             <div class="row-between">
                               <strong>{e.kind}</strong>
@@ -863,10 +906,10 @@
                       </div>
                     {/if}
 
-                    {#if (snapshot?.revisions.length ?? 0) > 0}
+                    {#if (history?.revisions.length ?? 0) > 0}
                       <div class="sub-list">
                         <span class="sub-heading">版本历史</span>
-                        {#each snapshot?.revisions ?? [] as rev}
+                        {#each history?.revisions ?? [] as rev}
                           <article class="sub-card">
                             <div class="row-between">
                               <div class="row-gap">
@@ -881,12 +924,13 @@
                                 class="sm"
                                 disabled={busy ||
                                   !current ||
+                                  rev.memory_id !== current.id ||
                                   rev.version === current.version}
                                 onclick={() =>
                                   run(
                                     {
                                       type: "restore_memory",
-                                      memory_id: rev.memory_id,
+                                      memory_id: current!.id,
                                       revision: rev.version,
                                       expected_version: current!.version,
                                     },
@@ -904,7 +948,11 @@
                       </div>
                     {/if}
 
-                    {#if !(snapshot?.evidence.length ?? 0) && !(snapshot?.revisions.length ?? 0)}
+                    {#if historyError}
+                      <p role="alert">{historyError}</p>
+                    {:else if !history}
+                      <p class="muted">正在载入历史…</p>
+                    {:else if !history.evidence.length && !history.revisions.length}
                       <p class="muted">暂无来源证据或历史版本。</p>
                     {/if}
                   </div>
@@ -1045,9 +1093,7 @@
                       {
                         type: "undo_memory_change",
                         change_id: c.id,
-                        expected_version: snapshot!.records.find(
-                          (r) => r.id === c.memory_id,
-                        )!.version,
+                        expected_version: c.after.version,
                       },
                       false,
                       "已撤销此变化",

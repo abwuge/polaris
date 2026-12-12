@@ -67,7 +67,7 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
 
   await openFixtureApp(page, {
     command(command) {
-      if (command.type === 'get_task_snapshot') {
+      if (command.type === 'subscribe_task') {
         return {
           type: 'task_snapshot', title: null, task_id: command.task_id, recent_events: [], models: [],
           agents, messages, use_memory: true, decisions: [], status: 'running', goal_text: runningTask,

@@ -13,7 +13,7 @@ test('the member stop control sends a child-scoped command', async ({ page }) =>
   const requests: Command[] = [];
   await openFixtureApp(page, {
     command(command) {
-      if (command.type === 'get_task_snapshot') {
+      if (command.type === 'subscribe_task') {
         return {
           type: 'task_snapshot', task_id: command.task_id, title: null, goal_text: runningTask,
           status: 'running', agents: [root, child], messages: [], recent_events: [], models: [],

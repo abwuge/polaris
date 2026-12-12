@@ -14,7 +14,7 @@ test('owned tasks appear under their creating role and not in recent tasks', asy
   const usage = {metered_events:1,input_tokens:10,output_tokens:5,cached_input_tokens:0,input_tokens_without_cache_breakdown:0};
   await openFixtureApp(page, {command(command) {
     if (command.type === 'list_tasks') return {type:'task_list',tasks};
-    if (command.type === 'get_task_snapshot') {
+    if (command.type === 'subscribe_task') {
       const task = tasks.find(t=>t.id===command.task_id)!;
       return {type:'task_snapshot',task_id:task.id,title:task.title,goal_text:task.goal_text,status:task.status,can_resume:false,
         agents:task.id===parent?[agent]:[],messages:[],recent_events:[],models:[],use_memory:false,decisions:[],initial_images:[],

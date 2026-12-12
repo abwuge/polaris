@@ -1,19 +1,17 @@
 //! WebSocket connection handler.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use polaris_core::{AppSettings, EventSeq, RoleSettings, TaskId, TaskStatus};
+use polaris_core::{AppSettings, RoleSettings, TaskId, TaskStatus};
 use polaris_protocol::{
-    Command, Frame, ModelAssignment, PendingAccountLogin, ProgressView, ProviderListItem,
+    Command, Frame, PendingAccountLogin, ProviderListItem,
     ServerEvent, TaskReasoning, TaskRow, PROTOCOL_VERSION, AlertKind,
 };
 use polaris_runtime::{
-    llm::models::ModelPlan, store::{InitialImages, TaskUpdate}, Orchestrator, OrchestratorConfig,
+    llm::models::ModelPlan, store::InitialImages, Orchestrator, OrchestratorConfig,
     RoleClients, Store,
 };
 use tokio::sync::mpsc;
@@ -24,18 +22,49 @@ use crate::app::{AppState, PendingLogin};
 use crate::maintenance::Phase;
 use crate::plugins::PackageUpload;
 
+mod task_stream;
+use task_stream::{build_snapshot, stream_task_updates, task_models};
+
+// Allow one encoded frame per direction. Queue only a small number of unencoded
+// events because snapshots can include a full conversation and inline images.
+const EVENT_QUEUE: usize = 8;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+type Outbound = (Option<u64>, ServerEvent);
+type Output = mpsc::Sender<Outbound>;
+
+struct Reply<'a> {
+    permit: mpsc::Permit<'a, Outbound>,
+    correlation: u64,
+}
+
+impl Reply<'_> {
+    fn send(self, event: ServerEvent) {
+        self.permit.send((Some(self.correlation), event));
+    }
+
+    fn ok(self) {
+        let correlation = self.correlation;
+        self.send(ServerEvent::Ok { correlation });
+    }
+
+    fn error(self, error: impl std::fmt::Display) {
+        let correlation = self.correlation;
+        self.send(ServerEvent::Err { correlation, message: error.to_string() });
+    }
+}
+
 pub async fn handle_ws(ws: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = ws.split();
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
-    let (raw_out_tx, mut raw_out_rx) = mpsc::unbounded_channel::<String>();
+    let (in_tx, in_rx) = mpsc::channel::<String>(1);
+    let (raw_out_tx, mut raw_out_rx) = mpsc::channel::<String>(1);
 
     let writer = tokio::spawn(async move {
         while let Some(text) = raw_out_rx.recv().await {
-            if sender.send(Message::Text(text)).await.is_err() {
-                break;
+            if !matches!(tokio::time::timeout(WRITE_TIMEOUT, sender.send(Message::Text(text))).await, Ok(Ok(()))) {
+                return;
             }
         }
-        let _ = sender.close().await;
+        let _ = tokio::time::timeout(WRITE_TIMEOUT, sender.close()).await;
     });
 
     let reader = tokio::spawn(async move {
@@ -49,7 +78,7 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
             };
             match msg {
                 Message::Text(t) => {
-                    if in_tx.send(t.to_string()).is_err() {
+                    if in_tx.send(t).await.is_err() {
                         break;
                     }
                 }
@@ -67,22 +96,21 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
 
 /// Handles authenticated protocol frames shared by the registered transports.
 pub async fn handle_text_connection(
-    mut receiver: mpsc::UnboundedReceiver<String>,
-    raw_out_tx: mpsc::UnboundedSender<String>,
+    mut receiver: mpsc::Receiver<String>,
+    raw_out_tx: mpsc::Sender<String>,
     state: AppState,
     label: &'static str,
 ) {
     let conn_started = Instant::now();
 
     let mut catalog_requests = tokio::task::JoinSet::new();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(Option<u64>, ServerEvent)>();
-    let server_seq = Arc::new(AtomicU64::new(0));
-
-    // Writer task — single owner of the websocket sink.
-    let server_seq_w = server_seq.clone();
+    let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(EVENT_QUEUE);
     let writer = tokio::spawn(async move {
-        while let Some((correlation, payload)) = out_rx.recv().await {
-            let seq = server_seq_w.fetch_add(1, Ordering::Relaxed);
+        let mut seq = 0;
+        while let Some((correlation, payload)) = tokio::select! {
+            _ = raw_out_tx.closed() => None,
+            frame = out_rx.recv() => frame,
+        } {
             let frame = Frame {
                 seq,
                 correlation,
@@ -92,16 +120,17 @@ pub async fn handle_text_connection(
                 Ok(s) => s,
                 Err(e) => {
                     warn!("ws encode failed: {e}");
-                    continue;
+                    break;
                 }
             };
-            if raw_out_tx.send(text).is_err() {
+            if raw_out_tx.send_timeout(text, WRITE_TIMEOUT).await.is_err() {
                 break;
             }
+            seq += 1;
         }
     });
 
-    // Per-task forwarder JoinHandles; dropping cancels.
+    // Abort a forwarder on unsubscribe or when the connection closes.
     let mut task_subs: HashMap<TaskId, JoinHandle<()>> = HashMap::new();
     let mut authed = false;
 
@@ -113,6 +142,7 @@ pub async fn handle_text_connection(
     while let Some(text) = tokio::select! {
         biased;
         _ = closing.wait_for(|closing| *closing) => None,
+        _ = out_tx.closed() => None,
         text = async { if authed {
         receiver.recv().await
     } else {
@@ -124,20 +154,24 @@ pub async fn handle_text_connection(
                     ServerEvent::HelloRejected {
                         reason: "hello timeout".into(),
                     },
-                ));
+                )).await;
                 None
             }
         }
     } } => text,
     } {
+        // Apply backpressure before command execution, never while holding a
+        // task admission guard or the login mutex.
+        let Ok(permit) = out_tx.reserve().await else { break };
         let frame: Frame<Command> = match serde_json::from_str(&text) {
             Ok(f) => f,
             Err(e) => {
-                send_err(&out_tx, 0, &format!("decode error: {e}"));
+                Reply { permit, correlation: 0 }.error(format_args!("decode error: {e}"));
                 continue;
             }
         };
         let correlation = frame.seq;
+        let reply = Reply { permit, correlation };
 
         if !authed {
             match frame.payload {
@@ -148,47 +182,44 @@ pub async fn handle_text_connection(
                     ..
                 } => {
                     if !constant_time_eq(&token, &state.token) {
-                        let _ = out_tx.send((
-                            Some(correlation),
-                            ServerEvent::HelloRejected {
-                                reason: "invalid token".into(),
-                            },
-                        ));
+                        reply.send(ServerEvent::HelloRejected {
+                            reason: "invalid token".into(),
+                        });
                         break;
                     }
                     if protocol_version != PROTOCOL_VERSION {
-                        let _ = out_tx.send((
-                            Some(correlation),
-                            ServerEvent::HelloRejected {
-                                reason: format!(
-                                    "protocol version mismatch: expected {PROTOCOL_VERSION}"
-                                ),
-                            },
-                        ));
+                        reply.send(ServerEvent::HelloRejected {
+                            reason: format!(
+                                "protocol version mismatch: expected {PROTOCOL_VERSION}"
+                            ),
+                        });
                         break;
                     }
                     info!("client authed: kind={:?}", client_kind);
                     authed = true;
-                    let _ = out_tx.send((
-                        Some(correlation),
-                        ServerEvent::HelloAccepted {
-                            server_version: state.server_version.clone(),
-                            server_id: state.server_id,
-                        },
-                    ));
+                    reply.send(ServerEvent::HelloAccepted {
+                        server_version: state.server_version.clone(),
+                        server_id: state.server_id,
+                    });
                     // Start pumping global broadcasts to this client.
                     let mut grx = state.global_tx.subscribe();
                     let mut titles = state.store.subscribe_title_changes();
                     if *state.pool.maintenance.admission().await != Phase::Open {
-                        let _ = out_tx.send((None, ServerEvent::UpdateStatus { updating: true }));
+                        let _ = out_tx.send((None, ServerEvent::UpdateStatus { updating: true })).await;
                     }
                     let out2 = out_tx.clone();
+                    let pool = state.pool.clone();
                     global_pump = Some(tokio::spawn(async move {
                         loop {
                             let event = tokio::select! {
                                 result = grx.recv() => match result {
                                     Ok(event) => event,
-                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => ServerEvent::TasksChanged,
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                        grx = grx.resubscribe();
+                                        ServerEvent::RefreshState {
+                                            updating: *pool.maintenance.admission().await != Phase::Open,
+                                        }
+                                    }
                                     Err(_) => break,
                                 },
                                 result = titles.recv() => match result {
@@ -196,18 +227,15 @@ pub async fn handle_text_connection(
                                     Err(_) => break,
                                 }
                             };
-                            if out2.send((None, event)).is_err() { break; }
+                            if out2.send((None, event)).await.is_err() { break; }
                         }
                     }));
                     continue;
                 }
                 _ => {
-                    let _ = out_tx.send((
-                        Some(correlation),
-                        ServerEvent::HelloRejected {
-                            reason: "first frame must be Hello".into(),
-                        },
-                    ));
+                    reply.send(ServerEvent::HelloRejected {
+                        reason: "first frame must be Hello".into(),
+                    });
                     break;
                 }
             }
@@ -215,27 +243,27 @@ pub async fn handle_text_connection(
 
         match frame.payload {
             Command::Hello { .. } => {
-                send_err(&out_tx, correlation, "already authed");
+                reply.error("already authed");
             }
             Command::Ping => {
-                let _ = out_tx.send((Some(correlation), ServerEvent::Pong));
+                reply.send(ServerEvent::Pong);
             }
             Command::ListProjectTodos { workspace } => {
                 match state.store.project_todos(&workspace).await {
-                    Ok(todos) => { let _ = out_tx.send((Some(correlation), ServerEvent::ProjectTodos { todos })); }
-                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                    Ok(todos) => reply.send(ServerEvent::ProjectTodos { todos }),
+                    Err(error) => reply.error(error),
                 }
             }
             Command::CreateProjectTodo { todo } => {
                 match state.store.create_project_todo(todo).await {
-                    Ok(todo) => { let _ = out_tx.send((Some(correlation), ServerEvent::ProjectTodoSaved { todo })); }
-                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                    Ok(todo) => reply.send(ServerEvent::ProjectTodoSaved { todo }),
+                    Err(error) => reply.error(error),
                 }
             }
             Command::UpdateProjectTodo { id, title, description, closed } => {
                 match state.store.update_project_todo(id, title, description, closed).await {
-                    Ok(todo) => { let _ = out_tx.send((Some(correlation), ServerEvent::ProjectTodoSaved { todo })); }
-                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                    Ok(todo) => reply.send(ServerEvent::ProjectTodoSaved { todo }),
+                    Err(error) => reply.error(error),
                 }
             }
             Command::StartProjectTodo { id, request_id } => {
@@ -251,41 +279,41 @@ pub async fn handle_text_connection(
                 }.await;
                 match result {
                     Ok(task_id) => {
-                        let _ = out_tx.send((Some(correlation), ServerEvent::TaskStarted { task_id }));
+                        reply.send(ServerEvent::TaskStarted { task_id });
                         state.broadcast_global(ServerEvent::TasksChanged);
                     }
                     Err(error) if error.is::<Cutover>() => break,
-                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                    Err(error) => reply.error(error),
                 }
             }
             Command::ListTasks => match build_task_list(&state.store).await {
                 Ok(tasks) => {
-                    let _ = out_tx.send((Some(correlation), ServerEvent::TaskList { tasks }));
+                    reply.send(ServerEvent::TaskList { tasks });
                 }
-                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+                Err(e) => reply.error(e),
             },
             Command::ListPlugins => {
                 let plugins = match &state.plugins {
                     Some(manager) => manager.list().await,
                     None => Vec::new(),
                 };
-                let _ = out_tx.send((Some(correlation), ServerEvent::PluginList { plugins }));
+                reply.send(ServerEvent::PluginList { plugins });
             }
             Command::GetPluginWeb { id } => match async {
                 let manager = state.plugins.as_ref().ok_or_else(|| anyhow::anyhow!("插件管理未启用"))?;
                 manager.web_source(&id).await
             }.await {
-                Ok(source) => { let _ = out_tx.send((Some(correlation), ServerEvent::PluginWeb { source })); }
-                Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                Ok(source) => reply.send(ServerEvent::PluginWeb { source }),
+                Err(error) => reply.error(error),
             },
             Command::BeginPluginInstall { bytes } => {
                 package_upload = None;
                 match PackageUpload::begin(bytes) {
                     Ok(upload) => {
                         package_upload = Some(upload);
-                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                        reply.ok();
                     }
-                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                    Err(error) => reply.error(error),
                 }
             }
             Command::UploadPluginChunk { data } => {
@@ -293,16 +321,16 @@ pub async fn handle_text_connection(
                     .ok_or_else(|| anyhow::anyhow!("请重新选择 ZIP 插件包"))
                     .and_then(|upload| upload.append(&data));
                 match result {
-                    Ok(()) => { let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation })); }
+                    Ok(()) => reply.ok(),
                     Err(error) => {
                         package_upload = None;
-                        send_err(&out_tx, correlation, &error.to_string());
+                        reply.error(error);
                     }
                 }
             }
             Command::CancelPluginInstall => {
                 package_upload = None;
-                let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                reply.ok();
             }
             Command::FinishPluginInstall => {
                 let result = async {
@@ -313,11 +341,11 @@ pub async fn handle_text_connection(
                 }.await;
                 match result {
                     Ok((manifest, source)) => {
-                        let _ = out_tx.send((Some(correlation), ServerEvent::PluginInstalled { manifest, source }));
+                        reply.send(ServerEvent::PluginInstalled { manifest, source });
                         state.broadcast_global(ServerEvent::PluginsChanged);
                         state.broadcast_global(ServerEvent::ProvidersChanged);
                     }
-                    Err(error) => send_err(&out_tx, correlation, &format!("{error:#}")),
+                    Err(error) => reply.error(format_args!("{error:#}")),
                 }
             }
             command @ (Command::SetPluginEnabled { .. }
@@ -333,11 +361,11 @@ pub async fn handle_text_connection(
                 }.await;
                 match result {
                     Ok(()) => {
-                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                        reply.ok();
                         state.broadcast_global(ServerEvent::PluginsChanged);
                         state.broadcast_global(ServerEvent::ProvidersChanged);
                     }
-                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                    Err(error) => reply.error(error),
                 }
             }
             Command::ListProviders => match build_provider_list(&state).await {
@@ -348,16 +376,13 @@ pub async fn handle_text_connection(
                         .await
                         .as_ref()
                         .map(|login| login.connection.clone());
-                    let _ = out_tx.send((
-                        Some(correlation),
-                        ServerEvent::ProviderList {
-                            providers,
-                            pending_login,
-                            protocols: state.models.protocols(),
-                        },
-                    ));
+                    reply.send(ServerEvent::ProviderList {
+                        providers,
+                        pending_login,
+                        protocols: state.models.protocols(),
+                    });
                 }
-                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+                Err(e) => reply.error(e),
             },
             Command::BeginAccountLogin {
                 protocol,
@@ -381,12 +406,9 @@ pub async fn handle_text_connection(
                 match begin {
                     Ok(attempt) => {
                         let attempt_id = uuid::Uuid::new_v4();
-                        let _ = out_tx.send((
-                            Some(correlation),
-                            ServerEvent::AccountLoginStarted {
-                                url: attempt.url.clone(),
-                            },
-                        ));
+                        reply.send(ServerEvent::AccountLoginStarted {
+                            url: attempt.url.clone(),
+                        });
                         let app = state.clone();
                         let url = attempt.url.clone();
                         let task = tokio::spawn(async move {
@@ -405,7 +427,7 @@ pub async fn handle_text_connection(
                                 }
                                 app.store.put_provider(&profile).await?;
                                 app.store.invalidate_secret_cache();
-                                app.models.invalidate_inventory();
+                                app.models.invalidate_provider(&id);
                                 Ok::<_, anyhow::Error>(id)
                             }
                             .await;
@@ -430,7 +452,7 @@ pub async fn handle_text_connection(
                             task,
                         });
                     }
-                    Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                    Err(e) => reply.error(e),
                 }
             }
             Command::CancelAccountLogin => {
@@ -439,7 +461,7 @@ pub async fn handle_text_connection(
                     let _ = login.task.await;
                     state.broadcast_global(ServerEvent::ProvidersChanged);
                 }
-                let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                reply.ok();
             }
             Command::SignOutAccount { provider_id } => {
                 let result = async {
@@ -453,20 +475,22 @@ pub async fn handle_text_connection(
                 .await;
                 match result {
                     Ok(revocation_confirmed) => {
-                        state.models.invalidate_inventory();
-                        let _ = out_tx.send((
-                            Some(correlation),
-                            ServerEvent::AccountSignedOut {
-                                revocation_confirmed,
-                            },
-                        ));
+                        state.models.invalidate_provider(&provider_id);
+                        reply.send(ServerEvent::AccountSignedOut {
+                            revocation_confirmed,
+                        });
                         state.broadcast_global(ServerEvent::ProvidersChanged);
                     }
-                    Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                    Err(e) => reply.error(e),
                 }
             }
             Command::ListProviderModels { provider_id } => {
+                // Remote discovery must not occupy a response slot while waiting for I/O.
+                drop(reply);
                 while catalog_requests.try_join_next().is_some() {}
+                if catalog_requests.len() >= EVENT_QUEUE {
+                    catalog_requests.join_next().await;
+                }
                 let models_service = state.models.clone();
                 let out_tx = out_tx.clone();
                 catalog_requests.spawn(async move {
@@ -475,17 +499,16 @@ pub async fn handle_text_connection(
                         models_service.model_options(&profile).await
                     }
                     .await;
+                    let Ok(permit) = out_tx.reserve().await else { return };
+                    let reply = Reply { permit, correlation };
                     match result {
                         Ok(models) => {
-                            let _ = out_tx.send((
-                                Some(correlation),
-                                ServerEvent::ProviderModels {
-                                    provider_id,
-                                    models,
-                                },
-                            ));
+                            reply.send(ServerEvent::ProviderModels {
+                                provider_id,
+                                models,
+                            });
                         }
-                        Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                        Err(e) => reply.error(e),
                     }
                 });
             }
@@ -501,55 +524,54 @@ pub async fn handle_text_connection(
                         "请先完成模型连接"
                     );
                     state.store.set_primary_model(&provider_id, &model).await?;
+                    state.models.invalidate_provider(&provider_id);
                     Ok::<_, anyhow::Error>(())
                 }
                 .await;
                 match result {
                     Ok(()) => {
-                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                        reply.ok();
                         state.broadcast_global(ServerEvent::SettingsChanged);
                         state.broadcast_global(ServerEvent::ProvidersChanged);
                     }
-                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                    Err(error) => reply.error(error),
                 }
             }
             Command::GetSettings => match state.store.load_app_settings().await {
                 Ok(settings) => {
-                    let _ = out_tx.send((
-                        Some(correlation),
-                        ServerEvent::Settings {
-                            settings: Box::new(settings),
-                        },
-                    ));
+                    reply.send(ServerEvent::Settings {
+                        settings: Box::new(settings),
+                    });
                 }
-                Err(polaris_runtime::store::StoreError::Json(_)) => send_err(
-                    &out_tx,
-                    correlation,
-                    "设置格式错误，请在设置中恢复默认设置。",
-                ),
-                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+                Err(polaris_runtime::store::StoreError::Json(_)) => reply.error("设置格式错误，请在设置中恢复默认设置。"),
+                Err(e) => reply.error(e),
             },
             Command::RestoreDefaultSettings => {
                 let settings = AppSettings::default();
                 match state.store.save_app_settings(&settings).await {
                     Ok(()) => {
-                        let _ = out_tx.send((
-                            Some(correlation),
-                            ServerEvent::Settings {
-                                settings: Box::new(settings),
-                            },
-                        ));
+                        reply.send(ServerEvent::Settings {
+                            settings: Box::new(settings),
+                        });
                         state.broadcast_global(ServerEvent::SettingsChanged);
                     }
-                    Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                    Err(e) => reply.error(e),
                 }
             }
             Command::GetTaskSnapshot { task_id } => {
                 match build_snapshot(&state, task_id).await {
-                    Ok(ev) => {
-                        let _ = out_tx.send((Some(correlation), ev));
+                    Ok((ev, _)) => {
+                        reply.send(ev);
                     }
-                    Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+                    Err(e) => reply.error(e),
+                }
+            }
+            Command::GetTaskModels { task_id } => {
+                match task_models(&state.store, task_id).await {
+                    Ok(models) => {
+                        reply.send(ServerEvent::TaskModels { task_id, models });
+                    }
+                    Err(e) => reply.error(e),
                 }
             }
             Command::GetTaskChat {
@@ -558,44 +580,40 @@ pub async fn handle_text_connection(
                 pending,
             } => match state.store.chat_since(task_id, after_seq, &pending).await {
                 Ok(messages) => {
-                    let _ = out_tx.send((
-                        Some(correlation),
-                        ServerEvent::TaskChat { task_id, messages },
-                    ));
+                    reply.send(ServerEvent::TaskChat { task_id, messages });
                 }
-                Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                Err(e) => reply.error(e),
             },
             Command::GetArtifactChunk { task_id, artifact_id, offset } => {
                 match state.store.artifact_chunk(task_id, artifact_id, offset).await {
-                    Ok((data, eof)) => { let _ = out_tx.send((Some(correlation),
-                        ServerEvent::ArtifactChunk { task_id, artifact_id, offset, data, eof })); }
-                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                    Ok((data, eof)) => reply.send(ServerEvent::ArtifactChunk { task_id, artifact_id, offset, data, eof }),
+                    Err(error) => reply.error(error),
                 }
             }
-            Command::SubscribeTask { task_id, since_seq, chat_after_seq, chat_pending } => {
+            Command::SubscribeTask { task_id } => {
                 if let Some(prev) = task_subs.remove(&task_id) { prev.abort(); }
-                // Subscribe before reading catch-up rows so no committed update
-                // can fall in the gap between snapshot and live delivery.
-                let rx = state.store.subscribe_updates();
-                if state.store.get_task(task_id).await.is_err() {
-                    send_err(&out_tx, correlation, "任务不存在");
-                    continue;
-                }
+                let updates = state.store.subscribe_updates();
+                let (snapshot, projection) = match build_snapshot(&state, task_id).await {
+                    Ok(value) => value,
+                    Err(error) => {
+                        reply.error(error);
+                        continue;
+                    }
+                };
+                reply.send(snapshot);
                 let app = state.clone();
                 let out = out_tx.clone();
                 task_subs.insert(task_id, tokio::spawn(async move {
-                    if let Err(error) = stream_task_updates(app, out, task_id, since_seq.unwrap_or(EventSeq::ZERO),
-                        chat_after_seq, chat_pending, rx).await {
-                        warn!("task subscription failed: {error}");
+                    if let Err(error) = stream_task_updates(app, out, task_id, projection, updates).await {
+                        warn!(%task_id, "task subscription failed: {error}");
                     }
                 }));
-                let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
             }
             Command::UnsubscribeTask { task_id } => {
                 if let Some(h) = task_subs.remove(&task_id) {
                     h.abort();
                 }
-                let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                reply.ok();
             }
             mut command @ (Command::StartTask { .. } | Command::RetryTask { .. } | Command::ResumeTask { .. }) => {
                 let images = match &mut command {
@@ -617,25 +635,25 @@ pub async fn handle_text_connection(
                 };
                 match result {
                     Ok(task_id) => {
-                        let _ = out_tx.send((Some(correlation), ServerEvent::TaskStarted { task_id }));
+                        reply.send(ServerEvent::TaskStarted { task_id });
                         state.broadcast_global(ServerEvent::TasksChanged);
                     }
                     Err(error) if error.is::<Cutover>() => break,
-                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                    Err(error) => reply.error(error),
                 }
             }
             Command::StopTask { task_id } => {
                 match stop_task_tree(&state, task_id).await {
-                    Ok(()) => { let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation })); }
-                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                    Ok(()) => reply.ok(),
+                    Err(error) => reply.error(error),
                 }
             }
             Command::StopAgent { task_id, agent_id } => {
                 let requested = state.pool.get(task_id).await.is_some_and(|cancel| cancel.stop_agent(agent_id));
                 if requested {
-                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                    reply.ok();
                 } else {
-                    send_err(&out_tx, correlation, "无法请求停止此成员，请查看任务和成员的当前状态");
+                    reply.error("无法请求停止此成员，请查看任务和成员的当前状态");
                 }
             }
             Command::DeleteTask { task_id } => {
@@ -651,10 +669,10 @@ pub async fn handle_text_connection(
                         if let Some(sub) = task_subs.remove(&task_id) {
                             sub.abort();
                         }
-                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                        reply.ok();
                         state.broadcast_global(ServerEvent::TasksChanged);
                     }
-                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                    Err(error) => reply.error(error),
                 }
             }
             Command::SendMessage {
@@ -670,7 +688,7 @@ pub async fn handle_text_connection(
             } => {
                 let admission = state.pool.maintenance.admission().await;
                 if *admission != Phase::Open {
-                    send_err(&out_tx, correlation, "Polaris 正在更新，请在更新完成后发送消息");
+                    reply.error("Polaris 正在更新，请在更新完成后发送消息");
                     continue;
                 }
                 let result = state.store.submit_user_message(polaris_runtime::chat::UserMessage {
@@ -686,66 +704,52 @@ pub async fn handle_text_connection(
                 }).await;
                 match result {
                     Ok(_) => {
-                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                        reply.ok();
                         dispatch_chat(state.clone(), task_id);
                     }
-                    Err(error) => send_err(&out_tx, correlation, &error.to_string()),
+                    Err(error) => reply.error(error),
                 }
             }
-            Command::GetMemories {
-                history_limit,workspace,
-                memory_id,
-            } => match state
-                .memory
-                .snapshot_page(workspace.as_deref(), memory_id.as_deref(),history_limit)
-                .await
-            {
-                Ok(snapshot) => {
-                    let _ =
-                        out_tx.send((Some(correlation), ServerEvent::MemorySnapshot { snapshot }));
+            Command::GetMemories { history_limit, workspace } => {
+                match state.memory.snapshot_page(workspace.as_deref(), None, history_limit).await {
+                    Ok(snapshot) => {
+                        reply.send(ServerEvent::MemorySnapshot { snapshot });
+                    }
+                    Err(e) => reply.error(e),
                 }
-                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
-            },
-            Command::SaveMemory {
-                record,
-                expected_version,
-                reason,
-            } => match state
-                .store
-                .memory_commit(*record, expected_version, "user", &reason)
-                .await
-            {
-                Ok(_) => {
-                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-                    state.broadcast_global(ServerEvent::MemoryChanged);
+            }
+            Command::GetMemoryHistory { memory_id, history_limit } => {
+                match state.store.memory_history(&memory_id, Some(history_limit)).await {
+                    Ok((revisions, evidence)) => {
+                        reply.send(ServerEvent::MemoryHistory {
+                        memory_id, revisions, evidence,
+                    });
+                    }
+                    Err(e) => reply.error(e),
                 }
-                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
-            },
-            Command::RestoreMemory {
-                memory_id,
-                revision,
-                expected_version,
-            } => match state
-                .store
-                .memory_restore(&memory_id, revision, expected_version)
-                .await
-            {
-                Ok(_) => {
-                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-                    state.broadcast_global(ServerEvent::MemoryChanged);
+            }
+            command @ (Command::SaveMemory { .. }
+                | Command::RestoreMemory { .. }
+                | Command::UndoMemoryChange { .. }) => {
+                let store = &state.store;
+                let result = match command {
+                    Command::SaveMemory { record, expected_version, reason } =>
+                        store.memory_commit(*record, expected_version, "user", &reason).await,
+                    Command::RestoreMemory { memory_id, revision, expected_version } =>
+                        store.memory_restore(&memory_id, revision, expected_version).await,
+                    Command::UndoMemoryChange { change_id, expected_version } =>
+                        store.memory_undo(&change_id, expected_version).await,
+                    _ => unreachable!(),
+                };
+                match result {
+                    Ok(change) => {
+                        reply.send(ServerEvent::MemorySaved {
+                        record: Box::new(change.after),
+                    });
+                    }
+                    Err(e) => reply.error(e),
                 }
-                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
-            },
-            Command::UndoMemoryChange {
-                change_id,
-                expected_version,
-            } => match state.store.memory_undo(&change_id, expected_version).await {
-                Ok(_) => {
-                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-                    state.broadcast_global(ServerEvent::MemoryChanged);
-                }
-                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
-            },
+            }
             Command::MemoryFeedback {
                 usage_id,
                 memory_id,
@@ -757,39 +761,38 @@ pub async fn handle_text_connection(
                 .await
             {
                 Ok(_) => {
-                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-                    state.broadcast_global(ServerEvent::MemoryChanged);
+                    reply.ok();
                 }
-                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+                Err(e) => reply.error(e),
             },
             Command::SetTaskMemory { task_id, enabled } => {
                 match state.store.set_memory_task_enabled(task_id, enabled).await {
                     Ok(_) => {
-                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                        reply.ok();
                     }
-                    Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+                    Err(e) => reply.error(e),
                 }
             }
             Command::RetryMemoryJob { job_id } => match state.store.memory_retry_job(&job_id).await
             {
                 Ok(_) => {
-                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
-                    state.broadcast_global(ServerEvent::MemoryChanged);
+                    reply.ok();
                 }
-                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+                Err(e) => reply.error(e),
             },
             Command::UpsertProvider(profile) => match async {
                 state.models.provider(&profile.protocol)?;
                 state.store.put_provider(&profile).await?;
+                state.models.invalidate_provider(&profile.id);
                 Ok::<_, anyhow::Error>(())
             }
             .await
             {
                 Ok(()) => {
-                    let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                    reply.ok();
                     state.broadcast_global(ServerEvent::ProvidersChanged);
                 }
-                Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+                Err(e) => reply.error(e),
             },
             Command::DeleteProvider { id } => {
                 let result = async {
@@ -800,6 +803,7 @@ pub async fn handle_text_connection(
                             None => None,
                         };
                     state.store.delete_provider(&id).await?;
+                    state.models.invalidate_provider(&id);
                     Ok::<_, anyhow::Error>(confirmed)
                 }
                 .await;
@@ -811,20 +815,20 @@ pub async fn handle_text_connection(
                             },
                             None => ServerEvent::Ok { correlation },
                         };
-                        let _ = out_tx.send((Some(correlation), event));
+                        reply.send(event);
                         state.broadcast_global(ServerEvent::ProvidersChanged);
                         state.broadcast_global(ServerEvent::SettingsChanged);
                     }
-                    Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                    Err(e) => reply.error(e),
                 }
             }
             Command::SaveSettings(settings) => {
                 match state.store.save_app_settings(&settings).await {
                     Ok(()) => {
-                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                        reply.ok();
                         state.broadcast_global(ServerEvent::SettingsChanged);
                     }
-                    Err(e) => send_err(&out_tx, correlation, &format!("{e}")),
+                    Err(e) => reply.error(e),
                 }
             }
             Command::SetApiKey { provider_id, key } => {
@@ -839,11 +843,11 @@ pub async fn handle_text_connection(
                 match result {
                     Ok(()) => {
                         state.store.invalidate_secret_cache();
-                        state.models.invalidate_inventory();
-                        let _ = out_tx.send((Some(correlation), ServerEvent::Ok { correlation }));
+                        state.models.invalidate_provider(&provider_id);
+                        reply.ok();
                         state.broadcast_global(ServerEvent::ProvidersChanged);
                     }
-                    Err(e) => send_err(&out_tx, correlation, &e.to_string()),
+                    Err(e) => reply.error(e),
                 }
             }
         }
@@ -876,20 +880,6 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         diff |= usize::from(ba ^ bb);
     }
     diff == 0
-}
-
-fn send_err(
-    out: &mpsc::UnboundedSender<(Option<u64>, ServerEvent)>,
-    correlation: u64,
-    message: &str,
-) {
-    let _ = out.send((
-        Some(correlation),
-        ServerEvent::Err {
-            correlation,
-            message: message.to_string(),
-        },
-    ));
 }
 
 async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
@@ -925,64 +915,6 @@ async fn build_provider_list(state: &AppState) -> anyhow::Result<Vec<ProviderLis
         });
     }
     Ok(result)
-}
-
-async fn build_snapshot(state: &AppState, task_id: TaskId) -> anyhow::Result<ServerEvent> {
-    let store = &state.store;
-    let (task, workspace) = store.get_task(task_id).await?;
-    let can_resume = matches!(task.status, TaskStatus::Aborted | TaskStatus::Failed | TaskStatus::Halted)
-        && std::path::Path::new(&workspace).is_dir();
-    let goal = store.get_goal(task.goal_id).await?;
-    let stored_title = store.task_title(task_id).await?;
-    let recent_events = store.recent_events(task_id, 500).await?;
-    // The subscription starts after these events, so include any title saved during the snapshot.
-    let title = recent_events.iter().rev().find_map(|event| match &event.kind {
-        polaris_core::EventKind::TaskTitleChanged { title } => Some(title.clone()),
-        _ => None,
-    }).or(stored_title);
-    let decisions = store.list_decisions(task_id).await?;
-    let (steps, tokens_used, wall_clock_secs, pct_used) = store.get_progress(task_id).await?.unwrap_or_default();
-    let through = recent_events.last().map_or(EventSeq::ZERO, |event| event.seq);
-    let recorded_usage = store.recorded_usage(task_id, through).await?;
-    let subtree_usage = store.subtree_recorded_usage(task_id, through).await?;
-    let progress = ProgressView { steps, tokens_used, wall_clock_secs, pct_used, recorded_usage, subtree_usage };
-    let models = store
-        .task_model_plan(task_id)
-        .await?
-        .map(|plan| {
-            [
-                ("assistant", plan.assistant),
-                ("tech_director", plan.tech_director),
-                ("executor", plan.executor),
-                ("quality_gate", plan.quality_gate),
-                ("reflection", plan.reflection),
-            ]
-            .into_iter()
-            .filter_map(|(role, binding)| {
-                (!binding.model_override.is_empty()).then_some(ModelAssignment {
-                    role: role.into(),
-                    connection_id: binding.profile_id,
-                    model: binding.model_override,
-                })
-            })
-            .collect()
-        })
-        .unwrap_or_default();
-    Ok(ServerEvent::TaskSnapshot {
-        task_id,
-        title,
-        can_resume,
-        recent_events,
-        models,
-        agents: store.agents(task_id).await?,
-        messages: store.chat_messages(task_id).await?,
-        use_memory: store.memory_task_enabled(task_id).await?,
-        decisions,
-        status: task.status,
-        goal_text: goal.text,
-        initial_images: store.initial_images(task_id).await?,
-        progress,
-    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1208,119 +1140,6 @@ enum TaskRound {
     Followup(TaskStatus),
     Retry,
     Continue,
-}
-
-async fn stream_task_updates(
-    state: AppState, out: mpsc::UnboundedSender<(Option<u64>, ServerEvent)>,
-    task: TaskId, mut cursor: EventSeq, chat_after: u64, chat_pending: Vec<uuid::Uuid>,
-    mut rx: tokio::sync::broadcast::Receiver<TaskUpdate>,
-) -> anyhow::Result<()> {
-    let store = &state.store;
-    let send = |event| out.send((None, event)).is_ok();
-    let mut usage = store.recorded_usage(task, cursor).await?;
-    let mut raw_progress = store.get_progress(task).await?.unwrap_or_default();
-    for event in store.events_after(task, cursor).await? {
-        cursor = cursor.max(event.seq);
-        usage.observe(&event.kind);
-        if !send(ServerEvent::TaskEvent { task_id: task, event }) { return Ok(()); }
-    }
-    let messages = store.chat_since(task, chat_after, &chat_pending).await?;
-    if !messages.is_empty() && !send(ServerEvent::TaskChat { task_id: task, messages }) { return Ok(()); }
-    for decision in store.list_decisions(task).await? {
-        if !send(ServerEvent::TaskDecision { task_id: task, decision }) { return Ok(()); }
-    }
-    let (current, _) = store.get_task(task).await?;
-    if !send(ServerEvent::TaskStatusChanged { task_id: task, status: current.status }) { return Ok(()); }
-    let mut last_progress = None;
-    let mut subtree: HashSet<TaskId> = store.task_subtree(task).await?.into_iter().collect();
-    let mut non_descendants: HashSet<TaskId> = HashSet::new();
-    let (mut tree_usage, mut descendant_seqs) = if subtree.len() == 1 {
-        (usage, HashMap::new())
-    } else {
-        store.subtree_usage_and_seqs(task, cursor).await?
-    };
-    loop {
-        let (steps, tokens_used, wall_clock_secs, pct_used) = raw_progress;
-        let progress = ProgressView { steps, tokens_used, wall_clock_secs, pct_used, recorded_usage: usage, subtree_usage: tree_usage };
-        if last_progress.as_ref() != Some(&progress) {
-            if !send(ServerEvent::TaskProgress { task_id: task, progress: progress.clone() }) { return Ok(()); }
-            last_progress = Some(progress);
-        }
-        let update = match rx.recv().await {
-            Ok(update) if update.task_id() == task => update,
-            Ok(TaskUpdate::Event(event))
-                if matches!(
-                    event.kind,
-                    polaris_core::EventKind::RoleActivity { input_tokens, output_tokens, .. }
-                        if input_tokens != 0 || output_tokens != 0
-                ) =>
-            {
-                // Only usage-bearing descendant events change the parent's
-                // cumulative projection; they are not parent chat messages.
-                let other = event.task_id;
-                if subtree.contains(&other) {
-                    let seen = descendant_seqs.entry(other).or_insert(EventSeq::ZERO);
-                    if event.seq > *seen {
-                        *seen = event.seq;
-                        tree_usage.observe(&event.kind);
-                    }
-                } else if !non_descendants.contains(&other) {
-                    subtree = store.task_subtree(task).await?.into_iter().collect();
-                    if subtree.contains(&other) {
-                        (tree_usage, descendant_seqs) = store.subtree_usage_and_seqs(task, cursor).await?;
-                    } else {
-                        if non_descendants.len() >= 512 {
-                            non_descendants.clear();
-                        }
-                        non_descendants.insert(other);
-                    }
-                }
-                continue;
-            }
-            Ok(_) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                // Re-subscribe before rebuilding from the durable source.
-                rx = store.subscribe_updates();
-                let snapshot = build_snapshot(&state, task).await?;
-                if let ServerEvent::TaskSnapshot { recent_events, progress, .. } = &snapshot {
-                    cursor = recent_events.last().map_or(EventSeq::ZERO, |event| event.seq);
-                    usage = progress.recorded_usage;
-                    subtree = store.task_subtree(task).await?.into_iter().collect();
-                    non_descendants.clear();
-                    (tree_usage, descendant_seqs) = if subtree.len() == 1 {
-                        (usage, HashMap::new())
-                    } else {
-                        store.subtree_usage_and_seqs(task, cursor).await?
-                    };
-                    raw_progress = (progress.steps, progress.tokens_used, progress.wall_clock_secs, progress.pct_used);
-                }
-                if !send(snapshot) { return Ok(()); }
-                last_progress = None;
-                continue;
-            }
-        };
-        match update {
-            TaskUpdate::Event(event) if event.seq > cursor => {
-                cursor = event.seq;
-                usage.observe(&event.kind);
-                tree_usage.observe(&event.kind);
-                if !send(ServerEvent::TaskEvent { task_id: task, event }) { return Ok(()); }
-            }
-            TaskUpdate::Decision(decision) => {
-                if !send(ServerEvent::TaskDecision { task_id: task, decision }) { return Ok(()); }
-            }
-            TaskUpdate::Progress(_, progress) => raw_progress = progress,
-            TaskUpdate::Chat(_, ids) => {
-                let messages = store.chat_since(task, u64::MAX, &ids).await?;
-                if !messages.is_empty() && !send(ServerEvent::TaskChat { task_id: task, messages }) { return Ok(()); }
-            }
-            TaskUpdate::Status(_, status) => {
-                if !send(ServerEvent::TaskStatusChanged { task_id: task, status }) { return Ok(()); }
-            }
-            TaskUpdate::Event(_) => {}
-        }
-    }
 }
 
 async fn run_task_round(
@@ -1593,8 +1412,8 @@ mod memory_protocol_tests {
     use tokio::sync::{broadcast, mpsc};
     use uuid::Uuid;
     async fn roundtrip(
-        tx: &mpsc::UnboundedSender<String>,
-        rx: &mut mpsc::UnboundedReceiver<String>,
+        tx: &mpsc::Sender<String>,
+        rx: &mut mpsc::Receiver<String>,
         seq: u64,
         command: Command,
     ) -> ServerEvent {
@@ -1606,15 +1425,10 @@ mod memory_protocol_tests {
             })
             .unwrap(),
         )
+        .await
         .unwrap();
         loop {
-            let frame: Frame<ServerEvent> = serde_json::from_str(
-                &tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-            )
-            .unwrap();
+            let frame = receive(rx).await;
             if frame.correlation == Some(seq) {
                 return frame.payload;
             }
@@ -1666,8 +1480,8 @@ mod memory_protocol_tests {
                 global_tx: broadcast::channel(16).0, token: "token".into(),
                 server_id: Uuid::new_v4(), server_version: "test".into(),
             };
-            let (tx, receiver) = mpsc::unbounded_channel();
-            let (out, mut rx) = mpsc::unbounded_channel();
+            let (tx, receiver) = mpsc::channel(1);
+            let (out, mut rx) = mpsc::channel(8);
             let connection = tokio::spawn(handle_text_connection(receiver, out, state, "todo-test"));
             assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
                 token: "token".into(), client_id: Uuid::new_v4(),
@@ -1813,8 +1627,8 @@ mod memory_protocol_tests {
             old.pool.maintenance.set_draining(&mut admission, true);
         }
 
-        let (tx, receiver) = mpsc::unbounded_channel();
-        let (out, mut rx) = mpsc::unbounded_channel();
+        let (tx, receiver) = mpsc::channel(1);
+        let (out, mut rx) = mpsc::channel(8);
         let connection = tokio::spawn(handle_text_connection(receiver, out, old.clone(), "maintenance-test"));
         assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
             token: "token".into(), client_id: Uuid::new_v4(),
@@ -1986,8 +1800,8 @@ mod memory_protocol_tests {
         }
 
 
-        let (tx, receiver) = mpsc::unbounded_channel();
-        let (out, mut rx) = mpsc::unbounded_channel();
+        let (tx, receiver) = mpsc::channel(1);
+        let (out, mut rx) = mpsc::channel(8);
         let handle = tokio::spawn(handle_text_connection(receiver, out, state.clone(), "retry-test"));
         assert!(matches!(
             roundtrip(
@@ -2030,7 +1844,7 @@ mod memory_protocol_tests {
 
         let interrupted = if stopped { TaskStatus::Aborted } else { TaskStatus::Failed };
         store.set_task_status(original.id, interrupted).await.unwrap();
-        assert!(matches!(build_snapshot(&state, original.id).await.unwrap(),
+        assert!(matches!(build_snapshot(&state, original.id).await.unwrap().0,
             ServerEvent::TaskSnapshot { can_resume: true, .. }));
         assert!(store.pending_chat(original.id, root).await.unwrap().is_some());
         assert!(model.0.lock().unwrap().is_empty());
@@ -2126,8 +1940,8 @@ mod memory_protocol_tests {
             server_id: Uuid::new_v4(),
             server_version: "test".into(),
         };
-        let (tx, receiver) = mpsc::unbounded_channel();
-        let (out, mut rx) = mpsc::unbounded_channel();
+        let (tx, receiver) = mpsc::channel(1);
+        let (out, mut rx) = mpsc::channel(8);
         let handle = tokio::spawn(handle_text_connection(receiver, out, state.clone(), "stop-resume-test"));
         assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
             token: "test-token".into(), client_id: Uuid::new_v4(),
@@ -2610,8 +2424,8 @@ mod memory_protocol_tests {
                 assert_eq!(saved_workspace, workspace.to_str().unwrap());
                 restore_queued_work(&server).await.unwrap();
 
-                let (tx, receiver) = mpsc::unbounded_channel();
-                let (out, mut rx) = mpsc::unbounded_channel();
+                let (tx, receiver) = mpsc::channel(1);
+                let (out, mut rx) = mpsc::channel(8);
                 let connection = tokio::spawn(handle_text_connection(receiver, out, server.clone(), "recovery-test"));
                 assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
                     token: "test-token".into(), client_id: Uuid::new_v4(),
@@ -2731,8 +2545,8 @@ mod memory_protocol_tests {
             server_id: Uuid::new_v4(),
             server_version: "test".into(),
         };
-        let (tx, receiver) = mpsc::unbounded_channel();
-        let (out, mut rx) = mpsc::unbounded_channel();
+        let (tx, receiver) = mpsc::channel(1);
+        let (out, mut rx) = mpsc::channel(8);
         let handle = tokio::spawn(handle_text_connection(receiver, out, state.clone(), "resume-test"));
         assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
             token: "test-token".into(), client_id: Uuid::new_v4(),
@@ -2908,8 +2722,8 @@ mod memory_protocol_tests {
             server_version: "test".into(),
         };
 
-        let (tx, receiver) = mpsc::unbounded_channel();
-        let (out, mut rx) = mpsc::unbounded_channel();
+        let (tx, receiver) = mpsc::channel(1);
+        let (out, mut rx) = mpsc::channel(8);
         let handle = tokio::spawn(handle_text_connection(
             receiver,
             out,
@@ -3050,15 +2864,10 @@ mod memory_protocol_tests {
                         &tx,
                         &mut rx,
                         3,
-                        Command::SubscribeTask {
-                            task_id,
-                            since_seq: None,
-                            chat_after_seq: 0,
-                            chat_pending: vec![],
-                        },
+                        Command::SubscribeTask { task_id },
                     )
                     .await,
-                    ServerEvent::Ok { .. }
+                    ServerEvent::TaskSnapshot { messages, .. } if !messages.is_empty()
                 ));
             }
         }
@@ -3473,7 +3282,7 @@ mod memory_protocol_tests {
         }).await.unwrap();
         assert_eq!(store.get_task(child).await.unwrap().0.status,TaskStatus::Succeeded);
         assert_eq!(std::fs::read_to_string(workspace.join("child.txt")).unwrap(),"native child result");
-        if let ServerEvent::TaskSnapshot{progress,..}=build_snapshot(&state,parent).await.unwrap() {
+        if let ServerEvent::TaskSnapshot{progress,..}=build_snapshot(&state,parent).await.unwrap().0 {
             assert!(progress.subtree_usage.input_tokens>progress.recorded_usage.input_tokens);
         } else { panic!("missing parent snapshot"); }
         assert_eq!(store.list_tasks().await.unwrap().len(),2);
@@ -3627,29 +3436,101 @@ mod memory_protocol_tests {
             AgentStatus::Cancelled
         );
     }
-    #[tokio::test]
-    async fn rejects_a_different_protocol_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
-        let memory = polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into());
-        let (global_tx, _) = broadcast::channel(16);
-        let state = AppState {
+    async fn test_state(path: &std::path::Path) -> AppState {
+        let store = Arc::new(Store::open(path.join("test.db")).await.unwrap());
+        AppState {
             plugins: None,
-            models: Arc::new(polaris_runtime::llm::models::Models::new(
-                store.clone(),
-                Vec::new(),
-            )),
+            models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), Vec::new())),
+            memory: polaris_runtime::memory::MemoryService::new(store.clone(), path.into()),
             store,
-            login: Arc::new(tokio::sync::Mutex::new(None)),
-            memory,
-            pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
-            global_tx,
+            login: Default::default(),
+            pool: Default::default(),
+            global_tx: broadcast::channel(16).0,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
             server_version: "test".into(),
+        }
+    }
+
+    async fn connect_test_client(state: AppState) -> (mpsc::Sender<String>, mpsc::Receiver<String>, JoinHandle<()>) {
+        let (tx, receiver) = mpsc::channel(1);
+        let (out, mut rx) = mpsc::channel(1);
+        let hello = Command::Hello {
+            token: state.token.clone(),
+            client_id: Uuid::new_v4(),
+            client_kind: polaris_protocol::ClientKind::Web,
+            protocol_version: PROTOCOL_VERSION.into(),
         };
-        let (tx, receiver) = mpsc::unbounded_channel();
-        let (out, mut rx) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(handle_text_connection(receiver, out, state, "test"));
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 1, hello).await,
+            ServerEvent::HelloAccepted { .. }
+        ));
+        (tx, rx, handle)
+    }
+
+    async fn receive(rx: &mut mpsc::Receiver<String>) -> Frame<ServerEvent> {
+        let text = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn subscription_starts_with_one_snapshot_and_rebuilds_after_lag() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let store = state.store.clone();
+        let task_id = store.queue_task("Task".into(), dir.path().to_str().unwrap(), false).await.unwrap();
+        let mut decision = Decision {
+            id: DecisionId::new(), task_id, agent_id: AgentId::new(), applies_at: EventSeq(1),
+            deviation: DeviationLevel::None, level: InterventionLevel::Allow,
+            rationale: "checked".into(), instruction: None, confidence: 1.0,
+        };
+        store.put_decision(&decision).await.unwrap();
+        let (tx, mut rx, connection) = connect_test_client(state.clone()).await;
+        let result = roundtrip(&tx, &mut rx, 2, Command::SubscribeTask { task_id }).await;
+        assert!(matches!(result, ServerEvent::TaskSnapshot { decisions, .. }
+            if decisions.len() == 1 && decisions[0].id == decision.id));
+        decision.id = DecisionId::new();
+        store.put_decision(&decision).await.unwrap();
+        assert!(matches!(receive(&mut rx).await.payload,
+            ServerEvent::TaskDecision { decision: live, .. } if live.id == decision.id));
+
+        // Flood the broadcast receiver without yielding this single-threaded runtime.
+        for _ in 0..2048 { store.publish_status(task_id, TaskStatus::Running); }
+        assert!(matches!(receive(&mut rx).await.payload, ServerEvent::TaskSnapshot { decisions, .. }
+            if decisions.len() == 2));
+        for _ in 0..32 { state.broadcast_global(ServerEvent::ProvidersChanged); }
+        assert!(matches!(receive(&mut rx).await.payload, ServerEvent::RefreshState { updating: false }));
+        drop(tx);
+        connection.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_consumer_stops_dispatch_and_resumes_in_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx, connection) = connect_test_client(test_state(dir.path()).await).await;
+        let mut producer = tokio::spawn(async move {
+            for seq in 1..=32 {
+                let frame = Frame { seq, correlation: None, payload: Command::Ping };
+                tx.send(serde_json::to_string(&frame).unwrap()).await.unwrap();
+            }
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut producer).await.is_err());
+        for seq in 1..=32 {
+            let frame = receive(&mut rx).await;
+            assert_eq!((frame.seq, frame.correlation), (seq, Some(seq)));
+            assert!(matches!(frame.payload, ServerEvent::Pong));
+        }
+        producer.await.unwrap();
+        connection.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_a_different_protocol_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let (tx, receiver) = mpsc::channel(1);
+        let (out, mut rx) = mpsc::channel(8);
         let handle = tokio::spawn(handle_text_connection(
             receiver,
             out,
@@ -3668,37 +3549,9 @@ mod memory_protocol_tests {
     #[tokio::test]
     async fn authenticated_memory_edits_restore_and_reject_stale_versions() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
-        let memory = polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into());
-        let (global_tx, _) = broadcast::channel(16);
-        let state = AppState {
-            plugins: None,
-            models: Arc::new(polaris_runtime::llm::models::Models::new(
-                store.clone(),
-                Vec::new(),
-            )),
-            store: store.clone(),
-            login: Arc::new(tokio::sync::Mutex::new(None)),
-            memory,
-            pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
-            global_tx,
-            token: "test-token".into(),
-            server_id: Uuid::new_v4(),
-            server_version: "test".into(),
-        };
-        let (tx, receiver) = mpsc::unbounded_channel();
-        let (out, mut rx) = mpsc::unbounded_channel();
-        let handle = tokio::spawn(handle_text_connection(receiver, out, state, "memory-test"));
-        let hello = Command::Hello {
-            token: "test-token".into(),
-            client_id: Uuid::new_v4(),
-            client_kind: polaris_protocol::ClientKind::Web,
-            protocol_version: polaris_protocol::PROTOCOL_VERSION.into(),
-        };
-        assert!(matches!(
-            roundtrip(&tx, &mut rx, 1, hello).await,
-            ServerEvent::HelloAccepted { .. }
-        ));
+        let state = test_state(dir.path()).await;
+        let store = state.store.clone();
+        let (tx, mut rx, handle) = connect_test_client(state).await;
         let r = MemoryRecord {
             purpose:None,source_locator:None,
             id: Uuid::new_v4().to_string(),
@@ -3728,7 +3581,7 @@ mod memory_protocol_tests {
         };
         assert!(matches!(
             roundtrip(&tx, &mut rx, 2, save.clone()).await,
-            ServerEvent::Ok { .. }
+            ServerEvent::MemorySaved { .. }
         ));
         assert!(matches!(
             roundtrip(&tx, &mut rx, 3, save).await,
@@ -3749,7 +3602,7 @@ mod memory_protocol_tests {
                 }
             )
             .await,
-            ServerEvent::Ok { .. }
+            ServerEvent::MemorySaved { .. }
         ));
         assert!(matches!(
             roundtrip(
@@ -3763,15 +3616,14 @@ mod memory_protocol_tests {
                 }
             )
             .await,
-            ServerEvent::Ok { .. }
+            ServerEvent::MemorySaved { .. }
         ));
         match roundtrip(
             &tx,
             &mut rx,
             6,
             Command::GetMemories {
-                history_limit:None,workspace: None,
-                memory_id: Some(r.id),
+                history_limit: None, workspace: None,
             },
         )
         .await
@@ -3779,10 +3631,17 @@ mod memory_protocol_tests {
             ServerEvent::MemorySnapshot { snapshot } => {
                 assert_eq!(snapshot.records[0].version, 3);
                 assert_eq!(snapshot.records[0].content, "保留原始结果");
-                assert_eq!(snapshot.revisions.len(), 3);
+                assert!(snapshot.revisions.is_empty());
+                assert!(snapshot.evidence.is_empty());
             }
             other => panic!("{other:?}"),
         }
+        let history = Command::GetMemoryHistory { memory_id: r.id.clone(), history_limit: 2 };
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 7, history).await,
+            ServerEvent::MemoryHistory { memory_id, revisions, .. }
+                if memory_id == r.id && revisions.len() == 2 && revisions[0].version == 3
+        ));
         drop(tx);
         handle.await.unwrap();
     }
@@ -3826,8 +3685,8 @@ mod memory_protocol_tests {
             server_id: Uuid::new_v4(),
             server_version: "test".into(),
         };
-        let (tx, receiver) = mpsc::unbounded_channel();
-        let (out, mut rx) = mpsc::unbounded_channel();
+        let (tx, receiver) = mpsc::channel(1);
+        let (out, mut rx) = mpsc::channel(8);
         let handle = tokio::spawn(handle_text_connection(
             receiver,
             out,

@@ -16,7 +16,7 @@ test('delivered image renders inline and opens without a host file path', async 
   }];
   const requests: number[] = [];
   await openFixtureApp(page, { command(command) {
-    if (command.type === 'get_task_snapshot') return {
+    if (command.type === 'subscribe_task') return {
       type: 'task_snapshot', task_id: command.task_id, title: null, goal_text: 'Visual design',
       status: 'succeeded', agents: [], messages, recent_events: [], models: [], initial_images: [],
       use_memory: false, decisions: [], can_resume: false,

@@ -30,12 +30,7 @@
   let cachedLayoutKey = "";
   let cachedGraph: ReturnType<typeof layoutMemoryGraph> | null = null;
   const graph = $derived.by(() => {
-    const key = records
-      .map(
-        (r) =>
-          `${r.id}\0${r.title}\0${r.scope}\0${r.status}\0${r.confidence}\0${r.locked ? 1 : 0}\0${r.related_ids.join(",")}\0${recallCounts.get(r.id) ?? 0}`,
-      )
-      .join("\n");
+    const key = JSON.stringify(records.map((r) => [r.id, r.version, recallCounts.get(r.id) ?? 0]));
     if (cachedGraph && key === cachedLayoutKey) return cachedGraph;
     cachedLayoutKey = key;
     cachedGraph = layoutMemoryGraph(records, recallCounts);

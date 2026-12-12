@@ -557,7 +557,7 @@
         settings={session.settings}
         connected={session.connected}
         request={(c) => session.request(c)}
-        refresh={(id,more) => session.refreshMemory(id,more)}
+        refresh={(more) => session.perform(() => session.refreshMemory(more))}
         historyRows={session.memoryHistoryRows}
         pageRows={session.memoryPageRows()}
         onOpenSettings={(tab) => openSettings(tab)}

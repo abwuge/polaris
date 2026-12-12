@@ -6,7 +6,7 @@ for (const canResume of [true, false]) {
   test(`failed task retries in place with checkpoint availability ${canResume}`, async ({ page }) => {
     const sent: Command[] = [];
     await openFixtureApp(page, { command(command) {
-      if (command.type === 'get_task_snapshot') {
+      if (command.type === 'subscribe_task') {
         return { type: 'task_snapshot', title: null, task_id: command.task_id,
           recent_events: [], models: [], agents: [], messages: [], use_memory: true,
           decisions: [], can_resume: canResume, status: 'failed', goal_text: runningTask,
@@ -28,7 +28,7 @@ for (const canResume of [true, false]) {
 test('paused work retains interrupted messages, lifetime metering and same-task continuation', async ({ page }) => {
   const sent: Command[] = [];
   await openFixtureApp(page, { command(command) {
-    if (command.type === 'get_task_snapshot') {
+    if (command.type === 'subscribe_task') {
       return { type: 'task_snapshot', title: null, task_id: command.task_id,
         recent_events: [], models: [], agents: [], use_memory: true,
         decisions: [], can_resume: true, status: 'halted', goal_text: runningTask,

@@ -37,9 +37,9 @@ function respond(command: Command, seq: number): ServerEvent {
       }],
     };
     case 'list_provider_models': return { type: 'provider_models', provider_id: command.provider_id, models: [] };
-    case 'get_task_snapshot': return {
+    case 'subscribe_task': return {
       type: 'task_snapshot', title: null, task_id: command.task_id, recent_events: [], models: [], agents: [], messages: [],
-      use_memory: true, decisions: [], status: 'running', goal_text: runningTask,
+      use_memory: true, initial_images: [], can_resume: false, decisions: [], status: 'running', goal_text: runningTask,
       progress: { steps: 3, tokens_used: 420, wall_clock_secs: 38, pct_used: 0, recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 }, subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 } },
     };
     case 'get_task_chat': return { type: 'task_chat', task_id: command.task_id, messages: [] };
@@ -47,8 +47,6 @@ function respond(command: Command, seq: number): ServerEvent {
       records: [], revisions: [], changes: [], usages: [], evidence: [], index_status: 'disabled',
       jobs: [{ id: 'layout-job', task_id: tasks[0].id, status: 'failed', attempts: 1, message: 'Fixture job failed', tokens_used: 0, input_tokens: null, output_tokens: null, cached_input_tokens: null, unconfirmed_tokens: 0 }],
     } };
-    case 'get_task_chat': return { type: 'task_chat', task_id: command.task_id, messages: [] };
-    case 'subscribe_task':
     case 'unsubscribe_task':
     case 'stop_task': return { type: 'ok', correlation: seq };
     default: return { type: 'err', correlation: seq, message: `Unexpected fixture request: ${command.type}` };
@@ -57,7 +55,7 @@ function respond(command: Command, seq: number): ServerEvent {
 
 export async function openFixtureApp(page: Page, hooks?: {
   connect?: (socket: WebSocketRoute, attempt: number) => boolean | void;
-  command?: (command: Command, attempt: number, socket: WebSocketRoute) => ServerEvent | false | void;
+  command?: (command: Command, attempt: number, socket: WebSocketRoute, seq: number) => ServerEvent | false | void;
 }) {
   const ws = 'ws://layout-fixture.invalid/ws';
   let connections = 0;
@@ -66,7 +64,7 @@ export async function openFixtureApp(page: Page, hooks?: {
     if (hooks?.connect?.(socket, attempt) === false) return;
     socket.onMessage((message) => {
       const request = JSON.parse(String(message)) as Frame<Command>;
-      const override = hooks?.command?.(request.payload, attempt, socket);
+      const override = hooks?.command?.(request.payload, attempt, socket, request.seq);
       if (override === false) return;
       const response: Frame<ServerEvent> = {
         seq: request.seq, correlation: request.seq, payload: override ?? respond(request.payload, request.seq),

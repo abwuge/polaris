@@ -4,12 +4,12 @@
 
 use std::{collections::BTreeMap, path::PathBuf};
 
-use polaris_core::{AppSettings, Decision, Event, EventSeq, ProviderProfile, TaskId, TaskStatus};
+use polaris_core::{AppSettings, Decision, Event, ProviderProfile, TaskId, TaskStatus};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.42";
+pub const PROTOCOL_VERSION: &str = "0.43";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -90,12 +90,8 @@ pub enum Command {
     StartProjectTodo { id: Uuid, request_id: Uuid },
 
     // ---- Subscription ----
-    SubscribeTask {
-        task_id: TaskId,
-        since_seq: Option<EventSeq>,
-        chat_after_seq: u64,
-        chat_pending: Vec<Uuid>,
-    },
+    /// The correlated snapshot precedes every live event on this subscription.
+    SubscribeTask { task_id: TaskId },
     UnsubscribeTask {
         task_id: TaskId,
     },
@@ -132,6 +128,7 @@ pub enum Command {
     GetTaskSnapshot {
         task_id: TaskId,
     },
+    GetTaskModels { task_id: TaskId },
     GetTaskChat {
         task_id: TaskId,
         after_seq: u64,
@@ -146,11 +143,14 @@ pub enum Command {
 
     // ---- Memory (autonomous by default, always editable) ----
     GetMemories {
-        #[serde(default,skip_serializing_if="Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
-        history_limit:Option<u32>,
+        history_limit: Option<u32>,
         workspace: Option<String>,
-        memory_id: Option<String>,
+    },
+    GetMemoryHistory {
+        memory_id: String,
+        history_limit: u32,
     },
     SaveMemory {
         record: Box<polaris_core::MemoryRecord>,
@@ -386,6 +386,7 @@ pub enum ServerEvent {
         progress: ProgressView,
     },
 
+    TaskModels { task_id: TaskId, models: Vec<ModelAssignment> },
     TaskModelsChanged {
         task_id: TaskId,
     },
@@ -412,12 +413,21 @@ pub enum ServerEvent {
     MemorySnapshot {
         snapshot: polaris_core::MemorySnapshot,
     },
+    MemoryHistory {
+        memory_id: String,
+        revisions: Vec<polaris_core::MemoryRevision>,
+        evidence: Vec<polaris_core::MemoryEvidence>,
+    },
+    MemorySaved {
+        record: Box<polaris_core::MemoryRecord>,
+    },
     MemoryChanged,
 
     // ---- Config broadcasts ----
     ProvidersChanged,
     SettingsChanged,
     UpdateStatus { updating: bool },
+    RefreshState { updating: bool },
     TasksChanged,
 
     // ---- Liveness ----
