@@ -124,14 +124,6 @@ impl Executor {
         batch: InputBatch,
         continuing: bool,
     ) -> AgentResult<DecisionInput> {
-        if let Some(remaining) = self.task_tokens_left {
-            return Err(LlmError::TaskBudget {
-                remaining,
-                input: None,
-                output: 0,
-                embedding_tokens: 0,
-            });
-        }
         let mut preview = self.start_preview().await;
         REQUESTED_MEMORY
             .scope(lookup, async {

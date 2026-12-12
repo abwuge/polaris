@@ -24,6 +24,33 @@ fn setup(events: Vec<AgentEvent>) -> (tempfile::TempDir, Arc<Script>, Executor) 
 }
 
 #[tokio::test]
+async fn incompatible_limit_does_not_consume_or_freeze_the_role_input() {
+    let (_work, script, mut executor) = setup(vec![AgentEvent::Text("reviewed".into()), finish()]);
+    executor.append_context("pending instruction".into());
+    executor.task_tokens_left = Some(8_000);
+    let error = executor.step().await.unwrap_err();
+    assert!(matches!(
+        error,
+        ExecutorError::Llm(LlmError::TaskBudget {
+            remaining: 8_000,
+            input: None,
+            ..
+        })
+    ));
+    assert!(error.to_string().contains("不支持任务 token 限额"));
+    assert!(script.assignments.lock().unwrap().is_empty());
+    assert!(!executor.state.initialized);
+    assert!(executor.state.inflight.is_none());
+
+    executor.task_tokens_left = None;
+    executor.step().await.unwrap();
+    let sent = script.assignments.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].goal.matches("pending instruction").count(), 1);
+    assert!(!sent[0].goal.contains("Task-wide allowance"));
+}
+
+#[tokio::test]
 async fn role_scope_and_schema_rejections_never_reach_the_workspace() {
     let (work, script, mut executor) = setup(vec![
         tool(

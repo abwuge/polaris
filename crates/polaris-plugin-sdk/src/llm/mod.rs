@@ -52,6 +52,7 @@ pub enum LlmError {
     #[error("{}", budget_message(*remaining, *input, *output))]
     TaskBudget {
         remaining: u64,
+        /// None means this connection cannot bound the request up front.
         input: Option<u64>,
         output: u32,
         #[serde(default)]
@@ -75,7 +76,7 @@ pub enum LlmError {
 fn budget_message(remaining: u64, input: Option<u64>, output: u32) -> String {
     match input {
         Some(input) => format!("任务剩余 {remaining} token。本次完整输入需按其已计费用量或保守的请求大小预留 {input}，并为输出预留 {output} token。可通过原件游标读取较小范围。请求尚未发送。"),
-        None => format!("任务剩余 {remaining} token，当前没有可用于模型调用的余额。请求尚未发送。"),
+        None => "当前连接不支持任务 token 限额。请清空限额或改用支持限额的连接。请求尚未发送。".into(),
     }
 }
 

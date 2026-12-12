@@ -783,6 +783,16 @@ impl Executor {
         waiting: bool,
     ) -> Result<(ModelDecision, Option<serde_json::Value>)> {
         if let Some(remaining)=self.task_tokens_left {
+            // An optional role can use an agent even with an API lead. Refuse
+            // before freezing its input so a later resume sees the original turn.
+            if self.client.agent().is_some() {
+                return Err(LlmError::TaskBudget {
+                    remaining,
+                    input: None,
+                    output: 0,
+                    embedding_tokens: 0,
+                }.into());
+            }
             let measured=self.state.observed_context.as_ref().map_or(0,|o|u64::from(o.input_tokens)+u64::from(o.output_tokens));
             let mut status=format!("Task-wide allowance remaining: {remaining} tokens, including further evidence, verification and user delivery.");
             if measured!=0 {
