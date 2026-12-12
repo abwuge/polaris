@@ -87,7 +87,7 @@
     <TaskModelEffort bind:button={trigger} buttonClass="task-control-trigger"
       label={`切换主模型，当前 ${reasoning.model}${allRoles ? "，所有角色" : ""}`} {listId} expanded={open} disabled={blocked}
       levels={primaryModel?.reasoning_efforts ?? []}
-      effort={reasoning.effort}
+      effort={session.primaryIsAgent && !primaryModel ? "" : reasoning.effort}
       onEffortChange={(effort) => onEffortChange(reasoning.provider_id, reasoning.model, effort)}
       onclick={() => { open = !open; }}>
       {#if session.modelCatalogs[reasoning.provider_id]?.status === "loading"}
@@ -111,7 +111,7 @@
         {@const catalog = session.modelCatalogs[id]}
         {@const current = provider.profile.default_model}
         {#if connections.length > 1}<div class="task-control-group">{provider.profile.name}</div>{/if}
-        {#if current && !catalog?.models.some((item) => item.id === current)}
+        {#if current && !session.isAgent(provider.profile.protocol) && !catalog?.models.some((item) => item.id === current)}
           <button type="button" class="task-control-option" onclick={() => select(id, current)}>
             <span>{current}</span>{#if reasoning.provider_id === id && reasoning.model === current}<Check size={14} />{/if}
           </button>

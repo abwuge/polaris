@@ -11,7 +11,6 @@
   import type { ModelOption, TaskReasoning } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
-  import { ClipboardImages } from "../lib/clipboard-images.svelte";
   import TaskMemoryToggle from "./TaskMemoryToggle.svelte";
   import TaskModelMenu from "./TaskModelMenu.svelte";
   import WorkspacePicker from "./WorkspacePicker.svelte";
@@ -19,10 +18,8 @@
 
   let { session, onOpen }: { session: Session; onOpen: (id: string) => void } = $props();
 
-  let goal = $state("");
-  const clipboard = new ClipboardImages();
-  let useMemory = $state(true);
-  let allRoles = $state(false);
+  const draft = $derived(session.taskDraft);
+  const clipboard = $derived(draft.clipboard);
   let changingModel = $state(false);
   const reasoningStorageKey = "polaris.task-reasoning";
   let preferences = $state(readReasoningPreferences());
@@ -51,7 +48,7 @@
     provider_id: primary.id,
     model: primary.default_model,
     effort: getEffort(primary.id, primary.default_model, primaryModel),
-    ...(allRoles ? { all_roles: true } : {}),
+    ...(draft.allRoles ? { all_roles: true } : {}),
   });
 
   function readReasoningPreferences(): Record<string, unknown> {
@@ -76,37 +73,42 @@
       // Keep the choice in memory if it cannot be saved.
     }
   }
-  let busy = $state(false);
+  const busy = $derived(draft.busy);
 
   const resolvedWorkspace = $derived(session.projectWorkspace);
-
   const waitingForEffort = $derived(primary && session.modelCatalogs[primary.id]?.status === "loading");
+  const budgetConflict = $derived(session.primaryIsAgent && session.settings?.task_budget.max_tokens != null);
+  const unavailable = $derived(session.primaryIsAgent && !waitingForEffort &&
+    !primaryModel?.default_reasoning_effort && !primaryModel?.reasoning_efforts?.length);
 
   const canStart = $derived(
-    session.ready && !session.updating && !waitingForEffort && Boolean(goal.trim() || clipboard.images.length) && !clipboard.reading && Boolean(resolvedWorkspace) && !busy && !changingModel,
+    session.ready && !session.updating && !waitingForEffort && !budgetConflict && !unavailable &&
+    Boolean(draft.goal.trim() || clipboard.images.length) && !clipboard.reading &&
+    Boolean(resolvedWorkspace) && !busy && !changingModel,
   );
 
   async function start(): Promise<void> {
     if (!canStart) return;
-    busy = true;
+    const submitted = draft;
+    submitted.busy = true;
     const ok = await session.perform(() =>
       session.request({
         type: "start_task",
         request_id: crypto.randomUUID(),
-        goal: goal.trim(),
+        goal: submitted.goal.trim(),
         workspace: resolvedWorkspace,
-        use_memory: useMemory,
+        use_memory: submitted.useMemory,
         reasoning,
         ...(clipboard.images.length ? { images: [...clipboard.images] } : {}),
       }),
     );
     if (ok) {
-      goal = "";
-      clipboard.clear();
-      useMemory = true;
-      allRoles = false;
+      submitted.goal = "";
+      submitted.clipboard.clear();
+      submitted.useMemory = true;
+      submitted.allRoles = false;
     }
-    busy = false;
+    submitted.busy = false;
   }
 </script>
 
@@ -188,6 +190,27 @@
             <ArrowUpRight size={14} />
           </button>
         </section>
+      {:else if budgetConflict}
+        <section class="setup-callout warn">
+          <div class="setup-callout-icon"><AlertTriangle size={18} /></div>
+          <div class="setup-callout-body">
+            <strong>此连接不支持任务 token 限额。请切换模型或清空限额。</strong>
+          </div>
+          <button class="primary sm" onclick={() => session.openSettings("execution")}>
+            调整限额 <ArrowUpRight size={14} />
+          </button>
+        </section>
+      {:else if unavailable}
+        <section class="setup-callout warn">
+          <div class="setup-callout-icon"><AlertTriangle size={18} /></div>
+          <div class="setup-callout-body">
+            <strong>无法确认所选模型的思考档位，请重新加载或切换模型。</strong>
+          </div>
+          <button class="primary sm"
+            onclick={() => session.primaryProvider && session.refreshModelCatalog(session.primaryProvider)}>
+            重新加载
+          </button>
+        </section>
       {/if}
 
       <form
@@ -202,7 +225,8 @@
             class="goal-textarea"
             aria-label="任务目标"
             rows="4"
-            bind:value={goal}
+            bind:value={draft.goal}
+            readonly={busy}
             onpaste={(event) => void clipboard.paste(event, busy)}
             placeholder="你想完成什么？"
             onkeydown={(e) => {
@@ -219,13 +243,13 @@
         <div class="composer-footer">
           <div class="composer-meta">
             {#if reasoning?.model}
-              <TaskModelMenu {session} {reasoning} {primaryModel} bind:allRoles bind:busy={changingModel} disabled={busy}
+              <TaskModelMenu {session} {reasoning} {primaryModel} bind:allRoles={draft.allRoles} bind:busy={changingModel} disabled={busy}
                 getEffort={(id, model) => getEffort(id, model.id, model)} onEffortChange={chooseReasoning} />
             {/if}
             <WorkspacePicker {session} current={resolvedWorkspace} onChoose={(path) => session.chooseProjectWorkspace(path)} />
             {#if session.settings?.memory.enabled}
-              <TaskMemoryToggle enabled={useMemory} disabled={busy} tooltipAlign="start"
-                ontoggle={(enabled) => { useMemory = enabled; }} />
+              <TaskMemoryToggle enabled={draft.useMemory} disabled={busy} tooltipAlign="start"
+                ontoggle={(enabled) => { draft.useMemory = enabled; }} />
             {/if}
           </div>
 

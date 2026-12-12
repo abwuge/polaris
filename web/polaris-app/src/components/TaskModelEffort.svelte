@@ -220,7 +220,7 @@
     {/if}
     <span class="effort-inner">
       {@render children()}
-      <span class="effort-pill-tag">{levelLabel}</span>
+      {#if levelLabel}<span class="effort-pill-tag">{levelLabel}</span>{/if}
     </span>
   </button>
 

@@ -467,7 +467,7 @@
 
               <ContextSettings bind:config={draft.context} />
 
-              <details class="disclosure">
+              <details class="disclosure" open={session.primaryIsAgent && session.settings?.task_budget.max_tokens != null}>
                 <summary>
                   <span class="row-gap">
                     <SlidersHorizontal size={14} />
@@ -476,9 +476,11 @@
                   <ChevronDown size={14} />
                 </summary>
                 <div class="disclosure-body">
-                  <p class="field-hint">
-                    留空表示不限；填写后达到上限将自动停止继续调用。
-                  </p>
+                  {#if session.primaryIsAgent}
+                    <p class="field-hint">当前主模型需要将任务 token 限额留空，可设置时长和步数。</p>
+                  {:else}
+                    <p class="field-hint">达到限额后将自动停止继续调用。</p>
+                  {/if}
                   <div class="field-grid">
                     <OptionalNumber
                       label="任务 token 限额"

@@ -18,13 +18,15 @@
   const loading = $derived(catalog?.status === "loading");
   const failed = $derived(catalog?.status === "failed");
   const notes = $derived(models.find((candidate) => candidate.id === model));
+  const agent = $derived(connection && session.isAgent(connection.profile.protocol));
+  const canSave = $derived(Boolean(connection?.ready && model.trim() && !busy && !loading && (!agent || notes)));
 
   $effect(() => {
     model = connection?.profile.default_model ?? "";
   });
 
   async function save(): Promise<void> {
-    if (!connection?.ready || !model.trim() || busy) return;
+    if (!canSave || !connection) return;
     const providerId = connection.profile.id;
     busy = true;
     const ok = await session.perform(
@@ -72,7 +74,7 @@
             {#if !model}<option value="" disabled>选择模型</option>{/if}
             {#if loading}<option value={model}>正在读取模型…</option>{/if}
             {#if !loading && model && !models.some((candidate) => candidate.id === model)}
-              <option value={model}>{model}</option>
+              <option value={model} disabled={agent}>{model}{agent ? "（已不可用）" : ""}</option>
             {/if}
             {#each models as candidate (candidate.id)}
               <option value={candidate.id}>{candidate.name}</option>
@@ -94,7 +96,7 @@
           {#if !model}<option value="" disabled>选择模型</option>{/if}
           {#if loading}<option value={model}>正在读取模型…</option>{/if}
           {#if !loading && model && !models.some((candidate) => candidate.id === model)}
-            <option value={model}>{model}</option>
+            <option value={model} disabled={agent}>{model}{agent ? "（已不可用）" : ""}</option>
           {/if}
           {#each models as candidate (candidate.id)}
             <option value={candidate.id}>{candidate.name}</option>
@@ -104,7 +106,7 @@
           type="button"
           class="primary apply-btn"
           onclick={() => save()}
-          disabled={!connection?.ready || !model.trim() || busy || loading}
+          disabled={!canSave}
         >
           <Check size={14} /> 设为主模型
         </button>
@@ -112,7 +114,7 @@
     </div>
   {/if}
 
-  {#if connection?.account == null && !loading}
+  {#if !agent && connection?.account == null && !loading}
     <details class="disclosure" open={!models.length}>
       <summary>手动填写模型 <ChevronDown size={14} /></summary>
       <div class="field disclosure-body">
@@ -122,10 +124,10 @@
     </details>
   {/if}
 
-  {#if connection && !loading && !models.length && (connection.account || failed)}
+  {#if connection && !loading && !models.length && (agent || connection.account || failed)}
     <div class="row-between">
       <p class="field-hint">{failed ? catalog?.error : "没有可用模型"}</p>
-      {#if failed}
+      {#if failed || agent}
         <button
           type="button"
           class="sm"
@@ -155,7 +157,7 @@
         type="button"
         class="primary"
         onclick={() => save()}
-        disabled={!connection?.ready || !model.trim() || busy || loading}
+        disabled={!canSave}
       >
         <Check size={14} /> 设为主模型
       </button>

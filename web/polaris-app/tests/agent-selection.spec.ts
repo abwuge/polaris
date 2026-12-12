@@ -1,0 +1,158 @@
+import { expect, test, type Page } from '@playwright/test';
+import type { AppSettings, Command, ModelOption, ProviderListItem } from '../src/lib/protocol/generated';
+import { openFixtureApp, respond } from './app-fixture';
+import { openModels, plugin, provider, providerId } from './agent-fixture';
+
+const agentModels: ModelOption[] = [
+  { id: 'suite', name: 'Team Suite', capabilities: null, cost_hint: null, reasoning_efforts: ['fast', 'careful'], default_reasoning_effort: 'fast' },
+  { id: 'special', name: 'Specialized model', capabilities: null, cost_hint: null, reasoning_efforts: ['focused', 'thorough'], default_reasoning_effort: 'thorough' },
+];
+const apiModels: ModelOption[] = [
+  { id: 'suite', name: 'API Suite', capabilities: null, cost_hint: null, reasoning_efforts: ['low', 'high'], default_reasoning_effort: 'high' },
+];
+const api: ProviderListItem = {
+  profile: { id: 'api', name: 'API profile', protocol: 'openai', endpoint: 'https://example.invalid', default_model: 'suite' },
+  account: null, has_key: true, ready: true,
+};
+
+async function setup(page: Page, { finite = false, discoveryFails = false } = {}) {
+  const initial = respond({ type: 'get_settings' }, 0);
+  if (initial.type !== 'settings') throw new Error('Settings fixture missing');
+  let settings = structuredClone(initial.settings);
+  if (finite) settings.task_budget.max_tokens = 800;
+  let profiles = [provider(true), structuredClone(api)];
+  const submitted: Extract<Command, { type: 'start_task' }>[] = [];
+  const saved: AppSettings[] = [];
+  await openFixtureApp(page, {
+    command(command, _attempt, socket, seq) {
+      switch (command.type) {
+        case 'get_settings': return { type: 'settings', settings };
+        case 'list_plugins': return { type: 'plugin_list', plugins: [plugin] };
+        case 'list_providers': return {
+          type: 'provider_list', pending_login: null, protocols: ['team', 'openai'], providers: profiles,
+        };
+        case 'list_provider_models': {
+          if (discoveryFails && command.provider_id === providerId) {
+            discoveryFails = false;
+            return { type: 'err', correlation: seq, message: '目录不可用' };
+          }
+          return { type: 'provider_models', provider_id: command.provider_id,
+            models: command.provider_id === providerId ? agentModels : apiModels };
+        }
+        case 'set_primary_model': {
+          settings.primary_provider = command.provider_id;
+          profiles.find((entry) => entry.profile.id === command.provider_id)!.profile.default_model = command.model;
+          // Simulate a delayed broadcast. The acknowledgement already confirms the saved choice.
+          return { type: 'ok', correlation: seq };
+        }
+        case 'save_settings': {
+          const { type, ...next } = command;
+          settings = next;
+          saved.push(next);
+          queueMicrotask(() => socket.send(JSON.stringify({
+            seq, correlation: null, payload: { type: 'settings_changed' },
+          })));
+          return { type: 'ok', correlation: seq };
+        }
+        case 'delete_provider': {
+          profiles = profiles.filter((entry) => entry.profile.id !== command.id);
+          if (settings.primary_provider === command.id) settings.primary_provider = '';
+          return { type: 'ok', correlation: seq };
+        }
+        case 'start_task':
+          submitted.push(command);
+          return { type: 'task_started', task_id: 'layout-task-0' };
+      }
+    },
+  });
+  return { saved, submitted };
+}
+
+test('a finite token limit blocks agent work and editing the limit keeps the pending draft', async ({ page }) => {
+  const { saved, submitted } = await setup(page, { finite: true });
+  const goal = page.getByRole('textbox', { name: '任务目标' });
+  const start = page.getByRole('button', { name: '开始任务' });
+  const trigger = page.getByRole('button', { name: /切换主模型/ });
+  const adjust = page.getByRole('button', { name: '调整限额' });
+  await expect(adjust).toBeVisible();
+  await goal.fill('keep this draft');
+  await trigger.click();
+  await page.getByRole('switch', { name: '所有角色使用此模型和强度' }).check();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: '停用本次任务的长期记忆' }).click();
+  await expect(start).toBeDisabled();
+  await goal.press('Control+Enter');
+  await adjust.click();
+  const limit = page.getByRole('spinbutton', { name: '任务 token 限额' });
+  await expect(limit).toHaveValue('800');
+  await limit.clear();
+  await page.getByRole('button', { name: '保存设置' }).click();
+  await expect.poll(() => saved.length).toBe(1);
+  expect(saved[0].task_budget.max_tokens).toBeNull();
+  await expect(page.getByRole('button', { name: '保存设置' })).toHaveCount(0);
+  await page.getByRole('button', { name: '返回', exact: true }).click();
+  await expect(adjust).toHaveCount(0);
+  await expect(goal).toHaveValue('keep this draft');
+  await expect(trigger).toContainText('全员');
+  await start.click();
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0]).toMatchObject({
+    use_memory: false, goal: 'keep this draft', reasoning: { provider_id: providerId, model: 'suite', effort: 'fast', all_roles: true },
+  });
+});
+
+test('a failed catalog cannot submit a guessed effort or stale agent default', async ({ page }) => {
+  const { submitted } = await setup(page, { discoveryFails: true });
+  const goal = page.getByRole('textbox', { name: '任务目标' });
+  await goal.fill('never guess');
+  const start = page.getByRole('button', { name: '开始任务' });
+  const retry = page.getByRole('button', { name: '重新加载' });
+  await expect(retry).toBeVisible();
+  await expect(start).toBeDisabled();
+  await goal.press('Control+Enter');
+  await retry.click();
+  await expect(page.getByRole('button', { name: /切换主模型/ })).toContainText('fast');
+  await start.click();
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0].reasoning).toEqual({ provider_id: providerId, model: 'suite', effort: 'fast' });
+});
+
+test('same model ID keeps separate API and agent choices across switch, reload and removal', async ({ page }) => {
+  const { submitted } = await setup(page, { finite: true });
+  const trigger = page.getByRole('button', { name: /切换主模型/ });
+  const goal = page.getByRole('textbox', { name: '任务目标' });
+  const start = page.getByRole('button', { name: '开始任务' });
+  const choose = async (name: string) => {
+    await goal.hover();
+    await trigger.click();
+    await page.getByRole('button', { name, exact: true }).click();
+    await expect(trigger).toContainText(name);
+  };
+  const effort = async (key: string) => {
+    await trigger.hover();
+    await page.getByRole('slider', { name: '思考强度', exact: true }).press(key);
+  };
+  await goal.fill('API only');
+  await expect(trigger).toContainText('Team Suite');
+  await effort('End');
+  await expect(trigger).toContainText('careful');
+  await choose('API Suite');
+  await expect(start).toBeEnabled();
+  await effort('Home');
+  await expect(trigger).toContainText('低');
+  await choose('Team Suite');
+  await expect(trigger).toContainText('careful');
+  await expect(start).toBeDisabled();
+  await page.reload();
+  await expect(trigger).toContainText('careful');
+  await openModels(page);
+  await page.getByRole('button', { name: '移除 Team profile' }).click();
+  await expect(page.getByRole('button', { name: '移除 Team profile' })).toHaveCount(0);
+  await page.getByRole('button', { name: '返回', exact: true }).click();
+  await expect(trigger).toContainText('API Suite');
+  await expect(trigger).toContainText('低');
+  await goal.fill('API only');
+  await start.click();
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0].reasoning).toEqual({ provider_id: 'api', model: 'suite', effort: 'low' });
+});

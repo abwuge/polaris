@@ -1,36 +1,8 @@
-import { expect, test, type Page } from '@playwright/test';
-import type { PluginInfo, ProviderListItem, ServerEvent } from '../src/lib/protocol/generated';
+import { expect, test } from '@playwright/test';
+import type { ServerEvent } from '../src/lib/protocol/generated';
 import { openFixtureApp } from './app-fixture';
 import { expectNoHorizontalOverflow, expectUnobstructed } from './layout';
-
-const providerId = 'layout-provider';
-const plugin: PluginInfo = {
-  enabled: true, config: {}, error: null,
-  manifest: {
-    id: 'team', name: 'Team', description: 'Agent fixture', version: 3, kind: 'agent',
-    embedding_space: null, settings: [], browser_extension: false,
-    account: {
-      protocol: 'team', name: 'Team', login: '连接本机账号', pending: '正在连接本机账号',
-      usage_url: null, cost_description: 'subscription',
-    },
-  },
-};
-
-function provider(ready: boolean): ProviderListItem {
-  return {
-    profile: { id: providerId, name: 'Team profile', protocol: 'team', endpoint: '', default_model: 'suite' },
-    ready, has_key: false,
-    account: { email: 'team-account@example.invalid', client_id: 'fixture', signed_in: ready, authorized: ready },
-  };
-}
-
-async function openModels(page: Page) {
-  if (await page.getByRole('button', { name: '打开侧边栏' }).isVisible()) {
-    await page.getByRole('button', { name: '打开侧边栏' }).click();
-  }
-  await page.locator('.sidebar').getByRole('button', { name: '设置', exact: true }).click();
-  await page.getByRole('button', { name: '模型与账号', exact: true }).click();
-}
+import { openModels, plugin, provider, providerId } from './agent-fixture';
 
 for (const width of [1280, 390]) test(`local sign-in shows quota on demand and disconnects only Polaris at ${width}px`, async ({ page }) => {
   await page.setViewportSize({ width, height: 780 });

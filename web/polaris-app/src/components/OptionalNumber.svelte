@@ -16,6 +16,7 @@
   <span class="field-label">{label}</span>
   <input
     type="number"
+    aria-label={label}
     {min}
     {placeholder}
     value={value ?? ""}

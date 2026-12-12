@@ -1,4 +1,5 @@
 import { SvelteMap } from "svelte/reactivity";
+import { ClipboardImages } from "./clipboard-images.svelte";
 import type { ImageAttachment } from "./protocol/generated";
 import { restoreTransportPlugins } from "./protocol/wire";
 import type { PendingAccountLogin, PluginInfo } from "./protocol/generated";
@@ -40,6 +41,10 @@ type ModelCatalog = {
 function catalogKey(provider: ProviderListItem): string {
   const { protocol, endpoint } = provider.profile;
   return JSON.stringify([protocol, endpoint, provider.profile.model_catalog_url, provider.has_key]);
+}
+
+function newTaskDraft() {
+  return { goal: "", clipboard: new ClipboardImages(), useMemory: true, allRoles: false, busy: false };
 }
 
 export type View = "tasks" | "todos" | "memory" | "settings";
@@ -143,6 +148,8 @@ export class Session {
   openTodoCount = $state<number>(0);
   memory = $state<MemorySnapshot | null>(null);
   pendingLogin = $state<PendingAccountLogin | null>(null);
+  // Keep the launch draft through a trip to settings, never across servers.
+  taskDraft = $state(newTaskDraft());
   client: PolarisClient | null = null;
   #generation = 0;
   #catalogRevision = 0;
@@ -186,6 +193,10 @@ export class Session {
   isAgent(protocol: string): boolean {
     return this.plugins.some(({ enabled, manifest }) =>
       enabled && manifest.kind === "agent" && manifest.account?.protocol === protocol);
+  }
+  get primaryIsAgent(): boolean {
+    const primary = this.primaryProvider;
+    return Boolean(primary && this.isAgent(primary.profile.protocol));
   }
   async init(): Promise<void> {
     await restoreTransportPlugins();
@@ -231,6 +242,7 @@ export class Session {
     this.connection = "connecting";
     this.updating = false;
     this.connectionName = profile.label;
+    if (this.connectionProfileId !== profile.id) this.taskDraft = newTaskDraft();
     this.connectionProfileId = profile.id;
     this.error = "";
     try {
@@ -365,9 +377,16 @@ export class Session {
       command.type === "delete_provider"
         ? 125_000
         : 15_000;
-    const result = await this.client.request(command, timeout);
+    const client = this.client;
+    const result = await client.request(command, timeout);
+    if (client !== this.client) return result;
     if (command.type === "set_api_key") {
       delete this.modelCatalogs[command.provider_id];
+    } else if (command.type === "set_primary_model" && result.type === "ok" && this.settings) {
+      // A fast submit can precede the settings and providers broadcasts.
+      const chosen = this.providers.find((item) => item.profile.id === command.provider_id);
+      if (chosen) chosen.profile.default_model = command.model;
+      this.settings.primary_provider = command.provider_id;
     }
     return result;
   }
@@ -526,7 +545,10 @@ export class Session {
     );
   }
   async saveSettings(settings: AppSettings): Promise<void> {
+    const client = this.client;
     await this.request({ type: "save_settings", ...settings });
+    // The editor reads the confirmed value before the refresh broadcast.
+    if (client === this.client) this.settings = settings;
   }
   async login(protocol: string, providerId: string | null = null): Promise<void> {
     await this.perform(async () => {
