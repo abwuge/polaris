@@ -399,47 +399,45 @@
                   <ChevronDown size={14} />
                 </summary>
                 <div class="disclosure-body">
-                  <div class="field">
-                    <label class="field-label" for="model-preference">选型偏好</label>
-                    <textarea
-                      id="model-preference"
-                      rows="2"
-                      bind:value={draft.model_preference}
-                      placeholder="例如：常规执行优先低成本，关键验收优先准确"
-                    ></textarea>
-                  </div>
+                  {#if !session.primaryIsAgent}
+                    <div class="field">
+                      <label class="field-label" for="model-preference">选型偏好</label>
+                      <textarea
+                        id="model-preference"
+                        rows="2"
+                        bind:value={draft.model_preference}
+                        placeholder="常规执行优先低成本，关键验收优先准确"
+                      ></textarea>
+                    </div>
+                  {/if}
                   <div class="binding-list">
                     <RoleBinding
                       label="技术负责人"
                       description="拆分架构与技术方案指导"
                       icon="tech_director"
-                      binding={draft.tech_director}
-                      providers={session.providers}
-                      automatic="由主模型选择"
+                      bind:binding={draft.tech_director}
+                      {session}
                     />
                     <RoleBinding
                       label="执行者"
                       description="编码、调试与工具调用"
                       icon="executor"
-                      binding={draft.executor}
-                      providers={session.providers}
-                      automatic="由主模型选择"
+                      bind:binding={draft.executor}
+                      {session}
                     />
                     <RoleBinding
                       label="质检负责人"
                       description="旁路监管偏离与验收核查"
                       icon="quality_gate"
-                      binding={draft.quality_gate}
-                      providers={session.providers}
-                      automatic="由主模型选择"
+                      bind:binding={draft.quality_gate}
+                      {session}
                     />
                     <RoleBinding
                       label="记忆反思"
                       description="提取和修订跨任务经验"
                       icon="reflection"
-                      binding={draft.memory.reflection}
-                      providers={session.providers}
-                      automatic="由主模型选择"
+                      bind:binding={draft.memory.reflection}
+                      {session}
                     />
                   </div>
                 </div>

@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import type { AppSettings, Command, ModelOption, ProviderListItem } from '../src/lib/protocol/generated';
 import { openFixtureApp, respond } from './app-fixture';
 import { openModels, plugin, provider, providerId } from './agent-fixture';
+import { expectNoHorizontalOverflow, expectUnobstructed } from './layout';
 
 const agentModels: ModelOption[] = [
   { id: 'suite', name: 'Team Suite', capabilities: null, cost_hint: null, reasoning_efforts: ['fast', 'careful'], default_reasoning_effort: 'fast' },
@@ -155,4 +156,47 @@ test('same model ID keeps separate API and agent choices across switch, reload a
   await start.click();
   await expect.poll(() => submitted.length).toBe(1);
   expect(submitted[0].reasoning).toEqual({ provider_id: 'api', model: 'suite', effort: 'low' });
+});
+
+for (const width of [1280, 390]) test(`explicit agent roles use catalog model and effort at ${width}px`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 780 });
+  const { saved } = await setup(page);
+  await openModels(page);
+  const advanced = page.getByText('高级模型与角色覆盖');
+  await advanced.click();
+  await expect(page.getByLabel('选型偏好')).toHaveCount(0);
+  for (const role of ['执行者', '技术负责人', '质检负责人', '记忆反思']) {
+    const connection = page.getByRole('combobox', { name: role + '模型配置' });
+    await expect(connection.locator('option:checked')).toHaveText('跟随主模型');
+  }
+  const connection = page.getByRole('combobox', { name: '执行者模型配置' });
+  const model = page.getByRole('combobox', { name: '执行者模型名称' });
+  const effort = page.getByRole('combobox', { name: '执行者思考强度' });
+  await connection.selectOption(providerId);
+  await expect(effort.locator('option')).toHaveText(['继承强度', 'fast', 'careful']);
+  await effort.selectOption('careful');
+  await model.selectOption('special');
+  await expect(effort.locator('option')).toHaveText(['继承强度', 'focused', 'thorough']);
+  await expect(effort).toHaveValue('');
+  await effort.selectOption('focused');
+  for (const field of [connection, model, effort]) await expectUnobstructed(field);
+  await expectNoHorizontalOverflow(page);
+  const save = page.getByRole('button', { name: '保存设置' });
+  await save.click();
+  await expect.poll(() => saved.length).toBe(1);
+  expect(saved[0].executor).toEqual({ profile_id: providerId, model_override: 'special', reasoning_effort: 'focused' });
+  await page.reload();
+  await openModels(page);
+  await advanced.click();
+  await expect(model).toHaveValue('special');
+  await expect(effort).toHaveValue('focused');
+  await connection.selectOption('api');
+  await expect(page.getByRole('textbox', { name: '执行者模型名称' })).toHaveValue('');
+  await expect(effort.locator('option')).toHaveText(['继承强度', '低', '高']);
+  await expect(effort).toHaveValue('');
+  await connection.selectOption('');
+  await expect(effort).toHaveCount(0);
+  await save.click();
+  await expect.poll(() => saved.length).toBe(2);
+  expect(saved[1].executor).toEqual({ profile_id: '', model_override: '' });
 });

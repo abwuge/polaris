@@ -5,26 +5,50 @@
     ShieldCheck,
     Sparkles,
   } from "@lucide/svelte";
-  import type {
-    RoleSettings,
-    ProviderListItem,
-  } from "../lib/protocol/generated";
+  import type { RoleSettings } from "../lib/protocol/generated";
+  import type { Session } from "../lib/session.svelte";
+  import { effortLabel } from "../lib/i18n";
 
   let {
     label,
     description = "",
     icon = "executor",
     binding = $bindable(),
-    providers,
-    automatic = "自动",
+    session,
   }: {
     label: string;
     description?: string;
     icon?: "executor" | "quality_gate" | "tech_director" | "reflection";
     binding: RoleSettings;
-    providers: ProviderListItem[];
-    automatic?: string;
+    session: Session;
   } = $props();
+
+  const provider = $derived(binding.profile_id
+    ? session.providers.find((item) => item.profile.id === binding.profile_id)
+    : session.primaryProvider);
+  const agent = $derived(provider && session.isAgent(provider.profile.protocol));
+  const catalog = $derived(provider && session.modelCatalogs[provider.profile.id]);
+  const models = $derived(catalog?.models ?? []);
+  const model = $derived(models.find((candidate) =>
+    candidate.id === (binding.model_override || provider?.profile.default_model)));
+  const levels = $derived(model?.reasoning_efforts ?? []);
+  const manual = $derived(Boolean(binding.profile_id || binding.model_override));
+  const automatic = $derived(session.primaryIsAgent ? "跟随主模型" : "由主模型选择");
+
+  function changeModel(id: string): void {
+    binding.model_override = id;
+    delete binding.reasoning_effort;
+  }
+
+  function changeConnection(id: string): void {
+    binding.profile_id = id;
+    changeModel("");
+  }
+
+  function changeEffort(level: string): void {
+    if (level) binding.reasoning_effort = level;
+    else delete binding.reasoning_effort;
+  }
 </script>
 
 <div class="binding-card">
@@ -49,18 +73,51 @@
   </div>
 
   <div class="binding-inputs">
-    <select aria-label={`${label}模型配置`} bind:value={binding.profile_id}>
-      <option value="">{automatic}</option>
-      {#each providers as p}
-        <option value={p.profile.id}>{p.profile.name}</option>
+    <select aria-label={`${label}模型配置`} value={binding.profile_id}
+      onchange={(event) => changeConnection(event.currentTarget.value)}>
+      <option value="">{!binding.profile_id && binding.model_override ? "主模型连接" : automatic}</option>
+      {#if binding.profile_id && !provider}
+        <option disabled value={binding.profile_id}>连接未启用</option>
+      {/if}
+      {#each session.providers as p (p.profile.id)}
+        <option value={p.profile.id} disabled={!p.ready}>{p.profile.name}</option>
       {/each}
     </select>
-    <input
-      aria-label={`${label}模型名称`}
-      class="mono-input"
-      bind:value={binding.model_override}
-      placeholder="使用配置默认模型"
-    />
+    {#if agent && manual}
+      <select aria-label={`${label}模型名称`} value={binding.model_override}
+        disabled={!models.length} onchange={(event) => changeModel(event.currentTarget.value)}>
+        <option value="">{catalog?.status === "loading" ? "正在读取…" : "连接默认模型"}</option>
+        {#if binding.model_override && !model}
+          <option disabled value={binding.model_override}>{binding.model_override}</option>
+        {/if}
+        {#each models as candidate (candidate.id)}
+          <option value={candidate.id}>{candidate.name}</option>
+        {/each}
+      </select>
+    {:else if !agent && (!binding.profile_id || provider)}
+      <input
+        aria-label={`${label}模型名称`}
+        class="mono-input"
+        value={binding.model_override}
+        oninput={(event) => changeModel(event.currentTarget.value)}
+        placeholder="使用配置默认模型"
+      />
+    {/if}
+    {#if agent && manual && provider?.ready && catalog?.status === "failed"}
+      <button type="button" class="sm" title={catalog.error}
+        onclick={() => provider && session.refreshModelCatalog(provider)}>重新加载</button>
+    {:else if manual && (levels.length > 1 || binding.reasoning_effort)}
+      <select aria-label={`${label}思考强度`} value={binding.reasoning_effort ?? ""}
+        onchange={(event) => changeEffort(event.currentTarget.value)}>
+        <option value="">继承强度</option>
+        {#if binding.reasoning_effort && !levels.includes(binding.reasoning_effort)}
+          <option disabled value={binding.reasoning_effort}>{effortLabel(binding.reasoning_effort)}</option>
+        {/if}
+        {#each levels as level}
+          <option value={level}>{effortLabel(level)}</option>
+        {/each}
+      </select>
+    {/if}
   </div>
 </div>
 
@@ -123,7 +180,8 @@
 
   .binding-inputs {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     gap: 10px;
   }
 
@@ -132,12 +190,12 @@
     font-size: 12.5px !important;
   }
 
-  @media (max-width: 680px) {
+  @media (max-width: 900px) {
     .binding-card {
       grid-template-columns: 1fr;
     }
     .binding-inputs {
-      grid-template-columns: 1fr;
+      grid-auto-flow: row;
     }
   }
 </style>
