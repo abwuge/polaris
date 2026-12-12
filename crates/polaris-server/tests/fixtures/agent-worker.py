@@ -5,6 +5,7 @@ import os
 import sys
 
 sessions = {}
+home = os.environ["POLARIS_PLUGIN_DATA"]
 for line in sys.stdin:
     message = json.loads(line)
     if "Cancel" in message:
@@ -27,6 +28,11 @@ for line in sys.stdin:
         assert "review" in assignment["goal"]
         sessions[session] = False
     elif method == "agent_poll":
+        if os.path.isfile(os.path.join(home, "hold")):
+            with open(os.path.join(home, "calls"), "a") as log:
+                print(method, file=log)
+            # Intentionally leave this poll outstanding until host revocation.
+            continue
         if sessions[data]:
             result = [{"text": "confirmed receipt"}, {"finished": {"usage": {
                 "input_tokens": 123, "output_tokens": 7, "embedding_tokens": 0}}}]
@@ -44,6 +50,6 @@ for line in sys.stdin:
         del sessions[data]
     else:
         raise RuntimeError("unexpected agent operation " + method)
-    with open(os.path.join(os.environ["POLARIS_PLUGIN_DATA"], "calls"), "a") as log:
+    with open(os.path.join(home, "calls"), "a") as log:
         print(method, file=log)
     print(json.dumps({"id": request["id"], "result": {"Ok": result}}), flush=True)

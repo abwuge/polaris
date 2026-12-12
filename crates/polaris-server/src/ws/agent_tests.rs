@@ -136,6 +136,47 @@ async fn task_pin_overrides_role_settings_and_survives_followup_without_global_c
 }
 
 #[tokio::test]
+async fn stop_revokes_an_outstanding_agent_poll_and_preserves_the_task_for_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = setup(dir.path()).await;
+    let calls = dir.path().join("calls");
+    fs::write(dir.path().join("hold"), "").unwrap();
+    let id = submit(&state, dir.path(), "extra").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .contains("agent_poll")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stop_task_tree(&state, id).await.unwrap();
+        while state.store.get_task(id).await.unwrap().0.status != TaskStatus::Aborted
+            || !fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .contains("agent_close")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("stop should not wait for the agent's RPC timeout");
+    let log = fs::read_to_string(calls).unwrap();
+    assert_eq!(log.matches("agent_close").count(), 1);
+    assert!(!log.contains("agent_input"));
+    assert!(state
+        .store
+        .chat_messages(id)
+        .await
+        .unwrap()
+        .iter()
+        .all(|m| m.tool.is_none()));
+    let plan = state.store.task_model_plan(id).await.unwrap().unwrap();
+    assert_eq!(plan.assistant.profile_id, "local");
+    assert_eq!(plan.assistant.model_override, "selected");
+    assert_eq!(plan.reasoning_effort.as_str(), "extra");
+}
+
+#[tokio::test]
 async fn worker_routes_a_real_tool_returns_the_receipt_and_closes_the_assignment() {
     let dir = tempfile::tempdir().unwrap();
     let state = setup(dir.path()).await;
