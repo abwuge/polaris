@@ -10,6 +10,7 @@ use std::{
 pub(crate) struct Script {
     pub assignments: Mutex<Vec<AgentAssignment>>,
     pub replies: Arc<Mutex<Vec<AgentInput>>>,
+    pub forgotten: Mutex<Vec<String>>,
     sessions: Mutex<VecDeque<Vec<AgentEvent>>>,
 }
 
@@ -66,6 +67,11 @@ impl AgentClient for Script {
             events: Mutex::new(events.into()),
             replies: self.replies.clone(),
         }))
+    }
+
+    async fn forget(&self, session_key: &str) -> anyhow::Result<()> {
+        self.forgotten.lock().unwrap().push(session_key.to_owned());
+        Ok(())
     }
 }
 

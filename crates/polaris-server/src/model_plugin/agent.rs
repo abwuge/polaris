@@ -46,6 +46,12 @@ impl AgentClient for Binding {
             .await?;
         Ok(session)
     }
+
+    async fn forget(&self, session_key: &str) -> Result<()> {
+        self.worker
+            .call_with_timeout::<()>("agent_forget", session_key, Duration::from_secs(10))
+            .await
+    }
 }
 
 struct Session {

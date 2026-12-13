@@ -1,0 +1,347 @@
+//! Verbatim plugin-managed storage for agy's native `--gemini-dir` profile.
+//!
+//! Each persisted session keeps agy's own files untouched under
+//! `POLARIS_PLUGIN_DATA/sessions/<session_key>/profile/` together with a
+//! SHA-256 manifest in `meta.json`. Resuming a cleanly closed session verifies
+//! exact file-set and byte-for-byte hash equality before calling ACP
+//! `session/resume`.
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+const SESSIONS_DIR: &str = "sessions";
+const META_FILE: &str = "meta.json";
+const PROFILE_DIR: &str = "profile";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileDigest {
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub session_id: String,
+    pub profile_id: String,
+    pub email: String,
+    pub clean: bool,
+    pub files: BTreeMap<String, FileDigest>,
+    pub tree_sha256: String,
+}
+
+pub struct SessionDir {
+    root: PathBuf,
+    profile: PathBuf,
+    profile_id: String,
+    email: String,
+}
+
+impl SessionDir {
+    pub fn open_new(
+        data_dir: &Path,
+        session_key: &str,
+        profile_id: &str,
+        email: &str,
+    ) -> Result<Self> {
+        let root = session_root(data_dir, session_key)?;
+        if root.exists() {
+            fs::remove_dir_all(&root).context("无法清理旧的 Antigravity 会话目录")?;
+        }
+        create_private_dir(&root)?;
+        let profile = root.join(PROFILE_DIR);
+        let app = profile.join("antigravity-cli");
+        fs::create_dir_all(&app)?;
+        write_strict_settings(&profile)?;
+        Ok(Self {
+            root,
+            profile,
+            profile_id: profile_id.to_owned(),
+            email: email.to_owned(),
+        })
+    }
+
+    pub fn open_resume(
+        data_dir: &Path,
+        session_key: &str,
+        profile_id: &str,
+        email: &str,
+    ) -> Result<(Self, String)> {
+        let root = session_root(data_dir, session_key)?;
+        let profile = root.join(PROFILE_DIR);
+        let meta_path = root.join(META_FILE);
+        ensure!(
+            meta_path.is_file() && profile.is_dir(),
+            "未找到可恢复的 Antigravity 原生会话上下文"
+        );
+        let raw = fs::read(&meta_path).context("读取 Antigravity 会话元数据失败")?;
+        let mut meta: SessionMeta =
+            serde_json::from_slice(&raw).context("Antigravity 会话元数据格式无效")?;
+        ensure!(
+            !meta.session_id.is_empty(),
+            "Antigravity 会话标识缺失，无法恢复"
+        );
+        ensure!(
+            meta.profile_id == profile_id && meta.email == email,
+            "Antigravity 账号或连接已变更，无法恢复旧会话上下文"
+        );
+        if meta.clean {
+            let (actual_files, actual_tree) = hash_profile(&profile)?;
+            ensure!(
+                actual_files == meta.files && actual_tree == meta.tree_sha256,
+                "Antigravity 会话上下文完整性校验失败（哈希不一致），已拒绝恢复"
+            );
+        }
+        ensure_private_permissions(&root)?;
+        meta.clean = false;
+        write_meta_atomic(&meta_path, &meta)?;
+        write_strict_settings(&profile)?;
+        let session_id = meta.session_id;
+        Ok((
+            Self {
+                root,
+                profile,
+                profile_id: profile_id.to_owned(),
+                email: email.to_owned(),
+            },
+            session_id,
+        ))
+    }
+
+    pub fn profile_path(&self) -> &Path {
+        &self.profile
+    }
+
+    /// Persist the ACP session ID immediately after `session/new` succeeds so
+    /// even an abrupt crash before clean shutdown still knows the session ID.
+    pub fn record_opened(&self, session_id: &str) -> Result<()> {
+        let meta = SessionMeta {
+            session_id: session_id.to_owned(),
+            profile_id: self.profile_id.clone(),
+            email: self.email.clone(),
+            clean: false,
+            files: BTreeMap::new(),
+            tree_sha256: String::new(),
+        };
+        write_meta_atomic(&self.root.join(META_FILE), &meta)
+    }
+
+    /// Seal the persisted agy profile after the child process has exited by
+    /// recording per-file SHA-256 digests and an overall canonical tree hash.
+    pub fn seal(&self, session_id: &str) -> Result<String> {
+        write_strict_settings(&self.profile)?;
+        let (files, tree_sha256) = hash_profile(&self.profile)?;
+        let meta = SessionMeta {
+            session_id: session_id.to_owned(),
+            profile_id: self.profile_id.clone(),
+            email: self.email.clone(),
+            clean: true,
+            files,
+            tree_sha256: tree_sha256.clone(),
+        };
+        write_meta_atomic(&self.root.join(META_FILE), &meta)?;
+        Ok(tree_sha256)
+    }
+}
+
+pub fn forget(data_dir: &Path, session_key: &str) -> Result<()> {
+    let root = session_root(data_dir, session_key)?;
+    if root.exists() {
+        fs::remove_dir_all(&root).context("删除 Antigravity 会话上下文失败")?;
+    }
+    Ok(())
+}
+
+pub fn write_strict_settings(profile: &Path) -> Result<()> {
+    let app = profile.join("antigravity-cli");
+    fs::create_dir_all(&app)?;
+    let bytes = serde_json::to_vec(&json!({
+        "agentMode":"", "toolPermission":"strict", "enableTerminalSandbox":true, "useG1Credits":false
+    }))?;
+    fs::write(app.join("settings.json"), bytes)?;
+    Ok(())
+}
+
+fn session_root(data_dir: &Path, session_key: &str) -> Result<PathBuf> {
+    ensure!(
+        !session_key.is_empty()
+            && session_key.len() <= 128
+            && session_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "Antigravity 会话标识非法"
+    );
+    Ok(data_dir.join(SESSIONS_DIR).join(session_key))
+}
+
+fn create_private_dir(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    ensure_private_permissions(path)
+}
+
+fn ensure_private_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn write_meta_atomic(path: &Path, meta: &SessionMeta) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(meta)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn is_volatile(rel: &str) -> bool {
+    matches!(
+        rel,
+        "antigravity-cli/builtin"
+            | "antigravity-cli/log"
+            | "antigravity-cli/crashes"
+            | "antigravity-cli/mcp"
+    ) || rel.starts_with("antigravity-cli/builtin/")
+        || rel.starts_with("antigravity-cli/log/")
+        || rel.starts_with("antigravity-cli/crashes/")
+        || rel.starts_with("antigravity-cli/mcp/")
+}
+
+fn hash_profile(profile: &Path) -> Result<(BTreeMap<String, FileDigest>, String)> {
+    let mut files = BTreeMap::new();
+    collect_files(profile, profile, &mut files)?;
+    let mut tree = Sha256::new();
+    for (path, digest) in &files {
+        tree.update(path.as_bytes());
+        tree.update(b"\0");
+        tree.update(digest.sha256.as_bytes());
+        tree.update(b"\0");
+        tree.update(digest.bytes.to_le_bytes());
+        tree.update(b"\n");
+    }
+    let tree_sha256 = hex(tree.finalize());
+    Ok((files, tree_sha256))
+}
+
+fn collect_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, FileDigest>,
+) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .context("relative path")?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_volatile(&rel) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            bail!("Antigravity 会话目录包含不支持的符号链接: {rel}");
+        }
+        if meta.is_dir() {
+            collect_files(root, &path, out)?;
+        } else if meta.is_file() {
+            let (sha256, bytes) = sha256_file(&path)?;
+            out.insert(rel, FileDigest { sha256, bytes });
+        }
+    }
+    Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<(String, u64)> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex(hasher.finalize()), total))
+}
+
+fn hex(bytes: impl AsRef<[u8]>) -> String {
+    let mut out = String::with_capacity(bytes.as_ref().len() * 2);
+    for b in bytes.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_and_resume_verify_exact_sha256_and_reject_tampering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::open_new(tmp.path(), "sess-1", "prof-a", "user@example.com").unwrap();
+        let conv = dir.profile_path().join("antigravity-cli/conversations");
+        fs::create_dir_all(&conv).unwrap();
+        fs::write(conv.join("sid-1.db"), b"sqlite-native-bytes-v1").unwrap();
+        // Volatile directories are ignored by integrity manifest.
+        let logs = dir.profile_path().join("antigravity-cli/log");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("acp.log"), b"transient log").unwrap();
+
+        dir.record_opened("sid-1").unwrap();
+        let hash1 = dir.seal("sid-1").unwrap();
+        assert!(!hash1.is_empty());
+
+        // Modifying transient log does not break exact context verification.
+        fs::write(logs.join("acp.log"), b"rotated log").unwrap();
+        let (resumed, sid) =
+            SessionDir::open_resume(tmp.path(), "sess-1", "prof-a", "user@example.com").unwrap();
+        assert_eq!(sid, "sid-1");
+        let hash2 = resumed.seal("sid-1").unwrap();
+        assert_eq!(hash1, hash2);
+
+        // Tampering with a single byte of agy's conversation DB fails verification.
+        fs::write(conv.join("sid-1.db"), b"sqlite-native-bytes-v2").unwrap();
+        let err = SessionDir::open_resume(tmp.path(), "sess-1", "prof-a", "user@example.com")
+            .err()
+            .expect("must reject hash mismatch");
+        assert!(err.to_string().contains("哈希不一致"));
+
+        // Account mismatch is also rejected.
+        fs::write(conv.join("sid-1.db"), b"sqlite-native-bytes-v1").unwrap();
+        assert!(
+            SessionDir::open_resume(tmp.path(), "sess-1", "prof-a", "other@example.com").is_err()
+        );
+
+        forget(tmp.path(), "sess-1").unwrap();
+        assert!(!tmp.path().join("sessions/sess-1").exists());
+    }
+
+    #[test]
+    fn rejects_invalid_session_key_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(SessionDir::open_new(tmp.path(), "../escape", "p", "e@x").is_err());
+        assert!(SessionDir::open_new(tmp.path(), "", "p", "e@x").is_err());
+    }
+}

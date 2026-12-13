@@ -925,6 +925,8 @@ impl MemoryService {
                     goal,
                     images: vec![],
                     tools: vec![],
+                    session_key: None,
+                    resume: false,
                 };
                 let originals = job.filter(|job| job.batch.views.iter().any(|view| view["excerpted"] == true))
                     .map(|job| job as &dyn agent_evidence::Evidence);

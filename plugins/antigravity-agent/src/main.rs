@@ -3,8 +3,9 @@ mod acp;
 mod cli;
 mod mcp;
 mod session;
+mod store;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use anyhow::{bail, ensure, Context, Result};
 use polaris_core::ProviderProfile;
@@ -20,16 +21,43 @@ use account::Registration;
 use session::Session;
 
 struct State {
+    data_dir: PathBuf,
     registration: Registration,
     sessions: HashMap<Uuid, Session>,
+    active_keys: HashMap<String, Uuid>,
+    key_locks: HashMap<String, Arc<Mutex<()>>>,
+}
+
+impl State {
+    fn key_lock(&mut self, key: &str) -> Arc<Mutex<()>> {
+        self.key_locks
+            .entry(key.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn take_by_key(&mut self, key: &str) -> Option<Session> {
+        let id = self.active_keys.remove(key)?;
+        self.sessions.remove(&id)
+    }
+
+    fn remove_session(&mut self, id: Uuid) -> Option<Session> {
+        self.active_keys.retain(|_, existing| *existing != id);
+        self.sessions.remove(&id)
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let data = std::env::var_os("POLARIS_PLUGIN_DATA").context("missing POLARIS_PLUGIN_DATA")?;
+    let data: PathBuf = std::env::var_os("POLARIS_PLUGIN_DATA")
+        .context("missing POLARIS_PLUGIN_DATA")?
+        .into();
     let state = Arc::new(Mutex::new(State {
-        registration: Registration::load(data.into())?,
+        registration: Registration::load(data.clone())?,
+        data_dir: data,
         sessions: HashMap::new(),
+        active_keys: HashMap::new(),
+        key_locks: HashMap::new(),
     }));
     plugin_io::serve(move |method, params| {
         let state = state.clone();
@@ -89,6 +117,7 @@ async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
             let sessions = {
                 let mut state = state.lock().await;
                 if state.registration.disconnect(&id, method == "forget")? {
+                    state.active_keys.clear();
                     std::mem::take(&mut state.sessions)
                 } else {
                     HashMap::new()
@@ -109,11 +138,29 @@ async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
                 profile.protocol == "antigravity",
                 "Antigravity 连接类型不匹配"
             );
+            let session_key = assignment.session_key.clone();
+            let key_guard = if let Some(key) = &session_key {
+                let (existing, lock) = {
+                    let mut state = state.lock().await;
+                    (state.take_by_key(key), state.key_lock(key))
+                };
+                if let Some(old) = existing {
+                    old.close().await;
+                }
+                Some(lock.lock_owned().await)
+            } else {
+                None
+            };
             let mut state = state.lock().await;
             ensure!(!state.sessions.contains_key(&id), "Antigravity 会话重复");
             let email = state.registration.email(&profile.id)?;
-            let session = Session::start(assignment, email).await?;
+            let data_dir = state.data_dir.clone();
+            let session =
+                Session::start(assignment, email, data_dir, profile.id, key_guard).await?;
             state.sessions.insert(id, session);
+            if let Some(key) = session_key {
+                state.active_keys.insert(key, id);
+            }
             Value::Null
         }
         "agent_poll" => {
@@ -140,10 +187,27 @@ async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
         }
         "agent_close" => {
             let id: Uuid = from_value(data)?;
-            let session = state.lock().await.sessions.remove(&id);
+            let session = state.lock().await.remove_session(id);
             if let Some(session) = session {
                 session.close().await
             }
+            Value::Null
+        }
+        "agent_forget" => {
+            let key: String = from_value(data)?;
+            let (existing, lock, data_dir) = {
+                let mut state = state.lock().await;
+                let existing = state.take_by_key(&key);
+                let lock = state.key_lock(&key);
+                let data_dir = state.data_dir.clone();
+                (existing, lock, data_dir)
+            };
+            if let Some(old) = existing {
+                old.close().await;
+            }
+            let _guard = lock.lock_owned().await;
+            store::forget(&data_dir, &key)?;
+            state.lock().await.key_locks.remove(&key);
             Value::Null
         }
         _ => bail!("Antigravity 不支持此操作"),

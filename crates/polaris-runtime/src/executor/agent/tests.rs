@@ -175,13 +175,18 @@ async fn delegation_yields_to_an_addressed_message_and_receives_the_report_in_on
 }
 
 #[tokio::test]
-async fn recovery_uses_the_observation_without_resending_or_repeating_a_write() {
-    let (work, _, mut original) = setup(vec![tool(
+async fn recovery_resumes_native_session_with_observation_without_synthesizing_history() {
+    let (work, original_script, mut original) = setup(vec![tool(
         "previous-process-call",
         "edit",
         json!({"file":"note","contents":"once","intent":"write"}),
     )]);
     original.step().await.unwrap();
+    let original_key = original_script.assignments.lock().unwrap()[0]
+        .session_key
+        .clone()
+        .expect("native session key");
+    assert!(!original_script.assignments.lock().unwrap()[0].resume);
     let checkpoint = serde_json::to_string(&original.save_state()).unwrap();
     drop(original);
     let file = work.path().join("note");
@@ -200,8 +205,11 @@ async fn recovery_uses_the_observation_without_resending_or_repeating_a_write() 
     assert_eq!(resumed.terminal_summary().as_deref(), Some("resumed"));
     let assignments = script.assignments.lock().unwrap();
     assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments[0].session_key.as_deref(), Some(original_key.as_str()));
+    assert!(assignments[0].resume);
     let goal = &assignments[0].goal;
     assert!(goal.contains("Last tool observation") && goal.contains("note"));
+    assert!(!goal.contains("Previous role context in Polaris"));
     assert!(!goal.contains("previous-process-call"));
     assert!(script.replies.lock().unwrap().is_empty());
     assert_eq!(

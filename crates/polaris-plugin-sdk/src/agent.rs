@@ -15,6 +15,14 @@ pub struct AgentAssignment {
     pub images: Vec<ImageAttachment>,
     /// Named functions with description and JSON Schema parameters.
     pub tools: Vec<Value>,
+    /// Opaque plugin-managed session key for persisting and resuming the
+    /// agent's native context verbatim across retries, follow-ups, and restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key: Option<String>,
+    /// Resume the persisted native session for `session_key` verbatim
+    /// instead of starting a fresh session.
+    #[serde(default)]
+    pub resume: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,4 +61,9 @@ pub trait AgentSession: Send + Sync {
 #[async_trait]
 pub trait AgentClient: Send + Sync {
     async fn start(&self, assignment: AgentAssignment) -> Result<Box<dyn AgentSession>>;
+
+    /// Delete any plugin-managed persisted native session state for `session_key`.
+    async fn forget(&self, _session_key: &str) -> Result<()> {
+        Ok(())
+    }
 }

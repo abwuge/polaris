@@ -1,5 +1,5 @@
 //! One unmodified agy ACP process owns one assignment and its follow-ups.
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
 
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::StreamExt;
@@ -18,7 +18,7 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 
-use crate::{cli, mcp::Server};
+use crate::{cli, mcp::Server, store::SessionDir};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(45);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -29,7 +29,7 @@ pub type Message = (String, Vec<ImageAttachment>);
 
 pub async fn models() -> Result<Vec<ModelOption>> {
     timeout(OPEN_TIMEOUT, async {
-        let (mut client, config) = Client::open("", None).await?;
+        let (mut client, config) = Client::open("", None, None, None).await?;
         let catalog = client.catalog(&config).await;
         client.close(false).await;
         catalog
@@ -38,6 +38,7 @@ pub async fn models() -> Result<Vec<ModelOption>> {
     .context("读取 Antigravity 模型列表超时")?
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     assignment: AgentAssignment,
     server: &Server,
@@ -45,10 +46,35 @@ pub async fn run(
     mut messages: mpsc::Receiver<Message>,
     mut stop: oneshot::Receiver<()>,
     email: &str,
+    data_dir: &Path,
+    profile_id: &str,
 ) -> Result<()> {
+    let (session_dir, resume_sid) = match assignment.session_key.as_deref() {
+        Some(key) if assignment.resume => {
+            let (dir, sid) = SessionDir::open_resume(data_dir, key, profile_id, email)?;
+            (Some(dir), Some(sid))
+        }
+        Some(key) => (
+            Some(SessionDir::open_new(data_dir, key, profile_id, email)?),
+            None,
+        ),
+        None => (None, None),
+    };
+    let profile_path = session_dir.as_ref().map(SessionDir::profile_path);
     let opening = timeout(OPEN_TIMEOUT, async {
         cli::verify(email).await?;
-        let (mut client, options) = Client::open(&assignment.instructions, Some(server)).await?;
+        let (mut client, options) = Client::open(
+            &assignment.instructions,
+            Some(server),
+            profile_path,
+            resume_sid.as_deref(),
+        )
+        .await?;
+        if resume_sid.is_none() {
+            if let Some(dir) = &session_dir {
+                dir.record_opened(&client.session)?;
+            }
+        }
         client.bind(options, &assignment.model).await?;
         cli::verify(email).await?;
         server.bind(&client.session)?;
@@ -73,7 +99,14 @@ pub async fn run(
             result = client.drive(assignment, server, events, &mut messages) => result,
         }
     };
+    let session_id = client.session.clone();
     client.close(true).await;
+    if let Some(dir) = &session_dir {
+        let sealed = dir.seal(&session_id);
+        if result.is_ok() {
+            sealed?;
+        }
+    }
     result
 }
 
@@ -88,8 +121,13 @@ struct Client {
 }
 
 impl Client {
-    async fn open(instructions: &str, server: Option<&Server>) -> Result<(Self, Value)> {
-        let (mut command, dir) = cli::acp(instructions)?;
+    async fn open(
+        instructions: &str,
+        server: Option<&Server>,
+        profile_dir: Option<&Path>,
+        resume_session_id: Option<&str>,
+    ) -> Result<(Self, Value)> {
+        let (mut command, dir) = cli::acp(instructions, profile_dir)?;
         let cwd = command
             .as_std()
             .get_current_dir()
@@ -125,14 +163,35 @@ impl Client {
             servers == json!([]) || capabilities["mcpCapabilities"]["http"] == true,
             PROTOCOL
         );
-        let opened = client
-            .call("session/new", json!({"cwd":cwd, "mcpServers":servers}))
-            .await?;
-        client.session = opened["sessionId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context(PROTOCOL)?
-            .to_owned();
+        let opened = if let Some(sid) = resume_session_id {
+            let supports_resume = capabilities
+                .pointer("/sessionCapabilities/resume")
+                .is_some_and(|v| !v.is_null())
+                || capabilities
+                    .pointer("/session_capabilities/resume")
+                    .is_some_and(|v| !v.is_null());
+            ensure!(supports_resume, PROTOCOL);
+            let resumed = client
+                .call(
+                    "session/resume",
+                    json!({"sessionId":sid, "cwd":cwd, "mcpServers":servers}),
+                )
+                .await?;
+            let returned = resumed["sessionId"].as_str().unwrap_or(sid);
+            ensure!(returned == sid, PROTOCOL);
+            client.session = sid.to_owned();
+            resumed
+        } else {
+            let opened = client
+                .call("session/new", json!({"cwd":cwd, "mcpServers":servers}))
+                .await?;
+            client.session = opened["sessionId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context(PROTOCOL)?
+                .to_owned();
+            opened
+        };
         Ok((client, opened))
     }
 
@@ -365,7 +424,7 @@ impl Client {
     }
 
     async fn close(mut self, cancel: bool) {
-        let _ = timeout(Duration::from_secs(1), async move {
+        let _ = timeout(Duration::from_secs(3), async move {
             if cancel {
                 self.write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}})).await?;
             }

@@ -1,4 +1,5 @@
 use std::{
+    path::PathBuf,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -6,7 +7,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use polaris_plugin_sdk::agent::{AgentAssignment, AgentEvent, AgentInput};
 use tokio::{
-    sync::{mpsc, oneshot, Mutex},
+    sync::{mpsc, oneshot, Mutex, OwnedMutexGuard},
     task::JoinHandle,
     time::timeout,
 };
@@ -24,7 +25,13 @@ pub struct Session {
 }
 
 impl Session {
-    pub async fn start(mut assignment: AgentAssignment, email: String) -> Result<Self> {
+    pub async fn start(
+        mut assignment: AgentAssignment,
+        email: String,
+        data_dir: PathBuf,
+        profile_id: String,
+        key_guard: Option<OwnedMutexGuard<()>>,
+    ) -> Result<Self> {
         let (tx, events) = mpsc::channel(128);
         let (messages, rx) = mpsc::channel(16);
         let (stop, cancelled) = oneshot::channel();
@@ -33,7 +40,18 @@ impl Session {
         endpoint.append_reference(&mut assignment.instructions);
         let server = Arc::downgrade(&endpoint);
         let task = tokio::spawn(async move {
-            let result = acp::run(assignment, &endpoint, &tx, rx, cancelled, &email).await;
+            let _guard = key_guard;
+            let result = acp::run(
+                assignment,
+                &endpoint,
+                &tx,
+                rx,
+                cancelled,
+                &email,
+                &data_dir,
+                &profile_id,
+            )
+            .await;
             drop(endpoint);
             if let Err(error) = result {
                 let _ = tx.send(AgentEvent::Failed(error.to_string())).await;
@@ -77,7 +95,7 @@ impl Session {
     pub async fn close(mut self) {
         let _ = self.stop.send(());
         drop(self.events);
-        if timeout(Duration::from_secs(2), &mut self.task)
+        if timeout(Duration::from_secs(5), &mut self.task)
             .await
             .is_err()
         {

@@ -48,6 +48,8 @@ for line in sys.stdin:
         sessions[session] = True
     elif method == "agent_close":
         del sessions[data]
+    elif method == "agent_forget":
+        pass
     else:
         raise RuntimeError("unexpected agent operation " + method)
     with open(os.path.join(home, "calls"), "a") as log:

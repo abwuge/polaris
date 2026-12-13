@@ -311,3 +311,75 @@ async fn a_cli_warning_cannot_succeed() {
     assert_eq!(events[0]["text"], "⚠ Note for the user");
     worker.close(session).await;
 }
+
+#[tokio::test]
+async fn persisted_session_resumes_verbatim_and_rejects_hash_mismatch() {
+    let mut worker = Worker::connect().await;
+    let key = "role-session-1";
+
+    // Turn 1: create native agy session stored under POLARIS_PLUGIN_DATA/sessions/<key>/profile.
+    let id1 = json!(Uuid::new_v4());
+    let first = json!({
+        "model":{"model":"active","reasoning_effort":"deep"},
+        "instructions":"role-persist",
+        "goal":"remember-alpha",
+        "tools":[],
+        "images":[],
+        "session_key":key,
+        "resume":false
+    });
+    worker.call("agent_start", json!([id1, worker.profile, first])).await;
+    let events1 = worker.until(&id1, "finished").await;
+    assert_eq!(events1[0]["text"], "received-remember-alpha");
+    worker.close(id1).await;
+
+    let session_dir = worker.home.path().join("plugin/sessions").join(key);
+    let meta: Value = serde_json::from_slice(&fs::read(session_dir.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["clean"], true);
+    let sid = meta["session_id"].as_str().unwrap().to_owned();
+    let tree_hash = meta["tree_sha256"].as_str().unwrap().to_owned();
+    assert!(!sid.is_empty() && !tree_hash.is_empty());
+
+    // Turn 2: resume in a fresh agy process via session/resume with model/effort rebound.
+    let id2 = json!(Uuid::new_v4());
+    let second = json!({
+        "model":{"model":"active","reasoning_effort":"deep"},
+        "instructions":"role-persist",
+        "goal":"echo-history",
+        "tools":[],
+        "images":[],
+        "session_key":key,
+        "resume":true
+    });
+    worker.call("agent_start", json!([id2, worker.profile, second])).await;
+    let events2 = worker.until(&id2, "finished").await;
+    assert_eq!(events2[0]["text"], "history:remember-alpha|echo-history");
+    worker.close(id2).await;
+
+    let meta2: Value = serde_json::from_slice(&fs::read(session_dir.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta2["session_id"], sid);
+    assert_eq!(meta2["clean"], true);
+    assert_ne!(meta2["tree_sha256"].as_str().unwrap(), tree_hash);
+
+    // Tampering with agy's persisted conversation file must fail SHA-256 verification.
+    let conv = session_dir.join("profile/antigravity-cli/conversations").join(format!("{sid}.db"));
+    fs::write(&conv, b"corrupted").unwrap();
+    let id3 = json!(Uuid::new_v4());
+    let third = json!({
+        "model":{"model":"active","reasoning_effort":"deep"},
+        "instructions":"role-persist",
+        "goal":"echo-history",
+        "tools":[],
+        "images":[],
+        "session_key":key,
+        "resume":true
+    });
+    worker.call("agent_start", json!([id3, worker.profile, third])).await;
+    let failed = worker.until(&id3, "failed").await;
+    assert!(failed[0]["failed"].as_str().unwrap().contains("哈希不一致"));
+    worker.close(id3).await;
+
+    // Forgetting deletes the persisted native session directory.
+    worker.call("agent_forget", json!(key)).await;
+    assert!(!session_dir.exists());
+}

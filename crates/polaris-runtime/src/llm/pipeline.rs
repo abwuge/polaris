@@ -13,7 +13,7 @@ use super::{LlmClient, LlmError, LlmRequest, LlmResponse, ModelId};
 use crate::memory::{MemoryEnricher, MemoryService};
 use crate::Store;
 
-mod agent;
+pub(crate) mod agent;
 
 pub(crate) struct TurnPipeline {
     transport: DurableTransport,

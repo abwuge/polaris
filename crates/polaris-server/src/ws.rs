@@ -668,14 +668,18 @@ pub async fn handle_text_connection(
                 let result = async {
                     let lock = state.pool.chat_lock(task_id).await;
                     let _guard = lock.try_lock().map_err(|_| anyhow::anyhow!("此对话仍在运行或回复，结束后即可移除"))?;
+                    let agent_sessions = state.store.task_agent_sessions(task_id).await?;
                     state.store.delete_task(task_id).await?;
-                    Ok::<_, anyhow::Error>(())
+                    Ok::<_, anyhow::Error>(agent_sessions)
                 }.await;
                 match result {
-                    Ok(()) => {
+                    Ok(agent_sessions) => {
                         state.pool.remove(task_id).await;
                         if let Some(sub) = task_subs.remove(&task_id) {
                             sub.abort();
+                        }
+                        if let Some(plugins) = &state.plugins {
+                            plugins.forget_agent_sessions(&agent_sessions).await;
                         }
                         reply.ok();
                         state.broadcast_global(ServerEvent::TasksChanged);

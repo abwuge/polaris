@@ -8,13 +8,27 @@ use polaris_core::ImageAttachment;
 use polaris_plugin_sdk::agent::{
     AgentAssignment, AgentClient, AgentEvent, AgentInput, AgentSession,
 };
+use serde::{Deserialize, Serialize};
 use std::future::Future;
 use tokio::sync::{broadcast, Mutex};
+
+pub(crate) const AGENT_CONTEXT_REVOKED: &str =
+    "记忆或来源权限已变更，代理会话已停止。请继续任务以重新获取授权范围内的资料。";
+
+const CURSOR_STREAM: &str = "agent-cursors";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedCursors {
+    session_key: String,
+    cursors: BTreeMap<String, Value>,
+}
 
 struct ContextState {
     store: Arc<Store>,
     task: TaskId,
     agent: AgentId,
+    inner: Arc<dyn LlmClient>,
+    session_key: Option<String>,
     guidance: bool,
     memory: Option<Arc<MemoryEnricher>>,
     template: LlmRequest,
@@ -40,6 +54,33 @@ fn join(messages: Vec<Message>) -> (String, Vec<ImageAttachment>) {
 }
 
 impl ContextState {
+    async fn persist_cursors(&self) -> Result<()> {
+        if let Some(session_key) = &self.session_key {
+            self.store
+                .put_context_state(
+                    self.task,
+                    self.agent,
+                    CURSOR_STREAM,
+                    &PersistedCursors {
+                        session_key: session_key.clone(),
+                        cursors: self.cursors.clone(),
+                    },
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn clear_persisted_session(&self) {
+        let _ = self
+            .store
+            .delete_context_state(self.task, self.agent, CURSOR_STREAM)
+            .await;
+        if let (Some(session_key), Some(client)) = (&self.session_key, self.inner.agent()) {
+            let _ = client.forget(session_key).await;
+        }
+    }
+
     async fn guide(
         &self,
         request: &mut LlmRequest,
@@ -80,22 +121,32 @@ impl ContextState {
                 let send = &send;
                 async move {
                     if revoked.is_some() {
-                        return Err(LlmError::Provider("记忆或来源权限已变更，代理会话已停止。请继续任务以重新获取授权范围内的资料。".into()));
+                        return Err(LlmError::Provider(AGENT_CONTEXT_REVOKED.into()));
                     }
                     let result = send(request).await.map_err(provider)?;
                     Ok(((result, cursors), false))
                 }
             });
-            let ((result, cursors), _, embeddings) = match frame {
-                Some(frame) => crate::acquisition::FRAME.scope(frame, enrich).await?,
-                None => enrich.await?,
+            let outcome = match frame {
+                Some(frame) => crate::acquisition::FRAME.scope(frame, enrich).await,
+                None => enrich.await,
+            };
+            let ((result, cursors), _, embeddings) = match outcome {
+                Ok(value) => value,
+                Err(LlmError::Provider(message)) if message == AGENT_CONTEXT_REVOKED => {
+                    self.clear_persisted_session().await;
+                    return Err(LlmError::Provider(message).into());
+                }
+                Err(error) => return Err(error.into()),
             };
             self.embeddings = self.embeddings.saturating_add(embeddings);
             self.cursors = cursors;
+            self.persist_cursors().await?;
             result
         } else {
             let result = send(request).await?;
             self.cursors = staged;
+            self.persist_cursors().await?;
             result
         };
         Ok(result)
@@ -121,14 +172,37 @@ impl AgentClient for TurnPipeline {
             temperature: None,
             max_tokens: None,
         };
+        let session_key = assignment.session_key.clone();
+        let resume = assignment.resume;
+        let saved_cursors = if resume {
+            if let Some(key) = &session_key {
+                self.transport
+                    .store
+                    .context_state::<PersistedCursors>(
+                        self.transport.task,
+                        self.transport.agent,
+                        CURSOR_STREAM,
+                    )
+                    .await?
+                    .filter(|saved| saved.session_key == *key)
+                    .map(|saved| saved.cursors)
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            }
+        } else {
+            BTreeMap::new()
+        };
         let mut state = ContextState {
             store: self.transport.store.clone(),
             task: self.transport.task,
             agent: self.transport.agent,
+            inner: self.transport.inner.clone(),
+            session_key: session_key.clone(),
             guidance: self.guidance,
             memory: self.memory.clone(),
             template,
-            cursors: BTreeMap::new(),
+            cursors: saved_cursors,
             embeddings: 0,
         };
         let mut request = state.template.clone();
@@ -142,17 +216,22 @@ impl AgentClient for TurnPipeline {
         // arrive while opening the external process.
         let ready = state.store.chat_ready.subscribe();
         let session = state
-            .deliver(request, |request| async move {
-                let (goal, images) = join(request.messages);
-                inner
-                    .start(AgentAssignment {
-                        model: request.model,
-                        instructions: request.system.unwrap_or_default(),
-                        goal,
-                        images,
-                        tools: request.tools,
-                    })
-                    .await
+            .deliver(request, |request| {
+                let session_key = session_key.clone();
+                async move {
+                    let (goal, images) = join(request.messages);
+                    inner
+                        .start(AgentAssignment {
+                            model: request.model,
+                            instructions: request.system.unwrap_or_default(),
+                            goal,
+                            images,
+                            tools: request.tools,
+                            session_key,
+                            resume,
+                        })
+                        .await
+                }
             })
             .await?;
         Ok(Box::new(ScopedSession {
@@ -162,6 +241,18 @@ impl AgentClient for TurnPipeline {
             guidance: self.guidance,
             task: self.transport.task,
         }))
+    }
+
+    async fn forget(&self, session_key: &str) -> Result<()> {
+        let _ = self
+            .transport
+            .store
+            .delete_context_state(self.transport.task, self.transport.agent, CURSOR_STREAM)
+            .await;
+        if let Some(inner) = self.transport.inner.agent() {
+            inner.forget(session_key).await?;
+        }
+        Ok(())
     }
 }
 
@@ -185,6 +276,7 @@ impl ScopedSession {
                 .input(AgentInput::Message { text, images })
                 .await?;
             state.cursors = cursors;
+            state.persist_cursors().await?;
         }
         Ok(())
     }

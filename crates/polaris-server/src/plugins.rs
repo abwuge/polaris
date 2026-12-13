@@ -393,6 +393,30 @@ impl Plugins {
         Ok(groups)
     }
 
+    pub async fn forget_agent_sessions(&self, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        let workers: Vec<Arc<Worker>> = self
+            .entries
+            .lock()
+            .await
+            .values()
+            .filter(|entry| entry.manifest.kind == PluginKind::Agent)
+            .filter_map(|entry| entry.worker.clone())
+            .collect();
+        for worker in workers {
+            for key in keys {
+                if let Err(error) = worker
+                    .call_with_timeout::<()>("agent_forget", key, Duration::from_secs(10))
+                    .await
+                {
+                    tracing::warn!(%error, session_key = %key, "agent session cleanup failed");
+                }
+            }
+        }
+    }
+
     async fn start(
         &self, path: &Path, manifest: &PluginManifest, config: &BTreeMap<String, String>,
     ) -> Result<Arc<Worker>> {

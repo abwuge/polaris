@@ -68,6 +68,8 @@ pub(super) async fn review(
         goal: submission.content,
         images: submission.images,
         tools: vec![],
+        session_key: None,
+        resume: false,
     };
     let originals = (!receipts.outputs.is_empty() || !receipts.checks.is_empty())
         .then_some(&receipts as &dyn agent_evidence::Evidence);

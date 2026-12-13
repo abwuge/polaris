@@ -336,6 +336,9 @@ struct ExecutorState {
     title_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     current_phase: Option<String>,
+    /// Opaque plugin-managed native session key for external agent providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_session: Option<String>,
 }
 
 type ExecutorBatch = (Vec<HistoryEntry>, Vec<FileObservation>);
@@ -421,7 +424,7 @@ impl Executor {
                 pending_input: Vec::new(), inflight: None, pending_call: None, followup: None, task_title: None,
                 active_assignment: None, project_peers: None,
                 observations_delivered_through: 0, pending_intervention: None,
-                current_phase: None,
+                current_phase: None, agent_session: None,
             },
             baseline: None,
             history: Vec::new(),
@@ -816,7 +819,6 @@ impl Executor {
         let (step, changes) = loop {
             let tools;
             let response = {
-                let continuing = self.state.initialized;
                 let batch=self.freeze_input().await?;
                 self.checkpoint(None::<&()>, None).await?;
                 let mut frame=self.acquisition_frame();
@@ -838,7 +840,7 @@ impl Executor {
                 let accepted=frame.accepted_files.clone();
                 let input = if self.client.agent().is_some() {
                     tools = self.functions(waiting);
-                    self.next_agent_event(frame, lookup, batch, continuing).await
+                    self.next_agent_event(frame, lookup, batch).await
                 } else {
                     let mut request = self.request(batch.messages);
                     if waiting { request.tools = self.functions(true); }
@@ -852,6 +854,12 @@ impl Executor {
                 match input {
                     Ok(response) => {
                         self.state.inflight=None;
+                        if let Some(active) = &self.assignment {
+                            if self.state.agent_session.as_deref() != Some(active.session_key.as_str()) {
+                                self.state.agent_session = Some(active.session_key.clone());
+                                self.checkpoint(None::<&()>, None).await?;
+                            }
+                        }
                         let proofs=accepted.lock().map(|mut f|std::mem::take(&mut *f)).unwrap_or_default();
                         for f in proofs.into_iter().filter(|file| file.complete) {
                             if let Ok((path,target))=resolve_workspace_path(&self.state.workspace,&f.path) {
@@ -876,6 +884,14 @@ impl Executor {
                     Err(error @ LlmError::Incomplete { usage: Some(billed) }) => {
                         self.pending_usage.add(billed);
                         return Err(error.into());
+                    }
+                    Err(LlmError::Provider(message))
+                        if message == crate::llm::pipeline::agent::AGENT_CONTEXT_REVOKED =>
+                    {
+                        self.assignment = None;
+                        self.state.agent_session = None;
+                        self.checkpoint(None::<&()>, None).await?;
+                        return Err(LlmError::Provider(message).into());
                     }
                     Err(error) => return Err(error.into()),
                 }

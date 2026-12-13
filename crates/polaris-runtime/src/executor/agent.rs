@@ -10,6 +10,7 @@ type AgentResult<T> = std::result::Result<T, LlmError>;
 
 pub(super) struct Assignment {
     session: Box<dyn AgentSession>,
+    pub(super) session_key: String,
     queued: VecDeque<AgentEvent>,
     seen: HashSet<String>,
     pub(super) failed: bool,
@@ -122,13 +123,12 @@ impl Executor {
         frame: crate::acquisition::Frame,
         lookup: Option<MemoryLookup>,
         batch: InputBatch,
-        continuing: bool,
     ) -> AgentResult<DecisionInput> {
         let mut preview = self.start_preview().await;
         let result = REQUESTED_MEMORY
             .scope(lookup, async {
                 crate::acquisition::FRAME
-                    .scope(frame, self.transfer_assignment_input(batch, continuing))
+                    .scope(frame, self.transfer_assignment_input(batch))
                     .await?;
                 self.assignment
                     .as_mut()
@@ -146,11 +146,7 @@ impl Executor {
         result
     }
 
-    async fn transfer_assignment_input(
-        &mut self,
-        batch: InputBatch,
-        continuing: bool,
-    ) -> AgentResult<()> {
+    async fn transfer_assignment_input(&mut self, batch: InputBatch) -> AgentResult<()> {
         let mut images = Vec::new();
         let mut text = String::new();
         for message in batch.messages {
@@ -190,15 +186,24 @@ impl Executor {
             return Ok(());
         }
 
-        // A resumed role gets a fresh, authorized session. Never send the old
-        // session's tool call IDs, or use a recorded tool request as a command.
-        if continuing {
-            let history = self.recovery_context().await?;
-            text = format!("{history}\n\n{text}");
-        }
+        // Resume the provider's own persisted native session verbatim when one
+        // exists. Never synthesize or reconstruct a summary of prior turns.
+        let (session_key, resume) = match &self.state.agent_session {
+            Some(key) => (key.clone(), true),
+            None => (uuid::Uuid::new_v4().to_string(), false),
+        };
         if let Some(output) = batch.output {
-            text.push_str("\n\nLast tool observation from the previous session:\n");
-            text.push_str(output["output"].as_str().unwrap_or_default());
+            let observation = output["output"].as_str().unwrap_or_default();
+            if !observation.is_empty() && !observation.starts_with("Rejected before execution:") {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str("Last tool observation from the previous session:\n");
+                text.push_str(observation);
+            }
+        }
+        if resume && text.trim().is_empty() && images.is_empty() {
+            text.push_str("Continue from the current state.");
         }
         let instructions = format!("{}\n\n{}", self.system, include_str!("agent.md"));
         let assignment = AgentAssignment {
@@ -209,36 +214,19 @@ impl Executor {
             // The role can receive addressed instructions while waiting for
             // children. The host also checks the current phase on every call.
             tools: self.functions(true),
+            session_key: Some(session_key.clone()),
+            resume,
         };
         let client = self.client.agent().expect("agent binding");
         let session = client.start(assignment).await.map_err(provider)?;
         self.assignment = Some(Assignment {
             session,
+            session_key,
             queued: VecDeque::new(),
             seen: HashSet::new(),
             failed: false,
         });
         Ok(())
-    }
-
-    async fn recovery_context(&self) -> AgentResult<String> {
-        let mut text = format!(
-            "Previous role context in Polaris. Original goal: {}\nCriteria: {}\nUse past work as evidence. Check the current state before retrying any action.",
-            self.state.goal_text, self.state.dod.join("\n")
-        );
-        if let Some((store, task, agent)) = &self.durable {
-            let records = store
-                .retry_context(*task, *agent)
-                .await
-                .map_err(|e| LlmError::Provider(e.to_string()))?;
-            text.push('\n');
-            text.push_str(&records.continuation().to_string());
-        }
-        if let Some((_, current)) = &self.state.active_assignment {
-            text.push_str("\nCurrent assignment:\n");
-            text.push_str(current);
-        }
-        Ok(text)
     }
 }
 

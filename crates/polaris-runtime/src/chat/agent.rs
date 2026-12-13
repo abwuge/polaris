@@ -52,6 +52,8 @@ pub(super) async fn reply(
         goal,
         images,
         tools: vec![],
+        session_key: None,
+        resume: false,
     };
     let (text, usage) = FRAME
         .scope(frame, agent_evidence::run(agent, assignment, None))

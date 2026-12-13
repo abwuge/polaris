@@ -915,6 +915,27 @@ impl Store {
         Ok(out)
     }
 
+    /// Return plugin-managed agent session keys persisted for any role in `id`.
+    pub async fn task_agent_sessions(&self, id: TaskId) -> Result<Vec<String>> {
+        let bodies: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM context_state WHERE task_id = ? AND stream = 'executor'",
+        )
+        .bind(id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut keys = Vec::new();
+        for body in bodies {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+                if let Some(key) = value.get("agent_session").and_then(|v| v.as_str()) {
+                    if !key.is_empty() {
+                        keys.push(key.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(keys)
+    }
+
     /// Remove a closed conversation and its task-owned execution data.
     pub async fn delete_task(&self, id: TaskId) -> Result<()> {
         let id = id.to_string();

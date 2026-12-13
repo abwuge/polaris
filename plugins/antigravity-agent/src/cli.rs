@@ -1,5 +1,10 @@
 //! Only agy handles Google sign-in. No OAuth material crosses this boundary.
-use std::{env, fs, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -209,27 +214,30 @@ Polaris owns the task workspace, permissions and team. The local directory only 
 
 "#;
 
-/// A separate CLI process, empty workspace and temporary customization root
-/// per role. User/project hooks and previous sessions are never copied in.
-pub fn acp(instructions: &str) -> Result<(Command, TempDir)> {
+/// A separate CLI process and empty workspace per role. When `profile_dir` is
+/// supplied, agy stores and resumes its own native state directly in that
+/// plugin-managed directory; otherwise a disposable temporary profile is used.
+pub fn acp(instructions: &str, profile_dir: Option<&Path>) -> Result<(Command, TempDir)> {
     let dir = private_dir()?;
     let root = dir.path().canonicalize()?;
     let work = root.join("work");
     let agents = work.join(".agents/agents");
-    let profile = root.join("profile");
-    let app = profile.join("antigravity-cli");
     fs::create_dir_all(&agents)?;
-    fs::create_dir_all(&app)?;
     fs::write(
         agents.join("polaris-agent.md"),
         format!("{ROLE}{instructions}\n"),
     )?;
-    fs::write(
-        app.join("settings.json"),
-        serde_json::to_vec(&json!({
-            "agentMode":"", "toolPermission":"strict", "enableTerminalSandbox":true, "useG1Credits":false
-        }))?,
-    )?;
+    let profile = match profile_dir {
+        Some(existing) => {
+            crate::store::write_strict_settings(existing)?;
+            existing.canonicalize()?
+        }
+        None => {
+            let temp_profile = root.join("profile");
+            crate::store::write_strict_settings(&temp_profile)?;
+            temp_profile
+        }
+    };
     let mut cmd = command()?;
     cmd.current_dir(work)
         .args([

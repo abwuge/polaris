@@ -51,9 +51,9 @@ def send(**body):
     print(json.dumps({'jsonrpc': '2.0', **body}), flush=True)
 
 
-def update(kind, text, target=sid):
+def update(kind, text, target=None):
     send(method='session/update', params={
-        'sessionId': target, 'update': {
+        'sessionId': sid if target is None else target, 'update': {
             'sessionUpdate': kind, 'content': {'type': 'text', 'text': text}
         }
     })
@@ -113,7 +113,10 @@ for line in sys.stdin:
     method, params = frame['method'], frame['params']
     if method == 'initialize':
         result = {'protocolVersion': 1, 'agentCapabilities': {
-            'mcpCapabilities': {'http': True}, 'promptCapabilities': {'image': True}}}
+            'mcpCapabilities': {'http': True},
+            'promptCapabilities': {'image': True},
+            'sessionCapabilities': {'resume': {}, 'close': {}},
+        }}
     elif method == 'session/new':
         assert params['cwd'] == os.getcwd()
         if params['mcpServers']:
@@ -126,7 +129,30 @@ for line in sys.stdin:
             assert len(tools) == 1 and tools[0]['inputSchema']['required'] == ['file', 'intent']
             tool = tools[0]['name']
             assert 'role-' + tool in role and '"required":["file","intent"]' in role
+        conv_dir = profile / 'antigravity-cli/conversations'
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        (conv_dir / f'{sid}.db').write_text('[]')
         result = dict(config(), sessionId=sid)
+    elif method == 'session/resume':
+        assert params['cwd'] == os.getcwd()
+        sid = params['sessionId']
+        conv_file = profile / 'antigravity-cli/conversations' / f'{sid}.db'
+        assert conv_file.is_file(), f'missing native conversation file {conv_file}'
+        # Match real agy behavior: session/resume resets model/effort to defaults
+        # until the host explicitly rebinds them with session/set_config_option.
+        model = 'other'
+        effort = levels[model][0]
+        if params['mcpServers']:
+            server = urlparse(params['mcpServers'][0]['url'])
+            mcp('initialize', {'protocolVersion': '2025-03-26'})
+            tools = mcp('tools/list')['result']['tools']
+            tools = [t for t in tools if t['name'] != 'read_tool_result']
+            if tools:
+                tool = tools[0]['name']
+        result = dict(config(), sessionId=sid)
+    elif method == 'session/close':
+        assert params['sessionId'] == sid
+        result = {}
     elif method == 'session/set_config_option':
         assert params['sessionId'] == sid
         if 'reject-config' in role:
@@ -209,6 +235,14 @@ for line in sys.stdin:
         if goal == 'caution':
             update('agent_message_chunk', '⚠ Note')
             update('agent_message_chunk', ' for the user')
+            receipt(frame['id'])
+            continue
+        conv_file = profile / 'antigravity-cli/conversations' / f'{sid}.db'
+        prior = json.loads(conv_file.read_text()) if conv_file.is_file() else []
+        prior.append(goal)
+        conv_file.write_text(json.dumps(prior))
+        if goal == 'echo-history':
+            update('agent_message_chunk', 'history:' + '|'.join(prior))
             receipt(frame['id'])
             continue
         update('agent_message_chunk', 'received-' + goal)
