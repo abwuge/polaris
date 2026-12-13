@@ -2,6 +2,7 @@
   import { Trash2 } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
   import { checkPackage, readLocalInterface, uploadPackage } from "../lib/plugin-package";
+  import { registerPreviewSource, unloadPreviewPlugin } from "../lib/preview-plugins.svelte";
   import type { PluginInfo } from "../lib/protocol/generated";
   import { installedTransports, installTransport, removeTransport } from "../lib/protocol/wire";
   import InfoHint from "./InfoHint.svelte";
@@ -51,7 +52,11 @@
         const { manifest, source } = await uploadPackage(client, file, (sent) => { transfer = sent; });
         if (source !== null) {
           try {
-            await installTransport(source, manifest.id);
+            if (manifest.kind === "transport") {
+              await installTransport(source, manifest.id);
+            } else if (manifest.kind === "preview") {
+              await registerPreviewSource(manifest.id, source);
+            }
           } catch (error) {
             await client.request({ type: "remove_plugin", id: manifest.id });
             await client.request({ type: "list_plugins" });
@@ -59,23 +64,25 @@
           }
         }
         await client.request({ type: "list_plugins" });
-      }, "插件已安装");
+      }, "Plugin installed");
     } finally {
       transfer = null;
     }
   }
 
   function active(plugin: PluginInfo): boolean {
-    return plugin.enabled && (!plugin.manifest.browser_extension ||
-      localPlugins.some((local) => local.packageId === plugin.manifest.id));
+    if (plugin.manifest.kind === "transport") {
+      return plugin.enabled && localPlugins.some((local) => local.packageId === plugin.manifest.id);
+    }
+    return plugin.enabled;
   }
 
   async function toggle(plugin: PluginInfo): Promise<void> {
-    const { id, browser_extension } = plugin.manifest;
+    const { id, kind, browser_extension } = plugin.manifest;
     const enabled = !active(plugin);
     await apply(async () => {
       await session.request({ type: "set_plugin_enabled", id, enabled });
-      if (enabled && browser_extension) {
+      if (enabled && browser_extension && kind === "transport") {
         try {
           await loadInterface(id);
         } catch (error) {
@@ -83,17 +90,22 @@
           throw error;
         }
       }
-      if (!enabled) removeInterface(id);
+      if (!enabled) {
+        if (kind === "transport") removeInterface(id);
+        if (kind === "preview") unloadPreviewPlugin(id);
+      }
       await session.request({ type: "list_plugins" });
-    }, enabled ? "插件已启用" : "插件已停用");
+    }, enabled ? "Plugin enabled" : "Plugin disabled");
   }
 
-  async function remove(id: string): Promise<void> {
+  async function remove(plugin: PluginInfo): Promise<void> {
+    const { id, kind } = plugin.manifest;
     await apply(async () => {
       await session.request({ type: "remove_plugin", id });
-      removeInterface(id);
+      if (kind === "transport") removeInterface(id);
+      if (kind === "preview") unloadPreviewPlugin(id);
       await session.request({ type: "list_plugins" });
-    }, "插件已卸载");
+    }, "Plugin uninstalled");
   }
 </script>
 
@@ -143,7 +155,7 @@
                 aria-label={`卸载 ${manifest.name}`}
                 title="卸载"
                 disabled={busy}
-                onclick={() => remove(manifest.id)}
+                onclick={() => remove(plugin)}
               >
                 <Trash2 size={14} />
               </button>

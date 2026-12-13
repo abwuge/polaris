@@ -2,5 +2,6 @@
 import type { AccountPluginUi } from "./AccountPluginUi";
 import type { PluginKind } from "./PluginKind";
 import type { PluginSetting } from "./PluginSetting";
+import type { PreviewPluginMeta } from "./PreviewPluginMeta";
 
-export type PluginManifest = { version: number, id: string, name: string, description: string, kind: PluginKind, account: AccountPluginUi | null, embedding_space: string | null, settings: Array<PluginSetting>, browser_extension: boolean, };
+export type PluginManifest = { version: number, id: string, name: string, description: string, kind: PluginKind, account: AccountPluginUi | null, embedding_space: string | null, preview: PreviewPluginMeta | null, settings: Array<PluginSetting>, browser_extension: boolean, };

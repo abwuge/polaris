@@ -45,12 +45,12 @@ export async function readLocalInterface(file: File): Promise<{ id: string; sour
   try {
     files = unzipSync(new Uint8Array(await file.arrayBuffer()), {
       filter: ({ name, originalSize }) => (name === "plugin.json" && originalSize <= 64 * 1024) ||
-        (name === "client.js" && originalSize <= 256 * 1024),
+        (name === "client.js" && originalSize <= 1024 * 1024),
     });
   } catch {
-    throw new Error("无法打开 ZIP 插件包");
+    throw new Error("Could not open plugin ZIP archive");
   }
-  if (!files["plugin.json"]) throw new Error("这个 ZIP 缺少插件清单");
+  if (!files["plugin.json"]) throw new Error("This ZIP archive is missing plugin.json");
   const decoder = new TextDecoder();
   let manifest: Partial<PluginManifest>;
   try {
@@ -58,11 +58,11 @@ export async function readLocalInterface(file: File): Promise<{ id: string; sour
     if (!value || typeof value !== "object") throw new Error();
     manifest = value;
   } catch {
-    throw new Error("无法读取插件包里的清单");
+    throw new Error("Could not parse plugin manifest");
   }
-  if (manifest.version !== 2 || manifest.browser_extension !== true || !files["client.js"]) {
-    throw new Error("请先连接 Polaris，再安装这个插件");
+  if (manifest.version !== 3 || manifest.kind !== "transport" || manifest.browser_extension !== true || !files["client.js"]) {
+    throw new Error("Connect to Polaris first to install this plugin");
   }
-  if (typeof manifest.id !== "string") throw new Error("插件包里的名称无效");
+  if (typeof manifest.id !== "string") throw new Error("Invalid plugin ID in manifest");
   return { id: manifest.id, source: decoder.decode(files["client.js"]) };
 }

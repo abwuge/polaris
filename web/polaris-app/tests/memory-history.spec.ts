@@ -162,6 +162,7 @@ test('memory header expands warning pills on paused maintenance, index error, or
         task_budget: { max_steps: null, max_tokens: null, max_wall_clock_secs: null },
         default_max_revisions: null,
         context: { enabled: true, trigger_bytes: null, keep_recent_steps: 6 },
+        files: { max_file_mib: 16, max_files: 12, max_total_mib: 64 },
         memory: {
           enabled: true, maintenance_paused: true, reflection: roles,
           recall_max_chars: null, reflection_max_tokens: null, reflection_daily_tokens: null,

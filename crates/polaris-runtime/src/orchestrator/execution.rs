@@ -422,7 +422,23 @@ impl RunContext {
             executor.configure_visual_tool(binding.client.clone(), artifact_staging.clone(), !same_assignment, self.allowance.is_some());
         }
         if is_root && !same_assignment {
-            executor.append_context(format!("For a requested file or visual deliverable, create the actual files in this turn's private output directory (create it when needed): {}. Use deliver with the files; never send local filesystem links. Existing files in the workspace can also be delivered. PNG, JPEG and WebP render inline; other formats are downloadable.", artifact_staging.display()));
+            let limits = self.runner.config.files;
+            let preview_note = if self.runner.config.preview_formats.is_empty() {
+                "PNG, JPEG and WebP render inline; other formats are downloadable.".to_owned()
+            } else {
+                format!(
+                    "PNG, JPEG and WebP render inline; {} can be previewed interactively in Polaris; other formats are downloadable.",
+                    self.runner.config.preview_formats.join(", ")
+                )
+            };
+            executor.append_context(format!(
+                "For a requested file or visual deliverable, create the actual files in this turn's private output directory (create it when needed): {}. Use deliver with the files (up to {} files, {} MiB each, {} MiB total); never send local filesystem links. Existing files in the workspace can also be delivered. {}",
+                artifact_staging.display(),
+                limits.max_files,
+                limits.max_file_mib,
+                limits.max_total_mib,
+                preview_note
+            ));
         }
         if let Some(interrupted) = interrupted {
             let children = self.runner.store.agents(self.task).await?.into_iter()
@@ -616,7 +632,14 @@ impl RunContext {
                             executor.checkpoint(Some(&control), None).await?;
                             continue;
                         }
-                        match crate::artifacts::prepare_artifacts(workspace.clone(), artifact_staging.clone(), files.to_vec()).await {
+                        match crate::artifacts::prepare_artifacts(
+                            workspace.clone(),
+                            artifact_staging.clone(),
+                            files.to_vec(),
+                            self.runner.config.files,
+                        )
+                        .await
+                        {
                             Ok(artifacts) => artifacts,
                             Err(error) => {
                                 executor.inject_intervention(format!("File delivery failed validation: {error}. Correct the files or paths and use deliver again. No attachment was delivered."));

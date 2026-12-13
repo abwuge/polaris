@@ -30,7 +30,7 @@ const SETTINGS: &str = "settings.json";
 const WEB: &str = "client.js";
 pub(crate) const MAX_PACKAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-const MAX_WEB_BYTES: usize = 256 * 1024;
+const MAX_WEB_BYTES: usize = 1024 * 1024;
 
 fn worker_name() -> &'static str {
     if cfg!(windows) {
@@ -178,11 +178,11 @@ impl Plugins {
 
     async fn read_installed(&self, path: &Path, name: &str) -> Result<Entry> {
         let manifest = read_manifest(path)?;
-        anyhow::ensure!(manifest.id == name, "插件目录名与声明不匹配");
+        anyhow::ensure!(manifest.id == name, "Plugin directory does not match manifest ID");
         let settings: Settings = serde_json::from_slice(&fs::read(self.data_path(name).join(SETTINGS))?)?;
         validate_config(&manifest, &settings.config)?;
         let mut entry = Entry { manifest, settings, worker: None, error: None };
-        if entry.settings.enabled {
+        if entry.settings.enabled && entry.manifest.kind.has_worker() {
             match self.start(path, &entry.manifest, &entry.settings.config).await {
                 Ok(worker) => entry.worker = Some(worker),
                 Err(error) => entry.error = Some(error.to_string()),
@@ -192,13 +192,54 @@ impl Plugins {
     }
 
     pub async fn list(&self) -> Vec<PluginInfo> {
-        self.entries.lock().await.values().map(|entry| PluginInfo {
-            manifest: entry.manifest.clone(),
-            enabled: entry.worker.as_ref().is_some_and(|worker| worker.is_alive()),
-            config: entry.settings.config.clone(),
-            error: entry.error.clone().or_else(|| entry.worker.as_ref()
-                .is_some_and(|worker| !worker.is_alive()).then(|| "插件进程已退出".to_owned())),
+        self.entries.lock().await.values().map(|entry| {
+            let has_worker = entry.manifest.kind.has_worker();
+            let enabled = if has_worker {
+                entry.worker.as_ref().is_some_and(|worker| worker.is_alive())
+            } else {
+                entry.settings.enabled
+            };
+            let error = entry.error.clone().or_else(|| {
+                (has_worker && entry.worker.as_ref().is_some_and(|worker| !worker.is_alive()))
+                    .then(|| "Plugin worker process exited".to_owned())
+            });
+            PluginInfo {
+                manifest: entry.manifest.clone(),
+                enabled,
+                config: entry.settings.config.clone(),
+                error,
+            }
         }).collect()
+    }
+
+    pub async fn preview_formats(&self) -> Vec<String> {
+        let entries = self.entries.lock().await;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut ordered = Vec::new();
+        let mut push = |label: &str| {
+            if seen.insert(label.to_owned()) {
+                ordered.push(label.to_owned());
+            }
+        };
+        for entry in entries.values() {
+            if entry.manifest.kind != PluginKind::Preview || !entry.settings.enabled {
+                continue;
+            }
+            let Some(preview) = &entry.manifest.preview else { continue };
+            for mime in &preview.mimes {
+                match mime.as_str() {
+                    "text/html" => push("HTML"),
+                    "image/svg+xml" => push("SVG"),
+                    "text/markdown" => push("Markdown"),
+                    "application/json" => push("JSON"),
+                    "text/csv" => push("CSV"),
+                    "application/pdf" => push("PDF"),
+                    "text/plain" | "text/css" | "text/javascript" | "application/xml" | "text/yaml" => push("text/code"),
+                    other => push(other),
+                }
+            }
+        }
+        ordered
     }
 
     pub async fn install(&self, file: fs::File) -> Result<(PluginManifest, Option<String>)> {
@@ -234,9 +275,13 @@ impl Plugins {
             });
         }
         let result = async {
-            let worker = self.start(&installed, &manifest, &settings.config).await?;
+            let worker = if manifest.kind.has_worker() {
+                Some(self.start(&installed, &manifest, &settings.config).await?)
+            } else {
+                None
+            };
             if let Err(error) = write_settings(&data, &settings) {
-                worker.stop();
+                if let Some(worker) = worker { worker.stop(); }
                 return Err(error);
             }
             Ok::<_, anyhow::Error>(worker)
@@ -244,7 +289,7 @@ impl Plugins {
         let mut entries = self.entries.lock().await;
         match result {
             Ok(worker) => {
-                entries.insert(id.clone(), Entry { manifest: manifest.clone(), settings, worker: Some(worker), error: None });
+                entries.insert(id.clone(), Entry { manifest: manifest.clone(), settings, worker, error: None });
                 self.publish(&entries);
                 Ok((manifest, source))
             }
@@ -258,11 +303,15 @@ impl Plugins {
 
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
         let _operation = self.operation(id).await;
-        let entry = self.entries.lock().await.get(id).cloned().context("找不到此插件")?;
-        if enabled && entry.worker.as_ref().is_some_and(|w| w.is_alive()) {
+        let entry = self.entries.lock().await.get(id).cloned().context("Plugin not found")?;
+        if entry.manifest.kind.has_worker() {
+            if enabled && entry.worker.as_ref().is_some_and(|w| w.is_alive()) {
+                return Ok(());
+            }
+        } else if entry.settings.enabled == enabled {
             return Ok(());
         }
-        let worker = if enabled {
+        let worker = if enabled && entry.manifest.kind.has_worker() {
             Some(self.start(&self.root.join(id), &entry.manifest, &entry.settings.config).await?)
         } else { None };
         let settings = Settings { enabled, config: entry.settings.config };
@@ -403,16 +452,18 @@ fn validate_config(manifest: &PluginManifest, config: &BTreeMap<String, String>)
 }
 
 fn unpack_package(file: fs::File, path: &Path) -> Result<(PluginManifest, Option<String>)> {
-    let mut zip = zip::ZipArchive::new(file).context("无法打开 ZIP 插件包")?;
+    let mut zip = zip::ZipArchive::new(file).context("Could not open plugin ZIP archive")?;
     extract_file(&mut zip, path, MANIFEST, MAX_MANIFEST_BYTES)?;
     let manifest = read_manifest(path)?;
-    let worker = worker_name();
-    extract_file(&mut zip, path, worker, MAX_PACKAGE_BYTES)
-        .context("插件包里没有可在这台电脑上运行的文件")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path.join(worker), fs::Permissions::from_mode(0o700))?;
+    if manifest.kind.has_worker() {
+        let worker = worker_name();
+        extract_file(&mut zip, path, worker, MAX_PACKAGE_BYTES)
+            .context("Plugin package does not contain a runnable binary for this platform")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path.join(worker), fs::Permissions::from_mode(0o700))?;
+        }
     }
     let source = if manifest.browser_extension {
         extract_file(&mut zip, path, WEB, MAX_WEB_BYTES)?;
@@ -463,9 +514,20 @@ fn read_manifest(path: &Path) -> Result<PluginManifest> {
     anyhow::ensure!(
         manifest.account.is_some() == matches!(manifest.kind, PluginKind::Account | PluginKind::Agent)
             && manifest.embedding_space.is_some() == (manifest.kind == PluginKind::Embedding)
-            && manifest.browser_extension == (manifest.kind == PluginKind::Transport),
-        "插件清单与功能类型不匹配"
+            && manifest.preview.is_some() == (manifest.kind == PluginKind::Preview)
+            && manifest.browser_extension == manifest.kind.is_browser_extension(),
+        "Plugin manifest does not match its declared kind"
     );
+    if let Some(preview) = &manifest.preview {
+        anyhow::ensure!(
+            (!preview.mimes.is_empty() || !preview.extensions.is_empty())
+                && preview.mimes.len() <= 64
+                && preview.extensions.len() <= 64
+                && preview.mimes.iter().all(|m| !m.is_empty() && m.len() <= 128 && m.is_ascii() && !m.chars().any(char::is_control))
+                && preview.extensions.iter().all(|e| !e.is_empty() && e.len() <= 32 && e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')),
+            "Invalid preview plugin metadata"
+        );
+    }
     anyhow::ensure!(manifest.kind != PluginKind::Embedding || manifest.id != polaris_runtime::memory::embedding::REMOTE_PROVIDER, "插件 ID 与内置 Provider 冲突");
     anyhow::ensure!(manifest.settings.len() <= 32 && manifest.settings.iter().all(|field| valid_id(&field.id) && field.default.len() <= 4096), "插件设置定义无效");
     validate_config(&manifest, &default_config(&manifest))?;
@@ -632,5 +694,58 @@ mod tests {
         plugins.set_enabled("account-test", false).await.unwrap();
         assert!(models.provider("account-test").is_err());
         plugins.remove("account-test").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn workerless_preview_plugin_lifecycle_and_formats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plugins, _, _) = setup(tmp.path()).await;
+        let file = tempfile::tempfile().unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let manifest = json!({
+            "version": VERSION,
+            "id": "preview-test",
+            "name": "Preview Test",
+            "description": "Browser-only preview plugin",
+            "kind": "preview",
+            "preview": {
+                "mimes": ["text/html", "image/svg+xml", "application/pdf"],
+                "extensions": ["html", "svg", "pdf"]
+            },
+            "settings": [{"id": "default-mode", "label": "Mode", "placeholder": "modal", "default": "modal"}],
+            "browser_extension": true
+        });
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(MANIFEST, options).unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        zip.start_file(WEB, options).unwrap();
+        zip.write_all(b"export default { id: 'preview-test', packageId: 'preview-test', label: 'Preview', canPreview: () => true, mount: () => () => {} };").unwrap();
+        let archive = zip.finish().unwrap();
+
+        let (installed, source) = plugins.install(archive).await.unwrap();
+        assert_eq!(installed.kind, PluginKind::Preview);
+        assert!(source.as_deref().unwrap().contains("preview-test"));
+        assert_eq!(plugins.preview_formats().await, vec!["HTML", "SVG", "PDF"]);
+        let list = plugins.list().await;
+        let info = list.iter().find(|p| p.manifest.id == "preview-test").unwrap();
+        assert!(info.enabled);
+        assert!(info.error.is_none());
+        assert!(plugins.web_source("preview-test").await.unwrap().contains("canPreview"));
+
+        plugins.configure_settings("preview-test", BTreeMap::from([("default-mode".into(), "inline".into())])).await.unwrap();
+        assert_eq!(plugins.list().await.iter().find(|p| p.manifest.id == "preview-test").unwrap().config["default-mode"], "inline");
+
+        plugins.set_enabled("preview-test", false).await.unwrap();
+        assert!(!plugins.list().await.iter().find(|p| p.manifest.id == "preview-test").unwrap().enabled);
+        assert!(plugins.preview_formats().await.is_empty());
+
+        plugins.set_enabled("preview-test", true).await.unwrap();
+        assert_eq!(plugins.preview_formats().await, vec!["HTML", "SVG", "PDF"]);
+
+        // Reopen from disk to verify persistence without a worker binary.
+        let (reopened, _, _) = setup(tmp.path()).await;
+        assert_eq!(reopened.preview_formats().await, vec!["HTML", "SVG", "PDF"]);
+        reopened.remove("preview-test").await.unwrap();
+        assert!(reopened.list().await.is_empty());
     }
 }

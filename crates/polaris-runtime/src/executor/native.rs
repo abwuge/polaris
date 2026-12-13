@@ -169,7 +169,7 @@ pub(super) fn tools(
         );
         add(
             "deliver",
-            "Deliver one to eight existing files from the workspace or turn output directory.",
+            "Deliver existing files from the workspace or turn output directory.",
             json!({"summary":string(),"files":strings(),"preserve_prior":boolean()}),
             &["summary", "files"],
         );

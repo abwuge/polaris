@@ -1,10 +1,16 @@
 <script lang="ts">
   import { ChevronDown, SlidersHorizontal } from "@lucide/svelte";
-  import type { ContextSettings } from "../lib/protocol/generated";
+  import type { ContextSettings, FileSettings } from "../lib/protocol/generated";
   import InfoHint from "./InfoHint.svelte";
   import OptionalNumber from "./OptionalNumber.svelte";
 
-  let { config = $bindable() }: { config: ContextSettings } = $props();
+  let {
+    config = $bindable(),
+    files = $bindable(),
+  }: {
+    config: ContextSettings;
+    files?: FileSettings;
+  } = $props();
 </script>
 
 <section class="surface-card settings-card">
@@ -67,6 +73,73 @@
     </details>
   {/if}
 </section>
+
+{#if files}
+  <section class="surface-card settings-card">
+    <div class="card-head">
+      <h2>File delivery</h2>
+    </div>
+
+    <div class="setting-rows">
+      <div class="setting-row">
+        <div class="setting-info">
+          <span class="setting-title">
+            <label for="files-max-file-mib"><strong>Max file size</strong></label>
+            <InfoHint text="Maximum size for a single delivered attachment (1–64 MiB)." label="Max file size info" />
+          </span>
+        </div>
+        <div class="unit-input compact-unit">
+          <input
+            id="files-max-file-mib"
+            type="number"
+            min="1"
+            max="64"
+            bind:value={files.max_file_mib}
+          />
+          <span class="unit-suffix" aria-hidden="true">MiB</span>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <span class="setting-title">
+            <label for="files-max-files"><strong>Max files per delivery</strong></label>
+            <InfoHint text="Maximum number of attachments included in a single delivery (1–24)." label="Max files info" />
+          </span>
+        </div>
+        <div class="unit-input compact-unit">
+          <input
+            id="files-max-files"
+            type="number"
+            min="1"
+            max="24"
+            bind:value={files.max_files}
+          />
+          <span class="unit-suffix" aria-hidden="true">files</span>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-info">
+          <span class="setting-title">
+            <label for="files-max-total-mib"><strong>Max total size</strong></label>
+            <InfoHint text="Maximum combined size of all attachments in a single delivery (up to 256 MiB)." label="Max total size info" />
+          </span>
+        </div>
+        <div class="unit-input compact-unit">
+          <input
+            id="files-max-total-mib"
+            type="number"
+            min="1"
+            max="256"
+            bind:value={files.max_total_mib}
+          />
+          <span class="unit-suffix" aria-hidden="true">MiB</span>
+        </div>
+      </div>
+    </div>
+  </section>
+{/if}
 
 <style>
   .settings-card {

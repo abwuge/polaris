@@ -111,6 +111,8 @@ pub struct OrchestratorConfig {
     pub workspace: PathBuf,
     pub budget: Budget,
     pub context: ContextSettings,
+    pub files: FileSettings,
+    pub preview_formats: Vec<String>,
     pub max_revisions: Option<u64>,
     pub roles: RoleClients,
 }

@@ -90,6 +90,8 @@ async fn main() -> anyhow::Result<()> {
                 max_wall_clock_secs: Some(300),
             },
             context: settings.context,
+            files: settings.files,
+            preview_formats: Vec::new(),
             max_revisions: Some(3),
             roles: RoleClients::static_roles(assistant, executor, tech_director, quality_gate),
         },

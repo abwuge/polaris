@@ -2,6 +2,7 @@ import { SvelteMap } from "svelte/reactivity";
 import { ClipboardImages } from "./clipboard-images.svelte";
 import type { ImageAttachment } from "./protocol/generated";
 import { restoreTransportPlugins } from "./protocol/wire";
+import { clearPreviewPlugins, syncPreviewPlugins } from "./preview-plugins.svelte";
 import type { PendingAccountLogin, PluginInfo } from "./protocol/generated";
 import { ConnectionLost, PolarisClient } from "./protocol/client";
 import { readProfiles, type ConnectionProfile } from "./profile";
@@ -254,6 +255,7 @@ export class Session {
     this.modelCatalogs = {};
     this.enabledProtocols = [];
     this.plugins = [];
+    clearPreviewPlugins();
     this.pendingLogin = null;
     this.#rows = [];
     this.#ignored.clear();
@@ -642,6 +644,7 @@ export class Session {
         break;
       case "plugin_list":
         this.plugins = event.plugins;
+        void syncPreviewPlugins(this);
         break;
       case "plugins_changed":
         this.#refreshCommand({ type: "list_plugins" });

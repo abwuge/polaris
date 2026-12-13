@@ -961,6 +961,12 @@ impl Store {
             sqlx::query(statement).bind(&id).execute(&mut *tx).await?;
         }
         sqlx::query(
+            "DELETE FROM artifact_blobs
+             WHERE NOT EXISTS(SELECT 1 FROM chat_artifacts WHERE chat_artifacts.sha256 = artifact_blobs.sha256)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
             "DELETE FROM goals WHERE id = ? AND NOT EXISTS(SELECT 1 FROM tasks WHERE goal_id = ?)",
         )
         .bind(&goal)

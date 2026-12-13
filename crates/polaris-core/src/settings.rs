@@ -116,6 +116,41 @@ impl Default for ContextSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct FileSettings {
+    /// Maximum size of a single delivered attachment in MiB (1..=64).
+    pub max_file_mib: u32,
+    /// Maximum number of attachments in a single delivery (1..=24).
+    pub max_files: u32,
+    /// Maximum combined size of attachments in a single delivery in MiB (1..=256).
+    pub max_total_mib: u32,
+}
+
+impl FileSettings {
+    pub const MAX_FILE_MIB_LIMIT: u32 = 64;
+    pub const MAX_FILES_LIMIT: u32 = 24;
+    pub const MAX_TOTAL_MIB_LIMIT: u32 = 256;
+
+    pub fn max_file_bytes(self) -> usize {
+        (self.max_file_mib as usize).saturating_mul(1024 * 1024)
+    }
+
+    pub fn max_total_bytes(self) -> usize {
+        (self.max_total_mib as usize).saturating_mul(1024 * 1024)
+    }
+}
+
+impl Default for FileSettings {
+    fn default() -> Self {
+        Self {
+            max_file_mib: 16,
+            max_files: 12,
+            max_total_mib: 64,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct AppSettings {
@@ -128,6 +163,7 @@ pub struct AppSettings {
     pub default_workspace: String,
     pub task_budget: crate::Budget,
     pub context: ContextSettings,
+    pub files: FileSettings,
     #[serde(deserialize_with = "required_option")]
     pub default_max_revisions: Option<u64>,
 }
@@ -146,6 +182,7 @@ mod settings_tests {
             "memory",
             "task_budget",
             "context",
+            "files",
             "primary_provider",
             "model_preference",
             "quality_gate",

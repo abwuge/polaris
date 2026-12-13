@@ -453,7 +453,7 @@
                 </div>
               </section>
 
-              <ContextSettings bind:config={draft.context} />
+              <ContextSettings bind:config={draft.context} bind:files={draft.files} />
 
               <details class="disclosure" open={session.settings?.task_budget.max_tokens != null &&
                 (session.primaryIsAgent || Boolean(session.cappedAgentRoles(session.settings)))}>

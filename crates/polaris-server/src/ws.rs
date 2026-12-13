@@ -1150,11 +1150,17 @@ async fn task_runner(
         initial.reflection = Default::default();
     }
 
+    let preview_formats = match &state.plugins {
+        Some(plugins) => plugins.preview_formats().await,
+        None => Vec::new(),
+    };
     let model_updates = state.global_tx.clone();
     let cfg = OrchestratorConfig {
         workspace: workspace.clone(),
         budget: settings.task_budget,
         context: settings.context.clone(),
+        files: settings.files,
+        preview_formats,
         max_revisions: settings.default_max_revisions,
         roles: RoleClients::dynamic(
             assistant,

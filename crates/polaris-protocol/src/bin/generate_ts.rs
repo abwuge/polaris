@@ -2,9 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use polaris_core::{
-    AgentRole, AppSettings, Budget, BudgetUsage, Decision, DecisionId, Verification,
-    DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId, InterventionLevel, ProviderProfile,
+    AgentRole, AppSettings, Budget, BudgetUsage, Decision, DecisionId, DeviationLevel, Event,
+    EventKind, EventSeq, FileSettings, Goal, GoalId, InterventionLevel, ProviderProfile,
     RoleSettings, RoleStatus, TaskId, TaskState, TaskStatus, ToolCall, ToolStep, ToolStepKind,
+    Verification,
 };
 use polaris_protocol::{
     AlertKind, ClientKind, Command, Frame, PendingAccountLogin, ProgressView, ProviderListItem,
@@ -24,6 +25,7 @@ fn main() -> anyhow::Result<()> {
         .with_large_int("number");
 
     export::<AppSettings>(&cfg)?;
+    export::<FileSettings>(&cfg)?;
     export::<AgentRole>(&cfg)?;
     export::<RoleStatus>(&cfg)?;
     export::<Budget>(&cfg)?;
@@ -58,6 +60,7 @@ fn main() -> anyhow::Result<()> {
     export::<polaris_protocol::PluginInfo>(&cfg)?;
     export::<polaris_protocol::PluginKind>(&cfg)?;
     export::<polaris_protocol::PluginManifest>(&cfg)?;
+    export::<polaris_protocol::PreviewPluginMeta>(&cfg)?;
     export::<ProviderListItem>(&cfg)?;
     export_all::<ServerEvent>(&cfg)?;
     export::<TaskRow>(&cfg)?;

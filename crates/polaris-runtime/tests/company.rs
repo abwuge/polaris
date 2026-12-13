@@ -356,6 +356,8 @@ async fn setup_with_allowance(
                 max_wall_clock_secs: Some(15),
             },
             context: ContextSettings::default(),
+            files: FileSettings::default(),
+            preview_formats: Vec::new(),
             max_revisions: Some(2),
             roles: RoleClients::static_roles(
                 binding(root, "gpt-6.1-sol"),
@@ -496,6 +498,8 @@ async fn native_delegation_uses_discovered_models_per_child() {
                 max_wall_clock_secs: Some(15),
             },
             context: ContextSettings::default(),
+            files: FileSettings::default(),
+            preview_formats: Vec::new(),
             max_revisions: Some(2),
             roles: RoleClients::dynamic(
                 assistant,

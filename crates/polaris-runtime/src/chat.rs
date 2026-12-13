@@ -118,11 +118,17 @@ impl Store {
                 error TEXT,
                 PRIMARY KEY(message_id,role)
             )",
+            "CREATE TABLE IF NOT EXISTS artifact_blobs (
+                sha256 TEXT PRIMARY KEY,
+                content BLOB NOT NULL
+            )",
             "CREATE TABLE IF NOT EXISTS chat_artifacts (
                 id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
                 message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
-                metadata TEXT NOT NULL, content BLOB NOT NULL
+                sha256 TEXT NOT NULL REFERENCES artifact_blobs(sha256),
+                metadata TEXT NOT NULL
             )",
+            "CREATE INDEX IF NOT EXISTS chat_artifacts_sha256 ON chat_artifacts(sha256)",
         ] {
             sqlx::query(stmt).execute(&self.pool).await?;
         }
@@ -1127,10 +1133,19 @@ impl Store {
         )
         .await?;
         for artifact in artifacts {
-            sqlx::query("INSERT INTO chat_artifacts(id,task_id,message_id,metadata,content) VALUES(?,?,?,?,?)")
-                .bind(artifact.reference.id.to_string()).bind(task.to_string()).bind(message.id.to_string())
-                .bind(serde_json::to_string(&artifact.reference)?).bind(&artifact.bytes)
-                .execute(&mut *tx).await?;
+            sqlx::query("INSERT OR IGNORE INTO artifact_blobs(sha256,content) VALUES(?,?)")
+                .bind(&artifact.reference.sha256)
+                .bind(&artifact.bytes)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO chat_artifacts(id,task_id,message_id,sha256,metadata) VALUES(?,?,?,?,?)")
+                .bind(artifact.reference.id.to_string())
+                .bind(task.to_string())
+                .bind(message.id.to_string())
+                .bind(&artifact.reference.sha256)
+                .bind(serde_json::to_string(&artifact.reference)?)
+                .execute(&mut *tx)
+                .await?;
         }
         let mut ids = chat_ids(ids)?;
         ids.push(message.id);

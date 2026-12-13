@@ -37,23 +37,32 @@ for (const id of ids) {
   const manifestBytes = readFileSync(join(source, "plugin.json"));
   const manifest = JSON.parse(manifestBytes.toString("utf8"));
   const spec = JSON.parse(readFileSync(join(source, "package-spec.json"), "utf8"));
-  const worker = validateName(spec.worker);
-  const extra = spec.extra_binaries.map(validateName);
+  const worker = spec.worker === null ? null : validateName(spec.worker);
+  const extra = (spec.extra_binaries ?? []).map(validateName);
   if (manifest.id !== id || manifest.version !== sdkVersion || manifest.browser_extension !== (spec.client !== null)) {
     throw new Error("Plugin manifest and package spec disagree");
   }
-  const args = [
-    "build", "--release", "--locked", "--manifest-path", join(source, "Cargo.toml"),
-    "--target-dir", target,
-    ...[worker, ...extra].flatMap((name) => ["--bin", name]),
-  ];
-  if (spec.features.length) args.push("--features", spec.features.join(","));
-  const build = spawnSync("cargo", args, { cwd: root, stdio: "inherit" });
-  if (build.status !== 0) throw new Error("Plugin build failed: " + id);
+  if (worker === null && (spec.client === null || extra.length > 0)) {
+    throw new Error("Browser-only plugin must declare client and no native binaries: " + id);
+  }
   const files = {
     "plugin.json": manifestBytes,
-    ["worker" + extension]: binary(target, worker),
   };
+  if (worker !== null) {
+    const args = [
+      "build", "--release", "--locked", "--manifest-path", join(source, "Cargo.toml"),
+      "--target-dir", target,
+      ...[worker, ...extra].flatMap((name) => ["--bin", name]),
+    ];
+    if (spec.features?.length) args.push("--features", spec.features.join(","));
+    const build = spawnSync("cargo", args, { cwd: root, stdio: "inherit" });
+    if (build.status !== 0) throw new Error("Plugin build failed: " + id);
+    files["worker" + extension] = binary(target, worker);
+    for (const name of extra) {
+      if (name === "worker") throw new Error("Reserved binary name");
+      files[name + extension] = binary(target, name);
+    }
+  }
   if (spec.client !== null) {
     const path = resolve(source, spec.client);
     const rel = relative(source, path);
@@ -63,10 +72,6 @@ for (const id of ids) {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
     });
     files["client.js"] = Buffer.from(outputText, "utf8");
-  }
-  for (const name of extra) {
-    if (name === "worker") throw new Error("Reserved binary name");
-    files[name + extension] = binary(target, name);
   }
   const archive = zipSync(files, { level: 3 });
   if (archive.byteLength > 128 * 1024 * 1024) throw new Error("Plugin archive exceeds 128 MB");

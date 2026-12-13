@@ -69,7 +69,7 @@ fn main() -> Result<()> {
         .with_initialization_script(profile)
         .with_custom_protocol("polaris".into(), |_id, request| asset_response(request))
         .with_navigation_handler(|url| {
-            if url.starts_with("polaris://app/") {
+            if allow_navigation(&url) {
                 return true;
             }
             if is_external_http_url(&url) {
@@ -372,12 +372,36 @@ fn desktop_profile_script(server: &ServerJson) -> String {
     };
     format!(
         r#"(() => {{
-            if (window.location.protocol !== 'polaris:') return;
+            if (window.self !== window.top || window.location.protocol !== 'polaris:') return;
             window.__POLARIS_BOOTSTRAP__ = {profile};
             window.__POLARIS_OPEN_EXTERNAL__ = url => window.ipc.postMessage(JSON.stringify(url));
             {macos_hooks}
         }})();"#
     )
+}
+
+fn allow_navigation(url: &str) -> bool {
+    url.starts_with("polaris://app/")
+        || url == "about:blank"
+        || url == "about:srcdoc"
+        || url.starts_with("blob:")
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::allow_navigation;
+
+    #[test]
+    fn allows_app_and_sandbox_preview_urls_only() {
+        assert!(allow_navigation("polaris://app/index.html"));
+        assert!(allow_navigation("about:srcdoc"));
+        assert!(allow_navigation("about:blank"));
+        assert!(allow_navigation("blob:polaris://app/1234"));
+        assert!(!allow_navigation("https://example.com"));
+        assert!(!allow_navigation("http://127.0.0.1:8080/"));
+        assert!(!allow_navigation("file:///etc/passwd"));
+        assert!(!allow_navigation("javascript:alert(1)"));
+    }
 }
 
 fn is_external_http_url(url: &str) -> bool {

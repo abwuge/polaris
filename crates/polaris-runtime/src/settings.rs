@@ -218,6 +218,27 @@ impl Store {
         if s.memory.embedding.provider.as_ref().is_some_and(|id| id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')) {
             return Err(StoreError::Invalid("未知的记忆向量 Provider ID".into()));
         }
+        if s.files.max_file_mib == 0 || s.files.max_file_mib > polaris_core::FileSettings::MAX_FILE_MIB_LIMIT {
+            return Err(StoreError::Invalid(format!(
+                "Single file size limit must be between 1 and {} MiB",
+                polaris_core::FileSettings::MAX_FILE_MIB_LIMIT
+            )));
+        }
+        if s.files.max_files == 0 || s.files.max_files > polaris_core::FileSettings::MAX_FILES_LIMIT {
+            return Err(StoreError::Invalid(format!(
+                "Max files per delivery must be between 1 and {}",
+                polaris_core::FileSettings::MAX_FILES_LIMIT
+            )));
+        }
+        if s.files.max_total_mib < s.files.max_file_mib
+            || s.files.max_total_mib > polaris_core::FileSettings::MAX_TOTAL_MIB_LIMIT
+        {
+            return Err(StoreError::Invalid(format!(
+                "Total delivery size limit must be between {} and {} MiB",
+                s.files.max_file_mib,
+                polaris_core::FileSettings::MAX_TOTAL_MIB_LIMIT
+            )));
+        }
         let json = serde_json::to_string(s)?;
         sqlx::query(
             "INSERT INTO app_settings(key, value) VALUES ('app', ?)
