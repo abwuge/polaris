@@ -33,9 +33,37 @@
   const parentTask = $derived(session.tasks.find((task) => task.id === ownTask?.owner?.task_id));
   const ownedTasks = $derived(session.tasks.filter((task) => task.owner?.task_id === session.selected));
   let showTreeUsage = $state(true);
+  let usagePinned = $state(false);
+  let usageHovered = $state(false);
   const displayedUsage = $derived(showTreeUsage ? session.progress.subtree_usage : session.progress.recorded_usage);
   // An agent may finish many tools before its first turn reports usage.
   const missingUsage = $derived(session.status === "running" ? "待统计" : "未记录");
+  const isAbnormalTaskStatus = $derived(
+    session.status === "failed" ||
+      session.status === "halted" ||
+      session.status === "aborted",
+  );
+  const tokenSummaryLabel = $derived(
+    displayedUsage.metered_events
+      ? `${formatTokens(displayedUsage.input_tokens + displayedUsage.output_tokens)} tok`
+      : session.progress.tokens_used
+        ? `${formatTokens(session.progress.tokens_used)} tok`
+        : missingUsage,
+  );
+  const hasUsageDetail = $derived(
+    Boolean(displayedUsage.metered_events || session.progress.tokens_used || ownedTasks.length),
+  );
+  const showUsageDetail = $derived(hasUsageDetail && (usagePinned || usageHovered));
+
+  function toggleUsageDetail(): void {
+    if (!hasUsageDetail) return;
+    if (usagePinned) {
+      usagePinned = false;
+      usageHovered = false;
+    } else {
+      usagePinned = true;
+    }
+  }
 
   let activeChannel = $state("assistant");
   let panel = $state<"team" | "activity" | null>(null);
@@ -193,7 +221,6 @@
         }
       }
       const parts: string[] = [];
-      if (chatMode === "dm") parts.push("成员私聊");
       if (latestModel) parts.push(latestModel);
       if (latestSummary && !session.generations.has(activeAgentNode.id)) parts.push(latestSummary);
       return parts.join(" · ");
@@ -269,22 +296,32 @@
   <header class="ws-header">
     <div class="ws-header-main">
       <div class="ws-title-row">
-        <span
-          class="pill ws-status-pill"
-          class:running={session.status === "running"}
-          class:succeeded={session.status === "succeeded"}
-          class:failed={session.status === "failed"}
-          class:halted={session.status === "halted"}
-        >
+        {#if isAbnormalTaskStatus}
           <span
-            class="status-dot"
-            class:running={session.status === "running"}
-            class:succeeded={session.status === "succeeded"}
+            class="pill ws-status-pill"
             class:failed={session.status === "failed"}
             class:halted={session.status === "halted"}
+            class:aborted={session.status === "aborted"}
+            data-status={session.status}
+          >
+            <span
+              class="status-dot"
+              class:failed={session.status === "failed"}
+              class:halted={session.status === "halted"}
+            ></span>
+            {taskStatusLabel(session.status)}
+          </span>
+        {:else}
+          <span
+            class="status-dot ws-status-dot"
+            class:running={session.status === "running"}
+            class:succeeded={session.status === "succeeded"}
+            role="img"
+            title={taskStatusLabel(session.status)}
+            aria-label={taskStatusLabel(session.status)}
+            data-status={session.status}
           ></span>
-          {taskStatusLabel(session.status)}
-        </span>
+        {/if}
         {#if parentTask}
           <button type="button" class="sm ghost" title={parentTask.title || parentTask.goal_text}
             onclick={() => onOpen(parentTask.id)}>↖ 父任务</button>
@@ -341,29 +378,29 @@
 
       <button
         type="button"
-        class="sm ghost"
+        class="icon-btn ws-tool-btn"
         class:toolbar-active={panel === "team"}
         aria-label="成员"
+        title="团队成员"
         aria-pressed={panel === "team"}
         onclick={() => (panel = panel === "team" ? null : "team")}
       >
         <Users size={14} />
-        <span>成员</span>
         {#if session.agents.length > 1}
-          <span class="tab-count tabular">{session.agents.length}</span>
+          <span class="ws-tool-badge tabular" aria-hidden="true">{session.agents.length}</span>
         {/if}
       </button>
 
       <button
         type="button"
-        class="sm ghost"
+        class="icon-btn ws-tool-btn"
         class:toolbar-active={panel === "activity"}
         aria-label="运行详情"
+        title="运行详情"
         aria-pressed={panel === "activity"}
         onclick={() => (panel = panel === "activity" ? null : "activity")}
       >
         <Activity size={14} />
-        <span>运行详情</span>
       </button>
 
       {#if session.settings?.memory.enabled && session.taskMemory !== null}
@@ -373,24 +410,6 @@
           disabled={!session.connected}
           ontoggle={(enabled) => session.setTaskMemory(session.selected!, enabled)}
         />
-      {/if}
-
-      {#if session.canIgnore(session.status) && ownTask}
-        <button type="button" class="sm ghost" disabled={retrying}
-          title="仅在本机按已完成显示，不改变实际执行结果"
-          onclick={() => ownTask && session.ignoreTask(ownTask.id)}>忽略任务</button>
-      {/if}
-
-      {#if session.status === "running" && selectedChild}
-        <button
-          type="button"
-          class="danger sm"
-          disabled={!session.connected || stopRequestedFor === selectedChild.id}
-          onclick={stopSelectedChild}
-        >
-          <Square size={12} />
-          <span>{stopRequestedFor === selectedChild.id ? "正在停止…" : "停止子角色"}</span>
-        </button>
       {/if}
 
       {#if session.status === "running"}
@@ -432,6 +451,12 @@
             {retrying}
             {retryError}
             onretry={recoverTask}
+            onIgnore={session.canIgnore(session.status) && ownTask
+              ? () => ownTask && session.ignoreTask(ownTask.id)
+              : undefined}
+            canStopMember={session.status === "running" && Boolean(selectedChild)}
+            stoppingMember={Boolean(selectedChild && stopRequestedFor === selectedChild.id)}
+            onStopMember={stopSelectedChild}
             onselectAgent={selectAgent}
             messages={activeMessages}
           />
@@ -505,34 +530,66 @@
               </div>
             {/if}
           {:else}
-            <div class="metrics-grid">
-              <div class="metric-card">
-                <span class="metric-label"><Footprints size={11} /> 步骤</span>
-                <strong class="metric-value tabular">{session.progress.steps} 步</strong>
+            <div class="kpi-panel" role="group" aria-label="运行指标" onpointerleave={() => (usageHovered = false)}>
+              <div class="kpi-bar">
+                <span class="kpi-item" title="执行步骤">
+                  <Footprints size={12} />
+                  <span class="kpi-value tabular">{session.progress.steps} 步</span>
+                </span>
+                <span class="kpi-sep" aria-hidden="true"></span>
+                <span class="kpi-item" title="耗时">
+                  <Clock size={12} />
+                  <span class="kpi-value tabular">{formatDuration(session.progress.wall_clock_secs)}</span>
+                </span>
+                <span class="kpi-sep" aria-hidden="true"></span>
+                <button
+                  type="button"
+                  class="kpi-item kpi-token"
+                  class:active={showUsageDetail}
+                  aria-expanded={showUsageDetail}
+                  title={hasUsageDetail ? "Token 用量（点击或悬停查看明细）" : "Token 用量"}
+                  onpointerenter={(e) => { if (e.pointerType === "mouse" && hasUsageDetail) usageHovered = true; }}
+                  onclick={toggleUsageDetail}
+                >
+                  <Cpu size={12} />
+                  <span class="kpi-value tabular">{tokenSummaryLabel}</span>
+                </button>
               </div>
-              <div class="metric-card">
-                <span class="metric-label"><Clock size={11} /> 耗时</span>
-                <strong class="metric-value tabular">{formatDuration(session.progress.wall_clock_secs)}</strong>
-              </div>
-              <div class="metric-card" title="本次运行用量，包含可取得的检索开销；继续执行时重新计量">
-                <span class="metric-label"><Cpu size={11} /> 本次运行</span>
-                <strong class="metric-value tabular">
-                  {session.progress.tokens_used ? formatTokens(session.progress.tokens_used) + " tokens" : missingUsage}
-                </strong>
-              </div>
-              <div class="metric-card" title="累计已记录业务模型用量，不等于供应商账单">
-                <span class="metric-label">{showTreeUsage ? "子树累计" : "本任务累计"}</span>
-                <strong class="metric-value tabular">
-                  {displayedUsage.metered_events
-                    ? formatTokens(displayedUsage.input_tokens + displayedUsage.output_tokens) + " 累计 tokens"
-                    : missingUsage}
-                </strong>
-              </div>
+              {#if showUsageDetail}
+                <div class="kpi-detail">
+                  <div class="kpi-detail-row" title="本次运行用量，包含可取得的检索开销；继续执行时重新计量">
+                    <span class="muted">本次运行</span>
+                    <span class="kpi-detail-val tabular">
+                      {session.progress.tokens_used ? `${formatTokens(session.progress.tokens_used)} tok` : missingUsage}
+                    </span>
+                  </div>
+                  {#if ownedTasks.length}
+                    <div class="kpi-detail-row">
+                      <span class="muted">{showTreeUsage ? "子树累计" : "本任务累计"}</span>
+                      <button type="button" class="sm ghost kpi-scope-btn" aria-pressed={showTreeUsage}
+                        onclick={() => (showTreeUsage = !showTreeUsage)}>
+                        {showTreeUsage ? "仅本任务" : "包含下级任务"}
+                      </button>
+                    </div>
+                  {/if}
+                  {#if displayedUsage.metered_events}
+                    <div class="ws-metrics" aria-label="累计模型用量" title="累计已记录业务模型用量，不等于供应商账单">
+                      <span class="metric-chip tabular">↓ 输入 {formatTokens(displayedUsage.input_tokens)}</span>
+                      <span class="metric-chip tabular">↑ 输出 {formatTokens(displayedUsage.output_tokens)}</span>
+                      <span class="metric-chip tabular">缓存 {formatTokens(displayedUsage.cached_input_tokens)}</span>
+                      {#if displayedUsage.input_tokens_without_cache_breakdown > 0}
+                        <span class="metric-chip tabular" title="这些输入没有提供缓存命中量，不能视为未缓存">
+                          缓存未知 {formatTokens(displayedUsage.input_tokens_without_cache_breakdown)}
+                        </span>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
             </div>
 
             {#if session.progress.pct_used > 0}
               <div class="budget-row" title={`预算已使用 ${Math.round(session.progress.pct_used)}%`}>
-                <span class="muted">预算已用</span>
                 <span class="budget-bar">
                   <span
                     class="budget-fill"
@@ -540,26 +597,6 @@
                   ></span>
                 </span>
                 <span class="tabular muted">{Math.round(session.progress.pct_used)}%</span>
-              </div>
-            {/if}
-
-            {#if ownedTasks.length}
-              <button type="button" class="sm ghost" aria-pressed={showTreeUsage}
-                onclick={() => showTreeUsage = !showTreeUsage}>{showTreeUsage ? "仅本任务" : "包含下级任务"}</button>
-            {/if}
-            {#if displayedUsage.metered_events}
-              <div class="ws-metrics" aria-label="累计模型用量">
-                <span class="metric-chip tabular">输入 {formatTokens(displayedUsage.input_tokens)}</span>
-                <span class="metric-chip tabular">输出 {formatTokens(displayedUsage.output_tokens)}</span>
-                <span class="metric-chip tabular">缓存 {formatTokens(displayedUsage.cached_input_tokens)}</span>
-                {#if displayedUsage.input_tokens_without_cache_breakdown > 0}
-                  <span
-                    class="metric-chip tabular"
-                    title="这些输入没有提供缓存命中量，不能视为未缓存"
-                  >
-                    缓存未知 {formatTokens(displayedUsage.input_tokens_without_cache_breakdown)}
-                  </span>
-                {/if}
               </div>
             {/if}
 
@@ -618,6 +655,34 @@
     padding: 2px 8px;
     font-size: 11px;
     flex-shrink: 0;
+  }
+
+  .ws-status-dot {
+    width: 8px;
+    height: 8px;
+    margin: 0 2px;
+  }
+
+  .ws-tool-btn {
+    position: relative;
+  }
+
+  .ws-tool-badge {
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    min-width: 14px;
+    height: 14px;
+    padding: 0 3px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    font-size: 9.5px;
+    font-weight: 650;
+    line-height: 1;
+    display: inline-grid;
+    place-items: center;
   }
 
   .ws-goal {
@@ -773,39 +838,89 @@
     color: var(--text-primary);
   }
 
-  /* Metrics Grid in Activity Tab */
-  .metrics-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 7px;
+  /* Compact KPI Strip in Activity Tab */
+  .kpi-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
 
-  .metric-card {
-    padding: 8px 10px;
+  .kpi-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    padding: 6px 8px;
     border-radius: var(--radius-sm);
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    min-width: 0;
   }
 
-  .metric-label {
+  .kpi-item {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-size: 11px;
+    min-width: 0;
     color: var(--text-muted);
+    font-size: 11.5px;
+    white-space: nowrap;
   }
 
-  .metric-value {
-    font-size: 12.5px;
+  .kpi-value {
     font-weight: 600;
     color: var(--text-primary);
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
+  }
+
+  .kpi-sep {
+    width: 1px;
+    height: 12px;
+    background: var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .kpi-token {
+    border: 0;
+    background: transparent;
+    padding: 2px 5px;
+    border-radius: var(--radius-xs);
+    cursor: pointer;
+    color: var(--text-muted);
+  }
+
+  .kpi-token:hover,
+  .kpi-token.active {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+
+  .kpi-detail {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+  }
+
+  .kpi-detail-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .kpi-detail-val {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .kpi-scope-btn {
+    padding: 2px 6px;
+    font-size: 11px;
   }
 
   .budget-row {

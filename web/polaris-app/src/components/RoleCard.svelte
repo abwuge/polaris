@@ -53,6 +53,12 @@
     node.status === "running" ||
       (node.status === "waiting" && signal?.status === "running"),
   );
+  const statusText = $derived(agentStatusLabel(node.status));
+  const showStatusText = $derived(
+    node.status === "failed" ||
+      node.status === "waiting" ||
+      node.status === "cancelled",
+  );
 </script>
 
 <button
@@ -61,6 +67,7 @@
   class:selected
   class:running={isRunning}
   data-role={node.role}
+  title={`${displayName} · ${statusText}`}
   {onclick}
 >
   <span class="member-avatar" data-role={node.role}>
@@ -85,15 +92,15 @@
   <div class="member-main">
     <div class="member-top">
       <strong class="member-name">{displayName}</strong>
-      <span
-        class="member-status"
-        class:running={isRunning}
-        class:succeeded={node.status === "succeeded"}
-        class:failed={node.status === "failed"}
-        class:waiting={node.status === "waiting"}
-      >
-        {agentStatusLabel(node.status)}
-      </span>
+      {#if showStatusText}
+        <span
+          class="member-status"
+          class:failed={node.status === "failed"}
+          class:waiting={node.status === "waiting"}
+        >
+          {statusText}
+        </span>
+      {/if}
     </div>
 
     {#if generationStatus || signal?.summary || node.result}
@@ -221,14 +228,6 @@
     font-size: 10.5px;
     color: var(--text-muted);
     flex-shrink: 0;
-  }
-
-  .member-status.running {
-    color: var(--status-running);
-  }
-
-  .member-status.succeeded {
-    color: var(--status-success);
   }
 
   .member-status.failed {

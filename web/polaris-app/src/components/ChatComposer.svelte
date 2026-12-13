@@ -73,22 +73,6 @@
   const taskRoles = $derived(session.agents.map((n) => n.id));
   const roleName = (id: AgentId) => memberLabel(session.agents, id);
 
-  const targets = $derived(
-    mode === "dm" && role
-      ? [role]
-      : mode === "assistant"
-        ? role
-          ? [role]
-          : []
-        : broadcast
-          ? taskRoles
-          : recipients.length
-            ? recipients
-            : session.agents
-                .filter((n) => n.role === "assistant" && n.parent_id === null)
-                .map((n) => n.id),
-  );
-
   const mentionOptions = $derived.by((): MentionOption[] => {
     if (mode !== "group" || taskRoles.length === 0) return [];
     const latestSummary = (id: AgentId) => {
@@ -409,41 +393,30 @@
           {#if mode === "group" && taskRoles.length > 0}
             <button
               type="button"
-              class="sm ghost at-btn"
+              class="icon-btn at-btn"
               class:active={mentionOpen}
               aria-label="提及成员"
+              title="提及成员 (@)"
               aria-expanded={mentionOpen}
               onclick={toggleMentionButton}
             >
-              <AtSign size={13} />
-              <span>提及</span>
+              <AtSign size={14} />
             </button>
           {/if}
-          <span class="target-hint">
-            {#if mode === "dm" && role}
-              私聊 · <strong>{roleName(role)}</strong>
-            {:else if mode === "group"}
-              →
-              <strong>
-                {broadcast
-                  ? "全体成员"
-                  : targets.length
-                    ? targets.map(roleName).join("、")
-                    : "助理"}
-              </strong>
-            {:else}
-              → <strong>{role ? roleName(role) : "助理"}</strong>
-            {/if}
-          </span>
+          {#if mode === "group" && !broadcast && recipients.length === 0}
+            <span class="target-hint">→ 助理</span>
+          {/if}
         </div>
 
-        <div class="row-gap">
-          <span class="kbd-hint">Enter 发送 · Shift+Enter 换行</span>
-          <button class="primary sm" disabled={!canSend} type="submit">
-            <Send size={13} />
-            <span>{busy ? "发送中…" : "发送"}</span>
-          </button>
-        </div>
+        <button
+          class="primary send-btn"
+          disabled={!canSend}
+          type="submit"
+          aria-label={busy ? "发送中…" : "发送"}
+          title="发送 (Enter · Shift+Enter 换行)"
+        >
+          <Send size={14} />
+        </button>
       </div>
     </div>
   </div>
@@ -746,7 +719,9 @@
   }
 
   .at-btn {
-    padding: 3px 7px;
+    width: 28px;
+    height: 28px;
+    padding: 0;
   }
 
   .at-btn.active {
@@ -762,22 +737,17 @@
     white-space: nowrap;
   }
 
-  .target-hint strong {
-    color: var(--text-secondary);
-    font-weight: 600;
-  }
-
-  .kbd-hint {
-    font-size: 11px;
-    color: var(--text-muted);
+  .send-btn {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border-radius: var(--radius-sm);
+    flex-shrink: 0;
   }
 
   @media (max-width: 720px) {
     .chat-composer {
       padding: 10px 12px 12px;
-    }
-    .kbd-hint {
-      display: none;
     }
   }
 </style>

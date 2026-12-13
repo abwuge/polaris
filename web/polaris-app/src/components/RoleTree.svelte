@@ -83,9 +83,6 @@
 <div class="role-tree" aria-label="角色组织树">
   {#if nodes.length > 1 || activeChannel === "all"}
     <div class="tree-section">
-      <div class="tree-section-head">
-        <span class="tree-section-title">频道</span>
-      </div>
       <button
         type="button"
         class="channel-row"
@@ -131,7 +128,7 @@
       <div class="tree-section-head">
         <span class="tree-section-title quality">
           <ShieldCheck size={12} />
-          <span>独立旁路质检</span>
+          <span>质检</span>
         </span>
         <span class="muted tabular">{quality.length}</span>
       </div>

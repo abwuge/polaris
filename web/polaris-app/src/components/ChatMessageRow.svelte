@@ -11,10 +11,12 @@
     RotateCcw,
     ArrowRight,
     CheckCircle2,
+    User,
   } from "@lucide/svelte";
   import type {
     AgentId,
     AgentNode,
+    ChatDelivery,
     ChatMessage,
     ChatQuote,
     ChatQuoteSource,
@@ -95,7 +97,23 @@
   const deliveries = $derived(message.deliveries);
   const failedDeliveries = $derived(deliveries.filter((d) => d.status === "failed"));
   const deliveredCount = $derived(deliveries.filter((d) => d.status === "delivered").length);
-  const useCompactSummary = $derived(deliveries.length > 2 && failedDeliveries.length === 0);
+  const allDelivered = $derived(deliveries.length > 0 && deliveredCount === deliveries.length);
+  const hideDeliveries = $derived(
+    deliveries.length === 0 || (mode !== "group" && allDelivered),
+  );
+  const useCompactSummary = $derived(
+    mode === "group" && deliveries.length > 1 && failedDeliveries.length === 0,
+  );
+  const showDeliveryRole = $derived(mode === "group" || deliveries.length > 1);
+
+  function deliveryDetail(d: ChatDelivery): string {
+    const who = roleName(d.role);
+    if (d.status === "pending") return `${who} · 等待接收`;
+    if (d.status === "processing") return `${who} · 已读，处理中`;
+    if (d.status === "interrupted") return `${who} · 已中断，继续时恢复`;
+    if (d.status === "delivered") return `${who} · 已回复`;
+    return `${who} · ${d.error || "回复失败"}`;
+  }
   const menuTargetAgent = $derived.by((): AgentId | undefined => {
     if (message.kind === "handoff" && message.recipients.length === 1) {
       return message.recipients[0];
@@ -142,6 +160,7 @@
       <button
         type="button"
         class="delegation-bar"
+        title={`${roleName(delegationTarget.id)} · ${agentStatusLabel(delegationTarget.status)}`}
         onclick={() => onselectAgent?.(delegationTarget.id)}
       >
         <span class="delegation-left">
@@ -155,8 +174,7 @@
           <strong class="delegation-title">委派给 {roleName(delegationTarget.id)}</strong>
           <span class="delegation-preview" data-quote-content>{message.content}</span>
         </span>
-        <span class="delegation-right">
-          <span>{agentStatusLabel(delegationTarget.status)}</span>
+        <span class="delegation-right" aria-hidden="true">
           <ArrowRight size={12} />
         </span>
       </button>
@@ -179,9 +197,9 @@
           {formatShortTime(message.timestamp)}
         </time>
       {:else}
-        <span class="msg-avatar" data-role={senderRole}>
+        <span class="msg-avatar" data-role={senderRole} aria-label={isUser ? "你" : undefined}>
           {#if isUser}
-            你
+            <User size={14} />
           {:else if senderRole === "assistant"}
             <Compass size={15} />
           {:else if senderRole === "tech_director"}
@@ -200,20 +218,24 @@
     <div class="msg-main">
       {#if !grouped}
         <div class="msg-header">
-          <strong class="msg-sender">
-            {#if message.sender.type === "conversation"}
-              <span title={message.sender.role.task_id}>{name}</span>
-            {:else}
-              {name}
-            {/if}
-          </strong>
+          {#if !isUser}
+            <strong class="msg-sender">
+              {#if message.sender.type === "conversation"}
+                <span title={message.sender.role.task_id}>{name}</span>
+              {:else}
+                {name}
+              {/if}
+            </strong>
+          {/if}
           {#if message.private}
             <span class="meta-tag">私聊</span>
           {/if}
           {#if message.kind === "handoff"}
             <span class="meta-tag handoff">工作指令</span>
           {:else if message.kind === "delivery"}
-            <span class="meta-tag delivery"><CheckCircle2 size={10} /> 已交付</span>
+            <span class="delivery-mark" role="img" aria-label="已交付" title="已交付">
+              <CheckCircle2 size={13} />
+            </span>
           {/if}
           <time class="msg-time tabular" datetime={message.timestamp}>
             {formatShortTime(message.timestamp)}
@@ -302,17 +324,22 @@
         </div>
       {/if}
 
-      {#if deliveries.length > 0}
+      {#if !hideDeliveries}
         <div class="msg-deliveries">
           {#if useCompactSummary}
             <details class="delivery-summary">
-              <summary class="delivery-chip" class:delivered={deliveredCount === deliveries.length}>
-                {#if deliveredCount === deliveries.length}
+              <summary
+                class="delivery-chip"
+                class:delivered={allDelivered}
+                title={`${deliveredCount}/${deliveries.length} 已回复`}
+                aria-label={`${deliveredCount}/${deliveries.length} 已回复`}
+              >
+                {#if allDelivered}
                   <Check size={11} />
                 {:else}
                   <Clock size={11} />
                 {/if}
-                <span>{deliveredCount}/{deliveries.length} 已回复</span>
+                <span class="tabular">{deliveredCount}/{deliveries.length}</span>
               </summary>
               <div class="delivery-detail-list">
                 {#each deliveries as d}
@@ -323,16 +350,7 @@
                       d.status === "processing" ||
                       d.status === "interrupted"}
                   >
-                    {roleName(d.role)}
-                    {#if d.status === "pending"}
-                      · 等待接收
-                    {:else if d.status === "processing"}
-                      · 已读，处理中
-                    {:else if d.status === "interrupted"}
-                      · 已中断，继续时恢复
-                    {:else}
-                      · 已回复
-                    {/if}
+                    {deliveryDetail(d)}
                   </span>
                 {/each}
               </div>
@@ -340,6 +358,7 @@
           {:else}
             {#each deliveries as d}
               {@const key = `${message.id}:${d.role}`}
+              {@const detail = deliveryDetail(d)}
               <span
                 class="delivery-chip"
                 class:delivered={d.status === "delivered"}
@@ -347,41 +366,37 @@
                   d.status === "processing" ||
                   d.status === "interrupted"}
                 class:failed={d.status === "failed"}
+                title={detail}
+                aria-label={d.status !== "failed" ? detail : undefined}
               >
                 {#if d.status === "delivered"}
                   <Check size={11} />
-                {:else if d.status === "pending" || d.status === "processing" || d.status === "interrupted"}
+                  <span>{roleName(d.role)}</span>
+                {:else if d.status === "pending" || d.status === "processing"}
                   <Clock size={11} />
+                  {#if showDeliveryRole}
+                    <span>{roleName(d.role)}</span>
+                  {/if}
+                {:else if d.status === "interrupted"}
+                  <Clock size={11} />
+                  <span>{showDeliveryRole ? `${roleName(d.role)} · 已中断` : "已中断"}</span>
                 {:else}
                   <AlertCircle size={11} />
+                  <span>{roleName(d.role)} · {d.error || "回复失败"}</span>
                 {/if}
-                <span>
-                  {roleName(d.role)}
-                  {#if d.status === "pending"}
-                    · 等待接收
-                  {:else if d.status === "processing"}
-                    · 已读，处理中
-                  {:else if d.status === "interrupted"}
-                    · 已中断，继续时恢复
-                  {:else if d.status === "delivered"}
-                    · 已回复
-                  {:else}
-                    · {d.error || "回复失败"}
-                  {/if}
-                </span>
                 {#if isUser && d.status === "failed" && (!role || mode === "group" || role === d.role)}
                   {#if resendAttempts[key]?.sent}
                     <span class="resend-status" role="status">已重发</span>
                   {:else}
                     <button
                       type="button"
-                      class="sm ghost resend-message"
+                      class="icon-btn resend-message"
                       aria-label={`重发给${roleName(d.role)}`}
+                      title={resending === key ? "重发中…" : `重发给${roleName(d.role)}`}
                       disabled={!session.connected || session.updating || busy || !!resending}
                       onclick={() => onresend(message, d.role)}
                     >
-                      <RotateCcw size={11} />
-                      {resending === key ? "重发中…" : "重发"}
+                      <RotateCcw size={12} />
                     </button>
                   {/if}
                 {/if}
@@ -508,7 +523,7 @@
 
   .msg-header {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 7px;
     flex-wrap: wrap;
     line-height: 1.3;
@@ -544,10 +559,10 @@
     border-color: color-mix(in srgb, var(--role-director) 26%, transparent);
   }
 
-  .meta-tag.delivery {
-    background: var(--status-success-soft);
+  .delivery-mark {
+    display: inline-flex;
+    align-items: center;
     color: var(--status-success);
-    border-color: color-mix(in srgb, var(--status-success) 26%, transparent);
   }
 
   .msg-body {
@@ -559,7 +574,7 @@
     padding: 11px 14px;
     border-radius: var(--radius-md);
     background: var(--bg-surface);
-    border: 1px solid var(--border);
+    border: 1px solid color-mix(in srgb, var(--status-success) 28%, var(--border));
   }
 
   .msg-content {
@@ -783,7 +798,13 @@
     padding-top: 4px;
   }
 
-  .resend-message,
+  .resend-message {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    color: inherit;
+  }
+
   .resend-status {
     white-space: nowrap;
     padding: 2px 6px;

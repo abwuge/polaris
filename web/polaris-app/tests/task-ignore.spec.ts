@@ -12,25 +12,38 @@ for (const status of ['failed', 'halted'] as const) {
       if (event.type === 'task_snapshot') return { ...event, status, can_resume: true };
     } });
     const row = page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask });
-    const ignore = page.getByRole('button', { name: '忽略任务' });
+    const ignore = page.locator('.task-failure').getByRole('button', { name: '忽略任务' });
+    const statusDot = page.locator('.ws-header .ws-status-dot');
     await row.click();
-    await expect(ignore).toBeVisible();
+    await expect(page.locator('.ws-status-pill')).toHaveAttribute('data-status', status);
+    await expect(page.locator('.ws-header').getByRole('button', { name: '忽略任务' })).toHaveCount(0);
     if (status === 'failed') {
+      await expect(ignore).toBeVisible();
       await ignore.click();
     } else {
       await row.click({ button: 'right' });
       await page.getByRole('menuitem', { name: '忽略任务' }).click();
     }
     await expect(row.locator('.status-dot.succeeded')).toBeVisible();
-    await expect(page.locator('.ws-status-pill')).toHaveText('已完成');
+    await expect(page.locator('.ws-status-pill')).toHaveCount(0);
+    await expect(statusDot).toHaveAttribute('data-status', 'succeeded');
+    await expect(statusDot).toHaveAttribute('aria-label', '已完成');
     await expect(page.getByRole('button', { name: /重试失败任务|继续任务|忽略任务/ })).toHaveCount(0);
     await page.reload();
     await row.click();
-    await expect(page.locator('.ws-status-pill')).toHaveText('已完成');
+    await expect(statusDot).toHaveAttribute('data-status', 'succeeded');
+    await expect(statusDot).toHaveAttribute('aria-label', '已完成');
     updated_at = '2026-12-12T13:00:00Z';
     await page.reload();
     await row.click();
-    await expect(ignore).toBeVisible();
+    await expect(page.locator('.ws-status-pill')).toHaveAttribute('data-status', status);
+    if (status === 'failed') {
+      await expect(ignore).toBeVisible();
+    } else {
+      await row.click({ button: 'right' });
+      await expect(page.getByRole('menuitem', { name: '忽略任务' })).toBeVisible();
+      await page.keyboard.press('Escape');
+    }
     await expect(row.locator(`.status-dot.${status}`)).toBeVisible();
   });
 }

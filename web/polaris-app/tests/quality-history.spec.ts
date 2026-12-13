@@ -69,8 +69,11 @@ async function openGate(page: Page, events: Event[], status: AgentNode['status']
 
 test('completed activity is only a historical summary, not a verdict', async ({ page }) => {
   const { report } = await openGate(page, [activity(1, '旧版检查结束'), activity(2, '摘要声称通过')]);
-  await expect(page.locator('.dm-strip')).toContainText('执行状态：已完成');
-  await expect(report).toContainText('历史仅有摘要，记录不完整');
+  const dmDot = page.locator('.dm-strip .status-dot');
+  await expect(dmDot).toHaveAttribute('data-status', 'succeeded');
+  await expect(dmDot).toHaveAttribute('aria-label', '已完成');
+  await expect(page.locator('.dm-strip')).not.toContainText('执行状态：');
+  await expect(report).toContainText('尚无明确判定');
   await expect(report.getByText('旧版检查结束')).toBeVisible();
   await expect(report.getByText('摘要声称通过')).toBeVisible();
   await expect(report.locator('strong')).toHaveCount(0);
@@ -85,7 +88,9 @@ test('missing records stay unknown even when a different reviewer passed', async
 test('opens latest review above long chat, retains old rounds and private follow-ups across channels', async ({ page }) => {
   const { report, sent } = await openGate(page, [activity(1, '早期过程摘要'), review(2, false), review(3, true, 'root')]);
   const latest = report.locator('details').first();
-  await expect(latest.locator('summary')).toContainText(/第 2 轮.*通过.*任务助理.*root/);
+  await expect(latest.locator('summary')).toContainText(/第 2 轮.*通过.*任务助理/);
+  await expect(latest.locator('summary')).not.toContainText('（root）');
+  await expect(latest.locator('summary .review-subject')).toHaveAttribute('title', 'root');
   await expect(latest.locator('time')).toHaveAttribute('datetime', '2026-05-11T08:00:03Z');
   await expect(latest.getByText('已补齐校验')).toBeInViewport();
   for (const text of ['拒绝空值', 'npm test (exit 0)', '表单回执']) await expect(latest.getByText(text)).toBeVisible();

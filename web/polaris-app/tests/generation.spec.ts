@@ -187,15 +187,17 @@ test('tools can precede turn usage without showing zero consumption', async ({ p
   const progress = { ...snapshot.progress, steps: 43 };
   send({ type: 'task_progress', task_id: task, progress });
   await page.getByRole('button', { name: '运行详情' }).click();
-  const metrics = page.locator('.metric-value');
-  await expect(metrics).toContainText(['43 步', '待统计', '待统计']);
+  const metrics = page.locator('.kpi-value');
+  await expect(metrics).toContainText(['43 步', '0s', '待统计']);
   await expect(page.getByLabel('累计模型用量')).toHaveCount(0);
   send({ type: 'task_status_changed', task_id: task, status: 'aborted' });
-  await expect(metrics).toContainText(['未记录', '未记录']);
+  await expect(metrics).toContainText(['43 步', '0s', '未记录']);
   const recorded = { ...usage, metered_events: 1, input_tokens: 84, output_tokens: 16 };
   send({ type: 'task_progress', task_id: task, progress: {
     ...progress, tokens_used: 100, recorded_usage: recorded, subtree_usage: recorded,
   } });
-  await expect(metrics).toContainText(['100 tokens', '100 累计 tokens']);
+  await expect(metrics).toContainText(['43 步', '0s', '100 tok']);
+  await page.locator('.kpi-token').click();
+  await expect(page.locator('.kpi-detail')).toContainText('100 tok');
   await expect(page.getByLabel('累计模型用量')).toContainText('输入 84');
 });

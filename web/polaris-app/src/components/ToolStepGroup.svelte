@@ -240,7 +240,6 @@
     </span>
     <div class="live-row-content">
       <span class="shimmer-text">{summary}</span>
-      <span class="live-tag">执行中</span>
     </div>
   </div>
 {/snippet}
@@ -272,11 +271,7 @@
           {/if}
 
           <span class="summary-count tabular" class:shimmer-text={isRunning}>
-            {#if isRunning}
-              进行中 · {views.length} 步
-            {:else}
-              已完成 {views.length} 步
-            {/if}
+            {views.length} 步
           </span>
 
           {#if phaseMode}
@@ -400,10 +395,10 @@
                         type="button"
                         class="chapter-toggle-btn"
                         aria-expanded={expanded}
-                        title={expanded ? "收起章节" : "展开完整子轨道"}
+                        aria-label={expanded ? "收起章节" : "展开章节"}
+                        title={expanded ? "收起章节" : "展开章节"}
                         onclick={() => toggleChapter(chapter, idx)}
                       >
-                        <span class="toggle-word">{expanded ? "收起" : "展开"}</span>
                         <span class="rail-chevron" class:is-open={expanded}>
                           <ChevronDown size={13} />
                         </span>
@@ -1033,12 +1028,6 @@
     min-width: 0;
   }
 
-  .live-tag {
-    font-size: 11px;
-    color: var(--status-running);
-    flex-shrink: 0;
-  }
-
   .step-diff-badge {
     display: inline-flex;
     align-items: center;
@@ -1172,7 +1161,6 @@
     }
 
     .summary-breadcrumbs,
-    .toggle-word,
     .chapter-subtitle {
       display: none;
     }

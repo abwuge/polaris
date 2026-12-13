@@ -149,6 +149,7 @@ test('living phase-rail groups model phases, supports chip quick-peek, and separ
   await expect(page.locator('.chapter-title', { hasText: '改写单行滚动样式' })).toBeVisible();
   await expect(page.locator('.chapter-title', { hasText: '验证构建' })).toBeVisible();
   await expect(page.locator('.live-step')).toContainText('打包本地桌面应用');
+  await expect(page.locator('.live-step')).not.toContainText('执行中');
 
   // Verify self-healed badge on the active verification chapter
   await expect(page.locator('.chapter-item').nth(2)).toContainText('重试后通过');
@@ -243,7 +244,8 @@ test('unnamed short tasks degrade to flat intent rail without phase chapters', a
   });
 
   await page.locator('.task-item').first().click();
-  await expect(page.locator('.rail-summary-bar')).toContainText('已完成 2 步');
+  await expect(page.locator('.rail-summary-bar')).toContainText('2 步');
+  await expect(page.locator('.rail-summary-bar')).not.toContainText('已完成');
   await expect(page.locator('.chapter-item')).toHaveCount(0);
   await page.locator('.rail-summary-bar').click();
   await expect(page.locator('.rail-step-intent', { hasText: '核对步骤折叠逻辑' })).toBeVisible();

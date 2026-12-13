@@ -57,9 +57,15 @@
 
 <figure class="artifact" bind:this={figure}>
   {#if visual && url}
-    <button type="button" class="image" aria-label={`查看原图 ${artifact.name}`} onclick={() => dialog?.showModal()}>
+    <button
+      type="button"
+      class="image hover-host"
+      aria-label={`查看原图 ${artifact.name}`}
+      title="查看原图"
+      onclick={() => dialog?.showModal()}
+    >
       <img src={url} alt={artifact.name} />
-      <span class="expand"><Maximize2 size={14} /> 查看原图</span>
+      <span class="expand hover-actions" aria-hidden="true"><Maximize2 size={14} /></span>
     </button>
   {/if}
 
@@ -90,7 +96,9 @@
   .artifact { margin: 10px 0 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
   .image { display: block; position: relative; padding: 0; border: 0; background: transparent; width: 100%; cursor: zoom-in; text-align: left; }
   .image img { display: block; width: auto; height: auto; max-width: 100%; max-height: 72vh; margin: auto; }
-  .expand { position: absolute; right: 8px; bottom: 8px; padding: 4px 7px; display: flex; align-items: center; gap: 4px; background: var(--bg-surface-2); border-radius: 5px; font-size: 12px; }
+  .expand { position: absolute; right: 8px; bottom: 8px; width: 28px; height: 28px; padding: 0; display: grid; place-items: center; background: var(--bg-glass); color: var(--text-primary); border: 1px solid var(--border); border-radius: 6px; backdrop-filter: blur(8px); }
+  .image:focus-visible .expand { opacity: 1; }
+  @media (hover: none) { .expand { opacity: 1; } }
   figcaption { display: flex; align-items: center; gap: 7px; padding: 7px 9px; min-width: 0; }
   .file-name { overflow-wrap: anywhere; flex: 1; }
   small { white-space: nowrap; opacity: .7; }

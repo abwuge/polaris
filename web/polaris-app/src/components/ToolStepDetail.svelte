@@ -70,17 +70,18 @@
         <button
           type="button"
           class="copy-btn"
+          class:copied
+          aria-label={copied ? "已复制命令" : "复制命令"}
+          title={copied ? "已复制" : "复制命令"}
           onclick={(event) => {
             event.stopPropagation();
             if (step.tool?.command) void copyText(step.tool.command);
           }}
         >
           {#if copied}
-            <Check size={12} />
-            <span>已复制</span>
+            <Check size={13} />
           {:else}
-            <Copy size={12} />
-            <span>复制命令</span>
+            <Copy size={13} />
           {/if}
         </button>
       </div>
@@ -127,17 +128,18 @@
               <button
                 type="button"
                 class="copy-btn"
+                class:copied
+                aria-label={copied ? "已复制变更" : "复制变更"}
+                title={copied ? "已复制" : "复制变更"}
                 onclick={(event) => {
                   event.stopPropagation();
                   if (step.tool?.diff) void copyText(step.tool.diff);
                 }}
               >
                 {#if copied}
-                  <Check size={12} />
-                  <span>已复制</span>
+                  <Check size={13} />
                 {:else}
-                  <Copy size={12} />
-                  <span>复制变更</span>
+                  <Copy size={13} />
                 {/if}
               </button>
             {/if}
@@ -290,15 +292,15 @@
   }
 
   .copy-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
+    display: inline-grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
     border: none;
     border-radius: 6px;
-    padding: 3px 7px;
+    padding: 0;
     background: transparent;
     color: var(--text-muted);
-    font-size: 11px;
     cursor: pointer;
     flex-shrink: 0;
     transition: background 0.14s ease, color 0.14s ease;
@@ -307,6 +309,11 @@
   .copy-btn:hover {
     background: var(--bg-surface-2);
     color: var(--text-primary);
+  }
+
+  .copy-btn.copied,
+  .copy-btn.copied:hover {
+    color: var(--status-success);
   }
 
   .diff-counts {

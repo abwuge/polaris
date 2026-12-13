@@ -3,12 +3,14 @@
   import {
     ArrowDown,
     AlertCircle,
+    CheckCircle2,
     Info,
     Copy,
     Reply,
     RotateCcw,
     Compass,
-    Lock,
+    Square,
+    User,
     MessageSquare,
   } from "@lucide/svelte";
   import type {
@@ -44,6 +46,10 @@
     retrying,
     retryError,
     onretry,
+    onIgnore,
+    canStopMember = false,
+    stoppingMember = false,
+    onStopMember,
     onselectAgent,
   }: {
     session: Session;
@@ -59,6 +65,10 @@
     retrying: boolean;
     retryError: string;
     onretry: () => Promise<void>;
+    onIgnore?: () => void;
+    canStopMember?: boolean;
+    stoppingMember?: boolean;
+    onStopMember?: () => Promise<void> | void;
     onselectAgent?: (id: AgentId) => void;
   } = $props();
 
@@ -415,32 +425,70 @@
 
 <section class="chat-studio" aria-label={title}>
   {#if mode === "dm" && agentNode}
+    {@const isNotableAgentStatus =
+      agentNode.status === "failed" ||
+      agentNode.status === "waiting" ||
+      agentNode.status === "cancelled"}
     <div class="dm-strip">
       <div class="dm-strip-left">
-        <Lock size={12} />
-        <strong>{memberLabel(session.agents, agentNode.id)}</strong>
-        <span class="pill sm-pill">{roleTypeLabel(agentNode.role)}</span>
-        <span
-          class="pill sm-pill"
-          class:running={agentNode.status === "running"}
-          class:succeeded={agentNode.status === "succeeded"}
-          class:failed={agentNode.status === "failed"}
-          class:waiting={agentNode.status === "waiting"}
-        >
-          {qualityDM ? "执行状态：" : ""}{agentStatusLabel(agentNode.status)}
+        <span class="dm-role-icon" data-role={agentNode.role} title={roleTypeLabel(agentNode.role)}>
+          <User size={13} />
         </span>
+        <strong>{memberLabel(session.agents, agentNode.id)}</strong>
+        {#if isNotableAgentStatus}
+          <span
+            class="pill sm-pill"
+            class:failed={agentNode.status === "failed"}
+            class:waiting={agentNode.status === "waiting"}
+            data-status={agentNode.status}
+          >
+            <span
+              class="status-dot"
+              class:failed={agentNode.status === "failed"}
+              class:waiting={agentNode.status === "waiting"}
+            ></span>
+            {agentStatusLabel(agentNode.status)}
+          </span>
+        {:else}
+          <span
+            class="status-dot"
+            class:running={agentNode.status === "running"}
+            class:succeeded={agentNode.status === "succeeded"}
+            role="img"
+            title={agentStatusLabel(agentNode.status)}
+            aria-label={agentStatusLabel(agentNode.status)}
+            data-status={agentNode.status}
+          ></span>
+        {/if}
       </div>
-      {#if hasBrief}
-        <button
-          type="button"
-          class="sm ghost"
-          class:brief-active={showBrief}
-          onclick={() => (showBrief = !showBrief)}
-        >
-          <Info size={13} />
-          <span>职责与结果</span>
-        </button>
-      {/if}
+      <div class="dm-strip-actions">
+        {#if hasBrief}
+          <button
+            type="button"
+            class="icon-btn dm-icon-btn"
+            class:brief-active={showBrief}
+            aria-label="职责与结果"
+            title="职责与结果"
+            aria-pressed={showBrief}
+            onclick={() => (showBrief = !showBrief)}
+          >
+            <Info size={14} />
+          </button>
+        {/if}
+        {#if canStopMember && onStopMember}
+          <button
+            type="button"
+            class="danger sm dm-stop-btn"
+            aria-label={stoppingMember ? "正在停止…" : "停止子角色"}
+            title={stoppingMember ? "正在停止…" : "停止子角色"}
+            disabled={!session.connected || stoppingMember}
+            onclick={() => void onStopMember()}
+          >
+            <Square size={11} />
+            <span>{stoppingMember ? "停止中…" : "停止"}</span>
+          </button>
+        {/if}
+      </div>
     </div>
   {/if}
 
@@ -512,13 +560,9 @@
           }}
         >
           <div class="msg-gutter">
-            <span class="msg-avatar" data-role="user">你</span>
+            <span class="msg-avatar" data-role="user" aria-label="你"><User size={14} /></span>
           </div>
           <div class="msg-main">
-            <div class="msg-header">
-              <strong class="msg-sender">你</strong>
-              <span class="meta-tag">任务目标</span>
-            </div>
             <div class="msg-content">
               {#if initialMessage}
                 <p class="msg-text" data-quote-content>{initialMessage}</p>
@@ -596,7 +640,9 @@
           <div class="msg-main">
             <div class="msg-header">
               <strong class="msg-sender">助理</strong>
-              <span class="meta-tag delivery">已交付</span>
+              <span class="delivery-mark" role="img" aria-label="已交付" title="已交付">
+                <CheckCircle2 size={13} />
+              </span>
             </div>
             <div class="msg-content delivery-box" data-quote-content>
               <Markdown text={result} />
@@ -636,6 +682,17 @@
               >
                 {session.connected ? "模型设置" : "连接设置"}
               </button>
+              {#if onIgnore}
+                <button
+                  type="button"
+                  class="sm ghost"
+                  disabled={retrying}
+                  title="仅在本机按已完成显示，不改变实际执行结果"
+                  onclick={onIgnore}
+                >
+                  忽略任务
+                </button>
+              {/if}
             </div>
             {#if retryError}
               <p role="alert">无法恢复任务：{retryError}</p>
@@ -647,12 +704,9 @@
       {#if failed}
         <article class="msg static-msg from-user failed-row">
           <div class="msg-gutter">
-            <span class="msg-avatar" data-role="user">你</span>
+            <span class="msg-avatar" data-role="user" aria-label="你"><User size={14} /></span>
           </div>
           <div class="msg-main">
-            <div class="msg-header">
-              <strong class="msg-sender">你</strong>
-            </div>
             <div class="msg-content failed-box">
               {#if failed.quote}
                 <blockquote class="inline-quote">{failed.quote.text}</blockquote>
@@ -782,7 +836,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 7px 20px;
+    padding: 6px 20px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-surface-2);
     font-size: 12px;
@@ -795,17 +849,59 @@
     gap: 7px;
     color: var(--text-secondary);
     min-width: 0;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    overflow: hidden;
   }
 
   .dm-strip-left strong {
     color: var(--text-primary);
     font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .dm-role-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    color: var(--role-assistant);
+  }
+
+  .dm-role-icon[data-role="tech_director"] {
+    color: var(--role-director);
+  }
+
+  .dm-role-icon[data-role="quality_gate"] {
+    color: var(--role-qa);
+  }
+
+  .dm-role-icon[data-role="executor"] {
+    color: var(--role-executor);
+  }
+
+  .dm-strip-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .dm-icon-btn {
+    width: 26px;
+    height: 26px;
+  }
+
+  .dm-stop-btn {
+    padding: 3px 8px;
+    font-size: 11.5px;
   }
 
   .sm-pill {
     font-size: 10.5px;
     padding: 1px 7px;
+    flex-shrink: 0;
   }
 
   .brief-active {
@@ -1027,9 +1123,13 @@
     gap: 4px;
   }
 
+  .static-msg.from-user .msg-main {
+    padding-top: 4px;
+  }
+
   .static-msg .msg-header {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 7px;
   }
 
@@ -1039,20 +1139,10 @@
     color: var(--text-primary);
   }
 
-  .static-msg .meta-tag {
-    font-size: 10.5px;
-    font-weight: 550;
-    padding: 1px 6px;
-    border-radius: var(--radius-pill);
-    background: var(--bg-surface-2);
-    color: var(--text-muted);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .static-msg .meta-tag.delivery {
-    background: var(--status-success-soft);
+  .static-msg .delivery-mark {
+    display: inline-flex;
+    align-items: center;
     color: var(--status-success);
-    border-color: color-mix(in srgb, var(--status-success) 26%, transparent);
   }
 
   .static-msg .msg-text {
@@ -1066,7 +1156,7 @@
     padding: 11px 14px;
     border-radius: var(--radius-md);
     background: var(--bg-surface);
-    border: 1px solid var(--border);
+    border: 1px solid color-mix(in srgb, var(--status-success) 28%, var(--border));
   }
 
   .failed-box {

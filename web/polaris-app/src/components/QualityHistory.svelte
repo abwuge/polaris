@@ -2,6 +2,7 @@
   import type { AgentNode, Event, EventKind } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { memberLabel } from "../lib/chat";
+  import InfoHint from "./InfoHint.svelte";
 
   let { session, reviewer }: { session: Session; reviewer: AgentNode } = $props();
 
@@ -41,15 +42,13 @@
 {/snippet}
 
 {#snippet items(label: string, values: string[], commands = false)}
-  <h4>{label}</h4>
   {#if values.length}
+    <h4>{label}</h4>
     <ul>
       {#each values as value}
         <li>{#if commands}<code>{value}</code>{:else}{value}{/if}</li>
       {/each}
     </ul>
-  {:else}
-    <p class="muted">本轮未记录</p>
   {/if}
 {/snippet}
 
@@ -64,11 +63,25 @@
   </header>
 
   {#if !latest && (activity || reviewer.result.trim()) && !reviewing}
-    <p class="note">历史仅有摘要，记录不完整。没有明确判定，无法确认质检结论。</p>
+    <div class="note">
+      <span>仅有过程摘要，尚无明确判定</span>
+      <InfoHint
+        text="历史仅有摘要，记录不完整，没有明确判定，无法确认质检结论。"
+        label="质检判定缺失说明"
+      />
+    </div>
   {:else if !latest && !reviewing && !waiting}
-    <p class="note">质检记录缺失，无法确认质检结论。</p>
+    <div class="note">
+      <span>质检记录缺失，尚无明确判定</span>
+    </div>
   {:else if latest && newerCall && !reviewing}
-    <p class="note">最新调用仅有过程记录，判定缺失。下方为此前的质检报告。</p>
+    <div class="note">
+      <span>最新调用尚无明确判定</span>
+      <InfoHint
+        text="最新调用仅有过程记录，判定缺失。下方为此前的质检报告。"
+        label="最新调用说明"
+      />
+    </div>
   {/if}
   {#if !latest && reviewer.result.trim()}
     <h4>成员结果摘要（非判定）</h4>
@@ -79,7 +92,7 @@
     <details open={index === 0}>
       <summary>
         第 {history.reviews.length - index} 轮 · <strong class:passed={review.passed}>{review.passed ? "通过" : "驳回"}</strong>
-        · 审核对象：{memberLabel(session.agents, review.subject)}（{review.subject}）
+        · 审核对象：<span class="review-subject" title={review.subject}>{memberLabel(session.agents, review.subject)}</span>
         {@render timestamp(date)}
       </summary>
       <div class="body">
@@ -96,15 +109,19 @@
     <details open={!latest || !!newerCall}>
       <summary>质检过程 · {history.activities.length} 条</summary>
       <div class="body">
-        <p class="muted">以下仅为调用摘要，记录可能不完整。调用完成不代表质检判定。</p>
+        <div class="activity-caveat">
+          <span>尚无明确判定</span>
+          <InfoHint
+            text="以下仅为调用摘要，记录可能不完整，调用完成不代表质检判定。"
+            label="质检过程说明"
+          />
+        </div>
         {#each history.activities as { seq, timestamp: date, kind } (seq)}
           <h4>{activityLabels[kind.status]} · {kind.model} {@render timestamp(date)}</h4>
           <p>{kind.summary || "无摘要"}</p>
         {/each}
       </div>
     </details>
-  {:else if latest}
-    <p class="muted">质检过程未记录</p>
   {/if}
 </section>
 
@@ -130,19 +147,49 @@
   p, li { margin: 0; white-space: pre-wrap; }
   ul { margin: 0; padding-left: 18px; }
   code { white-space: pre-wrap; font-size: 12px; }
-  details, .note {
+  details {
     margin: 9px 0;
     background: var(--bg-surface);
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
   }
-  .note, summary { padding: 10px 14px; }
-  summary { cursor: pointer; }
+  .note {
+    margin: 9px 0;
+    padding: 8px 12px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--status-warn-soft);
+    border: 1px solid color-mix(in srgb, var(--status-warn) 30%, transparent);
+    border-radius: var(--radius-md);
+    color: var(--status-warn);
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+  summary {
+    padding: 10px 14px;
+    cursor: pointer;
+  }
   details[open] summary { border-bottom: 1px solid var(--border-subtle); }
   .body { padding: 2px 14px 14px; }
+  .activity-caveat {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 10px;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    background: var(--status-warn-soft);
+    color: var(--status-warn);
+    font-size: 11.5px;
+    font-weight: 550;
+  }
   strong { color: var(--status-danger); }
   strong.passed { color: var(--status-success); }
-  time, .muted { font-size: 12px; font-weight: 400; color: var(--text-muted); }
-  time { display: inline-block; }
-  .body > .muted:first-child { margin-top: 10px; }
+  time {
+    display: inline-block;
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--text-muted);
+  }
 </style>

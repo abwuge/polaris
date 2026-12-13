@@ -44,10 +44,14 @@ test('paused work retains interrupted messages, lifetime metering and same-task 
     }
   } });
   await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
-  await expect(page.getByText('已中断，继续时恢复', { exact:false })).toBeVisible();
+  const interrupted = page.locator('.delivery-chip', { hasText: '已中断' });
+  await expect(interrupted).toBeVisible();
+  await expect(interrupted).toHaveAttribute('title', /已中断，继续时恢复/);
   await page.getByRole('button', { name:'运行详情' }).click();
-  await expect(page.getByText('120 累计 tokens')).toBeVisible();
-  await expect(page.getByText('10 tokens', {exact:true})).toBeVisible();
+  const tokenKpi = page.locator('.kpi-token');
+  await expect(tokenKpi).toContainText('120 tok');
+  await tokenKpi.click();
+  await expect(page.locator('.kpi-detail')).toContainText('10 tok');
   await expect(page.getByText('缓存未知 10')).toBeVisible();
   await page.getByRole('button', { name:'继续任务' }).click();
   await expect.poll(() => sent.map(({ type }) => type)).toEqual(['resume_task']);
