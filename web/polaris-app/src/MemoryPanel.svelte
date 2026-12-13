@@ -22,6 +22,8 @@
     WifiOff,
     ArrowUpRight,
     Lock,
+    LockOpen,
+    Gauge,
     List,
     Network,
     ChevronLeft,
@@ -80,7 +82,13 @@
   let message = $state("");
   let messageIsError = $state(false);
   let busy = $state(false);
-  let feedbackNote = $state("");
+  let pendingFeedback = $state<{
+    key: string;
+    usageId: string;
+    memoryId: string;
+    kind: "inapplicable" | "error";
+    note: string;
+  } | null>(null);
 
   const allRecords = $derived(snapshot?.records ?? []);
   const recallCounts = $derived(countMemoryRecalls(snapshot?.usages ?? []));
@@ -95,6 +103,26 @@
 
   const failedJobs = $derived(
     (snapshot?.jobs ?? []).filter((j) => j.status === "failed").length,
+  );
+
+  const indexStatusText = $derived(snapshot?.index_status || "等待服务端");
+  const hasIndexError = $derived(
+    /(?:error|fail|错误|失败|异常|不可用)/i.test(snapshot?.index_status ?? "") ||
+      /重试\s+[1-9]/.test(snapshot?.index_status ?? ""),
+  );
+  const maintenanceHealthy = $derived(
+    Boolean(settings?.memory.enabled) &&
+      !settings?.memory.maintenance_paused &&
+      !hasIndexError,
+  );
+  const healthSummary = $derived(
+    `${
+      !settings?.memory.enabled
+        ? "长期记忆已关闭"
+        : settings.memory.maintenance_paused
+          ? "自动维护已暂停"
+          : "自动维护运行中"
+    } · 索引：${indexStatusText}`,
   );
 
   const scopeBuckets = $derived.by(() => {
@@ -282,7 +310,7 @@
     command: Command,
     reload = true,
     okText = "已保存",
-  ): Promise<void> {
+  ): Promise<boolean> {
     busy = true;
     message = "";
     messageIsError = false;
@@ -294,12 +322,70 @@
         edit(result.record);
       }
       message = okText;
+      return true;
     } catch (error) {
       messageIsError = true;
       message = error instanceof Error ? error.message : String(error);
+      return false;
     } finally {
       busy = false;
     }
+  }
+
+  async function submitFeedback(
+    usageId: string,
+    memoryId: string,
+    kind: "correct" | "inapplicable" | "error",
+    note = "",
+  ): Promise<void> {
+    const okText =
+      kind === "correct"
+        ? "已记录反馈：正确"
+        : kind === "inapplicable"
+          ? "已记录反馈：不适用"
+          : "已记录反馈：内容错误";
+    const ok = await run(
+      {
+        type: "memory_feedback",
+        usage_id: usageId,
+        memory_id: memoryId,
+        kind,
+        note,
+      },
+      false,
+      okText,
+    );
+    if (
+      ok &&
+      pendingFeedback?.usageId === usageId &&
+      pendingFeedback?.memoryId === memoryId
+    ) {
+      pendingFeedback = null;
+    }
+  }
+
+  function openFeedbackComposer(
+    key: string,
+    usageId: string,
+    memoryId: string,
+    kind: "inapplicable" | "error",
+  ): void {
+    if (pendingFeedback?.key === key && pendingFeedback.kind === kind) {
+      pendingFeedback = null;
+      return;
+    }
+    const note = pendingFeedback?.key === key ? pendingFeedback.note : "";
+    pendingFeedback = { key, usageId, memoryId, kind, note };
+  }
+
+  function focusInput(node: HTMLInputElement): void {
+    node.focus();
+  }
+
+  async function submitPendingFeedback(): Promise<void> {
+    if (!pendingFeedback || busy || !connected) return;
+    const { usageId, memoryId, kind, note } = pendingFeedback;
+    await submitFeedback(usageId, memoryId, kind, note.trim());
   }
 
   async function save(): Promise<void> {
@@ -376,42 +462,60 @@
       <div class="mem-header-left">
         <h1>记忆库</h1>
         <div class="mem-badges">
-          <span class="pill">
-            索引：{snapshot?.index_status || "等待服务端"}
-          </span>
-          <button
-            type="button"
-            class="pill status-pill-btn"
-            class:running={settings.memory.enabled &&
-              !settings.memory.maintenance_paused}
-            class:warn={settings.memory.enabled &&
-              settings.memory.maintenance_paused}
-            onclick={() => onOpenSettings?.("memory")}
-            title="前往记忆策略设置"
-          >
-            <span
-              class="status-dot"
-              class:running={settings.memory.enabled &&
-                !settings.memory.maintenance_paused}
-              class:waiting={settings.memory.enabled &&
-                settings.memory.maintenance_paused}
-            ></span>
-            {!settings.memory.enabled
-              ? "长期记忆已关闭"
-              : settings.memory.maintenance_paused
-                ? "自动维护已暂停"
-                : "自动维护运行中"}
-          </button>
+          {#if maintenanceHealthy}
+            <button
+              type="button"
+              class="health-dot-btn"
+              aria-label={healthSummary}
+              title={`${healthSummary}（点击前往记忆策略设置）`}
+              onclick={() => onOpenSettings?.("memory")}
+            >
+              <span class="status-dot online" aria-hidden="true"></span>
+            </button>
+          {:else}
+            {#if !settings.memory.enabled}
+              <button
+                type="button"
+                class="pill status-pill-btn"
+                title={`${healthSummary}（点击前往记忆策略设置）`}
+                onclick={() => onOpenSettings?.("memory")}
+              >
+                <span class="status-dot" aria-hidden="true"></span>
+                记忆已关闭
+              </button>
+            {:else if settings.memory.maintenance_paused}
+              <button
+                type="button"
+                class="pill warn status-pill-btn"
+                title={`${healthSummary}（点击前往记忆策略设置）`}
+                onclick={() => onOpenSettings?.("memory")}
+              >
+                <span class="status-dot waiting" aria-hidden="true"></span>
+                维护已暂停
+              </button>
+            {/if}
+            {#if settings.memory.enabled && hasIndexError}
+              <button
+                type="button"
+                class="pill danger status-pill-btn"
+                title={`索引：${indexStatusText}（点击前往记忆策略设置）`}
+                onclick={() => onOpenSettings?.("memory")}
+              >
+                索引异常
+              </button>
+            {/if}
+          {/if}
           {#if conflictCount > 0}
             <button
               type="button"
               class="pill danger status-pill-btn"
+              title={`${conflictCount} 条冲突待核对`}
               onclick={() => {
                 tab = "library";
                 statusFilter = "conflict";
               }}
             >
-              {conflictCount} 条冲突待核对
+              {conflictCount} 冲突
             </button>
           {/if}
         </div>
@@ -426,33 +530,34 @@
         {/if}
         <button
           type="button"
-          class="sm"
+          class="icon-btn"
+          aria-label="刷新"
+          title="刷新"
           disabled={!connected || busy}
           onclick={() => refresh()}
         >
-          <RefreshCw size={13} class={busy ? "spin" : ""} />
-          <span>刷新</span>
+          <RefreshCw size={14} class={busy ? "spin" : ""} />
         </button>
         <button
           type="button"
           class="sm primary"
+          aria-label="新增记忆"
+          title="新增记忆"
           disabled={!connected}
           onclick={create}
         >
           <Plus size={13} />
-          <span>新增记忆</span>
+          <span>新增</span>
         </button>
         {#if onBack}
           <button
             type="button"
-            class="esc-close-btn"
+            class="icon-btn"
             aria-label="返回"
             title="关闭记忆库 (Esc)"
             onclick={onBack}
           >
-            <X size={13} />
-            <span>关闭</span>
-            <span class="esc-kbd">ESC</span>
+            <X size={16} />
           </button>
         {/if}
       </div>
@@ -515,13 +620,6 @@
     {#if tab === "library"}
       <div class="library-shell" class:has-draft={draft !== null}>
         <aside class="scope-rail" aria-label="工作区范围">
-          {#if onBack}
-            <button type="button" class="rail-back-btn" onclick={onBack}>
-              <ChevronLeft size={14} />
-              <span>返回任务</span>
-              <span class="esc-kbd">Esc</span>
-            </button>
-          {/if}
           <div class="scope-rail-title">按范围浏览</div>
           <div class="scope-list">
             {#each scopeBuckets as bucket (bucket.scope)}
@@ -634,20 +732,22 @@
                   role="tab"
                   class:active={libraryView === "list"}
                   aria-selected={libraryView === "list"}
+                  aria-label="列表"
+                  title="列表视图"
                   onclick={() => (libraryView = "list")}
                 >
-                  <List size={13} />
-                  <span>列表</span>
+                  <List size={14} />
                 </button>
                 <button
                   type="button"
                   role="tab"
                   class:active={libraryView === "graph"}
                   aria-selected={libraryView === "graph"}
+                  aria-label="图谱"
+                  title="图谱视图"
                   onclick={() => (libraryView = "graph")}
                 >
-                  <Network size={13} />
-                  <span>图谱</span>
+                  <Network size={14} />
                 </button>
               </div>
             </div>
@@ -670,13 +770,18 @@
                           <strong class="mem-card-title">
                             {record.title || "无标题"}
                           </strong>
-                          <span class={`pill sm-pill ${statusTone(record.status)}`}>
-                            {statuses[record.status] ?? record.status}
-                          </span>
+                          {#if record.status !== "active"}
+                            <span class={`pill sm-pill ${statusTone(record.status)}`}>
+                              {statuses[record.status] ?? record.status}
+                            </span>
+                          {/if}
                           {#if record.locked}
-                            <span class="pill sm-pill" title="已锁定">
-                              <Lock size={10} />
-                              锁定
+                            <span
+                              class="mem-lock-icon"
+                              title="已锁定"
+                              aria-label="已锁定"
+                            >
+                              <Lock size={11} />
                             </span>
                           {/if}
                         </div>
@@ -695,9 +800,13 @@
                         <span class="mem-card-scope" title={record.scope}>
                           {shortPath(record.scope)}
                         </span>
-                        <span class="tabular">召回 {recalls} 次</span>
-                        <span class="tabular">
-                          置信度 {Math.round(record.confidence * 100)}%
+                        <span class="meta-stat tabular" title={`召回 ${recalls} 次`}>
+                          <Sparkles size={11} />
+                          {recalls}
+                        </span>
+                        <span class="meta-stat tabular" title="置信度">
+                          <Gauge size={11} />
+                          {Math.round(record.confidence * 100)}%
                         </span>
                       </div>
                     </button>
@@ -754,18 +863,39 @@
                   <span class="pill sm-pill accent">新建草稿</span>
                 {/if}
               </div>
-              <button
-                type="button"
-                class="icon-btn"
-                aria-label="关闭记忆详情"
-                title="关闭记忆详情"
-                onclick={() => {
-                  draft = null;
-                  selectedId = "";
-                }}
-              >
-                <X size={15} />
-              </button>
+              <div class="inspector-actions">
+                <button
+                  type="button"
+                  class="icon-btn lock-toggle-btn"
+                  class:is-locked={draft.locked}
+                  aria-label="锁定记忆"
+                  aria-pressed={draft.locked}
+                  title={draft.locked
+                    ? "已锁定：禁止自动维护修改"
+                    : "点击锁定以禁止自动维护修改"}
+                  onclick={() => {
+                    if (draft) draft.locked = !draft.locked;
+                  }}
+                >
+                  {#if draft.locked}
+                    <Lock size={14} />
+                  {:else}
+                    <LockOpen size={14} />
+                  {/if}
+                </button>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  aria-label="关闭记忆详情"
+                  title="关闭记忆详情"
+                  onclick={() => {
+                    draft = null;
+                    selectedId = "";
+                  }}
+                >
+                  <X size={15} />
+                </button>
+              </div>
             </div>
             <div class="editor-scroll">
               {#if current && current.version !== draft.version}
@@ -863,10 +993,6 @@
               </div>
 
               <div class="toggle-strip">
-                <label class="switch-row">
-                  <input type="checkbox" bind:checked={draft.locked} />
-                  <span>锁定（禁止自动维护修改）</span>
-                </label>
                 <label class="switch-row">
                   <input type="checkbox" bind:checked={draft.inference} />
                   <span>推断内容</span>
@@ -1149,19 +1275,6 @@
     {:else if tab === "recall"}
       <div class="mem-scroll-tab">
         <div class="mem-container">
-          <div class="feedback-bar surface-card">
-            <div class="field">
-              <label class="field-label" for="recall-note">
-                反馈说明（提交下方评价时附带）
-              </label>
-              <input
-                id="recall-note"
-                bind:value={feedbackNote}
-                placeholder="说明哪里有误、过时或为何不适用于当前任务…"
-              />
-            </div>
-          </div>
-
           {#each snapshot?.usages ?? [] as u}
             <article class="recall-card">
               <header class="row-between recall-head">
@@ -1180,17 +1293,21 @@
               </header>
 
               <div class="recall-items">
-                {#each u.packet.items as item}
+                {#each u.packet.items as item, idx}
+                  {@const itemKey = `${u.id}:${item.memory_id}:${idx}`}
+                  {@const activeFeedback = pendingFeedback?.key === itemKey ? pendingFeedback : null}
                   <section class="recall-item">
                     <div class="row-between">
                       <div class="row-gap">
                         <strong>{item.title}</strong>
                         <span class="pill sm-pill tabular">v{item.version}</span>
-                        <span class={`pill sm-pill ${statusTone(item.status)}`}>
-                          {statuses[item.status] ?? item.status}
-                        </span>
-                        <span class="muted tabular">
-                          置信度 {Math.round(item.confidence * 100)}%
+                        {#if item.status !== "active"}
+                          <span class={`pill sm-pill ${statusTone(item.status)}`}>
+                            {statuses[item.status] ?? item.status}
+                          </span>
+                        {/if}
+                        <span class="muted tabular" title="置信度">
+                          {Math.round(item.confidence * 100)}%
                         </span>
                       </div>
                     </div>
@@ -1199,69 +1316,97 @@
                       <span class="muted">
                         {item.purpose} · {item.reason}
                       </span>
-                      <div class="row-gap">
+                      <div class="recall-feedback-actions">
                         <button
                           type="button"
-                          class="sm"
+                          class="icon-btn recall-fb-btn"
+                          aria-label="正确"
+                          title="正确"
                           disabled={busy || !connected}
                           onclick={() =>
-                            run(
-                              {
-                                type: "memory_feedback",
-                                usage_id: u.id,
-                                memory_id: item.memory_id,
-                                kind: "correct",
-                                note: feedbackNote,
-                              },
-                              false,
-                              "已记录反馈：正确",
-                            )}
+                            void submitFeedback(u.id, item.memory_id, "correct")}
                         >
-                          <CheckCircle2 size={12} />
-                          正确
+                          <CheckCircle2 size={14} />
                         </button>
                         <button
                           type="button"
-                          class="sm"
+                          class="icon-btn recall-fb-btn"
+                          class:is-active={activeFeedback?.kind === "inapplicable"}
+                          aria-label="不适用"
+                          title="不适用"
+                          aria-pressed={activeFeedback?.kind === "inapplicable"}
                           disabled={busy || !connected}
                           onclick={() =>
-                            run(
-                              {
-                                type: "memory_feedback",
-                                usage_id: u.id,
-                                memory_id: item.memory_id,
-                                kind: "inapplicable",
-                                note: feedbackNote,
-                              },
-                              false,
-                              "已记录反馈：不适用",
+                            openFeedbackComposer(
+                              itemKey,
+                              u.id,
+                              item.memory_id,
+                              "inapplicable",
                             )}
                         >
-                          <Slash size={12} />
-                          不适用
+                          <Slash size={14} />
                         </button>
                         <button
                           type="button"
-                          class="sm danger"
+                          class="icon-btn recall-fb-btn is-danger"
+                          class:is-active={activeFeedback?.kind === "error"}
+                          aria-label="内容错误"
+                          title="内容错误"
+                          aria-pressed={activeFeedback?.kind === "error"}
                           disabled={busy || !connected}
                           onclick={() =>
-                            run(
-                              {
-                                type: "memory_feedback",
-                                usage_id: u.id,
-                                memory_id: item.memory_id,
-                                kind: "error",
-                                note: feedbackNote,
-                              },
-                              false,
-                              "已记录反馈：内容错误",
+                            openFeedbackComposer(
+                              itemKey,
+                              u.id,
+                              item.memory_id,
+                              "error",
                             )}
                         >
-                          <AlertCircle size={12} />
-                          内容错误
+                          <AlertCircle size={14} />
                         </button>
                       </div>
                     </div>
+                    {#if pendingFeedback && pendingFeedback.key === itemKey}
+                      <form
+                        class="recall-note-form"
+                        onsubmit={(event) => {
+                          event.preventDefault();
+                          void submitPendingFeedback();
+                        }}
+                      >
+                        <input
+                          use:focusInput
+                          aria-label="反馈说明"
+                          placeholder={pendingFeedback.kind === "error"
+                            ? "可选：说明哪里有误或过时…"
+                            : "可选：说明为何不适用于当前任务…"}
+                          bind:value={pendingFeedback.note}
+                          onkeydown={(event) => {
+                            if (event.key === "Escape") {
+                              event.stopPropagation();
+                              pendingFeedback = null;
+                            }
+                          }}
+                        />
+                        <button
+                          type="submit"
+                          class={pendingFeedback.kind === "error"
+                            ? "sm danger"
+                            : "sm primary"}
+                          disabled={busy || !connected}
+                        >
+                          提交
+                        </button>
+                        <button
+                          type="button"
+                          class="sm ghost"
+                          disabled={busy}
+                          onclick={() => (pendingFeedback = null)}
+                        >
+                          取消
+                        </button>
+                      </form>
+                    {/if}
                   </section>
                 {:else}
                   <p class="muted">此调用未使用长期记忆。</p>
@@ -1443,6 +1588,24 @@
     cursor: pointer;
   }
 
+  .health-dot-btn {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border-radius: var(--radius-pill);
+    border: 1px solid transparent;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .health-dot-btn:hover:not(:disabled) {
+    background: var(--bg-surface-2);
+    border-color: var(--border-subtle);
+  }
+
   .mem-subbar {
     display: flex;
     align-items: center;
@@ -1509,59 +1672,6 @@
     letter-spacing: 0.04em;
     text-transform: uppercase;
     padding: 2px 8px;
-  }
-
-  .rail-back-btn {
-    width: 100%;
-    justify-content: flex-start;
-    gap: 5px;
-    padding: 6px 8px;
-    margin-bottom: 6px;
-    border: 1px solid transparent;
-    border-radius: 7px;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 12px;
-    font-weight: 500;
-  }
-
-  .rail-back-btn:hover:not(:disabled) {
-    background: var(--bg-surface);
-    border-color: var(--border-subtle);
-    color: var(--text-primary);
-  }
-
-  .esc-close-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 4px 8px;
-    border-radius: 7px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 11.5px;
-  }
-
-  .esc-close-btn:hover:not(:disabled) {
-    background: var(--bg-surface-2);
-    border-color: var(--border);
-    color: var(--text-primary);
-  }
-
-  .esc-kbd {
-    margin-left: auto;
-    font-family: var(--font-mono);
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: 4px;
-    border: 1px solid var(--border-subtle);
-    color: var(--text-muted);
-    line-height: 1.3;
-  }
-
-  .esc-close-btn .esc-kbd {
-    margin-left: 2px;
   }
 
   .scope-list {
@@ -1705,8 +1815,10 @@
   }
 
   .view-toggle button {
-    padding: 4px 8px;
-    font-size: 12px;
+    padding: 4px 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
 
   /* List View */
@@ -1800,6 +1912,19 @@
     font-family: var(--font-mono);
   }
 
+  .mem-lock-icon {
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .meta-stat {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
   .load-more {
     display: flex;
     justify-content: center;
@@ -1856,6 +1981,17 @@
     background: var(--bg-surface);
     font-size: 13px;
     flex-shrink: 0;
+  }
+
+  .inspector-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .lock-toggle-btn.is-locked {
+    color: var(--accent);
+    background: var(--accent-soft);
   }
 
   .editor-scroll {
@@ -2074,10 +2210,6 @@
     overflow: auto;
   }
 
-  .feedback-bar {
-    padding: 12px 14px;
-  }
-
   .recall-items {
     display: flex;
     flex-direction: column;
@@ -2104,6 +2236,46 @@
   .recall-foot {
     flex-wrap: wrap;
     padding-top: 2px;
+  }
+
+  .recall-feedback-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .recall-fb-btn {
+    width: 26px;
+    height: 26px;
+  }
+
+  .recall-fb-btn.is-active {
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    border-color: var(--border);
+  }
+
+  .recall-fb-btn.is-danger:hover:not(:disabled),
+  .recall-fb-btn.is-danger.is-active {
+    color: var(--status-danger);
+    background: var(--status-danger-soft);
+    border-color: color-mix(in srgb, var(--status-danger) 30%, transparent);
+  }
+
+  .recall-note-form {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .recall-note-form input {
+    flex: 1 1 180px;
+    min-width: 0;
+    padding: 5px 9px !important;
+    font-size: 12.5px !important;
   }
 
   .excluded-row {

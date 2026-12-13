@@ -3,7 +3,6 @@
     Check,
     Play,
     Pencil,
-    RotateCcw,
     Search,
     Plus,
     ExternalLink,
@@ -13,7 +12,6 @@
   } from "@lucide/svelte";
   import type { ProjectTodo } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
-  import { shortPath } from "../lib/format";
   import Markdown from "./Markdown.svelte";
   import WorkspacePicker from "./WorkspacePicker.svelte";
 
@@ -101,7 +99,7 @@
     editing = todo;
     title = todo.title;
     description = todo.description;
-    showDescription = Boolean(todo.description);
+    showDescription = true;
   }
 
   async function save(): Promise<void> {
@@ -200,9 +198,6 @@
           session.chooseProjectWorkspace(path);
         }}
       />
-      {#if workspace}
-        <span class="workspace-path" title={workspace}>{shortPath(workspace)}</span>
-      {/if}
     </div>
 
     <div class="segmented" role="tablist" aria-label="待办状态">
@@ -257,28 +252,36 @@
           <div class="quick-add-row">
             <input
               aria-label="标题"
-              placeholder={editing ? "修改待办标题…" : "输入待办标题，回车直接登记…"}
+              placeholder={editing ? "修改待办标题…" : "添加待办…"}
               bind:value={title}
               maxlength="120"
               required
             />
             <button
               type="button"
-              class="sm ghost"
+              class="icon-btn desc-toggle-btn"
+              class:active={showDescription}
+              aria-label={showDescription ? "收起说明" : "补充说明"}
+              aria-pressed={showDescription}
+              title={showDescription ? "收起说明" : "补充说明"}
               onclick={() => (showDescription = !showDescription)}
             >
-              <FileText size={13} />
-              <span>{showDescription ? "收起说明" : "补充说明"}</span>
+              <FileText size={14} />
             </button>
             {#if editing}
               <button type="button" class="sm ghost" onclick={reset}>取消编辑</button>
             {/if}
-            <button class="primary sm" type="submit" disabled={busy || !title.trim()}>
+            <button
+              class="primary sm"
+              type="submit"
+              aria-label={editing ? "保存修改" : "登记待办"}
+              disabled={busy || !title.trim()}
+            >
               <Plus size={13} />
-              <span>{editing ? "保存修改" : "登记待办"}</span>
+              <span>{editing ? "保存" : "添加"}</span>
             </button>
           </div>
-          {#if showDescription || editing}
+          {#if showDescription}
             <div class="quick-add-desc">
               <textarea
                 aria-label="说明"
@@ -321,7 +324,7 @@
         {:else if tab === "open"}
           <div class="todo-list">
             {#each visibleTodos as todo (todo.id)}
-              <article class="todo-card">
+              <article class="todo-card hover-host">
                 <button
                   type="button"
                   class="check-box"
@@ -334,15 +337,42 @@
                 <div class="todo-body">
                   <div class="todo-head">
                     <h2>{todo.title}</h2>
-                    <button
-                      type="button"
-                      class="sm primary start-btn"
-                      disabled={busy || session.updating}
-                      onclick={() => void start(todo)}
-                    >
-                      <Play size={12} />
-                      <span>转为执行任务</span>
-                    </button>
+                    <div class="todo-head-actions">
+                      <div class="todo-secondary-actions hover-actions">
+                        {#if todo.source}
+                          {@const source = todo.source}
+                          <button
+                            type="button"
+                            class="icon-btn todo-icon-btn"
+                            aria-label={source.message_id ? "查看来源消息" : "查看来源会话"}
+                            title={source.message_id ? "查看来源消息" : "查看来源会话"}
+                            onclick={() => onOpen(source.task_id, source.message_id)}
+                          >
+                            <ExternalLink size={13} />
+                          </button>
+                        {/if}
+                        <button
+                          type="button"
+                          class="icon-btn todo-icon-btn"
+                          aria-label="编辑"
+                          title="编辑"
+                          disabled={busy}
+                          onclick={() => startEdit(todo)}
+                        >
+                          <Pencil size={13} />
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        class="sm primary start-btn"
+                        title="转为执行任务"
+                        disabled={busy || session.updating}
+                        onclick={() => void start(todo)}
+                      >
+                        <Play size={12} />
+                        <span>执行</span>
+                      </button>
+                    </div>
                   </div>
 
                   {#if todo.description}
@@ -350,40 +380,6 @@
                       <Markdown text={todo.description} />
                     </div>
                   {/if}
-
-                  <div class="todo-foot">
-                    <div class="row-gap">
-                      {#if todo.source}
-                        {@const source = todo.source}
-                        <button
-                          type="button"
-                          class="sm ghost"
-                          onclick={() => onOpen(source.task_id, source.message_id)}
-                        >
-                          <ExternalLink size={12} />
-                          <span>{source.message_id ? "查看来源消息" : "查看来源会话"}</span>
-                        </button>
-                      {/if}
-                      <button
-                        type="button"
-                        class="sm ghost"
-                        disabled={busy}
-                        onclick={() => startEdit(todo)}
-                      >
-                        <Pencil size={12} />
-                        <span>编辑</span>
-                      </button>
-                      <button
-                        type="button"
-                        class="sm ghost"
-                        disabled={busy}
-                        onclick={() => void toggleClosed(todo)}
-                      >
-                        <Check size={12} />
-                        <span>关闭待办</span>
-                      </button>
-                    </div>
-                  </div>
                 </div>
               </article>
             {/each}
@@ -392,7 +388,7 @@
           <div class="closed-list">
             {#each visibleTodos as todo (todo.id)}
               {@const expanded = expandedClosedId === todo.id}
-              <article class="closed-row">
+              <article class="closed-row hover-host">
                 <div class="closed-main">
                   <button
                     type="button"
@@ -411,7 +407,7 @@
                     aria-expanded={expanded}
                     onclick={() => (expandedClosedId = expanded ? null : todo.id)}
                   >
-                    {#if todo.description || todo.source}
+                    {#if todo.description}
                       <span class="closed-chevron">
                         {#if expanded}<ChevronDown size={13} />{:else}<ChevronRight size={13} />{/if}
                       </span>
@@ -419,28 +415,20 @@
                     <h2 class="closed-title">{todo.title}</h2>
                   </button>
 
-                  <div class="closed-actions">
-                    {#if todo.source}
-                      {@const source = todo.source}
+                  {#if todo.source}
+                    {@const source = todo.source}
+                    <div class="closed-actions hover-actions">
                       <button
                         type="button"
-                        class="sm ghost"
+                        class="icon-btn todo-icon-btn"
+                        aria-label={source.message_id ? "查看来源消息" : "查看来源会话"}
+                        title={source.message_id ? "查看来源消息" : "查看来源会话"}
                         onclick={() => onOpen(source.task_id, source.message_id)}
                       >
-                        <ExternalLink size={12} />
-                        <span>{source.message_id ? "查看来源消息" : "查看来源会话"}</span>
+                        <ExternalLink size={13} />
                       </button>
-                    {/if}
-                    <button
-                      type="button"
-                      class="sm ghost"
-                      disabled={busy}
-                      onclick={() => void toggleClosed(todo)}
-                    >
-                      <RotateCcw size={12} />
-                      <span>重新打开</span>
-                    </button>
-                  </div>
+                    </div>
+                  {/if}
                 </div>
 
                 {#if expanded && todo.description}
@@ -502,15 +490,6 @@
   .todo-header h1 {
     font-size: 16px;
     font-weight: 640;
-  }
-
-  .workspace-path {
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    color: var(--text-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .tab-num {
@@ -585,6 +564,16 @@
 
   .quick-add-desc textarea {
     font-size: 13px;
+  }
+
+  .desc-toggle-btn {
+    width: 28px;
+    height: 28px;
+  }
+
+  .desc-toggle-btn.active {
+    color: var(--accent);
+    background: var(--accent-soft);
   }
 
   .todo-toolbar {
@@ -671,6 +660,24 @@
     min-width: 180px;
   }
 
+  .todo-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .todo-secondary-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .todo-icon-btn {
+    width: 26px;
+    height: 26px;
+  }
+
   .start-btn {
     flex-shrink: 0;
   }
@@ -678,13 +685,6 @@
   .todo-desc {
     font-size: 13px;
     color: var(--text-secondary);
-  }
-
-  .todo-foot {
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
-    padding-top: 2px;
   }
 
   .closed-row {
@@ -770,13 +770,6 @@
     }
     .todo-scroll {
       padding: 14px 12px 28px;
-    }
-    .closed-main {
-      flex-wrap: wrap;
-    }
-    .closed-actions {
-      width: 100%;
-      justify-content: flex-end;
     }
   }
 </style>

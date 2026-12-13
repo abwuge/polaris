@@ -60,3 +60,76 @@ test('project backlog registers without starting a task and opens the source mes
   await expect(page.getByText(source.content)).toBeVisible();
   await expect(page.locator(`#chat-message-${source.id}`)).toBeFocused();
 });
+
+test('project todos strip duplicate chrome, reveal icon actions on hover, and edit inline', async ({ page }) => {
+  const seen: Command[] = [];
+  const todos: ProjectTodo[] = [
+    {
+      id: '00000000-0000-4000-8000-000000000011', workspace: '/workspace/layout',
+      title: 'Refine compact todo card', description: 'Original description', closed: false,
+      source: { task_id: 'layout-task-0', message_id: null },
+    },
+    {
+      id: '00000000-0000-4000-8000-000000000012', workspace: '/workspace/layout',
+      title: 'Done item with source', description: 'Completed details', closed: true,
+      source: { task_id: 'layout-task-0', message_id: null },
+    },
+  ];
+  await openFixtureApp(page, { command(command) {
+    seen.push(command);
+    if (command.type === 'list_project_todos') return { type: 'project_todos', todos };
+    if (command.type === 'update_project_todo') {
+      const target = todos.find((t) => t.id === command.id);
+      if (target) {
+        target.title = command.title;
+        target.description = command.description;
+        target.closed = command.closed;
+      }
+      return { type: 'project_todo_saved', todo: target ?? todos[0] };
+    }
+  } });
+
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '待办', exact: true }).click();
+  await expect(page.locator('.workspace-path')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '更换工作目录', exact: true })).toBeVisible();
+
+  const titleInput = page.getByRole('textbox', { name: '标题' });
+  await expect(titleInput).toHaveAttribute('placeholder', '添加待办…');
+  const descToggle = page.getByRole('button', { name: '补充说明', exact: true });
+  await expect(descToggle).toHaveText('');
+  await expect(descToggle).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByRole('button', { name: '登记待办', exact: true })).toHaveText('添加');
+
+  await descToggle.click();
+  await expect(page.getByRole('textbox', { name: '说明' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '收起说明', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: '收起说明', exact: true }).click();
+  await expect(page.getByRole('textbox', { name: '说明' })).toHaveCount(0);
+
+  const card = page.locator('.todo-card.hover-host').first();
+  await expect(card.getByRole('button', { name: '关闭待办', exact: true })).toHaveCount(1);
+  await expect(card.locator('.start-btn')).toHaveText('执行');
+  await expect(card.locator('.start-btn')).toHaveAttribute('title', '转为执行任务');
+
+  const hoverActions = card.locator('.hover-actions');
+  const editBtn = hoverActions.getByRole('button', { name: '编辑', exact: true });
+  await expect(editBtn).toHaveText('');
+  await expect(hoverActions.getByRole('button', { name: '查看来源会话', exact: true })).toHaveText('');
+  await expect(hoverActions).toHaveCSS('opacity', '0');
+
+  await card.hover();
+  await expect(hoverActions).toHaveCSS('opacity', '1');
+  await editBtn.click();
+  await expect(titleInput).toHaveAttribute('placeholder', '修改待办标题…');
+  await expect(page.getByRole('button', { name: '保存修改', exact: true })).toHaveText('保存');
+  await titleInput.fill('Refined todo title');
+  await page.getByRole('button', { name: '保存修改', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Refined todo title' })).toBeVisible();
+
+  await page.getByRole('tablist', { name: '待办状态' }).getByRole('tab', { name: /已完成/ }).click();
+  const closedRow = page.locator('.closed-row.hover-host').first();
+  await expect(closedRow.getByRole('button', { name: '重新打开', exact: true })).toHaveCount(1);
+  await expect(closedRow.locator('.hover-actions').getByRole('button', { name: '查看来源会话', exact: true })).toHaveText('');
+  await closedRow.getByRole('button', { name: '重新打开', exact: true }).click();
+  await expect.poll(() => seen.some((c) => c.type === 'update_project_todo' && c.id === todos[1].id && c.closed === false)).toBe(true);
+});
