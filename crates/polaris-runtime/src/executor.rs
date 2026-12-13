@@ -961,7 +961,14 @@ impl Executor {
                         .and_then(|checkpoint| checkpoint.result(&metadata));
                     break (step, changes);
                 }
-                Err(error) if format_repairs < 2 => {
+                Err(error)
+                    if format_repairs
+                        < if self.assignment.is_some() && !response.tool_calls.is_empty() {
+                            16
+                        } else {
+                            2
+                        } =>
+                {
                     format_repairs += 1;
                     if let Some(call) = &mut self.state.pending_call {
                         let schema = self.assignment.as_mut().and_then(|assignment| {
@@ -1374,8 +1381,6 @@ impl Executor {
             ExecutorStep::Inspect { path, pattern, .. } if path.trim().is_empty()
                 || pattern.as_ref().is_some_and(|p| p.is_empty()) =>
                 return Err("inspect requires a workspace path and an optional nonempty literal search pattern".into()),
-            ExecutorStep::Replace { old, new, .. } if old.is_empty() || old == new || old.len() + new.len() > 4096 =>
-                return Err("replace needs one nonempty exact match, a different replacement and at most 4096 combined UTF-8 bytes".into()),
             ExecutorStep::Run { command, .. } if command.trim().is_empty() =>
                 return Err("check requires a nonempty test command".into()),
             _ => {}
@@ -1512,9 +1517,17 @@ impl Executor {
                         ExecutorStep::Replace { old, new, .. } => {
                             let before = previous?;
                             let text = std::str::from_utf8(&before).map_err(io::Error::other)?;
-                            if old.is_empty() || old == new || old.len() + new.len() > 4096
-                                || text.match_indices(&old).count() != 1 {
-                                return Ok(Err("Exact replacement requires one unique match and a bounded different replacement. No write was made.".into()));
+                            if old.is_empty() || old == new {
+                                return Ok(Err("Exact replacement requires a nonempty match and a different replacement. No write was made.".into()));
+                            }
+                            let combined = old.len() + new.len();
+                            if combined > 4096 {
+                                return Ok(Err(format!(
+                                    "Exact replacement exceeds the 4096 combined UTF-8 byte limit ({combined} bytes); split into smaller replace calls or use edit. No write was made."
+                                )));
+                            }
+                            if text.match_indices(&old).count() != 1 {
+                                return Ok(Err("Exact replacement requires one unique match in the file. No write was made.".into()));
                             }
                             let replaced = text.replacen(&old, &new, 1);
                             let (diff, lines) = unified_diff(Some(text), &replaced, 24 * 1024);

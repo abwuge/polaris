@@ -224,3 +224,65 @@ async fn an_empty_end_turn_or_a_provider_failure_cannot_submit_the_task() {
         assert!(executor.terminal_summary().is_none());
     }
 }
+
+#[tokio::test]
+async fn oversized_replace_returns_tool_error_instead_of_aborting_task() {
+    let huge = "a".repeat(2500);
+    let (work, script, mut executor) = setup(vec![
+        tool("r1", "read", json!({"file":"sample.txt","intent":"read"})),
+        tool(
+            "r2",
+            "replace",
+            json!({"file":"sample.txt","old":huge,"new":"b".repeat(2500),"intent":"big replace"}),
+        ),
+        tool(
+            "r3",
+            "replace",
+            json!({"file":"sample.txt","old":"hello","new":"world","intent":"small replace"}),
+        ),
+        AgentEvent::Text("done".into()),
+        finish(),
+    ]);
+    let file = work.path().join("sample.txt");
+    std::fs::write(&file, format!("{huge}\nhello\n")).unwrap();
+
+    executor.step().await.unwrap();
+    let failed_replace = executor.step().await.unwrap();
+    assert!(matches!(
+        failed_replace.kind,
+        EventKind::ToolCall(ref call) if call.tool == "replace" && call.error.as_deref().is_some_and(|e| e.contains("4096"))
+    ));
+    let ok_replace = executor.step().await.unwrap();
+    assert!(matches!(
+        ok_replace.kind,
+        EventKind::ToolCall(ref call) if call.tool == "replace" && call.error.is_none()
+    ));
+    executor.step().await.unwrap();
+    assert_eq!(executor.terminal_summary().as_deref(), Some("done"));
+    assert!(std::fs::read_to_string(&file).unwrap().ends_with("world\n"));
+    let replies = script.replies.lock().unwrap();
+    assert!(matches!(&replies[1], AgentInput::ToolResult { call_id, is_error: true, content } if call_id == "r2" && content.contains("4096")));
+}
+
+#[tokio::test]
+async fn queued_parallel_invalid_agent_tools_do_not_exhaust_format_repairs() {
+    let (_work, script, mut executor) = setup(vec![
+        tool("b1", "run", json!({"command":"","intent":"empty 1"})),
+        tool("b2", "run", json!({"command":"","intent":"empty 2"})),
+        tool("b3", "run", json!({"command":"","intent":"empty 3"})),
+        tool("b4", "run", json!({"command":"","intent":"empty 4"})),
+        AgentEvent::Text("recovered".into()),
+        finish(),
+    ]);
+    let event = executor.step().await.unwrap();
+    assert!(matches!(event.kind, EventKind::ExecutorExited { .. }));
+    assert_eq!(executor.terminal_summary().as_deref(), Some("recovered"));
+    let replies = script.replies.lock().unwrap();
+    assert_eq!(replies.len(), 4);
+    for (idx, id) in ["b1", "b2", "b3", "b4"].iter().enumerate() {
+        assert!(matches!(
+            &replies[idx],
+            AgentInput::ToolResult { call_id, is_error: true, .. } if call_id == id
+        ));
+    }
+}
