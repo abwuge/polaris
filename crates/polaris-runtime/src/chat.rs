@@ -1004,10 +1004,11 @@ impl Store {
         role: AgentId,
         summary: &str,
     ) -> Result<bool> {
-        self.finish_reviewed_chat(task, reviewed_user_seq, role, summary, None, &[]).await
+        self.finish_reviewed_chat(task, reviewed_user_seq, role, summary, None, &[], None).await
     }
 
     /// An answer to a follow-up is not evidence that unfinished work passed.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn finish_reviewed_chat(
         &self,
         task: TaskId,
@@ -1016,6 +1017,7 @@ impl Store {
         summary: &str,
         prior_status: Option<TaskStatus>,
         artifacts: &[crate::artifacts::PreparedArtifact],
+        published_message: Option<Uuid>,
     ) -> Result<bool> {
         let content = self.redact(summary).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -1111,27 +1113,61 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        let message = insert_message(
-            &mut tx,
-            ChatMessage {
-                id: Uuid::new_v4(),
-                seq: 0,
-                task_id: task,
-                timestamp: Utc::now(),
-                sender: ChatSender::Role(role),
-                recipients: vec![],
-                kind: if prior_status.is_some() { ChatKind::Reply } else { ChatKind::Delivery },
-                content,
-                tool: None,
-                reply_to,
-                quote: None,
-                images: Vec::new(),
-                private: false,
-                artifacts: artifacts.iter().map(|file| file.reference.clone()).collect(),
-                deliveries: vec![],
-            },
-        )
-        .await?;
+        let target_kind = if prior_status.is_some() { ChatKind::Reply } else { ChatKind::Delivery };
+        let artifact_refs: Vec<_> = artifacts.iter().map(|file| file.reference.clone()).collect();
+        let mut promoted = None;
+        if let Some(existing_id) = published_message {
+            let existing_body: Option<String> = sqlx::query_scalar(
+                "SELECT body FROM chat_messages WHERE id=? AND task_id=?",
+            )
+            .bind(existing_id.to_string())
+            .bind(task.0.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(body) = existing_body {
+                let mut existing: ChatMessage = serde_json::from_str(&body)?;
+                existing.kind = target_kind;
+                existing.content = content.clone();
+                existing.reply_to = reply_to;
+                existing.artifacts = artifact_refs.clone();
+                sqlx::query(
+                    "UPDATE chat_messages SET kind=?, reply_to=?, body=? WHERE id=? AND task_id=?",
+                )
+                .bind(chat_kind_str(existing.kind))
+                .bind(existing.reply_to.map(|r| r.to_string()))
+                .bind(serde_json::to_string(&existing)?)
+                .bind(existing.id.to_string())
+                .bind(task.0.to_string())
+                .execute(&mut *tx)
+                .await?;
+                promoted = Some(existing.id);
+            }
+        }
+        let message_id = match promoted {
+            Some(id) => id,
+            None => insert_message(
+                &mut tx,
+                ChatMessage {
+                    id: Uuid::new_v4(),
+                    seq: 0,
+                    task_id: task,
+                    timestamp: Utc::now(),
+                    sender: ChatSender::Role(role),
+                    recipients: vec![],
+                    kind: target_kind,
+                    content,
+                    tool: None,
+                    reply_to,
+                    quote: None,
+                    images: Vec::new(),
+                    private: false,
+                    artifacts: artifact_refs,
+                    deliveries: vec![],
+                },
+            )
+            .await?
+            .id,
+        };
         for artifact in artifacts {
             sqlx::query("INSERT OR IGNORE INTO artifact_blobs(sha256,content) VALUES(?,?)")
                 .bind(&artifact.reference.sha256)
@@ -1141,14 +1177,14 @@ impl Store {
             sqlx::query("INSERT INTO chat_artifacts(id,task_id,message_id,sha256,metadata) VALUES(?,?,?,?,?)")
                 .bind(artifact.reference.id.to_string())
                 .bind(task.to_string())
-                .bind(message.id.to_string())
+                .bind(message_id.to_string())
                 .bind(&artifact.reference.sha256)
                 .bind(serde_json::to_string(&artifact.reference)?)
                 .execute(&mut *tx)
                 .await?;
         }
         let mut ids = chat_ids(ids)?;
-        ids.push(message.id);
+        ids.push(message_id);
         tx.commit().await?;
         self.publish_chat(task, ids);
         Ok(true)

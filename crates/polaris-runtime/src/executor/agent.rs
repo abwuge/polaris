@@ -125,7 +125,7 @@ impl Executor {
         continuing: bool,
     ) -> AgentResult<DecisionInput> {
         let mut preview = self.start_preview().await;
-        REQUESTED_MEMORY
+        let result = REQUESTED_MEMORY
             .scope(lookup, async {
                 crate::acquisition::FRAME
                     .scope(frame, self.transfer_assignment_input(batch, continuing))
@@ -136,7 +136,14 @@ impl Executor {
                     .action(&mut preview)
                     .await
             })
-            .await
+            .await;
+        if result
+            .as_ref()
+            .is_ok_and(|input| stream::retains_preview(&input.tool_calls))
+        {
+            self.preview_guard = preview.take_guard();
+        }
+        result
     }
 
     async fn transfer_assignment_input(

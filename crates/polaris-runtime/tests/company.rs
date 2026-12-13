@@ -3221,3 +3221,115 @@ async fn quality_role_and_original_prefix_survive_accepted_round_boundary() {
     assert_eq!(current["new_review_subject"],true);
     assert!(current["goal"].as_str().unwrap().contains("CURRENT_SCOPE_MARKER"));
 }
+
+#[tokio::test]
+async fn outputted_reply_stays_visible_during_quality_review_and_upgrades_in_place() {
+    struct BlockingQuality {
+        entered: Notify,
+        release: Notify,
+        verdicts: Mutex<VecDeque<Value>>,
+    }
+
+    #[async_trait]
+    impl LlmClient for BlockingQuality {
+        async fn complete(&self, _request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            let verdict = self.verdicts.lock().unwrap().pop_front().expect("verdict");
+            Ok(response(verdict))
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let reply_text = "## 修改结果\n已完成写入并核对。";
+    let root = Script::new(vec![
+        edit("result.txt", "verified content"),
+        json!({"step":"reply","summary":reply_text}),
+    ]);
+    let quality = Arc::new(BlockingQuality {
+        entered: Notify::new(),
+        release: Notify::new(),
+        verdicts: Mutex::new(VecDeque::from([json!({"passed":true,"reason":"Verified"})])),
+    });
+    let (runner, store) = setup(
+        &work,
+        &db,
+        root,
+        Script::new(vec![]),
+        Script::new(vec![]),
+        quality.clone(),
+    )
+    .await;
+    let task = runner.prepare("Write result.txt".into()).await.unwrap();
+    let run = tokio::spawn(async move { runner.run_prepared(task).await });
+
+    tokio::time::timeout(Duration::from_secs(5), quality.entered.notified())
+        .await
+        .expect("quality review should start");
+
+    let during_qa = store.chat_messages(task).await.unwrap();
+    let published: Vec<_> = during_qa.iter().filter(|m| m.content == reply_text).collect();
+    assert_eq!(published.len(), 1, "reply must be published before QA finishes");
+    assert_eq!(published[0].kind, ChatKind::Reply);
+    assert!(!during_qa.iter().any(|m| m.kind == ChatKind::Delivery));
+    let published_id = published[0].id;
+
+    quality.release.notify_one();
+    let report = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+
+    let after_qa = store.chat_messages(task).await.unwrap();
+    let final_matches: Vec<_> = after_qa.iter().filter(|m| m.content == reply_text).collect();
+    assert_eq!(final_matches.len(), 1, "reply must upgrade in place without duplication");
+    assert_eq!(final_matches[0].id, published_id);
+    assert_eq!(final_matches[0].kind, ChatKind::Delivery);
+}
+
+#[tokio::test]
+async fn rejected_reply_remains_in_chat_and_revised_delivery_is_published_after_repair() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let first_reply = "初版回复：已完成修改";
+    let revised_reply = "修订后回复：已补齐最终内容";
+    let root = Script::new(vec![
+        edit("result.txt", "draft"),
+        json!({"step":"reply","summary":first_reply}),
+        edit("result.txt", "final"),
+        json!({"step":"done","summary":revised_reply}),
+    ]);
+    let quality = Script::new(vec![
+        json!({"passed":false,"reason":"result.txt still has draft"}),
+        json!({"passed":true,"reason":"final content verified"}),
+    ]);
+    let (runner, store) = setup(
+        &work,
+        &db,
+        root,
+        Script::new(vec![]),
+        Script::new(vec![]),
+        quality,
+    )
+    .await;
+    let task = runner.prepare("Write final result.txt".into()).await.unwrap();
+    let report = runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+
+    let messages = store.chat_messages(task).await.unwrap();
+    assert!(messages
+        .iter()
+        .any(|m| m.kind == ChatKind::Reply && m.content == first_reply));
+    assert!(!messages
+        .iter()
+        .any(|m| m.kind == ChatKind::Delivery && m.content == first_reply));
+    let deliveries: Vec<_> = messages
+        .iter()
+        .filter(|m| m.kind == ChatKind::Delivery)
+        .collect();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].content, revised_reply);
+}

@@ -91,6 +91,13 @@ struct PendingEffect {
     description: String,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct PublishedReply {
+    message_id: uuid::Uuid,
+    summary_hash: String,
+    user_seq: u64,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ReviewProgress {
     revisions: u64,
@@ -104,6 +111,8 @@ struct ReviewProgress {
     rejected: Option<RejectedDelivery>,
     reviewed_text_revision: bool,
     proposal: Option<(String, u64)>,
+    #[serde(default)]
+    published_reply: Option<PublishedReply>,
     acceptance_checks: Vec<crate::verification::CheckResult>,
     receipt_revision: Option<(Option<[u8; 32]>, u64)>,
     unresolved_revision: Option<Vec<(String, i64)>>,
@@ -116,6 +125,7 @@ impl ReviewProgress {
     fn clear_proposal(&mut self) {
         self.proposal = None;
         self.outcome = None;
+        self.published_reply = None;
     }
 
     fn verification(&self, preserve_prior: bool) -> Verification {
@@ -566,6 +576,7 @@ impl RunContext {
                 };
                 if let Some(summary) = completion {
                     if executor.last_step_blocked() {
+                        executor.clear_preview();
                         return Err(OrchestratorError::Blocked(summary));
                     }
                     // Independent execution is part of the creating role's
@@ -584,6 +595,7 @@ impl RunContext {
                         }
                     }
                     if let Some(child) = active_child {
+                        executor.clear_preview();
                         control.review.clear_proposal();
                         executor.checkpoint(Some(&control), None).await?;
                         let status = Box::pin(self.wait_owned_task(node, &mut executor, user_seq, &mut control, child.id, false)).await?;
@@ -599,6 +611,7 @@ impl RunContext {
                         self.process_chat().await?;
                         let unfinished = self.runner.store.interrupted_members(self.task, node.id, self.chat_start).await?;
                         if !unfinished.is_empty() {
+                            executor.clear_preview();
                             let reason = format!("仍有未完成的成员请求（角色 ID、消息序号）：{}。继续原角色处理这些请求，核验实际执行和合并；不得代答或把未完成请求标为成功。",
                                 serde_json::to_string(&unfinished).unwrap_or_default());
                             if control.review.unresolved_revision.as_ref() == Some(&unfinished) {
@@ -627,6 +640,7 @@ impl RunContext {
                     let mut fingerprint = evidence.as_ref().map(|e| e.fingerprint);
                     let artifacts = if let Some(files) = executor.delivery_files() {
                         if !is_root {
+                            executor.clear_preview();
                             executor.inject_intervention("Only the root assistant can deliver files to the user. Return their paths to your parent using done.".into());
                             control.review.clear_proposal();
                             executor.checkpoint(Some(&control), None).await?;
@@ -642,6 +656,7 @@ impl RunContext {
                         {
                             Ok(artifacts) => artifacts,
                             Err(error) => {
+                                executor.clear_preview();
                                 executor.inject_intervention(format!("File delivery failed validation: {error}. Correct the files or paths and use deliver again. No attachment was delivered."));
                                 control.review.clear_proposal();
                                 executor.checkpoint(Some(&control), None).await?;
@@ -713,6 +728,7 @@ impl RunContext {
                                     || control.review.reviewed_text_revision
                                     || previous.summary.trim() == summary.trim()
                                 {
+                                    executor.clear_preview();
                                     control.review.clear_proposal();
                                     executor.inject_intervention(previous.reason.clone());
                                     executor.checkpoint(Some(&control), None).await?;
@@ -807,9 +823,37 @@ impl RunContext {
                         review_reasons.sort();
                         review_reasons.dedup();
                         review_goal.push_str(&format!("\nRequired independent review scope: {}", review_reasons.join("; ")));
-                        // Serialize the shared role's running/completed pair and verdict,
-                        // not just the model calls inside QualityGate.
-                        let _review = self.qa_node.lock().await;
+                        // Publish the assistant's already-outputted reply immediately so QA
+                        // never hides or blocks it while running independent verification.
+                        if is_root {
+                            let summary_hash = crate::util::hash(&summary);
+                            let already_published = control
+                                .review
+                                .published_reply
+                                .as_ref()
+                                .is_some_and(|p| p.summary_hash == summary_hash && p.user_seq == user_seq);
+                            if !already_published {
+                                let message = self
+                                    .runner
+                                    .store
+                                    .role_message(
+                                        self.task,
+                                        node.id,
+                                        vec![],
+                                        ChatKind::Reply,
+                                        summary.clone(),
+                                        None,
+                                    )
+                                    .await?;
+                                control.review.published_reply = Some(PublishedReply {
+                                    message_id: message.id,
+                                    summary_hash,
+                                    user_seq,
+                                });
+                                executor.checkpoint(Some(&control), None).await?;
+                            }
+                        }
+                        executor.disarm_preview();
                         let _review_guard = GenerationStatusGuard::new(
                             self.runner.store.clone(),
                             self.task,
@@ -817,6 +861,9 @@ impl RunContext {
                             "正在独立质检交付内容".into(),
                             None,
                         );
+                        // Serialize the shared role's running/completed pair and verdict,
+                        // not just the model calls inside QualityGate.
+                        let _review = self.qa_node.lock().await;
                         let tokens_used = self.usage.lock().await.tokens_used;
                         let review_tokens_left = self.runner.config.budget.max_tokens
                             .map(|limit| limit.saturating_sub(tokens_used));
@@ -913,20 +960,31 @@ impl RunContext {
                             self.process_chat().await?;
                         }
                         if stop.is_cancelled() {
+                            executor.clear_preview();
                             return Err(OrchestratorError::Cancelled);
                         }
                         if self.request_revision(node).await? != user_seq {
+                            executor.clear_preview();
                             control.review.clear_proposal();
                             executor.checkpoint(Some(&control), None).await?;
                             continue;
                         }
+                        let published_message = control
+                            .review
+                            .published_reply
+                            .as_ref()
+                            .filter(|p| p.user_seq == user_seq && p.summary_hash == crate::util::hash(&summary))
+                            .map(|p| p.message_id);
                         if node.parent_id.is_some()
                             || self.runner.store.finish_reviewed_chat(
                                 self.task, user_seq, node.id, &summary, answer_status, &artifacts,
+                                published_message,
                             ).await?
                         {
+                            executor.clear_preview();
                             return Ok(ReviewedCompletion { summary, revision: user_seq, preserved_status: answer_status });
                         }
+                        executor.clear_preview();
                         control.review.clear_proposal();
                         executor.checkpoint(Some(&control), None).await?;
                         continue;
@@ -1119,6 +1177,7 @@ impl RunContext {
         let depth = control.pending_effects.len();
         match self.work_during_delegation_inner(parent, executor, trigger, control).await {
             Err(OrchestratorError::Role(error)) => {
+                executor.clear_preview();
                 let reason = crate::util::scrub(&error.to_string());
                 self.role_event(parent, executor.model(), RoleStatus::Failed,
                     reason.clone(), TokenUsage::default()).await?;
@@ -1215,6 +1274,7 @@ impl RunContext {
                             Some(crate::chat::ChatReply::completed(summary.clone()))
                         }
                         [ExecutorStep::Deliver { .. }] => {
+                            executor.clear_preview();
                             executor.begin_waiting_request(serde_json::json!({
                                 "instruction":"Do not close the parent or claim file delivery while delegation is active. Finish the current addressed request with a linked reply; deliver files at the final root boundary."
                             }));
@@ -1268,6 +1328,7 @@ impl RunContext {
                         ).await?;
                     }
                 }
+                executor.clear_preview();
                 executor.begin_waiting_request(serde_json::json!({
                     "type":"waiting_request_handled",
                     "instruction":"This addressed request or supervision event is handled. Resume the original delegation and continue the parent task when the batch completes."

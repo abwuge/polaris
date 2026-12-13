@@ -250,20 +250,34 @@ fn partial_json_extractor_and_tool_preview_expose_streaming_fields() {
         extract_partial_json_string(raw, "new").as_deref(),
         Some("new\nli")
     );
-    let (status, detail) = render_tool_preview("replace", raw, false);
+    let (status, text, detail) = render_tool_preview("replace", raw, false);
     assert!(status.contains("正在准备修改文件 App.svelte"));
     assert!(status.contains("更新状态"));
+    assert!(text.is_none());
     let detail = detail.expect("replace preview detail");
     assert!(detail.contains("-old\n-line"));
     assert!(detail.contains("+new\n+li"));
 
-    let (run_status, run_detail) = render_tool_preview(
+    let (run_status, run_text, run_detail) = render_tool_preview(
         "run",
         r#"{"command":"cargo test --lib","intent":"验证单测"}"#,
         false,
     );
     assert!(run_status.contains("正在准备运行命令"));
+    assert!(run_text.is_none());
     assert_eq!(run_detail.as_deref(), Some("$ cargo test --lib"));
+
+    let (done_status, done_text, done_detail) = render_tool_preview(
+        "done",
+        r###"{"summary":"## 修复完成\n- 支持 **Markdown** 流式渲染"###,
+        false,
+    );
+    assert!(done_status.contains("正在准备整理结果"));
+    assert_eq!(
+        done_text.as_deref(),
+        Some("## 修复完成\n- 支持 **Markdown** 流式渲染")
+    );
+    assert!(done_detail.is_none());
 }
 
 #[tokio::test]

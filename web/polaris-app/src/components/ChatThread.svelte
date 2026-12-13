@@ -614,7 +614,9 @@
             {generation.status || "正在生成回复"}
           </div>
           {#if generation.text}
-            <p>{generation.text}</p>
+            <div class="generation-text">
+              <Markdown text={generation.text} />
+            </div>
           {/if}
           {#if generation.detail}
             <pre class="generation-detail" bind:this={detailViewport}>{generation.detail}</pre>
@@ -986,12 +988,12 @@
     font-size: 12px;
   }
 
-  .generation p {
+  .generation-text {
     margin: 6px 0 0;
     max-width: 860px;
-    white-space: pre-wrap;
     font-size: 14px;
     line-height: 1.62;
+    color: var(--text-primary);
   }
 
   .generation-detail {

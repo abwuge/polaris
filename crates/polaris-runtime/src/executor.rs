@@ -269,6 +269,7 @@ fn has_functions(client: &dyn LlmClient) -> bool {
 pub struct Executor {
     assignment: Option<agent::Assignment>,
     pending_stream: Option<stream::Pending>,
+    preview_guard: Option<stream::PreviewGuard>,
     conversations: bool,
     memory_enabled: bool,
     system: String,
@@ -405,6 +406,7 @@ impl Executor {
         Self {
             assignment: None,
             pending_stream: None,
+            preview_guard: None,
             conversations: false,
             memory_enabled: false,
             system: if has_functions(client.as_ref()) { native::instructions(false,false) } else { EXECUTOR_SYSTEM.into() },
@@ -974,7 +976,10 @@ impl Executor {
                         self.append_context(format!("Your previous reply was rejected before any action was run ({error}). Return ONLY one corrected decision object matching the operation schema."));
                     }
                 }
-                Err(error) => return Err(ExecutorError::Parse(error, response.text)),
+                Err(error) => {
+                    self.clear_preview();
+                    return Err(ExecutorError::Parse(error, response.text));
+                }
             }
         };
 
@@ -1200,6 +1205,16 @@ impl Executor {
         }
         self.state.observations_delivered_through = observations.last().unwrap().0;
         Some(observations)
+    }
+
+    pub(crate) fn clear_preview(&mut self) {
+        self.preview_guard = None;
+    }
+
+    pub(crate) fn disarm_preview(&mut self) {
+        if let Some(mut guard) = self.preview_guard.take() {
+            guard.disarm();
+        }
     }
 
     pub(crate) fn terminal_summary(&self) -> Option<String> {

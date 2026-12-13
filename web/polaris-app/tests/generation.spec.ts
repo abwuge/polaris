@@ -56,14 +56,14 @@ test('replaces the preview in its own conversation and keeps it out of group cha
   preview(assistant.id, '正在生成回复', '新稿 <img src="preview">');
   preview(assistant.id, '正在生成回复', '其他任务', 'layout-task-1');
   preview(worker.id, '正在准备工具', '执行者草稿');
-  await expect(stream.locator('.generation p')).toHaveText('新稿 <img src="preview">');
+  await expect(stream.locator('.generation .markdown')).toHaveText('新稿');
   await expect(stream.locator('img')).toHaveCount(0);
   await page.getByRole('button', { name: '成员', exact: true }).click();
   const member = page.getByRole('button', { name: /^测试执行者/ });
   await expect(member).toContainText('正在准备工具');
   await expect(page.getByText('执行者草稿')).toHaveCount(0);
   await member.click();
-  await expect(stream.locator('.generation p')).toHaveText('执行者草稿');
+  await expect(stream.locator('.generation .markdown')).toHaveText('执行者草稿');
   await page.getByRole('tab', { name: /群聊/ }).click();
   await expect(stream.locator('.generation')).toHaveCount(0);
   await page.getByRole('tab', { name: '助理' }).click();
@@ -74,6 +74,72 @@ test('replaces the preview in its own conversation and keeps it out of group cha
   preview(assistant.id, '');
   await expect(stream.locator('.generation')).toHaveCount(0);
   await expect(member).toContainText('正在准备工具');
+});
+
+test('renders streaming conversation text as markdown incrementally', async ({ page }) => {
+  const { preview } = await openTask(page);
+  const stream = page.locator('.chat-stream');
+  const markdown = stream.locator('.generation .markdown');
+
+  preview(
+    assistant.id,
+    '正在生成回复',
+    '## 进展\n\n已修复 **流式渲染** 与 `Markdown`：\n\n- 列表项一\n\n```ts\nconst ok = true;',
+  );
+
+  await expect(markdown.locator('h2')).toHaveText('进展');
+  await expect(markdown.locator('strong')).toHaveText('流式渲染');
+  await expect(markdown.locator('p code')).toHaveText('Markdown');
+  await expect(markdown.locator('li')).toHaveText('列表项一');
+  await expect(markdown.locator('pre code')).toContainText('const ok = true;');
+});
+
+test('keeps an outputted reply visible during QA and upgrades it in place on delivery', async ({ page }) => {
+  const { preview, send } = await openTask(page);
+  const stream = page.locator('.chat-stream');
+  const content = '## 结论\n\n已完成 **修复**。';
+
+  preview(assistant.id, '正在生成回复', content);
+  await expect(stream.locator('.generation .markdown strong')).toHaveText('修复');
+
+  const replyMessage = {
+    id: 'reply-during-qa',
+    seq: 1,
+    task_id: task,
+    timestamp: '2026-12-14T01:46:33Z',
+    sender: { type: 'role' as const, role: assistant.id },
+    recipients: [],
+    kind: 'reply' as const,
+    content,
+    tool: null,
+    reply_to: null,
+    quote: null,
+    images: [],
+    private: false,
+    artifacts: [],
+    deliveries: [],
+  };
+
+  send({ type: 'task_chat', task_id: task, messages: [replyMessage] });
+  preview(assistant.id, '正在独立质检交付内容', '');
+
+  const row = stream.locator('#chat-message-reply-during-qa');
+  await expect(row).toBeVisible();
+  await expect(row.locator('.markdown strong')).toHaveText('修复');
+  await expect(row.locator('.delivery-box')).toHaveCount(0);
+  await expect(stream.locator('.generation').getByRole('status')).toHaveText('正在独立质检交付内容');
+
+  send({
+    type: 'task_chat',
+    task_id: task,
+    messages: [{ ...replyMessage, kind: 'delivery' as const }],
+  });
+  preview(assistant.id, '');
+  send({ type: 'task_status_changed', task_id: task, status: 'succeeded' });
+
+  await expect(stream.locator('#chat-message-reply-during-qa')).toHaveCount(1);
+  await expect(row.locator('.delivery-box .markdown strong')).toHaveText('修复');
+  await expect(stream.locator('.generation')).toHaveCount(0);
 });
 
 test('shows live tool details alongside streaming assistant text and clears cleanly', async ({ page }) => {
@@ -87,7 +153,7 @@ test('shows live tool details alongside streaming assistant text and clears clea
     '$ npm run check\n\nsvelte-check running...',
   );
   await expect(stream.getByRole('status')).toHaveText('正在准备运行命令 · 验证测试');
-  await expect(stream.locator('.generation p')).toHaveText('我会先运行测试确认结果。');
+  await expect(stream.locator('.generation .markdown')).toHaveText('我会先运行测试确认结果。');
   await expect(stream.locator('.generation-detail')).toContainText('$ npm run check');
   await expect(stream.locator('.generation-detail')).toContainText('svelte-check running...');
   preview(assistant.id, '');

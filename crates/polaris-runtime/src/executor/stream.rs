@@ -27,12 +27,39 @@ pub(super) struct Pending {
     context: crate::llm::capacity::ObservedContext,
 }
 
+pub(super) struct PreviewGuard {
+    target: Option<Target>,
+}
+
+impl PreviewGuard {
+    pub(super) fn disarm(&mut self) {
+        self.target = None;
+    }
+}
+
+impl Drop for PreviewGuard {
+    fn drop(&mut self) {
+        if let Some((store, task, agent)) = self.target.take() {
+            store.generation_progress(task, agent, String::new(), String::new(), None);
+        }
+    }
+}
+
+pub(super) fn retains_preview(tool_calls: &[FunctionCall]) -> bool {
+    tool_calls.is_empty()
+        || matches!(
+            tool_calls,
+            [call] if matches!(call.name.as_str(), "done" | "deliver")
+        )
+}
+
 pub(super) struct Preview {
     target: Option<Target>,
     secrets: Option<Vec<String>>,
     text: String,
     tool_name: Option<String>,
     tool_args: String,
+    tool_text: Option<String>,
     last: Option<Instant>,
     active: bool,
 }
@@ -439,7 +466,7 @@ fn skip_json_value(raw: &str, i: &mut usize) -> Option<()> {
     None
 }
 
-fn render_tool_preview(name: &str, args: &str, done: bool) -> (String, Option<String>) {
+fn render_tool_preview(name: &str, args: &str, done: bool) -> (String, Option<String>, Option<String>) {
     let prefix = if done { "正在处理" } else { "正在准备" };
     let intent = extract_partial_json_string(args, "intent")
         .map(|s| s.trim().to_owned())
@@ -490,13 +517,7 @@ fn render_tool_preview(name: &str, args: &str, done: bool) -> (String, Option<St
                 (None, None) => None,
             }
         }
-        "done" | "deliver" => extract_partial_json_string(args, "summary")
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| tail_excerpt(&s, 4096).to_owned()),
-        "blocked" => extract_partial_json_string(args, "reason")
-            .filter(|s| !s.trim().is_empty()),
-        "handoff" => extract_partial_json_string(args, "reply")
-            .filter(|s| !s.trim().is_empty()),
+        "done" | "deliver" | "blocked" | "handoff" => None,
         _ => extract_partial_json_string(args, "query")
             .or_else(|| extract_partial_json_string(args, "content"))
             .or_else(|| extract_partial_json_string(args, "prompt"))
@@ -505,7 +526,17 @@ fn render_tool_preview(name: &str, args: &str, done: bool) -> (String, Option<St
             .map(|s| tail_excerpt(&s, 2048).to_owned()),
     };
 
-    (status, detail)
+    let text = match name {
+        "done" | "deliver" => extract_partial_json_string(args, "summary")
+            .filter(|s| !s.trim().is_empty()),
+        "blocked" => extract_partial_json_string(args, "reason")
+            .filter(|s| !s.trim().is_empty()),
+        "handoff" => extract_partial_json_string(args, "reply")
+            .filter(|s| !s.trim().is_empty()),
+        _ => None,
+    };
+
+    (status, text, detail)
 }
 
 impl Preview {
@@ -523,17 +554,41 @@ impl Preview {
         {
             return;
         }
-        let visible = if self.text.is_empty() {
-            String::new()
-        } else {
-            preview_text(&self.text, self.secrets.as_deref())
+        let combined = match (self.text.trim().is_empty(), self.tool_text.as_deref()) {
+            (true, None) => None,
+            (false, None) => Some(std::borrow::Cow::Borrowed(self.text.as_str())),
+            (true, Some(t)) => Some(std::borrow::Cow::Borrowed(t)),
+            (false, Some(t)) => {
+                let existing = self.text.trim();
+                if t.trim_start().starts_with(existing) {
+                    Some(std::borrow::Cow::Borrowed(t))
+                } else {
+                    Some(std::borrow::Cow::Owned(format!(
+                        "{}\n\n{t}",
+                        self.text.trim_end()
+                    )))
+                }
+            }
         };
+        let visible = combined
+            .map(|text| preview_text(&text, self.secrets.as_deref()))
+            .unwrap_or_default();
         let status = preview_text(&status, self.secrets.as_deref());
         let detail = detail
             .map(|d| preview_text(&d, self.secrets.as_deref()))
             .filter(|d| !d.is_empty());
         store.generation_progress(*task, *agent, status, visible, detail);
         self.last = partial.then(Instant::now);
+    }
+
+    pub(super) fn take_guard(&mut self) -> Option<PreviewGuard> {
+        if !self.active {
+            return None;
+        }
+        self.active = false;
+        self.target.take().map(|target| PreviewGuard {
+            target: Some(target),
+        })
     }
 
     fn deactivate(&mut self) {
@@ -560,6 +615,7 @@ impl Preview {
                 let status = format!("正在准备{}", tool_action_label(&name));
                 self.tool_name = Some(name);
                 self.tool_args.clear();
+                self.tool_text = None;
                 self.send(status, None, false);
             }
             StreamEvent::ToolDelta(delta) => {
@@ -569,20 +625,24 @@ impl Preview {
                     self.tool_args.push_str(take);
                 }
                 if let Some(name) = self.tool_name.clone() {
-                    let (status, detail) = render_tool_preview(&name, &self.tool_args, false);
+                    let (status, text, detail) = render_tool_preview(&name, &self.tool_args, false);
+                    self.tool_text = text;
                     self.send(status, detail, true);
                 }
             }
             StreamEvent::ToolDone(call) => {
                 self.tool_name = Some(call.name.clone());
                 self.tool_args = call.arguments.clone();
-                let (status, detail) = render_tool_preview(&call.name, &call.arguments, true);
+                let (status, text, detail) =
+                    render_tool_preview(&call.name, &call.arguments, true);
+                self.tool_text = text;
                 self.send(status, detail, false);
             }
             StreamEvent::Retry(status) => {
                 self.text.clear();
                 self.tool_name = None;
                 self.tool_args.clear();
+                self.tool_text = None;
                 self.send(status, None, false);
             }
         }
@@ -596,7 +656,8 @@ impl Drop for Preview {
 }
 
 impl Executor {
-    pub(super) async fn start_preview(&self) -> Preview {
+    pub(super) async fn start_preview(&mut self) -> Preview {
+        self.disarm_preview();
         let secrets = match &self.durable {
             Some((store, ..)) => store.cached_secrets().await,
             None => None,
@@ -607,6 +668,7 @@ impl Executor {
             text: String::new(),
             tool_name: None,
             tool_args: String::new(),
+            tool_text: None,
             last: None,
             active: true,
         };
@@ -676,23 +738,38 @@ impl Executor {
                 let dispatch = !linked && native::decision(&call, tools)
                         .and_then(|value| self.decode(&value.to_string(), waiting)).is_ok();
                 if dispatch {
-                    let commentary = preview
+                    let retain = retains_preview(std::slice::from_ref(&call));
+                    let (commentary, guard) = preview
                         .lock()
                         .ok()
                         .map(|mut view| {
                             let text = std::mem::take(&mut view.text);
-                            view.deactivate();
-                            text
+                            let guard = if retain {
+                                view.take_guard()
+                            } else {
+                                view.deactivate();
+                                None
+                            };
+                            (text, guard)
                         })
                         .unwrap_or_default();
+                    self.preview_guard = guard;
                     self.pending_stream = Some(Pending {future: Mutex::new(future), call:call.clone(), context});
                     return Ok(LlmResponse{tool_calls:vec![call], text:commentary, usage:TokenUsage::default(),replay:None});
                 }
                 future.await
             }
         };
+        let retain = result
+            .0
+            .as_ref()
+            .is_ok_and(|response| retains_preview(&response.tool_calls));
         if let Ok(mut view) = preview.lock() {
-            view.deactivate();
+            if retain {
+                self.preview_guard = view.take_guard();
+            } else {
+                view.deactivate();
+            }
         }
         self.finish_inference(result, context)
     }
