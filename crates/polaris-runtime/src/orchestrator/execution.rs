@@ -341,8 +341,7 @@ impl RunContext {
     }
     async fn request_revision(&self, node: &AgentNode) -> Result<u64> {
         if node.id == self.root {
-            Ok(self.runner.store.latest_user_message(self.task).await?
-                .max(self.runner.store.latest_role_request(self.task, node.id).await?))
+            Ok(self.runner.store.latest_root_request(self.task, node.id).await?)
         } else {
             Ok(self.runner.store.latest_role_request(self.task, node.id).await?)
         }

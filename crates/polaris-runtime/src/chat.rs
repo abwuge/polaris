@@ -1047,7 +1047,10 @@ impl Store {
              WHERE id=? AND status='running'
                AND NOT EXISTS(
                    SELECT 1 FROM chat_messages m WHERE m.task_id=? AND m.seq>?
-                     AND (m.sender_type IN ('user','conversation')
+                     AND ((m.sender_type IN ('user','conversation')
+                           AND (m.private=0
+                                OR m.recipient_count=0
+                                OR EXISTS (SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?)))
                           OR (m.kind='handoff' AND EXISTS (
                               SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?
                           )))
@@ -1067,6 +1070,7 @@ impl Store {
         .bind(task.0.to_string())
         .bind(task.0.to_string())
         .bind(reviewed_user_seq as i64)
+        .bind(&role_id)
         .bind(&role_id)
         .bind(task.0.to_string())
         .bind(prior_status.is_none())
@@ -1199,6 +1203,29 @@ impl Store {
                AND (m.sender_type IN ('user','conversation') OR m.kind='handoff')",
         )
         .bind(task.0.to_string())
+        .bind(role.0.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(seq.unwrap_or(0) as u64)
+    }
+
+    /// Revision of inbound requests that can affect the root role's delivery:
+    /// public/unaddressed user or peer messages plus private messages and
+    /// handoffs addressed to the root role. Private DMs to another role (e.g.
+    /// asking quality review for status) do not invalidate a passed root delivery.
+    pub(crate) async fn latest_root_request(&self, task: TaskId, role: AgentId) -> Result<u64> {
+        let seq: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(m.seq) FROM chat_messages m
+             WHERE m.task_id=?
+               AND ((m.sender_type IN ('user','conversation')
+                     AND (m.private=0
+                          OR m.recipient_count=0
+                          OR EXISTS (SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?)))
+                    OR (m.kind='handoff'
+                        AND EXISTS (SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?)))",
+        )
+        .bind(task.0.to_string())
+        .bind(role.0.to_string())
         .bind(role.0.to_string())
         .fetch_one(&self.pool)
         .await?;
@@ -2319,5 +2346,77 @@ mod tests {
             Some(quote)
         );
         assert_eq!(sent.reply_to, None);
+    }
+
+    #[tokio::test]
+    async fn private_dm_to_quality_gate_does_not_invalidate_root_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.sqlite")).await.unwrap();
+        let task = store.queue_task("deliver feature".into(), "/work", false).await.unwrap();
+        let root = store.agents(task).await.unwrap().remove(0);
+        let qa = AgentId::new();
+        store
+            .put_agent(&AgentNode {
+                id: qa,
+                parent_id: None,
+                role: AgentRole::QualityGate,
+                title: "QA".into(),
+                ..root.clone()
+            })
+            .await
+            .unwrap();
+        store.set_task_status(task, TaskStatus::Running).await.unwrap();
+
+        let initial_rev = store.latest_root_request(task, root.id).await.unwrap();
+        assert_eq!(initial_rev, 0);
+
+        // User privately asks QA about progress while QA is reviewing root's delivery.
+        let dm = store
+            .submit_user_message(UserMessage {
+                task,
+                id: Uuid::new_v4(),
+                content: "What is the review status?".into(),
+                recipients: vec![qa],
+                broadcast: false,
+                confirmation: None,
+                private: true,
+                quote: None,
+                images: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(dm.private);
+        // Root revision must NOT advance for a private DM addressed only to QA.
+        assert_eq!(store.latest_root_request(task, root.id).await.unwrap(), initial_rev);
+
+        // While QA's DM is still pending, root cannot close yet.
+        assert!(
+            !store
+                .finish_reviewed_chat(task, initial_rev, root.id, "final delivery", None, &[], None)
+                .await
+                .unwrap()
+        );
+
+        // Once QA answers the DM without handing off to root, root's passed delivery commits cleanly.
+        store
+            .complete_chat_delivery(
+                task,
+                qa,
+                dm.id,
+                ChatReply::text("Review is running.".into()),
+                true,
+                ReplySettlement::Final,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.latest_root_request(task, root.id).await.unwrap(), initial_rev);
+        assert!(
+            store
+                .finish_reviewed_chat(task, initial_rev, root.id, "final delivery", None, &[], None)
+                .await
+                .unwrap()
+        );
+        let (finished, _) = store.get_task(task).await.unwrap();
+        assert_eq!(finished.status, TaskStatus::Succeeded);
     }
 }

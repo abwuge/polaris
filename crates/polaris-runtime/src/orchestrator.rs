@@ -507,7 +507,9 @@ impl Orchestrator {
                     AgentStatus::Running | AgentStatus::Waiting | AgentStatus::Pending
                 ) {
                     node.status =
-                        if status == TaskStatus::Succeeded && node.role == AgentRole::QualityGate {
+                        if (status == TaskStatus::Succeeded || (replied_only && result.is_ok()))
+                            && node.role == AgentRole::QualityGate
+                        {
                             AgentStatus::Succeeded
                         } else if status == TaskStatus::Failed {
                             AgentStatus::Failed
