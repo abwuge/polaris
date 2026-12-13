@@ -93,7 +93,9 @@
       {#if session.modelCatalogs[reasoning.provider_id]?.status === "loading"}
         <LoaderCircle size={13} class="spin" aria-label="正在加载模型目录" />
       {:else if allRoles}
-        <Users size={13} /> 全员
+        <span class="all-roles-badge" data-all-roles="true" title="应用到全部角色">
+          <Users size={13} />
+        </span>
       {:else}
         <Sparkles size={13} />
       {/if}
@@ -103,7 +105,7 @@
   {#if open}
     <div id={listId} class="task-control-popup" aria-label="主模型列表">
       <label class="switch-row">
-        所有角色使用此模型和强度
+        应用到全部角色
         <input type="checkbox" role="switch" bind:checked={allRoles} />
       </label>
       {#each connections as provider (provider.profile.id)}
@@ -137,6 +139,12 @@
 </div>
 
 <style>
+  .all-roles-badge {
+    display: inline-flex;
+    align-items: center;
+    color: var(--link-color);
+  }
+
   .switch-row {
     display: flex;
     justify-content: space-between;

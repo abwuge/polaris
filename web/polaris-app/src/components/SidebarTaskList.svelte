@@ -188,14 +188,15 @@
     type="button"
     class="group-more-btn"
     aria-expanded={expanded}
+    aria-label={expanded ? "收起" : `展开其余 ${hiddenCount} 条`}
+    title={expanded ? "收起" : `展开其余 ${hiddenCount} 条`}
     onclick={() => toggleGroupMore(groupKey)}
   >
     {#if expanded}
-      <ChevronUp size={12} />
-      <span>收起</span>
+      <ChevronUp size={13} />
     {:else}
       <ChevronDown size={12} />
-      <span>展开其余 {hiddenCount} 条</span>
+      <span class="tabular">+{hiddenCount}</span>
     {/if}
   </button>
 {/snippet}

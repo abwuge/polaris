@@ -47,19 +47,9 @@
         <span class="mem-slash"></span>
       {/if}
     </span>
-    <span class="mem-label">
-      {#if compact}
-        {enabled ? "记忆开" : "记忆关"}
-      {:else}
-        {enabled ? "长期记忆 · 开" : "长期记忆 · 关"}
-      {/if}
-    </span>
-    {#if enabled}
-      <span class="mem-dot" aria-hidden="true"></span>
-    {/if}
   </button>
   <span class="tooltip" id={tooltipId} role="tooltip">
-    {enabled ? "长期记忆已开启（点击关闭）" : "长期记忆已关闭（点击开启）"}
+    {enabled ? "本任务使用长期记忆（点击停用）" : "本任务已停用长期记忆（点击启用）"}
   </span>
 </span>
 
@@ -72,12 +62,11 @@
   .mem-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 4px 10px;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    padding: 0;
     border-radius: var(--radius-pill);
-    font-size: 12px;
-    font-weight: 550;
-    line-height: 1.3;
     transition:
       background 0.14s ease,
       border-color 0.14s ease,
@@ -85,8 +74,8 @@
   }
 
   .mem-pill.compact {
-    padding: 4px 8px;
-    font-size: 11.5px;
+    width: 28px;
+    height: 28px;
   }
 
   .mem-pill.on {
@@ -121,27 +110,20 @@
 
   .mem-slash {
     position: absolute;
-    width: 16px;
+    width: 17px;
     height: 1.5px;
     background: currentColor;
     transform: rotate(-45deg);
     border-radius: 1px;
   }
 
-  .mem-dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: currentColor;
-    flex-shrink: 0;
-  }
-
   .tooltip {
     position: absolute;
     inset-block-start: calc(100% + 6px);
     inset-inline-end: 0;
-    z-index: 10;
+    z-index: 20;
     visibility: hidden;
+    pointer-events: none;
     padding: 4px 8px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);

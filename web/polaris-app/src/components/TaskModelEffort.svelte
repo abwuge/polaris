@@ -175,7 +175,6 @@
 >
   {#if adjustable}
     <div class="effort-float" aria-hidden="true">
-      <span class="float-label">思考强度</span>
       <strong class="float-level">{levelLabel}</strong>
     </div>
   {/if}
@@ -188,6 +187,8 @@
     type="button"
     bind:this={button}
     {disabled}
+    title={adjustable ? `思考强度：${levelLabel}（横拖调档）` : levelLabel ? `思考强度：${levelLabel}` : undefined}
+    data-effort={effort || undefined}
     aria-label={label}
     aria-expanded={expanded}
     aria-controls={listId}
@@ -220,7 +221,19 @@
     {/if}
     <span class="effort-inner">
       {@render children()}
-      {#if levelLabel}<span class="effort-pill-tag">{levelLabel}</span>{/if}
+      {#if adjustable}
+        <span class="effort-bars" aria-hidden="true">
+          {#each levels as _, barIdx (barIdx)}
+            <span
+              class="effort-bar"
+              class:active={barIdx <= index}
+              style:--bar-h={`${Math.round(35 + ((barIdx + 1) / levels.length) * 65)}%`}
+            ></span>
+          {/each}
+        </span>
+      {:else if levelLabel}
+        <span class="effort-pill-tag">{levelLabel}</span>
+      {/if}
     </span>
   </button>
 
@@ -350,6 +363,27 @@
     pointer-events: none;
   }
 
+  .effort-bars {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 11px;
+    flex-shrink: 0;
+  }
+
+  .effort-bar {
+    width: 2.5px;
+    height: var(--bar-h, 60%);
+    border-radius: 1px;
+    background: var(--border-strong);
+    transition: background 0.14s ease, transform 0.14s ease;
+  }
+
+  .effort-bar.active {
+    background: var(--link-color);
+  }
+
   .effort-pill-tag {
     margin-left: auto;
     font-size: 10.5px;
@@ -373,8 +407,7 @@
     z-index: 30;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
+    padding: 3px 9px;
     border-radius: var(--radius-pill);
     background: var(--bg-surface);
     border: 1px solid var(--link-color);
@@ -390,10 +423,6 @@
   .effort-control.is-focused .effort-float {
     opacity: 1;
     transform: translateX(-50%) translateY(0) scale(1);
-  }
-
-  .float-label {
-    color: var(--text-muted);
   }
 
   .float-level {

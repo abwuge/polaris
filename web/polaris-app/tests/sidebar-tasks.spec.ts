@@ -76,27 +76,31 @@ test('groups sidebar tasks into recent (capped at 8 without expand), projects (5
   const alphaGroup = projects.locator('.project-group[data-workspace="/workspace/alpha"]');
   const betaGroup = projects.locator('.project-group[data-workspace="/workspace/beta"]');
   await expect(alphaGroup.locator('.task-item')).toHaveCount(5);
-  await expect(alphaGroup.locator('.group-more-btn')).toHaveText('展开其余 4 条');
+  await expect(alphaGroup.locator('.group-more-btn')).toHaveText('+4');
+  await expect(alphaGroup.locator('.group-more-btn')).toHaveAccessibleName('展开其余 4 条');
   await expect(betaGroup.locator('.task-item')).toHaveCount(5);
   await expect(betaGroup.locator('.group-more-btn')).toHaveCount(0);
 
   await alphaGroup.locator('.group-more-btn').click();
   await expect(alphaGroup.locator('.task-item')).toHaveCount(9);
-  await expect(alphaGroup.locator('.group-more-btn')).toHaveText('收起');
+  await expect(alphaGroup.locator('.group-more-btn')).toHaveText('');
+  await expect(alphaGroup.locator('.group-more-btn')).toHaveAccessibleName('收起');
   await alphaGroup.locator('.group-more-btn').click();
   await expect(alphaGroup.locator('.task-item')).toHaveCount(5);
 
   // Clicking '+' on a workspace group selects that workspace and opens new task composer
   await betaGroup.locator('.project-head').hover();
   await betaGroup.getByRole('button', { name: '在 beta 新建任务' }).click();
-  await expect(page.getByRole('heading', { name: '新建任务' })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: '任务目标' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '新建任务' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: '更换工作目录', exact: true })).toHaveAttribute('title', '/workspace/beta');
 
   // 3. Flat chronological All section: purely sorted by updated_at desc, default 5 rows + expand
   const all = page.locator('[data-section="all"]');
   await expect(all.locator('.task-item')).toHaveCount(5);
   await expect(all.locator('.task-item').first()).toHaveText('Beta 最新完成');
-  await expect(all.locator('.group-more-btn')).toHaveText('展开其余 9 条');
+  await expect(all.locator('.group-more-btn')).toHaveText('+9');
+  await expect(all.locator('.group-more-btn')).toHaveAccessibleName('展开其余 9 条');
   await all.locator('.group-more-btn').click();
   await expect(all.locator('.task-item')).toHaveCount(14);
 

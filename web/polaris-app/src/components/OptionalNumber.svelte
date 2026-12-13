@@ -1,30 +1,60 @@
 <script lang="ts">
+  import InfoHint from "./InfoHint.svelte";
+
   let {
     label,
     value = $bindable(),
     min = 1,
     placeholder = "不设限",
+    unit = "",
+    hint = "",
   }: {
     label: string;
     value: number | null;
     min?: number;
     placeholder?: string;
+    unit?: string;
+    hint?: string;
   } = $props();
 </script>
 
 <div class="field">
-  <span class="field-label">{label}</span>
-  <input
-    type="number"
-    aria-label={label}
-    {min}
-    {placeholder}
-    value={value ?? ""}
-    oninput={(event) => {
-      value =
-        event.currentTarget.value === ""
-          ? null
-          : event.currentTarget.valueAsNumber;
-    }}
-  />
+  <span class="field-label">
+    <span>{label}</span>
+    {#if hint}
+      <InfoHint text={hint} label={`${label}说明`} />
+    {/if}
+  </span>
+  {#if unit}
+    <div class="unit-input">
+      <input
+        type="number"
+        aria-label={label}
+        {min}
+        {placeholder}
+        value={value ?? ""}
+        oninput={(event) => {
+          value =
+            event.currentTarget.value === ""
+              ? null
+              : event.currentTarget.valueAsNumber;
+        }}
+      />
+      <span class="unit-suffix" aria-hidden="true">{unit}</span>
+    </div>
+  {:else}
+    <input
+      type="number"
+      aria-label={label}
+      {min}
+      {placeholder}
+      value={value ?? ""}
+      oninput={(event) => {
+        value =
+          event.currentTarget.value === ""
+            ? null
+            : event.currentTarget.valueAsNumber;
+      }}
+    />
+  {/if}
 </div>

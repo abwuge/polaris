@@ -81,7 +81,7 @@ test('a finite token limit blocks agent work and editing the limit keeps the pen
   await expect(adjust).toBeVisible();
   await goal.fill('keep this draft');
   await trigger.click();
-  await page.getByRole('switch', { name: '所有角色使用此模型和强度' }).check();
+  await page.getByRole('switch', { name: '应用到全部角色' }).check();
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: '停用本次任务的长期记忆' }).click();
   await expect(start).toBeDisabled();
@@ -97,7 +97,7 @@ test('a finite token limit blocks agent work and editing the limit keeps the pen
   await page.getByRole('button', { name: '返回', exact: true }).click();
   await expect(adjust).toHaveCount(0);
   await expect(goal).toHaveValue('keep this draft');
-  await expect(trigger).toContainText('全员');
+  await expect(trigger.locator('[data-all-roles="true"]')).toBeVisible();
   await start.click();
   await expect.poll(() => submitted.length).toBe(1);
   expect(submitted[0]).toMatchObject({
@@ -115,7 +115,7 @@ test('a failed catalog cannot submit a guessed effort or stale agent default', a
   await expect(start).toBeDisabled();
   await goal.press('Control+Enter');
   await retry.click();
-  await expect(page.getByRole('button', { name: /切换主模型/ })).toContainText('fast');
+  await expect(page.getByRole('button', { name: /切换主模型/ })).toHaveAttribute('data-effort', 'fast');
   await start.click();
   await expect.poll(() => submitted.length).toBe(1);
   expect(submitted[0].reasoning).toEqual({ provider_id: providerId, model: 'suite', effort: 'fast' });
@@ -131,7 +131,7 @@ test('a capped API task flags only incompatible manual roles and can pin the API
       tech_director: { profile_id: 'api', model_override: 'suite' },
     },
   });
-  const warning = page.getByText('执行者、质检负责人使用的模型不支持任务 token 限额。');
+  const warning = page.getByText('执行者、质检负责人不支持 token 限额');
   const pin = page.getByRole('button', { name: '本次全用主模型' });
   const goal = page.getByRole('textbox', { name: '任务目标' });
   await goal.fill('keep the limit');
@@ -144,9 +144,9 @@ test('a capped API task flags only incompatible manual roles and can pin the API
   await pin.click();
   await expect(warning).toHaveCount(0);
   const trigger = page.getByRole('button', { name: /切换主模型/ });
-  await expect(trigger).toContainText('全员');
+  await expect(trigger.locator('[data-all-roles="true"]')).toBeVisible();
   await trigger.click();
-  await page.getByRole('switch', { name: '所有角色使用此模型和强度' }).uncheck();
+  await page.getByRole('switch', { name: '应用到全部角色' }).uncheck();
   await page.keyboard.press('Escape');
   await expect(warning).toBeVisible();
   await pin.click();
@@ -164,7 +164,7 @@ test('clearing the task cap keeps the assigned agent and separate reflection set
     finite: true, overrides: { primary_provider: 'api', tech_director: role },
     memory: { reflection: role },
   });
-  const warning = page.getByText('技术负责人使用的模型不支持任务 token 限额。');
+  const warning = page.getByText('技术负责人不支持 token 限额');
   await expect(warning).toBeVisible();
   await openModels(page);
   await page.getByRole('button', { name: '执行与上下文' }).click();
@@ -178,7 +178,7 @@ test('clearing the task cap keeps the assigned agent and separate reflection set
   expect(saved[0].memory.reflection).toEqual(role);
   await page.getByRole('button', { name: '返回', exact: true }).click();
   await expect(warning).toHaveCount(0);
-  await expect(page.getByRole('button', { name: /切换主模型/ })).not.toContainText('全员');
+  await expect(page.getByRole('button', { name: /切换主模型/ }).locator('[data-all-roles="true"]')).toHaveCount(0);
 });
 
 test('reflection limits respect all-role pinning, memory opt-out and a manual API role', async ({ page }) => {
@@ -194,7 +194,7 @@ test('reflection limits respect all-role pinning, memory opt-out and a manual AP
   await expect(start).toBeEnabled();
   await expect(adjust).toHaveCount(0);
   await page.getByRole('button', { name: /切换主模型/ }).click();
-  await page.getByRole('switch', { name: '所有角色使用此模型和强度' }).check();
+  await page.getByRole('switch', { name: '应用到全部角色' }).check();
   await page.keyboard.press('Escape');
   await expect(adjust).toBeVisible();
   await expect(start).toBeEnabled();
@@ -264,16 +264,16 @@ test('same model ID keeps separate API and agent choices across switch, reload a
   await goal.fill('API only');
   await expect(trigger).toContainText('Team Suite');
   await effort('End');
-  await expect(trigger).toContainText('careful');
+  await expect(trigger).toHaveAttribute('data-effort', 'careful');
   await choose('API Suite');
   await expect(start).toBeEnabled();
   await effort('Home');
-  await expect(trigger).toContainText('低');
+  await expect(trigger).toHaveAttribute('data-effort', 'low');
   await choose('Team Suite');
-  await expect(trigger).toContainText('careful');
+  await expect(trigger).toHaveAttribute('data-effort', 'careful');
   await expect(start).toBeDisabled();
   await page.reload();
-  await expect(trigger).toContainText('careful');
+  await expect(trigger).toHaveAttribute('data-effort', 'careful');
   await openModels(page);
   await page.getByRole('button', { name: '移除 Team profile' }).click();
   await expect(page.getByRole('button', { name: '移除 Team profile' })).toHaveCount(0);
@@ -282,7 +282,7 @@ test('same model ID keeps separate API and agent choices across switch, reload a
   await expect(page.getByRole('combobox', { name: '记忆反思模型配置' }).locator('option:checked')).toHaveText('跟随主模型');
   await page.getByRole('button', { name: '返回', exact: true }).click();
   await expect(trigger).toContainText('API Suite');
-  await expect(trigger).toContainText('低');
+  await expect(trigger).toHaveAttribute('data-effort', 'low');
   await goal.fill('API only');
   await start.click();
   await expect.poll(() => submitted.length).toBe(1);

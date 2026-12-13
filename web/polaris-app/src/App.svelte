@@ -12,6 +12,7 @@
     Search,
     Menu,
     AlertCircle,
+    Check,
     CheckCircle2,
     ChevronRight,
     Link,
@@ -133,6 +134,7 @@
   );
 
   const todosFocused = $derived(session.view === "todos");
+  const envName = $derived(session.connectionName || "本机");
 
   const activeTodoWorkspace = $derived(session.projectWorkspace);
 
@@ -336,23 +338,22 @@
           class="brand-memory-btn"
           class:active={session.view === "memory"}
           onclick={openMemory}
-          title="记忆库"
+          title={memoryNeedsAttention ? "记忆库（有待处理异常）" : "记忆库"}
           aria-label="记忆"
         >
-          <BrainCircuit size={14} />
-          <span>记忆</span>
+          <BrainCircuit size={15} />
           {#if memoryNeedsAttention}
             <span class="nav-alert-dot" aria-hidden="true"></span>
           {/if}
         </button>
       </div>
 
-      <button class="new-task-cta" onclick={openNewTask}>
+      <button class="new-task-cta" aria-label="新建任务" onclick={openNewTask}>
         <span class="new-task-cta-left">
           <Plus size={15} />
-          <span>新建任务</span>
+          <span>新任务</span>
         </span>
-        <span class="kbd">⌘N</span>
+        <span class="kbd" aria-hidden="true">⌘N</span>
       </button>
 
       <nav class="nav-tabs adaptive-nav" aria-label="主导航">
@@ -435,22 +436,20 @@
       <button
         class="connection-chip"
         onclick={() => openSettings("connection")}
-        title="查看或切换工作环境连接"
+        title={session.connected
+          ? `${envName} · 已连接`
+          : session.connection === "connecting"
+            ? `${envName} · 正在连接…`
+            : `${envName} · 未连接`}
       >
         <span class="connection-chip-left">
           <span
             class="status-dot"
             class:online={session.connected}
-            class:waiting={session.connection === "connecting"}
+            class:connecting={session.connection === "connecting"}
             class:failed={session.connection === "failed"}
           ></span>
-          <span class="connection-chip-name">
-            {session.connected
-              ? session.connectionName || "本机"
-              : session.connection === "connecting"
-                ? "正在连接…"
-                : "未连接"}
-          </span>
+          <span class="connection-chip-name">{envName}</span>
         </span>
         <span class="connection-chip-state">
           <ChevronRight size={14} />
@@ -571,7 +570,16 @@
     <form onsubmit={(event) => { event.preventDefault(); void removeConversation(); }}>
       <h2>移除对话</h2>
       <p class="delete-title">{deleting.title || deleting.goal_text || "图片对话"}</p>
-      <p class="field-hint">聊天和运行记录将被删除，已经提取的记忆仍可在记忆库中管理。</p>
+      <div class="confirm-impact-list">
+        <div class="confirm-impact-item loss">
+          <X size={13} aria-hidden="true" />
+          <span>删除聊天与运行记录</span>
+        </div>
+        <div class="confirm-impact-item keep">
+          <Check size={13} aria-hidden="true" />
+          <span>保留已提取记忆</span>
+        </div>
+      </div>
       {#if deleteError}<p role="alert">{deleteError}</p>{/if}
       <div class="row-gap delete-actions">
         <button type="button" disabled={deleteBusy} onclick={() => deleteDialog.close()}>取消</button>

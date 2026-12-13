@@ -1,7 +1,7 @@
 <script lang="ts">
   import polarisIcon from "../../../../assets/branding/polaris-icon.svg";
   import {
-    Play,
+    ArrowUp,
     ArrowUpRight,
     Sparkles,
     AlertTriangle,
@@ -111,6 +111,10 @@
     }
     submitted.busy = false;
   }
+  const loadingBoot = $derived(
+    (!session.connected && session.connection === "connecting") ||
+      (session.connected && !session.settingsError && !session.settings),
+  );
 </script>
 
 {#if session.selected}
@@ -122,25 +126,15 @@
 
     <div class="launchpad-inner">
       <header class="launchpad-hero">
-        <img class="hero-emblem" src={polarisIcon} alt="" />
-        <h1>新建任务</h1>
+        <img class="hero-emblem" src={polarisIcon} alt="Polaris" />
       </header>
-      {#if !session.connected}
+      {#if !session.connected && session.connection !== "connecting"}
         <section class="setup-callout">
           <div class="setup-callout-icon">
-            {#if session.connection === "connecting"}
-              <LoaderCircle size={18} class="spin" />
-            {:else}
-              <WifiOff size={18} />
-            {/if}
+            <WifiOff size={18} />
           </div>
           <div class="setup-callout-body">
-            <strong>
-              {session.connection === "connecting"
-                ? "正在连接…"
-                : "尚未连接到工作环境"}
-            </strong>
-
+            <strong>未连接到工作环境</strong>
           </div>
           <button
             class="primary sm"
@@ -150,7 +144,7 @@
             <ArrowUpRight size={14} />
           </button>
         </section>
-      {:else if session.settingsError}
+      {:else if session.connected && session.settingsError}
         <section class="setup-callout warn">
           <div class="setup-callout-icon">
             <AlertTriangle size={18} />
@@ -166,22 +160,13 @@
             <ArrowUpRight size={14} />
           </button>
         </section>
-      {:else if !session.settings}
-        <section class="setup-callout">
-          <div class="setup-callout-icon">
-            <LoaderCircle size={18} class="spin" />
-          </div>
-          <div class="setup-callout-body">
-            <strong>正在载入设置…</strong>
-          </div>
-        </section>
-      {:else if !session.ready}
+      {:else if session.connected && session.settings && !session.ready}
         <section class="setup-callout accent">
           <div class="setup-callout-icon">
             <Sparkles size={18} />
           </div>
           <div class="setup-callout-body">
-            <strong>连接模型即可开始</strong>
+            <strong>尚未配置模型</strong>
           </div>
           <button
             class="primary sm"
@@ -191,42 +176,42 @@
             <ArrowUpRight size={14} />
           </button>
         </section>
-      {:else if budgetConflict}
+      {:else if session.connected && session.settings && budgetConflict}
         <section class="setup-callout warn">
           <div class="setup-callout-icon"><AlertTriangle size={18} /></div>
           <div class="setup-callout-body">
-            <strong>此连接不支持任务 token 限额。请切换模型或清空限额。</strong>
+            <strong>当前模型不支持 token 限额</strong>
           </div>
           <button class="primary sm" onclick={() => session.openSettings("execution")}>
             调整限额 <ArrowUpRight size={14} />
           </button>
         </section>
-      {:else if unavailable}
+      {:else if session.connected && session.settings && unavailable}
         <section class="setup-callout warn">
           <div class="setup-callout-icon"><AlertTriangle size={18} /></div>
           <div class="setup-callout-body">
-            <strong>无法确认所选模型的思考档位，请重新加载或切换模型。</strong>
+            <strong>无法确认模型思考档位</strong>
           </div>
           <button class="primary sm"
             onclick={() => session.primaryProvider && session.refreshModelCatalog(session.primaryProvider)}>
             重新加载
           </button>
         </section>
-      {:else if cappedRoles}
+      {:else if session.connected && session.settings && cappedRoles}
         <section class="setup-callout warn">
           <div class="setup-callout-icon"><AlertTriangle size={18} /></div>
           <div class="setup-callout-body">
-            <strong>{cappedRoles}使用的模型不支持任务 token 限额。</strong>
+            <strong>{cappedRoles}不支持 token 限额</strong>
           </div>
           <button class="primary sm" disabled={busy || changingModel} onclick={() => (draft.allRoles = true)}>
             本次全用主模型
           </button>
         </section>
-      {:else if draft.useMemory && session.reflectionBudgetConflict(session.settings.memory)}
+      {:else if session.connected && session.settings && draft.useMemory && session.reflectionBudgetConflict(session.settings.memory)}
         <section class="setup-callout warn">
           <div class="setup-callout-icon"><AlertTriangle size={18} /></div>
           <div class="setup-callout-body">
-            <strong>当前反思模型不支持 token 限额，仍可召回已有记忆。</strong>
+            <strong>反思模型不支持 token 限额</strong>
           </div>
           <button class="primary sm" onclick={() => session.openSettings("memory")}>
             调整反思限额 <ArrowUpRight size={14} />
@@ -236,6 +221,7 @@
 
       <form
         class="composer-card"
+        class:is-loading={loadingBoot}
         onsubmit={(e) => {
           e.preventDefault();
           void start();
@@ -275,10 +261,19 @@
           </div>
 
           <div class="composer-submit">
-            {#if session.updating}<span role="status">Polaris 正在更新，暂时无法启动任务。</span>{/if}
-            <button type="submit" class="primary launch-btn" disabled={!canStart}>
-              <Play size={14} />
-              <span>{busy ? "正在启动…" : waitingForEffort ? "正在读取思考档位…" : "开始任务"}</span>
+            {#if session.updating}<span role="status">更新中，暂不可启动</span>{/if}
+            <button
+              type="submit"
+              class="primary launch-btn"
+              aria-label={busy ? "正在启动…" : waitingForEffort ? "正在读取思考档位…" : "开始任务"}
+              title={busy ? "正在启动…" : waitingForEffort ? "正在读取思考档位…" : "开始任务 (⌘Enter)"}
+              disabled={!canStart}
+            >
+              {#if busy || waitingForEffort || loadingBoot}
+                <LoaderCircle size={15} class="spin" />
+              {:else}
+                <ArrowUp size={16} />
+              {/if}
             </button>
           </div>
         </div>
@@ -323,11 +318,6 @@
   .hero-emblem {
     width: 48px;
     height: 48px;
-  }
-
-  .launchpad-hero h1 {
-    font-size: 26px;
-    font-weight: 680;
   }
 
   /* Setup Callout */
@@ -392,6 +382,10 @@
     transition: border-color 0.2s ease, box-shadow 0.2s ease;
   }
 
+  .composer-card.is-loading {
+    opacity: 0.72;
+  }
+
   .composer-card:focus-within {
     border-color: var(--accent-border);
     box-shadow:
@@ -443,7 +437,9 @@
 
 
   .launch-btn {
-    padding: 8px 16px;
+    width: 34px;
+    height: 34px;
+    padding: 0;
     border-radius: 10px;
   }
 

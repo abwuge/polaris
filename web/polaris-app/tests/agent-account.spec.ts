@@ -134,16 +134,17 @@ test('pinning all roles preserves the selected model and effort for just this ta
     },
   });
   const trigger = page.getByRole('button', { name: /切换主模型/ });
-  const pin = page.getByRole('switch', { name: '所有角色使用此模型和强度' });
+  const pin = page.getByRole('switch', { name: '应用到全部角色' });
   await trigger.click();
   await expect(pin).not.toBeChecked();
   await pin.check();
   await expect(pin).toBeChecked();
   await page.keyboard.press('Escape');
-  await expect(trigger).toContainText('全员');
+  await expect(trigger.locator('[data-all-roles="true"]')).toBeVisible();
+  await expect(trigger).toHaveAccessibleName(/所有角色/);
   await trigger.hover();
   await page.getByRole('slider', { name: '思考强度', exact: true }).press('End');
-  await expect(trigger).toContainText('careful');
+  await expect(trigger).toHaveAttribute('data-effort', 'careful');
   const submit = async () => {
     await page.getByRole('textbox', { name: '任务目标' }).fill('model assignment');
     await page.getByRole('button', { name: '开始任务' }).click();

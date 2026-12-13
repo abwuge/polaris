@@ -273,10 +273,10 @@ test('a slow catalog preserves the saved effort and the editor saves and clears 
   });
   await page.getByRole('textbox', { name: '任务目标' }).fill('使用已保存的档位');
   await expect(page.getByRole('button', { name: /正在读取思考档位/ })).toBeDisabled();
-  await expect(page.getByRole('button', { name: /切换主模型/ })).toContainText('future');
+  await expect(page.getByRole('button', { name: /切换主模型/ })).toHaveAttribute('data-effort', 'future');
   respond();
   await expect(page.getByRole('button', { name: '开始任务' })).toBeEnabled();
-  await expect(page.getByRole('button', { name: /切换主模型/ })).toContainText('future');
+  await expect(page.getByRole('button', { name: /切换主模型/ })).toHaveAttribute('data-effort', 'future');
   await page.locator('.sidebar').getByRole('button', { name: '设置', exact: true }).click();
   await page.getByRole('button', { name: '模型与账号', exact: true }).click();
   await page.locator('.provider-main').click();
