@@ -1,6 +1,7 @@
 <script lang="ts">
   import { ChevronDown, SlidersHorizontal } from "@lucide/svelte";
   import type { ContextSettings } from "../lib/protocol/generated";
+  import InfoHint from "./InfoHint.svelte";
   import OptionalNumber from "./OptionalNumber.svelte";
 
   let { config = $bindable() }: { config: ContextSettings } = $props();
@@ -14,9 +15,9 @@
   <div class="setting-rows">
     <label class="setting-row">
       <div class="setting-info">
-        <strong>自动压缩执行历史</strong>
-        <span class="field-hint">
-          平时只追加执行历史，接近模型上下文上限才压缩。支持远程压缩的连接使用原生压缩；最近未处理的工具结果保持原文。
+        <span class="setting-title">
+          <strong>自动压缩执行历史</strong>
+          <InfoHint text="平时只追加执行历史，接近模型上下文上限才压缩。支持远程压缩的连接使用原生压缩；最近未处理的工具结果保持原文。" />
         </span>
       </div>
       <span class="switch-row">
@@ -27,15 +28,20 @@
     {#if config.enabled}
       <div class="setting-row">
         <div class="setting-info">
-          <label for="ctx-keep-steps"><strong>文本摘要保留原文的最近步数（非远程压缩）</strong></label>
+          <span class="setting-title">
+            <label for="ctx-keep-steps"><strong>摘要保留原文</strong></label>
+            <InfoHint text="仅在非远程压缩时生效：对较早历史生成文本摘要，保留最近指定步数的完整原文。" />
+          </span>
         </div>
-        <input
-          id="ctx-keep-steps"
-          class="compact-num"
-          type="number"
-          min="1"
-          bind:value={config.keep_recent_steps}
-        />
+        <div class="unit-input compact-unit">
+          <input
+            id="ctx-keep-steps"
+            type="number"
+            min="1"
+            bind:value={config.keep_recent_steps}
+          />
+          <span class="unit-suffix" aria-hidden="true">步</span>
+        </div>
       </div>
     {/if}
   </div>
@@ -51,9 +57,11 @@
       </summary>
       <div class="disclosure-body">
         <OptionalNumber
-          label="提前压缩的活跃窗口长度（UTF-8 字节）"
+          label="活跃窗口阈值"
+          unit="B"
           bind:value={config.trigger_bytes}
-          placeholder="根据模型窗口与实际 token 用量触发"
+          placeholder="自动"
+          hint="提前压缩的活跃窗口长度（UTF-8 字节），留空则按模型窗口与实际 token 用量自动触发。"
         />
       </div>
     </details>
@@ -77,7 +85,6 @@
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
     background: var(--bg-surface-2);
-    overflow: hidden;
   }
 
   .setting-row {
@@ -102,15 +109,37 @@
     gap: 2px;
   }
 
+  .setting-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
   .setting-info strong {
     font-size: 13px;
     font-weight: 600;
   }
 
-  .compact-num {
-    width: 96px !important;
+  .compact-unit {
+    width: 112px;
     flex-shrink: 0;
+  }
+
+  .compact-unit input {
     text-align: center;
+  }
+
+  details.disclosure {
+    overflow: visible;
+  }
+
+  details.disclosure > summary {
+    border-radius: var(--radius-md);
+  }
+
+  details.disclosure[open] > summary {
+    border-radius: var(--radius-md) var(--radius-md) 0 0;
   }
 
   @media (max-width: 520px) {

@@ -15,12 +15,12 @@
     Sun,
     Moon,
     RotateCcw,
-    ChevronLeft,
     X,
   } from "@lucide/svelte";
   import type { Session, SettingsTab } from "../lib/session.svelte";
   import type { AppSettings } from "../lib/protocol/generated";
   import { protocolLabel, providerPlugins, providerPluginFor } from "../lib/provider-plugin";
+  import InfoHint from "./InfoHint.svelte";
   import PluginSettings from "./PluginSettings.svelte";
   import PrimaryModel from "./PrimaryModel.svelte";
   import RoleBinding from "./RoleBinding.svelte";
@@ -183,13 +183,6 @@
 <div class="settings-studio">
   <div class="settings-body">
     <aside class="settings-sidebar">
-      {#if onBack}
-        <button type="button" class="rail-back-btn" onclick={onBack}>
-          <ChevronLeft size={14} />
-          <span>返回任务</span>
-          <span class="esc-kbd">Esc</span>
-        </button>
-      {/if}
       <div class="rail-heading">设置</div>
       <nav class="settings-rail" aria-label="设置分类">
         {#each navItems as nav}
@@ -224,14 +217,12 @@
             {#if onBack}
               <button
                 type="button"
-                class="esc-close-btn"
+                class="icon-btn"
                 aria-label="返回"
                 title="关闭设置 (Esc)"
                 onclick={onBack}
               >
-                <X size={13} />
-                <span>关闭</span>
-                <span class="esc-kbd">ESC</span>
+                <X size={16} />
               </button>
             {/if}
           </div>
@@ -303,10 +294,6 @@
             {/if}
 
             <section class="surface-card settings-card">
-              <div class="card-head">
-                <h2>模型与账号</h2>
-              </div>
-
               <div class="setup-actions">
                 {#each enabledPlugins as plugin (plugin.id)}
                   <plugin.Setup
@@ -473,7 +460,11 @@
                 <summary>
                   <span class="row-gap">
                     <SlidersHorizontal size={14} />
-                    <span>任务限额（默认不限）</span>
+                    <span>任务限额</span>
+                    <InfoHint
+                      text="默认不设限；达到限额后将自动停止继续调用。"
+                      label="任务限额说明"
+                    />
                   </span>
                   <ChevronDown size={14} />
                 </summary>
@@ -482,8 +473,6 @@
                     <p class="field-hint">当前主模型需要将任务 token 限额留空，可设置时长和步数。</p>
                   {:else if cappedRoles}
                     <p class="field-hint">要使用{cappedRoles}的指定模型，请清空任务 token 限额，改用时长或步数。</p>
-                  {:else}
-                    <p class="field-hint">达到限额后将自动停止继续调用。</p>
                   {/if}
                   <div class="field-grid">
                     <OptionalNumber
@@ -491,7 +480,8 @@
                       bind:value={draft.task_budget.max_tokens}
                     />
                     <OptionalNumber
-                      label="任务时长限额（秒）"
+                      label="任务时长限额"
+                      unit="秒"
                       bind:value={draft.task_budget.max_wall_clock_secs}
                     />
                     <OptionalNumber
@@ -568,26 +558,6 @@
     overflow-y: auto;
   }
 
-  .rail-back-btn {
-    width: 100%;
-    justify-content: flex-start;
-    gap: 6px;
-    padding: 7px 10px;
-    margin-bottom: 8px;
-    border: 1px solid transparent;
-    border-radius: 8px;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 12.5px;
-    font-weight: 500;
-  }
-
-  .rail-back-btn:hover:not(:disabled) {
-    background: var(--bg-surface);
-    border-color: var(--border-subtle);
-    color: var(--text-primary);
-  }
-
   .rail-heading {
     padding: 2px 10px 4px;
     font-size: 11px;
@@ -603,17 +573,6 @@
     gap: 3px;
   }
 
-  .esc-kbd {
-    margin-left: auto;
-    font-family: var(--font-mono);
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: 4px;
-    border: 1px solid var(--border-subtle);
-    color: var(--text-muted);
-    line-height: 1.3;
-  }
-
   .pane-head {
     display: flex;
     align-items: center;
@@ -627,26 +586,16 @@
     font-weight: 650;
   }
 
-  .esc-close-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 4px 8px;
-    border-radius: 7px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 11.5px;
+  details.disclosure {
+    overflow: visible;
   }
 
-  .esc-close-btn:hover:not(:disabled) {
-    background: var(--bg-surface-2);
-    border-color: var(--border);
-    color: var(--text-primary);
+  details.disclosure > summary {
+    border-radius: var(--radius-md);
   }
 
-  .esc-close-btn .esc-kbd {
-    margin-left: 2px;
+  details.disclosure[open] > summary {
+    border-radius: var(--radius-md) var(--radius-md) 0 0;
   }
 
   .settings-nav-btn {
@@ -937,7 +886,6 @@
       padding: 8px 12px;
       gap: 6px;
     }
-    .rail-back-btn,
     .rail-heading {
       display: none;
     }

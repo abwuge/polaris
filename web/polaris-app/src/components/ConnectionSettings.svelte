@@ -5,7 +5,7 @@
     Plus,
     Trash2,
     Plug,
-    Check,
+    RotateCcw,
     ChevronDown,
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
@@ -49,62 +49,79 @@
     {#each session.profiles as p (p.id)}
       {@const isCurrent =
         session.connected && session.connectionProfileId === p.id}
-      <div class="env-row" class:connected={isCurrent}>
-        <div class="env-left">
-          <span class="env-icon" class:online={isCurrent}>
-            {#if p.id === "desktop-local"}
-              <Laptop size={16} />
-            {:else}
-              <Globe size={16} />
-            {/if}
-          </span>
-          <div class="env-info">
-            <div class="row-gap">
-              <strong>{p.id === "desktop-local" ? "本机" : p.label}</strong>
-              {#if isCurrent}
-                <span class="pill success">
-                  <span class="status-dot online"></span>
-                  已连接
-                </span>
+      {@const displayName = p.id === "desktop-local" ? "本机" : p.label}
+      {@const displaySub = p.id === "desktop-local" ? "内置桌面服务" : p.url}
+      <div class="env-row" class:connected={isCurrent} class:selectable={!isCurrent}>
+        {#if isCurrent}
+          <div class="env-left">
+            <span class="env-icon online">
+              {#if p.id === "desktop-local"}
+                <Laptop size={16} />
+              {:else}
+                <Globe size={16} />
               {/if}
-            </div>
-            <span class="env-url">
-              {p.id === "desktop-local" ? "内置桌面服务" : p.url}
             </span>
+            <div class="env-info">
+              <div class="row-gap">
+                <strong>{displayName}</strong>
+                <span class="status-dot online" title="已连接" aria-label="已连接"></span>
+              </div>
+              <span class="env-url">{displaySub}</span>
+            </div>
           </div>
-        </div>
-
-        <div class="row-gap">
+        {:else}
           <button
             type="button"
-            class="sm"
-            class:primary={!isCurrent}
+            class="env-main"
             disabled={busy || session.connection === "connecting"}
+            title={`连接到 ${displayName}`}
             onclick={() => session.connect(p)}
           >
-            {#if isCurrent}
-              <Check size={13} />
-              <span>重新连接</span>
-            {:else}
-              <Plug size={13} />
-              <span>连接</span>
-            {/if}
+            <span class="env-icon">
+              {#if p.id === "desktop-local"}
+                <Laptop size={16} />
+              {:else}
+                <Globe size={16} />
+              {/if}
+            </span>
+            <span class="env-info">
+              <strong>{displayName}</strong>
+              <span class="env-url">{displaySub}</span>
+            </span>
           </button>
+        {/if}
 
-          {#if p.id !== "desktop-local"}
-            <button
-              type="button"
-              class="sm danger"
-              aria-label={`移除 ${p.label}`}
-              onclick={() => {
-                removeProfile(p.id);
-                session.profiles = readProfiles();
-              }}
-            >
-              <Trash2 size={13} />
-            </button>
-          {/if}
-        </div>
+        {#if isCurrent || p.id !== "desktop-local"}
+          <div class="env-actions">
+            {#if isCurrent}
+              <button
+                type="button"
+                class="icon-btn"
+                aria-label="重新连接"
+                title="重新连接"
+                disabled={busy || session.connection === "connecting"}
+                onclick={() => session.connect(p)}
+              >
+                <RotateCcw size={14} />
+              </button>
+            {/if}
+
+            {#if p.id !== "desktop-local"}
+              <button
+                type="button"
+                class="sm danger"
+                aria-label={`移除 ${p.label}`}
+                title="移除"
+                onclick={() => {
+                  removeProfile(p.id);
+                  session.profiles = readProfiles();
+                }}
+              >
+                <Trash2 size={13} />
+              </button>
+            {/if}
+          </div>
+        {/if}
       </div>
     {:else}
       <div class="env-empty">暂无已保存的工作环境，请在下方添加。</div>
@@ -191,24 +208,62 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 12px 14px;
+    gap: 8px;
     border-radius: var(--radius-md);
     background: var(--bg-surface-2);
     border: 1px solid var(--border-subtle);
-    flex-wrap: wrap;
+    transition: border-color 0.15s ease, background 0.15s ease;
   }
 
   .env-row.connected {
-    border-color: var(--accent-border);
-    background: color-mix(in srgb, var(--accent) 6%, var(--bg-surface-2));
+    border-color: color-mix(in srgb, var(--status-success) 48%, transparent);
+    background: color-mix(in srgb, var(--status-success-soft) 72%, var(--bg-surface-2));
+  }
+
+  .env-row.selectable:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-elevated);
   }
 
   .env-left {
+    flex: 1;
     display: flex;
     align-items: center;
     gap: 11px;
     min-width: 0;
+    padding: 12px 14px;
+  }
+
+  .env-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 11px;
+    padding: 12px 14px;
+    border: 0;
+    border-radius: var(--radius-md);
+    background: transparent;
+    text-align: left;
+    white-space: normal;
+  }
+
+  .env-main:hover:not(:disabled) {
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .env-main:active:not(:disabled) {
+    transform: none;
+  }
+
+  .env-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding-right: 12px;
+    flex-shrink: 0;
   }
 
   .env-icon {
@@ -224,9 +279,9 @@
   }
 
   .env-icon.online {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
+    background: var(--status-success-soft);
+    border-color: color-mix(in srgb, var(--status-success) 38%, transparent);
+    color: var(--status-success);
   }
 
   .env-info {

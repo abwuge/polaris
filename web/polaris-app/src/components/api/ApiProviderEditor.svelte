@@ -1,11 +1,18 @@
 <script lang="ts">
-  import { KeyRound, Save, ChevronDown, SlidersHorizontal } from "@lucide/svelte";
+  import {
+    AlertTriangle,
+    KeyRound,
+    Save,
+    ChevronDown,
+    SlidersHorizontal,
+  } from "@lucide/svelte";
   import type {
     ProviderListItem,
     ProviderProfile,
-    } from "../../lib/protocol/generated";
+  } from "../../lib/protocol/generated";
   import { apiProtocols } from "./protocols";
   import type { Session } from "../../lib/session.svelte";
+  import InfoHint from "../InfoHint.svelte";
 
   let {
     session,
@@ -41,6 +48,10 @@
 
   const protocols = $derived(
     Object.keys(apiProtocols).filter((name) => session.enabledProtocols.includes(name)),
+  );
+
+  const catalogUrlHasSecret = $derived(
+    /(?:[?&])(?:api[_-]?key|key|token|secret)=/i.test(catalogUrl),
   );
 
   async function save(): Promise<void> {
@@ -79,20 +90,7 @@
     void save();
   }}
 >
-  <div class="row-between">
-    <div>
-      <h2>{item ? `编辑配置 · ${item.profile.name}` : "添加 API 模型配置"}</h2>
-      <p class="field-hint">
-        支持 OpenAI、Anthropic、Gemini、Ollama、xAI、DeepSeek 及兼容接口。
-      </p>
-    </div>
-    {#if item?.has_key}
-      <span class="pill success">
-        <KeyRound size={11} />
-        密钥已保存
-      </span>
-    {/if}
-  </div>
+  <h2>{item ? `编辑配置 · ${item.profile.name}` : "添加 API 模型配置"}</h2>
 
   <div class="field">
     <label class="field-label" for="api-endpoint">API 地址</label>
@@ -108,13 +106,21 @@
 
   <div class="field">
     <label class="field-label" for="api-key">API Key</label>
-    <input
-      id="api-key"
-      type="password"
-      autocomplete="off"
-      bind:value={key}
-      placeholder={item?.has_key ? "已保存，输入新密钥可替换" : ""}
-    />
+    <div class="input-with-adornment">
+      <input
+        id="api-key"
+        class:has-adornment={Boolean(item?.has_key)}
+        type="password"
+        autocomplete="off"
+        bind:value={key}
+        placeholder={item?.has_key ? "••••••••（输入可替换）" : ""}
+      />
+      {#if item?.has_key}
+        <span class="key-saved-icon" title="密钥已保存" aria-label="密钥已保存">
+          <KeyRound size={13} />
+        </span>
+      {/if}
+    </div>
   </div>
 
   <details class="disclosure">
@@ -127,10 +133,23 @@
     </summary>
     <div class="disclosure-body">
       <div class="field">
-        <label class="field-label" for="api-catalog">模型目录 URL（可选）</label>
-        <input id="api-catalog" class="mono-input" type="url" bind:value={catalogUrl}
-          placeholder="留空使用默认模型列表" aria-describedby="api-catalog-hint" />
-        <p id="api-catalog-hint" class="field-hint">复用当前密钥，地址须与 API 同源。请勿在 URL 中填写密钥。</p>
+        <div class="field-label-row">
+          <label class="field-label" for="api-catalog">模型目录 URL</label>
+          <InfoHint text="复用当前密钥，地址须与 API 同源。请勿在 URL 中填写密钥。" />
+        </div>
+        <input
+          id="api-catalog"
+          class="mono-input"
+          type="url"
+          bind:value={catalogUrl}
+          placeholder="留空使用默认模型列表"
+        />
+        {#if catalogUrlHasSecret}
+          <p class="danger-hint" role="alert">
+            <AlertTriangle size={13} />
+            <span>检测到 URL 疑似包含密钥参数，请勿在 URL 中填写密钥。</span>
+          </p>
+        {/if}
       </div>
       <div class="field-grid">
         <div class="field">
@@ -166,6 +185,55 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
+  }
+
+  .input-with-adornment {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .input-with-adornment input.has-adornment {
+    padding-right: 34px;
+  }
+
+  .key-saved-icon {
+    position: absolute;
+    right: 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--status-success);
+  }
+
+  .field-label-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .danger-hint {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    color: var(--status-danger);
+    padding: 8px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--status-danger-soft);
+    border: 1px solid color-mix(in srgb, var(--status-danger) 32%, transparent);
+  }
+
+  details.disclosure {
+    overflow: visible;
+  }
+
+  details.disclosure > summary {
+    border-radius: var(--radius-md);
+  }
+
+  details.disclosure[open] > summary {
+    border-radius: var(--radius-md) var(--radius-md) 0 0;
   }
 
   .mono-input {

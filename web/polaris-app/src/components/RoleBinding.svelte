@@ -8,6 +8,7 @@
   import type { RoleSettings } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { effortLabel } from "../lib/i18n";
+  import InfoHint from "./InfoHint.svelte";
 
   let {
     label,
@@ -67,7 +68,7 @@
     <div class="binding-text">
       <strong>{label}</strong>
       {#if description}
-        <span class="muted">{description}</span>
+        <InfoHint text={description} label={`${label}说明`} />
       {/if}
     </div>
   </div>
@@ -124,7 +125,7 @@
 <style>
   .binding-card {
     display: grid;
-    grid-template-columns: minmax(150px, 190px) minmax(0, 1fr);
+    grid-template-columns: minmax(140px, 176px) minmax(0, 1fr);
     align-items: center;
     gap: 14px;
     padding: 12px 14px;
@@ -167,9 +168,9 @@
   }
 
   .binding-text {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     min-width: 0;
   }
 

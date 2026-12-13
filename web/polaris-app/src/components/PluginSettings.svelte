@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { Trash2 } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
   import { checkPackage, readLocalInterface, uploadPackage } from "../lib/plugin-package";
   import type { PluginInfo } from "../lib/protocol/generated";
   import { installedTransports, installTransport, removeTransport } from "../lib/protocol/wire";
+  import InfoHint from "./InfoHint.svelte";
 
   let { session }: { session: Session } = $props();
   let configs = $state<Record<string, Record<string, string>>>({});
@@ -111,17 +113,40 @@
         <div class="plugin-row">
           <div class="row-between plugin-head">
             <div class="plugin-info">
-              <div class="row-gap">
+              <div class="plugin-title">
                 <strong>{manifest.name}</strong>
-                <span class="pill sm-pill" class:success={isActive}>
-                  {isActive ? "已启用" : "未启用"}
-                </span>
+                {#if manifest.description && manifest.description.length > 28}
+                  <InfoHint text={manifest.description} label={`${manifest.name}说明`} />
+                {/if}
               </div>
-              <p class="field-hint">{manifest.description}</p>
+              {#if manifest.description && manifest.description.length <= 28}
+                <p class="field-hint plugin-desc">{manifest.description}</p>
+              {/if}
             </div>
-            <div class="row-gap">
-              <button class="sm" disabled={busy} onclick={() => toggle(plugin)}>{isActive ? "停用" : "启用"}</button>
-              <button class="sm danger" disabled={busy} onclick={() => remove(manifest.id)}>卸载</button>
+            <div class="plugin-actions">
+              <label class="switch-row" title={isActive ? "停用" : "启用"}>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={isActive}
+                  disabled={busy}
+                  aria-label={`${isActive ? "停用" : "启用"} ${manifest.name}`}
+                  onchange={(event) => {
+                    event.currentTarget.checked = isActive;
+                    void toggle(plugin);
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                class="icon-btn danger"
+                aria-label={`卸载 ${manifest.name}`}
+                title="卸载"
+                disabled={busy}
+                onclick={() => remove(manifest.id)}
+              >
+                <Trash2 size={14} />
+              </button>
             </div>
           </div>
           {#if error}<p class="plugin-error">{error}</p>{/if}
@@ -155,9 +180,18 @@
       {#each localOnly as plugin (plugin.id)}
         <div class="plugin-row row-between">
           <strong>{plugin.label}</strong>
-          <button class="sm danger" disabled={busy} onclick={() => apply(async () => {
-            removeTransport(plugin.id);
-          }, "插件已卸载")}>卸载</button>
+          <button
+            type="button"
+            class="icon-btn danger"
+            aria-label={`卸载 ${plugin.label}`}
+            title="卸载"
+            disabled={busy}
+            onclick={() => apply(async () => {
+              removeTransport(plugin.id);
+            }, "插件已卸载")}
+          >
+            <Trash2 size={14} />
+          </button>
         </div>
       {/each}
     </div>
@@ -178,7 +212,6 @@
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
     background: var(--bg-surface-2);
-    overflow: hidden;
   }
   .plugin-row {
     display: flex;
@@ -188,8 +221,21 @@
   }
   .plugin-row + .plugin-row { border-top: 1px solid var(--border-subtle); }
   .plugin-row.row-between { flex-direction: row; align-items: center; }
-  .plugin-head { align-items: flex-start; flex-wrap: wrap; }
-  .plugin-info { flex: 1; min-width: 180px; display: flex; flex-direction: column; gap: 3px; }
+  .plugin-head { align-items: center; gap: 12px; }
+  .plugin-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .plugin-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+  .plugin-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .plugin-actions { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .icon-btn.danger {
+    color: var(--status-danger);
+    background: transparent;
+    border-color: transparent;
+  }
+  .icon-btn.danger:hover:not(:disabled) {
+    color: var(--status-danger);
+    background: var(--status-danger-soft);
+    border-color: color-mix(in srgb, var(--status-danger) 35%, transparent);
+  }
   .plugin-error { font-size: 12px; color: var(--status-danger); }
   .plugin-form { display: flex; flex-direction: column; gap: 10px; padding-top: 4px; }
   .plugin-empty {
@@ -200,5 +246,4 @@
     border: 1px dashed var(--border);
     border-radius: var(--radius-md);
   }
-  .sm-pill { font-size: 10.5px; padding: 1px 7px; }
 </style>
