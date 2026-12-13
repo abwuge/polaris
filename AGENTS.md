@@ -27,3 +27,12 @@ Keep the Polaris frontend (`web/polaris-app/src/`) visually quiet and avoid intr
 - Keep icon semantics single-purpose across the app (`Lock` exclusively for lock protection, `User` for member DM, `BrainCircuit` for memory, `Users` for team/all-roles, `Activity` for run details, `ShieldCheck` for QA, `FolderOpen` for workspace, `Trash2` for delete/uninstall, `RotateCcw` for retry/restore).
 - Use L0 → L1 → L2 progressive disclosure: minimal L0 chrome with inline unit suffixes, L1 hover/focus tooltips (including shortcuts), hover-reveal secondary actions, and `InfoHint` (`ⓘ`) popovers for technical notes, and L2 contextual inputs/warnings only when triggered.
 - Keep concise text for high-risk irreversible impact boundaries, error diagnostics/recovery actions, entity/verdict names, and core setting labels. Preserve full `aria-label`s, keyboard focus rings, and `@media (hover: none)` reachability for all icon-only or hover-revealed controls.
+
+## Frontend preview workflow
+
+When modifying `web/polaris-app/` and delivering visual previews, reuse the real Svelte components via the built-in preview scaffold instead of hand-writing mock HTML prototypes or throwaway screenshot scripts:
+
+- Interactive dev preview (HMR, no server needed): `npm run --prefix web/polaris-app preview:dev` (supports `?scene=launchpad|workspace|memory|todos|settings&theme=dark|light&tab=execution`).
+- Self-contained interactive HTML preview bundle (for `deliver` with the `artifact-preview` plugin): `POLARIS_PREVIEW_OUT=<output-dir> npm run --prefix web/polaris-app preview:bundle` produces a single zero-external-link `polaris-preview.html` without touching `crates/polaris-web/web/`.
+- Multi-scene static PNG screenshots: `npm run --prefix web/polaris-app preview:snap -- --scenes workspace,settings --themes dark,light --viewports desktop,mobile --out <output-dir>`.
+- Extend `web/polaris-app/src/preview/scenes.ts` when adding new core UI views so preview and tests share one source of mock state.

@@ -31,3 +31,4 @@ __pycache__/
 
 # Generated frontend bundle, rebuilt by scripts/build-web.sh.
 /crates/polaris-web/web/
+/web/polaris-app/dist-preview/

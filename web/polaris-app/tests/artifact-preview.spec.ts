@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { unzipSync } from 'fflate';
@@ -7,7 +8,11 @@ import type { ArtifactRef, ChatMessage, PluginInfo, PluginManifest } from '../sr
 import { openFixtureApp } from './app-fixture';
 
 function loadBuiltPreviewPlugin(): { manifest: PluginManifest; source: string } {
-  const zipPath = resolve(import.meta.dirname, '../../../target/plugins/artifact-preview.zip');
+  const repoRoot = resolve(import.meta.dirname, '../../..');
+  const zipPath = resolve(repoRoot, 'target/plugins/artifact-preview.zip');
+  if (!existsSync(zipPath)) {
+    execFileSync('bash', ['scripts/build-plugins.sh', 'artifact-preview'], { cwd: repoRoot, stdio: 'pipe' });
+  }
   const files = unzipSync(new Uint8Array(readFileSync(zipPath)));
   const decoder = new TextDecoder();
   const manifest = JSON.parse(decoder.decode(files['plugin.json'])) as PluginManifest;
@@ -230,4 +235,59 @@ test('without preview plugin enabled, HTML attachment falls back to download onl
   await expect(page.locator('figure .file-name', { hasText: 'static.html' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Preview static.html' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Download static.html' })).toBeVisible();
+});
+
+test('built single-file polaris-preview.html opens interactively inside artifact-preview sandbox modal', async ({ page }) => {
+  const { manifest, source } = loadBuiltPreviewPlugin();
+  const appDir = resolve(import.meta.dirname, '..');
+  const bundlePath = resolve(appDir, 'dist-preview/polaris-preview.html');
+  if (!existsSync(bundlePath)) {
+    execFileSync('npm', ['run', 'preview:bundle'], { cwd: appDir, stdio: 'pipe' });
+  }
+  const bundleBytes = readFileSync(bundlePath);
+  const taskId = 'layout-task-0';
+  const artifact = makeArtifact('bundle-1', 'polaris-preview.html', 'text/html', bundleBytes);
+  const messages: ChatMessage[] = [{
+    id: 'm-bundle', task_id: taskId, seq: 1, timestamp: new Date().toISOString(),
+    sender: { type: 'role', role: 'assistant-id' }, recipients: [], kind: 'delivery',
+    content: 'Real Svelte component preview bundle', reply_to: null, quote: null, private: false,
+    artifacts: [artifact.ref], deliveries: [],
+  }];
+  const usage = { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 };
+  const chunkSize = 256 * 1024;
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'list_plugins') return { type: 'plugin_list', plugins: [makePluginInfo(manifest)] };
+      if (command.type === 'get_plugin_web' && command.id === manifest.id) return { type: 'plugin_web', source };
+      if (command.type === 'subscribe_task') return {
+        type: 'task_snapshot', task_id: command.task_id, title: null, goal_text: 'Bundle preview',
+        status: 'succeeded', agents: [], messages, recent_events: [], models: [], initial_images: [],
+        use_memory: false, decisions: [], can_resume: false,
+        progress: { steps: 1, tokens_used: 10, wall_clock_secs: 2, pct_used: 0, recorded_usage: usage, subtree_usage: usage },
+      };
+      if (command.type === 'get_task_chat') return { type: 'task_chat', task_id: command.task_id, messages };
+      if (command.type === 'get_artifact_chunk' && command.artifact_id === artifact.ref.id) {
+        const chunk = bundleBytes.subarray(command.offset, command.offset + chunkSize);
+        return {
+          type: 'artifact_chunk', task_id: taskId, artifact_id: artifact.ref.id, offset: command.offset,
+          data: chunk.toString('base64'), eof: command.offset + chunk.length === bundleBytes.length,
+        };
+      }
+    },
+  });
+
+  await page.locator('.task-item').first().click();
+  await page.getByRole('button', { name: 'Preview polaris-preview.html' }).click();
+
+  const dialog = page.getByRole('dialog', { name: 'polaris-preview.html' });
+  await expect(dialog).toBeVisible();
+  const frame = dialog.frameLocator('iframe.sandbox-frame');
+  // Real Polaris App shell + floating preview dock render inside the strict sandboxed iframe!
+  await expect(frame.locator('.app-shell')).toBeVisible({ timeout: 10_000 });
+  await expect(frame.locator('.preview-dock')).toBeVisible();
+  await frame.getByRole('tab', { name: 'Settings' }).click();
+  await expect(frame.locator('.settings-studio')).toBeVisible();
+  await frame.getByRole('tab', { name: 'Memory' }).click();
+  await expect(frame.getByText('HTML preview uses opaque sandbox without allow-same-origin')).toBeVisible();
 });

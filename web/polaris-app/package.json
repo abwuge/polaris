@@ -8,7 +8,10 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test": "playwright test"
+    "test": "playwright test",
+    "preview:dev": "vite --config vite.preview.config.ts --host 127.0.0.1 --open /preview.html",
+    "preview:bundle": "vite build --config vite.preview.config.ts",
+    "preview:snap": "node scripts/preview-snap.mjs"
   },
   "dependencies": {
     "@lucide/svelte": "^1.16.0",
