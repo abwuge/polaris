@@ -137,7 +137,8 @@ async fn dispatch_before_completion_preserves_one_output_through_restart_compact
     let model = Model::new(
         dir.path(),
         vec![
-            Answer::Run(r#"{"command":"echo once >> marker && echo proof","intent":"verify"}"#),
+            // cmd includes spaces around redirection in the echoed text.
+            Answer::Run(r#"{"command":"echo proof && echo once>>marker","intent":"verify"}"#),
             Answer::Repeat,
             Answer::Text("all done"),
         ],
@@ -161,7 +162,8 @@ async fn dispatch_before_completion_preserves_one_output_through_restart_compact
     let mut restored = make();
     assert!(restored.restore_context().await.unwrap());
     restored.step().await.unwrap();
-    assert_eq!(std::fs::read_to_string(&model.marker).unwrap(), "once\n");
+    let marker = std::fs::read_to_string(&model.marker).unwrap();
+    assert_eq!(marker.lines().collect::<Vec<_>>(), ["once"]);
     assert_eq!(restored.terminal_summary().as_deref(), Some("all done"));
     let requests = model.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
@@ -183,11 +185,11 @@ async fn dispatch_before_completion_preserves_one_output_through_restart_compact
 #[tokio::test]
 async fn malformed_call_gets_an_error_and_text_never_executes() {
     let dir = tempfile::tempdir().unwrap();
-    let example = r#"{"step":"run","command":"touch marker","intent":"example"}"#;
+    let example = r#"{"step":"run","command":"echo unexpected>marker","intent":"example"}"#;
     let model = Model::new(
         dir.path(),
         vec![
-            Answer::Run(r#"{"command":"touch marker"}"#),
+            Answer::Run(r#"{"command":"echo unexpected>marker"}"#),
             Answer::Text(example),
         ],
     );
@@ -273,7 +275,7 @@ async fn streaming_preserves_assistant_commentary_and_emits_live_tool_details() 
             true
         }
         async fn complete(&self, _request: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
-            let args = r#"{"command":"printf 'live-line\\n'","intent":"验证实时输出"}"#;
+            let args = r#"{"command":"echo live-line","intent":"验证实时输出"}"#;
             let call = FunctionCall {
                 call_id: "call_live".into(),
                 name: "run".into(),
@@ -327,12 +329,12 @@ async fn streaming_preserves_assistant_commentary_and_emits_live_tool_details() 
     while let Ok(update) = updates.try_recv() {
         if let crate::store::TaskUpdate::Generation { status, detail, .. } = update {
             if status.contains("正在处理运行命令")
-                && detail.as_deref().is_some_and(|d| d.contains("$ printf 'live-line\\n'"))
+                && detail.as_deref().is_some_and(|d| d.contains("$ echo live-line"))
             {
                 saw_tool_prep_detail = true;
             }
             if status.contains("正在运行")
-                && detail.as_deref().is_some_and(|d| d.contains("live-line"))
+                && detail.as_deref().is_some_and(|d| d.lines().any(|line| line == "live-line"))
             {
                 saw_live_stdout = true;
             }

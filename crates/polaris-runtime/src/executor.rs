@@ -2924,7 +2924,7 @@ mod tests {
         std::fs::write(ws.path().join("demo.txt"), "hello world").unwrap();
         let client = Scripted::new(vec![
             response(r#"{"phase":"定位任务行组件","step":"read","file":"demo.txt","intent":"读取示例文件"}"#, 10),
-            response(r#"{"step":"run","command":"printf 'out-line\\n'; printf 'err-line\\n' >&2","intent":"检查标准输出与错误流","required":true}"#, 10),
+            response(r#"{"step":"run","command":"echo out-line&& echo err-line>&2","intent":"检查标准输出与错误流","required":true}"#, 10),
             response(r#"{"phase":"验证修改","step":"inspect","path":".","intent":"列出工作区"}"#, 10),
         ]);
         let mut ex = Executor::new(
