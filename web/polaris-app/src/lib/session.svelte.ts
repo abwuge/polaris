@@ -6,7 +6,13 @@ import { clearPreviewPlugins, syncPreviewPlugins } from "./preview-plugins.svelt
 import type { PendingAccountLogin, PluginInfo } from "./protocol/generated";
 import { ConnectionLost, PolarisClient } from "./protocol/client";
 import { readProfiles, type ConnectionProfile } from "./profile";
-import { connectionDetailLabel, roleLabel, taskStatusLabel } from "./i18n";
+import {
+  connectionDetailLabel,
+  roleLabel,
+  syncServerLocalePlugins,
+  t,
+  taskStatusLabel,
+} from "./i18n";
 import type {
   AgentId,
   AppSettings,
@@ -102,7 +108,7 @@ export class Session {
     try {
       localStorage.setItem(this.#ignoreKey(id), `${row.status}:${row.updated_at}`);
     } catch {
-      this.fail("无法保存忽略记录，仅在本次会话生效");
+      this.fail(t("session.error.ignoreSaveFailed"));
     }
   }
 
@@ -210,7 +216,7 @@ export class Session {
     if (settings?.task_budget.max_tokens == null) return "";
     return (["tech_director", "executor", "quality_gate"] as const)
       .filter((role) => this.#agentProfile(settings[role].profile_id))
-      .map(roleLabel).join("、");
+      .map(roleLabel).join(t("common.listSeparator"));
   }
   reflectionBudgetConflict(memory: MemorySettings): boolean {
     if (!memory.enabled || memory.maintenance_paused || memory.reflection_daily_tokens === 0 ||
@@ -286,7 +292,7 @@ export class Session {
           this.generations.clear();
           this.client = null;
           this.connection = "failed";
-          this.error = "连接已断开，请在设置中重新连接。";
+          this.error = t("session.error.disconnected");
           if (profile.transport === "websocket") {
             this.#scheduleReconnect(profile, generation, { task: this.selected });
           }
@@ -369,7 +375,7 @@ export class Session {
       this.fail(error);
     });
   }
-  #rejectUnconfirmedWork(error = new ConnectionLost("连接已断开，未收到提交确认")): void {
+  #rejectUnconfirmedWork(error = new ConnectionLost(t("session.error.lostUnconfirmed"))): void {
     for (const work of this.#unconfirmedWork) work.reject(error);
     this.#unconfirmedWork.clear();
   }
@@ -384,15 +390,15 @@ export class Session {
   }
   async request(command: Command): Promise<ServerEvent> {
     if (command.type === "start_task" || command.type === "start_project_todo" || command.type === "retry_task" || command.type === "resume_task" || command.type === "send_message") {
-      if (this.updating) throw new Error("Polaris 正在更新，请在更新完成后重试");
-      if (!this.client && !this.#resuming) throw new Error("请先连接 Polaris");
+      if (this.updating) throw new Error(t("session.error.updating"));
+      if (!this.client && !this.#resuming) throw new Error(t("session.error.connectFirst"));
       return new Promise((resolve, reject) => {
         const work = { command, resolve, reject };
         this.#unconfirmedWork.add(work);
         if (this.client) void this.#transmitWork(this.client, work);
       });
     }
-    if (!this.client) throw new Error("请先连接 Polaris");
+    if (!this.client) throw new Error(t("session.error.connectFirst"));
     const timeout =
       command.type === "list_provider_models" ||
       command.type === "get_agent_usage" ||
@@ -429,7 +435,7 @@ export class Session {
     } catch (error) {
       if (generation === this.#generation && this.modelCatalogs[id]?.revision === revision) {
         this.modelCatalogs[id] = { key, revision, status: "failed", models: [],
-          error: error instanceof Error ? error.message : "模型目录读取失败" };
+          error: error instanceof Error ? connectionDetailLabel(error.message) : t("session.error.catalogFailed") };
       }
     }
   }
@@ -441,13 +447,13 @@ export class Session {
   }
   async perform(
     action: () => Promise<unknown>,
-    message = "",
+    message: string | (() => string) = "",
   ): Promise<boolean> {
     this.error = "";
     this.notice = "";
     try {
       await action();
-      this.notice = message;
+      this.notice = typeof message === "function" ? message() : message;
       return true;
     } catch (error) {
       this.fail(error);
@@ -603,7 +609,7 @@ export class Session {
           if (this.selected) this.#subscribeTask(this.selected);
         }
         this.updating = event.updating;
-        if (event.updating) this.#rejectUnconfirmedWork(new Error("Polaris 正在更新，未收到提交确认"));
+        if (event.updating) this.#rejectUnconfirmedWork(new Error(t("session.error.updatingUnconfirmed")));
         break;
       case "hello_rejected":
         this.connection = "failed";
@@ -645,6 +651,11 @@ export class Session {
       case "plugin_list":
         this.plugins = event.plugins;
         void syncPreviewPlugins(this);
+        void syncServerLocalePlugins(event.plugins, async (id) => {
+          const res = await this.request({ type: "get_plugin_web", id });
+          if (res.type !== "plugin_web") throw new Error(t("plugins.error.loadWeb"));
+          return res.source;
+        });
         break;
       case "plugins_changed":
         this.#refreshCommand({ type: "list_plugins" });
@@ -793,7 +804,9 @@ export class Session {
         break;
       case "alert":
         if (event.kind === "task_completed") {
-          this.notice = `任务${taskStatusLabel((event.payload as { status: string }).status)}`;
+          this.notice = t("session.notice.taskStatus", {
+            status: taskStatusLabel((event.payload as { status: string }).status),
+          });
         }
         break;
     }

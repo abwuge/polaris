@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ChevronDown, FolderOpen } from "@lucide/svelte";
+  import { t } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
 
   let { session, current, onChoose }: { session: Session; current: string; onChoose: (path: string) => void } = $props();
@@ -43,9 +44,9 @@
   }} />
 <div class="task-control" bind:this={root}>
   <button class="task-control-trigger" type="button" bind:this={trigger}
-    aria-label={current ? "更换工作目录" : "选择工作目录"} title={current || undefined}
+    aria-label={current ? t("workspace.change") : t("workspace.select")} title={current || undefined}
     disabled={!session.connected || busy} onclick={pick}>
-    <FolderOpen size={14} /> <span>{name || "选择文件夹"}</span> <ChevronDown size={12} />
+    <FolderOpen size={14} /> <span>{name || t("workspace.chooseFolder")}</span> <ChevronDown size={12} />
   </button>
   {#if open}
     <div class="task-control-popup workspace-popup">
@@ -54,12 +55,12 @@
       {/each}
       {#if enteringPath}
         <div class="workspace-entry">
-          <input aria-label="工作目录" placeholder="工作目录" bind:value={path}
+          <input aria-label={t("workspace.directory")} placeholder={t("workspace.directory")} bind:value={path}
             onkeydown={(event) => { if (event.key === "Enter") { event.preventDefault(); choose(path); } }} />
-          <button type="button" onclick={() => choose(path)}>选择</button>
+          <button type="button" onclick={() => choose(path)}>{t("workspace.choose")}</button>
         </div>
       {:else}
-        <button type="button" class="task-control-option" onclick={() => { enteringPath = true; }}>输入路径</button>
+        <button type="button" class="task-control-option" onclick={() => { enteringPath = true; }}>{t("workspace.enterPath")}</button>
       {/if}
     </div>
   {/if}

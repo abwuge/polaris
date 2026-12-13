@@ -1,4 +1,5 @@
 import { unzipSync } from "fflate";
+import { t } from "./i18n";
 import type { PolarisClient } from "./protocol/client";
 import type { PluginManifest } from "./protocol/generated";
 
@@ -6,8 +7,8 @@ const maxPackage = 128 * 1024 * 1024;
 const chunkSize = 1024 * 1024;
 
 export function checkPackage(file: File): void {
-  if (!file.name.toLowerCase().endsWith(".zip")) throw new Error("请选择 ZIP 插件包");
-  if (file.size === 0 || file.size > maxPackage) throw new Error("ZIP 插件包超过 128 MB 或为空");
+  if (!file.name.toLowerCase().endsWith(".zip")) throw new Error(t("plugins.error.notZip"));
+  if (file.size === 0 || file.size > maxPackage) throw new Error(t("plugins.error.invalidSize"));
 }
 
 function base64(bytes: Uint8Array): string {
@@ -32,7 +33,7 @@ export async function uploadPackage(
       progress(end / file.size);
     }
     const result = await client.request({ type: "finish_plugin_install" }, 60_000);
-    if (result.type !== "plugin_installed") throw new Error("无法确认插件安装结果");
+    if (result.type !== "plugin_installed") throw new Error(t("plugins.error.installUnconfirmed"));
     return result;
   } catch (error) {
     await client.request({ type: "cancel_plugin_install" }).catch(() => {});
@@ -40,17 +41,20 @@ export async function uploadPackage(
   }
 }
 
-export async function readLocalInterface(file: File): Promise<{ id: string; source: string }> {
+export async function readLocalInterface(
+  file: File,
+): Promise<{ id: string; kind: "transport" | "locale"; source: string }> {
   let files: Record<string, Uint8Array>;
   try {
     files = unzipSync(new Uint8Array(await file.arrayBuffer()), {
-      filter: ({ name, originalSize }) => (name === "plugin.json" && originalSize <= 64 * 1024) ||
+      filter: ({ name, originalSize }) =>
+        (name === "plugin.json" && originalSize <= 64 * 1024) ||
         (name === "client.js" && originalSize <= 1024 * 1024),
     });
   } catch {
-    throw new Error("Could not open plugin ZIP archive");
+    throw new Error(t("plugins.error.cannotOpenZip"));
   }
-  if (!files["plugin.json"]) throw new Error("This ZIP archive is missing plugin.json");
+  if (!files["plugin.json"]) throw new Error(t("plugins.error.missingManifest"));
   const decoder = new TextDecoder();
   let manifest: Partial<PluginManifest>;
   try {
@@ -58,11 +62,16 @@ export async function readLocalInterface(file: File): Promise<{ id: string; sour
     if (!value || typeof value !== "object") throw new Error();
     manifest = value;
   } catch {
-    throw new Error("Could not parse plugin manifest");
+    throw new Error(t("plugins.error.invalidManifest"));
   }
-  if (manifest.version !== 3 || manifest.kind !== "transport" || manifest.browser_extension !== true || !files["client.js"]) {
-    throw new Error("Connect to Polaris first to install this plugin");
+  if (
+    manifest.version !== 3 ||
+    (manifest.kind !== "transport" && manifest.kind !== "locale") ||
+    manifest.browser_extension !== true ||
+    !files["client.js"]
+  ) {
+    throw new Error(t("plugins.error.connectFirst"));
   }
-  if (typeof manifest.id !== "string") throw new Error("Invalid plugin ID in manifest");
-  return { id: manifest.id, source: decoder.decode(files["client.js"]) };
+  if (typeof manifest.id !== "string") throw new Error(t("plugins.error.invalidId"));
+  return { id: manifest.id, kind: manifest.kind, source: decoder.decode(files["client.js"]) };
 }

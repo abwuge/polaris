@@ -1,3 +1,5 @@
+import { i18n, t } from "./i18n";
+
 export function formatDuration(totalSecs: number): string {
   const secs = Math.max(0, Math.floor(totalSecs));
   if (secs < 60) return `${secs}s`;
@@ -20,7 +22,7 @@ export function formatTime(iso: string | null | undefined): string {
   if (!iso) return "";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleTimeString("zh-CN", {
+  return date.toLocaleTimeString(i18n.locale, {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
@@ -31,7 +33,7 @@ export function formatShortTime(iso: string | null | undefined): string {
   if (!iso) return "";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleTimeString("zh-CN", {
+  return date.toLocaleTimeString(i18n.locale, {
     hour: "2-digit",
     minute: "2-digit",
   });
@@ -41,7 +43,7 @@ export function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return "";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString("zh-CN", {
+  return date.toLocaleString(i18n.locale, {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -51,7 +53,7 @@ export function formatDateTime(iso: string | null | undefined): string {
 
 export function shortPath(path: string | null | undefined): string {
   if (!path) return "";
-  if (path === "global") return "全局";
+  if (path === "global") return t("common.global");
   const parts = path.split(/[\\/]/).filter(Boolean);
   if (parts.length <= 2) return path;
   return `…/${parts.slice(-2).join("/")}`;

@@ -15,6 +15,7 @@
   } from "@lucide/svelte";
   import type { ChatMessage, ChatQuoteSource, ToolStepKind } from "../lib/protocol/generated";
   import { formatShortTime } from "../lib/format";
+  import { t } from "../lib/i18n";
   import {
     groupToolChapters,
     hasNamedPhases,
@@ -193,7 +194,7 @@
               data-tone={step.tool.exit_code === 0 ? "ok" : "err"}
             >
               {step.tool.exit_code === 0 && step.tool.required
-                ? "通过"
+                ? t("tool.passed")
                 : `exit ${step.tool.exit_code}`}
             </span>
           {:else if step.diffStats}
@@ -207,10 +208,10 @@
             </span>
           {:else if step.tool?.lines_changed !== undefined}
             <span class="step-badge tabular" data-tone="accent">
-              {step.tool.lines_changed} 行
+              {t("tool.linesCount", { count: step.tool.lines_changed })}
             </span>
           {:else if step.failed}
-            <span class="step-badge" data-tone="err">失败</span>
+            <span class="step-badge" data-tone="err">{t("tool.failed")}</span>
           {/if}
           {#if step.durationLabel}
             <span class="step-duration tabular">{step.durationLabel}</span>
@@ -271,7 +272,7 @@
           {/if}
 
           <span class="summary-count tabular" class:shimmer-text={isRunning}>
-            {views.length} 步
+            {t("tool.stepCount", { count: views.length })}
           </span>
 
           {#if phaseMode}
@@ -284,7 +285,7 @@
                   class="crumb-item"
                   class:is-live={isRunning && idx === chapters.length - 1}
                 >
-                  {chapter.label ?? "其他操作"}
+                  {chapter.label ?? t("tool.chapter.other")}
                   <span class="crumb-count tabular">({chapter.steps.length})</span>
                 </span>
               {/each}
@@ -298,7 +299,7 @@
 
         <span class="rail-summary-right">
           {#if retryCount > 0 && !hasUnhealedError}
-            <span class="step-badge tabular" data-tone="warn">{retryCount} 次重试</span>
+            <span class="step-badge tabular" data-tone="warn">{t("tool.retryCount", { count: retryCount })}</span>
           {/if}
           <time class="step-duration tabular" datetime={latest.message.timestamp}>
             {formatShortTime(latest.message.timestamp)}
@@ -352,17 +353,17 @@
                         aria-expanded={expanded}
                         onclick={() => toggleChapter(chapter, idx)}
                       >
-                        <span class="chapter-title">{chapter.label ?? "步骤"}</span>
-                        <span class="chapter-count tabular">{chapter.steps.length} 步</span>
+                        <span class="chapter-title">{chapter.label ?? t("tool.chapter.steps")}</span>
+                        <span class="chapter-count tabular">{t("tool.stepCount", { count: chapter.steps.length })}</span>
                         {#if chapter.linesChanged > 0}
                           <span class="step-badge tabular" data-tone="accent">
-                            {chapter.linesChanged} 行
+                            {t("tool.linesCount", { count: chapter.linesChanged })}
                           </span>
                         {/if}
                         {#if chapter.healed}
-                          <span class="step-badge" data-tone="warn">重试后通过</span>
+                          <span class="step-badge" data-tone="warn">{t("tool.retriedPassed")}</span>
                         {:else if chapter.unhealed}
-                          <span class="step-badge" data-tone="err">失败</span>
+                          <span class="step-badge" data-tone="err">{t("tool.failed")}</span>
                         {/if}
                       </button>
 
@@ -395,8 +396,8 @@
                         type="button"
                         class="chapter-toggle-btn"
                         aria-expanded={expanded}
-                        aria-label={expanded ? "收起章节" : "展开章节"}
-                        title={expanded ? "收起章节" : "展开章节"}
+                        aria-label={expanded ? t("tool.collapseChapter") : t("tool.expandChapter")}
+                        title={expanded ? t("tool.collapseChapter") : t("tool.expandChapter")}
                         onclick={() => toggleChapter(chapter, idx)}
                       >
                         <span class="rail-chevron" class:is-open={expanded}>

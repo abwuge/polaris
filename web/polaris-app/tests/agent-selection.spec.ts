@@ -38,7 +38,7 @@ async function setup(page: Page, { finite = false, discoveryFails = false, memor
         case 'list_provider_models': {
           if (discoveryFails && command.provider_id === providerId) {
             discoveryFails = false;
-            return { type: 'err', correlation: seq, message: '目录不可用' };
+            return { type: 'err', correlation: seq, message: 'Catalog unavailable' };
           }
           return { type: 'provider_models', provider_id: command.provider_id,
             models: command.provider_id === providerId ? agentModels : apiModels };
@@ -74,27 +74,27 @@ async function setup(page: Page, { finite = false, discoveryFails = false, memor
 
 test('a finite token limit blocks agent work and editing the limit keeps the pending draft', async ({ page }) => {
   const { saved, submitted } = await setup(page, { finite: true });
-  const goal = page.getByRole('textbox', { name: '任务目标' });
-  const start = page.getByRole('button', { name: '开始任务' });
-  const trigger = page.getByRole('button', { name: /切换主模型/ });
-  const adjust = page.getByRole('button', { name: '调整限额' });
+  const goal = page.getByRole('textbox', { name: 'Task goal' });
+  const start = page.getByRole('button', { name: 'Start Task' });
+  const trigger = page.getByRole('button', { name: /Switch primary model/ });
+  const adjust = page.getByRole('button', { name: 'Adjust Limits' });
   await expect(adjust).toBeVisible();
   await goal.fill('keep this draft');
   await trigger.click();
-  await page.getByRole('switch', { name: '应用到全部角色' }).check();
+  await page.getByRole('switch', { name: 'Apply to all roles' }).check();
   await page.keyboard.press('Escape');
-  await page.getByRole('button', { name: '停用本次任务的长期记忆' }).click();
+  await page.getByRole('button', { name: 'Disable long-term memory for this task' }).click();
   await expect(start).toBeDisabled();
   await goal.press('Control+Enter');
   await adjust.click();
-  const limit = page.getByRole('spinbutton', { name: '任务 token 限额' });
+  const limit = page.getByRole('spinbutton', { name: 'Task Token Limit' });
   await expect(limit).toHaveValue('800');
   await limit.clear();
-  await page.getByRole('button', { name: '保存设置' }).click();
+  await page.getByRole('button', { name: 'Save Settings' }).click();
   await expect.poll(() => saved.length).toBe(1);
   expect(saved[0].task_budget.max_tokens).toBeNull();
-  await expect(page.getByRole('button', { name: '保存设置' })).toHaveCount(0);
-  await page.getByRole('button', { name: '返回', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Save Settings' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
   await expect(adjust).toHaveCount(0);
   await expect(goal).toHaveValue('keep this draft');
   await expect(trigger.locator('[data-all-roles="true"]')).toBeVisible();
@@ -107,15 +107,15 @@ test('a finite token limit blocks agent work and editing the limit keeps the pen
 
 test('a failed catalog cannot submit a guessed effort or stale agent default', async ({ page }) => {
   const { submitted } = await setup(page, { discoveryFails: true });
-  const goal = page.getByRole('textbox', { name: '任务目标' });
+  const goal = page.getByRole('textbox', { name: 'Task goal' });
   await goal.fill('never guess');
-  const start = page.getByRole('button', { name: '开始任务' });
-  const retry = page.getByRole('button', { name: '重新加载' });
+  const start = page.getByRole('button', { name: 'Start Task' });
+  const retry = page.getByRole('button', { name: 'Reload' });
   await expect(retry).toBeVisible();
   await expect(start).toBeDisabled();
   await goal.press('Control+Enter');
   await retry.click();
-  await expect(page.getByRole('button', { name: /切换主模型/ })).toHaveAttribute('data-effort', 'fast');
+  await expect(page.getByRole('button', { name: /Switch primary model/ })).toHaveAttribute('data-effort', 'fast');
   await start.click();
   await expect.poll(() => submitted.length).toBe(1);
   expect(submitted[0].reasoning).toEqual({ provider_id: providerId, model: 'suite', effort: 'fast' });
@@ -131,22 +131,22 @@ test('a capped API task flags only incompatible manual roles and can pin the API
       tech_director: { profile_id: 'api', model_override: 'suite' },
     },
   });
-  const warning = page.getByText('执行者、质检负责人不支持 token 限额');
-  const pin = page.getByRole('button', { name: '本次全用主模型' });
-  const goal = page.getByRole('textbox', { name: '任务目标' });
+  const warning = page.getByText('Executor, Quality Gate do not support token limits');
+  const pin = page.getByRole('button', { name: 'Use primary model for all' });
+  const goal = page.getByRole('textbox', { name: 'Task goal' });
   await goal.fill('keep the limit');
   await expect(warning).toBeVisible();
   await expectUnobstructed(pin);
   await expectNoHorizontalOverflow(page);
   // A task that needs neither optional role can still start.
-  const start = page.getByRole('button', { name: '开始任务' });
+  const start = page.getByRole('button', { name: 'Start Task' });
   await expect(start).toBeEnabled();
   await pin.click();
   await expect(warning).toHaveCount(0);
-  const trigger = page.getByRole('button', { name: /切换主模型/ });
+  const trigger = page.getByRole('button', { name: /Switch primary model/ });
   await expect(trigger.locator('[data-all-roles="true"]')).toBeVisible();
   await trigger.click();
-  await page.getByRole('switch', { name: '应用到全部角色' }).uncheck();
+  await page.getByRole('switch', { name: 'Apply to all roles' }).uncheck();
   await page.keyboard.press('Escape');
   await expect(warning).toBeVisible();
   await pin.click();
@@ -164,21 +164,21 @@ test('clearing the task cap keeps the assigned agent and separate reflection set
     finite: true, overrides: { primary_provider: 'api', tech_director: role },
     memory: { reflection: role },
   });
-  const warning = page.getByText('技术负责人不支持 token 限额');
+  const warning = page.getByText('Tech Lead do not support token limits');
   await expect(warning).toBeVisible();
   await openModels(page);
-  await page.getByRole('button', { name: '执行与上下文' }).click();
-  const hint = page.getByText(/要使用技术负责人的指定模型/);
+  await page.getByRole('button', { name: 'Execution & Context' }).click();
+  const hint = page.getByText(/To use the assigned model for Tech Lead/);
   await expect(hint).toBeVisible();
-  await page.getByRole('spinbutton', { name: '任务 token 限额' }).clear();
+  await page.getByRole('spinbutton', { name: 'Task Token Limit' }).clear();
   await expect(hint).toHaveCount(0);
-  await page.getByRole('button', { name: '保存设置' }).click();
+  await page.getByRole('button', { name: 'Save Settings' }).click();
   await expect.poll(() => saved.length).toBe(1);
   expect(saved[0].tech_director).toEqual(role);
   expect(saved[0].memory.reflection).toEqual(role);
-  await page.getByRole('button', { name: '返回', exact: true }).click();
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
   await expect(warning).toHaveCount(0);
-  await expect(page.getByRole('button', { name: /切换主模型/ }).locator('[data-all-roles="true"]')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Switch primary model/ }).locator('[data-all-roles="true"]')).toHaveCount(0);
 });
 
 test('reflection limits respect all-role pinning, memory opt-out and a manual API role', async ({ page }) => {
@@ -186,15 +186,15 @@ test('reflection limits respect all-role pinning, memory opt-out and a manual AP
     reflection_max_tokens: 300, reflection_daily_tokens: 2000,
     reflection: { profile_id: 'api', model_override: '' },
   } });
-  const adjust = page.getByRole('button', { name: '调整反思限额' });
-  const goal = page.getByRole('textbox', { name: '任务目标' });
-  const start = page.getByRole('button', { name: '开始任务' });
-  const memory = page.getByRole('button', { name: '停用本次任务的长期记忆' });
+  const adjust = page.getByRole('button', { name: 'Adjust Reflection Limits' });
+  const goal = page.getByRole('textbox', { name: 'Task goal' });
+  const start = page.getByRole('button', { name: 'Start Task' });
+  const memory = page.getByRole('button', { name: 'Disable long-term memory for this task' });
   await goal.fill('keep existing memories');
   await expect(start).toBeEnabled();
   await expect(adjust).toHaveCount(0);
-  await page.getByRole('button', { name: /切换主模型/ }).click();
-  await page.getByRole('switch', { name: '应用到全部角色' }).check();
+  await page.getByRole('button', { name: /Switch primary model/ }).click();
+  await page.getByRole('switch', { name: 'Apply to all roles' }).check();
   await page.keyboard.press('Escape');
   await expect(adjust).toBeVisible();
   await expect(start).toBeEnabled();
@@ -202,22 +202,22 @@ test('reflection limits respect all-role pinning, memory opt-out and a manual AP
   await expect(adjust).toHaveCount(0);
   await memory.click();
   await adjust.click();
-  const single = page.getByRole('spinbutton', { name: '单次输出 token 上限' });
-  const daily = page.getByRole('spinbutton', { name: /每日反思 token/ });
+  const single = page.getByRole('spinbutton', { name: 'Per-Run Output Token Limit' });
+  const daily = page.getByRole('spinbutton', { name: /Daily Reflection Token/ });
   await expect(single).toHaveValue('300');
   await expect(daily).toHaveValue('2000');
   await daily.clear();
-  const explain = page.getByText('清空单次和每日限额后，代理模型才能执行记忆反思。');
+  const explain = page.getByText('Clear both per-run and daily limits for agent models to run memory reflection.');
   await expect(explain).toBeVisible();
   await single.clear();
   await expect(explain).toHaveCount(0);
   await expect(single).toBeVisible();
-  await page.getByRole('button', { name: '保存设置' }).click();
+  await page.getByRole('button', { name: 'Save Settings' }).click();
   await expect.poll(() => saved.length).toBe(1);
   expect(saved[0].memory).toMatchObject({
     reflection: { profile_id: 'api' }, reflection_max_tokens: null, reflection_daily_tokens: null,
   });
-  await page.getByRole('button', { name: '返回', exact: true }).click();
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
   await expect(adjust).toHaveCount(0);
   await start.click();
   await expect.poll(() => submitted.length).toBe(1);
@@ -226,13 +226,13 @@ test('reflection limits respect all-role pinning, memory opt-out and a manual AP
 
 test('automatic reflection follows the agent until a task switches to API', async ({ page }) => {
   const { submitted } = await setup(page, { memory: { reflection_max_tokens: 300 } });
-  const adjust = page.getByRole('button', { name: '调整反思限额' });
+  const adjust = page.getByRole('button', { name: 'Adjust Reflection Limits' });
   await expect(adjust).toBeVisible();
-  await page.getByRole('button', { name: /切换主模型/ }).click();
+  await page.getByRole('button', { name: /Switch primary model/ }).click();
   await page.getByRole('button', { name: 'API Suite', exact: true }).click();
   await expect(adjust).toHaveCount(0);
-  await page.getByRole('textbox', { name: '任务目标' }).fill('switch to API');
-  await page.getByRole('button', { name: '开始任务' }).click();
+  await page.getByRole('textbox', { name: 'Task goal' }).fill('switch to API');
+  await page.getByRole('button', { name: 'Start Task' }).click();
   await expect.poll(() => submitted.length).toBe(1);
   expect(submitted[0].reasoning?.provider_id).toBe('api');
 });
@@ -240,17 +240,17 @@ test('automatic reflection follows the agent until a task switches to API', asyn
 for (const pause of [{ maintenance_paused: true }, { reflection_daily_tokens: 0 }]) {
   test(`deliberately paused reflection stays quiet (${Object.keys(pause)[0]})`, async ({ page }) => {
     await setup(page, { memory: { reflection_max_tokens: 300, ...pause } });
-    await page.getByRole('textbox', { name: '任务目标' }).fill('no reflection planned');
-    await expect(page.getByRole('button', { name: '开始任务' })).toBeEnabled();
-    await expect(page.getByRole('button', { name: '调整反思限额' })).toHaveCount(0);
+    await page.getByRole('textbox', { name: 'Task goal' }).fill('no reflection planned');
+    await expect(page.getByRole('button', { name: 'Start Task' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Adjust Reflection Limits' })).toHaveCount(0);
   });
 }
 
 test('same model ID keeps separate API and agent choices across switch, reload and removal', async ({ page }) => {
   const { submitted } = await setup(page, { finite: true });
-  const trigger = page.getByRole('button', { name: /切换主模型/ });
-  const goal = page.getByRole('textbox', { name: '任务目标' });
-  const start = page.getByRole('button', { name: '开始任务' });
+  const trigger = page.getByRole('button', { name: /Switch primary model/ });
+  const goal = page.getByRole('textbox', { name: 'Task goal' });
+  const start = page.getByRole('button', { name: 'Start Task' });
   const choose = async (name: string) => {
     await goal.hover();
     await trigger.click();
@@ -259,7 +259,7 @@ test('same model ID keeps separate API and agent choices across switch, reload a
   };
   const effort = async (key: string) => {
     await trigger.hover();
-    await page.getByRole('slider', { name: '思考强度', exact: true }).press(key);
+    await page.getByRole('slider', { name: 'Reasoning effort', exact: true }).press(key);
   };
   await goal.fill('API only');
   await expect(trigger).toContainText('Team Suite');
@@ -275,12 +275,12 @@ test('same model ID keeps separate API and agent choices across switch, reload a
   await page.reload();
   await expect(trigger).toHaveAttribute('data-effort', 'careful');
   await openModels(page);
-  await page.getByRole('button', { name: '移除 Team profile' }).click();
-  await expect(page.getByRole('button', { name: '移除 Team profile' })).toHaveCount(0);
-  await page.getByText('高级模型与角色覆盖').click();
-  await expect(page.getByRole('combobox', { name: '执行者模型配置' }).locator('option:checked')).toHaveText('由主模型选择');
-  await expect(page.getByRole('combobox', { name: '记忆反思模型配置' }).locator('option:checked')).toHaveText('跟随主模型');
-  await page.getByRole('button', { name: '返回', exact: true }).click();
+  await page.getByRole('button', { name: 'Remove Team profile' }).click();
+  await expect(page.getByRole('button', { name: 'Remove Team profile' })).toHaveCount(0);
+  await page.getByText('Advanced Model & Role Overrides').click();
+  await expect(page.getByRole('combobox', { name: 'Executor connection' }).locator('option:checked')).toHaveText('Chosen by primary');
+  await expect(page.getByRole('combobox', { name: 'Reflection connection' }).locator('option:checked')).toHaveText('Follow primary');
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
   await expect(trigger).toContainText('API Suite');
   await expect(trigger).toHaveAttribute('data-effort', 'low');
   await goal.fill('API only');
@@ -293,26 +293,26 @@ for (const width of [1280, 390]) test(`explicit agent roles use catalog model an
   await page.setViewportSize({ width, height: 780 });
   const { saved } = await setup(page);
   await openModels(page);
-  const advanced = page.getByText('高级模型与角色覆盖');
+  const advanced = page.getByText('Advanced Model & Role Overrides');
   await advanced.click();
-  await expect(page.getByLabel('选型偏好')).toHaveCount(0);
-  for (const role of ['执行者', '技术负责人', '质检负责人', '记忆反思']) {
-    const connection = page.getByRole('combobox', { name: role + '模型配置' });
-    await expect(connection.locator('option:checked')).toHaveText('跟随主模型');
+  await expect(page.getByLabel('Selection Preference')).toHaveCount(0);
+  for (const role of ['Executor', 'Tech Lead', 'Quality Gate', 'Reflection']) {
+    const connection = page.getByRole('combobox', { name: role + ' connection' });
+    await expect(connection.locator('option:checked')).toHaveText('Follow primary');
   }
-  const connection = page.getByRole('combobox', { name: '执行者模型配置' });
-  const model = page.getByRole('combobox', { name: '执行者模型名称' });
-  const effort = page.getByRole('combobox', { name: '执行者思考强度' });
+  const connection = page.getByRole('combobox', { name: 'Executor connection' });
+  const model = page.getByRole('combobox', { name: 'Executor model' });
+  const effort = page.getByRole('combobox', { name: 'Executor reasoning effort' });
   await connection.selectOption(providerId);
-  await expect(effort.locator('option')).toHaveText(['继承强度', 'fast', 'careful']);
+  await expect(effort.locator('option')).toHaveText(['Inherit effort', 'fast', 'careful']);
   await effort.selectOption('careful');
   await model.selectOption('special');
-  await expect(effort.locator('option')).toHaveText(['继承强度', 'focused', 'thorough']);
+  await expect(effort.locator('option')).toHaveText(['Inherit effort', 'focused', 'thorough']);
   await expect(effort).toHaveValue('');
   await effort.selectOption('focused');
   for (const field of [connection, model, effort]) await expectUnobstructed(field);
   await expectNoHorizontalOverflow(page);
-  const save = page.getByRole('button', { name: '保存设置' });
+  const save = page.getByRole('button', { name: 'Save Settings' });
   await save.click();
   await expect.poll(() => saved.length).toBe(1);
   expect(saved[0].executor).toEqual({ profile_id: providerId, model_override: 'special', reasoning_effort: 'focused' });
@@ -322,8 +322,8 @@ for (const width of [1280, 390]) test(`explicit agent roles use catalog model an
   await expect(model).toHaveValue('special');
   await expect(effort).toHaveValue('focused');
   await connection.selectOption('api');
-  await expect(page.getByRole('textbox', { name: '执行者模型名称' })).toHaveValue('');
-  await expect(effort.locator('option')).toHaveText(['继承强度', '低', '高']);
+  await expect(page.getByRole('textbox', { name: 'Executor model' })).toHaveValue('');
+  await expect(effort.locator('option')).toHaveText(['Inherit effort', 'Low', 'High']);
   await expect(effort).toHaveValue('');
   await connection.selectOption('');
   await expect(effort).toHaveCount(0);

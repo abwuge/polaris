@@ -1,5 +1,6 @@
 import type { ChatMessage, ToolStep, ToolStepKind } from "./protocol/generated";
 import { toolSummaryLine } from "./chat";
+import { t } from "./i18n";
 
 export interface DiffStats {
   added: number;
@@ -76,26 +77,26 @@ export function formatDuration(ms?: number): string {
 export function toolKindLabel(kind: ToolStepKind | "unknown"): string {
   switch (kind) {
     case "inspect":
-      return "检查";
+      return t("tool.kind.inspect");
     case "read":
-      return "读取";
+      return t("tool.kind.read");
     case "edit":
     case "replace":
-      return "修改";
+      return t("tool.kind.edit");
     case "run":
-      return "运行";
+      return t("tool.kind.run");
     case "delegate":
-      return "委派";
+      return t("tool.kind.delegate");
     case "recall":
-      return "记忆";
+      return t("tool.kind.memory");
     case "conversation":
-      return "对话";
+      return t("tool.kind.conversation");
     case "list_models":
-      return "模型";
+      return t("tool.kind.models");
     case "generate_image":
-      return "生图";
+      return t("tool.kind.image");
     default:
-      return "工具";
+      return t("tool.kind.tool");
   }
 }
 
@@ -231,20 +232,20 @@ function isReadonlySegment(segment: string): boolean {
 }
 
 function classifyRunCommand(command: string, required?: boolean): string {
-  if (required) return "验证与构建";
+  if (required) return t("tool.chapter.verify");
   const compact = command.replace(/\s+/g, " ").trim();
-  if (!compact) return "执行命令";
+  if (!compact) return t("tool.chapter.run");
   if (VERIFY_BUILD_PATTERNS.some((pattern) => pattern.test(compact))) {
-    return "验证与构建";
+    return t("tool.chapter.verify");
   }
   const segments = compact
     .split(/\s*(?:&&|\|\||;|\|)\s*/)
     .map((part) => part.trim())
     .filter(Boolean);
   if (segments.length > 0 && segments.every(isReadonlySegment)) {
-    return "排查与读取";
+    return t("tool.chapter.investigate");
   }
-  return "执行命令";
+  return t("tool.chapter.run");
 }
 
 function inferAutoPhase(step: ToolStepView): string {
@@ -253,18 +254,18 @@ function inferAutoPhase(step: ToolStepView): string {
     case "read":
     case "recall":
     case "list_models":
-      return "排查与读取";
+      return t("tool.chapter.investigate");
     case "edit":
     case "replace":
     case "generate_image":
-      return "修改实现";
+      return t("tool.chapter.edit");
     case "delegate":
     case "conversation":
-      return "委派与协作";
+      return t("tool.chapter.delegate");
     case "run":
       return classifyRunCommand(step.tool?.command ?? "", step.tool?.required);
     default:
-      return "执行步骤";
+      return t("tool.chapter.steps");
   }
 }
 

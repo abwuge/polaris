@@ -149,10 +149,10 @@ test('living phase-rail groups model phases, supports chip quick-peek, and separ
   await expect(page.locator('.chapter-title', { hasText: '改写单行滚动样式' })).toBeVisible();
   await expect(page.locator('.chapter-title', { hasText: '验证构建' })).toBeVisible();
   await expect(page.locator('.live-step')).toContainText('打包本地桌面应用');
-  await expect(page.locator('.live-step')).not.toContainText('执行中');
+  await expect(page.locator('.live-step')).not.toContainText('Running');
 
   // Verify self-healed badge on the active verification chapter
-  await expect(page.locator('.chapter-item').nth(2)).toContainText('重试后通过');
+  await expect(page.locator('.chapter-item').nth(2)).toContainText('Passed after retry');
 
   // Earlier completed chapter is folded with clickable mini-chips -> quick-peek command step
   const firstChapter = page.locator('.chapter-item').nth(0);
@@ -244,8 +244,8 @@ test('unnamed short tasks degrade to flat intent rail without phase chapters', a
   });
 
   await page.locator('.task-item').first().click();
-  await expect(page.locator('.rail-summary-bar')).toContainText('2 步');
-  await expect(page.locator('.rail-summary-bar')).not.toContainText('已完成');
+  await expect(page.locator('.rail-summary-bar')).toContainText('2 steps');
+  await expect(page.locator('.rail-summary-bar')).not.toContainText('Completed');
   await expect(page.locator('.chapter-item')).toHaveCount(0);
   await page.locator('.rail-summary-bar').click();
   await expect(page.locator('.rail-step-intent', { hasText: '核对步骤折叠逻辑' })).toBeVisible();
@@ -328,12 +328,12 @@ test('long unnamed tool runs auto-group into workflow phases', async ({ page }) 
   });
 
   await page.locator('.task-item').first().click();
-  await expect(page.locator('.summary-breadcrumbs')).toContainText('排查与读取');
-  await expect(page.locator('.summary-breadcrumbs')).toContainText('修改实现');
-  await expect(page.locator('.summary-breadcrumbs')).toContainText('验证与构建');
+  await expect(page.locator('.summary-breadcrumbs')).toContainText('Investigation');
+  await expect(page.locator('.summary-breadcrumbs')).toContainText('Implementation');
+  await expect(page.locator('.summary-breadcrumbs')).toContainText('Verification & Build');
   await page.locator('.rail-summary-bar').click();
-  await expect(page.locator('.chapter-title', { hasText: '排查与读取' })).toBeVisible();
-  await expect(page.locator('.chapter-title', { hasText: '修改实现' })).toBeVisible();
-  await expect(page.locator('.chapter-title', { hasText: '验证与构建' })).toBeVisible();
-  await expect(page.locator('.chapter-item').nth(0)).toContainText('3 步');
+  await expect(page.locator('.chapter-title', { hasText: 'Investigation' })).toBeVisible();
+  await expect(page.locator('.chapter-title', { hasText: 'Implementation' })).toBeVisible();
+  await expect(page.locator('.chapter-title', { hasText: 'Verification & Build' })).toBeVisible();
+  await expect(page.locator('.chapter-item').nth(0)).toContainText('3 steps');
 });

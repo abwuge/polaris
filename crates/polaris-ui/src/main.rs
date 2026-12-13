@@ -330,7 +330,7 @@ fn ensure_server() -> Result<ServerJson> {
 fn desktop_profile_script(server: &ServerJson) -> String {
     let profile = serde_json::json!({
         "id": "desktop-local",
-        "label": "本机",
+        "label": "Local",
         "url": format!("{}:{}", server.host, server.port),
         "token": server.token,
         "ws": format!("ws://{}:{}/ws", server.host, server.port),
@@ -490,7 +490,7 @@ fn pick_workspace(
     panel.setCanChooseFiles(false);
     panel.setAllowsMultipleSelection(false);
     panel.setCanCreateDirectories(true);
-    panel.setPrompt(Some(&NSString::from_str("选择")));
+    panel.setPrompt(Some(&NSString::from_str("Select")));
     if Path::new(current).is_dir() {
         let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(current), true);
         panel.setDirectoryURL(Some(&url));

@@ -1,3 +1,5 @@
+import { t } from "../i18n";
+
 export interface TextWire extends EventTarget {
   send(text: string): void;
   close(): void;
@@ -36,7 +38,7 @@ function saveSources(): void {
 }
 
 async function loadTransport(source: string): Promise<TransportPlugin> {
-  if (source.length > 256 * 1024) throw new Error("插件里的连接文件过大，请换用完整的 ZIP 插件包");
+  if (source.length > 256 * 1024) throw new Error(t("plugins.error.bundleTooLarge"));
   const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
   try {
     const loaded = (await import(/* @vite-ignore */ url)).default as Partial<TransportPlugin> | undefined;
@@ -44,7 +46,7 @@ async function loadTransport(source: string): Promise<TransportPlugin> {
       loaded.id === "websocket" || typeof loaded.packageId !== "string" ||
       !/^[a-z0-9-]{1,64}$/.test(loaded.packageId) || typeof loaded.matches !== "function" ||
       typeof loaded.connect !== "function" || typeof loaded.label !== "string") {
-      throw new Error("无法读取插件里的连接文件，请换用完整的 ZIP 插件包");
+      throw new Error(t("plugins.error.invalidTransport"));
     }
     return loaded as TransportPlugin;
   } finally {
@@ -70,7 +72,7 @@ export function installedTransports(): InstalledTransport[] {
 export async function installTransport(source: string, expectedPackage?: string): Promise<void> {
   const module = await loadTransport(source);
   if (expectedPackage && module.packageId !== expectedPackage) {
-    throw new Error("文件与所选插件不匹配，请重新选择完整的插件包");
+    throw new Error(t("plugins.error.packageMismatch"));
   }
   const previous = plugins.get(module.id);
   plugins.set(module.id, { module, source });
@@ -123,7 +125,7 @@ export function transportFor(url: URL): string {
 
 export async function connectWire(id: string, options: WireOptions): Promise<TextWire> {
   const transport = id === websocket.id ? websocket : plugins.get(id)?.module;
-  if (!transport) throw new Error("请在设置 → 插件中安装支持此连接的插件");
+  if (!transport) throw new Error(t("plugins.error.transportMissing"));
   return transport.connect(options);
 }
 

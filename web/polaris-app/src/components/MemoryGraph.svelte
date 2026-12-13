@@ -2,7 +2,7 @@
   import { untrack } from "svelte";
   import { Focus, Minus, Network, Plus, RotateCcw } from "@lucide/svelte";
   import type { MemoryRecord, MemoryUsage } from "../lib/protocol/generated";
-  import { memoryStatuses } from "../lib/i18n";
+  import { memoryStatusLabel, t } from "../lib/i18n";
   import {
     computeCurvedEdge,
     countMemoryRecalls,
@@ -378,7 +378,7 @@
   class:panning={interaction?.kind === "pan"}
   class:dragging-node={draggingNodeId !== ""}
   role="group"
-  aria-label="记忆关系图"
+  aria-label={t("graph.label")}
   bind:this={viewport}
   bind:clientWidth={width}
   bind:clientHeight={height}
@@ -445,7 +445,7 @@
         <g class="nodes-layer">
           {#each orderedVisible as record (record.id)}
             {@const node = nodePos(record.id)}
-            {@const title = record.title || "无标题"}
+            {@const title = record.title || t("common.untitled")}
             {@const isSelected = record.id === selectedId}
             {@const isHovered = record.id === hoveredId}
             {@const isMatch = matches !== null && matches.has(record.id)}
@@ -467,7 +467,7 @@
               role="button"
               tabindex="0"
               aria-pressed={isSelected}
-              aria-label={`${title}，${memoryStatuses[record.status] ?? record.status}${node.degree ? `，${node.degree} 条关联` : ""}`}
+              aria-label={node.degree ? t("graph.nodeAriaWithDegree", { title, status: memoryStatusLabel(record.status), degree: node.degree }) : t("graph.nodeAria", { title, status: memoryStatusLabel(record.status) })}
               transform={`translate(${node.x}, ${node.y})`}
               onpointerdown={(event) => startNodePointer(event, record)}
               onpointerenter={() => (hoveredId = record.id)}
@@ -483,7 +483,7 @@
               }}
               onkeydown={(event) => handleNodeKeydown(event, record)}
             >
-              <title>{title} · {memoryStatuses[record.status] ?? record.status}</title>
+              <title>{title} · {memoryStatusLabel(record.status)}</title>
 
               <circle class="hit-area" r={Math.max(node.radius + 11, 22)} />
 
@@ -573,21 +573,21 @@
     <div class="graph-footer">
       <div class="legend">
         {#if hoveredRecord && hoveredNode}
-          <span class="hover-title">{hoveredRecord.title || "无标题"}</span>
+          <span class="hover-title">{hoveredRecord.title || t("common.untitled")}</span>
           <span class="legend-sep">·</span>
-          <span>{memoryStatuses[hoveredRecord.status] ?? hoveredRecord.status}</span>
+          <span>{memoryStatusLabel(hoveredRecord.status)}</span>
           {#if hoveredNode.degree > 0}
             <span class="legend-sep">·</span>
-            <span>{hoveredNode.degree} 条关联</span>
+            <span>{t("graph.links", { count: hoveredNode.degree })}</span>
           {/if}
         {:else}
-          <span>{matches ? `${matches.size} 条匹配` : `${visible.length} 条记忆`}</span>
+          <span>{matches ? t("graph.matchedCount", { count: matches.size }) : t("graph.memoryCount", { count: visible.length })}</span>
           {#if edges.some((edge) => edge.kind === "related")}
             <span class="legend-item">
               <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
                 <path d="M 1 7 Q 8 1 15 7" fill="none" stroke="currentColor" stroke-width="1.4" />
               </svg>
-              关联
+              {t("graph.relation")}
             </span>
           {/if}
           {#if edges.some((edge) => edge.kind === "supersedes")}
@@ -596,7 +596,7 @@
                 <path d="M 1 7 Q 8 2 14 6" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="3 2" />
                 <polygon points="17,6.8 12.2,4.2 13,8.5" fill="currentColor" />
               </svg>
-              替代
+              {t("graph.supersedes")}
             </span>
           {/if}
         {/if}
@@ -604,22 +604,22 @@
 
       <div class="zoom-control">
         {#if hasManualPositions}
-          <button type="button" aria-label="重置排布" title="重置排布" onclick={resetLayout}>
+          <button type="button" aria-label={t("graph.resetLayout")} title={t("graph.resetLayout")} onclick={resetLayout}>
             <RotateCcw size={14} />
           </button>
         {/if}
-        <button type="button" aria-label="缩小" title="缩小" onclick={() => zoom(1 / 1.25)}>
+        <button type="button" aria-label={t("graph.zoomOut")} title={t("graph.zoomOut")} onclick={() => zoom(1 / 1.25)}>
           <Minus size={16} />
         </button>
         <button
           type="button"
-          aria-label="适应视图"
-          title="适应视图"
+          aria-label={t("graph.fitView")}
+          title={t("graph.fitView")}
           onclick={() => fit(visible.map(({ id }) => nodePos(id)), width, height)}
         >
           <Focus size={15} />
         </button>
-        <button type="button" aria-label="放大" title="放大" onclick={() => zoom(1.25)}>
+        <button type="button" aria-label={t("graph.zoomIn")} title={t("graph.zoomIn")} onclick={() => zoom(1.25)}>
           <Plus size={16} />
         </button>
       </div>
@@ -627,7 +627,7 @@
   {:else}
     <div class="empty-graph">
       <Network size={25} />
-      <p>{matches ? "没有匹配的记忆" : "记忆库暂无记录"}</p>
+      <p>{matches ? t("graph.emptyMatched") : t("graph.empty")}</p>
     </div>
   {/if}
 </div>

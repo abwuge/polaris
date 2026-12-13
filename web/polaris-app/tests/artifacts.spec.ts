@@ -33,7 +33,7 @@ test('delivered image renders inline and opens without a host file path', async 
     }
   } });
   await page.locator('.task-item').first().click();
-  const preview = page.getByRole('button', { name: 'View original image concept.png' });
+  const preview = page.getByRole('button', { name: 'View original concept.png' });
   await expect(preview).toBeVisible();
   await expect.poll(() => preview.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1);
   expect(requests).toEqual([0, 32, 64]);

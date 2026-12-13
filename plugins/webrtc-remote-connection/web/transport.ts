@@ -8,7 +8,7 @@ interface WireOptions {
 export default {
   id: "webrtc-direct",
   packageId: "webrtc-remote-connection",
-  label: "跨设备访问",
+  label: "Cross-Device Access",
   matches: (url: URL) => url.pathname.endsWith("/p2p"),
   connect,
 };

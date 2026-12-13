@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Check, ChevronDown } from "@lucide/svelte";
+  import { t, tDynamic } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
 
   let { session, onSaved }: { session: Session; onSaved: (id: string) => void } = $props();
@@ -36,7 +37,7 @@
           provider_id: providerId,
           model: model.trim(),
         }),
-      "主模型已保存",
+      t("primaryModel.notice.saved"),
     );
     if (ok) onSaved(providerId);
     busy = false;
@@ -44,12 +45,12 @@
 </script>
 
 <section class="surface-card settings-card">
-  <h2>主模型</h2>
+  <h2>{t("primaryModel.title")}</h2>
 
   {#if connections.length > 1}
     <div class="field-grid">
       <div class="field">
-        <label class="field-label" for="primary-connection">连接</label>
+        <label class="field-label" for="primary-connection">{t("primaryModel.connection")}</label>
         <select
           id="primary-connection"
           value={connection?.profile.id ?? ""}
@@ -64,17 +65,17 @@
       </div>
       {#if models.length || loading}
         <div class="field">
-          <label class="field-label" for="primary-model">模型</label>
+          <label class="field-label" for="primary-model">{t("primaryModel.model")}</label>
           <select
             id="primary-model"
-            aria-label="主模型"
+            aria-label={t("primaryModel.title")}
             bind:value={model}
             disabled={loading || busy}
           >
-            {#if !model}<option value="" disabled>选择模型</option>{/if}
-            {#if loading}<option value={model}>正在读取模型…</option>{/if}
+            {#if !model}<option value="" disabled>{t("primaryModel.selectModel")}</option>{/if}
+            {#if loading}<option value={model}>{t("primaryModel.loadingModels")}</option>{/if}
             {#if !loading && model && !models.some((candidate) => candidate.id === model)}
-              <option value={model} disabled={agent}>{model}{agent ? "（已不可用）" : ""}</option>
+              <option value={model} disabled={agent}>{model}{agent ? t("primaryModel.unavailableSuffix") : ""}</option>
             {/if}
             {#each models as candidate (candidate.id)}
               <option value={candidate.id}>{candidate.name}</option>
@@ -85,18 +86,18 @@
     </div>
   {:else if models.length || loading}
     <div class="field">
-      <label class="field-label" for="primary-model">模型</label>
+      <label class="field-label" for="primary-model">{t("primaryModel.model")}</label>
       <div class="single-model-row">
         <select
           id="primary-model"
-          aria-label="主模型"
+          aria-label={t("primaryModel.title")}
           bind:value={model}
           disabled={loading || busy}
         >
-          {#if !model}<option value="" disabled>选择模型</option>{/if}
-          {#if loading}<option value={model}>正在读取模型…</option>{/if}
+          {#if !model}<option value="" disabled>{t("primaryModel.selectModel")}</option>{/if}
+          {#if loading}<option value={model}>{t("primaryModel.loadingModels")}</option>{/if}
           {#if !loading && model && !models.some((candidate) => candidate.id === model)}
-            <option value={model} disabled={agent}>{model}{agent ? "（已不可用）" : ""}</option>
+            <option value={model} disabled={agent}>{model}{agent ? t("primaryModel.unavailableSuffix") : ""}</option>
           {/if}
           {#each models as candidate (candidate.id)}
             <option value={candidate.id}>{candidate.name}</option>
@@ -108,7 +109,7 @@
           onclick={() => save()}
           disabled={!canSave}
         >
-          <Check size={14} /> 设为主模型
+          <Check size={14} /> {t("primaryModel.setPrimary")}
         </button>
       </div>
     </div>
@@ -116,9 +117,9 @@
 
   {#if !agent && connection?.account == null && !loading}
     <details class="disclosure" open={!models.length}>
-      <summary>手动填写模型 <ChevronDown size={14} /></summary>
+      <summary>{t("primaryModel.manualEntry")} <ChevronDown size={14} /></summary>
       <div class="field disclosure-body">
-        <label class="field-label" for="primary-model-name">模型名称</label>
+        <label class="field-label" for="primary-model-name">{t("primaryModel.modelName")}</label>
         <input id="primary-model-name" class="mono-input" bind:value={model} />
       </div>
     </details>
@@ -126,7 +127,7 @@
 
   {#if connection && !loading && !models.length && (agent || connection.account || failed)}
     <div class="row-between">
-      <p class="field-hint">{failed ? catalog?.error : "没有可用模型"}</p>
+      <p class="field-hint">{failed ? tDynamic(catalog?.error ?? "") : t("primaryModel.noModels")}</p>
       {#if failed || agent}
         <button
           type="button"
@@ -135,7 +136,7 @@
             if (connection) void session.refreshModelCatalog(connection);
           }}
         >
-          重试
+          {t("common.retry")}
         </button>
       {/if}
     </div>
@@ -143,7 +144,7 @@
 
   {#if notes?.capabilities || notes?.cost_hint}
     <details class="disclosure">
-      <summary>模型能力与成本 <ChevronDown size={14} /></summary>
+      <summary>{t("primaryModel.capabilities")} <ChevronDown size={14} /></summary>
       <div class="disclosure-body">
         {#if notes.capabilities}<p>{notes.capabilities}</p>{/if}
         {#if notes.cost_hint}<p>{notes.cost_hint}</p>{/if}
@@ -159,7 +160,7 @@
         onclick={() => save()}
         disabled={!canSave}
       >
-        <Check size={14} /> 设为主模型
+        <Check size={14} /> {t("primaryModel.setPrimary")}
       </button>
     </div>
   {/if}

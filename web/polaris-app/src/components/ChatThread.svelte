@@ -23,7 +23,7 @@
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { buildTimeline, memberLabel, senderLabel } from "../lib/chat";
-  import { agentStatusLabel, roleLabel as roleTypeLabel } from "../lib/i18n";
+  import { agentStatusLabel, roleLabel as roleTypeLabel, t, tDynamic } from "../lib/i18n";
   import { ClipboardImages } from "../lib/clipboard-images.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
   import Markdown from "./Markdown.svelte";
@@ -88,7 +88,7 @@
       const event = session.events[i];
       if (event.agent_id === agentNode.id && event.kind.type === "role_activity") {
         return event.kind.status === "running"
-          ? event.kind.summary || "执行下一步"
+          ? (event.kind.summary ? tDynamic(event.kind.summary) : t("chat.nextStep"))
           : null;
       }
     }
@@ -197,8 +197,8 @@
   }
 
   function resolveQuoteSender(source: ChatQuoteSource): string {
-    if (source.type === "goal") return "你";
-    if (source.type === "result") return "助理";
+    if (source.type === "goal") return t("common.you");
+    if (source.type === "result") return t("role.assistant");
     const found = session.messages.find((m) => m.id === source.message_id);
     return found ? senderLabel(found.sender, session.agents) : "";
   }
@@ -388,7 +388,7 @@
     closeMessageMenu();
     try {
       await navigator.clipboard.writeText(text);
-      session.notice = "已复制到剪贴板";
+      session.notice = t("common.copiedToClipboard");
     } catch {
       // Clipboard may be unavailable in restricted contexts.
     }
@@ -467,8 +467,8 @@
             type="button"
             class="icon-btn dm-icon-btn"
             class:brief-active={showBrief}
-            aria-label="职责与结果"
-            title="职责与结果"
+            aria-label={t("chat.briefAndResult")}
+            title={t("chat.briefAndResult")}
             aria-pressed={showBrief}
             onclick={() => (showBrief = !showBrief)}
           >
@@ -479,13 +479,13 @@
           <button
             type="button"
             class="danger sm dm-stop-btn"
-            aria-label={stoppingMember ? "正在停止…" : "停止子角色"}
-            title={stoppingMember ? "正在停止…" : "停止子角色"}
+            aria-label={stoppingMember ? t("chat.stopping") : t("chat.stopMember")}
+            title={stoppingMember ? t("chat.stopping") : t("chat.stopMember")}
             disabled={!session.connected || stoppingMember}
             onclick={() => void onStopMember()}
           >
             <Square size={11} />
-            <span>{stoppingMember ? "停止中…" : "停止"}</span>
+            <span>{stoppingMember ? t("chat.stopping") : t("chat.stop")}</span>
           </button>
         {/if}
       </div>
@@ -496,13 +496,13 @@
     <div class="agent-brief">
       {#if agentNode.instruction}
         <div class="brief-item">
-          <span class="brief-label">分配指令</span>
+          <span class="brief-label">{t("chat.instruction")}</span>
           <Markdown text={agentNode.instruction} />
         </div>
       {/if}
       {#if (agentNode.verification?.criteria.length ?? 0) > 0}
         <div class="brief-item">
-          <span class="brief-label">验收标准</span>
+          <span class="brief-label">{t("chat.criteria")}</span>
           <ul>
             {#each agentNode.verification?.criteria ?? [] as item}
               <li>{item}</li>
@@ -512,7 +512,7 @@
       {/if}
       {#if (agentNode.verification?.checks.length ?? 0) > 0}
         <div class="brief-item">
-          <span class="brief-label">检查命令</span>
+          <span class="brief-label">{t("chat.checks")}</span>
           <div class="brief-checks">
             {#each agentNode.verification?.checks ?? [] as cmd}
               <code>{cmd}</code>
@@ -522,7 +522,7 @@
       {/if}
       {#if agentNode.result}
         <div class="brief-item">
-          <span class="brief-label">执行结果</span>
+          <span class="brief-label">{t("chat.result")}</span>
           <Markdown text={agentNode.result} />
         </div>
       {/if}
@@ -560,7 +560,7 @@
           }}
         >
           <div class="msg-gutter">
-            <span class="msg-avatar" data-role="user" aria-label="你"><User size={14} /></span>
+            <span class="msg-avatar" data-role="user" aria-label={t("common.you")}><User size={14} /></span>
           </div>
           <div class="msg-main">
             <div class="msg-content">
@@ -611,7 +611,7 @@
         <div class="generation">
           <div class="generation-status" role="status">
             <span class="status-dot running" aria-hidden="true"></span>
-            {generation.status || "正在生成回复"}
+            {generation.status ? tDynamic(generation.status) : t("chat.generating")}
           </div>
           {#if generation.text}
             <div class="generation-text">
@@ -641,8 +641,8 @@
           </div>
           <div class="msg-main">
             <div class="msg-header">
-              <strong class="msg-sender">助理</strong>
-              <span class="delivery-mark" role="img" aria-label="已交付" title="已交付">
+              <strong class="msg-sender">{t("role.assistant")}</strong>
+              <span class="delivery-mark" role="img" aria-label={t("chat.delivered")} title={t("chat.delivered")}>
                 <CheckCircle2 size={13} />
               </span>
             </div>
@@ -656,11 +656,11 @@
       {#if failedTask}
         <div class="failure-wrap">
           <section class="task-failure">
-            <p role="status"><AlertCircle size={14} /> 任务未完成</p>
+            <p role="status"><AlertCircle size={14} /> {t("chat.taskIncomplete")}</p>
             {#if failure}
               <details>
-                <summary>错误详情</summary>
-                <p>{failure}</p>
+                <summary>{t("chat.errorDetails")}</summary>
+                <p>{tDynamic(failure)}</p>
               </details>
             {/if}
             <div class="row-gap">
@@ -672,7 +672,7 @@
                   onclick={onretry}
                 >
                   <RotateCcw size={13} />
-                  {retrying ? "正在重试…" : "重试失败任务"}
+                  {retrying ? t("common.retrying") : t("chat.retryFailedTask")}
                 </button>
               {/if}
               <button
@@ -682,22 +682,22 @@
                 onclick={() =>
                   session.openSettings(session.connected ? "models" : "connection")}
               >
-                {session.connected ? "模型设置" : "连接设置"}
+                {session.connected ? t("chat.modelSettings") : t("launch.connectionSettings")}
               </button>
               {#if onIgnore}
                 <button
                   type="button"
                   class="sm ghost"
                   disabled={retrying}
-                  title="仅在本机按已完成显示，不改变实际执行结果"
+                  title={t("chat.ignoreTitle")}
                   onclick={onIgnore}
                 >
-                  忽略任务
+                  {t("app.ignoreTask")}
                 </button>
               {/if}
             </div>
             {#if retryError}
-              <p role="alert">无法恢复任务：{retryError}</p>
+              <p role="alert">{t("chat.unableToRecover", { error: tDynamic(retryError) })}</p>
             {/if}
           </section>
         </div>
@@ -706,7 +706,7 @@
       {#if failed}
         <article class="msg static-msg from-user failed-row">
           <div class="msg-gutter">
-            <span class="msg-avatar" data-role="user" aria-label="你"><User size={14} /></span>
+            <span class="msg-avatar" data-role="user" aria-label={t("common.you")}><User size={14} /></span>
           </div>
           <div class="msg-main">
             <div class="msg-content failed-box">
@@ -718,7 +718,7 @@
             </div>
             <div class="failed-hint">
               <AlertCircle size={11} />
-              <span>发送失败 · {error} · 点击发送即可重试</span>
+              <span>{t("chat.sendFailed", { error: tDynamic(error) })}</span>
             </div>
           </div>
         </article>
@@ -730,10 +730,10 @@
         type="button"
         class="jump-bottom"
         onclick={scrollToBottom}
-        aria-label="滚动到最新消息"
+        aria-label={t("chat.scrollToLatest")}
       >
         <ArrowDown size={13} />
-        <span>最新消息</span>
+        <span>{t("chat.latestMessages")}</span>
       </button>
     {/if}
   </div>
@@ -760,7 +760,7 @@
   <div
     class="msg-context-menu"
     role="menu"
-    aria-label="消息操作"
+    aria-label={t("chat.messageActions")}
     style:left={`${contextMenu.x}px`}
     style:top={`${contextMenu.y}px`}
   >
@@ -772,7 +772,7 @@
         onclick={() => contextMenu && void copyText(contextMenu.selectedText)}
       >
         <Copy size={13} />
-        <span>复制所选文字</span>
+        <span>{t("chat.copySelection")}</span>
       </button>
       <button
         type="button"
@@ -780,7 +780,7 @@
         onclick={() => contextMenu && void copyText(contextMenu.fullText)}
       >
         <Copy size={13} />
-        <span>复制消息</span>
+        <span>{t("chat.copyMessage")}</span>
       </button>
     {:else}
       <button
@@ -790,7 +790,7 @@
         onclick={() => contextMenu && void copyText(contextMenu.fullText)}
       >
         <Copy size={13} />
-        <span>复制消息</span>
+        <span>{t("chat.copyMessage")}</span>
       </button>
     {/if}
     <button
@@ -805,7 +805,7 @@
         )}
     >
       <Reply size={13} />
-      <span>{contextMenu.selectedText ? "引用所选回复" : "引用回复"}</span>
+      <span>{contextMenu.selectedText ? t("chat.quoteSelection") : t("chat.quoteReply")}</span>
     </button>
     {#if contextMenu.targetAgent && onselectAgent}
       <button
@@ -818,7 +818,7 @@
         }}
       >
         <MessageSquare size={13} />
-        <span>查看成员会话</span>
+        <span>{t("chat.viewMemberThread")}</span>
       </button>
     {/if}
   </div>

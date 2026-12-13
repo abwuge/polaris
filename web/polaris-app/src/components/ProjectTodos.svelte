@@ -12,6 +12,7 @@
   } from "@lucide/svelte";
   import type { ProjectTodo } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
+  import { t, tDynamic } from "../lib/i18n";
   import Markdown from "./Markdown.svelte";
   import WorkspacePicker from "./WorkspacePicker.svelte";
 
@@ -186,10 +187,10 @@
   }
 </script>
 
-<section class="todo-studio" aria-label="项目待办">
+<section class="todo-studio" aria-label={t("todos.title")}>
   <header class="todo-header">
     <div class="todo-header-left">
-      <h1>项目待办</h1>
+      <h1>{t("todos.title")}</h1>
       <WorkspacePicker
         {session}
         current={workspace}
@@ -200,7 +201,7 @@
       />
     </div>
 
-    <div class="segmented" role="tablist" aria-label="待办状态">
+    <div class="segmented" role="tablist" aria-label={t("todos.statusFilter")}>
       <button
         type="button"
         role="tab"
@@ -211,7 +212,7 @@
           query = "";
         }}
       >
-        待处理
+        {t("todos.open")}
         <span class="tab-num tabular">{openTodos.length}</span>
       </button>
       <button
@@ -224,7 +225,7 @@
           closedLimit = CLOSED_PAGE_SIZE;
         }}
       >
-        已完成
+        {t("todos.closed")}
         <span class="tab-num tabular">{closedTodos.length}</span>
       </button>
     </div>
@@ -233,12 +234,12 @@
   <div class="todo-scroll">
     <div class="todo-container">
       {#if error}
-        <div class="todo-error" role="alert">{error}</div>
+        <div class="todo-error" role="alert">{tDynamic(error)}</div>
       {/if}
 
       {#if !workspace || !session.connected}
         <div class="todo-empty">
-          {session.connected ? "请选择项目目录。" : "连接 Polaris 后可以查看项目待办。"}
+          {session.connected ? t("todos.selectDir") : t("todos.connectHint")}
         </div>
       {:else}
         <form
@@ -251,8 +252,8 @@
         >
           <div class="quick-add-row">
             <input
-              aria-label="标题"
-              placeholder={editing ? "修改待办标题…" : "添加待办…"}
+              aria-label={t("todos.titleLabel")}
+              placeholder={editing ? t("todos.editPlaceholder") : t("todos.addPlaceholder")}
               bind:value={title}
               maxlength="120"
               required
@@ -261,33 +262,33 @@
               type="button"
               class="icon-btn desc-toggle-btn"
               class:active={showDescription}
-              aria-label={showDescription ? "收起说明" : "补充说明"}
+              aria-label={showDescription ? t("todos.hideDescription") : t("todos.addDescription")}
               aria-pressed={showDescription}
-              title={showDescription ? "收起说明" : "补充说明"}
+              title={showDescription ? t("todos.hideDescription") : t("todos.addDescription")}
               onclick={() => (showDescription = !showDescription)}
             >
               <FileText size={14} />
             </button>
             {#if editing}
-              <button type="button" class="sm ghost" onclick={reset}>取消编辑</button>
+              <button type="button" class="sm ghost" onclick={reset}>{t("todos.cancelEdit")}</button>
             {/if}
             <button
               class="primary sm"
               type="submit"
-              aria-label={editing ? "保存修改" : "登记待办"}
+              aria-label={editing ? t("todos.saveChanges") : t("todos.recordTodo")}
               disabled={busy || !title.trim()}
             >
               <Plus size={13} />
-              <span>{editing ? "保存" : "添加"}</span>
+              <span>{editing ? t("common.save") : t("common.add")}</span>
             </button>
           </div>
           {#if showDescription}
             <div class="quick-add-desc">
               <textarea
-                aria-label="说明"
+                aria-label={t("todos.descriptionLabel")}
                 bind:value={description}
                 rows="3"
-                placeholder="可选：补充背景、验收标准或相关文件…"
+                placeholder={t("todos.descriptionPlaceholder")}
               ></textarea>
             </div>
           {/if}
@@ -298,27 +299,27 @@
             <div class="search-box todo-search">
               <span class="search-icon"><Search size={13} /></span>
               <input
-                aria-label="筛选待办"
-                placeholder={tab === "open" ? "筛选待处理…" : "筛选已完成…"}
+                aria-label={t("todos.filterLabel")}
+                placeholder={tab === "open" ? t("todos.filterOpenPlaceholder") : t("todos.filterClosedPlaceholder")}
                 bind:value={query}
               />
             </div>
             <span class="muted tabular">
-              显示 {visibleTodos.length} / {filteredTodos.length} 条
+              {t("todos.showingCount", { visible: visibleTodos.length, total: filteredTodos.length })}
             </span>
           </div>
         {/if}
 
         {#if loading}
-          <div class="todo-empty">正在加载…</div>
+          <div class="todo-empty">{t("common.loading")}</div>
         {:else if !visibleTodos.length}
           <div class="todo-empty">
             {#if query.trim()}
-              没有匹配的待办。
+              {t("todos.emptyMatched")}
             {:else if tab === "open"}
-              当前没有待处理事项。
+              {t("todos.emptyOpen")}
             {:else}
-              暂无已完成的待办。
+              {t("todos.emptyClosed")}
             {/if}
           </div>
         {:else if tab === "open"}
@@ -328,8 +329,8 @@
                 <button
                   type="button"
                   class="check-box"
-                  aria-label="关闭待办"
-                  title="标记完成"
+                  aria-label={t("todos.closeTodo")}
+                  title={t("todos.markDone")}
                   disabled={busy}
                   onclick={() => void toggleClosed(todo)}
                 ></button>
@@ -344,8 +345,8 @@
                           <button
                             type="button"
                             class="icon-btn todo-icon-btn"
-                            aria-label={source.message_id ? "查看来源消息" : "查看来源会话"}
-                            title={source.message_id ? "查看来源消息" : "查看来源会话"}
+                            aria-label={source.message_id ? t("todos.viewSourceMessage") : t("todos.viewSourceConversation")}
+                            title={source.message_id ? t("todos.viewSourceMessage") : t("todos.viewSourceConversation")}
                             onclick={() => onOpen(source.task_id, source.message_id)}
                           >
                             <ExternalLink size={13} />
@@ -354,8 +355,8 @@
                         <button
                           type="button"
                           class="icon-btn todo-icon-btn"
-                          aria-label="编辑"
-                          title="编辑"
+                          aria-label={t("common.edit")}
+                          title={t("common.edit")}
                           disabled={busy}
                           onclick={() => startEdit(todo)}
                         >
@@ -365,12 +366,12 @@
                       <button
                         type="button"
                         class="sm primary start-btn"
-                        title="转为执行任务"
+                        title={t("todos.runAsTask")}
                         disabled={busy || session.updating}
                         onclick={() => void start(todo)}
                       >
                         <Play size={12} />
-                        <span>执行</span>
+                        <span>{t("todos.run")}</span>
                       </button>
                     </div>
                   </div>
@@ -393,8 +394,8 @@
                   <button
                     type="button"
                     class="check-box checked"
-                    aria-label="重新打开"
-                    title="重新打开"
+                    aria-label={t("todos.reopen")}
+                    title={t("todos.reopen")}
                     disabled={busy}
                     onclick={() => void toggleClosed(todo)}
                   >
@@ -421,8 +422,8 @@
                       <button
                         type="button"
                         class="icon-btn todo-icon-btn"
-                        aria-label={source.message_id ? "查看来源消息" : "查看来源会话"}
-                        title={source.message_id ? "查看来源消息" : "查看来源会话"}
+                        aria-label={source.message_id ? t("todos.viewSourceMessage") : t("todos.viewSourceConversation")}
+                        title={source.message_id ? t("todos.viewSourceMessage") : t("todos.viewSourceConversation")}
                         onclick={() => onOpen(source.task_id, source.message_id)}
                       >
                         <ExternalLink size={13} />
@@ -447,7 +448,7 @@
                 class="sm"
                 onclick={() => (closedLimit += CLOSED_PAGE_SIZE)}
               >
-                加载更多（剩余 {filteredTodos.length - visibleTodos.length} 条）
+                {t("todos.loadMore", { remaining: filteredTodos.length - visibleTodos.length })}
               </button>
             </div>
           {/if}

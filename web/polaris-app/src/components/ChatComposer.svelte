@@ -18,7 +18,7 @@
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { memberLabel } from "../lib/chat";
-  import { agentStatusLabel } from "../lib/i18n";
+  import { agentStatusLabel, t } from "../lib/i18n";
   import { ClipboardImages } from "../lib/clipboard-images.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
 
@@ -92,10 +92,10 @@
       })),
       {
         id: "__all__",
-        label: "全体成员",
+        label: t("composer.allMembers"),
         role: "all",
-        statusLabel: "广播",
-        summary: "发送前需输入大写 YES 确认",
+        statusLabel: t("composer.broadcast"),
+        summary: t("composer.broadcastSummary"),
       },
     ];
     const q = mentionQuery.trim().toLowerCase();
@@ -252,12 +252,12 @@
 
   const placeholderText = $derived.by(() => {
     if (mode === "dm" && role) {
-      return `私聊 ${roleName(role)}…`;
+      return t("composer.placeholder.dm", { who: roleName(role) });
     }
     if (mode === "group") {
-      return failedTask ? "询问本次任务…" : "在群聊中发送消息，输入 @ 选择成员…";
+      return failedTask ? t("composer.placeholder.groupFailed") : t("composer.placeholder.group");
     }
-    return failedTask ? "询问助理或补充说明…" : "发消息给助理…";
+    return failedTask ? t("composer.placeholder.assistantFailed") : t("composer.placeholder.assistant");
   });
 
   const canSend = $derived(
@@ -278,17 +278,17 @@
   }}
 >
   {#if draftQuote}
-    <div class="draft-quote" aria-label="待发送的引用">
+    <div class="draft-quote" aria-label={t("composer.draftQuoteLabel")}>
       <div class="draft-quote-body">
         {#if quoteSender}
-          <span class="draft-quote-sender">回复 {quoteSender}</span>
+          <span class="draft-quote-sender">{t("composer.replyTo", { who: quoteSender })}</span>
         {/if}
         <blockquote class="message-quote">{draftQuote.text}</blockquote>
       </div>
       <button
         type="button"
         class="sm ghost"
-        aria-label="移除引用"
+        aria-label={t("composer.removeQuote")}
         disabled={busy}
         onclick={() => (draftQuote = null)}
       >
@@ -303,11 +303,11 @@
     disabled={busy}
   />
   {#if clipboard.error}<div class="composer-alert" role="alert">{clipboard.error}</div>{/if}
-  {#if session.updating}<div class="composer-status" role="status">Polaris 正在更新，暂时无法发送消息。</div>{/if}
+  {#if session.updating}<div class="composer-status" role="status">{t("composer.updating")}</div>{/if}
 
   <div class="composer-anchor">
     {#if mentionOpen && mode === "group" && mentionOptions.length > 0}
-      <div class="mention-popover" role="listbox" aria-label="选择提及成员">
+      <div class="mention-popover" role="listbox" aria-label={t("composer.mentionList")}>
         {#each mentionOptions as opt, idx (opt.id)}
           <button
             type="button"
@@ -347,14 +347,14 @@
 
     <div class="composer-box">
       {#if mode === "group" && (broadcast || recipients.length > 0)}
-        <div class="selected-mentions" aria-label="已选接收对象">
+        <div class="selected-mentions" aria-label={t("composer.selectedRecipients")}>
           {#if broadcast}
             <span class="selected-chip broadcast">
               <Megaphone size={11} />
-              @全体成员
+              {t("composer.allMembersTag")}
               <button
                 type="button"
-                aria-label="取消全体成员广播"
+                aria-label={t("composer.cancelAllBroadcast")}
                 onclick={() => (broadcast = false)}
               >
                 <X size={11} />
@@ -366,7 +366,7 @@
                 @{roleName(id)}
                 <button
                   type="button"
-                  aria-label={`移除 ${roleName(id)}`}
+                  aria-label={t("composer.removeRecipient", { who: roleName(id) })}
                   onclick={() => removeRecipient(id)}
                 >
                   <X size={11} />
@@ -378,7 +378,7 @@
       {/if}
 
       <textarea
-        aria-label="聊天消息"
+        aria-label={t("composer.inputLabel")}
         rows="1"
         bind:this={composer}
         bind:value={draft}
@@ -395,8 +395,8 @@
               type="button"
               class="icon-btn at-btn"
               class:active={mentionOpen}
-              aria-label="提及成员"
-              title="提及成员 (@)"
+              aria-label={t("composer.mention")}
+              title={t("composer.mentionTitle")}
               aria-expanded={mentionOpen}
               onclick={toggleMentionButton}
             >
@@ -404,7 +404,7 @@
             </button>
           {/if}
           {#if mode === "group" && !broadcast && recipients.length === 0}
-            <span class="target-hint">→ 助理</span>
+            <span class="target-hint">{t("composer.targetAssistant")}</span>
           {/if}
         </div>
 
@@ -412,8 +412,8 @@
           class="primary send-btn"
           disabled={!canSend}
           type="submit"
-          aria-label={busy ? "发送中…" : "发送"}
-          title="发送 (Enter · Shift+Enter 换行)"
+          aria-label={busy ? t("composer.sending") : t("composer.send")}
+          title={t("composer.sendTitle")}
         >
           <Send size={14} />
         </button>
@@ -440,12 +440,12 @@
     <div class="modal-header">
       <div class="row-gap">
         <Megaphone size={16} />
-        <h3>广播给全体成员</h3>
+        <h3>{t("composer.broadcastDialogTitle")}</h3>
       </div>
       <button
         type="button"
         class="icon-btn"
-        aria-label="取消广播"
+        aria-label={t("composer.cancelBroadcast")}
         onclick={() => dialog.close()}
       >
         <X size={16} />
@@ -453,25 +453,24 @@
     </div>
     <div class="modal-body">
       <p class="secondary">
-        当前任务中的所有角色都会同时收到这条消息并据此调整行为。请输入
-        <strong>YES</strong> 确认发送。
+        {t("composer.broadcastConfirmBody")}<strong>YES</strong>{t("composer.broadcastConfirmSuffix")}
       </p>
       <div class="field">
-        <label class="field-label" for="broadcast-confirm">确认文字</label>
+        <label class="field-label" for="broadcast-confirm">{t("composer.confirmTextLabel")}</label>
         <input
           id="broadcast-confirm"
           bind:this={confirmInput}
           bind:value={confirmation}
-          aria-label="输入 YES 确认广播"
-          placeholder="输入 YES"
+          aria-label={t("composer.confirmInputLabel")}
+          placeholder={t("composer.confirmInputPlaceholder")}
           autocomplete="off"
         />
       </div>
     </div>
     <div class="modal-footer">
-      <button type="button" onclick={() => dialog.close()}>取消</button>
+      <button type="button" onclick={() => dialog.close()}>{t("common.cancel")}</button>
       <button class="primary" type="submit" disabled={confirmation !== "YES"}>
-        确认发送
+        {t("composer.confirmSend")}
       </button>
     </div>
   </form>

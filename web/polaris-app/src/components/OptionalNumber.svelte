@@ -1,11 +1,12 @@
 <script lang="ts">
   import InfoHint from "./InfoHint.svelte";
+  import { t } from "../lib/i18n";
 
   let {
     label,
     value = $bindable(),
     min = 1,
-    placeholder = "不设限",
+    placeholder,
     unit = "",
     hint = "",
   }: {
@@ -16,13 +17,15 @@
     unit?: string;
     hint?: string;
   } = $props();
+
+  const resolvedPlaceholder = $derived(placeholder ?? t("common.unlimited"));
 </script>
 
 <div class="field">
   <span class="field-label">
     <span>{label}</span>
     {#if hint}
-      <InfoHint text={hint} label={`${label}说明`} />
+      <InfoHint text={hint} label={t("common.helpFor", { label })} />
     {/if}
   </span>
   {#if unit}
@@ -31,7 +34,7 @@
         type="number"
         aria-label={label}
         {min}
-        {placeholder}
+        placeholder={resolvedPlaceholder}
         value={value ?? ""}
         oninput={(event) => {
           value =
@@ -47,7 +50,7 @@
       type="number"
       aria-label={label}
       {min}
-      {placeholder}
+      placeholder={resolvedPlaceholder}
       value={value ?? ""}
       oninput={(event) => {
         value =

@@ -3,6 +3,7 @@
   import type { ToolStepView } from "../lib/tool-steps";
   import { parseDiffLines, toolKindLabel } from "../lib/tool-steps";
   import { formatShortTime } from "../lib/format";
+  import { t } from "../lib/i18n";
 
   let {
     step,
@@ -44,7 +45,7 @@
       </div>
       <div class="detail-head-right">
         {#if step.tool?.required}
-          <span class="step-pill tone-info">必选验收</span>
+          <span class="step-pill tone-info">{t("tool.requiredCheck")}</span>
         {/if}
         {#if step.tool?.exit_code !== undefined}
           <span class="step-pill tabular" class:tone-ok={step.tool.exit_code === 0} class:tone-err={step.tool.exit_code !== 0}>
@@ -52,7 +53,7 @@
           </span>
         {/if}
         {#if onclose}
-          <button type="button" class="icon-close" title="关闭速览" aria-label="关闭速览" onclick={onclose}>
+          <button type="button" class="icon-close" title={t("tool.closeDetail")} aria-label={t("tool.closeDetail")} onclick={onclose}>
             <X size={13} />
           </button>
         {/if}
@@ -71,8 +72,8 @@
           type="button"
           class="copy-btn"
           class:copied
-          aria-label={copied ? "已复制命令" : "复制命令"}
-          title={copied ? "已复制" : "复制命令"}
+          aria-label={copied ? t("tool.copiedCommand") : t("tool.copyCommand")}
+          title={copied ? t("common.copied") : t("tool.copyCommand")}
           onclick={(event) => {
             event.stopPropagation();
             if (step.tool?.command) void copyText(step.tool.command);
@@ -103,7 +104,7 @@
           {/if}
         </div>
       {:else}
-        <div class="code-empty">无输出</div>
+        <div class="code-empty">{t("tool.noOutput")}</div>
       {/if}
     </div>
   {:else if step.tool}
@@ -122,15 +123,15 @@
                 {/if}
               </span>
             {:else if step.tool.lines_changed !== undefined}
-              <span class="step-pill tone-info tabular">变更 {step.tool.lines_changed} 行</span>
+              <span class="step-pill tone-info tabular">{t("tool.linesChanged", { count: step.tool.lines_changed })}</span>
             {/if}
             {#if step.tool.diff}
               <button
                 type="button"
                 class="copy-btn"
                 class:copied
-                aria-label={copied ? "已复制变更" : "复制变更"}
-                title={copied ? "已复制" : "复制变更"}
+                aria-label={copied ? t("tool.copiedDiff") : t("tool.copyDiff")}
+                title={copied ? t("common.copied") : t("tool.copyDiff")}
                 onclick={(event) => {
                   event.stopPropagation();
                   if (step.tool?.diff) void copyText(step.tool.diff);
@@ -164,7 +165,7 @@
           <pre class="stream-out" data-quote-content>{step.tool.output}</pre>
         </div>
       {:else if !step.tool.error}
-        <div class="code-empty">无输出</div>
+        <div class="code-empty">{t("tool.noOutput")}</div>
       {/if}
     </div>
   {:else}

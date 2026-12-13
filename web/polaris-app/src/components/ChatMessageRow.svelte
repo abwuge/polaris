@@ -23,7 +23,7 @@
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { memberLabel, senderLabel } from "../lib/chat";
-  import { agentStatusLabel } from "../lib/i18n";
+  import { agentStatusLabel, t, tDynamic } from "../lib/i18n";
   import { formatShortTime } from "../lib/format";
   import { conversationTextParts, followConversationLink } from "../lib/conversation-link";
   import Markdown from "./Markdown.svelte";
@@ -108,11 +108,11 @@
 
   function deliveryDetail(d: ChatDelivery): string {
     const who = roleName(d.role);
-    if (d.status === "pending") return `${who} · 等待接收`;
-    if (d.status === "processing") return `${who} · 已读，处理中`;
-    if (d.status === "interrupted") return `${who} · 已中断，继续时恢复`;
-    if (d.status === "delivered") return `${who} · 已回复`;
-    return `${who} · ${d.error || "回复失败"}`;
+    if (d.status === "pending") return t("msg.delivery.pending", { who });
+    if (d.status === "processing") return t("msg.delivery.processing", { who });
+    if (d.status === "interrupted") return t("msg.delivery.interrupted", { who });
+    if (d.status === "delivered") return t("msg.delivery.delivered", { who });
+    return t("msg.delivery.failed", { who, error: d.error ? tDynamic(d.error) : t("msg.replyFailed") });
   }
   const menuTargetAgent = $derived.by((): AgentId | undefined => {
     if (message.kind === "handoff" && message.recipients.length === 1) {
@@ -140,7 +140,7 @@
     type="button"
     class="quote-jump"
     onclick={() => onjumpQuote(quote.source)}
-    title="点击定位原消息"
+    title={t("msg.jumpToOriginal")}
   >
     {#if quoteSender}
       <span class="quote-sender">{quoteSender}</span>
@@ -171,7 +171,7 @@
             class:failed={delegationTarget.status === "failed"}
             class:waiting={delegationTarget.status === "waiting"}
           ></span>
-          <strong class="delegation-title">委派给 {roleName(delegationTarget.id)}</strong>
+          <strong class="delegation-title">{t("msg.delegatedTo", { who: roleName(delegationTarget.id) })}</strong>
           <span class="delegation-preview" data-quote-content>{message.content}</span>
         </span>
         <span class="delegation-right" aria-hidden="true">
@@ -197,7 +197,7 @@
           {formatShortTime(message.timestamp)}
         </time>
       {:else}
-        <span class="msg-avatar" data-role={senderRole} aria-label={isUser ? "你" : undefined}>
+        <span class="msg-avatar" data-role={senderRole} aria-label={isUser ? t("common.you") : undefined}>
           {#if isUser}
             <User size={14} />
           {:else if senderRole === "assistant"}
@@ -228,12 +228,12 @@
             </strong>
           {/if}
           {#if message.private}
-            <span class="meta-tag">私聊</span>
+            <span class="meta-tag">{t("msg.privateTag")}</span>
           {/if}
           {#if message.kind === "handoff"}
-            <span class="meta-tag handoff">工作指令</span>
+            <span class="meta-tag handoff">{t("msg.handoffTag")}</span>
           {:else if message.kind === "delivery"}
-            <span class="delivery-mark" role="img" aria-label="已交付" title="已交付">
+            <span class="delivery-mark" role="img" aria-label={t("chat.delivered")} title={t("chat.delivered")}>
               <CheckCircle2 size={13} />
             </span>
           {/if}
@@ -264,7 +264,7 @@
                   class="sm ghost handoff-open"
                   onclick={() => onselectAgent?.(message.recipients[0])}
                 >
-                  查看成员 <ArrowRight size={11} />
+                  {t("msg.viewMember")} <ArrowRight size={11} />
                 </button>
               {/if}
             </div>
@@ -331,8 +331,8 @@
               <summary
                 class="delivery-chip"
                 class:delivered={allDelivered}
-                title={`${deliveredCount}/${deliveries.length} 已回复`}
-                aria-label={`${deliveredCount}/${deliveries.length} 已回复`}
+                title={t("msg.repliedCount", { delivered: deliveredCount, total: deliveries.length })}
+                aria-label={t("msg.repliedCount", { delivered: deliveredCount, total: deliveries.length })}
               >
                 {#if allDelivered}
                   <Check size={11} />
@@ -379,20 +379,20 @@
                   {/if}
                 {:else if d.status === "interrupted"}
                   <Clock size={11} />
-                  <span>{showDeliveryRole ? `${roleName(d.role)} · 已中断` : "已中断"}</span>
+                  <span>{showDeliveryRole ? t("msg.interruptedBy", { who: roleName(d.role) }) : t("msg.interrupted")}</span>
                 {:else}
                   <AlertCircle size={11} />
-                  <span>{roleName(d.role)} · {d.error || "回复失败"}</span>
+                  <span>{t("msg.delivery.failed", { who: roleName(d.role), error: d.error ? tDynamic(d.error) : t("msg.replyFailed") })}</span>
                 {/if}
                 {#if isUser && d.status === "failed" && (!role || mode === "group" || role === d.role)}
                   {#if resendAttempts[key]?.sent}
-                    <span class="resend-status" role="status">已重发</span>
+                    <span class="resend-status" role="status">{t("msg.resent")}</span>
                   {:else}
                     <button
                       type="button"
                       class="icon-btn resend-message"
-                      aria-label={`重发给${roleName(d.role)}`}
-                      title={resending === key ? "重发中…" : `重发给${roleName(d.role)}`}
+                      aria-label={t("msg.resendTo", { who: roleName(d.role) })}
+                      title={resending === key ? t("msg.resending") : t("msg.resendTo", { who: roleName(d.role) })}
                       disabled={!session.connected || session.updating || busy || !!resending}
                       onclick={() => onresend(message, d.role)}
                     >
@@ -403,7 +403,7 @@
               </span>
               {#if resendError?.key === key}
                 <span class="delivery-chip failed" role="alert">
-                  重发失败 · {resendError.message}
+                  {t("msg.resendFailed", { error: tDynamic(resendError.message) })}
                 </span>
               {/if}
             {/each}

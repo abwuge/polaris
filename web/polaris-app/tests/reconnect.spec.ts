@@ -22,7 +22,7 @@ test('retries a server cutover and subscribes to the open conversation again', a
   await expect.poll(() => subscriptions).toEqual([1]);
   oldSocket?.close({ code: 1012 });
   await expect.poll(() => subscriptions, { timeout: 10000 }).toEqual([1, 3]);
-  await expect(page.getByRole('button', { name: '运行详情' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Run Details' })).toBeVisible();
 });
 
 test('replays a task submitted at cutover with the same request ID', async ({ page }) => {
@@ -38,9 +38,9 @@ test('replays a task submitted at cutover with the same request ID', async ({ pa
       return { type: 'task_started', task_id: 'layout-task-0' };
     },
   });
-  await page.getByRole('textbox', { name: '任务目标' }).fill('Start during cutover');
-  await page.getByRole('button', { name: '开始任务' }).click();
-  await expect(page.getByRole('button', { name: '运行详情' })).toBeVisible();
+  await page.getByRole('textbox', { name: 'Task goal' }).fill('Start during cutover');
+  await page.getByRole('button', { name: 'Start Task' }).click();
+  await expect(page.getByRole('button', { name: 'Run Details' })).toBeVisible();
   expect(submissions).toHaveLength(2);
   expect(submissions[0]).toMatch(/^[0-9a-f-]{36}$/);
   expect(submissions[1]).toBe(submissions[0]);
@@ -60,9 +60,9 @@ test('replays an unacknowledged chat message without a new message ID', async ({
     },
   });
   await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
-  const draft = page.getByRole('textbox', { name: '聊天消息' });
+  const draft = page.getByRole('textbox', { name: 'Chat message' });
   await draft.fill('A message at cutover');
-  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(draft).toHaveValue('');
   expect(submissions).toHaveLength(2);
   expect(submissions[1]).toBe(submissions[0]);

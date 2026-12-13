@@ -8,7 +8,7 @@
     Event,
     TaskRow,
   } from "../lib/protocol/generated";
-  import { taskStatusLabel } from "../lib/i18n";
+  import { t, taskStatusLabel } from "../lib/i18n";
   import { inRole } from "../lib/chat";
 
   let {
@@ -80,7 +80,7 @@
   </div>
 {/snippet}
 
-<div class="role-tree" aria-label="角色组织树">
+<div class="role-tree" aria-label={t("roleTree.label")}>
   {#if nodes.length > 1 || activeChannel === "all"}
     <div class="tree-section">
       <button
@@ -92,11 +92,11 @@
         <span class="channel-icon"><Hash size={13} /></span>
         <div class="channel-body">
           <div class="channel-top">
-            <strong>全体成员群聊</strong>
-            <span class="muted tabular">{nodes.length} 人</span>
+            <strong>{t("ws.allMembersChat")}</strong>
+            <span class="muted tabular">{t("roleTree.memberCount", { count: nodes.length })}</span>
           </div>
           {#if groupMessageCount > 0}
-            <span class="channel-sub">{groupMessageCount} 条公开消息</span>
+            <span class="channel-sub">{t("roleTree.publicMessages", { count: groupMessageCount })}</span>
           {/if}
         </div>
       </button>
@@ -107,7 +107,7 @@
     <div class="tree-section-head">
       <span class="tree-section-title">
         <GitFork size={12} />
-        <span>指挥树</span>
+        <span>{t("roleTree.commandTree")}</span>
       </span>
       <span class="muted tabular">{command.length}</span>
     </div>
@@ -119,7 +119,7 @@
         {/each}
       </div>
     {:else}
-      <div class="tree-empty">正在初始化任务角色…</div>
+      <div class="tree-empty">{t("roleTree.initializing")}</div>
     {/if}
   </div>
 
@@ -128,7 +128,7 @@
       <div class="tree-section-head">
         <span class="tree-section-title quality">
           <ShieldCheck size={12} />
-          <span>质检</span>
+          <span>{t("roleTree.qa")}</span>
         </span>
         <span class="muted tabular">{quality.length}</span>
       </div>

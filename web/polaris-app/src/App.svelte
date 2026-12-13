@@ -20,6 +20,7 @@
     Trash2,
   } from "@lucide/svelte";
   import { type SettingsTab, Session } from "./lib/session.svelte";
+  import { t, tDynamic } from "./lib/i18n";
   import type { TaskRow } from "./lib/protocol/generated";
   import { Theme } from "./lib/theme.svelte";
   import ProjectTodos from "./components/ProjectTodos.svelte";
@@ -73,9 +74,9 @@
     closeTaskMenu(true);
     await session.perform(async () => {
       const url = conversationUrl(task.id, window.location, Boolean(window.__POLARIS_BOOTSTRAP__));
-      if (!url) throw new Error("无法复制对话链接");
+      if (!url) throw new Error(t("app.error.copyLinkFailed"));
       await copyConversationUrl(url);
-    }, "已复制对话链接");
+    }, t("app.notice.linkCopied"));
   }
 
   async function chooseTaskAction(task: TaskRow): Promise<void> {
@@ -83,7 +84,7 @@
     if (activeTask(task)) {
       void session.perform(
         () => session.request({ type: "stop_task", task_id: task.id }),
-        "已请求停止任务",
+        t("app.notice.stopRequested"),
       );
     } else {
       deleteError = "";
@@ -100,7 +101,7 @@
     deleteError = "";
     const ok = await session.perform(async () => {
       await session.request({ type: "delete_task", task_id: id });
-    }, "对话已移除");
+    }, t("app.notice.conversationRemoved"));
     deleteBusy = false;
     if (ok) deleteDialog.close();
     else deleteError = session.error;
@@ -134,7 +135,7 @@
   );
 
   const todosFocused = $derived(session.view === "todos");
-  const envName = $derived(session.connectionName || "本机");
+  const envName = $derived(session.connectionName ? tDynamic(session.connectionName) : t("common.local"));
 
   const activeTodoWorkspace = $derived(session.projectWorkspace);
 
@@ -327,7 +328,7 @@
   <aside class="sidebar" class:open={mobileNavOpen}>
     <div class="sidebar-top">
       <div class="brand-row">
-        <button class="brand-link" onclick={openNewTask} title="回到任务起始页">
+        <button class="brand-link" onclick={openNewTask} title={t("app.brandHome")}>
           <span class="brand-mark-wrap">
             <img class="brand-mark" src={polarisIcon} alt="" />
           </span>
@@ -338,8 +339,8 @@
           class="brand-memory-btn"
           class:active={session.view === "memory"}
           onclick={openMemory}
-          title={memoryNeedsAttention ? "记忆库（有待处理异常）" : "记忆库"}
-          aria-label="记忆"
+          title={memoryNeedsAttention ? t("app.nav.memoryAttention") : t("app.nav.memoryTitle")}
+          aria-label={t("app.nav.memory")}
         >
           <BrainCircuit size={15} />
           {#if memoryNeedsAttention}
@@ -348,22 +349,22 @@
         </button>
       </div>
 
-      <button class="new-task-cta" aria-label="新建任务" onclick={openNewTask}>
+      <button class="new-task-cta" aria-label={t("app.newTask")} onclick={openNewTask}>
         <span class="new-task-cta-left">
           <Plus size={15} />
-          <span>新任务</span>
+          <span>{t("app.newTask")}</span>
         </span>
         <span class="kbd" aria-hidden="true">⌘N</span>
       </button>
 
-      <nav class="nav-tabs adaptive-nav" aria-label="主导航">
+      <nav class="nav-tabs adaptive-nav" aria-label={t("app.navLabel")}>
         <button
           type="button"
           class:active={session.view === "tasks"}
           class:expanded={!todosFocused}
           class:compact={todosFocused}
-          aria-label="任务"
-          title="任务"
+          aria-label={t("app.nav.tasks")}
+          title={t("app.nav.tasks")}
           onclick={() => {
             session.view = "tasks";
             mobileNavOpen = false;
@@ -371,7 +372,7 @@
         >
           <MessageSquare size={14} />
           {#if !todosFocused}
-            <span class="nav-label">任务</span>
+            <span class="nav-label">{t("app.nav.tasks")}</span>
           {/if}
           {#if runningCount > 0}
             <span class={todosFocused ? "nav-corner-badge" : "nav-badge"}>
@@ -384,8 +385,8 @@
           class:active={todosFocused}
           class:expanded={todosFocused}
           class:compact={!todosFocused}
-          aria-label="待办"
-          title={session.openTodoCount > 0 ? `待办（${session.openTodoCount}）` : "待办"}
+          aria-label={t("app.nav.todos")}
+          title={session.openTodoCount > 0 ? t("app.nav.todosCount", { count: session.openTodoCount }) : t("app.nav.todos")}
           onclick={() => {
             session.view = "todos";
             mobileNavOpen = false;
@@ -393,7 +394,7 @@
         >
           <CheckSquare size={14} />
           {#if todosFocused}
-            <span class="nav-label">待办</span>
+            <span class="nav-label">{t("app.nav.todos")}</span>
           {/if}
           {#if session.openTodoCount > 0}
             <span
@@ -412,8 +413,8 @@
         <div class="search-box">
           <span class="search-icon"><Search size={13} /></span>
           <input
-            aria-label="筛选任务"
-            placeholder="筛选任务、子任务或目录…"
+            aria-label={t("app.filterTasks")}
+            placeholder={t("app.filterTasksPlaceholder")}
             bind:value={taskQuery}
           />
         </div>
@@ -437,10 +438,10 @@
         class="connection-chip"
         onclick={() => openSettings("connection")}
         title={session.connected
-          ? `${envName} · 已连接`
+          ? t("app.envConnected", { name: envName })
           : session.connection === "connecting"
-            ? `${envName} · 正在连接…`
-            : `${envName} · 未连接`}
+            ? t("app.envConnecting", { name: envName })
+            : t("app.envDisconnected", { name: envName })}
       >
         <span class="connection-chip-left">
           <span
@@ -460,8 +461,8 @@
         class="footer-settings-btn"
         class:active={session.view === "settings"}
         onclick={() => openSettings()}
-        title="设置"
-        aria-label="设置"
+        title={t("app.nav.settings")}
+        aria-label={t("app.nav.settings")}
       >
         <Settings size={15} />
       </button>
@@ -473,7 +474,7 @@
       <div class="row-gap">
         <button
           class="icon-btn"
-          aria-label="打开侧边栏"
+          aria-label={t("app.openSidebar")}
           onclick={() => (mobileNavOpen = true)}
         >
           <Menu size={18} />
@@ -482,7 +483,7 @@
       </div>
       <button class="sm primary" onclick={openNewTask}>
         <Plus size={14} />
-        新任务
+        {t("app.newTask")}
       </button>
     </header>
 
@@ -491,10 +492,10 @@
         {#if session.error}
           <div role="alert" class="toast error">
             <span class="toast-icon"><AlertCircle size={16} /></span>
-            <span class="toast-body">{session.error}</span>
+            <span class="toast-body">{tDynamic(session.error)}</span>
             <button
               class="icon-btn"
-              aria-label="关闭错误"
+              aria-label={t("app.dismissError")}
               onclick={() => (session.error = "")}
             >
               <X size={14} />
@@ -504,10 +505,10 @@
         {#if session.notice}
           <div role="status" class="toast notice">
             <span class="toast-icon"><CheckCircle2 size={16} /></span>
-            <span class="toast-body">{session.notice}</span>
+            <span class="toast-body">{tDynamic(session.notice)}</span>
             <button
               class="icon-btn"
-              aria-label="关闭提示"
+              aria-label={t("app.dismissNotice")}
               onclick={() => (session.notice = "")}
             >
               <X size={14} />
@@ -541,25 +542,25 @@
 
 
 {#if taskMenu}
-  <div class="task-context-menu" role="menu" aria-label="对话操作"
+  <div class="task-context-menu" role="menu" aria-label={t("app.taskActions")}
     style:left={`${taskMenu.x}px`} style:top={`${taskMenu.y}px`}>
     <button type="button" class="danger" role="menuitem" bind:this={menuAction}
       onclick={() => taskMenu && chooseTaskAction(taskMenu.task)}>
       {#if activeTask(taskMenu.task)}
-        <Square size={14} /> 停止任务
+        <Square size={14} /> {t("app.stopTask")}
       {:else}
-        <Trash2 size={14} /> 移除对话
+        <Trash2 size={14} /> {t("app.removeConversation")}
       {/if}
     </button>
     {#if session.canIgnore(taskMenu.task.status)}
       <button type="button" role="menuitem"
         onclick={() => { if (taskMenu) session.ignoreTask(taskMenu.task.id); closeTaskMenu(true); }}>
-        <CheckCircle2 size={14} /> 忽略任务
+        <CheckCircle2 size={14} /> {t("app.ignoreTask")}
       </button>
     {/if}
     <button type="button" role="menuitem"
       onclick={() => taskMenu && copyTaskLink(taskMenu.task)}>
-      <Link size={14} /> 复制对话链接
+      <Link size={14} /> {t("app.copyConversationLink")}
     </button>
   </div>
 {/if}
@@ -568,22 +569,22 @@
   oncancel={(event) => { if (deleteBusy) event.preventDefault(); }}>
   {#if deleting}
     <form onsubmit={(event) => { event.preventDefault(); void removeConversation(); }}>
-      <h2>移除对话</h2>
-      <p class="delete-title">{deleting.title || deleting.goal_text || "图片对话"}</p>
+      <h2>{t("app.removeConversation")}</h2>
+      <p class="delete-title">{deleting.title || deleting.goal_text || t("app.imageConversation")}</p>
       <div class="confirm-impact-list">
         <div class="confirm-impact-item loss">
           <X size={13} aria-hidden="true" />
-          <span>删除聊天与运行记录</span>
+          <span>{t("app.deleteConfirmChat")}</span>
         </div>
         <div class="confirm-impact-item keep">
           <Check size={13} aria-hidden="true" />
-          <span>保留已提取记忆</span>
+          <span>{t("app.deleteKeepMemory")}</span>
         </div>
       </div>
-      {#if deleteError}<p role="alert">{deleteError}</p>{/if}
+      {#if deleteError}<p role="alert">{tDynamic(deleteError)}</p>{/if}
       <div class="row-gap delete-actions">
-        <button type="button" disabled={deleteBusy} onclick={() => deleteDialog.close()}>取消</button>
-        <button type="submit" class="danger" disabled={deleteBusy}>移除对话</button>
+        <button type="button" disabled={deleteBusy} onclick={() => deleteDialog.close()}>{t("common.cancel")}</button>
+        <button type="submit" class="danger" disabled={deleteBusy}>{t("app.removeConversation")}</button>
       </div>
     </form>
   {/if}

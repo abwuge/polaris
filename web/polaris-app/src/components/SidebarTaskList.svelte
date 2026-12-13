@@ -9,7 +9,7 @@
     Plus,
   } from "@lucide/svelte";
   import type { TaskRow } from "../lib/protocol/generated";
-  import { taskStatusLabel } from "../lib/i18n";
+  import { t, taskStatusLabel } from "../lib/i18n";
   import {
     buildSidebarTaskSections,
     formatRelativeTime,
@@ -127,9 +127,9 @@
           <button
             type="button"
             class="subtask-toggle"
-            aria-label={`${subOpen ? "收起" : "展开"} ${entry.children.length} 个子任务`}
+            aria-label={subOpen ? t("sidebar.toggleSubtasksCollapse", { count: entry.children.length }) : t("sidebar.toggleSubtasksExpand", { count: entry.children.length })}
             aria-expanded={subOpen}
-            title={`${subOpen ? "收起" : "展开"} ${entry.children.length} 个子任务`}
+            title={subOpen ? t("sidebar.toggleSubtasksCollapse", { count: entry.children.length }) : t("sidebar.toggleSubtasksExpand", { count: entry.children.length })}
             onclick={(event) => toggleSubtasks(subKey, event)}
           >
             <GitFork size={11} />
@@ -142,7 +142,7 @@
         <button
           class="icon-btn task-actions"
           type="button"
-          aria-label={`对话操作：${title}`}
+          aria-label={t("sidebar.taskActionsFor", { title })}
           aria-haspopup="menu"
           aria-expanded={activeMenuTaskId === task.id}
           onclick={(event) => onOpenTaskMenu(task, event)}
@@ -154,7 +154,7 @@
     </div>
 
     {#if subOpen}
-      <div class="subtask-rail" role="list" aria-label={`${title} 的子任务`}>
+      <div class="subtask-rail" role="list" aria-label={t("sidebar.subtasksOf", { title })}>
         {#each entry.children as child (child.id)}
           {@const childTitle = taskDisplayTitle(child)}
           {@const childSelected = tasksViewActive && selectedTaskId === child.id}
@@ -188,8 +188,8 @@
     type="button"
     class="group-more-btn"
     aria-expanded={expanded}
-    aria-label={expanded ? "收起" : `展开其余 ${hiddenCount} 条`}
-    title={expanded ? "收起" : `展开其余 ${hiddenCount} 条`}
+    aria-label={expanded ? t("sidebar.collapse") : t("sidebar.expandMore", { count: hiddenCount })}
+    title={expanded ? t("sidebar.collapse") : t("sidebar.expandMore", { count: hiddenCount })}
     onclick={() => toggleGroupMore(groupKey)}
   >
     {#if expanded}
@@ -235,8 +235,8 @@
       <button
         type="button"
         class="icon-btn project-new-btn"
-        aria-label={`在 ${group.label} 新建任务`}
-        title={`在 ${group.label} 新建任务`}
+        aria-label={t("sidebar.newTaskIn", { project: group.label })}
+        title={t("sidebar.newTaskIn", { project: group.label })}
         onclick={() => onNewTaskInWorkspace(group.workspace)}
       >
         <Plus size={13} />
@@ -244,7 +244,7 @@
     </div>
 
     {#if !collapsed}
-      <div class="project-items" role="list" aria-label={`${group.label} 任务列表`}>
+      <div class="project-items" role="list" aria-label={t("sidebar.projectTasksOf", { project: group.label })}>
         {#each visible as entry (entry.task.id)}
           {@render taskRow(entry, key)}
         {/each}
@@ -256,15 +256,15 @@
   </div>
 {/snippet}
 
-<div class="sidebar-tasks" aria-label="任务列表">
+<div class="sidebar-tasks" aria-label={t("sidebar.tasksLabel")}>
   {#if sections.matchedRootCount === 0}
     {#if isSearching}
-      <div class="sidebar-empty">没有匹配的任务</div>
+      <div class="sidebar-empty">{t("sidebar.empty")}</div>
     {/if}
   {:else}
-    <!-- 1. 最近 (焦点置顶 + 近期，固定展示 max(运行中, 8) 行，无展开按钮) -->
+    <!-- 1. Recent (focus pinned + recent, fixed max(running, 8) rows) -->
     {@const recentCollapsed = !isSearching && Boolean(collapsedSections["sec:recent"])}
-    <section class="major-section" data-section="recent" aria-label="最近任务">
+    <section class="major-section" data-section="recent" aria-label={t("sidebar.recentLabel")}>
       <button
         type="button"
         class="major-header"
@@ -278,12 +278,12 @@
             <ChevronDown size={11} />
           {/if}
         </span>
-        <span class="major-title">最近</span>
+        <span class="major-title">{t("sidebar.recent")}</span>
         <span class="major-line" aria-hidden="true"></span>
       </button>
 
       {#if !recentCollapsed}
-        <div class="major-list" role="list" aria-label="最近">
+        <div class="major-list" role="list" aria-label={t("sidebar.recent")}>
           {#each sections.recent as entry, idx (entry.task.id)}
             {#if idx === sections.recentFocusBoundary}
               <div class="focus-recent-split" aria-hidden="true"></div>
@@ -294,9 +294,9 @@
       {/if}
     </section>
 
-    <!-- 2. 项目 (按工作区分组，每组默认 5 行可展开) -->
+    <!-- 2. Projects (grouped by workspace, default 5 rows expandable) -->
     {@const projectsCollapsed = !isSearching && Boolean(collapsedSections["sec:projects"])}
-    <section class="major-section" data-section="projects" aria-label="按项目分组">
+    <section class="major-section" data-section="projects" aria-label={t("sidebar.projectsLabel")}>
       <button
         type="button"
         class="major-header"
@@ -310,7 +310,7 @@
             <ChevronDown size={11} />
           {/if}
         </span>
-        <span class="major-title">项目</span>
+        <span class="major-title">{t("sidebar.projects")}</span>
         <span class="major-line" aria-hidden="true"></span>
         <span class="major-count tabular">{sections.projects.length}</span>
       </button>
@@ -324,14 +324,14 @@
       {/if}
     </section>
 
-    <!-- 3. 全部 (纯按时间倒序平铺，不分组，默认 5 行可展开) -->
+    <!-- 3. All (flat reverse chronological order, default 5 rows expandable) -->
     {@const allCollapsed = !isSearching && Boolean(collapsedSections["sec:all"])}
     {@const allExpanded = isSearching || Boolean(expandedGroups["sec:all"])}
     {@const allVisible = allExpanded
       ? sections.all
       : sections.all.slice(0, GROUP_DEFAULT_ROWS)}
     {@const allHidden = sections.all.length - allVisible.length}
-    <section class="major-section" data-section="all" aria-label="全部任务">
+    <section class="major-section" data-section="all" aria-label={t("sidebar.allLabel")}>
       <button
         type="button"
         class="major-header"
@@ -345,13 +345,13 @@
             <ChevronDown size={11} />
           {/if}
         </span>
-        <span class="major-title">全部</span>
+        <span class="major-title">{t("sidebar.all")}</span>
         <span class="major-line" aria-hidden="true"></span>
         <span class="major-count tabular">{sections.all.length}</span>
       </button>
 
       {#if !allCollapsed}
-        <div class="major-list" role="list" aria-label="全部">
+        <div class="major-list" role="list" aria-label={t("sidebar.all")}>
           {#each allVisible as entry (entry.task.id)}
             {@render taskRow(entry, "all")}
           {/each}

@@ -12,7 +12,7 @@
     Event,
   } from "../lib/protocol/generated";
   import { memberLabel } from "../lib/chat";
-  import { interventionLabel, deviationLabel } from "../lib/i18n";
+  import { interventionLabel, deviationLabel, t } from "../lib/i18n";
   import { formatTime, formatTokens } from "../lib/format";
 
   let {
@@ -58,17 +58,17 @@
 <div class="activity-feed">
   {#if modelUsage.length}
     <details class="usage-details">
-      <summary>模型用量</summary>
+      <summary>{t("activity.modelUsage")}</summary>
       {#each modelUsage as usage (usage.seq)}
         <div class="usage-row">
           <strong>{usage.model}</strong>
           <time class="muted tabular" datetime={usage.timestamp}>{formatTime(usage.timestamp)}</time>
           <span class="muted tabular">
-            输入 {formatTokens(usage.input_tokens)} · 输出 {formatTokens(usage.output_tokens)}
+            {t("activity.usageLine", { input: formatTokens(usage.input_tokens), output: formatTokens(usage.output_tokens) })}
             {#if usage.cached_input_tokens !== null}
-              · 缓存命中 {formatTokens(usage.cached_input_tokens)}
+              {t("activity.cacheHit", { cached: formatTokens(usage.cached_input_tokens) })}
             {:else}
-              · 缓存用量未知
+              {t("activity.cacheUnknown")}
             {/if}
           </span>
         </div>
@@ -81,7 +81,7 @@
       <div class="feed-head">
         <span class="feed-title">
           <ShieldAlert size={13} />
-          质检裁决
+          {t("activity.qaDecisions")}
         </span>
         <span class="muted tabular">{orderedDecisions.length}</span>
       </div>
@@ -104,12 +104,12 @@
             <p class="decision-rationale">{d.rationale}</p>
             {#if d.instruction}
               <div class="decision-instruction">
-                <span>指令：</span>{d.instruction}
+                <span>{t("activity.instruction")}</span>{d.instruction}
               </div>
             {/if}
             <div class="decision-foot muted tabular">
-              <span>快照 #{d.applies_at}</span>
-              <span>置信度 {Math.round(d.confidence * 100)}%</span>
+              <span>{t("activity.snapshot", { seq: d.applies_at })}</span>
+              <span>{t("activity.confidence", { pct: Math.round(d.confidence * 100) })}</span>
             </div>
           </article>
         {/each}
@@ -121,7 +121,7 @@
     <div class="feed-head">
       <span class="feed-title">
         <Activity size={13} />
-        运行事件流
+        {t("activity.eventStream")}
       </span>
       <span class="muted tabular">{notableEvents.length}</span>
     </div>
@@ -158,18 +158,18 @@
                 {#if ev.kind.error}
                   <div class="event-error">{ev.kind.error}</div>
                 {:else if ev.kind.exit_code !== null && ev.kind.exit_code !== 0}
-                  <div class="event-error">退出码 {ev.kind.exit_code}</div>
+                  <div class="event-error">{t("activity.exitCode", { code: ev.kind.exit_code })}</div>
                 {/if}
               {:else if ev.kind.type === "self_report"}
                 <div class="event-text">
-                  步骤 {ev.kind.step}：{ev.kind.current_action}
+                  {t("activity.stepAction", { step: ev.kind.step, action: ev.kind.current_action })}
                 </div>
                 {#if ev.kind.blocked}
-                  <div class="event-error">受阻：{ev.kind.blocked}</div>
+                  <div class="event-error">{t("activity.blocked", { reason: ev.kind.blocked })}</div>
                 {/if}
               {:else if ev.kind.type === "executor_exited"}
                 <div class="event-text">
-                  执行结束（退出码 {ev.kind.exit_code}）：{ev.kind.reason}
+                  {t("activity.finished", { code: ev.kind.exit_code, reason: ev.kind.reason })}
                 </div>
               {/if}
             </div>
@@ -177,7 +177,7 @@
         {/each}
       </div>
     {:else}
-      <div class="feed-empty">暂无工具调用或质检动态</div>
+      <div class="feed-empty">{t("activity.empty")}</div>
     {/if}
   </section>
 </div>

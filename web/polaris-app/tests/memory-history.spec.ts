@@ -49,16 +49,16 @@ test('memory history belongs to the selected row even when an earlier request fi
       return { type: 'memory_saved', record: record(command.memory_id, 3) };
     }
   }});
-  await page.locator('.sidebar').getByRole('button', { name: '记忆', exact: true }).click();
+  await page.locator('.sidebar').getByRole('button', { name: 'Memory', exact: true }).click();
   await page.locator('.mem-card').filter({ hasText: 'Alpha' }).click();
   expect(details).toEqual([]);
-  await page.getByText('来源证据与版本历史').click();
+  await page.getByText('Source Evidence & Revision History').click();
   await expect.poll(() => details).toEqual(['Alpha']);
   await page.locator('.mem-card').filter({ hasText: 'Beta' }).click();
   await expect(page.locator('.rev-content')).toHaveText('Beta v1');
   respondA();
-  await page.getByRole('button', { name: '恢复此版本' }).click();
-  await expect(page.getByRole('textbox', { name: '正文内容' })).toHaveValue('Beta v3');
+  await page.getByRole('button', { name: 'Restore' }).click();
+  await expect(page.getByRole('textbox', { name: 'Content' })).toHaveValue('Beta v3');
   expect(restores).toEqual(['Beta']);
   expect(snapshots).toBe(1);
 });
@@ -73,8 +73,8 @@ test('a new memory version invalidates edges even when its title and position ar
     initial = false;
     return snapshot([a, record('Beta')]);
   }});
-  await page.locator('.sidebar').getByRole('button', { name: '记忆', exact: true }).click();
-  await page.getByRole('tab', { name: '图谱' }).click();
+  await page.locator('.sidebar').getByRole('button', { name: 'Memory', exact: true }).click();
+  await page.getByRole('tab', { name: 'Graph' }).click();
   await expect(page.locator('[data-graph-node]')).toHaveCount(2);
   await expect(page.locator('.edge-group.supersedes')).toHaveCount(0);
   refresh();
@@ -90,7 +90,7 @@ test('memory panel uses compact icon chrome, health dot vs warning pills, card b
           record('LockedActive', 2, { status: 'active', locked: true, confidence: 0.85 }),
           record('TentativeRule', 1, { status: 'tentative', locked: false, confidence: 0.6 }),
         ],
-        { index_status: 'ready · 已索引 2/2 · 重试 0' },
+        { index_status: 'ready · indexed 2/2 · retries 0' },
       );
     }
     if (command.type === 'save_memory') {
@@ -99,57 +99,58 @@ test('memory panel uses compact icon chrome, health dot vs warning pills, card b
     }
   }});
 
-  await page.locator('.sidebar').getByRole('button', { name: '记忆', exact: true }).click();
+  await page.locator('.sidebar').getByRole('button', { name: 'Memory', exact: true }).click();
 
   // Single exit icon button in header; no duplicate rail back button
   await expect(page.locator('.rail-back-btn')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: /返回任务/ })).toHaveCount(0);
-  const closeBtn = page.getByRole('button', { name: '返回', exact: true });
+  await expect(page.getByRole('button', { name: /Back to tasks/ })).toHaveCount(0);
+  const closeBtn = page.getByRole('button', { name: 'Back', exact: true });
   await expect(closeBtn).toHaveCount(1);
   await expect(closeBtn).toHaveText('');
-  await expect(closeBtn).toHaveAttribute('title', '关闭记忆库 (Esc)');
+  await expect(closeBtn).toHaveAttribute('title', 'Close Memory Library (Esc)');
 
   // Compact header & view toggle controls
-  await expect(page.getByRole('button', { name: '刷新', exact: true })).toHaveText('');
-  await expect(page.getByRole('button', { name: '新增记忆', exact: true })).toHaveText('新增');
-  await expect(page.getByRole('tab', { name: '列表', exact: true })).toHaveText('');
-  await expect(page.getByRole('tab', { name: '图谱', exact: true })).toHaveText('');
+  await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toHaveText('');
+  await expect(page.getByRole('button', { name: 'New Memory', exact: true })).toHaveText('New');
+  await expect(page.getByRole('tab', { name: 'List', exact: true })).toHaveText('');
+  await expect(page.getByRole('tab', { name: 'Graph', exact: true })).toHaveText('');
 
   // Healthy state merges index + maintenance into a green status dot button
   const healthDot = page.locator('.mem-badges .health-dot-btn');
   await expect(healthDot).toBeVisible();
   await expect(healthDot.locator('.status-dot.online')).toBeVisible();
-  await expect(healthDot).toHaveAttribute('aria-label', /自动维护运行中.*ready · 已索引 2\/2/);
+  await expect(healthDot).toHaveAttribute('aria-label', /Auto-maintenance active.*ready · indexed 2\/2/);
   await expect(page.locator('.mem-badges .pill')).toHaveCount(0);
 
-  // Active card omits '有效' pill, shows pure lock icon without text, and icon+number stats
+  // Active card omits 'Active' pill, shows pure lock icon without text, and icon+number stats
   const activeCard = page.locator('.mem-card').filter({ hasText: 'LockedActive' });
   await expect(activeCard.locator('.pill')).toHaveCount(0);
   await expect(activeCard.locator('.mem-lock-icon')).toBeVisible();
-  await expect(activeCard).not.toContainText('锁定');
-  await expect(activeCard).not.toContainText('有效');
-  await expect(activeCard).not.toContainText('置信度');
-  await expect(activeCard.locator('.meta-stat[title="置信度"]')).toContainText('85%');
+  await expect(activeCard.locator('.mem-lock-icon')).toHaveText('');
+  await expect(activeCard.locator('.mem-card-meta')).not.toContainText('Locked');
+  await expect(activeCard.locator('.mem-card-meta')).not.toContainText('Active');
+  await expect(activeCard).not.toContainText('Confidence');
+  await expect(activeCard.locator('.meta-stat[title="Confidence"]')).toContainText('85%');
 
   // Non-active card still shows its status pill
   const tentativeCard = page.locator('.mem-card').filter({ hasText: 'TentativeRule' });
-  await expect(tentativeCard.locator('.pill')).toHaveText('暂定');
+  await expect(tentativeCard.locator('.pill')).toHaveText('Tentative');
 
   // Lock switch moved into editor inspector header bar
   await activeCard.click();
-  await expect(page.locator('.toggle-strip')).not.toContainText('锁定');
-  const lockBtn = page.locator('.inspector-bar').getByRole('button', { name: '锁定记忆', exact: true });
+  await expect(page.locator('.toggle-strip')).not.toContainText('Locked');
+  const lockBtn = page.locator('.inspector-bar').getByRole('button', { name: 'Lock memory', exact: true });
   await expect(lockBtn).toHaveAttribute('aria-pressed', 'true');
-  await expect(lockBtn).toHaveAttribute('title', /已锁定/);
+  await expect(lockBtn).toHaveAttribute('title', /Locked/);
   await lockBtn.click();
   await expect(lockBtn).toHaveAttribute('aria-pressed', 'false');
-  await expect(lockBtn).toHaveAttribute('title', /点击锁定/);
-  await page.getByRole('button', { name: '保存记忆', exact: true }).click();
+  await expect(lockBtn).toHaveAttribute('title', /Click to lock/);
+  await page.getByRole('button', { name: 'Save Memory', exact: true }).click();
   await expect.poll(() => saved.at(-1)?.locked).toBe(false);
 
   // Clicking the health dot opens settings memory tab
   await healthDot.click();
-  await expect(page.getByRole('navigation', { name: '设置分类' })).toBeVisible();
+  await expect(page.getByRole('navigation', { name: 'Settings sections' })).toBeVisible();
 });
 
 test('memory header expands warning pills on paused maintenance, index error, or conflicts', async ({ page }) => {
@@ -175,16 +176,16 @@ test('memory header expands warning pills on paused maintenance, index error, or
     if (command.type === 'get_memories') {
       return snapshot(
         [record('ConflictingFact', 1, { status: 'conflict' })],
-        { index_status: '向量 Provider 不可用' },
+        { index_status: 'Embedding provider error' },
       );
     }
   }});
 
-  await page.locator('.sidebar').getByRole('button', { name: '记忆', exact: true }).click();
+  await page.locator('.sidebar').getByRole('button', { name: 'Memory', exact: true }).click();
   await expect(page.locator('.mem-badges .health-dot-btn')).toHaveCount(0);
-  await expect(page.locator('.mem-badges').getByRole('button', { name: '维护已暂停', exact: true })).toBeVisible();
-  await expect(page.locator('.mem-badges').getByRole('button', { name: '索引异常', exact: true })).toBeVisible();
-  const conflictPill = page.locator('.mem-badges').getByRole('button', { name: '1 冲突', exact: true });
+  await expect(page.locator('.mem-badges').getByRole('button', { name: 'Paused', exact: true })).toBeVisible();
+  await expect(page.locator('.mem-badges').getByRole('button', { name: 'Index Issue', exact: true })).toBeVisible();
+  const conflictPill = page.locator('.mem-badges').getByRole('button', { name: '1 conflicts', exact: true });
   await expect(conflictPill).toBeVisible();
   await conflictPill.click();
   await expect(page.locator('.mem-card')).toHaveCount(1);
@@ -222,20 +223,20 @@ test('recall tab replaces persistent feedback box with icon micro-buttons and in
     }
   }});
 
-  await page.locator('.sidebar').getByRole('button', { name: '记忆', exact: true }).click();
-  await page.getByRole('navigation', { name: '记忆导航' }).getByRole('button', { name: /召回记录/ }).click();
+  await page.locator('.sidebar').getByRole('button', { name: 'Memory', exact: true }).click();
+  await page.getByRole('navigation', { name: 'Memory sections' }).getByRole('button', { name: /Recalls/ }).click();
 
   await expect(page.locator('.feedback-bar')).toHaveCount(0);
-  await expect(page.getByRole('textbox', { name: '反馈说明' })).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: 'Feedback note' })).toHaveCount(0);
 
   const firstItem = page.locator('.recall-item').nth(0);
   const secondItem = page.locator('.recall-item').nth(1);
-  await expect(firstItem).not.toContainText('有效');
-  await expect(secondItem.locator('.pill.warn')).toHaveText('暂定');
+  await expect(firstItem.locator('.pill', { hasText: 'Active' })).toHaveCount(0);
+  await expect(secondItem.locator('.pill.warn')).toHaveText('Tentative');
 
-  const correctBtn = firstItem.getByRole('button', { name: '正确', exact: true });
-  const inapplicableBtn = firstItem.getByRole('button', { name: '不适用', exact: true });
-  const errorBtn = firstItem.getByRole('button', { name: '内容错误', exact: true });
+  const correctBtn = firstItem.getByRole('button', { name: 'Accurate', exact: true });
+  const inapplicableBtn = firstItem.getByRole('button', { name: 'Not applicable', exact: true });
+  const errorBtn = firstItem.getByRole('button', { name: 'Inaccurate', exact: true });
   await expect(correctBtn).toHaveText('');
   await expect(inapplicableBtn).toHaveText('');
   await expect(errorBtn).toHaveText('');
@@ -246,19 +247,19 @@ test('recall tab replaces persistent feedback box with icon micro-buttons and in
   await expect(firstItem.locator('.recall-note-form')).toHaveCount(0);
 
   await inapplicableBtn.click();
-  const noteInput = firstItem.getByRole('textbox', { name: '反馈说明' });
+  const noteInput = firstItem.getByRole('textbox', { name: 'Feedback note' });
   await expect(noteInput).toBeFocused();
   await noteInput.press('Escape');
   await expect(firstItem.locator('.recall-note-form')).toHaveCount(0);
-  await expect(page.getByRole('navigation', { name: '记忆导航' })).toBeVisible();
+  await expect(page.getByRole('navigation', { name: 'Memory sections' })).toBeVisible();
 
   await errorBtn.click();
-  await noteInput.fill('规则已过时');
+  await noteInput.fill('Rule is outdated');
   await noteInput.press('Enter');
   await expect.poll(() => feedbackCommands.length).toBe(2);
-  expect(feedbackCommands[1]).toMatchObject({ usage_id: 'usage-1', memory_id: 'mem-active', kind: 'error', note: '规则已过时' });
+  expect(feedbackCommands[1]).toMatchObject({ usage_id: 'usage-1', memory_id: 'mem-active', kind: 'error', note: 'Rule is outdated' });
   await expect(firstItem.locator('.recall-note-form')).toHaveCount(0);
 
   await inapplicableBtn.click();
-  await expect(firstItem.getByRole('textbox', { name: '反馈说明' })).toHaveValue('');
+  await expect(firstItem.getByRole('textbox', { name: 'Feedback note' })).toHaveValue('');
 });

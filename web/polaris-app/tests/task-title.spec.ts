@@ -24,7 +24,7 @@ test('task title replaces the fallback without changing the selected conversatio
   await expect(row).toContainText(runningTask);
   await row.click();
   await expect(page.getByRole('heading', { name: runningTask })).toBeVisible();
-  const conversation = page.locator('[aria-label="助理"]');
+  const conversation = page.locator('[aria-label="Assistant"]');
   await expect(conversation.locator('article.msg').filter({ hasText: runningTask })).toBeVisible();
   await expect.poll(() => Boolean(subscription)).toBe(true);
 
@@ -43,7 +43,7 @@ test('task title replaces the fallback without changing the selected conversatio
   await expect(row).toContainText(title);
   await expect(row).toHaveClass(/\bselected\b/);
   await expect(conversation.locator('article.msg').filter({ hasText: runningTask })).toBeVisible();
-  await expect(row).toHaveAttribute('title', `${title}\n运行中 · layout`);
+  await expect(row).toHaveAttribute('title', `${title}\nRunning · layout`);
   await expect(row).toHaveText(title);
 });
 
@@ -63,7 +63,7 @@ test('only overflowing task titles scroll on hover, without adding a status line
     const row = recent.locator('.task-item').filter({ hasText: title });
     await expect(row.locator('.task-item-title > span')).toHaveCSS('animation-name', 'none');
     await row.hover();
-    await expect(row).toHaveAttribute('title', `${title}\n运行中 · layout`);
+    await expect(row).toHaveAttribute('title', `${title}\nRunning · layout`);
     await expect(row).toHaveText(title);
     const metrics = await row.locator('.task-item-title > span').evaluate(text => {
       const clip = text.parentElement!;

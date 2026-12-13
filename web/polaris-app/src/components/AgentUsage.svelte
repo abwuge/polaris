@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ChevronDown, RefreshCw } from "@lucide/svelte";
+  import { i18n, t, tDynamic } from "../lib/i18n";
   import type { AgentUsageGroup } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
 
@@ -7,10 +8,10 @@
   let groups = $state<AgentUsageGroup[]>([]);
   let loading = $state(false);
   let error = $state("");
-  const reset = new Intl.DateTimeFormat("zh-CN", {
+  const reset = $derived(new Intl.DateTimeFormat(i18n.locale, {
     month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
-  });
-  const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
+  }));
+  const percent = $derived(new Intl.NumberFormat(i18n.locale, { style: "percent", maximumFractionDigits: 1 }));
 
   function fractionLabel(value: number): string {
     if (value > 0 && value < 0.001) return "<0.1%";
@@ -25,12 +26,12 @@
     try {
       const result = await session.request({ type: "get_agent_usage", provider_id: providerId });
       if (result.type !== "agent_usage" || result.provider_id !== providerId) {
-        throw new Error("无法确认订阅用量");
+        throw new Error(t("usage.error.unconfirmed"));
       }
       groups = result.groups.filter((group) => group.buckets.length);
     } catch (e) {
       groups = [];
-      error = e instanceof Error ? e.message : "无法读取订阅用量";
+      error = e instanceof Error ? e.message : t("usage.error.loadFailed");
     } finally {
       loading = false;
     }
@@ -38,7 +39,7 @@
 </script>
 
 <details class="disclosure" ontoggle={(event) => { if (event.currentTarget.open) void refresh(); }}>
-  <summary>订阅余量 <ChevronDown size={14} /></summary>
+  <summary>{t("usage.title")} <ChevronDown size={14} /></summary>
   <div class="disclosure-body" aria-busy={loading}>
     {#each groups as group}
       <section>
@@ -49,7 +50,7 @@
             <div class="row-between tabular">
               <span>{bucket.name}</span>
               <strong class:empty={remaining === 0}>
-                {remaining === null ? "未知" : fractionLabel(remaining)}
+                {remaining === null ? t("common.unknown") : fractionLabel(remaining)}
               </strong>
             </div>
             {#if remaining !== null}
@@ -58,7 +59,7 @@
             {/if}
             {#if bucket.reset_time}
               <time class="field-hint" datetime={bucket.reset_time}>
-                {reset.format(new Date(bucket.reset_time))} 重置
+                {t("usage.resetsAt", { time: reset.format(new Date(bucket.reset_time)) })}
               </time>
             {/if}
           </div>
@@ -67,14 +68,14 @@
     {/each}
     <div class="row-between">
       {#if error}
-        <span role="alert">{error}</span>
+        <span role="alert">{tDynamic(error)}</span>
       {:else}
         <span role="status" class="field-hint">
-          {loading ? "正在读取…" : groups.length === 0 ? "暂未提供用量数据" : ""}
+          {loading ? t("common.loading") : groups.length === 0 ? t("usage.empty") : ""}
         </span>
       {/if}
-      <button type="button" class="sm ghost" aria-label="刷新订阅余量" disabled={loading} onclick={refresh}>
-        <RefreshCw size={13} /> 刷新
+      <button type="button" class="sm ghost" aria-label={t("usage.refreshLabel")} disabled={loading} onclick={refresh}>
+        <RefreshCw size={13} /> {t("common.refresh")}
       </button>
     </div>
   </div>

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick, type Snippet } from "svelte";
-  import { effortLabel } from "../lib/i18n";
+  import { effortLabel, t } from "../lib/i18n";
 
   let {
     button = $bindable(),
@@ -35,7 +35,7 @@
   const adjustable = $derived(!disabled && lastIndex > 0);
   const index = $derived(levels.indexOf(effort));
   const levelLabel = $derived(effortLabel(effort));
-  const hint = $derived(`思考强度：${levelLabel}。横拖调档；触屏先长按。键盘按 Shift+↓。`);
+  const hint = $derived(t("effort.hint", { level: levelLabel }));
 
   type ButtonPointerEvent = PointerEvent & { currentTarget: HTMLButtonElement };
 
@@ -187,7 +187,7 @@
     type="button"
     bind:this={button}
     {disabled}
-    title={adjustable ? `思考强度：${levelLabel}（横拖调档）` : levelLabel ? `思考强度：${levelLabel}` : undefined}
+    title={adjustable ? t("effort.adjustableTitle", { level: levelLabel }) : levelLabel ? t("effort.staticTitle", { level: levelLabel }) : undefined}
     data-effort={effort || undefined}
     aria-label={label}
     aria-expanded={expanded}
@@ -247,7 +247,7 @@
       max={lastIndex}
       step="1"
       value={index}
-      aria-label={modelName ? `思考强度 · ${modelName}` : "思考强度"}
+      aria-label={modelName ? t("effort.ariaWithModel", { model: modelName }) : t("effort.aria")}
       aria-valuetext={levelLabel}
       bind:this={range}
       onfocus={() => {

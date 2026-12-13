@@ -27,13 +27,13 @@ test('owned tasks appear under their creating role and not in recent tasks', asy
   await expect(page.getByRole('heading',{name:'Parent task'})).toBeVisible();
   const owned = page.locator('.child-task').filter({hasText:'Owned child'});
   if (!(await owned.isVisible())) {
-    await page.getByRole('button',{name:'成员',exact:true}).click();
+    await page.getByRole('button',{name:'Members',exact:true}).click();
   }
   await expect(owned).toBeVisible();
   await owned.click();
   await expect(page.getByRole('heading',{name:'Owned child'})).toBeVisible();
   await expect(recent.locator('.task-item')).toHaveCount(1);
   await expect(recent.locator('.subtask-item').filter({hasText:'Owned child'})).toHaveClass(/\bselected\b/);
-  await page.getByRole('button',{name:'父任务'}).click();
+  await page.getByRole('button',{name:'↖ Parent',exact:true}).click();
   await expect(page.getByRole('heading',{name:'Parent task'})).toBeVisible();
 });

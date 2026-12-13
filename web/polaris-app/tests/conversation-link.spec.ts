@@ -29,8 +29,8 @@ test('copies a conversation link and opens its task after browser reload', async
 
   const recentRow = page.locator('[data-section="recent"] .task-row');
   await recentRow.hover();
-  await recentRow.getByRole('button', { name: '对话操作：' + title }).click();
-  await page.getByRole('menuitem', { name: '复制对话链接' }).click();
+  await recentRow.getByRole('button', { name: 'Conversation actions: ' + title }).click();
+  await page.getByRole('menuitem', { name: 'Copy Link' }).click();
   const link = await page.evaluate(() => navigator.clipboard.readText());
   expect(link).toBe(new URL('/#conversation/' + id, page.url()).href);
   await page.goto(link);

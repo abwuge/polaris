@@ -11,6 +11,7 @@
     ProviderProfile,
   } from "../../lib/protocol/generated";
   import { apiProtocols } from "./protocols";
+  import { t } from "../../lib/i18n";
   import type { Session } from "../../lib/session.svelte";
   import InfoHint from "../InfoHint.svelte";
 
@@ -74,7 +75,7 @@
           key: key.trim(),
         });
       }
-    }, "模型配置已保存");
+    }, t("api.notice.saved"));
     if (ok) {
       key = "";
       onSaved(id);
@@ -90,10 +91,10 @@
     void save();
   }}
 >
-  <h2>{item ? `编辑配置 · ${item.profile.name}` : "添加 API 模型配置"}</h2>
+  <h2>{item ? t("api.editTitle", { name: item.profile.name }) : t("api.addTitle")}</h2>
 
   <div class="field">
-    <label class="field-label" for="api-endpoint">API 地址</label>
+    <label class="field-label" for="api-endpoint">{t("api.endpoint")}</label>
     <input
       id="api-endpoint"
       class="mono-input"
@@ -113,10 +114,10 @@
         type="password"
         autocomplete="off"
         bind:value={key}
-        placeholder={item?.has_key ? "••••••••（输入可替换）" : ""}
+        placeholder={item?.has_key ? t("api.keyPlaceholder") : ""}
       />
       {#if item?.has_key}
-        <span class="key-saved-icon" title="密钥已保存" aria-label="密钥已保存">
+        <span class="key-saved-icon" title={t("api.keySaved")} aria-label={t("api.keySaved")}>
           <KeyRound size={13} />
         </span>
       {/if}
@@ -127,37 +128,37 @@
     <summary>
       <span class="row-gap">
         <SlidersHorizontal size={14} />
-        <span>显示名称、接口协议与模型目录</span>
+        <span>{t("api.advanced")}</span>
       </span>
       <ChevronDown size={14} />
     </summary>
     <div class="disclosure-body">
       <div class="field">
         <div class="field-label-row">
-          <label class="field-label" for="api-catalog">模型目录 URL</label>
-          <InfoHint text="复用当前密钥，地址须与 API 同源。请勿在 URL 中填写密钥。" />
+          <label class="field-label" for="api-catalog">{t("api.catalogUrl")}</label>
+          <InfoHint text={t("api.catalogHint")} />
         </div>
         <input
           id="api-catalog"
           class="mono-input"
           type="url"
           bind:value={catalogUrl}
-          placeholder="留空使用默认模型列表"
+          placeholder={t("api.catalogPlaceholder")}
         />
         {#if catalogUrlHasSecret}
           <p class="danger-hint" role="alert">
             <AlertTriangle size={13} />
-            <span>检测到 URL 疑似包含密钥参数，请勿在 URL 中填写密钥。</span>
+            <span>{t("api.catalogKeyWarning")}</span>
           </p>
         {/if}
       </div>
       <div class="field-grid">
         <div class="field">
-          <label class="field-label" for="api-name">配置名称</label>
+          <label class="field-label" for="api-name">{t("api.name")}</label>
           <input id="api-name" required bind:value={name} />
         </div>
         <div class="field">
-          <label class="field-label" for="api-protocol">接口协议</label>
+          <label class="field-label" for="api-protocol">{t("api.protocol")}</label>
           <select id="api-protocol" bind:value={protocol}>
             {#each protocols as p}
               <option value={p}>{apiProtocols[p]}</option>
@@ -175,7 +176,7 @@
       disabled={busy || !session.connected}
     >
       <Save size={14} />
-      <span>{busy ? "正在保存…" : "保存 API 配置"}</span>
+      <span>{busy ? t("common.saving") : t("api.save")}</span>
     </button>
   </div>
 </form>

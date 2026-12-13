@@ -502,6 +502,22 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn valid_locale_tag(tag: &str) -> bool {
+    if tag.is_empty() || tag.len() > 32 {
+        return false;
+    }
+    let mut parts = tag.split('-');
+    let Some(primary) = parts.next() else {
+        return false;
+    };
+    if !(2..=8).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    parts.all(|part| {
+        (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
 fn read_manifest(path: &Path) -> Result<PluginManifest> {
     let manifest: PluginManifest = serde_json::from_slice(
         &fs::read(path.join(MANIFEST)).context("找不到插件清单 plugin.json")?,
@@ -515,9 +531,20 @@ fn read_manifest(path: &Path) -> Result<PluginManifest> {
         manifest.account.is_some() == matches!(manifest.kind, PluginKind::Account | PluginKind::Agent)
             && manifest.embedding_space.is_some() == (manifest.kind == PluginKind::Embedding)
             && manifest.preview.is_some() == (manifest.kind == PluginKind::Preview)
+            && manifest.locale.is_some() == (manifest.kind == PluginKind::Locale)
             && manifest.browser_extension == manifest.kind.is_browser_extension(),
         "Plugin manifest does not match its declared kind"
     );
+    if let Some(locale) = &manifest.locale {
+        anyhow::ensure!(
+            valid_locale_tag(&locale.locale)
+                && !locale.locale.eq_ignore_ascii_case("en")
+                && !locale.native_name.trim().is_empty()
+                && locale.native_name.chars().count() <= 64
+                && !locale.native_name.chars().any(char::is_control),
+            "Invalid locale plugin metadata"
+        );
+    }
     if let Some(preview) = &manifest.preview {
         anyhow::ensure!(
             (!preview.mimes.is_empty() || !preview.extensions.is_empty())
@@ -746,6 +773,60 @@ mod tests {
         let (reopened, _, _) = setup(tmp.path()).await;
         assert_eq!(reopened.preview_formats().await, vec!["HTML", "SVG", "PDF"]);
         reopened.remove("preview-test").await.unwrap();
+        assert!(reopened.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn workerless_locale_plugin_lifecycle_and_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plugins, _, _) = setup(tmp.path()).await;
+
+        let build_locale_zip = |id: &str, locale: &str, native_name: &str| {
+            let file = tempfile::tempfile().unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let manifest = json!({
+                "version": VERSION,
+                "id": id,
+                "name": "Simplified Chinese",
+                "description": "Chinese UI translation",
+                "kind": "locale",
+                "locale": {
+                    "locale": locale,
+                    "native_name": native_name
+                },
+                "settings": [],
+                "browser_extension": true
+            });
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(MANIFEST, options).unwrap();
+            zip.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+            zip.start_file(WEB, options).unwrap();
+            zip.write_all(b"export default { id: 'locale-zh-cn', locale: 'zh-CN', nativeName: '\\u7b80\\u4f53\\u4e2d\\u6587', messages: { 'common.save': '\\u4fdd\\u5b58' } };").unwrap();
+            zip.finish().unwrap()
+        };
+
+        // Built-in English cannot be overridden as a locale plugin.
+        assert!(plugins.install(build_locale_zip("locale-en", "en", "English")).await.is_err());
+        assert!(plugins.install(build_locale_zip("locale-bad", "zh_CN", "Bad")).await.is_err());
+
+        let (installed, source) = plugins
+            .install(build_locale_zip("locale-zh-cn", "zh-CN", "简体中文"))
+            .await
+            .unwrap();
+        assert_eq!(installed.kind, PluginKind::Locale);
+        assert_eq!(installed.locale.as_ref().unwrap().locale, "zh-CN");
+        assert!(source.as_deref().unwrap().contains("locale-zh-cn"));
+        assert!(plugins.web_source("locale-zh-cn").await.unwrap().contains("messages"));
+
+        plugins.set_enabled("locale-zh-cn", false).await.unwrap();
+        assert!(!plugins.list().await.iter().find(|p| p.manifest.id == "locale-zh-cn").unwrap().enabled);
+
+        plugins.set_enabled("locale-zh-cn", true).await.unwrap();
+        let (reopened, _, _) = setup(tmp.path()).await;
+        let info = reopened.list().await.into_iter().find(|p| p.manifest.id == "locale-zh-cn").unwrap();
+        assert!(info.enabled);
+        assert_eq!(info.manifest.kind, PluginKind::Locale);
+        reopened.remove("locale-zh-cn").await.unwrap();
         assert!(reopened.list().await.is_empty());
     }
 }

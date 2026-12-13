@@ -2,6 +2,7 @@ import type { Command, Frame, ServerEvent } from "./generated";
 import { PROTOCOL_VERSION } from "./generated";
 
 import { connectWire, type WireOptions, type TextWire } from "./wire";
+import { t } from "../i18n";
 
 export interface ConnectOptions extends WireOptions {
   clientKind: "desktop_native" | "web" | "cli";
@@ -46,7 +47,7 @@ export class PolarisClient {
       if (hello.type !== "hello_accepted") {
         client.close();
         throw new Error(
-          hello.type === "hello_rejected" ? hello.reason : "认证响应无效",
+          hello.type === "hello_rejected" ? hello.reason : t("session.error.invalidAuth"),
         );
       }
       return client;

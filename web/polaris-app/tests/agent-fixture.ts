@@ -28,9 +28,9 @@ export function provider(ready: boolean): ProviderListItem {
 }
 
 export async function openModels(page: Page) {
-  if (await page.getByRole('button', { name: '打开侧边栏' }).isVisible()) {
-    await page.getByRole('button', { name: '打开侧边栏' }).click();
+  if (await page.getByRole('button', { name: 'Open sidebar' }).isVisible()) {
+    await page.getByRole('button', { name: 'Open sidebar' }).click();
   }
-  await page.locator('.sidebar').getByRole('button', { name: '设置', exact: true }).click();
-  await page.getByRole('button', { name: '模型与账号', exact: true }).click();
+  await page.locator('.sidebar').getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('button', { name: 'Models & Accounts', exact: true }).click();
 }

@@ -29,10 +29,10 @@ test('the member stop control sends a child-scoped command', async ({ page }) =>
   });
 
   await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
-  await page.getByRole('button', { name: '成员', exact: true }).click();
+  await page.getByRole('button', { name: 'Members', exact: true }).click();
   await page.getByRole('button', { name: /^运行中的执行者/ }).click();
-  await page.getByRole('button', { name: '停止子角色', exact: true }).click();
-  await expect(page.getByText('已请求停止子角色', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: '正在停止…' })).toBeDisabled();
+  await page.getByRole('button', { name: 'Stop member', exact: true }).click();
+  await expect(page.getByText('Stop requested for member', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stopping…' })).toBeDisabled();
   expect(requests).toEqual([{ type: 'stop_agent', task_id: taskId, agent_id: child.id }]);
 });

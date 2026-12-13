@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ChevronDown } from "@lucide/svelte";
   import { memberLabel } from "../lib/chat";
-  import { effortLabel, roleLabel } from "../lib/i18n";
+  import { effortLabel, roleLabel, t } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
 
   let { session }: { session: Session } = $props();
@@ -28,11 +28,11 @@
 
 {#if plans.length || overrides.length}
   <details class="disclosure">
-    <summary>任务模型分配 <ChevronDown size={14} /></summary>
+    <summary>{t("assignments.summary")} <ChevronDown size={14} /></summary>
     <dl class="disclosure-body">
       {#each plans as plan (plan.role)}
         <dt>
-          {roleLabel(plan.role)}{#if plan.role === "quality_gate" || overrides.some((node) => node.role === plan.role)}（默认）{/if}
+          {roleLabel(plan.role)}{#if plan.role === "quality_gate" || overrides.some((node) => node.role === plan.role)}{t("assignments.defaultSuffix")}{/if}
         </dt>
         {@render assignment(plan.connection_id, plan.model, plan.reasoning_effort)}
       {/each}

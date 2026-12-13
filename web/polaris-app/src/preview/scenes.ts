@@ -190,6 +190,7 @@ export function createMockState(previewPluginSource?: string): MockState {
               mimes: ["text/html", "image/svg+xml", "text/markdown", "application/json", "text/csv", "application/pdf"],
               extensions: ["html", "svg", "md", "json", "csv", "pdf"],
             },
+            locale: null,
             settings: [
               { id: "default-mode", label: "Default preview mode", placeholder: "modal / inline", default: "modal" },
               { id: "inline-max-kib", label: "Auto-inline max size (KiB)", placeholder: "512", default: "512" },

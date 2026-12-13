@@ -36,27 +36,27 @@ test('project backlog registers without starting a task and opens the source mes
       progress: { steps: 1, tokens_used: 0, wall_clock_secs: 1, pct_used: 0, recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 }, subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 } },
     };
   } });
-  const nav = page.getByRole('navigation', { name: '主导航' });
-  const todoNavBtn = nav.getByRole('button', { name: '待办', exact: true });
-  await expect(nav.getByRole('button', { name: '任务', exact: true })).toHaveClass(/\bexpanded\b/);
+  const nav = page.getByRole('navigation', { name: 'Main navigation' });
+  const todoNavBtn = nav.getByRole('button', { name: 'Todos', exact: true });
+  await expect(nav.getByRole('button', { name: 'Tasks', exact: true })).toHaveClass(/\bexpanded\b/);
   await expect(todoNavBtn).toHaveClass(/\bcompact\b/);
   await expect(todoNavBtn.locator('.todo-badge')).toHaveText('1');
   await todoNavBtn.click();
   await expect(todoNavBtn).toHaveClass(/\bexpanded\b/);
-  await expect(nav.getByRole('button', { name: '任务', exact: true })).toHaveClass(/\bcompact\b/);
+  await expect(nav.getByRole('button', { name: 'Tasks', exact: true })).toHaveClass(/\bcompact\b/);
 
   // Completed todos are hidden from the default Open tab
   await expect(page.getByRole('heading', { name: 'Finished backlog item' })).toHaveCount(0);
-  await page.getByRole('tablist', { name: '待办状态' }).getByRole('tab', { name: /已完成/ }).click();
+  await page.getByRole('tablist', { name: 'Todo status' }).getByRole('tab', { name: /Completed/ }).click();
   await expect(page.getByRole('heading', { name: 'Finished backlog item' })).toBeVisible();
-  await page.getByRole('tablist', { name: '待办状态' }).getByRole('tab', { name: /待处理/ }).click();
+  await page.getByRole('tablist', { name: 'Todo status' }).getByRole('tab', { name: /Open/ }).click();
 
-  await page.getByRole('textbox', { name: '标题' }).fill('Manual follow-up');
-  await page.getByRole('button', { name: '登记待办' }).click();
+  await page.getByRole('textbox', { name: 'Title' }).fill('Manual follow-up');
+  await page.getByRole('button', { name: 'Add todo' }).click();
   await expect(page.getByRole('heading', { name: 'Manual follow-up' })).toBeVisible();
   await expect(todoNavBtn.locator('.todo-badge')).toHaveText('2');
   expect(seen.some(command => command.type === 'start_task' || command.type === 'start_project_todo')).toBe(false);
-  await page.getByRole('button', { name: '查看来源消息' }).click();
+  await page.getByRole('button', { name: 'View source message' }).click();
   await expect(page.getByText(source.content)).toBeVisible();
   await expect(page.locator(`#chat-message-${source.id}`)).toBeFocused();
 });
@@ -89,47 +89,47 @@ test('project todos strip duplicate chrome, reveal icon actions on hover, and ed
     }
   } });
 
-  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '待办', exact: true }).click();
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Todos', exact: true }).click();
   await expect(page.locator('.workspace-path')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: '更换工作目录', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Change workspace directory', exact: true })).toBeVisible();
 
-  const titleInput = page.getByRole('textbox', { name: '标题' });
-  await expect(titleInput).toHaveAttribute('placeholder', '添加待办…');
-  const descToggle = page.getByRole('button', { name: '补充说明', exact: true });
+  const titleInput = page.getByRole('textbox', { name: 'Title' });
+  await expect(titleInput).toHaveAttribute('placeholder', 'Add a todo…');
+  const descToggle = page.getByRole('button', { name: 'Add description', exact: true });
   await expect(descToggle).toHaveText('');
   await expect(descToggle).toHaveAttribute('aria-pressed', 'false');
-  await expect(page.getByRole('button', { name: '登记待办', exact: true })).toHaveText('添加');
+  await expect(page.getByRole('button', { name: 'Add todo', exact: true })).toHaveText('Add');
 
   await descToggle.click();
-  await expect(page.getByRole('textbox', { name: '说明' })).toBeVisible();
-  await expect(page.getByRole('button', { name: '收起说明', exact: true })).toHaveAttribute('aria-pressed', 'true');
-  await page.getByRole('button', { name: '收起说明', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: '说明' })).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: 'Description' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Hide description', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: 'Hide description', exact: true }).click();
+  await expect(page.getByRole('textbox', { name: 'Description' })).toHaveCount(0);
 
   const card = page.locator('.todo-card.hover-host').first();
-  await expect(card.getByRole('button', { name: '关闭待办', exact: true })).toHaveCount(1);
-  await expect(card.locator('.start-btn')).toHaveText('执行');
-  await expect(card.locator('.start-btn')).toHaveAttribute('title', '转为执行任务');
+  await expect(card.getByRole('button', { name: 'Close todo', exact: true })).toHaveCount(1);
+  await expect(card.locator('.start-btn')).toHaveText('Run');
+  await expect(card.locator('.start-btn')).toHaveAttribute('title', 'Start as task');
 
   const hoverActions = card.locator('.hover-actions');
-  const editBtn = hoverActions.getByRole('button', { name: '编辑', exact: true });
+  const editBtn = hoverActions.getByRole('button', { name: 'Edit', exact: true });
   await expect(editBtn).toHaveText('');
-  await expect(hoverActions.getByRole('button', { name: '查看来源会话', exact: true })).toHaveText('');
+  await expect(hoverActions.getByRole('button', { name: 'View source conversation', exact: true })).toHaveText('');
   await expect(hoverActions).toHaveCSS('opacity', '0');
 
   await card.hover();
   await expect(hoverActions).toHaveCSS('opacity', '1');
   await editBtn.click();
-  await expect(titleInput).toHaveAttribute('placeholder', '修改待办标题…');
-  await expect(page.getByRole('button', { name: '保存修改', exact: true })).toHaveText('保存');
+  await expect(titleInput).toHaveAttribute('placeholder', 'Edit todo title…');
+  await expect(page.getByRole('button', { name: 'Save changes', exact: true })).toHaveText('Save');
   await titleInput.fill('Refined todo title');
-  await page.getByRole('button', { name: '保存修改', exact: true }).click();
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Refined todo title' })).toBeVisible();
 
-  await page.getByRole('tablist', { name: '待办状态' }).getByRole('tab', { name: /已完成/ }).click();
+  await page.getByRole('tablist', { name: 'Todo status' }).getByRole('tab', { name: /Completed/ }).click();
   const closedRow = page.locator('.closed-row.hover-host').first();
-  await expect(closedRow.getByRole('button', { name: '重新打开', exact: true })).toHaveCount(1);
-  await expect(closedRow.locator('.hover-actions').getByRole('button', { name: '查看来源会话', exact: true })).toHaveText('');
-  await closedRow.getByRole('button', { name: '重新打开', exact: true }).click();
+  await expect(closedRow.getByRole('button', { name: 'Reopen', exact: true })).toHaveCount(1);
+  await expect(closedRow.locator('.hover-actions').getByRole('button', { name: 'View source conversation', exact: true })).toHaveText('');
+  await closedRow.getByRole('button', { name: 'Reopen', exact: true }).click();
   await expect.poll(() => seen.some((c) => c.type === 'update_project_todo' && c.id === todos[1].id && c.closed === false)).toBe(true);
 });

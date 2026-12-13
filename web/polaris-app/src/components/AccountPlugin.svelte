@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ExternalLink, LogOut, Sparkles } from "@lucide/svelte";
+  import { t, tDynamic } from "../lib/i18n";
   import { openExternal, type Session } from "../lib/session.svelte";
   import type { AccountPluginUi, ProviderListItem } from "../lib/protocol/generated";
   import AgentUsage from "./AgentUsage.svelte";
@@ -20,9 +21,9 @@
     const ok = await session.perform(async () => {
       const result = await session.request({ type: "sign_out_account", provider_id: id });
       if (result.type === "account_signed_out") {
-        notice = agent ? "Polaris 已断开连接，本机账号仍保持登录。" :
-          result.revocation_confirmed ? "已退出账号" :
-          "已在本机退出。远程撤销未确认，请在账号服务的设置中断开 Polaris。";
+        notice = agent ? t("account.notice.agentDisconnected") :
+          result.revocation_confirmed ? t("account.notice.signedOut") :
+          t("account.notice.signedOutUnconfirmed");
       }
     });
     if (ok) session.notice = notice;
@@ -38,16 +39,16 @@
   onclick={() => session.login(ui!.protocol)}
 >
   <Sparkles size={15} />
-  <span>{ui.login}</span>
+  <span>{tDynamic(ui.login)}</span>
 </button>
 {:else if ui && mode === "pending"}
 {#if session.pendingLogin}
   <div class="oauth-banner">
     <div>
-      <strong>{ui.pending}</strong>
+      <strong>{tDynamic(ui.pending)}</strong>
       {#if session.pendingLogin.url && !window.__POLARIS_BOOTSTRAP__}
         <p class="field-hint">
-          请在运行 Polaris 服务的电脑上打开登录页完成回调。
+          {t("account.loginCallbackHint")}
         </p>
       {/if}
     </div>
@@ -58,7 +59,7 @@
           class="sm primary"
           onclick={() => session.pendingLogin?.url && openExternal(session.pendingLogin.url)}
         >
-          打开登录页
+          {t("account.openLogin")}
           <ExternalLink size={13} />
         </button>
       {/if}
@@ -67,7 +68,7 @@
         class="sm"
         onclick={() => session.cancelLogin()}
       >
-        取消登录
+        {t("account.cancelLogin")}
       </button>
     </div>
   </div>
@@ -78,7 +79,7 @@
     <div>
       <h2>{item.profile.name}</h2>
       <p class="field-hint">
-        {item.account?.email || ui.name}
+        {item.account?.email || tDynamic(ui.name)}
       </p>
     </div>
     <div class="row-gap">
@@ -88,8 +89,8 @@
         disabled={session.pendingLogin !== null}
         onclick={() => session.login(item!.profile.protocol, item!.profile.id)}
       >
-        {agent ? (item.ready ? "重新连接" : "连接账号") :
-          (item.account?.authorized ? "重新授权" : "登录并授权")}
+        {agent ? (item.ready ? t("account.reconnect") : t("account.connect")) :
+          (item.account?.authorized ? t("account.reauthorize") : t("account.signIn"))}
       </button>
       {#if item.account?.signed_in}
         <button
@@ -99,7 +100,7 @@
           onclick={() => signOut(item!.profile.id)}
         >
           <LogOut size={13} />
-          {agent ? "断开连接" : "退出账号"}
+          {agent ? t("account.disconnect") : t("account.signOut")}
         </button>
       {/if}
       {#if ui.usage_url}
@@ -109,7 +110,7 @@
         onclick={() =>
           openExternal(ui!.usage_url!)}
       >
-        用量与额度
+        {t("account.usageAndQuota")}
         <ExternalLink size={13} />
       </button>
       {/if}

@@ -1,6 +1,13 @@
 <script lang="ts">
   import { Trash2 } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
+  import {
+    i18n,
+    installLocalePlugin,
+    removeLocalePlugin,
+    t,
+    tDynamic,
+  } from "../lib/i18n";
   import { checkPackage, readLocalInterface, uploadPackage } from "../lib/plugin-package";
   import { registerPreviewSource, unloadPreviewPlugin } from "../lib/preview-plugins.svelte";
   import type { PluginInfo } from "../lib/protocol/generated";
@@ -13,11 +20,14 @@
   let busy = $state(false);
   let packageFile: HTMLInputElement;
   let transfer = $state<number | null>(null);
-  const localOnly = $derived(localPlugins.filter((local) =>
+  const localOnlyTransports = $derived(localPlugins.filter((local) =>
     !session.plugins.some((installed) => installed.manifest.id === local.packageId),
   ));
+  const localOnlyLocales = $derived(i18n.localOnlyPackages().filter((local) =>
+    !session.plugins.some((installed) => installed.manifest.id === local.id),
+  ));
 
-  async function apply(action: () => Promise<void>, notice: string): Promise<boolean> {
+  async function apply(action: () => Promise<void>, notice: string | (() => string)): Promise<boolean> {
     busy = true;
     try {
       return await session.perform(action, notice);
@@ -27,10 +37,14 @@
     }
   }
 
-  async function loadInterface(id: string): Promise<void> {
+  async function loadWebSource(id: string): Promise<string> {
     const event = await session.request({ type: "get_plugin_web", id });
-    if (event.type !== "plugin_web") throw new Error("无法加载插件所需的文件");
-    await installTransport(event.source, id);
+    if (event.type !== "plugin_web") throw new Error(t("plugins.error.loadWeb"));
+    return event.source;
+  }
+
+  async function loadInterface(id: string): Promise<void> {
+    await installTransport(await loadWebSource(id), id);
   }
 
   function removeInterface(packageId: string): void {
@@ -44,8 +58,12 @@
         checkPackage(file);
         const client = session.client;
         if (!client) {
-          const { id, source } = await readLocalInterface(file);
-          await installTransport(source, id);
+          const { id, kind, source } = await readLocalInterface(file);
+          if (kind === "locale") {
+            await installLocalePlugin(source, id, { serverManaged: false, activate: true });
+          } else {
+            await installTransport(source, id);
+          }
           return;
         }
         transfer = 0;
@@ -56,6 +74,8 @@
               await installTransport(source, manifest.id);
             } else if (manifest.kind === "preview") {
               await registerPreviewSource(manifest.id, source);
+            } else if (manifest.kind === "locale") {
+              await installLocalePlugin(source, manifest.id, { serverManaged: true, activate: true });
             }
           } catch (error) {
             await client.request({ type: "remove_plugin", id: manifest.id });
@@ -64,7 +84,7 @@
           }
         }
         await client.request({ type: "list_plugins" });
-      }, "Plugin installed");
+      }, () => t("plugins.notice.installed"));
     } finally {
       transfer = null;
     }
@@ -74,6 +94,9 @@
     if (plugin.manifest.kind === "transport") {
       return plugin.enabled && localPlugins.some((local) => local.packageId === plugin.manifest.id);
     }
+    if (plugin.manifest.kind === "locale") {
+      return plugin.enabled && i18n.hasPackage(plugin.manifest.id);
+    }
     return plugin.enabled;
   }
 
@@ -82,20 +105,33 @@
     const enabled = !active(plugin);
     await apply(async () => {
       await session.request({ type: "set_plugin_enabled", id, enabled });
-      if (enabled && browser_extension && kind === "transport") {
-        try {
-          await loadInterface(id);
-        } catch (error) {
-          if (!plugin.enabled) await session.request({ type: "set_plugin_enabled", id, enabled: false });
-          throw error;
+      if (enabled && browser_extension) {
+        if (kind === "transport") {
+          try {
+            await loadInterface(id);
+          } catch (error) {
+            if (!plugin.enabled) await session.request({ type: "set_plugin_enabled", id, enabled: false });
+            throw error;
+          }
+        } else if (kind === "locale") {
+          try {
+            await installLocalePlugin(await loadWebSource(id), id, {
+              serverManaged: true,
+              activate: true,
+            });
+          } catch (error) {
+            if (!plugin.enabled) await session.request({ type: "set_plugin_enabled", id, enabled: false });
+            throw error;
+          }
         }
       }
       if (!enabled) {
         if (kind === "transport") removeInterface(id);
         if (kind === "preview") unloadPreviewPlugin(id);
+        if (kind === "locale") removeLocalePlugin(id);
       }
       await session.request({ type: "list_plugins" });
-    }, enabled ? "Plugin enabled" : "Plugin disabled");
+    }, () => (enabled ? t("plugins.notice.enabled") : t("plugins.notice.disabled")));
   }
 
   async function remove(plugin: PluginInfo): Promise<void> {
@@ -104,45 +140,55 @@
       await session.request({ type: "remove_plugin", id });
       if (kind === "transport") removeInterface(id);
       if (kind === "preview") unloadPreviewPlugin(id);
+      if (kind === "locale") removeLocalePlugin(id);
       await session.request({ type: "list_plugins" });
-    }, "Plugin uninstalled");
+    }, () => t("plugins.notice.uninstalled"));
   }
 </script>
 
 <section class="surface-card plugin-section">
   <div class="row-between">
-    <h2>已安装的插件</h2>
+    <h2>{t("plugins.title")}</h2>
     <button class="primary sm" type="button" disabled={busy} onclick={() => packageFile.click()}>
-      {transfer !== null && transfer < 1 ? `正在上传 ${Math.floor(transfer * 100)}%` : busy ? "处理中…" : "安装 ZIP 插件"}
+      {transfer !== null && transfer < 1
+        ? t("plugins.uploading", { pct: Math.floor(transfer * 100) })
+        : busy
+          ? t("common.processing")
+          : t("plugins.installZip")}
     </button>
   </div>
 
-  {#if session.plugins.length || localOnly.length}
+  {#if session.plugins.length || localOnlyTransports.length || localOnlyLocales.length}
     <div class="plugin-list">
       {#each session.plugins as plugin (plugin.manifest.id)}
         {@const { manifest, config, error } = plugin}
         {@const isActive = active(plugin)}
+        {@const pluginName = tDynamic(manifest.name)}
+        {@const pluginDesc = manifest.description ? tDynamic(manifest.description) : ""}
         <div class="plugin-row">
           <div class="row-between plugin-head">
             <div class="plugin-info">
               <div class="plugin-title">
-                <strong>{manifest.name}</strong>
-                {#if manifest.description && manifest.description.length > 28}
-                  <InfoHint text={manifest.description} label={`${manifest.name}说明`} />
+                <strong>{pluginName}</strong>
+                {#if pluginDesc && pluginDesc.length > 28}
+                  <InfoHint text={pluginDesc} label={t("common.helpFor", { label: pluginName })} />
                 {/if}
               </div>
-              {#if manifest.description && manifest.description.length <= 28}
-                <p class="field-hint plugin-desc">{manifest.description}</p>
+              {#if pluginDesc && pluginDesc.length <= 28}
+                <p class="field-hint plugin-desc">{pluginDesc}</p>
               {/if}
             </div>
             <div class="plugin-actions">
-              <label class="switch-row" title={isActive ? "停用" : "启用"}>
+              <label class="switch-row" title={isActive ? t("common.disable") : t("common.enable")}>
                 <input
                   type="checkbox"
                   role="switch"
                   checked={isActive}
                   disabled={busy}
-                  aria-label={`${isActive ? "停用" : "启用"} ${manifest.name}`}
+                  aria-label={t("plugins.toggleLabel", {
+                    action: isActive ? t("common.disable") : t("common.enable"),
+                    name: pluginName,
+                  })}
                   onchange={(event) => {
                     event.currentTarget.checked = isActive;
                     void toggle(plugin);
@@ -152,8 +198,8 @@
               <button
                 type="button"
                 class="icon-btn danger"
-                aria-label={`卸载 ${manifest.name}`}
-                title="卸载"
+                aria-label={t("plugins.uninstallLabel", { name: pluginName })}
+                title={t("plugins.uninstall")}
                 disabled={busy}
                 onclick={() => remove(plugin)}
               >
@@ -161,7 +207,7 @@
               </button>
             </div>
           </div>
-          {#if error}<p class="plugin-error">{error}</p>{/if}
+          {#if error}<p class="plugin-error">{tDynamic(error)}</p>{/if}
           {#if manifest.settings.length}
             <form class="plugin-form" onsubmit={(event) => {
               event.preventDefault();
@@ -169,12 +215,12 @@
                 await session.request({ type: "set_plugin_config", id: manifest.id, config: { ...config, ...configs[manifest.id] } });
                 delete configs[manifest.id];
                 await session.request({ type: "list_plugins" });
-              }, "插件设置已保存");
+              }, () => t("plugins.notice.settingsSaved"));
             }}>
               {#each manifest.settings as field (field.id)}
                 <div class="field">
-                  <label class="field-label" for={manifest.id + "-" + field.id}>{field.label}</label>
-                  <input id={manifest.id + "-" + field.id} placeholder={field.placeholder}
+                  <label class="field-label" for={manifest.id + "-" + field.id}>{tDynamic(field.label)}</label>
+                  <input id={manifest.id + "-" + field.id} placeholder={tDynamic(field.placeholder)}
                     value={configs[manifest.id]?.[field.id] ?? config[field.id] ?? field.default}
                     oninput={(event) => {
                       configs[manifest.id] = { ...configs[manifest.id], [field.id]: event.currentTarget.value };
@@ -182,25 +228,44 @@
                 </div>
               {/each}
               <div>
-                <button class="sm" disabled={busy}>保存设置</button>
+                <button class="sm" disabled={busy}>{t("plugins.saveSettings")}</button>
               </div>
             </form>
           {/if}
         </div>
       {/each}
 
-      {#each localOnly as plugin (plugin.id)}
+      {#each localOnlyTransports as plugin (plugin.id)}
+        {@const localLabel = tDynamic(plugin.label)}
         <div class="plugin-row row-between">
-          <strong>{plugin.label}</strong>
+          <strong>{localLabel}</strong>
           <button
             type="button"
             class="icon-btn danger"
-            aria-label={`卸载 ${plugin.label}`}
-            title="卸载"
+            aria-label={t("plugins.uninstallLabel", { name: localLabel })}
+            title={t("plugins.uninstall")}
             disabled={busy}
             onclick={() => apply(async () => {
               removeTransport(plugin.id);
-            }, "插件已卸载")}
+            }, () => t("plugins.notice.uninstalled"))}
+          >
+            <Trash2 size={14} />
+          </button>
+        </div>
+      {/each}
+
+      {#each localOnlyLocales as localePkg (localePkg.id)}
+        <div class="plugin-row row-between">
+          <strong>{localePkg.nativeName} ({localePkg.locale})</strong>
+          <button
+            type="button"
+            class="icon-btn danger"
+            aria-label={t("plugins.uninstallLabel", { name: localePkg.nativeName })}
+            title={t("plugins.uninstall")}
+            disabled={busy}
+            onclick={() => apply(async () => {
+              removeLocalePlugin(localePkg.id);
+            }, () => t("plugins.notice.uninstalled"))}
           >
             <Trash2 size={14} />
           </button>
@@ -208,7 +273,7 @@
       {/each}
     </div>
   {:else}
-    <div class="plugin-empty">尚未安装插件。</div>
+    <div class="plugin-empty">{t("plugins.empty")}</div>
   {/if}
 
   <input type="file" hidden accept=".zip,application/zip" bind:this={packageFile} onchange={(event) => {

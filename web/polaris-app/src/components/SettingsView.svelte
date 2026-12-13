@@ -19,6 +19,7 @@
   } from "@lucide/svelte";
   import type { Session, SettingsTab } from "../lib/session.svelte";
   import type { AppSettings } from "../lib/protocol/generated";
+  import { i18n, t } from "../lib/i18n";
   import { protocolLabel, providerPlugins, providerPluginFor } from "../lib/provider-plugin";
   import InfoHint from "./InfoHint.svelte";
   import PluginSettings from "./PluginSettings.svelte";
@@ -110,7 +111,7 @@
     busy = true;
     const ok = await session.perform(
       () => session.saveSettings($state.snapshot(draft!)),
-      "设置已保存",
+      t("settings.notice.saved"),
     );
     if (ok && session.settings) {
       draft = structuredClone($state.snapshot(session.settings));
@@ -122,7 +123,7 @@
     busy = true;
     const ok = await session.perform(
       () => session.request({ type: "restore_default_settings" }),
-      "设置已恢复默认",
+      t("settings.notice.restored"),
     );
     if (ok) draft = null;
     busy = false;
@@ -138,11 +139,10 @@
       }
       await session.request({ type: "list_providers" });
       await session.request({ type: "get_settings" });
-    }, "模型配置已移除");
+    }, t("settings.notice.providerRemoved"));
     if (ok) {
       if (!agent && !revocationConfirmed) {
-        session.notice =
-          "账号已移除；远程撤销未确认，请在账号服务的设置中断开 Polaris。";
+        session.notice = t("settings.notice.accountRemovedUnconfirmed");
       }
       selected = "";
       editorPluginId = "";
@@ -161,30 +161,30 @@
         effectiveTab === "memory"),
   );
 
-  const navItems: Array<{ id: SettingsTab; label: string }> = [
-    { id: "models", label: "模型与账号" },
-    { id: "execution", label: "执行与上下文" },
-    { id: "memory", label: "记忆" },
-    { id: "plugins", label: "插件" },
-    { id: "connection", label: "连接与外观" },
-  ];
+  const navItems = $derived<Array<{ id: SettingsTab; label: string }>>([
+    { id: "models", label: t("settings.tab.models") },
+    { id: "execution", label: t("settings.tab.execution") },
+    { id: "memory", label: t("settings.tab.memory") },
+    { id: "plugins", label: t("settings.tab.plugins") },
+    { id: "connection", label: t("settings.tab.connection") },
+  ]);
 
   const activeNavLabel = $derived(
-    navItems.find((item) => item.id === effectiveTab)?.label ?? "设置",
+    navItems.find((item) => item.id === effectiveTab)?.label ?? t("settings.title"),
   );
 
-  const themeOptions: Array<{ mode: ThemeMode; title: string }> = [
-    { mode: "system", title: "跟随系统" },
-    { mode: "dark", title: "深色" },
-    { mode: "light", title: "浅色" },
-  ];
+  const themeOptions = $derived<Array<{ mode: ThemeMode; title: string }>>([
+    { mode: "system", title: t("settings.theme.system") },
+    { mode: "dark", title: t("settings.theme.dark") },
+    { mode: "light", title: t("settings.theme.light") },
+  ]);
 </script>
 
 <div class="settings-studio">
   <div class="settings-body">
     <aside class="settings-sidebar">
-      <div class="rail-heading">设置</div>
-      <nav class="settings-rail" aria-label="设置分类">
+      <div class="rail-heading">{t("settings.title")}</div>
+      <nav class="settings-rail" aria-label={t("settings.navLabel")}>
         {#each navItems as nav}
           <button
             type="button"
@@ -218,8 +218,8 @@
               <button
                 type="button"
                 class="icon-btn"
-                aria-label="返回"
-                title="关闭设置 (Esc)"
+                aria-label={t("common.back")}
+                title={t("settings.closeTitle")}
                 onclick={onBack}
               >
                 <X size={16} />
@@ -231,10 +231,10 @@
           {:else if effectiveTab === "connection"}
             <section class="surface-card settings-card">
               <div class="card-head">
-                <h2>外观主题</h2>
+                <h2>{t("settings.theme.title")}</h2>
               </div>
 
-              <div class="theme-grid" role="radiogroup" aria-label="界面颜色">
+              <div class="theme-grid" role="radiogroup" aria-label={t("settings.theme.aria")}>
                 {#each themeOptions as opt}
                   <button
                     type="button"
@@ -267,19 +267,39 @@
               </div>
             </section>
 
+            <section class="surface-card settings-card">
+              <div class="card-head">
+                <h2>{t("settings.language.title")}</h2>
+              </div>
+              <div class="field">
+                <label class="field-label" for="ui-language">{t("settings.language.label")}</label>
+                <select
+                  id="ui-language"
+                  value={i18n.locale}
+                  onchange={(event) => i18n.setLocale(event.currentTarget.value)}
+                >
+                  <option value="en">{t("settings.language.english")}</option>
+                  {#each i18n.installedLocales as loc (loc.locale)}
+                    <option value={loc.locale}>{loc.nativeName}</option>
+                  {/each}
+                </select>
+                <p class="field-hint">{t("settings.language.hint")}</p>
+              </div>
+            </section>
+
             <ConnectionSettings {session} />
           {:else if session.settingsError}
             <section class="surface-card settings-card error-recovery">
               <div class="row-gap">
                 <AlertTriangle size={18} />
-                <h2>设置无法载入</h2>
+                <h2>{t("settings.loadError.title")}</h2>
               </div>
               <p class="secondary">
-                恢复默认设置会重置模型偏好、任务限额与记忆策略；已有 API 配置、凭据、任务历史与记忆数据均会保留。
+                {t("settings.loadError.desc")}
               </p>
               <div>
                 <button class="primary" disabled={busy} onclick={restoreDefaults}>
-                  恢复默认设置
+                  {t("settings.loadError.restore")}
                 </button>
               </div>
             </section>
@@ -337,15 +357,20 @@
                             class:success={agent ? p.ready : p.account.authorized}
                             class:warn={p.account.signed_in && !p.account.authorized}
                           >
-                            {agent ? (p.ready ? "已连接" : "已断开") :
-                              p.account.authorized ? "已授权" : p.account.signed_in ? "未授权" : "已退出"}
+                            {agent
+                              ? (p.ready ? t("settings.provider.connected") : t("settings.provider.disconnected"))
+                              : p.account.authorized
+                                ? t("settings.provider.authorized")
+                                : p.account.signed_in
+                                  ? t("settings.provider.unauthorized")
+                                  : t("settings.provider.signedOut")}
                           </span>
                         {:else if p.has_key}
-                          <span class="pill sm-pill success">密钥已配置</span>
+                          <span class="pill sm-pill success">{t("settings.provider.keyConfigured")}</span>
                         {/if}
                       </div>
                       <span class="provider-sub" title={p.profile.default_model}>
-                        {model?.name || p.profile.default_model || "未指定默认模型"}
+                        {model?.name || p.profile.default_model || t("settings.provider.noDefaultModel")}
                         {#if p.account?.email}
                           · {p.account.email}
                         {/if}
@@ -355,7 +380,7 @@
                     <button
                       type="button"
                       class="sm ghost danger-hover"
-                      aria-label={`移除 ${p.profile.name}`}
+                      aria-label={t("settings.provider.removeLabel", { name: p.profile.name })}
                       disabled={busy}
                       onclick={() => remove(p.profile.id, agent)}
                     >
@@ -363,7 +388,7 @@
                     </button>
                   </div>
                 {:else}
-                  <div class="empty-providers">尚未配置模型连接。</div>
+                  <div class="empty-providers">{t("settings.provider.empty")}</div>
                 {/each}
               </div>
             </section>
@@ -385,46 +410,46 @@
             {#if draft}
               <details class="disclosure">
                 <summary>
-                  <span>高级模型与角色覆盖</span>
+                  <span>{t("settings.advancedRoles")}</span>
                   <ChevronDown size={14} />
                 </summary>
                 <div class="disclosure-body">
                   {#if !session.primaryIsAgent}
                     <div class="field">
-                      <label class="field-label" for="model-preference">选型偏好</label>
+                      <label class="field-label" for="model-preference">{t("settings.modelPreference")}</label>
                       <textarea
                         id="model-preference"
                         rows="2"
                         bind:value={draft.model_preference}
-                        placeholder="常规执行优先低成本，关键验收优先准确"
+                        placeholder={t("settings.modelPreferencePlaceholder")}
                       ></textarea>
                     </div>
                   {/if}
                   <div class="binding-list">
                     <RoleBinding
-                      label="技术负责人"
-                      description="拆分架构与技术方案指导"
+                      label={t("role.tech_director")}
+                      description={t("settings.role.techDirector.desc")}
                       icon="tech_director"
                       bind:binding={draft.tech_director}
                       {session}
                     />
                     <RoleBinding
-                      label="执行者"
-                      description="编码、调试与工具调用"
+                      label={t("role.executor")}
+                      description={t("settings.role.executor.desc")}
                       icon="executor"
                       bind:binding={draft.executor}
                       {session}
                     />
                     <RoleBinding
-                      label="质检负责人"
-                      description="旁路监管偏离与验收核查"
+                      label={t("role.quality_gate")}
+                      description={t("settings.role.qualityGate.desc")}
                       icon="quality_gate"
                       bind:binding={draft.quality_gate}
                       {session}
                     />
                     <RoleBinding
-                      label="记忆反思"
-                      description="提取和修订跨任务经验"
+                      label={t("role.reflection")}
+                      description={t("settings.role.reflection.desc")}
                       icon="reflection"
                       bind:binding={draft.memory.reflection}
                       {session}
@@ -437,12 +462,12 @@
             {#if effectiveTab === "execution"}
               <section class="surface-card settings-card">
                 <div class="card-head">
-                  <h2>工作目录</h2>
+                  <h2>{t("settings.workspace.title")}</h2>
                 </div>
                 <div class="field">
                   <label class="field-label" for="default-ws">
                     <FolderOpen size={13} />
-                    默认工作目录
+                    {t("settings.workspace.defaultDir")}
                   </label>
                   <input
                     id="default-ws"
@@ -460,36 +485,36 @@
                 <summary>
                   <span class="row-gap">
                     <SlidersHorizontal size={14} />
-                    <span>任务限额</span>
+                    <span>{t("settings.limits.title")}</span>
                     <InfoHint
-                      text="默认不设限；达到限额后将自动停止继续调用。"
-                      label="任务限额说明"
+                      text={t("settings.limits.hint")}
+                      label={t("settings.limits.hintLabel")}
                     />
                   </span>
                   <ChevronDown size={14} />
                 </summary>
                 <div class="disclosure-body">
                   {#if session.primaryIsAgent}
-                    <p class="field-hint">当前主模型需要将任务 token 限额留空，可设置时长和步数。</p>
+                    <p class="field-hint">{t("settings.limits.primaryAgentWarn")}</p>
                   {:else if cappedRoles}
-                    <p class="field-hint">要使用{cappedRoles}的指定模型，请清空任务 token 限额，改用时长或步数。</p>
+                    <p class="field-hint">{t("settings.limits.cappedRolesWarn", { roles: cappedRoles })}</p>
                   {/if}
                   <div class="field-grid">
                     <OptionalNumber
-                      label="任务 token 限额"
+                      label={t("settings.limits.tokens")}
                       bind:value={draft.task_budget.max_tokens}
                     />
                     <OptionalNumber
-                      label="任务时长限额"
-                      unit="秒"
+                      label={t("settings.limits.duration")}
+                      unit={t("settings.limits.seconds")}
                       bind:value={draft.task_budget.max_wall_clock_secs}
                     />
                     <OptionalNumber
-                      label="任务步数限额"
+                      label={t("settings.limits.steps")}
                       bind:value={draft.task_budget.max_steps}
                     />
                     <OptionalNumber
-                      label="最多补做次数"
+                      label={t("settings.limits.retries")}
                       min={0}
                       bind:value={draft.default_max_revisions}
                     />
@@ -507,22 +532,22 @@
               />
             {/if}
           {:else}
-            <div class="loading-box">正在载入设置…</div>
+            <div class="loading-box">{t("settings.loading")}</div>
           {/if}
         </div>
       </div>
 
       {#if showSaveFooter}
         <footer class="settings-footer">
-          <span class="dirty-label">有未保存的设置更改</span>
+          <span class="dirty-label">{t("settings.unsaved")}</span>
           <div class="row-gap">
             <button type="button" class="sm ghost" disabled={busy} onclick={discard}>
               <RotateCcw size={13} />
-              <span>放弃更改</span>
+              <span>{t("settings.discard")}</span>
             </button>
             <button type="button" class="primary sm" disabled={busy} onclick={save}>
               <Check size={14} />
-              <span>{busy ? "正在保存…" : "保存设置"}</span>
+              <span>{busy ? t("common.saving") : t("settings.save")}</span>
             </button>
           </div>
         </footer>

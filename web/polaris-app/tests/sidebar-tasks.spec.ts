@@ -24,24 +24,24 @@ function makeTask(
 test('groups sidebar tasks into recent (capped at 8 without expand), projects (5 + expand) and flat all (5 + expand)', async ({ page }) => {
   const tasks: TaskRow[] = [
     // 2 running + 1 failed + 1 halted (focus) + 10 completed = 14 roots across 2 workspaces
-    makeTask('p-run-1', 'Alpha 运行任务', 'running', '/workspace/alpha', 15),
-    makeTask('p-run-1-sub', 'Alpha 子任务', 'running', '/workspace/alpha', 10, {
+    makeTask('p-run-1', 'Alpha running task', 'running', '/workspace/alpha', 15),
+    makeTask('p-run-1-sub', 'Alpha subtask', 'running', '/workspace/alpha', 10, {
       task_id: 'p-run-1',
       agent_id: 'agent-1',
     }),
-    makeTask('b-run-1', 'Beta 运行任务', 'running', '/workspace/beta', 5),
-    makeTask('p-fail-1', 'Alpha 失败任务', 'failed', '/workspace/alpha', 25),
-    makeTask('p-halt-1', 'Alpha 暂停任务', 'halted', '/workspace/alpha', 40),
-    makeTask('b-ok-1', 'Beta 最新完成', 'succeeded', '/workspace/beta', 2),
-    makeTask('p-ok-1', 'Alpha 完成 1', 'succeeded', '/workspace/alpha', 8),
-    makeTask('p-ok-2', 'Alpha 完成 2', 'succeeded', '/workspace/alpha', 12),
-    makeTask('p-ok-3', 'Alpha 完成 3', 'succeeded', '/workspace/alpha', 20),
-    makeTask('p-ok-4', 'Alpha 完成 4', 'succeeded', '/workspace/alpha', 30),
-    makeTask('p-ok-5', 'Alpha 完成 5', 'succeeded', '/workspace/alpha', 50),
-    makeTask('p-ok-6', 'Alpha 完成 6', 'succeeded', '/workspace/alpha', 60),
-    makeTask('b-ok-2', 'Beta 完成 2', 'succeeded', '/workspace/beta', 70),
-    makeTask('b-ok-3', 'Beta 完成 3', 'succeeded', '/workspace/beta', 80),
-    makeTask('b-ok-4', 'Beta 完成 4', 'succeeded', '/workspace/beta', 90),
+    makeTask('b-run-1', 'Beta running task', 'running', '/workspace/beta', 5),
+    makeTask('p-fail-1', 'Alpha failed task', 'failed', '/workspace/alpha', 25),
+    makeTask('p-halt-1', 'Alpha halted task', 'halted', '/workspace/alpha', 40),
+    makeTask('b-ok-1', 'Beta latest done', 'succeeded', '/workspace/beta', 2),
+    makeTask('p-ok-1', 'Alpha done 1', 'succeeded', '/workspace/alpha', 8),
+    makeTask('p-ok-2', 'Alpha done 2', 'succeeded', '/workspace/alpha', 12),
+    makeTask('p-ok-3', 'Alpha done 3', 'succeeded', '/workspace/alpha', 20),
+    makeTask('p-ok-4', 'Alpha done 4', 'succeeded', '/workspace/alpha', 30),
+    makeTask('p-ok-5', 'Alpha done 5', 'succeeded', '/workspace/alpha', 50),
+    makeTask('p-ok-6', 'Alpha done 6', 'succeeded', '/workspace/alpha', 60),
+    makeTask('b-ok-2', 'Beta done 2', 'succeeded', '/workspace/beta', 70),
+    makeTask('b-ok-3', 'Beta done 3', 'succeeded', '/workspace/beta', 80),
+    makeTask('b-ok-4', 'Beta done 4', 'succeeded', '/workspace/beta', 90),
   ];
 
   await openFixtureApp(page, {
@@ -50,23 +50,23 @@ test('groups sidebar tasks into recent (capped at 8 without expand), projects (5
     },
   });
 
-  // 1. Recent section: 8 items, no expand button, no "焦点 · 8/14" header badge
+  // 1. Recent section: 8 items, no expand button
   const recent = page.locator('[data-section="recent"]');
-  await expect(recent.locator('.major-header')).toHaveText('最近');
+  await expect(recent.locator('.major-header')).toHaveText('Recent');
   await expect(recent.locator('.task-item')).toHaveCount(8);
   await expect(recent.locator('.group-more-btn')).toHaveCount(0);
-  // Running tasks come first in Recent even if Beta 最新完成 has a newer timestamp
-  await expect(recent.locator('.task-item').first()).toHaveText('Beta 运行任务');
-  await expect(recent.locator('.task-item').nth(1)).toHaveText('Alpha 运行任务');
-  await expect(recent.locator('.task-item').nth(2)).toHaveText('Alpha 失败任务');
-  await expect(recent.locator('.task-item').nth(3)).toHaveText('Alpha 暂停任务');
-  await expect(recent.locator('.task-item').nth(4)).toHaveText('Beta 最新完成');
+  // Running tasks come first in Recent even if Beta latest done has a newer timestamp
+  await expect(recent.locator('.task-item').first()).toHaveText('Beta running task');
+  await expect(recent.locator('.task-item').nth(1)).toHaveText('Alpha running task');
+  await expect(recent.locator('.task-item').nth(2)).toHaveText('Alpha failed task');
+  await expect(recent.locator('.task-item').nth(3)).toHaveText('Alpha halted task');
+  await expect(recent.locator('.task-item').nth(4)).toHaveText('Beta latest done');
 
   // Inline subtask expand & selection inside sidebar
-  const subToggle = recent.getByRole('button', { name: '展开 1 个子任务' });
+  const subToggle = recent.getByRole('button', { name: 'Expand 1 subtasks' });
   await expect(subToggle).toBeVisible();
   await subToggle.click();
-  const subItem = recent.locator('.subtask-item').filter({ hasText: 'Alpha 子任务' });
+  const subItem = recent.locator('.subtask-item').filter({ hasText: 'Alpha subtask' });
   await expect(subItem).toBeVisible();
   await subItem.click();
   await expect(subItem).toHaveClass(/\bselected\b/);
@@ -77,45 +77,45 @@ test('groups sidebar tasks into recent (capped at 8 without expand), projects (5
   const betaGroup = projects.locator('.project-group[data-workspace="/workspace/beta"]');
   await expect(alphaGroup.locator('.task-item')).toHaveCount(5);
   await expect(alphaGroup.locator('.group-more-btn')).toHaveText('+4');
-  await expect(alphaGroup.locator('.group-more-btn')).toHaveAccessibleName('展开其余 4 条');
+  await expect(alphaGroup.locator('.group-more-btn')).toHaveAccessibleName('Show 4 more');
   await expect(betaGroup.locator('.task-item')).toHaveCount(5);
   await expect(betaGroup.locator('.group-more-btn')).toHaveCount(0);
 
   await alphaGroup.locator('.group-more-btn').click();
   await expect(alphaGroup.locator('.task-item')).toHaveCount(9);
   await expect(alphaGroup.locator('.group-more-btn')).toHaveText('');
-  await expect(alphaGroup.locator('.group-more-btn')).toHaveAccessibleName('收起');
+  await expect(alphaGroup.locator('.group-more-btn')).toHaveAccessibleName('Collapse');
   await alphaGroup.locator('.group-more-btn').click();
   await expect(alphaGroup.locator('.task-item')).toHaveCount(5);
 
   // Clicking '+' on a workspace group selects that workspace and opens new task composer
   await betaGroup.locator('.project-head').hover();
-  await betaGroup.getByRole('button', { name: '在 beta 新建任务' }).click();
-  await expect(page.getByRole('textbox', { name: '任务目标' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: '新建任务' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: '更换工作目录', exact: true })).toHaveAttribute('title', '/workspace/beta');
+  await betaGroup.getByRole('button', { name: 'New task in beta' }).click();
+  await expect(page.getByRole('textbox', { name: 'Task goal' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'New Task' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Change workspace directory', exact: true })).toHaveAttribute('title', '/workspace/beta');
 
   // 3. Flat chronological All section: purely sorted by updated_at desc, default 5 rows + expand
   const all = page.locator('[data-section="all"]');
   await expect(all.locator('.task-item')).toHaveCount(5);
-  await expect(all.locator('.task-item').first()).toHaveText('Beta 最新完成');
+  await expect(all.locator('.task-item').first()).toHaveText('Beta latest done');
   await expect(all.locator('.group-more-btn')).toHaveText('+9');
-  await expect(all.locator('.group-more-btn')).toHaveAccessibleName('展开其余 9 条');
+  await expect(all.locator('.group-more-btn')).toHaveAccessibleName('Show 9 more');
   await all.locator('.group-more-btn').click();
   await expect(all.locator('.task-item')).toHaveCount(14);
 
   // 4. Search bypasses caps and matches subtasks
-  const search = page.getByRole('textbox', { name: '筛选任务' });
-  await search.fill('Alpha 子任务');
+  const search = page.getByRole('textbox', { name: 'Filter tasks' });
+  await search.fill('Alpha subtask');
   await expect(recent.locator('.task-item')).toHaveCount(1);
-  await expect(recent.locator('.subtask-item')).toContainText('Alpha 子任务');
+  await expect(recent.locator('.subtask-item')).toContainText('Alpha subtask');
 });
 
 test('recent section expands beyond 8 when more than 8 tasks are running', async ({ page }) => {
   const tasks: TaskRow[] = Array.from({ length: 12 }, (_, i) =>
     makeTask(
       `run-${i}`,
-      i < 10 ? `运行任务 ${i}` : `历史任务 ${i}`,
+      i < 10 ? `Running task ${i}` : `History task ${i}`,
       i < 10 ? 'running' : 'succeeded',
       '/workspace/alpha',
       i,

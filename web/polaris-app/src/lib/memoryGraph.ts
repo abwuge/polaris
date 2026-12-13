@@ -1,4 +1,5 @@
 import type { MemoryRecord, MemoryUsage } from "./protocol/generated";
+import { t } from "./i18n";
 
 export const minNodeRadius = 10;
 export const maxNodeRadius = 28;
@@ -67,7 +68,7 @@ function parseTimestamp(value: string): number {
 }
 
 function scopeLabel(scope: string): string {
-  if (!scope || scope === "global") return "全局";
+  if (!scope || scope === "global") return t("common.global");
   const parts = scope.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? scope;
 }
@@ -108,8 +109,8 @@ function truncateLine(text: string, maxUnits: number): string {
 }
 
 export function splitGraphLabel(title: string, maxUnits: number): string[] {
-  const cleaned = (title || "无标题").trim().replace(/\s+/g, " ");
-  if (!cleaned) return ["无标题"];
+  const cleaned = (title || t("common.untitled")).trim().replace(/\s+/g, " ");
+  if (!cleaned) return [t("common.untitled")];
 
   const totalUnits = measureUnits(cleaned);
   if (totalUnits <= maxUnits) return [cleaned];
@@ -385,7 +386,7 @@ export function layoutMemoryGraph(
           ? 0.58
           : clamp(absNorm * 0.52 + relNorm * 0.48, 0, 1);
       const radius = Math.round((minNodeRadius + salience * (maxNodeRadius - minNodeRadius)) * 10) / 10;
-      const footprint = estimateLabelFootprint(record.title || "无标题", salience);
+      const footprint = estimateLabelFootprint(record.title || t("common.untitled"), salience);
 
       const angle = index * GOLDEN_ANGLE + (unitFromHash(record.id, 3) - 0.5) * 0.65;
       const faded = record.status === "archived" || record.status === "deleted";

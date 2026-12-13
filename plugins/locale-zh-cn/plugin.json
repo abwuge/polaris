@@ -1,0 +1,13 @@
+{
+  "version": 3,
+  "id": "locale-zh-cn",
+  "name": "Simplified Chinese (简体中文)",
+  "description": "Simplified Chinese UI translation for Polaris.",
+  "kind": "locale",
+  "locale": {
+    "locale": "zh-CN",
+    "native_name": "简体中文"
+  },
+  "settings": [],
+  "browser_extension": true
+}

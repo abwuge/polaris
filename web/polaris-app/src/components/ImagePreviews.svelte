@@ -1,6 +1,7 @@
 <script lang="ts">
   import { X } from "@lucide/svelte";
   import { inlineImage } from "../lib/clipboard-images.svelte";
+  import { t } from "../lib/i18n";
   import type { ImageAttachment } from "../lib/protocol/generated";
 
   let { images, remove, disabled = false }: {
@@ -11,14 +12,14 @@
 </script>
 
 {#if images.length}
-  <div class="images" aria-label={remove ? "待发送的图片" : "消息图片"}>
+  <div class="images" aria-label={remove ? t("images.pendingLabel") : t("images.attachedLabel")}>
     {#each images as image, index}
       {@const src = inlineImage(image)}
       {#if src}
         <div class="preview">
-          <img {src} alt={`图片 ${index + 1}`} />
+          <img {src} alt={t("images.alt", { index: index + 1 })} />
           {#if remove}
-            <button type="button" class="sm ghost" aria-label={`移除图片 ${index + 1}`} {disabled} onclick={() => remove?.(index)}>
+            <button type="button" class="sm ghost" aria-label={t("images.remove", { index: index + 1 })} {disabled} onclick={() => remove?.(index)}>
               <X size={14} />
             </button>
           {/if}

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ChevronDown, SlidersHorizontal } from "@lucide/svelte";
+  import { t } from "../lib/i18n";
   import type { ContextSettings, FileSettings } from "../lib/protocol/generated";
   import InfoHint from "./InfoHint.svelte";
   import OptionalNumber from "./OptionalNumber.svelte";
@@ -15,15 +16,15 @@
 
 <section class="surface-card settings-card">
   <div class="card-head">
-    <h2>上下文压缩</h2>
+    <h2>{t("context.title")}</h2>
   </div>
 
   <div class="setting-rows">
     <label class="setting-row">
       <div class="setting-info">
         <span class="setting-title">
-          <strong>自动压缩执行历史</strong>
-          <InfoHint text="平时只追加执行历史，接近模型上下文上限才压缩。支持远程压缩的连接使用原生压缩；最近未处理的工具结果保持原文。" />
+          <strong>{t("context.autoCompact")}</strong>
+          <InfoHint text={t("context.autoCompactHint")} />
         </span>
       </div>
       <span class="switch-row">
@@ -35,8 +36,8 @@
       <div class="setting-row">
         <div class="setting-info">
           <span class="setting-title">
-            <label for="ctx-keep-steps"><strong>摘要保留原文</strong></label>
-            <InfoHint text="仅在非远程压缩时生效：对较早历史生成文本摘要，保留最近指定步数的完整原文。" />
+            <label for="ctx-keep-steps"><strong>{t("context.keepSteps")}</strong></label>
+            <InfoHint text={t("context.keepStepsHint")} />
           </span>
         </div>
         <div class="unit-input compact-unit">
@@ -46,7 +47,7 @@
             min="1"
             bind:value={config.keep_recent_steps}
           />
-          <span class="unit-suffix" aria-hidden="true">步</span>
+          <span class="unit-suffix" aria-hidden="true">{t("context.stepsUnit")}</span>
         </div>
       </div>
     {/if}
@@ -57,17 +58,17 @@
       <summary>
         <span class="row-gap">
           <SlidersHorizontal size={14} />
-          <span>提前压缩阈值</span>
+          <span>{t("context.earlyThreshold")}</span>
         </span>
         <ChevronDown size={14} />
       </summary>
       <div class="disclosure-body">
         <OptionalNumber
-          label="活跃窗口阈值"
+          label={t("context.activeWindowThreshold")}
           unit="B"
           bind:value={config.trigger_bytes}
-          placeholder="自动"
-          hint="提前压缩的活跃窗口长度（UTF-8 字节），留空则按模型窗口与实际 token 用量自动触发。"
+          placeholder={t("common.auto")}
+          hint={t("context.activeWindowHint")}
         />
       </div>
     </details>
@@ -77,15 +78,18 @@
 {#if files}
   <section class="surface-card settings-card">
     <div class="card-head">
-      <h2>File delivery</h2>
+      <h2>{t("context.files.title")}</h2>
     </div>
 
     <div class="setting-rows">
       <div class="setting-row">
         <div class="setting-info">
           <span class="setting-title">
-            <label for="files-max-file-mib"><strong>Max file size</strong></label>
-            <InfoHint text="Maximum size for a single delivered attachment (1–64 MiB)." label="Max file size info" />
+            <label for="files-max-file-mib"><strong>{t("context.files.maxFileSize")}</strong></label>
+            <InfoHint
+              text={t("context.files.maxFileSizeHint")}
+              label={t("common.helpFor", { label: t("context.files.maxFileSize") })}
+            />
           </span>
         </div>
         <div class="unit-input compact-unit">
@@ -103,8 +107,11 @@
       <div class="setting-row">
         <div class="setting-info">
           <span class="setting-title">
-            <label for="files-max-files"><strong>Max files per delivery</strong></label>
-            <InfoHint text="Maximum number of attachments included in a single delivery (1–24)." label="Max files info" />
+            <label for="files-max-files"><strong>{t("context.files.maxFiles")}</strong></label>
+            <InfoHint
+              text={t("context.files.maxFilesHint")}
+              label={t("common.helpFor", { label: t("context.files.maxFiles") })}
+            />
           </span>
         </div>
         <div class="unit-input compact-unit">
@@ -115,15 +122,18 @@
             max="24"
             bind:value={files.max_files}
           />
-          <span class="unit-suffix" aria-hidden="true">files</span>
+          <span class="unit-suffix" aria-hidden="true">{t("context.files.filesUnit")}</span>
         </div>
       </div>
 
       <div class="setting-row">
         <div class="setting-info">
           <span class="setting-title">
-            <label for="files-max-total-mib"><strong>Max total size</strong></label>
-            <InfoHint text="Maximum combined size of all attachments in a single delivery (up to 256 MiB)." label="Max total size info" />
+            <label for="files-max-total-mib"><strong>{t("context.files.maxTotalSize")}</strong></label>
+            <InfoHint
+              text={t("context.files.maxTotalSizeHint")}
+              label={t("common.helpFor", { label: t("context.files.maxTotalSize") })}
+            />
           </span>
         </div>
         <div class="unit-input compact-unit">

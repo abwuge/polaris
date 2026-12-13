@@ -41,6 +41,8 @@
   import {
     memoryStatuses as statuses,
     jobStatusLabel,
+    t,
+    tDynamic,
   } from "./lib/i18n";
   import { formatDateTime, shortPath, formatTokens } from "./lib/format";
 
@@ -105,10 +107,12 @@
     (snapshot?.jobs ?? []).filter((j) => j.status === "failed").length,
   );
 
-  const indexStatusText = $derived(snapshot?.index_status || "等待服务端");
+  const indexStatusText = $derived(
+    snapshot?.index_status ? tDynamic(snapshot.index_status) : t("memory.waitingServer"),
+  );
   const hasIndexError = $derived(
     /(?:error|fail|错误|失败|异常|不可用)/i.test(snapshot?.index_status ?? "") ||
-      /重试\s+[1-9]/.test(snapshot?.index_status ?? ""),
+      /(?:retry|重试)\s+[1-9]/i.test(snapshot?.index_status ?? ""),
   );
   const maintenanceHealthy = $derived(
     Boolean(settings?.memory.enabled) &&
@@ -116,13 +120,14 @@
       !hasIndexError,
   );
   const healthSummary = $derived(
-    `${
-      !settings?.memory.enabled
-        ? "长期记忆已关闭"
+    t("memory.healthSummary", {
+      state: !settings?.memory.enabled
+        ? t("memory.disabled")
         : settings.memory.maintenance_paused
-          ? "自动维护已暂停"
-          : "自动维护运行中"
-    } · 索引：${indexStatusText}`,
+          ? t("memory.maintenancePaused")
+          : t("memory.maintenanceRunning"),
+      index: indexStatusText,
+    }),
   );
 
   const scopeBuckets = $derived.by(() => {
@@ -142,10 +147,10 @@
       })
       .map(([scope, count]) => ({
         scope,
-        label: scope === "global" ? "全局规则" : shortPath(scope),
+        label: scope === "global" ? t("memory.globalRules") : shortPath(scope),
         count,
       }));
-    return [{ scope: "all", label: "全部范围", count: source.length }, ...items];
+    return [{ scope: "all", label: t("memory.allScopes"), count: source.length }, ...items];
   });
 
   const filteredRecords = $derived.by(() => {
@@ -253,7 +258,7 @@
       .then((response) => {
         if (!active) return;
         if (response.type !== "memory_history" || response.memory_id !== id) {
-          throw new Error("记忆历史响应不匹配");
+          throw new Error(t("memory.error.historyMismatch"));
         }
         history = response;
       })
@@ -291,7 +296,7 @@
       confidence: 1,
       source_ids: [],
       inference: false,
-      scope_reason: "用户指定",
+      scope_reason: t("memory.reason.userSpecified"),
       valid_from: null,
       valid_until: null,
       supersedes: [],
@@ -309,7 +314,7 @@
   async function run(
     command: Command,
     reload = true,
-    okText = "已保存",
+    okText = t("common.saved"),
   ): Promise<boolean> {
     busy = true;
     message = "";
@@ -340,10 +345,10 @@
   ): Promise<void> {
     const okText =
       kind === "correct"
-        ? "已记录反馈：正确"
+        ? t("memory.notice.feedbackAccurate")
         : kind === "inapplicable"
-          ? "已记录反馈：不适用"
-          : "已记录反馈：内容错误";
+          ? t("memory.notice.feedbackIrrelevant")
+          : t("memory.notice.feedbackWrong");
     const ok = await run(
       {
         type: "memory_feedback",
@@ -402,7 +407,7 @@
         type: "save_memory",
         record,
         expected_version: record.version,
-        reason: "用户编辑",
+        reason: t("memory.reason.userEdited"),
       });
     } catch (error) {
       messageIsError = true;
@@ -414,15 +419,16 @@
     record: MemoryRecord,
     status: string,
   ): Promise<void> {
+    const label = statuses[status] ?? status;
     await run(
       {
         type: "save_memory",
         record: { ...record, status },
         expected_version: record.version,
-        reason: `用户${statuses[status] ?? status}`,
+        reason: t("memory.reason.userStatus", { status: label }),
       },
       true,
-      `已${statuses[status] ?? status}`,
+      t("memory.notice.statusChanged", { status: label }),
     );
   }
 
@@ -438,18 +444,18 @@
   <div class="memory-disconnected">
     <div class="empty-card">
       <div class="empty-icon"><WifiOff size={22} /></div>
-      <h2>{connected ? "正在载入记忆配置…" : "未连接到工作环境"}</h2>
-      <p class="secondary">连接 Polaris 服务后即可查看、编辑、撤销和锁定长期记忆。</p>
+      <h2>{connected ? t("memory.loadingConfig") : t("memory.disconnectedTitle")}</h2>
+      <p class="secondary">{t("memory.disconnectedDesc")}</p>
       <div class="row-gap">
         {#if onBack}
           <button type="button" onclick={onBack}>
             <ChevronLeft size={14} />
-            返回
+            {t("common.back")}
           </button>
         {/if}
         {#if !connected && onOpenSettings}
           <button class="primary" onclick={() => onOpenSettings("connection")}>
-            连接设置
+            {t("launch.connectionSettings")}
             <ArrowUpRight size={15} />
           </button>
         {/if}
@@ -460,14 +466,14 @@
   <div class="memory-studio">
     <header class="mem-header">
       <div class="mem-header-left">
-        <h1>记忆库</h1>
+        <h1>{t("memory.title")}</h1>
         <div class="mem-badges">
           {#if maintenanceHealthy}
             <button
               type="button"
               class="health-dot-btn"
               aria-label={healthSummary}
-              title={`${healthSummary}（点击前往记忆策略设置）`}
+              title={t("memory.healthClickHint", { summary: healthSummary })}
               onclick={() => onOpenSettings?.("memory")}
             >
               <span class="status-dot online" aria-hidden="true"></span>
@@ -477,31 +483,31 @@
               <button
                 type="button"
                 class="pill status-pill-btn"
-                title={`${healthSummary}（点击前往记忆策略设置）`}
+                title={t("memory.healthClickHint", { summary: healthSummary })}
                 onclick={() => onOpenSettings?.("memory")}
               >
                 <span class="status-dot" aria-hidden="true"></span>
-                记忆已关闭
+                {t("memory.pill.off")}
               </button>
             {:else if settings.memory.maintenance_paused}
               <button
                 type="button"
                 class="pill warn status-pill-btn"
-                title={`${healthSummary}（点击前往记忆策略设置）`}
+                title={t("memory.healthClickHint", { summary: healthSummary })}
                 onclick={() => onOpenSettings?.("memory")}
               >
                 <span class="status-dot waiting" aria-hidden="true"></span>
-                维护已暂停
+                {t("memory.pill.paused")}
               </button>
             {/if}
             {#if settings.memory.enabled && hasIndexError}
               <button
                 type="button"
                 class="pill danger status-pill-btn"
-                title={`索引：${indexStatusText}（点击前往记忆策略设置）`}
+                title={t("memory.indexClickHint", { index: indexStatusText })}
                 onclick={() => onOpenSettings?.("memory")}
               >
-                索引异常
+                {t("memory.pill.indexIssue")}
               </button>
             {/if}
           {/if}
@@ -509,13 +515,13 @@
             <button
               type="button"
               class="pill danger status-pill-btn"
-              title={`${conflictCount} 条冲突待核对`}
+              title={t("memory.pill.conflictsTitle", { count: conflictCount })}
               onclick={() => {
                 tab = "library";
                 statusFilter = "conflict";
               }}
             >
-              {conflictCount} 冲突
+              {t("memory.pill.conflicts", { count: conflictCount })}
             </button>
           {/if}
         </div>
@@ -525,14 +531,14 @@
         {#if moreHistory}
           <button type="button" class="sm" disabled={!connected || busy}
             onclick={() => tab === "library" ? historyRowsShown = detailLimit + pageRows : refresh(true)}>
-            加载更早记录
+            {t("memory.loadOlder")}
           </button>
         {/if}
         <button
           type="button"
           class="icon-btn"
-          aria-label="刷新"
-          title="刷新"
+          aria-label={t("common.refresh")}
+          title={t("common.refresh")}
           disabled={!connected || busy}
           onclick={() => refresh()}
         >
@@ -541,20 +547,20 @@
         <button
           type="button"
           class="sm primary"
-          aria-label="新增记忆"
-          title="新增记忆"
+          aria-label={t("memory.newMemory")}
+          title={t("memory.newMemory")}
           disabled={!connected}
           onclick={create}
         >
           <Plus size={13} />
-          <span>新增</span>
+          <span>{t("memory.new")}</span>
         </button>
         {#if onBack}
           <button
             type="button"
             class="icon-btn"
-            aria-label="返回"
-            title="关闭记忆库 (Esc)"
+            aria-label={t("common.back")}
+            title={t("memory.closeTitle")}
             onclick={onBack}
           >
             <X size={16} />
@@ -564,14 +570,14 @@
     </header>
 
     <div class="mem-subbar">
-      <nav class="segmented" aria-label="记忆导航">
+      <nav class="segmented" aria-label={t("memory.navLabel")}>
         <button
           type="button"
           class:active={tab === "library"}
           onclick={() => (tab = "library")}
         >
           <BookOpen size={13} />
-          <span>记忆库</span>
+          <span>{t("memory.tab.library")}</span>
           <span class="tab-num tabular">{liveRecords.length}</span>
         </button>
         <button
@@ -580,7 +586,7 @@
           onclick={() => (tab = "changes")}
         >
           <GitCompareArrows size={13} />
-          <span>变化记录</span>
+          <span>{t("memory.tab.changes")}</span>
           <span class="tab-num tabular">{snapshot?.changes.length ?? 0}</span>
         </button>
         <button
@@ -589,7 +595,7 @@
           onclick={() => (tab = "recall")}
         >
           <Sparkles size={13} />
-          <span>召回记录</span>
+          <span>{t("memory.tab.recalls")}</span>
           <span class="tab-num tabular">{snapshot?.usages.length ?? 0}</span>
         </button>
         <button
@@ -598,10 +604,10 @@
           onclick={() => (tab = "jobs")}
         >
           <Cpu size={13} />
-          <span>后台处理</span>
+          <span>{t("memory.tab.jobs")}</span>
           <span class="tab-num tabular">{snapshot?.jobs.length ?? 0}</span>
           {#if failedJobs > 0}
-            <span class="fail-dot" title={`${failedJobs} 个任务失败`}></span>
+            <span class="fail-dot" title={t("memory.failedJobsTitle", { count: failedJobs })}></span>
           {/if}
         </button>
       </nav>
@@ -612,22 +618,22 @@
           class="inline-status"
           class:is-error={messageIsError}
         >
-          {message}
+          {tDynamic(message)}
         </span>
       {/if}
     </div>
 
     {#if tab === "library"}
       <div class="library-shell" class:has-draft={draft !== null}>
-        <aside class="scope-rail" aria-label="工作区范围">
-          <div class="scope-rail-title">按范围浏览</div>
+        <aside class="scope-rail" aria-label={t("memory.scopeRailLabel")}>
+          <div class="scope-rail-title">{t("memory.browseByScope")}</div>
           <div class="scope-list">
             {#each scopeBuckets as bucket (bucket.scope)}
               <button
                 type="button"
                 class="scope-item"
                 class:active={scopeFilter === bucket.scope}
-                title={bucket.scope === "all" ? "全部范围" : bucket.scope}
+                title={bucket.scope === "all" ? t("memory.allScopes") : bucket.scope}
                 onclick={() => (scopeFilter = bucket.scope)}
               >
                 <span class="scope-name">{bucket.label}</span>
@@ -643,15 +649,15 @@
               <div class="search-box lib-search">
                 <span class="search-icon"><Search size={13} /></span>
                 <input
-                  aria-label="搜索记忆"
-                  placeholder="搜索标题、正文或工作区…"
+                  aria-label={t("memory.searchLabel")}
+                  placeholder={t("memory.searchPlaceholder")}
                   bind:value={search}
                 />
               </div>
 
               <select
                 class="compact-select mobile-scope-select"
-                aria-label="筛选工作区"
+                aria-label={t("memory.filterWorkspace")}
                 bind:value={scopeFilter}
               >
                 {#each scopeBuckets as bucket (bucket.scope)}
@@ -661,14 +667,14 @@
                 {/each}
               </select>
 
-              <div class="status-filters" role="group" aria-label="状态筛选">
+              <div class="status-filters" role="group" aria-label={t("memory.statusFilters")}>
                 <button
                   type="button"
                   class="filter-chip"
                   class:active={statusFilter === "all"}
                   onclick={() => (statusFilter = "all")}
                 >
-                  全部
+                  {t("common.all")}
                 </button>
                 {#if conflictCount > 0}
                   <button
@@ -677,7 +683,7 @@
                     class:active={statusFilter === "conflict"}
                     onclick={() => (statusFilter = "conflict")}
                   >
-                    冲突 {conflictCount}
+                    {t("memory.filter.conflict", { count: conflictCount })}
                   </button>
                 {/if}
                 <button
@@ -686,7 +692,7 @@
                   class:active={statusFilter === "active"}
                   onclick={() => (statusFilter = "active")}
                 >
-                  有效
+                  {t("status.memory.active")}
                 </button>
                 <button
                   type="button"
@@ -694,7 +700,7 @@
                   class:active={statusFilter === "tentative"}
                   onclick={() => (statusFilter = "tentative")}
                 >
-                  暂定
+                  {t("status.memory.tentative")}
                 </button>
                 <button
                   type="button"
@@ -702,7 +708,7 @@
                   class:active={statusFilter === "locked"}
                   onclick={() => (statusFilter = "locked")}
                 >
-                  已锁定
+                  {t("memory.filter.locked")}
                 </button>
                 <button
                   type="button"
@@ -710,7 +716,7 @@
                   class:active={statusFilter === "archived"}
                   onclick={() => (statusFilter = "archived")}
                 >
-                  归档与删除
+                  {t("memory.filter.archivedDeleted")}
                 </button>
               </div>
             </div>
@@ -718,22 +724,22 @@
             <div class="lib-controls-right">
               <select
                 class="compact-select"
-                aria-label="排序方式"
+                aria-label={t("memory.sortLabel")}
                 bind:value={sortBy}
               >
-                <option value="updated">最近更新</option>
-                <option value="recalls">最常召回</option>
-                <option value="confidence">置信度</option>
+                <option value="updated">{t("memory.sort.updated")}</option>
+                <option value="recalls">{t("memory.sort.recalls")}</option>
+                <option value="confidence">{t("memory.sort.confidence")}</option>
               </select>
 
-              <div class="segmented view-toggle" role="tablist" aria-label="记忆视图">
+              <div class="segmented view-toggle" role="tablist" aria-label={t("memory.viewLabel")}>
                 <button
                   type="button"
                   role="tab"
                   class:active={libraryView === "list"}
                   aria-selected={libraryView === "list"}
-                  aria-label="列表"
-                  title="列表视图"
+                  aria-label={t("memory.view.list")}
+                  title={t("memory.view.listTitle")}
                   onclick={() => (libraryView = "list")}
                 >
                   <List size={14} />
@@ -743,8 +749,8 @@
                   role="tab"
                   class:active={libraryView === "graph"}
                   aria-selected={libraryView === "graph"}
-                  aria-label="图谱"
-                  title="图谱视图"
+                  aria-label={t("memory.view.graph")}
+                  title={t("memory.view.graphTitle")}
                   onclick={() => (libraryView = "graph")}
                 >
                   <Network size={14} />
@@ -768,7 +774,7 @@
                       <div class="mem-card-head">
                         <div class="mem-card-titles">
                           <strong class="mem-card-title">
-                            {record.title || "无标题"}
+                            {record.title || t("common.untitled")}
                           </strong>
                           {#if record.status !== "active"}
                             <span class={`pill sm-pill ${statusTone(record.status)}`}>
@@ -778,8 +784,8 @@
                           {#if record.locked}
                             <span
                               class="mem-lock-icon"
-                              title="已锁定"
-                              aria-label="已锁定"
+                              title={t("memory.locked")}
+                              aria-label={t("memory.locked")}
                             >
                               <Lock size={11} />
                             </span>
@@ -800,11 +806,11 @@
                         <span class="mem-card-scope" title={record.scope}>
                           {shortPath(record.scope)}
                         </span>
-                        <span class="meta-stat tabular" title={`召回 ${recalls} 次`}>
+                        <span class="meta-stat tabular" title={t("memory.recallCountTitle", { count: recalls })}>
                           <Sparkles size={11} />
                           {recalls}
                         </span>
-                        <span class="meta-stat tabular" title="置信度">
+                        <span class="meta-stat tabular" title={t("memory.confidence")}>
                           <Gauge size={11} />
                           {Math.round(record.confidence * 100)}%
                         </span>
@@ -820,15 +826,15 @@
                       class="sm"
                       onclick={() => (pageLimit += pageRows)}
                     >
-                      加载更多（已显示 {pagedRecords.length} / {filteredRecords.length} 条）
+                      {t("memory.loadMore", { shown: pagedRecords.length, total: filteredRecords.length })}
                     </button>
                   </div>
                 {/if}
               {:else}
                 <div class="list-empty">
                   {search.trim() || statusFilter !== "all" || scopeFilter !== "all"
-                    ? "当前筛选条件下没有记忆。"
-                    : "记忆库暂无记录。"}
+                    ? t("memory.emptyFiltered")
+                    : t("memory.empty")}
                 </div>
               {/if}
             </div>
@@ -837,7 +843,7 @@
               {#if filteredRecords.length > pageLimit}
                 <div class="graph-cap-banner">
                   <span>
-                    显示 {graphRecords.length} / {filteredRecords.length} 条记忆。 <button class="sm" type="button" onclick={() => (pageLimit += pageRows)}>显示更多节点</button>
+                    {t("memory.graphShowing", { shown: graphRecords.length, total: filteredRecords.length })} <button class="sm" type="button" onclick={() => (pageLimit += pageRows)}>{t("memory.graphShowMore")}</button>
                   </span>
                 </div>
               {/if}
@@ -853,14 +859,14 @@
         </section>
 
         {#if draft}
-          <section class="lib-editor-pane" aria-label="记忆详情">
+          <section class="lib-editor-pane" aria-label={t("memory.detailLabel")}>
             <div class="inspector-bar">
               <div class="row-gap">
-                <strong>记忆详情</strong>
+                <strong>{t("memory.detailLabel")}</strong>
                 {#if current}
                   <span class="pill sm-pill tabular">v{current.version}</span>
                 {:else}
-                  <span class="pill sm-pill accent">新建草稿</span>
+                  <span class="pill sm-pill accent">{t("memory.newDraft")}</span>
                 {/if}
               </div>
               <div class="inspector-actions">
@@ -868,11 +874,11 @@
                   type="button"
                   class="icon-btn lock-toggle-btn"
                   class:is-locked={draft.locked}
-                  aria-label="锁定记忆"
+                  aria-label={t("memory.lockLabel")}
                   aria-pressed={draft.locked}
                   title={draft.locked
-                    ? "已锁定：禁止自动维护修改"
-                    : "点击锁定以禁止自动维护修改"}
+                    ? t("memory.lockedHint")
+                    : t("memory.unlockedHint")}
                   onclick={() => {
                     if (draft) draft.locked = !draft.locked;
                   }}
@@ -886,8 +892,8 @@
                 <button
                   type="button"
                   class="icon-btn"
-                  aria-label="关闭记忆详情"
-                  title="关闭记忆详情"
+                  aria-label={t("memory.closeDetail")}
+                  title={t("memory.closeDetail")}
                   onclick={() => {
                     draft = null;
                     selectedId = "";
@@ -900,23 +906,23 @@
             <div class="editor-scroll">
               {#if current && current.version !== draft.version}
                 <div class="version-banner">
-                  <span>此条记忆已有新版本（v{current.version}）。</span>
+                  <span>{t("memory.newerVersion", { version: current.version })}</span>
                   <button type="button" class="sm" onclick={() => pick(current!)}>
-                    载入最新版本
+                    {t("memory.loadLatest")}
                   </button>
                 </div>
               {/if}
 
               {#if current && draft.status === "conflict"}
                 <div class="conflict-banner">
-                  <span>此条记忆存在冲突，确认内容后可标记为有效。</span>
+                  <span>{t("memory.conflictHint")}</span>
                   <button
                     type="button"
                     class="sm"
                     disabled={busy}
                     onclick={() => setRecordStatus(current!, "active")}
                   >
-                    标记有效
+                    {t("memory.markActive")}
                   </button>
                 </div>
               {/if}
@@ -924,38 +930,38 @@
               <div class="editor-head">
                 <input
                   class="editor-title-input"
-                  aria-label="记忆标题"
+                  aria-label={t("memory.titleInputLabel")}
                   bind:value={draft.title}
-                  placeholder="输入清晰、简洁的记忆标题…"
+                  placeholder={t("memory.titlePlaceholder")}
                 />
                 {#if current?.updated_at}
                   <span class="muted tabular">
-                    更新于 {formatDateTime(current.updated_at)}
+                    {t("memory.updatedAt", { time: formatDateTime(current.updated_at) })}
                   </span>
                 {/if}
               </div>
 
               <div class="field">
-                <label class="field-label" for="mem-content">正文内容</label>
+                <label class="field-label" for="mem-content">{t("memory.contentLabel")}</label>
                 <textarea
                   id="mem-content"
                   rows="8"
                   bind:value={draft.content}
-                  placeholder="记录一条可独立使用的事实或经验，保留适用条件…"
+                  placeholder={t("memory.contentPlaceholder")}
                 ></textarea>
               </div>
 
               <div class="field-grid">
                 <div class="field">
-                  <label class="field-label" for="mem-scope">适用范围</label>
+                  <label class="field-label" for="mem-scope">{t("memory.scopeLabel")}</label>
                   <input
                     id="mem-scope"
                     bind:value={draft.scope}
-                    placeholder="规范化工作区路径或 global"
+                    placeholder={t("memory.scopePlaceholder")}
                   />
                 </div>
                 <div class="field">
-                  <label class="field-label" for="mem-status">状态</label>
+                  <label class="field-label" for="mem-status">{t("memory.statusLabel")}</label>
                   <select id="mem-status" bind:value={draft.status}>
                     {#each Object.entries(statuses) as [v, label]}
                       <option value={v}>{label}</option>
@@ -966,7 +972,7 @@
 
               <div class="field">
                 <label class="field-label" for="mem-confidence">
-                  置信度
+                  {t("memory.confidence")}
                   <span class="tabular confidence-val">
                     {Math.round(draft.confidence * 100)}%
                   </span>
@@ -981,7 +987,7 @@
                     bind:value={draft.confidence}
                   />
                   <input
-                    aria-label="置信度数值"
+                    aria-label={t("memory.confidenceValueLabel")}
                     class="confidence-num"
                     type="number"
                     min="0"
@@ -995,7 +1001,7 @@
               <div class="toggle-strip">
                 <label class="switch-row">
                   <input type="checkbox" bind:checked={draft.inference} />
-                  <span>推断内容</span>
+                  <span>{t("memory.inferred")}</span>
                 </label>
               </div>
 
@@ -1005,8 +1011,8 @@
                     <span class="row-gap">
                       <History size={14} />
                       <span>
-                        来源证据与版本历史
-                        {#if history}（{history.evidence.length} / {history.revisions.length}）{/if}
+                        {t("memory.evidenceAndHistory")}
+                        {#if history} ({history.evidence.length} / {history.revisions.length}){/if}
                       </span>
                     </span>
                     <ChevronDown size={14} />
@@ -1014,7 +1020,7 @@
                   <div class="disclosure-body">
                     {#if (history?.evidence.length ?? 0) > 0}
                       <div class="sub-list">
-                        <span class="sub-heading">来源证据</span>
+                        <span class="sub-heading">{t("memory.sourceEvidence")}</span>
                         {#each history?.evidence ?? [] as e}
                           <article class="sub-card">
                             <div class="row-between">
@@ -1024,7 +1030,7 @@
                               </span>
                             </div>
                             <code class="muted">
-                              {e.id}{e.truncated ? "（已截断）" : ""}
+                              {e.id}{e.truncated ? t("memory.truncated") : ""}
                             </code>
                             <pre class="code-well">{e.content}</pre>
                           </article>
@@ -1034,7 +1040,7 @@
 
                     {#if (history?.revisions.length ?? 0) > 0}
                       <div class="sub-list">
-                        <span class="sub-heading">版本历史</span>
+                        <span class="sub-heading">{t("memory.revisionHistory")}</span>
                         {#each history?.revisions ?? [] as rev}
                           <article class="sub-card">
                             <div class="row-between">
@@ -1061,11 +1067,11 @@
                                       expected_version: current!.version,
                                     },
                                     true,
-                                    `已恢复至 v${rev.version}`,
+                                    t("memory.notice.restoredVersion", { version: rev.version }),
                                   )}
                               >
                                 <RotateCcw size={12} />
-                                恢复此版本
+                                {t("memory.restoreVersion")}
                               </button>
                             </div>
                             <p class="rev-content">{rev.record.content}</p>
@@ -1075,11 +1081,11 @@
                     {/if}
 
                     {#if historyError}
-                      <p role="alert">{historyError}</p>
+                      <p role="alert">{tDynamic(historyError)}</p>
                     {:else if !history}
-                      <p class="muted">正在载入历史…</p>
+                      <p class="muted">{t("memory.loadingHistory")}</p>
                     {:else if !history.evidence.length && !history.revisions.length}
-                      <p class="muted">暂无来源证据或历史版本。</p>
+                      <p class="muted">{t("memory.noEvidenceOrHistory")}</p>
                     {/if}
                   </div>
                 </details>
@@ -1089,7 +1095,7 @@
                 <summary>
                   <span class="row-gap">
                     <SlidersHorizontal size={14} />
-                    <span>高级：关联、有效期与访问路径</span>
+                    <span>{t("memory.advanced")}</span>
                   </span>
                   <ChevronDown size={14} />
                 </summary>
@@ -1097,7 +1103,7 @@
                   <div class="field-grid">
                     <div class="field">
                       <label class="field-label" for="mem-scope-reason">
-                        范围依据
+                        {t("memory.scopeReason")}
                       </label>
                       <input
                         id="mem-scope-reason"
@@ -1106,7 +1112,7 @@
                     </div>
                     <div class="field">
                       <label class="field-label" for="mem-valid-until">
-                        失效时间（RFC3339）
+                        {t("memory.validUntil")}
                       </label>
                       <input
                         id="mem-valid-until"
@@ -1121,7 +1127,7 @@
                   </div>
                   <div class="field">
                     <label class="field-label" for="mem-relations">
-                      关联 ID（每行一个）
+                      {t("memory.relationsLabel")}
                     </label>
                     <textarea
                       id="mem-relations"
@@ -1132,7 +1138,7 @@
                   </div>
                   <div class="field">
                     <label class="field-label" for="mem-paths">
-                      访问路径 JSON（uri、disclosure、priority）
+                      {t("memory.locatorsLabel")}
                     </label>
                     <textarea
                       id="mem-paths"
@@ -1163,10 +1169,10 @@
                   >
                     {#if ["archived", "deleted"].includes(current.status)}
                       <RotateCcw size={13} />
-                      <span>恢复</span>
+                      <span>{t("common.restore")}</span>
                     {:else}
                       <Archive size={13} />
-                      <span>归档</span>
+                      <span>{t("common.archive")}</span>
                     {/if}
                   </button>
                   <button
@@ -1176,7 +1182,7 @@
                     onclick={() => setRecordStatus(current!, "deleted")}
                   >
                     <Trash2 size={13} />
-                    <span>删除</span>
+                    <span>{t("common.delete")}</span>
                   </button>
                 {/if}
               </div>
@@ -1188,7 +1194,7 @@
                 onclick={save}
               >
                 <Save size={13} />
-                <span>{busy ? "正在保存…" : "保存记忆"}</span>
+                <span>{busy ? t("common.saving") : t("memory.saveMemory")}</span>
               </button>
             </footer>
           </section>
@@ -1222,11 +1228,11 @@
                         expected_version: c.after.version,
                       },
                       false,
-                      "已撤销此变化",
+                      t("memory.notice.changeUndone"),
                     )}
                 >
                   <RotateCcw size={12} />
-                  撤销此变化
+                  {t("memory.undoChange")}
                 </button>
               </div>
 
@@ -1237,18 +1243,18 @@
               <div class="diff-grid">
                 <div class="diff-pane before">
                   <div class="diff-pane-head">
-                    <span>变化前</span>
+                    <span>{t("memory.before")}</span>
                     {#if c.before?.status}
                       <span class="muted">
                         {statuses[c.before.status] ?? c.before.status}
                       </span>
                     {/if}
                   </div>
-                  <pre>{c.before?.content || "（新增条目）"}</pre>
+                  <pre>{c.before?.content || t("memory.newEntry")}</pre>
                 </div>
                 <div class="diff-pane after">
                   <div class="diff-pane-head">
-                    <span>变化后</span>
+                    <span>{t("memory.after")}</span>
                     <span class="muted">
                       {statuses[c.after.status] ?? c.after.status}
                     </span>
@@ -1259,7 +1265,7 @@
 
               <details class="disclosure">
                 <summary>
-                  <span>来源与原始数据</span>
+                  <span>{t("memory.sourcesAndRaw")}</span>
                   <ChevronDown size={14} />
                 </summary>
                 <div class="disclosure-body">
@@ -1268,7 +1274,7 @@
               </details>
             </article>
           {:else}
-            <div class="tab-empty">暂无自动或用户变化记录。</div>
+            <div class="tab-empty">{t("memory.noChanges")}</div>
           {/each}
         </div>
       </div>
@@ -1281,14 +1287,17 @@
                 <div class="row-gap">
                   <strong>{u.packet.role}</strong>
                   <span class="pill sm-pill mono">
-                    任务 {u.task_id.slice(0, 8)}
+                    {t("memory.taskRef", { id: u.task_id.slice(0, 8) })}
                   </span>
                   <span class="muted tabular">
                     {formatDateTime(u.created_at)}
                   </span>
                 </div>
                 <span class="muted tabular">
-                  {shortPath(u.packet.scope)} · 约 {u.packet.estimated_chars} 字符
+                  {t("memory.recallSummary", {
+                    scope: shortPath(u.packet.scope),
+                    chars: u.packet.estimated_chars,
+                  })}
                 </span>
               </header>
 
@@ -1306,7 +1315,7 @@
                             {statuses[item.status] ?? item.status}
                           </span>
                         {/if}
-                        <span class="muted tabular" title="置信度">
+                        <span class="muted tabular" title={t("memory.confidence")}>
                           {Math.round(item.confidence * 100)}%
                         </span>
                       </div>
@@ -1320,8 +1329,8 @@
                         <button
                           type="button"
                           class="icon-btn recall-fb-btn"
-                          aria-label="正确"
-                          title="正确"
+                          aria-label={t("memory.feedback.accurate")}
+                          title={t("memory.feedback.accurate")}
                           disabled={busy || !connected}
                           onclick={() =>
                             void submitFeedback(u.id, item.memory_id, "correct")}
@@ -1332,8 +1341,8 @@
                           type="button"
                           class="icon-btn recall-fb-btn"
                           class:is-active={activeFeedback?.kind === "inapplicable"}
-                          aria-label="不适用"
-                          title="不适用"
+                          aria-label={t("memory.feedback.irrelevant")}
+                          title={t("memory.feedback.irrelevant")}
                           aria-pressed={activeFeedback?.kind === "inapplicable"}
                           disabled={busy || !connected}
                           onclick={() =>
@@ -1350,8 +1359,8 @@
                           type="button"
                           class="icon-btn recall-fb-btn is-danger"
                           class:is-active={activeFeedback?.kind === "error"}
-                          aria-label="内容错误"
-                          title="内容错误"
+                          aria-label={t("memory.feedback.wrong")}
+                          title={t("memory.feedback.wrong")}
                           aria-pressed={activeFeedback?.kind === "error"}
                           disabled={busy || !connected}
                           onclick={() =>
@@ -1376,10 +1385,10 @@
                       >
                         <input
                           use:focusInput
-                          aria-label="反馈说明"
+                          aria-label={t("memory.feedbackNoteLabel")}
                           placeholder={pendingFeedback.kind === "error"
-                            ? "可选：说明哪里有误或过时…"
-                            : "可选：说明为何不适用于当前任务…"}
+                            ? t("memory.feedbackWrongPlaceholder")
+                            : t("memory.feedbackIrrelevantPlaceholder")}
                           bind:value={pendingFeedback.note}
                           onkeydown={(event) => {
                             if (event.key === "Escape") {
@@ -1395,7 +1404,7 @@
                             : "sm primary"}
                           disabled={busy || !connected}
                         >
-                          提交
+                          {t("common.submit")}
                         </button>
                         <button
                           type="button"
@@ -1403,27 +1412,27 @@
                           disabled={busy}
                           onclick={() => (pendingFeedback = null)}
                         >
-                          取消
+                          {t("common.cancel")}
                         </button>
                       </form>
                     {/if}
                   </section>
                 {:else}
-                  <p class="muted">此调用未使用长期记忆。</p>
+                  <p class="muted">{t("memory.noMemoryUsed")}</p>
                 {/each}
               </div>
 
               {#if Object.keys(u.excluded).length > 0}
                 <details class="disclosure">
                   <summary>
-                    <span>排除原因</span>
+                    <span>{t("memory.excludedReasons")}</span>
                     <ChevronDown size={14} />
                   </summary>
                   <div class="disclosure-body">
                     {#each Object.entries(u.excluded) as [reason, count]}
                       <div class="excluded-row">
                         <span>{reason}</span>
-                        <span class="secondary">{count} 条</span>
+                        <span class="secondary">{t("memory.countItems", { count })}</span>
                       </div>
                     {/each}
                   </div>
@@ -1431,7 +1440,7 @@
               {/if}
             </article>
           {:else}
-            <div class="tab-empty">暂无召回记录。</div>
+            <div class="tab-empty">{t("memory.noRecalls")}</div>
           {/each}
         </div>
       </div>
@@ -1452,18 +1461,21 @@
                     {jobStatusLabel(job.status)}
                   </span>
                   <strong class="mono">
-                    {job.task_id ? `任务 ${job.task_id.slice(0, 8)}` : "记忆巩固"}
+                    {job.task_id
+                      ? t("memory.taskRef", { id: job.task_id.slice(0, 8) })
+                      : t("memory.consolidation")}
                   </strong>
-                  <span class="muted tabular">尝试 {job.attempts} 次</span>
+                  <span class="muted tabular">{t("memory.attempts", { count: job.attempts })}</span>
                   {#if job.input_tokens !== null}
                     <span class="muted tabular">
-                      输入 {formatTokens(job.input_tokens)} · 输出 {formatTokens(
-                        job.output_tokens ?? 0,
-                      )}
+                      {t("memory.jobTokens", {
+                        input: formatTokens(job.input_tokens),
+                        output: formatTokens(job.output_tokens ?? 0),
+                      })}
                     </span>
                     {#if job.cached_input_tokens !== null}
                       <span class="muted tabular">
-                        缓存命中 {formatTokens(job.cached_input_tokens)}
+                        {t("memory.jobCacheHit", { count: formatTokens(job.cached_input_tokens) })}
                       </span>
                     {/if}
                   {:else if job.tokens_used && !job.unconfirmed_tokens}
@@ -1473,7 +1485,7 @@
                   {/if}
                   {#if job.unconfirmed_tokens}
                     <span class="muted tabular">
-                      未确认预留 {formatTokens(job.unconfirmed_tokens)}
+                      {t("memory.jobUnconfirmed", { count: formatTokens(job.unconfirmed_tokens) })}
                     </span>
                   {/if}
                 </div>
@@ -1486,20 +1498,20 @@
                       run(
                         { type: "retry_memory_job", job_id: job.id },
                         false,
-                        "已重新加入队列",
+                        t("memory.notice.requeued"),
                       )}
                   >
                     <RotateCcw size={12} />
-                    重试
+                    {t("common.retry")}
                   </button>
                 {/if}
               </div>
               {#if job.message}
-                <p class="job-message">{job.message}</p>
+                <p class="job-message">{tDynamic(job.message)}</p>
               {/if}
             </article>
           {:else}
-            <div class="tab-empty">暂无后台记忆维护任务。</div>
+            <div class="tab-empty">{t("memory.noJobs")}</div>
           {/each}
         </div>
       </div>

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { BrainCircuit } from "@lucide/svelte";
+  import { t } from "../lib/i18n";
 
   let {
     enabled,
@@ -35,7 +36,7 @@
     class:on={enabled}
     class:off={!enabled}
     class:compact
-    aria-label="停用本次任务的长期记忆"
+    aria-label={t("taskMemory.disableLabel")}
     aria-pressed={!enabled}
     aria-describedby={tooltipId}
     disabled={disabled || updating}
@@ -49,7 +50,7 @@
     </span>
   </button>
   <span class="tooltip" id={tooltipId} role="tooltip">
-    {enabled ? "本任务使用长期记忆（点击停用）" : "本任务已停用长期记忆（点击启用）"}
+    {enabled ? t("taskMemory.enabledTitle") : t("taskMemory.disabledTitle")}
   </span>
 </span>
 

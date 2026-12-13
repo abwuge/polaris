@@ -1,4 +1,5 @@
 import type { TaskRow, TaskStatus } from "./protocol/generated";
+import { t } from "./i18n";
 
 export const RECENT_MIN_ROWS = 8;
 export const GROUP_DEFAULT_ROWS = 5;
@@ -50,7 +51,7 @@ function statusFocusRank(status: TaskStatus): number {
 }
 
 export function taskDisplayTitle(task: TaskRow): string {
-  return task.title || task.goal_text || "图片对话";
+  return task.title || task.goal_text || t("app.imageConversation");
 }
 
 export function isTempWorkspace(path: string): boolean {
@@ -59,7 +60,7 @@ export function isTempWorkspace(path: string): boolean {
 
 export function workspaceShortName(path: string): string {
   const trimmed = path.trim().replace(/[\\/]+$/, "");
-  if (!trimmed) return "默认目录";
+  if (!trimmed) return t("sidebar.defaultDir");
   const parts = trimmed.split(/[\\/]/).filter(Boolean);
   const leaf = parts.at(-1) ?? trimmed;
   if (isTempWorkspace(trimmed)) {
@@ -77,13 +78,13 @@ export function formatRelativeTime(
   const ms = Date.parse(iso);
   if (Number.isNaN(ms)) return "";
   const diffMin = Math.max(0, Math.floor((nowMs - ms) / 60_000));
-  if (diffMin < 2) return "刚刚";
+  if (diffMin < 2) return t("date.justNow");
   if (diffMin < 60) return `${diffMin}m`;
   const diffHours = Math.floor(diffMin / 60);
   if (diffHours < 24) return `${diffHours}h`;
   const diffDays = Math.floor(diffHours / 24);
-  if (diffDays === 1) return "昨天";
-  if (diffDays < 30) return `${diffDays}天前`;
+  if (diffDays === 1) return t("date.yesterday");
+  if (diffDays < 30) return t("date.daysAgo", { days: diffDays });
   const date = new Date(ms);
   const now = new Date(nowMs);
   if (date.getFullYear() === now.getFullYear()) {

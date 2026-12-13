@@ -44,10 +44,10 @@ test('model effort stays inline, does not select on drag, and persists per model
     },
   });
 
-  const trigger = page.getByRole('button', { name: /切换主模型/ });
-  const slider = page.getByRole('slider', { name: /^思考强度/ });
-  const goalInput = page.getByRole('textbox', { name: '任务目标' });
-  const newTask = page.getByRole('button', { name: /^新建任务/ });
+  const trigger = page.getByRole('button', { name: /Switch primary model/ });
+  const slider = page.getByRole('slider', { name: /^Reasoning effort/ });
+  const goalInput = page.getByRole('textbox', { name: 'Task goal' });
+  const newTask = page.getByRole('button', { name: /^New Task/ });
   const modelOption = (model: ModelOption) => page.getByRole('button', { name: model.name, exact: true });
   const expectPrimary = (model: ModelOption) =>
     expect(trigger).toHaveAccessibleName(new RegExp(`${model.id}|${model.name}`));
@@ -113,7 +113,7 @@ test('model effort stays inline, does not select on drag, and persists per model
   async function submit(goal: string, reasoning: NonNullable<(typeof submitted)[number]['reasoning']>) {
     const index = submitted.length;
     await goalInput.fill(goal);
-    await page.getByRole('button', { name: '开始任务' }).click();
+    await page.getByRole('button', { name: 'Start Task' }).click();
     await expect.poll(() => submitted[index]?.goal).toBe(goal);
     expect(submitted[index].reasoning).toEqual(reasoning);
     await expect(page.getByRole('heading', { name: runningTask })).toBeVisible();
@@ -125,11 +125,11 @@ test('model effort stays inline, does not select on drag, and persists per model
   await expect(modelOption(second)).toBeHidden();
   await goalInput.hover();
   await hoverInline(trigger);
-  await expect(page.getByRole('combobox', { name: '思考强度', exact: true }),
+  await expect(page.getByRole('combobox', { name: 'Reasoning effort', exact: true }),
     'POLARIS_LEGACY_REASONING_COMBOBOX: legacy reasoning combobox must be absent').toHaveCount(0);
   await slider.press('Home');
   await expectEndpoint('min');
-  await expect(slider).toHaveAttribute('aria-valuetext', '低');
+  await expect(slider).toHaveAttribute('aria-valuetext', 'Low');
   await slider.press('End');
   await expect(slider).toHaveAttribute('aria-valuetext', 'future');
   await expectEndpoint('max');
@@ -176,7 +176,7 @@ test('model effort stays inline, does not select on drag, and persists per model
   await expect(modelOption(first)).toBeHidden();
   await expectPrimary(second);
   expect(selections).toEqual([second.id]);
-  await submit('使用拖动设置的第二个模型思考强度', { provider_id: providerId, model: second.id, effort: 'max' });
+  await submit('Use dragged effort for second model', { provider_id: providerId, model: second.id, effort: 'max' });
   await newTask.click();
 
   await page.reload();
@@ -190,7 +190,7 @@ test('model effort stays inline, does not select on drag, and persists per model
   await expectPrimary(second);
   expect(selections).toEqual([second.id]);
   await goalInput.click();
-  await submit('拖回最左侧使用模型的第一个档位', { provider_id: providerId, model: second.id, effort: 'medium' });
+  await submit('Drag back left to first model level', { provider_id: providerId, model: second.id, effort: 'medium' });
   await newTask.click();
 
   await openList();
@@ -198,7 +198,7 @@ test('model effort stays inline, does not select on drag, and persists per model
   await modelOption(first).click();
   await expectPrimary(first);
   expect(selections).toEqual([second.id, first.id]);
-  await submit('刷新后保留第一个模型独立设置的思考强度', { provider_id: providerId, model: first.id, effort: 'future' });
+  await submit('Preserve first model independent effort after reload', { provider_id: providerId, model: first.id, effort: 'future' });
 });
 
 for (const [name, levels, preferred, expected] of [
@@ -228,15 +228,15 @@ for (const [name, levels, preferred, expected] of [
       }
     },
   });
-  await page.getByRole('button', { name: /切换主模型/ }).click();
+  await page.getByRole('button', { name: /Switch primary model/ }).click();
   await expect(page.getByRole('button', { name: model.name, exact: true })).toBeVisible();
-  await expect(page.getByRole('textbox', { name: '思考强度' })).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: 'Reasoning effort' })).toHaveCount(0);
   if (!levels || levels.length < 2) {
-    await expect(page.locator('input[type="range"][aria-label^="思考强度"]')).toHaveCount(0);
+    await expect(page.locator('input[type="range"][aria-label^="Reasoning effort"]')).toHaveCount(0);
   }
   await page.keyboard.press('Escape');
-  await page.getByRole('textbox', { name: '任务目标' }).fill('使用默认强度');
-  await page.getByRole('button', { name: '开始任务' }).click();
+  await page.getByRole('textbox', { name: 'Task goal' }).fill('Use default effort');
+  await page.getByRole('button', { name: 'Start Task' }).click();
   await expect(page.getByRole('heading', { name: runningTask })).toBeVisible();
   expect(submitted[0].reasoning).toEqual({ provider_id: providerId, model: model.id, effort: expected });
 });
@@ -271,21 +271,21 @@ test('a slow catalog preserves the saved effort and the editor saves and clears 
       }
     },
   });
-  await page.getByRole('textbox', { name: '任务目标' }).fill('使用已保存的档位');
-  await expect(page.getByRole('button', { name: /正在读取思考档位/ })).toBeDisabled();
-  await expect(page.getByRole('button', { name: /切换主模型/ })).toHaveAttribute('data-effort', 'future');
+  await page.getByRole('textbox', { name: 'Task goal' }).fill('Use saved effort');
+  await expect(page.getByRole('button', { name: /Loading reasoning effort/ })).toBeDisabled();
+  await expect(page.getByRole('button', { name: /Switch primary model/ })).toHaveAttribute('data-effort', 'future');
   respond();
-  await expect(page.getByRole('button', { name: '开始任务' })).toBeEnabled();
-  await expect(page.getByRole('button', { name: /切换主模型/ })).toHaveAttribute('data-effort', 'future');
-  await page.locator('.sidebar').getByRole('button', { name: '设置', exact: true }).click();
-  await page.getByRole('button', { name: '模型与账号', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Start Task' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: /Switch primary model/ })).toHaveAttribute('data-effort', 'future');
+  await page.locator('.sidebar').getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('button', { name: 'Models & Accounts', exact: true }).click();
   await page.locator('.provider-main').click();
-  await page.getByText('显示名称、接口协议与模型目录').click();
-  const field = page.getByLabel('模型目录 URL', { exact: false });
+  await page.getByText('Display Name, Protocol & Model Catalog').click();
+  const field = page.getByLabel('Model Catalog URL', { exact: false });
   await expect(field).toHaveValue(url);
   for (const value of [url + '&next=2', '']) {
     await field.fill(value);
-    await page.getByRole('button', { name: '保存 API 配置' }).click();
+    await page.getByRole('button', { name: 'Save API Config' }).click();
     await expect.poll(() => saved.length).toBe(value ? 1 : 2);
     expect(saved.at(-1)).toBe(value || undefined);
   }

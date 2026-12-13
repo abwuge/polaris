@@ -1,4 +1,5 @@
 import type { AgentId, AgentNode, ChatMessage, ChatSender } from "./protocol/generated";
+import { i18n, t } from "./i18n";
 
 export function participants(message: ChatMessage): AgentId[] {
   return [
@@ -26,7 +27,7 @@ export function rootAssistant(nodes: AgentNode[]): AgentNode | undefined {
 
 export function memberLabel(nodes: AgentNode[], id: AgentId): string {
   const node = nodes.find((entry) => entry.id === id);
-  if (!node) return "成员";
+  if (!node) return t("common.member");
   const sameTitle = nodes.filter((entry) => entry.title === node.title);
   if (sameTitle.length <= 1) return node.title;
   const index = sameTitle.findIndex((entry) => entry.id === id);
@@ -40,9 +41,9 @@ export function senderKey(sender: ChatSender): string {
 }
 
 export function senderLabel(sender: ChatSender, nodes: AgentNode[]): string {
-  if (sender.type === "user") return "你";
+  if (sender.type === "user") return t("common.you");
   if (sender.type === "role") return memberLabel(nodes, sender.role);
-  return `来自对话 ${sender.role.task_id.slice(0, 8)}`;
+  return t("chat.fromConversation", { id: sender.role.task_id.slice(0, 8) });
 }
 
 export function isInteraction(message: ChatMessage, deliveredMessageId?: string): boolean {
@@ -149,7 +150,7 @@ export function toolSummaryLine(content: string): string {
     .split("\n")
     .map((line) => line.trim())
     .find(Boolean);
-  return first || "工具输出";
+  return first || t("chat.toolOutput");
 }
 
 function dayKey(iso: string): string {
@@ -167,12 +168,15 @@ function dayLabel(iso: string): string {
   yesterdayDate.setDate(now.getDate() - 1);
   const yesterday = dayKey(yesterdayDate.toISOString());
   const key = dayKey(iso);
-  if (key === today) return "今天";
-  if (key === yesterday) return "昨天";
+  if (key === today) return t("date.today");
+  if (key === yesterday) return t("date.yesterday");
   const sameYear = date.getFullYear() === now.getFullYear();
-  return sameYear
-    ? `${date.getMonth() + 1}月${date.getDate()}日`
-    : `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+  return date.toLocaleDateString(
+    i18n.locale,
+    sameYear
+      ? { month: "short", day: "numeric" }
+      : { year: "numeric", month: "short", day: "numeric" },
+  );
 }
 
 export type TimelineItem =

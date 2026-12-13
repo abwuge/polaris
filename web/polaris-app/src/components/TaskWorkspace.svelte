@@ -11,7 +11,7 @@
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
   import type { AgentId } from "../lib/protocol/generated";
-  import { connectionDetailLabel, taskStatusLabel } from "../lib/i18n";
+  import { connectionDetailLabel, t, tDynamic, taskStatusLabel } from "../lib/i18n";
   import { formatDuration, formatTokens } from "../lib/format";
   import {
     assistantMainMessages,
@@ -37,7 +37,7 @@
   let usageHovered = $state(false);
   const displayedUsage = $derived(showTreeUsage ? session.progress.subtree_usage : session.progress.recorded_usage);
   // An agent may finish many tools before its first turn reports usage.
-  const missingUsage = $derived(session.status === "running" ? "待统计" : "未记录");
+  const missingUsage = $derived(session.status === "running" ? t("ws.usagePending") : t("ws.usageUnrecorded"));
   const isAbnormalTaskStatus = $derived(
     session.status === "failed" ||
       session.status === "halted" ||
@@ -133,7 +133,7 @@
     stopRequestedFor = agentId;
     const requested = await session.perform(
       () => session.request({ type: "stop_agent", task_id: taskId, agent_id: agentId }),
-      "已请求停止子角色",
+      t("ws.notice.stopMemberRequested"),
     );
     if (!requested && stopRequestedFor === agentId) stopRequestedFor = null;
   }
@@ -200,14 +200,14 @@
   });
 
   const activeTitle = $derived.by(() => {
-    if (activeChannel === "assistant") return assistant ? roleName(assistant.id) : "助理";
-    if (activeChannel === "all") return "全体成员群聊";
+    if (activeChannel === "assistant") return assistant ? roleName(assistant.id) : t("role.assistant");
+    if (activeChannel === "all") return t("ws.allMembersChat");
     return selectedDmAgent ? roleName(selectedDmAgent) : channelLabel(activeChannel);
   });
 
   const activeSubtitle = $derived.by(() => {
     if (activeChannel === "all") {
-      return `全体群聊 · ${session.agents.length} 名成员`;
+      return t("ws.allMembersCount", { count: session.agents.length });
     }
     if (activeAgentNode) {
       let latestModel = "";
@@ -222,7 +222,7 @@
       }
       const parts: string[] = [];
       if (latestModel) parts.push(latestModel);
-      if (latestSummary && !session.generations.has(activeAgentNode.id)) parts.push(latestSummary);
+      if (latestSummary && !session.generations.has(activeAgentNode.id)) parts.push(tDynamic(latestSummary));
       return parts.join(" · ");
     }
     return "";
@@ -243,12 +243,12 @@
   function channelLabel(key: string): string {
     const roles = key.split(",") as AgentId[];
     if (roles.length === session.agents.length && roles.length > 0) {
-      return "全体交流";
+      return t("ws.allCommunication");
     }
     if (roles.length === 2) {
       return `${roles.map(roleName).join(" ↔ ")}`;
     }
-    return `工作群 · ${roles.map(roleName).join("、")}`;
+    return t("ws.workGroup", { roles: roles.map(roleName).join(t("common.listSeparator")) });
   }
 
   function closePanelOnCompact(): void {
@@ -324,12 +324,12 @@
         {/if}
         {#if parentTask}
           <button type="button" class="sm ghost" title={parentTask.title || parentTask.goal_text}
-            onclick={() => onOpen(parentTask.id)}>↖ 父任务</button>
+            onclick={() => onOpen(parentTask.id)}>{t("ws.parentTask")}</button>
         {/if}
         <h2 class="ws-goal" title={session.taskTitle || session.goal}>
           {session.taskTitle ||
             session.goal ||
-            (session.initialImages.length ? "图片对话" : "正在载入任务…")}
+            (session.initialImages.length ? t("app.imageConversation") : t("ws.loadingTask"))}
         </h2>
       </div>
       {#if activeSubtitle}
@@ -339,7 +339,7 @@
 
     <div class="ws-header-actions">
       {#if hasTeam || activeChannel !== "assistant"}
-        <div class="segmented channel-switcher" role="tablist" aria-label="会话切换">
+        <div class="segmented channel-switcher" role="tablist" aria-label={t("ws.channelSwitcher")}>
           <button
             type="button"
             role="tab"
@@ -347,7 +347,7 @@
             aria-selected={activeChannel === "assistant"}
             onclick={() => selectChannel("assistant")}
           >
-            助理
+            {t("ws.channel.assistant")}
           </button>
           <button
             type="button"
@@ -357,7 +357,7 @@
             onclick={() => selectChannel("all")}
           >
             <Hash size={12} />
-            群聊
+            {t("ws.channel.group")}
             {#if session.agents.length > 1}
               <span class="tab-count tabular">{session.agents.length}</span>
             {/if}
@@ -380,8 +380,8 @@
         type="button"
         class="icon-btn ws-tool-btn"
         class:toolbar-active={panel === "team"}
-        aria-label="成员"
-        title="团队成员"
+        aria-label={t("ws.members")}
+        title={t("ws.teamMembers")}
         aria-pressed={panel === "team"}
         onclick={() => (panel = panel === "team" ? null : "team")}
       >
@@ -395,8 +395,8 @@
         type="button"
         class="icon-btn ws-tool-btn"
         class:toolbar-active={panel === "activity"}
-        aria-label="运行详情"
-        title="运行详情"
+        aria-label={t("ws.runDetails")}
+        title={t("ws.runDetails")}
         aria-pressed={panel === "activity"}
         onclick={() => (panel = panel === "activity" ? null : "activity")}
       >
@@ -420,17 +420,17 @@
             session.send({ type: "stop_task", task_id: session.selected! })}
         >
           <Square size={12} />
-          <span>停止任务</span>
+          <span>{t("ws.stopTask")}</span>
         </button>
       {:else if (session.status === "aborted" || session.status === "halted") && session.ready}
         <button type="button" class="sm primary" disabled={retrying} onclick={recoverTask}>
-          {retrying ? "正在继续…" : "继续任务"}
+          {retrying ? t("ws.resuming") : t("ws.resumeTask")}
         </button>
       {/if}
     </div>
 
     {#if (session.status === "aborted" || session.status === "halted") && retryError}
-      <p class="ws-retry-error" role="alert">无法继续任务：{retryError}</p>
+      <p class="ws-retry-error" role="alert">{t("ws.resumeError", { error: retryError })}</p>
     {/if}
   </header>
 
@@ -465,9 +465,9 @@
     </section>
 
     {#if panel}
-      <aside class="ws-inspector" aria-label={panel === "team" ? "团队成员" : "运行详情"}>
+      <aside class="ws-inspector" aria-label={panel === "team" ? t("ws.teamMembers") : t("ws.runDetails")}>
         <div class="inspector-head">
-          <div class="segmented" role="tablist" aria-label="侧栏视图">
+          <div class="segmented" role="tablist" aria-label={t("ws.sidebarView")}>
             <button
               type="button"
               role="tab"
@@ -475,7 +475,7 @@
               class:active={panel === "team"}
               onclick={() => (panel = "team")}
             >
-              团队
+              {t("ws.tab.team")}
             </button>
             <button
               type="button"
@@ -484,13 +484,13 @@
               class:active={panel === "activity"}
               onclick={() => (panel = "activity")}
             >
-              运行详情
+              {t("ws.tab.activity")}
             </button>
           </div>
           <button
             type="button"
             class="icon-btn"
-            aria-label="收起侧栏"
+            aria-label={t("ws.collapseSidebar")}
             onclick={() => (panel = null)}
           >
             <X size={15} />
@@ -514,7 +514,7 @@
             />
             {#if groupChannels.length > 0}
               <div class="subchannels">
-                <span class="subchannels-title">子协作通道</span>
+                <span class="subchannels-title">{t("ws.subchannels")}</span>
                 <div class="subchannels-list">
                   {#each groupChannels as key}
                     <button
@@ -530,14 +530,14 @@
               </div>
             {/if}
           {:else}
-            <div class="kpi-panel" role="group" aria-label="运行指标" onpointerleave={() => (usageHovered = false)}>
+            <div class="kpi-panel" role="group" aria-label={t("ws.kpi.label")} onpointerleave={() => (usageHovered = false)}>
               <div class="kpi-bar">
-                <span class="kpi-item" title="执行步骤">
+                <span class="kpi-item" title={t("ws.kpi.steps")}>
                   <Footprints size={12} />
-                  <span class="kpi-value tabular">{session.progress.steps} 步</span>
+                  <span class="kpi-value tabular">{t("ws.kpi.stepsValue", { count: session.progress.steps })}</span>
                 </span>
                 <span class="kpi-sep" aria-hidden="true"></span>
-                <span class="kpi-item" title="耗时">
+                <span class="kpi-item" title={t("ws.kpi.duration")}>
                   <Clock size={12} />
                   <span class="kpi-value tabular">{formatDuration(session.progress.wall_clock_secs)}</span>
                 </span>
@@ -547,7 +547,7 @@
                   class="kpi-item kpi-token"
                   class:active={showUsageDetail}
                   aria-expanded={showUsageDetail}
-                  title={hasUsageDetail ? "Token 用量（点击或悬停查看明细）" : "Token 用量"}
+                  title={hasUsageDetail ? t("ws.kpi.tokensDetail") : t("ws.kpi.tokens")}
                   onpointerenter={(e) => { if (e.pointerType === "mouse" && hasUsageDetail) usageHovered = true; }}
                   onclick={toggleUsageDetail}
                 >
@@ -557,29 +557,29 @@
               </div>
               {#if showUsageDetail}
                 <div class="kpi-detail">
-                  <div class="kpi-detail-row" title="本次运行用量，包含可取得的检索开销；继续执行时重新计量">
-                    <span class="muted">本次运行</span>
+                  <div class="kpi-detail-row" title={t("ws.kpi.thisRunTitle")}>
+                    <span class="muted">{t("ws.kpi.thisRun")}</span>
                     <span class="kpi-detail-val tabular">
                       {session.progress.tokens_used ? `${formatTokens(session.progress.tokens_used)} tok` : missingUsage}
                     </span>
                   </div>
                   {#if ownedTasks.length}
                     <div class="kpi-detail-row">
-                      <span class="muted">{showTreeUsage ? "子树累计" : "本任务累计"}</span>
+                      <span class="muted">{showTreeUsage ? t("ws.kpi.subtreeTotal") : t("ws.kpi.taskTotal")}</span>
                       <button type="button" class="sm ghost kpi-scope-btn" aria-pressed={showTreeUsage}
                         onclick={() => (showTreeUsage = !showTreeUsage)}>
-                        {showTreeUsage ? "仅本任务" : "包含下级任务"}
+                        {showTreeUsage ? t("ws.kpi.taskOnly") : t("ws.kpi.includeSubtasks")}
                       </button>
                     </div>
                   {/if}
                   {#if displayedUsage.metered_events}
-                    <div class="ws-metrics" aria-label="累计模型用量" title="累计已记录业务模型用量，不等于供应商账单">
-                      <span class="metric-chip tabular">↓ 输入 {formatTokens(displayedUsage.input_tokens)}</span>
-                      <span class="metric-chip tabular">↑ 输出 {formatTokens(displayedUsage.output_tokens)}</span>
-                      <span class="metric-chip tabular">缓存 {formatTokens(displayedUsage.cached_input_tokens)}</span>
+                    <div class="ws-metrics" aria-label={t("ws.kpi.cumulativeLabel")} title={t("ws.kpi.cumulativeTitle")}>
+                      <span class="metric-chip tabular">{t("ws.kpi.input", { count: formatTokens(displayedUsage.input_tokens) })}</span>
+                      <span class="metric-chip tabular">{t("ws.kpi.output", { count: formatTokens(displayedUsage.output_tokens) })}</span>
+                      <span class="metric-chip tabular">{t("ws.kpi.cached", { count: formatTokens(displayedUsage.cached_input_tokens) })}</span>
                       {#if displayedUsage.input_tokens_without_cache_breakdown > 0}
-                        <span class="metric-chip tabular" title="这些输入没有提供缓存命中量，不能视为未缓存">
-                          缓存未知 {formatTokens(displayedUsage.input_tokens_without_cache_breakdown)}
+                        <span class="metric-chip tabular" title={t("ws.kpi.cacheUnknownTitle")}>
+                          {t("ws.kpi.cacheUnknown", { count: formatTokens(displayedUsage.input_tokens_without_cache_breakdown) })}
                         </span>
                       {/if}
                     </div>
@@ -589,7 +589,7 @@
             </div>
 
             {#if session.progress.pct_used > 0}
-              <div class="budget-row" title={`预算已使用 ${Math.round(session.progress.pct_used)}%`}>
+              <div class="budget-row" title={t("ws.kpi.budgetUsed", { pct: Math.round(session.progress.pct_used) })}>
                 <span class="budget-bar">
                   <span
                     class="budget-fill"

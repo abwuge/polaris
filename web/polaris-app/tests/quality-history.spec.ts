@@ -5,7 +5,7 @@ import { openFixtureApp, runningTask } from './app-fixture';
 const taskId = 'layout-task-0';
 const gate: AgentNode = {
   id: 'qa', task_id: taskId, parent_id: null, role: 'quality_gate', model_binding: null,
-  title: '独立质检', instruction: '核对实际交付', verification: null, status: 'succeeded', result: '',
+  title: 'Independent QA', instruction: 'Verify actual delivery', verification: null, status: 'succeeded', result: '',
 };
 const usage = { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 };
 
@@ -19,8 +19,8 @@ function activity(seq: number, summary: string, status: 'running' | 'completed' 
 }
 
 function review(seq: number, passed: boolean, subject = 'worker') {
-  return event(seq, { type: 'quality_review', subject, passed, reason: passed ? '已补齐校验' : '缺少空值校验，请补测',
-    criteria: ['拒绝空值'], checks: [`npm test (exit ${passed ? 0 : 1})`], evidence: ['表单回执'] });
+  return event(seq, { type: 'quality_review', subject, passed, reason: passed ? 'Validation added' : 'Missing empty check, add tests',
+    criteria: ['Reject empty input'], checks: [`npm test (exit ${passed ? 0 : 1})`], evidence: ['Form receipt'] });
 }
 
 async function openGate(page: Page, events: Event[], status: AgentNode['status'] = 'succeeded') {
@@ -30,7 +30,7 @@ async function openGate(page: Page, events: Event[], status: AgentNode['status']
     id, seq, content, timestamp: '2026-05-11T10:00:00Z', task_id: taskId, sender: { type: 'user' },
     recipients: [gate.id], kind: 'message', private: true, reply_to: null, quote: null, deliveries: [],
   });
-  const messages = Array.from({ length: 28 }, (_, i) => message(`old-${i}`, i + 1, `历史追问 ${i}`));
+  const messages = Array.from({ length: 28 }, (_, i) => message(`old-${i}`, i + 1, `Historical follow-up ${i}`));
   await openFixtureApp(page, {
     command(command, _attempt, socket, seq) {
       if (command.type === 'subscribe_task') {
@@ -38,8 +38,8 @@ async function openGate(page: Page, events: Event[], status: AgentNode['status']
         return {
           type: 'task_snapshot', title: null, task_id: taskId, recent_events: events, models: [], messages,
           agents: [
-            { ...gate, id: 'root', role: 'assistant', title: '任务助理' },
-            { ...gate, id: 'worker', parent_id: 'root', role: 'executor', title: '表单执行者' },
+            { ...gate, id: 'root', role: 'assistant', title: 'Task Assistant' },
+            { ...gate, id: 'worker', parent_id: 'root', role: 'executor', title: 'Form Executor' },
             { ...gate, status },
           ],
           use_memory: true, initial_images: [], can_resume: false, decisions: [], status: 'running', goal_text: runningTask,
@@ -55,12 +55,12 @@ async function openGate(page: Page, events: Event[], status: AgentNode['status']
     },
   });
   await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
-  const report = page.getByRole('region', { name: '质检报告' });
+  const report = page.getByRole('region', { name: 'QA Report' });
   await expect(report).toHaveCount(0);
-  await page.getByRole('button', { name: '成员', exact: true }).click();
-  await page.getByRole('button', { name: /^独立质检/ }).click();
-  await expect(report.getByRole('heading', { name: '质检报告' })).toBeInViewport();
-  await expect(page.getByText('历史追问 27', { exact: true })).not.toBeInViewport();
+  await page.getByRole('button', { name: 'Members', exact: true }).click();
+  await page.getByRole('button', { name: /^Independent QA/ }).click();
+  await expect(report.getByRole('heading', { name: 'QA Report' })).toBeInViewport();
+  await expect(page.getByText('Historical follow-up 27', { exact: true })).not.toBeInViewport();
   return { report, sent, push(record: Event) {
     const payload: ServerEvent = { type: 'task_event', task_id: taskId, event: record };
     ws.send(JSON.stringify({ seq: 200 + record.seq, correlation: null, payload }));
@@ -68,65 +68,65 @@ async function openGate(page: Page, events: Event[], status: AgentNode['status']
 }
 
 test('completed activity is only a historical summary, not a verdict', async ({ page }) => {
-  const { report } = await openGate(page, [activity(1, '旧版检查结束'), activity(2, '摘要声称通过')]);
+  const { report } = await openGate(page, [activity(1, 'Legacy check finished'), activity(2, 'Summary claims passed')]);
   const dmDot = page.locator('.dm-strip .status-dot');
   await expect(dmDot).toHaveAttribute('data-status', 'succeeded');
-  await expect(dmDot).toHaveAttribute('aria-label', '已完成');
-  await expect(page.locator('.dm-strip')).not.toContainText('执行状态：');
-  await expect(report).toContainText('尚无明确判定');
-  await expect(report.getByText('旧版检查结束')).toBeVisible();
-  await expect(report.getByText('摘要声称通过')).toBeVisible();
+  await expect(dmDot).toHaveAttribute('aria-label', 'Completed');
+  await expect(page.locator('.dm-strip')).not.toContainText('Status:');
+  await expect(report).toContainText('no explicit verdict');
+  await expect(report.getByText('Legacy check finished')).toBeVisible();
+  await expect(report.getByText('Summary claims passed')).toBeVisible();
   await expect(report.locator('strong')).toHaveCount(0);
 });
 
 test('missing records stay unknown even when a different reviewer passed', async ({ page }) => {
   const { report } = await openGate(page, [{ ...review(1, true), agent_id: 'other' }]);
-  await expect(report).toContainText('质检记录缺失');
-  await expect(report).not.toContainText('通过');
+  await expect(report).toContainText('QA records missing');
+  await expect(report).not.toContainText('Passed');
 });
 
 test('opens latest review above long chat, retains old rounds and private follow-ups across channels', async ({ page }) => {
-  const { report, sent } = await openGate(page, [activity(1, '早期过程摘要'), review(2, false), review(3, true, 'root')]);
+  const { report, sent } = await openGate(page, [activity(1, 'Early process summary'), review(2, false), review(3, true, 'root')]);
   const latest = report.locator('details').first();
-  await expect(latest.locator('summary')).toContainText(/第 2 轮.*通过.*任务助理/);
-  await expect(latest.locator('summary')).not.toContainText('（root）');
+  await expect(latest.locator('summary')).toContainText(/Round 2.*Passed.*Task Assistant/);
+  await expect(latest.locator('summary')).not.toContainText('(root)');
   await expect(latest.locator('summary .review-subject')).toHaveAttribute('title', 'root');
   await expect(latest.locator('time')).toHaveAttribute('datetime', '2026-05-11T08:00:03Z');
-  await expect(latest.getByText('已补齐校验')).toBeInViewport();
-  for (const text of ['拒绝空值', 'npm test (exit 0)', '表单回执']) await expect(latest.getByText(text)).toBeVisible();
-  const issue = report.getByText('缺少空值校验，请补测');
+  await expect(latest.getByText('Validation added')).toBeInViewport();
+  for (const text of ['Reject empty input', 'npm test (exit 0)', 'Form receipt']) await expect(latest.getByText(text)).toBeVisible();
+  const issue = report.getByText('Missing empty check, add tests');
   await expect(issue).toBeHidden();
-  await report.locator('summary').filter({ hasText: /驳回.*表单执行者/ }).click();
+  await report.locator('summary').filter({ hasText: /Rejected.*Form Executor/ }).click();
   await expect(issue).toBeVisible();
-  await report.locator('summary').filter({ hasText: '质检过程' }).click();
-  await expect(report.getByText('早期过程摘要')).toBeVisible();
-  const input = page.getByRole('textbox', { name: '聊天消息' });
-  await input.fill('能说明依据吗？');
+  await report.locator('summary').filter({ hasText: 'Review Activity' }).click();
+  await expect(report.getByText('Early process summary')).toBeVisible();
+  const input = page.getByRole('textbox', { name: 'Chat message' });
+  await input.fill('Can you explain why?');
   await input.press('Enter');
-  await expect(page.getByText('能说明依据吗？', { exact: true })).toBeInViewport();
+  await expect(page.getByText('Can you explain why?', { exact: true })).toBeInViewport();
   expect(sent[0]).toMatchObject({ private: true, recipients: ['qa'], broadcast: false });
-  await page.getByRole('tab', { name: /群聊/ }).click();
+  await page.getByRole('tab', { name: /Group/ }).click();
   await expect(report).toHaveCount(0);
-  await expect(page.getByText('能说明依据吗？')).toHaveCount(0);
-  await page.getByRole('button', { name: /^表单执行者/ }).click();
+  await expect(page.getByText('Can you explain why?')).toHaveCount(0);
+  await page.getByRole('button', { name: /^Form Executor/ }).click();
   await expect(report).toHaveCount(0);
-  await page.getByRole('button', { name: /^独立质检/ }).click();
-  await expect(latest.getByText('已补齐校验')).toBeInViewport();
+  await page.getByRole('button', { name: /^Independent QA/ }).click();
+  await expect(latest.getByText('Validation added')).toBeInViewport();
 });
 
 test('live rejection waits for re-review, then a new call and verdict update the report', async ({ page }) => {
-  const { report, push } = await openGate(page, [activity(1, '核对交付', 'running')], 'running');
-  await expect(report).toContainText('正在质检');
-  push(activity(2, '缺少空值校验，请补测'));
+  const { report, push } = await openGate(page, [activity(1, 'Checking delivery', 'running')], 'running');
+  await expect(report).toContainText('Reviewing');
+  push(activity(2, 'Missing empty check, add tests'));
   push(review(3, false));
-  await expect(report).toContainText('等待复审');
-  await expect(report.locator('strong')).toHaveText('驳回');
-  push(activity(4, '核对补充材料', 'running'));
-  await expect(report).toContainText('正在质检');
-  push(activity(5, '已补齐校验'));
+  await expect(report).toContainText('Waiting for re-review');
+  await expect(report.locator('strong')).toHaveText('Rejected');
+  push(activity(4, 'Checking revised materials', 'running'));
+  await expect(report).toContainText('Reviewing');
+  push(activity(5, 'Validation added'));
   push(review(6, true));
-  await expect(report.locator('strong')).toHaveText(['通过', '驳回']);
+  await expect(report.locator('strong')).toHaveText(['Passed', 'Rejected']);
   await expect(report.locator('details[open]')).toHaveCount(1);
-  await expect(report.locator('details[open]')).toContainText('已补齐校验');
-  await expect(report).not.toContainText(/正在质检|等待复审/);
+  await expect(report.locator('details[open]')).toContainText('Validation added');
+  await expect(report).not.toContainText(/Reviewing|Waiting for re-review/);
 });

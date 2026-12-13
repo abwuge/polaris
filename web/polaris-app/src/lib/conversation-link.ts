@@ -1,3 +1,5 @@
+import { t } from "./i18n";
+
 declare global {
   interface Window {
     __POLARIS_CONVERSATION_READY__?: () => void;
@@ -61,7 +63,7 @@ export async function copyConversationUrl(url: string): Promise<void> {
   document.body.append(field);
   try {
     field.select();
-    if (!document.execCommand("copy")) throw new Error("无法复制对话链接");
+    if (!document.execCommand("copy")) throw new Error(t("app.error.copyLinkFailed"));
   } finally {
     field.remove();
     if (focused instanceof HTMLElement) focused.focus();

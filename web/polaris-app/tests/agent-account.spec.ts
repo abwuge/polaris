@@ -28,12 +28,12 @@ for (const width of [1280, 390]) test(`local sign-in shows quota on demand and d
           return { type: 'provider_models', provider_id: providerId, models: agentModels };
         case 'get_agent_usage':
           expect(command.provider_id).toBe(providerId);
-          if (++usageCalls === 2) return { type: 'err', correlation: seq, message: '读取额度失败' };
+          if (++usageCalls === 2) return { type: 'err', correlation: seq, message: 'Failed to load quota' };
           return { type: 'agent_usage', provider_id: providerId, groups: [{
             name: 'Team models', buckets: [
-              { name: '每周', remaining_fraction: 0.9742, reset_time: '2026-12-20T00:00:00Z' },
-              { name: '五小时', remaining_fraction: 0, reset_time: null },
-              { name: '每日', remaining_fraction: null, reset_time: null },
+              { name: 'Weekly', remaining_fraction: 0.9742, reset_time: '2026-12-20T00:00:00Z' },
+              { name: '5-hour', remaining_fraction: 0, reset_time: null },
+              { name: 'Daily', remaining_fraction: null, reset_time: null },
             ],
           }] };
         case 'sign_out_account':
@@ -47,41 +47,41 @@ for (const width of [1280, 390]) test(`local sign-in shows quota on demand and d
   await openModels(page);
   await page.getByRole('button', { name: '连接本机账号' }).click();
   await expect(page.getByText('正在连接本机账号')).toBeVisible();
-  await expect(page.getByRole('button', { name: '打开登录页' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Open Login Page' })).toHaveCount(0);
   expect(await page.evaluate(() => sessionStorage.getItem('external'))).toBeNull();
 
   ready = true;
   push({ type: 'providers_changed' });
   push({ type: 'account_login_finished', provider_id: providerId, error: null });
-  const card = page.getByRole('button', { name: /Team profile.*已连接/ });
+  const card = page.getByRole('button', { name: /Team profile.*Connected/ });
   await expect(card.getByText('Team profile', { exact: true })).toHaveCount(1);
   await expect(card).toContainText('Team Suite');
   await card.click();
-  const disclosure = page.getByText('订阅余量', { exact: true });
+  const disclosure = page.getByText('Subscription Quota', { exact: true });
   await expect(disclosure).toBeVisible();
   expect(usageCalls).toBe(0);
   await disclosure.click();
-  const weekly = page.getByRole('meter', { name: 'Team models 每周' });
+  const weekly = page.getByRole('meter', { name: 'Team models Weekly' });
   await expect(weekly).toHaveAttribute('aria-valuetext', '97.4%');
-  await expect(page.getByRole('meter', { name: 'Team models 五小时' })).toHaveAttribute('aria-valuetext', '0%');
-  await expect(page.getByText('未知', { exact: true })).toBeVisible();
-  await expect(page.locator('time[datetime="2026-12-20T00:00:00Z"]')).toContainText('重置');
-  const refresh = page.getByRole('button', { name: '刷新订阅余量' });
+  await expect(page.getByRole('meter', { name: 'Team models 5-hour' })).toHaveAttribute('aria-valuetext', '0%');
+  await expect(page.getByText('Unknown', { exact: true })).toBeVisible();
+  await expect(page.locator('time[datetime="2026-12-20T00:00:00Z"]')).toContainText('Resets');
+  const refresh = page.getByRole('button', { name: 'Refresh subscription quota' });
   await expectUnobstructed(refresh);
   await expectNoHorizontalOverflow(page);
   await refresh.click();
-  await expect(page.getByText('读取额度失败')).toBeVisible();
+  await expect(page.getByText('Failed to load quota')).toBeVisible();
   await expect(weekly).toHaveCount(0);
   await refresh.click();
   await expect(weekly).toBeVisible();
   expect(usageCalls).toBe(3);
 
-  const disconnect = page.getByRole('button', { name: '断开连接', exact: true });
+  const disconnect = page.getByRole('button', { name: 'Disconnect', exact: true });
   await expectUnobstructed(disconnect);
   await disconnect.click();
-  await expect(page.getByText('Polaris 已断开连接，本机账号仍保持登录。')).toBeVisible();
+  await expect(page.getByText('Polaris disconnected; local account remains signed in.')).toBeVisible();
   await expect(disclosure).toHaveCount(0);
-  await expect(page.getByRole('button', { name: /Team profile.*已断开/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Team profile.*Disconnected/ })).toBeVisible();
 });
 
 test('account plugins with a browser login retain the external authorization link', async ({ page }) => {
@@ -105,10 +105,10 @@ test('account plugins with a browser login retain the external authorization lin
   });
   await openModels(page);
   await page.getByRole('button', { name: '连接本机账号' }).click();
-  await expect(page.getByRole('button', { name: '打开登录页' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Open Login Page' })).toBeVisible();
   expect(await page.evaluate(() => sessionStorage.getItem('external'))).toBe(loginUrl);
-  await page.getByRole('button', { name: '取消登录' }).click();
-  await expect(page.getByRole('button', { name: '打开登录页' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Cancel Login' }).click();
+  await expect(page.getByRole('button', { name: 'Open Login Page' })).toHaveCount(0);
 });
 
 test('pinning all roles preserves the selected model and effort for just this task', async ({ page }) => {
@@ -133,25 +133,25 @@ test('pinning all roles preserves the selected model and effort for just this ta
       }
     },
   });
-  const trigger = page.getByRole('button', { name: /切换主模型/ });
-  const pin = page.getByRole('switch', { name: '应用到全部角色' });
+  const trigger = page.getByRole('button', { name: /Switch primary model/ });
+  const pin = page.getByRole('switch', { name: 'Apply to all roles' });
   await trigger.click();
   await expect(pin).not.toBeChecked();
   await pin.check();
   await expect(pin).toBeChecked();
   await page.keyboard.press('Escape');
   await expect(trigger.locator('[data-all-roles="true"]')).toBeVisible();
-  await expect(trigger).toHaveAccessibleName(/所有角色/);
+  await expect(trigger).toHaveAccessibleName(/all roles/);
   await trigger.hover();
-  await page.getByRole('slider', { name: '思考强度', exact: true }).press('End');
+  await page.getByRole('slider', { name: 'Reasoning effort', exact: true }).press('End');
   await expect(trigger).toHaveAttribute('data-effort', 'careful');
   const submit = async () => {
-    await page.getByRole('textbox', { name: '任务目标' }).fill('model assignment');
-    await page.getByRole('button', { name: '开始任务' }).click();
-    await expect(page.getByRole('button', { name: '运行详情' })).toBeVisible();
+    await page.getByRole('textbox', { name: 'Task goal' }).fill('model assignment');
+    await page.getByRole('button', { name: 'Start Task' }).click();
+    await expect(page.getByRole('button', { name: 'Run Details' })).toBeVisible();
   };
   await submit();
-  await page.getByRole('button', { name: /^新建任务/ }).click();
+  await page.getByRole('button', { name: /^New Task/ }).click();
   await trigger.click();
   await expect(pin).not.toBeChecked();
   await page.keyboard.press('Escape');

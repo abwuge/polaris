@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Check, ChevronDown, LoaderCircle, Sparkles, Users } from "@lucide/svelte";
+  import { t, tDynamic } from "../lib/i18n";
   import type { ModelOption, TaskReasoning } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import TaskModelEffort from "./TaskModelEffort.svelte";
@@ -85,15 +86,15 @@
 <div class="task-control" role="group" bind:this={root}>
   {#key JSON.stringify([session.connectionProfileId, reasoning.provider_id, reasoning.model])}
     <TaskModelEffort bind:button={trigger} buttonClass="task-control-trigger"
-      label={`切换主模型，当前 ${reasoning.model}${allRoles ? "，所有角色" : ""}`} {listId} expanded={open} disabled={blocked}
+      label={allRoles ? t("modelMenu.switchLabelAllRoles", { model: reasoning.model }) : t("modelMenu.switchLabel", { model: reasoning.model })} {listId} expanded={open} disabled={blocked}
       levels={primaryModel?.reasoning_efforts ?? []}
       effort={session.primaryIsAgent && !primaryModel ? "" : reasoning.effort}
       onEffortChange={(effort) => onEffortChange(reasoning.provider_id, reasoning.model, effort)}
       onclick={() => { open = !open; }}>
       {#if session.modelCatalogs[reasoning.provider_id]?.status === "loading"}
-        <LoaderCircle size={13} class="spin" aria-label="正在加载模型目录" />
+        <LoaderCircle size={13} class="spin" aria-label={t("modelMenu.loadingCatalog")} />
       {:else if allRoles}
-        <span class="all-roles-badge" data-all-roles="true" title="应用到全部角色">
+        <span class="all-roles-badge" data-all-roles="true" title={t("modelMenu.applyAllRoles")}>
           <Users size={13} />
         </span>
       {:else}
@@ -103,9 +104,9 @@
     </TaskModelEffort>
   {/key}
   {#if open}
-    <div id={listId} class="task-control-popup" aria-label="主模型列表">
+    <div id={listId} class="task-control-popup" aria-label={t("modelMenu.listLabel")}>
       <label class="switch-row">
-        应用到全部角色
+        {t("modelMenu.applyAllRoles")}
         <input type="checkbox" role="switch" bind:checked={allRoles} />
       </label>
       {#each connections as provider (provider.profile.id)}
@@ -128,10 +129,10 @@
           </TaskModelEffort>
         {/each}
         {#if catalog?.status === "loading"}
-          <div class="task-control-group">正在加载…</div>
+          <div class="task-control-group">{t("common.loading")}</div>
         {:else if catalog?.status === "failed"}
-          <div class="task-control-group">{catalog.error}</div>
-          <button type="button" class="task-control-option" onclick={() => session.refreshModelCatalog(provider)}>重新加载</button>
+          <div class="task-control-group">{tDynamic(catalog.error ?? "")}</div>
+          <button type="button" class="task-control-option" onclick={() => session.refreshModelCatalog(provider)}>{t("common.reload")}</button>
         {/if}
       {/each}
     </div>

@@ -2,6 +2,7 @@
   import type { AgentNode, Event, EventKind } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { memberLabel } from "../lib/chat";
+  import { i18n, t } from "../lib/i18n";
   import InfoHint from "./InfoHint.svelte";
 
   let { session, reviewer }: { session: Session; reviewer: AgentNode } = $props();
@@ -34,11 +35,15 @@
     session.status === "running" && (reviewer.status === "waiting" ||
       (active && !newerCall && latest?.kind.passed === false)),
   );
-  const activityLabels = { running: "开始调用", completed: "调用完成", failed: "调用失败" };
+  const activityLabels = $derived({
+    running: t("qa.activity.running"),
+    completed: t("qa.activity.completed"),
+    failed: t("qa.activity.failed"),
+  });
 </script>
 
 {#snippet timestamp(value: string)}
-  <time datetime={value} title={value}>{new Date(value).toLocaleString("zh-CN", { hour12: false })}</time>
+  <time datetime={value} title={value}>{new Date(value).toLocaleString(i18n.locale, { hour12: false })}</time>
 {/snippet}
 
 {#snippet items(label: string, values: string[], commands = false)}
@@ -52,73 +57,73 @@
   {/if}
 {/snippet}
 
-<section class="history" aria-label="质检报告">
+<section class="history" aria-label={t("qa.title")}>
   <header>
-    <h3>质检报告</h3>
+    <h3>{t("qa.title")}</h3>
     {#if reviewing}
-      <span role="status">正在质检 · 本轮尚无判定</span>
+      <span role="status">{t("qa.running")}</span>
     {:else if waiting}
-      <span role="status">等待复审</span>
+      <span role="status">{t("qa.waitingReReview")}</span>
     {/if}
   </header>
 
   {#if !latest && (activity || reviewer.result.trim()) && !reviewing}
     <div class="note">
-      <span>仅有过程摘要，尚无明确判定</span>
+      <span>{t("qa.summaryOnly")}</span>
       <InfoHint
-        text="历史仅有摘要，记录不完整，没有明确判定，无法确认质检结论。"
-        label="质检判定缺失说明"
+        text={t("qa.summaryOnlyHint")}
+        label={t("qa.missingVerdictLabel")}
       />
     </div>
   {:else if !latest && !reviewing && !waiting}
     <div class="note">
-      <span>质检记录缺失，尚无明确判定</span>
+      <span>{t("qa.missingRecords")}</span>
     </div>
   {:else if latest && newerCall && !reviewing}
     <div class="note">
-      <span>最新调用尚无明确判定</span>
+      <span>{t("qa.latestNoVerdict")}</span>
       <InfoHint
-        text="最新调用仅有过程记录，判定缺失。下方为此前的质检报告。"
-        label="最新调用说明"
+        text={t("qa.latestNoVerdictHint")}
+        label={t("qa.latestActivityLabel")}
       />
     </div>
   {/if}
   {#if !latest && reviewer.result.trim()}
-    <h4>成员结果摘要（非判定）</h4>
+    <h4>{t("qa.memberResultSummary")}</h4>
     <p>{reviewer.result}</p>
   {/if}
 
   {#each history.reviews as { seq, timestamp: date, kind: review }, index (seq)}
     <details open={index === 0}>
       <summary>
-        第 {history.reviews.length - index} 轮 · <strong class:passed={review.passed}>{review.passed ? "通过" : "驳回"}</strong>
-        · 审核对象：<span class="review-subject" title={review.subject}>{memberLabel(session.agents, review.subject)}</span>
+        {t("qa.round", { round: history.reviews.length - index })}<strong class:passed={review.passed}>{review.passed ? t("qa.passed") : t("qa.rejected")}</strong>
+        · {t("qa.subject")}<span class="review-subject" title={review.subject}>{memberLabel(session.agents, review.subject)}</span>
         {@render timestamp(date)}
       </summary>
       <div class="body">
-        <h4>{review.passed ? "判定理由" : "驳回理由 · 问题与整改"}</h4>
-        <p>{review.reason.trim() || "本轮未记录理由"}</p>
-        {@render items("验收标准", review.criteria)}
-        {@render items("检查命令与退出码", review.checks, true)}
-        {@render items("检查依据", review.evidence)}
+        <h4>{review.passed ? t("qa.passReason") : t("qa.rejectReason")}</h4>
+        <p>{review.reason.trim() || t("qa.noReason")}</p>
+        {@render items(t("qa.criteria"), review.criteria)}
+        {@render items(t("qa.checks"), review.checks, true)}
+        {@render items(t("qa.evidence"), review.evidence)}
       </div>
     </details>
   {/each}
 
   {#if activity}
     <details open={!latest || !!newerCall}>
-      <summary>质检过程 · {history.activities.length} 条</summary>
+      <summary>{t("qa.process", { count: history.activities.length })}</summary>
       <div class="body">
         <div class="activity-caveat">
-          <span>尚无明确判定</span>
+          <span>{t("qa.noVerdictYet")}</span>
           <InfoHint
-            text="以下仅为调用摘要，记录可能不完整，调用完成不代表质检判定。"
-            label="质检过程说明"
+            text={t("qa.processHint")}
+            label={t("qa.processLabel")}
           />
         </div>
         {#each history.activities as { seq, timestamp: date, kind } (seq)}
           <h4>{activityLabels[kind.status]} · {kind.model} {@render timestamp(date)}</h4>
-          <p>{kind.summary || "无摘要"}</p>
+          <p>{kind.summary || t("qa.noSummary")}</p>
         {/each}
       </div>
     </details>

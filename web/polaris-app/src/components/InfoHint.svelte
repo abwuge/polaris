@@ -1,9 +1,10 @@
 <script lang="ts">
   import { Info } from "@lucide/svelte";
+  import { t } from "../lib/i18n";
 
   let {
     text,
-    label = "查看说明",
+    label,
     align = "start",
   }: {
     text: string;
@@ -41,7 +42,7 @@
   <button
     type="button"
     class="info-hint-trigger"
-    aria-label={label}
+    aria-label={label ?? t("common.viewDetails")}
     aria-expanded={pinned}
     aria-describedby={tipId}
     onclick={(event) => {

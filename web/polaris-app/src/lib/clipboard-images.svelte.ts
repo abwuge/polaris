@@ -1,4 +1,5 @@
 import type { ImageAttachment, ImageMime } from "./protocol/generated";
+import { t } from "./i18n";
 
 const mimeTypes: Record<ImageMime, string> = {
   png: "image/png", jpeg: "image/jpeg", webp: "image/webp",
@@ -44,17 +45,17 @@ export class ClipboardImages {
     this.error = "";
     const types = files.map(file => (Object.keys(mimeTypes) as ImageMime[]).find(key => mimeTypes[key] === file.type));
     if (types.some(type => !type)) {
-      this.error = "请粘贴 PNG、JPEG 或 WebP 图片";
+      this.error = t("images.error.unsupportedType");
       return;
     }
     if (this.images.length + files.length > maxImages) {
-      this.error = "每条消息最多可附加 4 张图片";
+      this.error = t("images.error.tooMany");
       return;
     }
     const encodedBytes = this.images.reduce((total, image) => total + image.data.length, 0)
       + files.reduce((total, file) => total + Math.ceil(file.size / 3) * 4, 0);
     if (encodedBytes > maxEncodedBytes) {
-      this.error = "图片编码后合计不能超过 2 MiB；请缩小图片或移除部分图片";
+      this.error = t("images.error.tooLarge");
       return;
     }
     this.reading = true;
@@ -63,7 +64,7 @@ export class ClipboardImages {
       if (!additions.every(inlineImage)) throw new Error("Invalid image data");
       this.images = [...this.images, ...additions];
     } catch {
-      this.error = "无法读取图片，请重新粘贴";
+      this.error = t("images.error.readFailed");
     } finally {
       this.reading = false;
     }

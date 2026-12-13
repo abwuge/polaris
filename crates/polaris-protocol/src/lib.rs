@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.51";
+pub const PROTOCOL_VERSION: &str = "0.52";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -247,15 +247,16 @@ pub enum PluginKind {
     Embedding,
     Transport,
     Preview,
+    Locale,
 }
 
 impl PluginKind {
     pub fn has_worker(self) -> bool {
-        !matches!(self, Self::Preview)
+        !matches!(self, Self::Preview | Self::Locale)
     }
 
     pub fn is_browser_extension(self) -> bool {
-        matches!(self, Self::Transport | Self::Preview)
+        matches!(self, Self::Transport | Self::Preview | Self::Locale)
     }
 }
 
@@ -264,6 +265,13 @@ impl PluginKind {
 pub struct PreviewPluginMeta {
     pub mimes: Vec<String>,
     pub extensions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct LocalePluginMeta {
+    pub locale: String,
+    pub native_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -287,6 +295,8 @@ pub struct PluginManifest {
     pub embedding_space: Option<String>,
     #[serde(default)]
     pub preview: Option<PreviewPluginMeta>,
+    #[serde(default)]
+    pub locale: Option<LocalePluginMeta>,
     pub settings: Vec<PluginSetting>,
     pub browser_extension: bool,
 }

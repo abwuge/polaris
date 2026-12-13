@@ -1,4 +1,5 @@
 import { transportFor } from "./protocol/wire";
+import { t } from "./i18n";
 
 const STORAGE_KEY = "polaris.profiles";
 const LEGACY_COOKIE = "polaris.profiles";
@@ -83,7 +84,7 @@ function normalizeEndpoint(input: string): {
   transport: string;
 } {
   let text = input.trim();
-  if (!text) throw new Error("请输入连接地址");
+  if (!text) throw new Error(t("connection.error.urlRequired"));
   if (!/^[a-z]+:\/\//i.test(text)) {
     text = `http://${text}`;
   }

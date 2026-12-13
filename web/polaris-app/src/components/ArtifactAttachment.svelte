@@ -4,6 +4,7 @@
   import type { ArtifactRef } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { inlineArtifact, readArtifactBytes } from "../lib/artifacts";
+  import { t, tDynamic } from "../lib/i18n";
   import { findPreviewPlugin } from "../lib/preview-plugins.svelte";
 
   let { session, taskId, artifact }: { session: Session; taskId: string; artifact: ArtifactRef } = $props();
@@ -182,8 +183,8 @@
     <button
       type="button"
       class="image hover-host"
-      aria-label={`View original image ${artifact.name}`}
-      title="View original"
+      aria-label={t("artifact.viewOriginal", { name: artifact.name })}
+      title={t("artifact.viewOriginalTitle")}
       onclick={() => dialog?.showModal()}
     >
       <img src={url} alt={artifact.name} />
@@ -195,10 +196,10 @@
     <div class="inline-preview" bind:this={inlineHost}></div>
   {/if}
 
-  {#if loading}<p class="detail" role="status">Loading attachment…</p>{/if}
+  {#if loading}<p class="detail" role="status">{t("artifact.loading")}</p>{/if}
   {#if error}
-    <p class="detail" role="alert">Failed to load attachment: {error}</p>
-    <button type="button" class="sm" onclick={() => (visual ? loadBytes() : download())}>Retry</button>
+    <p class="detail" role="alert">{t("artifact.loadFailed", { error: tDynamic(error) })}</p>
+    <button type="button" class="sm" onclick={() => (visual ? loadBytes() : download())}>{t("common.retry")}</button>
   {/if}
 
   <figcaption>
@@ -206,8 +207,10 @@
       <button
         type="button"
         class="sm ghost icon-toggle"
-        aria-label={inlineOpen ? `Collapse preview ${artifact.name}` : `Expand preview ${artifact.name}`}
-        title={inlineOpen ? "Collapse preview" : "Expand preview"}
+        aria-label={inlineOpen
+          ? t("artifact.collapsePreviewName", { name: artifact.name })
+          : t("artifact.expandPreviewName", { name: artifact.name })}
+        title={inlineOpen ? t("artifact.collapsePreview") : t("artifact.expandPreview")}
         onclick={toggleInline}
       >
         {#if inlineOpen}<ChevronDown size={15} />{:else}<ChevronRight size={15} />{/if}
@@ -221,8 +224,8 @@
       <button
         type="button"
         class="sm ghost"
-        aria-label={`Preview ${artifact.name}`}
-        title="Preview"
+        aria-label={t("artifact.previewName", { name: artifact.name })}
+        title={t("artifact.preview")}
         disabled={loading}
         onclick={openPreview}
       >
@@ -232,8 +235,8 @@
     <button
       type="button"
       class="sm ghost"
-      aria-label={`Download ${artifact.name}`}
-      title="Download"
+      aria-label={t("artifact.download", { name: artifact.name })}
+      title={t("artifact.downloadTitle")}
       disabled={loading}
       onclick={download}
     >
@@ -246,7 +249,7 @@
   <dialog bind:this={dialog} aria-label={artifact.name} class="original">
     <div class="original-header">
       <strong>{artifact.name}</strong>
-      <button type="button" class="sm ghost" aria-label="Close original" onclick={() => dialog?.close()}>
+      <button type="button" class="sm ghost" aria-label={t("artifact.closeOriginal")} onclick={() => dialog?.close()}>
         <X size={20} />
       </button>
     </div>
@@ -272,8 +275,8 @@
         <button
           type="button"
           class="sm ghost"
-          aria-label={`Download ${artifact.name}`}
-          title="Download"
+          aria-label={t("artifact.download", { name: artifact.name })}
+          title={t("artifact.downloadTitle")}
           onclick={download}
         >
           <Download size={16} />
@@ -281,8 +284,8 @@
         <button
           type="button"
           class="sm ghost"
-          aria-label="Close preview"
-          title="Close (Esc)"
+          aria-label={t("artifact.closePreview")}
+          title={t("artifact.closePreviewTitle")}
           onclick={closePreview}
         >
           <X size={18} />

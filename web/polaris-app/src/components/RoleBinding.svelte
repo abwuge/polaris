@@ -7,7 +7,7 @@
   } from "@lucide/svelte";
   import type { RoleSettings } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
-  import { effortLabel } from "../lib/i18n";
+  import { effortLabel, t } from "../lib/i18n";
   import InfoHint from "./InfoHint.svelte";
 
   let {
@@ -34,7 +34,7 @@
     candidate.id === (binding.model_override || provider?.profile.default_model)));
   const levels = $derived(model?.reasoning_efforts ?? []);
   const manual = $derived(Boolean(binding.profile_id || binding.model_override));
-  const automatic = $derived(icon === "reflection" || session.primaryIsAgent ? "跟随主模型" : "由主模型选择");
+  const automatic = $derived(icon === "reflection" || session.primaryIsAgent ? t("roleBinding.followPrimary") : t("roleBinding.autoByPrimary"));
 
   function changeModel(id: string): void {
     binding.model_override = id;
@@ -68,26 +68,26 @@
     <div class="binding-text">
       <strong>{label}</strong>
       {#if description}
-        <InfoHint text={description} label={`${label}说明`} />
+        <InfoHint text={description} label={t("common.helpFor", { label })} />
       {/if}
     </div>
   </div>
 
   <div class="binding-inputs">
-    <select aria-label={`${label}模型配置`} value={binding.profile_id}
+    <select aria-label={t("roleBinding.configLabel", { role: label })} value={binding.profile_id}
       onchange={(event) => changeConnection(event.currentTarget.value)}>
-      <option value="">{!binding.profile_id && binding.model_override ? "主模型连接" : automatic}</option>
+      <option value="">{!binding.profile_id && binding.model_override ? t("roleBinding.primaryConnection") : automatic}</option>
       {#if binding.profile_id && !provider}
-        <option disabled value={binding.profile_id}>连接未启用</option>
+        <option disabled value={binding.profile_id}>{t("roleBinding.connectionDisabled")}</option>
       {/if}
       {#each session.providers as p (p.profile.id)}
         <option value={p.profile.id} disabled={!p.ready}>{p.profile.name}</option>
       {/each}
     </select>
     {#if agent && manual}
-      <select aria-label={`${label}模型名称`} value={binding.model_override}
+      <select aria-label={t("roleBinding.modelLabel", { role: label })} value={binding.model_override}
         disabled={!models.length} onchange={(event) => changeModel(event.currentTarget.value)}>
-        <option value="">{catalog?.status === "loading" ? "正在读取…" : "连接默认模型"}</option>
+        <option value="">{catalog?.status === "loading" ? t("common.loading") : t("roleBinding.connectionDefault")}</option>
         {#if binding.model_override && !model}
           <option disabled value={binding.model_override}>{binding.model_override}</option>
         {/if}
@@ -97,20 +97,20 @@
       </select>
     {:else if !agent && (!binding.profile_id || provider)}
       <input
-        aria-label={`${label}模型名称`}
+        aria-label={t("roleBinding.modelLabel", { role: label })}
         class="mono-input"
         value={binding.model_override}
         oninput={(event) => changeModel(event.currentTarget.value)}
-        placeholder="使用配置默认模型"
+        placeholder={t("roleBinding.useDefaultPlaceholder")}
       />
     {/if}
     {#if agent && manual && provider?.ready && catalog?.status === "failed"}
       <button type="button" class="sm" title={catalog.error}
-        onclick={() => provider && session.refreshModelCatalog(provider)}>重新加载</button>
+        onclick={() => provider && session.refreshModelCatalog(provider)}>{t("common.reload")}</button>
     {:else if manual && (levels.length > 1 || binding.reasoning_effort)}
-      <select aria-label={`${label}思考强度`} value={binding.reasoning_effort ?? ""}
+      <select aria-label={t("roleBinding.effortLabel", { role: label })} value={binding.reasoning_effort ?? ""}
         onchange={(event) => changeEffort(event.currentTarget.value)}>
-        <option value="">继承强度</option>
+        <option value="">{t("roleBinding.inheritEffort")}</option>
         {#if binding.reasoning_effort && !levels.includes(binding.reasoning_effort)}
           <option disabled value={binding.reasoning_effort}>{effortLabel(binding.reasoning_effort)}</option>
         {/if}

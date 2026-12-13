@@ -1,13 +1,13 @@
 {
   "version": 3,
   "id": "webrtc-remote-connection",
-  "name": "跨设备访问",
-  "description": "在另一台电脑或手机上打开这台电脑里的 Polaris。",
+  "name": "Cross-Device Access",
+  "description": "Open Polaris running on this computer from another computer or phone.",
   "kind": "transport",
   "settings": [
     {
       "id": "signal-endpoint",
-      "label": "信令服务器地址",
+      "label": "Signaling Server URL",
       "placeholder": "wss://…",
       "default": ""
     }

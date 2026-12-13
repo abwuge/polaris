@@ -42,10 +42,10 @@ test('clipboard images preview, remove and send without text in either composer'
     }
   } });
 
-  const preview = page.getByLabel('待发送的图片');
-  const remove = page.getByRole('button', { name: '移除图片 1' });
-  const goal = page.getByRole('textbox', { name: '任务目标' });
-  const start = page.getByRole('button', { name: '开始任务' });
+  const preview = page.getByLabel('Images to send');
+  const remove = page.getByRole('button', { name: 'Remove image 1' });
+  const goal = page.getByRole('textbox', { name: 'Task goal' });
+  const start = page.getByRole('button', { name: 'Start Task' });
   await expect(start).toBeDisabled();
   await pastePng(goal);
   await expect(preview.getByRole('img')).toHaveAttribute('src', `data:image/png;base64,${image.data}`);
@@ -54,9 +54,9 @@ test('clipboard images preview, remove and send without text in either composer'
   await pastePng(goal);
   await start.click();
   await expect.poll(() => initial).toMatchObject({ goal: '', images: [image] });
-  await expect(page.getByLabel('消息图片').getByRole('img')).toHaveCount(1);
+  await expect(page.getByLabel('Attached images').getByRole('img')).toHaveCount(1);
 
-  const followup = page.getByRole('textbox', { name: '聊天消息' });
+  const followup = page.getByRole('textbox', { name: 'Chat message' });
   await expect(followup).toBeVisible();
   expect(await followup.evaluate((element) => {
     const clipboard = new DataTransfer();
@@ -65,13 +65,13 @@ test('clipboard images preview, remove and send without text in either composer'
   })).toBe(true);
   await pastePng(followup);
   await expect(preview.getByRole('img')).toBeVisible();
-  const send = page.getByRole('button', { name: '发送', exact: true });
+  const send = page.getByRole('button', { name: 'Send', exact: true });
   await send.click();
-  await expect(page.getByText(/发送失败.*Try again/)).toBeVisible();
+  await expect(page.getByText(/Send failed.*Try again/)).toBeVisible();
   await send.click();
   await expect.poll(() => attempts.length).toBe(2);
   expect(attempts[1]).toEqual(attempts[0]);
   expect(attempts[1]).toMatchObject({ content: '', images: [image] });
-  await expect(page.getByLabel('消息图片').getByRole('img')).toHaveCount(2);
+  await expect(page.getByLabel('Attached images').getByRole('img')).toHaveCount(2);
   await expect(preview).toHaveCount(0);
 });

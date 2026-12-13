@@ -11,19 +11,19 @@ const qaTwo = 'qa-2';
 const agents: AgentNode[] = [
   {
     id: assistant, task_id: taskId, parent_id: null, role: 'assistant', model_binding: null,
-    title: '测试助理', instruction: '', verification: null, status: 'waiting', result: '',
+    title: 'Test Assistant', instruction: '', verification: null, status: 'waiting', result: '',
   },
   {
     id: worker, task_id: taskId, parent_id: assistant, role: 'executor', model_binding: null,
-    title: '测试执行者', instruction: '完成前端消息流重构', verification: null, status: 'running', result: '',
+    title: 'Test Executor', instruction: 'Refactor frontend message stream', verification: null, status: 'running', result: '',
   },
   {
     id: qaOne, task_id: taskId, parent_id: assistant, role: 'quality_gate', model_binding: null,
-    title: '独立质检', instruction: '', verification: null, status: 'running', result: '',
+    title: 'Independent QA', instruction: '', verification: null, status: 'running', result: '',
   },
   {
     id: qaTwo, task_id: taskId, parent_id: assistant, role: 'quality_gate', model_binding: null,
-    title: '独立质检', instruction: '', verification: null, status: 'succeeded', result: '',
+    title: 'Independent QA', instruction: '', verification: null, status: 'succeeded', result: '',
   },
 ];
 
@@ -100,21 +100,21 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
 
   // 1. Opening a task lands directly in the Assistant primary conversation (not Group Chat)
   await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
-  const assistantView = page.locator('[aria-label="测试助理"]');
+  const assistantView = page.locator('[aria-label="Test Assistant"]');
   await expect(assistantView).toBeVisible();
 
   // Initial goal is visible in Assistant primary view and can be quoted via right-click menu
-  const draftQuote = page.locator('[aria-label="待发送的引用"]');
+  const draftQuote = page.locator('[aria-label="Pending quote"]');
   const goalRow = assistantView.locator('#chat-message-goal');
   await expect(goalRow).toContainText(runningTask);
   await goalRow.click({ button: 'right' });
-  const msgMenu = page.getByRole('menu', { name: '消息操作' });
+  const msgMenu = page.getByRole('menu', { name: 'Message actions' });
   await expect(msgMenu).toBeVisible();
   const menuBg = await msgMenu.evaluate((el) => getComputedStyle(el).backgroundColor);
   expect(menuBg).not.toBe('rgba(0, 0, 0, 0)');
-  await msgMenu.getByRole('menuitem', { name: '引用回复' }).click();
+  await msgMenu.getByRole('menuitem', { name: 'Quote reply' }).click();
   await expect(draftQuote.locator('blockquote')).toHaveText(runningTask);
-  await draftQuote.getByRole('button', { name: '移除引用' }).click();
+  await draftQuote.getByRole('button', { name: 'Remove quote' }).click();
   await expect(draftQuote).toHaveCount(0);
 
   // Consecutive tool calls are collapsed into a single step group, expandable with text-selection right-click quote
@@ -133,11 +133,11 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
   });
   await secondTool.locator('pre').dispatchEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 200 });
   await expect(msgMenu).toBeVisible();
-  await msgMenu.getByRole('menuitem', { name: '引用所选回复' }).click();
+  await msgMenu.getByRole('menuitem', { name: 'Quote selection' }).click();
   await expect(draftQuote.locator('blockquote')).toHaveText('tool');
 
   // Enter sends (Shift+Enter inserts newline; IME composition does not send)
-  const textbox = page.getByRole('textbox', { name: '聊天消息' });
+  const textbox = page.getByRole('textbox', { name: 'Chat message' });
   await textbox.fill(mainlinePrompt);
   await textbox.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
   expect(sent).toHaveLength(0);
@@ -155,8 +155,8 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
   await expect(assistantView.getByText(delegatedReply, { exact: true })).toBeVisible();
 
   // 2. Switch to # Group Chat via header channel switcher: public messages appear, tool outputs stay hidden
-  await page.getByRole('tablist', { name: '会话切换' }).getByRole('tab', { name: /群聊/ }).click();
-  const group = page.locator('[aria-label="全体成员群聊"]');
+  await page.getByRole('tablist', { name: 'Switch channel' }).getByRole('tab', { name: /Group/ }).click();
+  const group = page.locator('[aria-label="All Members"]');
   await expect(group).toBeVisible();
   await expect(group.getByText(mainlinePrompt, { exact: true })).toBeVisible();
   await expect(group.getByText(delegatedReply, { exact: true })).toBeVisible();
@@ -165,38 +165,38 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
   }
 
   // Group @ autocomplete disambiguates same-title QA members (#1 / #2)
-  await textbox.fill('@独立质检');
-  const mentionList = page.getByRole('listbox', { name: '选择提及成员' });
+  await textbox.fill('@Independent');
+  const mentionList = page.getByRole('listbox', { name: 'Mention a member' });
   await expect(mentionList).toBeVisible();
-  await expect(mentionList.getByRole('option', { name: /@独立质检 #1/ })).toBeVisible();
-  await expect(mentionList.getByRole('option', { name: /@独立质检 #2/ })).toBeVisible();
+  await expect(mentionList.getByRole('option', { name: /@Independent QA #1/ })).toBeVisible();
+  await expect(mentionList.getByRole('option', { name: /@Independent QA #2/ })).toBeVisible();
   await textbox.press('ArrowDown');
   await textbox.press('Enter');
-  await expect(page.getByLabel('已选接收对象')).toContainText('@独立质检 #2');
+  await expect(page.getByLabel('Selected recipients')).toContainText('@Independent QA #2');
   await textbox.fill('Please check layout');
   await textbox.press('Enter');
   await expect.poll(() => sent.length).toBe(2);
   expect(sent[1]).toMatchObject({ recipients: [qaTwo], broadcast: false });
 
-  // @全体成员 requires uppercase YES confirmation
-  await page.getByRole('button', { name: '提及成员' }).click();
-  await mentionList.getByRole('option', { name: /@全体成员/ }).click();
+  // @All members requires uppercase YES confirmation
+  await page.getByRole('button', { name: 'Mention member' }).click();
+  await mentionList.getByRole('option', { name: /@All members/ }).click();
   await textbox.fill('Broadcast check');
   await textbox.press('Enter');
   const dialog = page.locator('dialog.modal[open]');
   await expect(dialog).toBeVisible();
-  const confirmBtn = dialog.getByRole('button', { name: '确认发送' });
+  const confirmBtn = dialog.getByRole('button', { name: 'Send Broadcast' });
   await expect(confirmBtn).toBeDisabled();
-  await dialog.getByRole('textbox', { name: '输入 YES 确认广播' }).fill('YES');
+  await dialog.getByRole('textbox', { name: 'Type YES to confirm broadcast' }).fill('YES');
   await expect(confirmBtn).toBeEnabled();
   await confirmBtn.click();
   await expect.poll(() => sent.length).toBe(3);
   expect(sent[2]).toMatchObject({ broadcast: true, confirmation: 'YES' });
 
   // 3. Switch to child member DM via right Team inspector: private: true, isolated from group chat
-  await page.getByRole('button', { name: '成员', exact: true }).click();
-  await page.getByRole('button', { name: /^测试执行者/ }).click();
-  const dm = page.locator('[aria-label="测试执行者"]');
+  await page.getByRole('button', { name: 'Members', exact: true }).click();
+  await page.getByRole('button', { name: /^Test Executor/ }).click();
+  const dm = page.locator('[aria-label="Test Executor"]');
   await expect(dm).toBeVisible();
   await textbox.fill(dmPrompt);
   await textbox.press('Enter');
@@ -204,7 +204,7 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
   expect(sent[3]).toMatchObject({ recipients: [worker], private: true });
   await expect(dm.getByText(workerReply, { exact: true })).toBeVisible();
 
-  await page.getByRole('tablist', { name: '会话切换' }).getByRole('tab', { name: /群聊/ }).click();
+  await page.getByRole('tablist', { name: 'Switch channel' }).getByRole('tab', { name: /Group/ }).click();
   await expect(group.getByText(dmPrompt, { exact: true })).toHaveCount(0);
   await expect(group.getByText(workerReply, { exact: true })).toHaveCount(0);
 });

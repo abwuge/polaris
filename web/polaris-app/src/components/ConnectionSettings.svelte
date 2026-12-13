@@ -8,6 +8,7 @@
     RotateCcw,
     ChevronDown,
   } from "@lucide/svelte";
+  import { t } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
   import {
     createProfile,
@@ -30,27 +31,27 @@
       session.profiles = readProfiles();
       const ok = await session.connect(p);
       if (!ok) {
-        throw new Error(session.error || "连接工作环境失败");
+        throw new Error(session.error || t("connection.error.connectFailed"));
       }
       label = "";
       url = "";
       token = "";
-    }, "已连接到工作环境");
+    }, t("connection.notice.connected"));
     busy = false;
   }
 </script>
 
 <section class="surface-card settings-card">
   <div class="card-head">
-    <h2>工作环境</h2>
+    <h2>{t("connection.title")}</h2>
   </div>
 
   <div class="env-list">
     {#each session.profiles as p (p.id)}
       {@const isCurrent =
         session.connected && session.connectionProfileId === p.id}
-      {@const displayName = p.id === "desktop-local" ? "本机" : p.label}
-      {@const displaySub = p.id === "desktop-local" ? "内置桌面服务" : p.url}
+      {@const displayName = p.id === "desktop-local" ? t("common.local") : p.label}
+      {@const displaySub = p.id === "desktop-local" ? t("connection.localSub") : p.url}
       <div class="env-row" class:connected={isCurrent} class:selectable={!isCurrent}>
         {#if isCurrent}
           <div class="env-left">
@@ -64,7 +65,7 @@
             <div class="env-info">
               <div class="row-gap">
                 <strong>{displayName}</strong>
-                <span class="status-dot online" title="已连接" aria-label="已连接"></span>
+                <span class="status-dot online" title={t("connection.connected")} aria-label={t("connection.connected")}></span>
               </div>
               <span class="env-url">{displaySub}</span>
             </div>
@@ -74,7 +75,7 @@
             type="button"
             class="env-main"
             disabled={busy || session.connection === "connecting"}
-            title={`连接到 ${displayName}`}
+            title={t("connection.connectTo", { name: displayName })}
             onclick={() => session.connect(p)}
           >
             <span class="env-icon">
@@ -97,8 +98,8 @@
               <button
                 type="button"
                 class="icon-btn"
-                aria-label="重新连接"
-                title="重新连接"
+                aria-label={t("connection.reconnect")}
+                title={t("connection.reconnect")}
                 disabled={busy || session.connection === "connecting"}
                 onclick={() => session.connect(p)}
               >
@@ -110,8 +111,8 @@
               <button
                 type="button"
                 class="sm danger"
-                aria-label={`移除 ${p.label}`}
-                title="移除"
+                aria-label={t("settings.provider.removeLabel", { name: p.label })}
+                title={t("common.remove")}
                 onclick={() => {
                   removeProfile(p.id);
                   session.profiles = readProfiles();
@@ -124,7 +125,7 @@
         {/if}
       </div>
     {:else}
-      <div class="env-empty">暂无已保存的工作环境，请在下方添加。</div>
+      <div class="env-empty">{t("connection.empty")}</div>
     {/each}
   </div>
 
@@ -135,7 +136,7 @@
     <summary>
       <span class="row-gap">
         <Plus size={14} />
-        <span>添加工作环境</span>
+        <span>{t("connection.add")}</span>
       </span>
       <ChevronDown size={14} />
     </summary>
@@ -148,24 +149,24 @@
     >
       <div class="field-grid">
         <div class="field">
-          <label class="field-label" for="conn-label">名称</label>
-          <input id="conn-label" bind:value={label} placeholder="我的电脑 / 工作室服务器" />
+          <label class="field-label" for="conn-label">{t("connection.name")}</label>
+          <input id="conn-label" bind:value={label} placeholder={t("connection.namePlaceholder")} />
         </div>
         <div class="field">
-          <label class="field-label" for="conn-token">访问令牌</label>
+          <label class="field-label" for="conn-token">{t("connection.token")}</label>
           <input
             id="conn-token"
             required
             type="password"
             autocomplete="off"
             bind:value={token}
-            placeholder="polaris-server 启动令牌"
+            placeholder={t("connection.tokenPlaceholder")}
           />
         </div>
       </div>
 
       <div class="field">
-        <label class="field-label" for="conn-url">连接地址</label>
+        <label class="field-label" for="conn-url">{t("connection.url")}</label>
         <input
           id="conn-url"
           required
@@ -178,7 +179,7 @@
       <div class="form-actions">
         <button class="primary" type="submit" disabled={busy || !token.trim() || !url.trim()}>
           <Plug size={14} />
-          <span>{busy ? "正在连接…" : "保存并连接"}</span>
+          <span>{busy ? t("connection.connecting") : t("connection.saveAndConnect")}</span>
         </button>
       </div>
     </form>

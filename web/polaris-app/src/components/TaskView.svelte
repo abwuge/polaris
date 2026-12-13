@@ -9,6 +9,7 @@
     LoaderCircle,
   } from "@lucide/svelte";
   import type { ModelOption, TaskReasoning } from "../lib/protocol/generated";
+  import { t } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
   import TaskMemoryToggle from "./TaskMemoryToggle.svelte";
@@ -134,13 +135,13 @@
             <WifiOff size={18} />
           </div>
           <div class="setup-callout-body">
-            <strong>未连接到工作环境</strong>
+            <strong>{t("launch.disconnected")}</strong>
           </div>
           <button
             class="primary sm"
             onclick={() => session.openSettings("connection")}
           >
-            连接设置
+            {t("launch.connectionSettings")}
             <ArrowUpRight size={14} />
           </button>
         </section>
@@ -150,13 +151,13 @@
             <AlertTriangle size={18} />
           </div>
           <div class="setup-callout-body">
-            <strong>设置无法载入</strong>
+            <strong>{t("launch.settingsError")}</strong>
           </div>
           <button
             class="primary sm"
             onclick={() => session.openSettings("models")}
           >
-            打开设置
+            {t("launch.openSettings")}
             <ArrowUpRight size={14} />
           </button>
         </section>
@@ -166,13 +167,13 @@
             <Sparkles size={18} />
           </div>
           <div class="setup-callout-body">
-            <strong>尚未配置模型</strong>
+            <strong>{t("launch.noModel")}</strong>
           </div>
           <button
             class="primary sm"
             onclick={() => session.openSettings("models")}
           >
-            配置模型
+            {t("launch.configureModel")}
             <ArrowUpRight size={14} />
           </button>
         </section>
@@ -180,41 +181,41 @@
         <section class="setup-callout warn">
           <div class="setup-callout-icon"><AlertTriangle size={18} /></div>
           <div class="setup-callout-body">
-            <strong>当前模型不支持 token 限额</strong>
+            <strong>{t("launch.tokenLimitUnsupported")}</strong>
           </div>
           <button class="primary sm" onclick={() => session.openSettings("execution")}>
-            调整限额 <ArrowUpRight size={14} />
+            {t("launch.adjustLimits")} <ArrowUpRight size={14} />
           </button>
         </section>
       {:else if session.connected && session.settings && unavailable}
         <section class="setup-callout warn">
           <div class="setup-callout-icon"><AlertTriangle size={18} /></div>
           <div class="setup-callout-body">
-            <strong>无法确认模型思考档位</strong>
+            <strong>{t("launch.effortUnavailable")}</strong>
           </div>
           <button class="primary sm"
             onclick={() => session.primaryProvider && session.refreshModelCatalog(session.primaryProvider)}>
-            重新加载
+            {t("common.reload")}
           </button>
         </section>
       {:else if session.connected && session.settings && cappedRoles}
         <section class="setup-callout warn">
           <div class="setup-callout-icon"><AlertTriangle size={18} /></div>
           <div class="setup-callout-body">
-            <strong>{cappedRoles}不支持 token 限额</strong>
+            <strong>{t("launch.rolesTokenLimitUnsupported", { roles: cappedRoles })}</strong>
           </div>
           <button class="primary sm" disabled={busy || changingModel} onclick={() => (draft.allRoles = true)}>
-            本次全用主模型
+            {t("launch.usePrimaryForAll")}
           </button>
         </section>
       {:else if session.connected && session.settings && draft.useMemory && session.reflectionBudgetConflict(session.settings.memory)}
         <section class="setup-callout warn">
           <div class="setup-callout-icon"><AlertTriangle size={18} /></div>
           <div class="setup-callout-body">
-            <strong>反思模型不支持 token 限额</strong>
+            <strong>{t("launch.reflectionTokenLimitUnsupported")}</strong>
           </div>
           <button class="primary sm" onclick={() => session.openSettings("memory")}>
-            调整反思限额 <ArrowUpRight size={14} />
+            {t("launch.adjustReflectionLimits")} <ArrowUpRight size={14} />
           </button>
         </section>
       {/if}
@@ -230,12 +231,12 @@
         <div class="composer-editor">
           <textarea
             class="goal-textarea"
-            aria-label="任务目标"
+            aria-label={t("launch.goalLabel")}
             rows="4"
             bind:value={draft.goal}
             readonly={busy}
             onpaste={(event) => void clipboard.paste(event, busy)}
-            placeholder="你想完成什么？"
+            placeholder={t("launch.goalPlaceholder")}
             onkeydown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                 e.preventDefault();
@@ -261,12 +262,12 @@
           </div>
 
           <div class="composer-submit">
-            {#if session.updating}<span role="status">更新中，暂不可启动</span>{/if}
+            {#if session.updating}<span role="status">{t("launch.updating")}</span>{/if}
             <button
               type="submit"
               class="primary launch-btn"
-              aria-label={busy ? "正在启动…" : waitingForEffort ? "正在读取思考档位…" : "开始任务"}
-              title={busy ? "正在启动…" : waitingForEffort ? "正在读取思考档位…" : "开始任务 (⌘Enter)"}
+              aria-label={busy ? t("launch.starting") : waitingForEffort ? t("launch.loadingEffort") : t("launch.startTask")}
+              title={busy ? t("launch.starting") : waitingForEffort ? t("launch.loadingEffort") : t("launch.startTaskTitle")}
               disabled={!canStart}
             >
               {#if busy || waitingForEffort || loadingBoot}
