@@ -1,0 +1,6 @@
+{
+  "worker": null,
+  "features": [],
+  "client": "web/client.ts",
+  "extra_binaries": []
+}

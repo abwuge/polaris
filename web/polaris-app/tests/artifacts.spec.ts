@@ -33,13 +33,13 @@ test('delivered image renders inline and opens without a host file path', async 
     }
   } });
   await page.locator('.task-item').first().click();
-  const preview = page.getByRole('button', { name: '查看原图 concept.png' });
+  const preview = page.getByRole('button', { name: 'View original image concept.png' });
   await expect(preview).toBeVisible();
   await expect.poll(() => preview.locator('img').evaluate((img: HTMLImageElement) => img.naturalWidth)).toBe(1);
   expect(requests).toEqual([0, 32, 64]);
   await preview.click();
   await expect(page.getByRole('dialog', { name: 'concept.png' })).toBeVisible();
-  await page.getByRole('button', { name: '关闭原图' }).click();
+  await page.getByRole('button', { name: 'Close original' }).click();
   await expect(page.getByRole('dialog', { name: 'concept.png' })).not.toBeVisible();
   await page.reload();
   await page.locator('.task-item').first().click();

@@ -1,0 +1,233 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { expect, test } from '@playwright/test';
+import { unzipSync } from 'fflate';
+import type { ArtifactRef, ChatMessage, PluginInfo, PluginManifest } from '../src/lib/protocol/generated';
+import { openFixtureApp } from './app-fixture';
+
+function loadBuiltPreviewPlugin(): { manifest: PluginManifest; source: string } {
+  const zipPath = resolve(import.meta.dirname, '../../../target/plugins/artifact-preview.zip');
+  const files = unzipSync(new Uint8Array(readFileSync(zipPath)));
+  const decoder = new TextDecoder();
+  const manifest = JSON.parse(decoder.decode(files['plugin.json'])) as PluginManifest;
+  const source = decoder.decode(files['client.js']);
+  return { manifest, source };
+}
+
+function makeArtifact(id: string, name: string, mime: string, body: string | Buffer): { ref: ArtifactRef; bytes: Buffer } {
+  const bytes = typeof body === 'string' ? Buffer.from(body, 'utf8') : body;
+  return {
+    ref: {
+      id,
+      name,
+      mime,
+      size_bytes: bytes.length,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+    },
+    bytes,
+  };
+}
+
+function makePluginInfo(manifest: PluginManifest, configOverrides: Record<string, string> = {}): PluginInfo {
+  const config: Record<string, string> = {};
+  for (const field of manifest.settings) config[field.id] = field.default;
+  return {
+    manifest,
+    enabled: true,
+    config: { ...config, ...configOverrides },
+    error: null,
+  };
+}
+
+test('HTML attachment stays collapsed by default, renders interactively in strict sandbox, and isolates storage/DOM', async ({ page }) => {
+  const { manifest, source } = loadBuiltPreviewPlugin();
+  const taskId = 'layout-task-0';
+  const html = `<!doctype html><html><body>
+    <h1 id="title">Interactive Preview</h1>
+    <button id="inc" type="button">Count: <span id="n">0</span></button>
+    <pre id="isolation"></pre>
+    <script>
+      let n = 0;
+      document.getElementById('inc').addEventListener('click', () => {
+        document.getElementById('n').textContent = String(++n);
+      });
+      let storageBlocked = false;
+      try { void window.localStorage.getItem('polaris.profiles'); } catch { storageBlocked = true; }
+      let parentBlocked = false;
+      try { void window.parent.document.title; } catch { parentBlocked = true; }
+      document.getElementById('isolation').textContent = JSON.stringify({
+        origin: window.origin,
+        storageBlocked,
+        parentBlocked,
+      });
+    </script>
+  </body></html>`;
+  const artifact = makeArtifact('html-1', 'demo.html', 'text/html', html);
+  const messages: ChatMessage[] = [{
+    id: 'm1', task_id: taskId, seq: 1, timestamp: new Date().toISOString(),
+    sender: { type: 'role', role: 'assistant-id' }, recipients: [], kind: 'delivery',
+    content: 'Interactive frontend preview ready', reply_to: null, quote: null, private: false,
+    artifacts: [artifact.ref], deliveries: [],
+  }];
+  const usage = { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 };
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'list_plugins') return { type: 'plugin_list', plugins: [makePluginInfo(manifest)] };
+      if (command.type === 'get_plugin_web' && command.id === manifest.id) return { type: 'plugin_web', source };
+      if (command.type === 'subscribe_task') return {
+        type: 'task_snapshot', task_id: command.task_id, title: null, goal_text: 'Preview test',
+        status: 'succeeded', agents: [], messages, recent_events: [], models: [], initial_images: [],
+        use_memory: false, decisions: [], can_resume: false,
+        progress: { steps: 1, tokens_used: 10, wall_clock_secs: 2, pct_used: 0, recorded_usage: usage, subtree_usage: usage },
+      };
+      if (command.type === 'get_task_chat') return { type: 'task_chat', task_id: command.task_id, messages };
+      if (command.type === 'get_artifact_chunk' && command.artifact_id === artifact.ref.id) {
+        return {
+          type: 'artifact_chunk', task_id: taskId, artifact_id: artifact.ref.id, offset: 0,
+          data: artifact.bytes.toString('base64'), eof: true,
+        };
+      }
+    },
+  });
+
+  await page.locator('.task-item').first().click();
+  await expect(page.locator('figure .file-name', { hasText: 'demo.html' })).toBeVisible();
+  // Default mode is modal (collapsed): no inline iframe mounted before clicking Preview.
+  await expect(page.locator('.inline-preview')).toHaveCount(0);
+
+  const previewBtn = page.getByRole('button', { name: 'Preview demo.html' });
+  await expect(previewBtn).toBeVisible();
+  await previewBtn.click();
+
+  const dialog = page.getByRole('dialog', { name: 'demo.html' });
+  await expect(dialog).toBeVisible();
+
+  const iframe = dialog.locator('iframe.sandbox-frame');
+  await expect(iframe).toBeVisible();
+  expect(await iframe.getAttribute('sandbox')).toBe('allow-scripts');
+
+  const frame = dialog.frameLocator('iframe.sandbox-frame');
+  await expect(frame.locator('#title')).toHaveText('Interactive Preview');
+  await expect(frame.locator('#isolation')).toHaveText(
+    JSON.stringify({ origin: 'null', storageBlocked: true, parentBlocked: true }),
+  );
+  await frame.locator('#inc').click();
+  await expect(frame.locator('#n')).toHaveText('1');
+
+  // Switch viewport to mobile (390px) and verify iframe width updates.
+  await dialog.getByRole('button', { name: 'Mobile viewport (390px)' }).click();
+  await expect.poll(async () => iframe.evaluate((el) => getComputedStyle(el).width)).toBe('390px');
+
+  await dialog.getByRole('button', { name: 'Close preview' }).click();
+  await expect(dialog).not.toBeVisible();
+});
+
+test('preview plugin supports SVG (scriptless), Markdown TOC, JSON tree, CSV table, and PDF; disabled state falls back to download only', async ({ page }) => {
+  const { manifest, source } = loadBuiltPreviewPlugin();
+  const taskId = 'layout-task-0';
+  const files = [
+    makeArtifact('svg-1', 'icon.svg', 'image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><script>document.title="pwn"</script><circle cx="10" cy="10" r="8" fill="#3b82f6"/></svg>'),
+    makeArtifact('md-1', 'guide.md', 'text/markdown', '# Architecture\n\n## Security\n\n- [x] Sandboxed preview\n\n```ts\nconst ok = true;\n```'),
+    makeArtifact('json-1', 'config.json', 'application/json', JSON.stringify({ service: 'polaris', limits: { maxFiles: 12 } })),
+    makeArtifact('csv-1', 'metrics.csv', 'text/csv', 'name,score\nAlpha,95\nBeta,88\n'),
+    makeArtifact('pdf-1', 'report.pdf', 'application/pdf', '%PDF-1.4\n%%EOF\n'),
+  ];
+  const byId = new Map(files.map((f) => [f.ref.id, f]));
+  const messages: ChatMessage[] = [{
+    id: 'm2', task_id: taskId, seq: 1, timestamp: new Date().toISOString(),
+    sender: { type: 'role', role: 'assistant-id' }, recipients: [], kind: 'delivery',
+    content: 'Full preview suite', reply_to: null, quote: null, private: false,
+    artifacts: files.map((f) => f.ref), deliveries: [],
+  }];
+  const usage = { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 };
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'list_plugins') return { type: 'plugin_list', plugins: [makePluginInfo(manifest)] };
+      if (command.type === 'get_plugin_web' && command.id === manifest.id) return { type: 'plugin_web', source };
+      if (command.type === 'subscribe_task') return {
+        type: 'task_snapshot', task_id: command.task_id, title: null, goal_text: 'Formats',
+        status: 'succeeded', agents: [], messages, recent_events: [], models: [], initial_images: [],
+        use_memory: false, decisions: [], can_resume: false,
+        progress: { steps: 1, tokens_used: 10, wall_clock_secs: 2, pct_used: 0, recorded_usage: usage, subtree_usage: usage },
+      };
+      if (command.type === 'get_task_chat') return { type: 'task_chat', task_id: command.task_id, messages };
+      if (command.type === 'get_artifact_chunk') {
+        const entry = byId.get(command.artifact_id);
+        if (!entry) return;
+        return {
+          type: 'artifact_chunk', task_id: taskId, artifact_id: entry.ref.id, offset: 0,
+          data: entry.bytes.toString('base64'), eof: true,
+        };
+      }
+    },
+  });
+
+  await page.locator('.task-item').first().click();
+
+  // SVG: scriptless sandbox=""
+  await page.getByRole('button', { name: 'Preview icon.svg' }).click();
+  let dialog = page.getByRole('dialog', { name: 'icon.svg' });
+  await expect(dialog).toBeVisible();
+  expect(await dialog.locator('iframe.sandbox-frame').getAttribute('sandbox')).toBe('');
+  await dialog.getByRole('button', { name: 'Close preview' }).click();
+
+  // Markdown: renders headings + TOC
+  await page.getByRole('button', { name: 'Preview guide.md' }).click();
+  dialog = page.getByRole('dialog', { name: 'guide.md' });
+  await expect(dialog.locator('.md-toc')).toContainText('Architecture');
+  await expect(dialog.locator('.md-body')).toContainText('Sandboxed preview');
+  await dialog.getByRole('button', { name: 'Close preview' }).click();
+
+  // JSON: renders collapsible tree
+  await page.getByRole('button', { name: 'Preview config.json' }).click();
+  dialog = page.getByRole('dialog', { name: 'config.json' });
+  await expect(dialog.locator('.json-wrap')).toContainText('"service":');
+  await expect(dialog.locator('.json-wrap')).toContainText('"polaris"');
+  await dialog.getByRole('button', { name: 'Close preview' }).click();
+
+  // CSV: renders sortable table
+  await page.getByRole('button', { name: 'Preview metrics.csv' }).click();
+  dialog = page.getByRole('dialog', { name: 'metrics.csv' });
+  await expect(dialog.locator('.csv-table')).toContainText('Alpha');
+  await expect(dialog.locator('.csv-table')).toContainText('95');
+  await dialog.getByRole('button', { name: 'Close preview' }).click();
+
+  // PDF: renders blob iframe
+  await page.getByRole('button', { name: 'Preview report.pdf' }).click();
+  dialog = page.getByRole('dialog', { name: 'report.pdf' });
+  await expect(dialog.locator('iframe.pdf-frame')).toHaveAttribute('src', /^blob:/);
+  await dialog.getByRole('button', { name: 'Close preview' }).click();
+});
+
+test('without preview plugin enabled, HTML attachment falls back to download only', async ({ page }) => {
+  const taskId = 'layout-task-0';
+  const artifact = makeArtifact('html-off', 'static.html', 'text/html', '<h1>Only downloadable</h1>');
+  const messages: ChatMessage[] = [{
+    id: 'm3', task_id: taskId, seq: 1, timestamp: new Date().toISOString(),
+    sender: { type: 'role', role: 'assistant-id' }, recipients: [], kind: 'delivery',
+    content: 'HTML without preview plugin', reply_to: null, quote: null, private: false,
+    artifacts: [artifact.ref], deliveries: [],
+  }];
+  const usage = { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 };
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'list_plugins') return { type: 'plugin_list', plugins: [] };
+      if (command.type === 'subscribe_task') return {
+        type: 'task_snapshot', task_id: command.task_id, title: null, goal_text: 'No preview plugin',
+        status: 'succeeded', agents: [], messages, recent_events: [], models: [], initial_images: [],
+        use_memory: false, decisions: [], can_resume: false,
+        progress: { steps: 1, tokens_used: 10, wall_clock_secs: 2, pct_used: 0, recorded_usage: usage, subtree_usage: usage },
+      };
+      if (command.type === 'get_task_chat') return { type: 'task_chat', task_id: command.task_id, messages };
+    },
+  });
+
+  await page.locator('.task-item').first().click();
+  await expect(page.locator('figure .file-name', { hasText: 'static.html' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Preview static.html' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Download static.html' })).toBeVisible();
+});

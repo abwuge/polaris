@@ -1,0 +1,77 @@
+{
+  "version": 3,
+  "id": "artifact-preview",
+  "name": "Artifact Preview",
+  "description": "Interactive sandboxed preview for HTML, SVG, Markdown, JSON, CSV, text/code, and PDF attachments.",
+  "kind": "preview",
+  "account": null,
+  "embedding_space": null,
+  "preview": {
+    "mimes": [
+      "text/html",
+      "image/svg+xml",
+      "text/markdown",
+      "application/json",
+      "text/csv",
+      "application/pdf",
+      "text/plain",
+      "text/css",
+      "text/javascript",
+      "application/xml",
+      "text/yaml"
+    ],
+    "extensions": [
+      "html",
+      "htm",
+      "svg",
+      "md",
+      "markdown",
+      "json",
+      "csv",
+      "pdf",
+      "txt",
+      "css",
+      "js",
+      "mjs",
+      "ts",
+      "tsx",
+      "jsx",
+      "xml",
+      "yaml",
+      "yml",
+      "toml",
+      "rs",
+      "py",
+      "sh",
+      "sql",
+      "svelte"
+    ]
+  },
+  "settings": [
+    {
+      "id": "default-mode",
+      "label": "Default preview mode",
+      "placeholder": "modal / inline",
+      "default": "modal"
+    },
+    {
+      "id": "inline-max-kib",
+      "label": "Auto-inline max size (KiB)",
+      "placeholder": "512",
+      "default": "512"
+    },
+    {
+      "id": "html-allow-scripts",
+      "label": "Allow scripts in HTML sandbox",
+      "placeholder": "true / false",
+      "default": "true"
+    },
+    {
+      "id": "html-allow-network",
+      "label": "Allow external network in HTML",
+      "placeholder": "false / true",
+      "default": "false"
+    }
+  ],
+  "browser_extension": true
+}
