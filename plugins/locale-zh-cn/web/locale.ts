@@ -852,6 +852,7 @@ const messages: Record<string, string> = {
   "tuning.applies.schedule": "保存后重新计算归档时间。",
   "tuning.group.connections": "客户端连接",
   "tuning.group.snapshots": "任务快照",
+  "tuning.group.control": "桌面端与命令行",
   "tuning.group.storage": "数据库与事件缓冲区",
   "tuning.group.service": "服务操作",
   "tuning.applies.connection": "客户端重新连接后生效。",
@@ -1081,6 +1082,11 @@ const messages: Record<string, string> = {
   "tuning.hint.reconnect_cap_ms": "每次自动重连前最多等待的时间，也适用于第一次重连。",
   "tuning.field.reconnect_open_secs": "WebSocket 建连超时",
   "tuning.hint.reconnect_open_secs": "自动重连时，在客户端发送 Hello 帧之前等待 WebSocket 建立的时间。",
+
+  "tuning.field.desktop_probe_ms": "桌面端服务探测",
+  "tuning.hint.desktop_probe_ms": "桌面端启动本地服务前，等待现有服务响应的时长。",
+  "tuning.field.control_timeout_secs": "服务控制超时",
+  "tuning.hint.control_timeout_secs": "命令行请求更新或等待服务停止时的最长等待时间。",
 
   // ---- Plugins ----
   "plugins.fields": "插件参数",

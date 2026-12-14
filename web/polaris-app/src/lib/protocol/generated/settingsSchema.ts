@@ -137,6 +137,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "reconnect_open_secs": 10,
     "recent_events_limit": 500,
     "relation_cache_entries": 512,
+    "desktop_probe_ms": 250,
+    "control_timeout_secs": 5,
     "db_connections": 8,
     "db_lock_timeout_ms": 5000,
     "task_update_queue": 1024,
@@ -785,6 +787,24 @@ export const TUNING_GROUPS = [
         "min": 0,
         "max": 32768,
         "unit": ""
+      }
+    ]
+  },
+  {
+    "key": "control",
+    "applies": "server",
+    "fields": [
+      {
+        "key": "desktop_probe_ms",
+        "min": 10,
+        "max": 60000,
+        "unit": "ms"
+      },
+      {
+        "key": "control_timeout_secs",
+        "min": 1,
+        "max": 300,
+        "unit": "s"
       }
     ]
   },

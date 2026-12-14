@@ -852,6 +852,7 @@ export const enMessages = {
   "tuning.applies.schedule": "Reschedules automatic archiving when saved.",
   "tuning.group.connections": "Client connections",
   "tuning.group.snapshots": "Task snapshots",
+  "tuning.group.control": "Desktop & command line",
   "tuning.group.storage": "Database & event buffers",
   "tuning.group.service": "Server operations",
   "tuning.applies.connection": "Applies to new client connections.",
@@ -1081,6 +1082,11 @@ export const enMessages = {
   "tuning.hint.reconnect_cap_ms": "Upper bound on the delay before any retry, including the first one.",
   "tuning.field.reconnect_open_secs": "WebSocket opening timeout",
   "tuning.hint.reconnect_open_secs": "Time for a retry to open a socket, before the client sends its Hello frame.",
+
+  "tuning.field.desktop_probe_ms": "Desktop server probe",
+  "tuning.hint.desktop_probe_ms": "How long the desktop app waits for an existing local server to answer before starting a new one.",
+  "tuning.field.control_timeout_secs": "Server control timeout",
+  "tuning.hint.control_timeout_secs": "Time allowed for a command-line update request or for a stopped server to exit.",
 
   // ---- Plugins ----
   "plugins.fields": "Plugin settings",

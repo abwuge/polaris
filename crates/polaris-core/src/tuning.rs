@@ -204,6 +204,10 @@ runtime_tuning! {
         recent_events_limit: 500, 1..=10_000, "";
         relation_cache_entries: 512, 0..=32_768, "";
     }
+    control(server) {
+        desktop_probe_ms: 250, 10..=60_000, "ms";
+        control_timeout_secs: 5, 1..=300, "s";
+    }
     storage(server) {
         db_connections: 8, 2..=64, "";
         db_lock_timeout_ms: 5_000, 50..=120_000, "ms";
