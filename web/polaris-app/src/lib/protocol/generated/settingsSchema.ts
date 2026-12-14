@@ -54,7 +54,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   "tuning": {
     "prompt_profile": "auto",
     "replace_kib": 4,
-    "document_edit_bytes": 4096,
     "max_retries": 10,
     "retry_delay_ms": 200,
     "retry_cap_secs": 60,
@@ -96,6 +95,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "diff_preview_kib": 24,
     "diff_context_lines": 3,
     "diff_cells": 250000,
+    "document_edit_bytes": 4096,
     "child_idle_secs": 90,
     "review_receipt_kib": 64,
     "review_tail_bytes": 512,
@@ -107,6 +107,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "reflection_retries": 2,
     "reflection_retry_secs": 30,
     "reflection_cooldown_secs": 3600,
+    "recent_tasks_limit": 8,
+    "task_group_rows": 5,
     "temporary_archive_secs": 900,
     "client_hello_secs": 10,
     "client_write_secs": 15,
@@ -143,12 +145,6 @@ export const TUNING_GROUPS = [
         "min": 1,
         "max": 1024,
         "unit": "KiB"
-      },
-      {
-        "key": "document_edit_bytes",
-        "min": 0,
-        "max": 1048576,
-        "unit": "B"
       }
     ]
   },
@@ -451,6 +447,13 @@ export const TUNING_GROUPS = [
     "applies": "review",
     "fields": [
       {
+        "key": "document_edit_bytes",
+        "min": 0,
+        "max": 1048576,
+        "unit": "B",
+        "applies": "round"
+      },
+      {
         "key": "child_idle_secs",
         "min": 5,
         "max": 86400,
@@ -527,6 +530,24 @@ export const TUNING_GROUPS = [
         "min": 1,
         "max": 86400,
         "unit": "s"
+      }
+    ]
+  },
+  {
+    "key": "sidebar",
+    "applies": "immediate",
+    "fields": [
+      {
+        "key": "recent_tasks_limit",
+        "min": 1,
+        "max": 500,
+        "unit": ""
+      },
+      {
+        "key": "task_group_rows",
+        "min": 1,
+        "max": 500,
+        "unit": ""
       }
     ]
   },

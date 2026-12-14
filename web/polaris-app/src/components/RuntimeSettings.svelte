@@ -119,7 +119,8 @@
               {@const unit = displayUnit(field.unit)}
               {@const fallback = [defaults[key], unit].filter((part) => part !== "").join(" ")}
               {@const limits = t("tuning.limits", { value: fallback, min, max })}
-              {@const hint = [t(`tuning.hint.${key}`), limits, group.applies, key].join(" ")}
+              {@const applies = "applies" in field ? t(`tuning.applies.${field.applies}`) : group.applies}
+              {@const hint = [t(`tuning.hint.${key}`), limits, applies, key].join(" ")}
               {@const invalid = !inRange(settings.tuning[key], field)}
               <div class="field">
                 <div class="field-label">

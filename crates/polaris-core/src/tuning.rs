@@ -23,6 +23,8 @@ pub struct TuningField {
     pub min: u32,
     pub max: u32,
     pub unit: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applies: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -35,8 +37,10 @@ pub struct TuningGroup {
 // Each line gives the effective default, inclusive range, and display unit.
 // The UI translates keys and timing labels, without maintaining another list.
 macro_rules! runtime_tuning {
+    (@timing) => { None };
+    (@timing $name:ident) => { Some(stringify!($name)) };
     ($($group:ident ($applies:ident) {
-        $($key:ident: $default:literal, $min:literal..=$max:literal, $unit:literal;)+
+        $($key:ident: $default:literal, $min:literal..=$max:literal, $unit:literal $(, $timing:ident)?;)+
     })+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
         #[serde(default, deny_unknown_fields)]
@@ -57,6 +61,7 @@ macro_rules! runtime_tuning {
                 applies: stringify!($applies),
                 fields: &[$(TuningField {
                     key: stringify!($key), min: $min, max: $max, unit: $unit,
+                    applies: runtime_tuning!(@timing $($timing)?),
                 },)+],
             },)+];
 
@@ -75,7 +80,6 @@ macro_rules! runtime_tuning {
 runtime_tuning! {
     tools(session) {
         replace_kib: 4, 1..=1_024, "KiB";
-        document_edit_bytes: 4_096, 0..=1_048_576, "B";
     }
     requests(request) {
         max_retries: 10, 0..=30, "";
@@ -135,6 +139,7 @@ runtime_tuning! {
         diff_cells: 250_000, 0..=4_000_000, "";
     }
     review(review) {
+        document_edit_bytes: 4_096, 0..=1_048_576, "B", round;
         child_idle_secs: 90, 5..=86_400, "s";
         review_receipt_kib: 64, 0..=4_096, "KiB";
         review_tail_bytes: 512, 0..=65_536, "B";
@@ -150,6 +155,10 @@ runtime_tuning! {
         reflection_retries: 2, 0..=12, "";
         reflection_retry_secs: 30, 1..=3_600, "s";
         reflection_cooldown_secs: 3_600, 1..=86_400, "s";
+    }
+    sidebar(immediate) {
+        recent_tasks_limit: 8, 1..=500, "";
+        task_group_rows: 5, 1..=500, "";
     }
     conversations(schedule) {
         temporary_archive_secs: 900, 1..=604_800, "s";

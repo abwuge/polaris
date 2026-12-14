@@ -857,6 +857,9 @@ const messages: Record<string, string> = {
   "tuning.applies.subscription": "下次加载任务快照时生效。",
   "tuning.applies.server": "重启服务后生效。",
   "tuning.applies.operation": "下一次相关操作生效。",
+  "tuning.group.sidebar": "对话侧栏",
+  "tuning.applies.immediate": "保存后立即生效。",
+  "tuning.applies.round": "任务轮次开始时生效。同轮续接沿用原值。",
   "tuning.group.maintenance": "后台维护",
   "tuning.applies.session": "新建执行会话时生效。",
   "tuning.applies.request": "下一次请求生效。",
@@ -1022,6 +1025,11 @@ const messages: Record<string, string> = {
 
   "tuning.field.document_edit_bytes": "文档编辑的独立验收阈值",
   "tuning.hint.document_edit_bytes": "文档累计替换超过此字节数后，必须独立进行语义验收。设为 0 时每次文档编辑都要验收。源码和配置变更始终需要验收。",
+
+  "tuning.field.recent_tasks_limit": "近期列表容量",
+  "tuning.hint.recent_tasks_limit": "近期列表中展示的对话数量，未读和运行中的对话始终保留。",
+  "tuning.field.task_group_rows": "每组对话预览行数",
+  "tuning.hint.task_group_rows": "展开工作区或全部对话前，摘要中显示的行数。",
 
   // ---- Plugins ----
   "plugins.fields": "插件参数",

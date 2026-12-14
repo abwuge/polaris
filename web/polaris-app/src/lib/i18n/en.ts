@@ -857,6 +857,9 @@ export const enMessages = {
   "tuning.applies.subscription": "Applies the next time a task snapshot is loaded.",
   "tuning.applies.server": "Restart the server to apply changes.",
   "tuning.applies.operation": "Applies to the next operation.",
+  "tuning.group.sidebar": "Conversation sidebar",
+  "tuning.applies.immediate": "Applies as soon as you save.",
+  "tuning.applies.round": "Applies when a task turn starts. Resuming the same turn keeps its original value.",
   "tuning.group.maintenance": "Background maintenance",
   "tuning.applies.session": "Applies to new execution sessions.",
   "tuning.applies.request": "Applies to the next request.",
@@ -1022,6 +1025,11 @@ export const enMessages = {
 
   "tuning.field.document_edit_bytes": "Document review threshold",
   "tuning.hint.document_edit_bytes": "Require a separate semantic review once cumulative document replacements exceed this size. Set to 0 to review every document edit. Source and configuration edits always need review.",
+
+  "tuning.field.recent_tasks_limit": "Recent conversations",
+  "tuning.hint.recent_tasks_limit": "Number of recent conversations shown. Unread and running conversations always stay visible.",
+  "tuning.field.task_group_rows": "Rows per conversation group",
+  "tuning.hint.task_group_rows": "Number of rows shown before expanding a workspace or all conversations.",
 
   // ---- Plugins ----
   "plugins.fields": "Plugin settings",
