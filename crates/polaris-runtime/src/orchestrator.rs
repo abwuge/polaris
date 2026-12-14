@@ -397,21 +397,40 @@ impl Orchestrator {
             let interrupted_action = pending_effect.as_deref().map(|effect| format!(
                 "\nInterrupted action (historical data): {effect}. No completed result was saved. Check its actual outcome before deciding what remains; do not replay it merely because execution was interrupted."
             ));
-            let mut root_need=None;
+            let (requests, delivery) = if followup || recovery.is_some() {
+                self.store.followup_context(id, root.id).await?
+            } else {
+                Default::default()
+            };
+            let root_need = (!requests.is_empty()).then(|| {
+                requests.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n")
+            });
+            // The guidance stream carries the original text, quotes and images
+            // once. Identify this turn's work without copying those messages.
+            let request_ids = || requests.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ");
             let root_followup = if followup {
-                let (requests, deliveries) = self.store.followup_context(id, root.id).await?;
-                if !requests.is_empty(){root_need=Some(requests.join("\n"));}
-                let previous_outcome=round.prior_root.as_ref().map_or(root.result.as_str(), |node| node.result.as_str());
-                let deliveries=deliveries.into_iter().filter(|reply| reply.trim()!=previous_outcome.trim()).collect::<Vec<_>>();
-                let context = format!(
-                    "This is a new turn in the existing conversation. The latest requests below are the work for this turn. Earlier goals and accepted replies are context; do not repeat or redo them unless the latest request calls for it. Use tools for requested work and answer questions normally. Previous task status: {:?}. Use reply to answer the current request while preserving the previous outcome. Use done only when you have actually completed the work whose outcome should change. All delivery actions enforce the same current verification obligations.\nPrevious outcome: {}\nRecent accepted replies: {}\nLatest requests, in order: {}{}",
-                    previous_status.unwrap(), previous_outcome,
-                    serde_json::to_string(&deliveries).unwrap_or_default(),
-                    serde_json::to_string(&requests).unwrap_or_default(),
-                    interrupted_action.as_deref().unwrap_or_default(),
+                let current = if requests.is_empty() {
+                    "Handle new coordination within the existing assignment. No new user request accompanied it.".to_owned()
+                } else {
+                    format!("Work on the addressed user messages with these IDs in order: [{}].", request_ids())
+                };
+                let mut context = format!(
+                    "This is a new turn. {current} Earlier goals and accepted replies are context. Revisit them only if requested. Previous task status: {:?}. Use reply to preserve the previous outcome. Use done when completed work changes that outcome. Verify the current work before delivery.",
+                    previous_status.unwrap(),
                 );
+                if !has_execution || previous_status != Some(TaskStatus::Succeeded) {
+                    let outcome = round.prior_root.as_ref().map_or(&root.result, |node| &node.result);
+                    context.push_str(&format!("\nPrevious outcome: {outcome}"));
+                    if let Some(reply) = delivery.filter(|reply| reply.trim() != outcome.trim()) {
+                        context.push_str(&format!("\nRecent accepted reply: {reply}"));
+                    }
+                }
+                if let Some(action) = interrupted_action { context.push_str(&action); }
                 let original_goal = goal.text;
-                goal.text = format!("Original request: {original_goal}\n{context}");
+                goal.text = format!("Original request: {original_goal}");
+                for request in requests.iter().filter(|m| !m.private) {
+                    goal.text.push_str(&format!("\nCurrent request: {}", request.content));
+                }
                 root.instruction = goal.text.clone();
                 Some((original_goal, context))
             } else if let Some(recovery) = recovery {
@@ -423,12 +442,10 @@ impl Orchestrator {
                     "{action} the latest unfinished request in this existing conversation, or the original request if there is no follow-up. Apply the latest addressed user corrections, inspect the current workspace, and preserve completed work. Previous outcome: {}",
                     root.result,
                 );
-                let (requests, _) = self.store.followup_context(id, root.id).await?;
-                if !requests.is_empty(){root_need=Some(requests.join("\n"));}
                 if !requests.is_empty() {
                     context.push_str(&format!(
-                        "\nCurrent unfinished requests (oldest first): {}. Resume these requests using the completed work as context; do not restart the original request.",
-                        serde_json::to_string(&requests).unwrap_or_default(),
+                        "\nResume the addressed user messages with these IDs in order: [{}]. Preserve completed work.",
+                        request_ids(),
                     ));
                 }
                 if let Some(action) = interrupted_action {

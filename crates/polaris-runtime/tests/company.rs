@@ -127,7 +127,7 @@ async fn assistant_followup_extends_the_previous_request() {
         checks: vec![],
     }).await.unwrap();
     assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
-    store.send_user_message(task, uuid::Uuid::new_v4(), "Explain the next change".into(),
+    let current = store.send_user_message(task, uuid::Uuid::new_v4(), "Explain the next change".into(),
         vec![], false, None).await.unwrap();
     store.set_task_status(task, TaskStatus::Running).await.unwrap();
     let followup = runner.run_followup(task, TaskStatus::Succeeded).await.unwrap();
@@ -144,10 +144,12 @@ async fn assistant_followup_extends_the_previous_request() {
     assert_eq!(calls.len(), 2);
     assert!(calls[1].response_input().starts_with(&calls[0].response_input()));
     assert_eq!(calls[1].prompt_cache_key, calls[0].prompt_cache_key);
-    assert!(calls[1].messages.iter().skip(calls[0].messages.len()).any(|item|
-        item.content.contains("The latest requests below are the work for this turn")
-            && item.content.contains("Explain the next change")),
-        "the first reused request must explicitly set the current turn's goal, not merely carry chat guidance");
+    let delta = &calls[1].messages[calls[0].messages.len()..];
+    let id = current.id.to_string();
+    assert!(delta.iter().any(|m| m.content.contains("Work on the addressed user messages")
+        && m.content.contains(&id)), "the new turn must explicitly select the current request");
+    assert!(delta.iter().any(|m| m.content.contains(&id) && m.content.contains(&current.content)));
+    assert_eq!(delta.iter().map(|m| m.content.matches(&current.content).count()).sum::<usize>(), 1);
 }
 
 #[tokio::test]
@@ -173,6 +175,7 @@ async fn retry_after_failed_acceptance_extends_the_live_request() {
     assert_eq!(retry.prompt_cache_key, last.prompt_cache_key);
     assert!(retry.response_input().starts_with(&last.response_input()));
     assert!(retry.messages.iter().any(|message| message.content.contains("Retry the latest unfinished request")));
+    assert_eq!(retry.messages.iter().map(|m| m.content.matches(&guidance.content).count()).sum::<usize>(), 1);
     assert_eq!(std::fs::read_to_string(work.path().join("required.txt")).unwrap(), "done");
 }
 
@@ -1297,6 +1300,8 @@ async fn assistant_replies_and_hands_off_guidance_while_a_child_is_blocked() {
         })
         .unwrap();
     assert_eq!(reply_context["children"][0]["id"], json!(child));
+    assert_eq!(reply_context["user_message"]["id"], json!(message.id));
+    assert_eq!(calls[1].messages.iter().map(|m| m.content.matches(&message.content).count()).sum::<usize>(), 1);
     assert!(reply_context["children"][0]["latest_rejection"]
         .as_str()
         .unwrap()
@@ -2400,6 +2405,7 @@ async fn continuation_without_state_uses_only_visible_role_history_and_shell_eve
     for expected in ["Earlier addressed correction", "Previous accepted delivery", "Completed prerequisite observation", "detached-restart-fixture", "recorded exit code describes the shell only", "Check the actual outcome"] {
         assert!(input.contains(expected), "missing {expected}: {input}");
     }
+    assert_eq!(input.matches("Earlier addressed correction").count(), 1);
     assert!(!input.contains("Unrelated private request"));
     assert!(!input.contains("unrelated-private-command"));
     assert!(!work.path().join("detached-restart-fixture").exists());

@@ -57,6 +57,8 @@ impl RecoveryContext {
         let current: Vec<_> = self.requests.iter().filter(|m|m.deliveries.iter().any(|d|
             matches!(d.status,DeliveryStatus::Pending|DeliveryStatus::Processing))).collect();
         let current = if current.is_empty() { self.requests.last().into_iter().collect() } else { current };
+        // The addressed guidance stream supplies the original messages.
+        let current: Vec<_> = current.into_iter().map(|m| serde_json::json!({"id":m.id, "seq":m.seq})).collect();
         let cursor = |m:&ChatMessage| serde_json::json!({"seq":m.seq,"offset":0});
         let range = |rows:&[ChatMessage]| serde_json::json!({
             "count":rows.len(),"first":rows.first().map(cursor),"last":rows.last().map(cursor)
@@ -757,7 +759,7 @@ impl Store {
         &self,
         task: TaskId,
         role: AgentId,
-    ) -> Result<(Vec<String>, Vec<String>)> {
+    ) -> Result<(Vec<ChatMessage>, Option<String>)> {
         let mut query = Self::role_chat_query(task, role);
         query.push(" AND (m.sender_type='user' OR m.kind='delivery')");
         let history = self.read_chat(query).await?;
@@ -776,9 +778,8 @@ impl Store {
                 .into_iter()
                 // Peer coordination enters through addressed guidance, not the user-request goal.
                 .filter(|message| matches!(message.sender, ChatSender::User))
-                .map(|message| message.content)
                 .collect(),
-            previous.into_iter().map(|message| message.content).collect(),
+            previous.map(|message| message.content),
         ))
     }
 
@@ -2128,8 +2129,9 @@ mod tests {
         assert_eq!(review.iter().map(|m| m["content"].as_str().unwrap()).collect::<Vec<_>>(),
             ["unfinished", "correction"]);
         let (requests, previous) = store.followup_context(task, worker).await.unwrap();
-        assert_eq!(requests, ["unfinished", "private", "later"]);
-        assert_eq!(previous, ["accepted"]);
+        assert_eq!(requests.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            ["unfinished", "private", "later"]);
+        assert_eq!(previous.as_deref(), Some("accepted"));
         let pending = store.pending_chat_agents(task, root.id).await.unwrap();
         assert_eq!(pending.iter().map(|node| node.id).collect::<Vec<_>>(), [worker]);
         store.complete_role_deliveries(task, worker, latest.seq).await.unwrap();

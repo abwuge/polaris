@@ -1154,10 +1154,8 @@ impl Executor {
         &self.model
     }
 
-    pub(crate) fn begin_waiting_request(&mut self, context: serde_json::Value) {
-        if let Some(text)=context.pointer("/user_message/content").and_then(|s|s.as_str()){
-            self.waiting_need=Some(text.to_owned());
-        }
+    pub(crate) fn begin_waiting_request(&mut self, context: serde_json::Value, need: Option<&str>) {
+        self.waiting_need = need.map(str::to_owned);
         self.state.current_phase = None;
         self.append_context(context.to_string());
     }

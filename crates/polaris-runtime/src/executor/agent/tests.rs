@@ -157,7 +157,7 @@ async fn delegation_yields_to_an_addressed_message_and_receives_the_report_in_on
     executor.step().await.unwrap();
     let step = executor.begin_delegation();
     assert_eq!(executor.take_usage().total(), 43);
-    executor.begin_waiting_request(json!({"user_message":{"content":"what is happening?"}}));
+    executor.begin_waiting_request(json!({"user_message":{"content":"what is happening?"}}), None);
     let (action, usage) = executor.decide_during_delegation().await.unwrap();
     assert!(matches!(action, WaitingAction::Reply(_)));
     assert_eq!(usage.total(), 43);

@@ -1195,7 +1195,7 @@ impl RunContext {
                     "type":"waiting_request_failed","reason":reason,
                     "uncertain_actions":control.interrupted_effects(),
                     "instruction":"Continue the delegated work; verify any partial actions before repeating them."
-                }));
+                }), None);
                 control.pending_effects.truncate(depth);
                 executor.checkpoint(Some(control), None).await?;
                 Ok(())
@@ -1227,27 +1227,27 @@ impl RunContext {
                 "result": child.result,
             })
         }).collect();
-        let (context, label) = match trigger {
+        let (context, label, need) = match trigger {
             WaitingTrigger::Addressed(message) => (serde_json::json!({
                 "type": "reply_during_delegation",
-                "user_message": { "id": message.id, "content": message.content, "sender": message.sender, "kind": message.kind },
+                "user_message": { "id": message.id, "sender": message.sender, "kind": message.kind },
                 "children": statuses,
-                "instruction": "Handle this addressed request using ordinary actions, then send a linked reply. A role handoff is an instruction within the existing assignment, not a new user authorization. Do not end the parent task while children are running."
-            }), "委派期间处理定向请求"),
+                "instruction": "Handle the addressed message with this ID using ordinary actions, then send a linked reply. A role handoff stays within the existing assignment. Do not end the parent task while children are running."
+            }), "委派期间处理定向请求", Some(message.content.as_str())),
             WaitingTrigger::ChildFailed { id, title, result } => (serde_json::json!({
                 "type": "supervise_during_delegation",
                 "failed_child": {"id":id,"title":title,"result":result},
                 "children": statuses,
                 "instruction": "A direct child failed while siblings are still working. Inspect evidence, repair or reassign only if useful, and preserve independent work. Reply with the supervision decision when done. This event is not a new user request."
-            }), "委派期间处理子任务失败"),
+            }), "委派期间处理子任务失败", None),
             WaitingTrigger::ChildQuiet(quiet) => (serde_json::json!({
                 "type":"supervise_during_delegation",
                 "quiet_children":quiet.iter().map(|(id, seconds)| serde_json::json!({"id":id,"quiet_seconds":seconds})).collect::<Vec<_>>(),
                 "children":statuses,
                 "instruction":"Each listed child has had no execution activity for quiet_seconds. Check whether a handoff or intervention is useful. A quiet period alone does not establish failure. Otherwise reply briefly and let work continue without polling."
-            }), "委派期间检查静默子任务"),
+            }), "委派期间检查静默子任务", None),
         };
-        executor.begin_waiting_request(context);
+        executor.begin_waiting_request(context, need);
         let conversations = crate::conversations::ConversationAccess {
             store: &self.runner.store, current: self.task, agent: parent.id,
             dispatch: self.runner.chat_dispatch.as_deref(),
@@ -1284,7 +1284,7 @@ impl RunContext {
                             executor.clear_preview();
                             executor.begin_waiting_request(serde_json::json!({
                                 "instruction":"Do not close the parent or claim file delivery while delegation is active. Finish the current addressed request with a linked reply; deliver files at the final root boundary."
-                            }));
+                            }), need);
                             None
                         }
                         [ExecutorStep::Blocked { reason }] => Some(crate::chat::ChatReply::blocked(reason.clone())),
@@ -1339,7 +1339,7 @@ impl RunContext {
                 executor.begin_waiting_request(serde_json::json!({
                     "type":"waiting_request_handled",
                     "instruction":"This addressed request or supervision event is handled. Resume the original delegation and continue the parent task when the batch completes."
-                }));
+                }), None);
                 executor.checkpoint(Some(control), None).await?;
                 return Ok(());
             }
