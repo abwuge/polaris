@@ -31,6 +31,7 @@ pub(crate) struct ReviewContext<'a> {
     pub workspace: &'a Path,
     pub task_tokens_left: Option<u64>,
     pub information_need: &'a str,
+    pub review_reasons: &'a [String],
     pub accepted: Option<&'a polaris_core::ChatMessage>,
 }
 
@@ -166,15 +167,17 @@ impl QualityGate {
         let model = execution.as_ref().map_or(&self.model, |context| context.model);
         let accepted = execution.as_ref().and_then(|context|context.accepted);
         let boundary = accepted.map(|message|message.id);
+        // An independent check adds a reason for review, not a new assignment.
+        let review_reasons = execution.as_ref().map_or(&[][..], |context| context.review_reasons);
         // Hash directly from borrowed inputs. A review can contain megabytes of
         // receipts, which do not need a second JSON tree and a temporary string.
         let scope = signature((
-            task_id, evidence.subject, boundary, model, dod, evidence.proposal,
+            task_id, evidence.subject, boundary, model, dod, evidence.goal, evidence.proposal,
             evidence.workspace_changes, evidence.events, execution.as_ref().map(|context|
                 (context.workspace.as_os_str().as_encoded_bytes(), context.information_need)),
         ));
         let evidence_signature = signature((
-            &scope, evidence.goal, evidence.tool_output, check_results,
+            &scope, review_reasons, evidence.tool_output, check_results,
         ));
         if let Some((signature, verdict)) = &history.last_verdict {
             if signature == &evidence_signature {
@@ -197,8 +200,7 @@ impl QualityGate {
             .iter()
             .map(|check| {
                 let mut value = serde_json::to_value(check).expect("check result is serializable");
-                let payload = value.to_string();
-                let id = format!("check:{}", crate::util::hash(&payload));
+                let id = format!("check:{}", signature(&value));
                 value["evidence_id"] = id.clone().into();
                 (id, value)
             })
@@ -206,14 +208,9 @@ impl QualityGate {
         let outputs: Vec<_> = evidence
             .tool_output
             .iter()
-            .map(|output| {
-                let id = format!("output:{}", crate::util::hash(output));
-                (
-                    id.clone(),
-                    serde_json::json!({"evidence_id": id, "excerpt": output}),
-                )
-            })
+            .map(|output| (format!("output:{}", crate::util::hash(output)), output.as_str()))
             .collect();
+        let receipts = Receipts { outputs: &outputs, checks: &checks };
         let mut spent = TokenUsage::default();
         // References may be chosen for new evidence before its first send.
         // An earlier review request and reply are never replaced by a new one.
@@ -222,44 +219,33 @@ impl QualityGate {
             .min(execution.as_ref().and_then(|c|c.task_tokens_left).unwrap_or(u64::MAX));
         let mut agent_session = None;
         let mut known_checks = HashSet::new();
-        let mut new_outputs = Vec::new();
         if let Some(prior) = previous.filter(|prior| {
             reviewer.is_some() && prior.scope == scope
                 && check_results.last().is_some_and(|check|
                     check.review_intent.is_some() && check.command == prior.command)
                 && prior.checks.iter().all(|id| checks.iter().any(|(now, _)| now == id))
         }) {
-            // QA receipts precede descendant reports in the query. Inserting a
-            // receipt there must not resend the reports. Any withdrawal or
-            // reordering of the original evidence invalidates the session.
-            let mut listed = prior.history.last_output_ids.iter().peekable();
-            for output in &outputs {
-                if listed.next_if_eq(&&output.0).is_none() {
-                    new_outputs.push(output);
-                }
-            }
-            if listed.next().is_none() {
-                history = prior.history;
-                known_checks = prior.checks;
-                agent_session = Some(prior.session);
-            }
+            history = prior.history;
+            known_checks = prior.checks;
+            agent_session = Some(prior.session);
         }
+        let new_outputs = history.additions(&outputs, boundary).unwrap_or_else(|| {
+            // Withdrawal or reordering invalidates a live agent's scope.
+            if agent_session.take().is_some() { history = ReviewHistory::default(); }
+            outputs.iter().collect()
+        });
         let continuing = agent_session.is_some();
-        if !continuing {
-            let overlap = history.listed_prefix(&outputs, accepted);
-            new_outputs = outputs[overlap..].iter().collect();
-        }
         let new_bytes = new_outputs.iter().filter(|(id, _)| !history.evidence_ids.contains(id))
-            .map(|(_, value)| value["excerpt"].as_str().map_or(0, |s|s.len() as u64)).sum::<u64>();
+            .map(|(_, text)| text.len() as u64).sum::<u64>();
         let mut by_reference = new_bytes > initial_receipt_room;
         let mut opened = HashSet::new();
-        let mut requested: Option<Vec<String>> = None;
+        let mut requested: Option<Vec<serde_json::Value>> = None;
         let mut unconfirmed = false;
         let parsed = loop {
             let from_history = recovered.is_some();
             let submission = || history.submission(&evidence, &checks, &missing_checks, &new_outputs, accepted,
                 SubmissionOptions {
-                    tuning: &tuning,
+                    tuning: &tuning, review_reasons,
                     by_reference, workspace: execution.is_some(), unconfirmed,
                     fresh_session: reviewer.is_some() && !continuing,
                     known_checks: continuing.then_some(&known_checks),
@@ -268,16 +254,15 @@ impl QualityGate {
                 parse_response::<ReviewDecision>(response)?
             } else if let Some(reviewer) = reviewer {
                 agent::review(
-                    reviewer, model, submission(), agent::Receipts { outputs: &outputs, checks: &checks },
+                    reviewer, model, submission(), receipts,
                     execution.as_ref().map(|context| context.frame(dod, spent)),
                     &mut agent_session,
                 ).await?
             } else {
-                let submission = if let Some(ids) = &requested {
+                let submission = if let Some(originals) = &requested {
                     Message { role: Role::User, images: vec![],
                         content: serde_json::json!({
-                            "opened_evidence": outputs.iter().chain(&checks).filter(|(id,_)|ids.contains(id))
-                                .map(|(_,body)|body).collect::<Vec<_>>(),
+                            "opened_evidence": originals,
                             "review": "Continue the same acceptance review using these requested original receipts."
                         }).to_string() }
                 } else {
@@ -287,8 +272,8 @@ impl QualityGate {
                 let turn_id=uuid::Uuid::new_v4();
                 let mut next=history.clone();
                 next.last_turn=Some((evidence_signature.clone(),turn_id));
-                if let Some(ids)=&requested {
-                    next.evidence_ids.extend(ids.iter().cloned());
+                if requested.is_some() {
+                    next.evidence_ids.extend(opened.iter().cloned());
                 } else {
                     next.record_submission(task_id, &evidence, boundary, &outputs);
                     if !by_reference {next.evidence_ids.extend(new_outputs.iter().map(|(id,_)|id.clone()));}
@@ -304,7 +289,7 @@ impl QualityGate {
                 match result {
                     Ok(response) => {
                         history=next;
-                        if let Some(ids)=requested.take() {opened.extend(ids);}
+                        requested = None;
                         parse_response::<ReviewDecision>(response)?
                     }
                     // Only the as-yet unsent submission may be reduced to source
@@ -351,8 +336,10 @@ impl QualityGate {
                 ReviewDecision::Open {open_evidence}=>{
                     let mut next=Vec::new();
                     for id in open_evidence {
-                        if outputs.iter().chain(&checks).any(|(known,_)|*known==id) && !opened.contains(&id) && !next.contains(&id) {
-                            next.push(id);
+                        if opened.contains(&id) { continue; }
+                        if let Some(original) = receipts.original(&id) {
+                            opened.insert(id);
+                            next.push(original);
                         }
                     }
                     if next.is_empty() {
@@ -384,8 +371,25 @@ impl QualityGate {
     }
 }
 
+// Retain a borrowed reference to every tool body. Most are only ever
+// represented by their IDs, including on native review continuations.
+#[derive(Clone, Copy)]
+struct Receipts<'a> {
+    outputs: &'a [(String, &'a str)],
+    checks: &'a [(String, serde_json::Value)],
+}
+
+impl Receipts<'_> {
+    fn original(&self, id: &str) -> Option<serde_json::Value> {
+        self.outputs.iter().find(|(known, _)| known == id)
+            .map(|(_, text)| serde_json::json!({"evidence_id":id, "excerpt":text}))
+            .or_else(|| self.checks.iter().find(|(known, _)| known == id).map(|(_, value)| value.clone()))
+    }
+}
+
 struct SubmissionOptions<'a> {
     tuning: &'a polaris_core::RuntimeTuning,
+    review_reasons: &'a [String],
     by_reference: bool,
     workspace: bool,
     unconfirmed: bool,
@@ -396,7 +400,7 @@ struct SubmissionOptions<'a> {
 impl ReviewHistory {
     fn record_submission(
         &mut self, task: TaskId, evidence: &AcceptanceEvidence<'_>,
-        boundary: Option<uuid::Uuid>, outputs: &[(String, serde_json::Value)],
+        boundary: Option<uuid::Uuid>, outputs: &[(String, &str)],
     ) {
         self.accepted_boundary = boundary;
         self.task = Some(task);
@@ -407,15 +411,15 @@ impl ReviewHistory {
         self.last_output_ids = outputs.iter().map(|(id, _)| id.clone()).collect();
     }
 
-    fn listed_prefix(&self, outputs: &[(String, serde_json::Value)], accepted: Option<&polaris_core::ChatMessage>) -> usize {
-        if self.task.is_none() || self.accepted_boundary != accepted.map(|message|message.id) {
-            return 0;
-        }
-        let previous = &self.last_output_ids;
-        (0..=previous.len().min(outputs.len())).rev().find(|&count| {
-            previous[previous.len() - count..].iter()
-                .eq(outputs[..count].iter().map(|(id, _)| id))
-        }).unwrap_or(0)
+    /// A new check can be inserted before the unchanged descendant reports.
+    /// Walk the prior sequence once and send only the inserted observations.
+    fn additions<'a>(
+        &self, outputs: &'a [(String, &'a str)], boundary: Option<uuid::Uuid>,
+    ) -> Option<Vec<&'a (String, &'a str)>> {
+        if self.task.is_none() || self.accepted_boundary != boundary { return None; }
+        let mut previous = self.last_output_ids.iter().peekable();
+        let added = outputs.iter().filter(|(id, _)| previous.next_if_eq(&id).is_none()).collect();
+        previous.next().is_none().then_some(added)
     }
 
     fn submission(
@@ -423,7 +427,7 @@ impl ReviewHistory {
         evidence: &AcceptanceEvidence<'_>,
         checks: &[(String, serde_json::Value)],
         missing_checks: &[String],
-        outputs: &[&(String, serde_json::Value)],
+        outputs: &[&(String, &str)],
         accepted: Option<&polaris_core::ChatMessage>,
         options: SubmissionOptions<'_>,
     ) -> Message {
@@ -465,16 +469,13 @@ impl ReviewHistory {
             }
             receipt
         };
-        let encode_output = |(id, value): &(String, serde_json::Value)| {
+        let encode_output = |(id, text): &(String, &str)| {
             if self.evidence_ids.contains(id) {
                 return serde_json::json!({"evidence_id": id});
             }
             if !by_reference {
-                return value.clone();
+                return serde_json::json!({"evidence_id": id, "excerpt": text});
             }
-            let Some(text) = value["excerpt"].as_str() else {
-                return value.clone();
-            };
             let original = serde_json::from_str::<serde_json::Value>(text).ok();
             let operation = original
                 .as_ref()
@@ -506,6 +507,9 @@ impl ReviewHistory {
             "checks_without_current_receipt": missing_checks,
             "check_results": checks.iter().map(encode_check).collect::<Vec<_>>(),
         });
+        if !options.review_reasons.is_empty() {
+            update["review_reasons"] = serde_json::json!(options.review_reasons);
+        }
         if options.known_checks.is_some() {
             update["review"] = "Continue the same review with updated check results. The proposal, criteria and workspace snapshot are unchanged.".into();
         } else {
@@ -607,8 +611,8 @@ mod tests {
         let second = AgentId::new();
         let shared = "common check output and observations. ".repeat(120);
         for (subject, goal, evidence) in [
-            (first, "Fix layout", vec![shared.clone()]),
-            (first, "Fix layout", vec![shared.clone(), "new".into()]),
+            (first, "Fix layout", vec![shared.clone(), "descendant report".into()]),
+            (first, "Fix layout", vec![shared.clone(), "new".into(), "descendant report".into()]),
             (second, "Verify integration", vec![shared, "integrated".into()]),
         ] {
             gate.evaluate(task, AcceptanceEvidence {
@@ -810,13 +814,15 @@ mod tests {
         let body=format!("{}ORIGINAL_RECEIPT_END","receipt line\n".repeat(6000));
         let id=format!("output:{}",crate::util::hash(&body));
         provider.answers.lock().unwrap().extend([
-            serde_json::json!({"open_evidence":[id]}).to_string(),
+            serde_json::json!({"open_evidence":[id,id]}).to_string(),
             serde_json::json!({"passed":true,"reason":"checked original"}).to_string(),
         ]);
         let gate=QualityGate::new(durable::scoped(provider.clone(),store.clone(),task,quality),
             ModelId::from("gpt-test"),store,quality);
         let dod=Verification {criteria:vec![],checks:vec![]};
-        let outputs=vec![body.clone()];
+        // The timeline retains both occurrences. An explicit request for
+        // their shared content ID should still return the body just once.
+        let outputs=vec![body.clone(),body.clone()];
         let (outcome,_)=gate.evaluate(task,AcceptanceEvidence{subject:Some(AgentId::new()),goal:"review evidence",
             dod:&dod,proposal:"verified delivery",workspace_changes:None,tool_output:&outputs,events:&[]},&[]).await.unwrap();
         assert!(outcome.passed);
@@ -828,6 +834,7 @@ mod tests {
         let appended=requests[1].response_input();
         assert_eq!(appended.len(),1);
         let update:serde_json::Value=serde_json::from_str(appended[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(update["opened_evidence"].as_array().unwrap().len(),1);
         assert_eq!(update["opened_evidence"][0]["excerpt"],body);
         assert!(update.get("review_subject").is_none());
     }

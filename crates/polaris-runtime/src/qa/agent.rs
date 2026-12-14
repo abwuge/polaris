@@ -1,6 +1,6 @@
 //! A reviewer gets one fresh snapshot of one deliverable. It can look up
 //! originals, but only the orchestrator may launch an independent check.
-use super::{ParsedOutcome, ReviewCheck, ReviewDecision};
+use super::{ParsedOutcome, Receipts, ReviewCheck, ReviewDecision};
 use crate::{
     acquisition::{Frame, FRAME},
     llm::{agent_evidence, LlmError, Message, ModelId, TokenUsage},
@@ -10,21 +10,12 @@ use polaris_plugin_sdk::agent::{AgentAssignment, AgentClient};
 use serde::Deserialize;
 use serde_json::Value;
 
-pub(super) struct Receipts<'a> {
-    pub outputs: &'a [(String, Value)],
-    pub checks: &'a [(String, Value)],
-}
-
 #[async_trait::async_trait]
 impl agent_evidence::Evidence for Receipts<'_> {
     async fn open(&self, ids: &[String]) -> Result<Vec<Value>, LlmError> {
         ids.iter()
             .map(|id| {
-                self.outputs
-                    .iter()
-                    .chain(self.checks)
-                    .find(|(known, _)| known == id)
-                    .map(|(_, value)| value.clone())
+                self.original(id)
                     .ok_or_else(|| LlmError::Provider("质检只能打开本次交付提供的证据".into()))
             })
             .collect()

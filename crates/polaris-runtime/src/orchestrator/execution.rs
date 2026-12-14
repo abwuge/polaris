@@ -806,14 +806,13 @@ impl RunContext {
                         let information_need = if addressed.is_empty() && !current_turn {
                             assignment.to_owned()
                         } else { addressed.join("\n") };
-                        let mut review_goal = if current_turn {
+                        let review_goal = if current_turn {
                             format!("Review only the current public addressed requests below. Earlier accepted work is context, not a new acceptance criterion. Do not require it to be repeated.\nCurrent requests: {}", serde_json::to_string(&guidance).unwrap_or_default())
                         } else {
                             format!("Review actual completion of the assignment, including the current public addressed requests.\nAssigned goal: {assignment}\nPublic addressed guidance: {}", serde_json::to_string(&guidance).unwrap_or_default())
                         };
                         review_reasons.sort();
                         review_reasons.dedup();
-                        review_goal.push_str(&format!("\nRequired independent review scope: {}", review_reasons.join("; ")));
                         // Publish the assistant's already-outputted reply immediately so QA
                         // never hides or blocks it while running independent verification.
                         if is_root {
@@ -884,7 +883,7 @@ impl RunContext {
                                         events: &execution_events,
                                     },
                                     check_results,
-                                    Some(crate::qa::ReviewContext{model:&binding.model, workspace:&workspace, task_tokens_left:review_tokens_left, information_need:&information_need, accepted:accepted.as_ref()}),
+                                    Some(crate::qa::ReviewContext{model:&binding.model, workspace:&workspace, task_tokens_left:review_tokens_left, information_need:&information_need, review_reasons:&review_reasons, accepted:accepted.as_ref()}),
                                     &mut live_review,
                                 ).await?;
                                 // The same reason also appears in completed role activity.

@@ -167,7 +167,7 @@ async fn only_a_fresh_check_decision_reaches_the_orchestrator() {
             model: &model,
             workspace: dir.path(),
             task_tokens_left: left,
-            information_need: "review",
+            information_need: "review", review_reasons: &[],
             accepted: None,
         })
     };
@@ -261,7 +261,8 @@ async fn orchestrator_sends_real_check_back_to_the_same_native_reviewer() {
     assert_eq!(reviewer.assignments.lock().unwrap().len(), 1);
     let replies = reviewer.replies.lock().unwrap();
     assert!(matches!(&replies[..], [AgentInput::Message { text, .. }]
-        if text.contains("measurement-log") && !text.contains("Report written")));
+        if text.contains("measurement-log") && !text.contains("Report written")
+            && !text.contains("Write report.txt and check it") && text.contains("independent workspace check")));
 }
 
 fn check_result(command: &str) -> CheckResult {
@@ -298,7 +299,7 @@ async fn first_independent_check_can_supply_the_sessions_first_receipt() {
             workspace_changes: None, tool_output: &[], events: &[],
         }, &results, Some(ReviewContext {
             model: &model, workspace: dir.path(), task_tokens_left: None,
-            information_need: "validate existing result", accepted: None,
+            information_need: "validate existing result", review_reasons: &[], accepted: None,
         }), &mut pending).await.unwrap();
         if pass == 0 {
             assert!(matches!(step, ReviewStep::Check(_)));
@@ -359,7 +360,7 @@ async fn agent_continues_after_each_check_and_opens_each_original_once() {
                     model: &model,
                     workspace: dir.path(),
                     task_tokens_left: None,
-                    information_need: "actual request",
+                    information_need: "actual request", review_reasons: &[],
                     accepted: None,
                 }),
                 &mut pending,
@@ -419,7 +420,7 @@ async fn agent_continues_after_each_check_and_opens_each_original_once() {
 
 #[tokio::test]
 async fn agent_discards_pending_review_when_scope_or_receipts_change() {
-    for change in ["candidate", "subject", "model", "withdrawn", "missing check"] {
+    for change in ["candidate", "subject", "goal", "model", "withdrawn", "missing check"] {
         let client = Script::new(vec![
             vec![
                 Text(r#"{"run_check":{"command":"probe","intent":"verify probe"}}"#.into()),
@@ -441,7 +442,7 @@ async fn agent_discards_pending_review_when_scope_or_receipts_change() {
                 task,
                 AcceptanceEvidence {
                     subject: if changed("subject") { Some(AgentId::new()) } else { subject },
-                    goal: "Review current work",
+                    goal: if changed("goal") { "Review new work" } else { "Review current work" },
                     dod: &dod,
                     proposal: if changed("candidate") { "revision" } else { "first" },
                     workspace_changes: None,
@@ -453,7 +454,7 @@ async fn agent_discards_pending_review_when_scope_or_receipts_change() {
                     model: if changed("model") { &other } else { &model },
                     workspace: dir.path(),
                     task_tokens_left: None,
-                    information_need: "request",
+                    information_need: "request", review_reasons: &[],
                     accepted: None,
                 }),
                 &mut pending,
@@ -500,7 +501,7 @@ async fn unfinished_ambiguous_or_unauthorized_review_never_passes() {
     let count = scripts.len();
     let client = Script::new(scripts);
     for _ in 0..count {
-        let outputs = [("id".into(), Value::String("current".into()))];
+        let outputs = [("id".into(), "current")];
         let result = review(
             &*client,
             &ModelId::new("reviewer"),
