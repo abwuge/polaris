@@ -16,22 +16,46 @@ fn responses_usage(value: &serde_json::Value) -> TokenUsage {
     }
 }
 
-pub fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .read_timeout(std::time::Duration::from_secs(300))
-        .build()
-        .expect("HTTP client")
+/// Reuse one pair of connection pools per timeout policy. Authentication
+/// stays on each request. A bounded generation cannot follow a redirect or
+/// retry a POST without a new reservation from the runtime.
+#[derive(Clone)]
+pub struct Transport {
+    regular: reqwest::Client,
+    bounded: reqwest::Client,
+    pub(crate) connect: std::time::Duration,
+    pub(crate) idle: std::time::Duration,
 }
 
-/// A bounded inference may not transparently submit another POST. The runtime
-/// obtains a new durable reservation for each retry.
-pub fn single_attempt_http() -> &'static reqwest::Client {
-        static SINGLE: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-        SINGLE.get_or_init(|| reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .read_timeout(std::time::Duration::from_secs(300)).build().expect("bounded HTTP client"))
+impl Transport {
+    pub fn new(connect: std::time::Duration, idle: std::time::Duration) -> Self {
+        let builder = || reqwest::Client::builder().connect_timeout(connect).read_timeout(idle);
+        Self {
+            regular: builder().build().expect("HTTP client"),
+            bounded: builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()
+                .expect("bounded HTTP client"),
+            connect,
+            idle,
+        }
+    }
+
+    pub fn regular(&self) -> &reqwest::Client {
+        &self.regular
+    }
+
+    pub fn single_attempt(&self) -> &reqwest::Client {
+        &self.bounded
+    }
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        let policy = polaris_plugin_sdk::plugin_io::WorkerPolicy::default();
+        Self::new(policy.model_connect, policy.model_idle)
+    }
 }
 
 pub fn http_error(status: u16) -> String {

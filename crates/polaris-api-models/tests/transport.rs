@@ -364,14 +364,14 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
         .await;
         (first, compact, continuation)
     });
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let http = polaris_responses::Transport::default();
     let endpoint = format!("http://{address}/v1");
     let mut input = request();
     input.model.effort = ReasoningEffort::new("high").unwrap();
     input.system = Some("trusted instructions".into());
     input.prompt_cache_key = Some("same-cache-key".into());
     // Missing original replay is an error, never a reason to synthesize one.
-    assert!(polaris_responses::remote_compaction::compact(&http, &endpoint, "fixture-key", "fixture", input.clone(), None).await.is_err());
+    assert!(polaris_responses::remote_compaction::compact(http.regular(), &endpoint, "fixture-key", "fixture", input.clone(), None).await.is_err());
     let initial = polaris_responses::responses::complete(&http, &endpoint, Some("fixture-key"), "fixture", input.clone(), None).await.unwrap();
     let replay = initial.replay.unwrap();
     let original = replay.input.clone();
@@ -380,7 +380,7 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
     compact_request.system = None;
     compact_request.messages.clear();
     let compacted =
-        polaris_responses::remote_compaction::compact(&http, &endpoint, "fixture-key", "fixture", compact_request, None)
+        polaris_responses::remote_compaction::compact(http.regular(), &endpoint, "fixture-key", "fixture", compact_request, None)
             .await
             .unwrap();
     assert_eq!(compacted.output, expected.as_array().unwrap().clone());
@@ -639,7 +639,7 @@ async fn rejected_upgrade_uses_http_for_the_rest_of_the_execution() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let http = polaris_responses::Transport::default();
     let mut session = polaris_responses::responses_ws::Session::default();
     let worker = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
@@ -693,7 +693,18 @@ async fn websocket_idle_timeout_resets_on_frames_and_allows_replay() {
     use tokio_tungstenite::{accept_async, tungstenite::Message as Frame};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = executor_client(listener.local_addr().unwrap());
+    let home = tempfile::tempdir().unwrap();
+    let (tuning, receiver) = tokio::sync::watch::channel(polaris_core::RuntimeTuning::default());
+    let api = polaris_api_models::providers(home.path().into(), receiver).remove(0);
+    let profile = ProviderProfile {
+        id: "test".into(), name: "Test".into(), protocol: "openai".into(),
+        model_catalog_url: None, endpoint: format!("http://{}/v1", listener.local_addr().unwrap()),
+        default_model: "gpt-6-luna".into(),
+    };
+    api.set_api_key(&profile, "fixture-key").unwrap();
+    let _existing = api.client(&profile).await.unwrap();
+    tuning.send_modify(|t| t.model_idle_secs = 75);
+    let client = api.client(&profile).await.unwrap().execution_session().unwrap();
     let mut request = request();
     request.prompt_cache_key = Some("idle-timeout".into());
 
@@ -725,7 +736,11 @@ async fn websocket_idle_timeout_resets_on_frames_and_allows_replay() {
         assert_eq!(ws.next().await.unwrap().unwrap(), Frame::Pong(vec![tick]));
         assert!(!first.is_finished());
     }
-    // Active for 360 seconds. Only the next 300 seconds of silence time out.
+    // Active for 360 seconds. A keepalive does not reset the new client's
+    // 75-second model activity deadline.
+    advance(Duration::from_secs(30)).await;
+    ws.send(Frame::Ping(vec![7])).await.unwrap();
+    assert_eq!(ws.next().await.unwrap().unwrap(), Frame::Pong(vec![7]));
     clock_guard.abort();
     let result = first.await.unwrap();
     assert!(
@@ -738,8 +753,8 @@ async fn websocket_idle_timeout_resets_on_frames_and_allows_replay() {
         ),
         "{result:?}"
     );
-    assert!(start.elapsed() >= Duration::from_secs(660));
-    assert!(start.elapsed() < Duration::from_secs(661));
+    assert!(start.elapsed() >= Duration::from_secs(435));
+    assert!(start.elapsed() < Duration::from_secs(436));
 
     resume();
     timeout(Duration::from_secs(2), async {
@@ -909,7 +924,7 @@ async fn bounded_websocket_does_not_resubmit_after_server_accepts_without_a_rece
 #[tokio::test]
 async fn catalog_uses_configured_path_and_key_without_following_redirects() {
     let home = tempfile::tempdir().unwrap();
-    let api = polaris_api_models::providers(home.path().into()).remove(0);
+    let api = polaris_api_models::providers(home.path().into(), tokio::sync::watch::channel(Default::default()).1).remove(0);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let mut profile = ProviderProfile {
@@ -1026,7 +1041,7 @@ async fn scoped_http_fallback_is_sticky_and_sse_eof_keeps_a_completed_tool() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let http = polaris_responses::Transport::default();
     let worker = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let count = exchange(&mut socket, "/v1/responses/input_tokens", "application/json",
@@ -1046,7 +1061,7 @@ async fn scoped_http_fallback_is_sticky_and_sse_eof_keeps_a_completed_tool() {
     });
     let mut request = native_request();
     let mut session = Session::default();
-    assert!(input_token_bound(&http, &endpoint, None, "scope", &request).await.unwrap() > 99);
+    assert!(input_token_bound(http.regular(), &endpoint, None, "scope", &request).await.unwrap() > 99);
     let result = HTTP_FALLBACK.scope((), session.complete(&http, &endpoint, None, "scope", request.clone(), None))
         .await.unwrap();
     assert_eq!(result.tool_calls.len(), 1);

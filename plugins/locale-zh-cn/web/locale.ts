@@ -959,6 +959,13 @@ const messages: Record<string, string> = {
   "tuning.field.dream_interval_secs": "记忆整理检查间隔",
   "tuning.hint.dream_interval_secs": "两次后台记忆整理检查之间的最短间隔。",
 
+  "tuning.field.catalog_connect_secs": "模型目录连接超时",
+  "tuning.hint.catalog_connect_secs": "限制连接到模型列表服务所需的时间。",
+  "tuning.field.catalog_timeout_secs": "模型列表请求超时",
+  "tuning.hint.catalog_timeout_secs": "限制单次厂商标准模型列表请求的时间。",
+  "tuning.field.external_catalog_timeout_secs": "外部目录请求超时",
+  "tuning.hint.external_catalog_timeout_secs": "限制单次自定义目录请求的时间。",
+
   // ---- Plugins ----
   "plugins.fields": "插件参数",
   "plugins.hostTimeouts": "运行参数中也有宿主超时设置。任一端超时，当前请求即停止。",

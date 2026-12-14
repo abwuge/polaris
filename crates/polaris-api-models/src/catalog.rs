@@ -21,9 +21,11 @@ pub(crate) async fn fetch(
     profile: &ProviderProfile,
     base: &str,
     key: Option<&str>,
+    client: &reqwest::Client,
+    tuning: &polaris_core::RuntimeTuning,
 ) -> Result<Vec<ModelOption>> {
     let (url, seconds) = if let Some(raw) = &profile.model_catalog_url {
-        (validate_url(base, raw)?, 90)
+        (validate_url(base, raw)?, tuning.external_catalog_timeout_secs)
     } else {
         let path = if profile.protocol == "ollama" {
             "api/tags"
@@ -33,16 +35,10 @@ pub(crate) async fn fetch(
         (
             Url::parse(&format!("{}/{path}", base.trim_end_matches('/')))
                 .map_err(|_| anyhow!("API 地址无效"))?,
-            10,
+            tuning.catalog_timeout_secs,
         )
     };
-    // No redirect may forward a provider-specific authentication header to another origin.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(seconds))
-        .build()?;
-    let mut request = client.get(url);
+    let mut request = client.get(url).timeout(Duration::from_secs(seconds.into()));
     if let Some(key) = key {
         request = match profile.protocol.as_str() {
             "anthropic" => request

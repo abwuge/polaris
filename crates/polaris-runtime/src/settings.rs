@@ -51,6 +51,10 @@ impl Store {
         *self.tuning.borrow()
     }
 
+    pub fn subscribe_tuning(&self) -> tokio::sync::watch::Receiver<polaris_core::RuntimeTuning> {
+        self.tuning.subscribe()
+    }
+
     pub async fn list_providers(&self) -> Result<Vec<ProviderProfile>> {
         let rows = sqlx::query(
             "SELECT id, name, protocol, endpoint, default_model, url

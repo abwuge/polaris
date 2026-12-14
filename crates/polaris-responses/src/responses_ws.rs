@@ -7,7 +7,7 @@ use tokio::{
     net::TcpStream,
     sync::oneshot,
     task::JoinHandle,
-    time::timeout,
+    time::{timeout, timeout_at, Instant},
 };
 use tokio_tungstenite::{
     connect_async,
@@ -22,11 +22,9 @@ use tokio_tungstenite::{
 use polaris_plugin_sdk::llm::ReplayHistory;
 
 use crate::{
-    responses::{self, ResponseStream, STREAM_IDLE_TIMEOUT},
-    LlmError, LlmRequest, LlmResponse, TransientKind,
+    responses::{self, ResponseStream},
+    LlmError, LlmRequest, LlmResponse, TransientKind, Transport,
 };
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub struct Session {
@@ -49,7 +47,7 @@ impl IdleConnection {
                     frame = connection.socket.next() => match frame {
                         Some(Ok(Message::Ping(_))) => {
                             // Tungstenite queues the pong on read.
-                            if !matches!(timeout(CONNECT_TIMEOUT, connection.socket.flush()).await, Ok(Ok(()))) {
+                            if !matches!(timeout(connection.connect, connection.socket.flush()).await, Ok(Ok(()))) {
                                 return None;
                             }
                         }
@@ -71,6 +69,8 @@ impl IdleConnection {
 struct Connection {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     identity: ConnectionIdentity,
+    connect: Duration,
+    idle: Duration,
     turn_state: Option<String>,
     previous_id: Option<String>,
     committed: Option<ReplayHistory>,
@@ -91,7 +91,7 @@ enum ExchangeError {
 impl Session {
     pub async fn complete(
         &mut self,
-        http: &reqwest::Client,
+        http: &Transport,
         endpoint: &str,
         token: Option<&str>,
         scope: &str,
@@ -132,7 +132,7 @@ impl Session {
             for _ in 0..2 {
                 let mut connection = match existing.take() {
                     Some(connection) => connection,
-                    None => match Connection::open(&identity).await {
+                    None => match Connection::open(&identity, http).await {
                         Some(connection) => connection,
                         None => break,
                     },
@@ -205,7 +205,7 @@ impl ConnectionIdentity {
 }
 
 impl Connection {
-    async fn open(identity: &ConnectionIdentity) -> Option<Self> {
+    async fn open(identity: &ConnectionIdentity, transport: &Transport) -> Option<Self> {
         let mut request = identity.url.as_str().into_client_request().ok()?;
         let headers = request.headers_mut();
         if let Some(token) = &identity.bearer {
@@ -222,7 +222,7 @@ impl Connection {
             HeaderValue::from_str(&identity.cache_key).ok()?,
         );
 
-        let (socket, handshake) = timeout(CONNECT_TIMEOUT, connect_async(request))
+        let (socket, handshake) = timeout(transport.connect, connect_async(request))
             .await
             .ok()?
             .ok()?;
@@ -234,6 +234,8 @@ impl Connection {
         Some(Self {
             socket,
             identity: identity.clone(),
+            connect: transport.connect,
+            idle: transport.idle,
             turn_state,
             previous_id: None,
             committed: None,
@@ -269,16 +271,18 @@ impl Connection {
         }
 
         let frame = Message::Text(body.to_string());
-        timeout(STREAM_IDLE_TIMEOUT, self.socket.send(frame))
+        timeout(self.idle, self.socket.send(frame))
             .await
             .map_err(|_| ExchangeError::Inference(LlmError::transient(TransientKind::Timeout)))?
             .map_err(|_| ExchangeError::Inference(LlmError::transient(TransientKind::Connection)))?;
 
         let mut stream = ResponseStream::new(error_mapper, parameters, input);
         let mut output_started = false;
+        let mut deadline = Instant::now() + self.idle;
         let id = loop {
-            // A long response is healthy while frames keep arriving.
-            let frame = match timeout(STREAM_IDLE_TIMEOUT, self.socket.next()).await {
+            // As in SSE, only application events count as model activity.
+            // Keepalive pings still get a pong while waiting for progress.
+            let frame = match timeout_at(deadline, self.socket.next()).await {
                 Ok(Some(Ok(frame))) => frame,
                 Err(_) => {
                     stream.disconnected(LlmError::transient(TransientKind::Timeout))
@@ -292,7 +296,7 @@ impl Connection {
                 Message::Binary(bytes) => serde_json::from_slice(&bytes),
                 Message::Ping(_) => {
                     if !matches!(
-                        timeout(CONNECT_TIMEOUT, self.socket.flush())
+                        timeout_at(deadline.min(Instant::now() + self.connect), self.socket.flush())
                         .await,
                         Ok(Ok(()))
                     ) {
@@ -319,6 +323,7 @@ impl Connection {
                 || kind.starts_with("response.function_call_")
                 || kind.starts_with("response.reasoning");
             stream.event(&event).map_err(ExchangeError::Inference)?;
+            deadline = Instant::now() + self.idle;
             if stream.completed() {
                 break event["response"]["id"]
                     .as_str()

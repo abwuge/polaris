@@ -186,7 +186,7 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
     let server_id = uuid::Uuid::new_v4();
     let server_version = env!("CARGO_PKG_VERSION").to_string();
 
-    let providers = polaris_api_models::providers(home.clone());
+    let providers = polaris_api_models::providers(home.clone(), store.subscribe_tuning());
     let models = Arc::new(polaris_runtime::llm::models::Models::new(
         store.clone(),
         providers.clone(),

@@ -959,6 +959,13 @@ export const enMessages = {
   "tuning.field.dream_interval_secs": "Consolidation check interval",
   "tuning.hint.dream_interval_secs": "Minimum gap between background consolidation checks.",
 
+  "tuning.field.catalog_connect_secs": "Catalog connection timeout",
+  "tuning.hint.catalog_connect_secs": "Limits the time to establish a connection to a model list endpoint.",
+  "tuning.field.catalog_timeout_secs": "Model list request timeout",
+  "tuning.hint.catalog_timeout_secs": "Limits one request to the provider’s standard model list.",
+  "tuning.field.external_catalog_timeout_secs": "External catalog request timeout",
+  "tuning.hint.external_catalog_timeout_secs": "Limits one request to a configured custom catalog URL.",
+
   // ---- Plugins ----
   "plugins.fields": "Plugin settings",
   "plugins.hostTimeouts": "The host also sets timeouts under Runtime. If either timeout expires, the request stops.",

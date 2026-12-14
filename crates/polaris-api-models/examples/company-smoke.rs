@@ -46,7 +46,8 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| dirs::home_dir().unwrap().join(".polaris"));
     let configured = Arc::new(Store::open(home.join("polaris.db")).await?);
     let settings = configured.load_app_settings().await?;
-    let models = Models::new(configured, polaris_api_models::providers(home));
+    let providers = polaris_api_models::providers(home, configured.subscribe_tuning());
+    let models = Models::new(configured, providers);
     let primary = models.primary(&settings).await?;
     let mut assistant = models.role(&Default::default(), &primary).await?;
     let executor = models.role(&settings.executor, &primary).await?;

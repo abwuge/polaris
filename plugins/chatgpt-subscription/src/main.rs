@@ -16,9 +16,11 @@ use uuid::Uuid;
 #[tokio::main]
 async fn main() -> Result<()> {
     let home = std::env::var_os("POLARIS_CREDENTIALS_DIR").context("missing POLARIS_CREDENTIALS_DIR")?;
-    let provider = Arc::new(chatgpt::ChatGptProvider(chatgpt::ChatGptAuth::new(
-        home.into(),
-    )));
+    let policy = plugin_io::WorkerPolicy::from_host()?;
+    let provider = Arc::new(chatgpt::ChatGptProvider {
+        auth: chatgpt::ChatGptAuth::new(home.into()),
+        transport: polaris_responses::Transport::new(policy.model_connect, policy.model_idle),
+    });
     let attempts = Arc::new(Mutex::new(HashMap::new()));
     let sessions = Arc::new(Mutex::new(HashMap::<Uuid, (String, Arc<dyn LlmClient>)>::new()));
     plugin_io::serve(move |method, data| {

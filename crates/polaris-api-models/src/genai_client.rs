@@ -8,7 +8,9 @@
 
 use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
+use polaris_core::RuntimeTuning;
 
 static EXECUTION_IDENTITIES: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
@@ -32,7 +34,7 @@ pub struct GenaiClient {
     protocol: String,
     execution_identity: u64,
     replay_scope: String,
-    http: reqwest::Client,
+    http: polaris_responses::Transport,
     responses_session: Option<tokio::sync::Mutex<polaris_responses::responses_ws::Session>>,
 }
 
@@ -49,6 +51,14 @@ impl GenaiClient {
 
     /// Supply a credential in memory, e.g. for a bounded smoke test.
     pub fn from_profile_with_key(profile: &ProviderProfile, key: String) -> Result<Self, LlmError> {
+        Self::with_transport(profile, key, Default::default())
+    }
+
+    fn with_transport(
+        profile: &ProviderProfile,
+        key: String,
+        http: polaris_responses::Transport,
+    ) -> Result<Self, LlmError> {
         let endpoint_owned: Option<String> = if profile.endpoint.trim().is_empty() {
             None
         } else {
@@ -89,14 +99,10 @@ impl GenaiClient {
         );
 
         let bounded = Client::builder().with_service_target_resolver(resolver.clone())
-            .with_reqwest(polaris_responses::single_attempt_http().clone()).build();
+            .with_reqwest(http.single_attempt().clone()).build();
         let client = Client::builder()
             .with_service_target_resolver(resolver)
-            .with_web_config(genai::WebConfig {
-                connect_timeout: Some(std::time::Duration::from_secs(15)),
-                read_timeout: Some(std::time::Duration::from_secs(300)),
-                ..Default::default()
-            })
+            .with_reqwest(http.regular().clone())
             .build();
 
         Ok(Self {
@@ -104,7 +110,7 @@ impl GenaiClient {
             protocol: profile.protocol.clone(),
             execution_identity,
             replay_scope: profile.id.clone(),
-            http: polaris_responses::http_client(),
+            http,
             responses_session: None,
         })
     }
@@ -138,7 +144,7 @@ impl LlmClient for GenaiClient {
             AdapterKind::OpenAIResp, request.model.id.clone(),
         )).await.map_err(provider_error)?;
         let token = target.auth.single_key_value().ok();
-        polaris_responses::image_generation::generate(&self.http, target.endpoint.base_url(),
+        polaris_responses::image_generation::generate(self.http.regular(), target.endpoint.base_url(),
             token.as_deref(), request, None).await
     }
 
@@ -181,7 +187,7 @@ impl LlmClient for GenaiClient {
             .map_err(provider_error)?;
         let token = target.auth.single_key_value().unwrap_or_default();
         polaris_responses::remote_compaction::compact(
-            &self.http,
+            self.http.regular(),
             target.endpoint.base_url(),
             &token,
             &self.replay_scope,
@@ -194,7 +200,7 @@ impl LlmClient for GenaiClient {
         if self.protocol != "openai" { return None; }
         let target = self.inner.resolve_service_target(ModelIden::new(AdapterKind::OpenAIResp, request.model.id.clone())).await.ok()?;
         let token = target.auth.single_key_value().ok();
-        polaris_responses::responses::input_token_bound(&self.http, target.endpoint.base_url(), token.as_deref(), &self.replay_scope, request).await
+        polaris_responses::responses::input_token_bound(self.http.regular(), target.endpoint.base_url(), token.as_deref(), &self.replay_scope, request).await
     }
 
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
@@ -235,7 +241,7 @@ impl LlmClient for GenaiClient {
         if self.protocol == "ollama" {
             let target = client.resolve_service_target(ModelIden::new(AdapterKind::Ollama, request.model.id.clone()))
                 .await.map_err(provider_error)?;
-            let http = if bounded { polaris_responses::single_attempt_http() } else { &self.http };
+            let http = if bounded { self.http.single_attempt() } else { self.http.regular() };
             return ollama::complete(http, target, request).await;
         }
 
@@ -425,19 +431,59 @@ fn provider_error(error: genai::Error) -> LlmError {
     LlmError::Provider(message)
 }
 
+#[derive(Clone)]
+struct ClientPools {
+    timeouts: (u32, u32, u32),
+    inference: polaris_responses::Transport,
+    catalog: reqwest::Client,
+}
+
 pub(crate) struct ApiProvider {
-    pub credentials: PathBuf,
+    credentials: PathBuf,
+    tuning: tokio::sync::watch::Receiver<RuntimeTuning>,
+    pools: Mutex<Option<ClientPools>>,
 }
 
 impl ApiProvider {
+    pub(crate) fn new(credentials: PathBuf, tuning: tokio::sync::watch::Receiver<RuntimeTuning>) -> Self {
+        Self { credentials, tuning, pools: Mutex::new(None) }
+    }
+
+    /// Pool credentials are always empty. Each role supplies its own request
+    /// headers. Unrelated settings changes keep the existing connections.
+    fn pools(&self, tuning: &RuntimeTuning) -> anyhow::Result<ClientPools> {
+        let timeouts = (tuning.model_connect_secs, tuning.model_idle_secs, tuning.catalog_connect_secs);
+        let mut current = self.pools.lock().unwrap();
+        if let Some(pools) = current.as_ref().filter(|p| p.timeouts == timeouts) {
+            return Ok(pools.clone());
+        }
+        let secs = |n: u32| Duration::from_secs(n.into());
+        let pools = ClientPools {
+            timeouts,
+            inference: polaris_responses::Transport::new(secs(tuning.model_connect_secs), secs(tuning.model_idle_secs)),
+            // Never forward provider-specific authentication headers to another origin.
+            catalog: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(secs(tuning.catalog_connect_secs))
+                .build()?,
+        };
+        *current = Some(pools.clone());
+        Ok(pools)
+    }
+
     fn key(&self, profile: &ProviderProfile) -> anyhow::Result<Option<String>> {
         read_credential(&self.credentials, &profile.id).map_err(anyhow::Error::msg)
     }
 
-    fn configured_client(&self, profile: &ProviderProfile) -> anyhow::Result<GenaiClient> {
-        Ok(GenaiClient::from_profile_with_key(
+    fn configured_client(
+        &self,
+        profile: &ProviderProfile,
+        transport: polaris_responses::Transport,
+    ) -> anyhow::Result<GenaiClient> {
+        Ok(GenaiClient::with_transport(
             profile,
             self.key(profile)?.unwrap_or_default(),
+            transport,
         )?)
     }
 }
@@ -460,7 +506,9 @@ impl polaris_plugin_sdk::llm::models::ModelProvider for ApiProvider {
         &self,
         profile: &ProviderProfile,
     ) -> anyhow::Result<std::sync::Arc<dyn LlmClient>> {
-        Ok(std::sync::Arc::new(self.configured_client(profile)?))
+        let tuning = *self.tuning.borrow();
+        let pools = self.pools(&tuning)?;
+        Ok(std::sync::Arc::new(self.configured_client(profile, pools.inference)?))
     }
 
     fn has_api_key(&self, profile: &ProviderProfile) -> anyhow::Result<bool> {
@@ -483,14 +531,19 @@ impl polaris_plugin_sdk::llm::models::ModelProvider for ApiProvider {
         &self,
         profile: &ProviderProfile,
     ) -> anyhow::Result<Vec<polaris_core::ModelOption>> {
-        let client = self.configured_client(profile)?;
+        let tuning = *self.tuning.borrow();
+        let pools = self.pools(&tuning)?;
+        let client = self.configured_client(profile, pools.inference)?;
         let adapter = adapter_for(&profile.protocol)?;
         let target = client
             .inner
             .resolve_service_target(ModelIden::new(adapter, ""))
             .await
             .map_err(|_| anyhow::anyhow!("无法读取模型服务的连接配置"))?;
-        crate::catalog::fetch(profile, target.endpoint.base_url(), target.auth.single_key_value().ok().as_deref()).await
+        crate::catalog::fetch(
+            profile, target.endpoint.base_url(), target.auth.single_key_value().ok().as_deref(),
+            &pools.catalog, &tuning,
+        ).await
     }
 }
 

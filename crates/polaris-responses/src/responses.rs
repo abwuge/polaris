@@ -6,9 +6,7 @@ use futures_util::StreamExt;
 use polaris_plugin_sdk::llm::ReplayHistory;
 pub(crate) use stream::ResponseStream;
 use serde_json::{json, Value};
-use tokio::time::{timeout_at, Duration, Instant};
-
-pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+use tokio::time::{timeout_at, Instant};
 
 /// Optional provider-specific classification, before generic transport handling.
 pub type ErrorMapper = Option<fn(&Value) -> Option<LlmError>>;
@@ -41,7 +39,7 @@ pub async fn input_token_bound(
 }
 
 pub async fn complete(
-    http: &reqwest::Client,
+    http: &super::Transport,
     endpoint: &str,
     token: Option<&str>,
     scope: &str,
@@ -54,7 +52,7 @@ pub async fn complete(
 }
 
 pub(crate) async fn send_http(
-    http: &reqwest::Client,
+    http: &super::Transport,
     endpoint: &str,
     token: Option<&str>,
     mut history: ReplayHistory,
@@ -63,9 +61,10 @@ pub(crate) async fn send_http(
 ) -> Result<LlmResponse, LlmError> {
     // A redirected or transparently retried POST can be an additional paid
     // generation. Only the runtime can reserve a second bounded attempt.
+    let idle = http.idle;
     let http = if polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.try_with(|_| ()).is_ok() {
-        super::single_attempt_http()
-    } else { http };
+        http.single_attempt()
+    } else { http.regular() };
     let mut body = history.parameters.clone();
     body["input"] = Value::Array(history.input);
     let mut outbound = http
@@ -98,7 +97,7 @@ pub(crate) async fn send_http(
     let mut result = ResponseStream::new(
         error_mapper, &history.parameters, body["input"].as_array().unwrap(),
     );
-    let mut deadline = Instant::now() + STREAM_IDLE_TIMEOUT;
+    let mut deadline = Instant::now() + idle;
     'stream: loop {
         let bytes = match timeout_at(deadline, stream.next()).await {
             Ok(Some(Ok(bytes))) => bytes,
@@ -117,7 +116,7 @@ pub(crate) async fn send_http(
             let line = String::from_utf8(buffer.drain(..=end).collect())
                 .map_err(|e| LlmError::Parse(e.to_string()))?;
             if result.line(line.trim_end_matches(['\r', '\n']))? {
-                deadline = Instant::now() + STREAM_IDLE_TIMEOUT;
+                deadline = Instant::now() + idle;
             }
             if result.completed() {
                 break 'stream;
@@ -239,7 +238,7 @@ mod tests {
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial}", partial.len() + 100).as_bytes()).await.unwrap();
             socket.shutdown().await.unwrap();
         });
-        let http = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        let http = crate::Transport::default();
         let result = complete(&http, &endpoint, None, "fixture", LlmRequest { tools: vec![], replay: None,
             model: "gpt-test".into(), system: None, messages: vec![],
             temperature: None, max_tokens: None, context_items: vec![], prompt_cache_key: None,

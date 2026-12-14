@@ -61,6 +61,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "format_repairs": 2,
     "tool_repairs": 16,
     "discovery_timeout_secs": 5,
+    "catalog_connect_secs": 10,
+    "catalog_timeout_secs": 10,
+    "external_catalog_timeout_secs": 90,
     "catalog_ttl_secs": 30,
     "external_catalog_ttl_secs": 300,
     "model_connect_secs": 15,
@@ -176,6 +179,24 @@ export const TUNING_GROUPS = [
         "key": "discovery_timeout_secs",
         "min": 1,
         "max": 300,
+        "unit": "s"
+      },
+      {
+        "key": "catalog_connect_secs",
+        "min": 1,
+        "max": 300,
+        "unit": "s"
+      },
+      {
+        "key": "catalog_timeout_secs",
+        "min": 1,
+        "max": 3600,
+        "unit": "s"
+      },
+      {
+        "key": "external_catalog_timeout_secs",
+        "min": 1,
+        "max": 3600,
         "unit": "s"
       },
       {

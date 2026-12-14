@@ -9,18 +9,23 @@ pub struct ChatGptClient {
     auth: Arc<ChatGptAuth>,
     provider_id: String,
     execution_identity: u64,
-    http: reqwest::Client,
+    http: polaris_responses::Transport,
     responses_session: Option<tokio::sync::Mutex<polaris_responses::responses_ws::Session>>,
 }
 impl ChatGptClient {
-    pub fn new(auth: Arc<ChatGptAuth>, provider_id: String, account_email: &str) -> Self {
+    pub fn new(
+        auth: Arc<ChatGptAuth>,
+        provider_id: String,
+        account_email: &str,
+        http: polaris_responses::Transport,
+    ) -> Self {
         let execution_identity =
             EXECUTION_IDENTITIES.hash_one((Arc::as_ptr(&auth), &provider_id, account_email));
         Self {
             auth,
             provider_id,
             execution_identity,
-            http: polaris_responses::http_client(),
+            http,
             responses_session: None,
         }
     }
@@ -33,7 +38,7 @@ impl LlmClient for ChatGptClient {
         -> Result<polaris_plugin_sdk::llm::GeneratedImage, LlmError> {
         let token = self.auth.access_token(&self.provider_id).await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
-        polaris_responses::image_generation::generate(&self.http, "https://api.openai.com/v1",
+        polaris_responses::image_generation::generate(self.http.regular(), "https://api.openai.com/v1",
             Some(&token), request, Some(subscription_error)).await
     }
     fn uses_remote_compaction(&self, _model: &polaris_plugin_sdk::llm::ModelId) -> bool { true }
@@ -58,7 +63,7 @@ impl LlmClient for ChatGptClient {
             .await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
         polaris_responses::remote_compaction::compact(
-            &self.http,
+            self.http.regular(),
             "https://api.openai.com/v1",
             &token,
             &self.provider_id,
@@ -69,7 +74,7 @@ impl LlmClient for ChatGptClient {
     }
     async fn input_token_bound(&self, request: &LlmRequest) -> Option<u64> {
         let token = self.auth.access_token(&self.provider_id).await.ok()?;
-        polaris_responses::responses::input_token_bound(&self.http, "https://api.openai.com/v1", Some(&token), &self.provider_id, request).await
+        polaris_responses::responses::input_token_bound(self.http.regular(), "https://api.openai.com/v1", Some(&token), &self.provider_id, request).await
     }
 
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {

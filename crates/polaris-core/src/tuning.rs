@@ -86,6 +86,9 @@ runtime_tuning! {
     }
     models(lookup) {
         discovery_timeout_secs: 5, 1..=300, "s";
+        catalog_connect_secs: 10, 1..=300, "s";
+        catalog_timeout_secs: 10, 1..=3_600, "s";
+        external_catalog_timeout_secs: 90, 1..=3_600, "s";
         catalog_ttl_secs: 30, 0..=86_400, "s";
         external_catalog_ttl_secs: 300, 0..=86_400, "s";
     }

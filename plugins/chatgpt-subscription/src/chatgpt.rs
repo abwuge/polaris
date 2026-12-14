@@ -575,7 +575,10 @@ use polaris_plugin_sdk::llm::{
     LlmClient,
 };
 
-pub struct ChatGptProvider(pub Arc<ChatGptAuth>);
+pub struct ChatGptProvider {
+    pub auth: Arc<ChatGptAuth>,
+    pub transport: polaris_responses::Transport,
+}
 
 #[async_trait::async_trait]
 impl ModelProvider for ChatGptProvider {
@@ -584,36 +587,37 @@ impl ModelProvider for ChatGptProvider {
     }
 
     async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {
-        let account = self.0.account(&profile.id).await?
+        let account = self.auth.account(&profile.id).await?
             .filter(|account| account.authorized)
             .context("请登录 ChatGPT 并授权使用订阅")?;
         Ok(Arc::new(super::chatgpt_client::ChatGptClient::new(
-            self.0.clone(),
+            self.auth.clone(),
             profile.id.clone(),
             &account.email,
+            self.transport.clone(),
         )))
     }
 
     async fn ready(&self, profile: &ProviderProfile) -> Result<bool> {
         Ok(self
-            .0
+            .auth
             .account(&profile.id)
             .await?
             .is_some_and(|a| a.authorized))
     }
 
     async fn account(&self, id: &str) -> Result<Option<ProviderAccount>> {
-        self.0.account(id).await
+        self.auth.account(id).await
     }
 
     async fn models(&self, profile: &ProviderProfile) -> Result<Vec<ModelOption>> {
-        self.0.models(&profile.id).await
+        self.auth.models(&profile.id).await
     }
 
     async fn begin(&self, id: Option<String>) -> Result<AccountLogin> {
-        let attempt = self.0.begin(id).await?;
+        let attempt = self.auth.begin(id).await?;
         let url = attempt.url.clone();
-        let auth = self.0.clone();
+        let auth = self.auth.clone();
         let finish = Box::pin(async move {
             let (id, account) = auth.finish(attempt).await?;
             let models = if account.authorized {
@@ -646,11 +650,11 @@ impl ModelProvider for ChatGptProvider {
     }
 
     async fn sign_out(&self, id: &str) -> Result<bool> {
-        self.0.sign_out(id).await
+        self.auth.sign_out(id).await
     }
 
     async fn forget(&self, id: &str) -> Result<Option<bool>> {
-        self.0.forget(id).await.map(Some)
+        self.auth.forget(id).await.map(Some)
     }
 }
 
