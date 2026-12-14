@@ -3015,6 +3015,38 @@ async fn bounded_exact_change_is_verified_independently_of_delivery_format() {
 }
 
 #[tokio::test]
+async fn document_review_uses_the_rounds_cumulative_byte_limit_even_after_settings_change() {
+    for (file, limit, expected) in [
+        ("README.md", 0, true),
+        ("README.md", 3, true),
+        ("README.md", 4, false),
+        ("config.toml", 1_048_576, true),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        std::fs::write(work.path().join(file), "version = 1\n").unwrap();
+        let root = Script::new(vec![
+            json!({"step":"replace","file":file,"old":"1","new":"2","intent":"first edit"}),
+            json!({"step":"replace","file":file,"old":"2","new":"3","intent":"second edit"}),
+            done(),
+        ]);
+        let quality = Script::new(vec![json!({"passed":true,"reason":"Checked the edits"})]);
+        let (runner, store) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
+        let mut settings = store.load_app_settings().await.unwrap();
+        settings.tuning.document_edit_bytes = limit;
+        store.save_app_settings(&settings).await.unwrap();
+        let task = runner.prepare("Edit the version twice".into()).await.unwrap();
+        store.begin_task_round(task, None).await.unwrap();
+        settings.tuning.document_edit_bytes = if expected { 1_048_576 } else { 0 };
+        store.save_app_settings(&settings).await.unwrap();
+        let report = runner.run_prepared(task).await.unwrap();
+        assert_eq!(report.status, TaskStatus::Succeeded);
+        assert_eq!(std::fs::read_to_string(work.path().join(file)).unwrap(), "version = 3\n");
+        assert_eq!(quality.calls.lock().unwrap().len(), usize::from(expected), "{file}, {limit}");
+    }
+}
+
+#[tokio::test]
 async fn meaningful_check_is_run_once_and_reused_for_single_file_delivery() {
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();

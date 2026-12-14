@@ -47,7 +47,7 @@ impl OperationVerification {
         self.independent.insert(reason.to_owned());
     }
 
-    pub fn record_write(&mut self, mut receipt: WriteReceipt) {
+    pub fn record_write(&mut self, mut receipt: WriteReceipt, document_edit_bytes: u32) {
         self.replacement_bytes = self.replacement_bytes.saturating_add(receipt.replacement_bytes);
         let documentation = receipt.path.extension().is_some_and(|ext| ext == "md")
             && (receipt.path.parent().is_some_and(|parent| parent.as_os_str().is_empty())
@@ -59,8 +59,8 @@ impl OperationVerification {
         if let Some(previous) = self.writes.get(&receipt.path) {
             receipt.exact_replacement &= previous.exact_replacement;
         }
-        if self.replacement_bytes > 4096 {
-            self.require("cumulative replacements exceed the bounded local-edit scope");
+        if documentation && (document_edit_bytes == 0 || self.replacement_bytes > document_edit_bytes as usize) {
+            self.require("document edit requires independent review under the cumulative byte policy");
         }
         self.writes.insert(receipt.path.clone(), receipt);
     }

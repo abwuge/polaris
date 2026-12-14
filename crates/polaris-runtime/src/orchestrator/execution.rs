@@ -1390,7 +1390,7 @@ impl RunContext {
 
     async fn record_operation_result(&self, executor: &mut Executor, control: &mut ExecutionControl, user_seq: u64) -> Result<()> {
         if let Some(receipt) = executor.take_write_receipt() {
-            control.review.operations.record_write(receipt);
+            control.review.operations.record_write(receipt, self.round.document_edit_bytes);
         } else if executor.last_step_is_write() {
             control.review.operations.require("write attempt without verified receipt");
         }

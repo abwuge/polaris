@@ -79,6 +79,10 @@ pub struct TaskRoundState {
     pub prior_root: Option<AgentNode>,
     pub event_start: EventSeq,
     pub chat_start: u64,
+    /// Freeze the independent review policy for every role in this round.
+    /// A missing limit must never exempt an edit from verification.
+    #[serde(default)]
+    pub document_edit_bytes: u32,
     #[serde(default)]
     pub budget: Option<polaris_core::Budget>,
     #[serde(default)]
@@ -849,6 +853,7 @@ impl Store {
             .bind(task.to_string()).fetch_one(&mut *tx).await?;
         let round = TaskRoundState { id: Uuid::new_v4(), previous_status: previous,
             prior_root, event_start: EventSeq(event as u64), chat_start: chat as u64,
+            document_edit_bytes: self.tuning().document_edit_bytes,
             budget: None, started_at: Some(Utc::now()) };
         sqlx::query("UPDATE tasks SET round_json=?, status='running', updated_at=? WHERE id=?")
             .bind(serde_json::to_string(&round)?)
