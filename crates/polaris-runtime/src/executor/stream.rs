@@ -5,6 +5,7 @@ use super::*;
 use crate::command::ProgressCallback;
 use crate::llm::{FunctionCall, LlmResponse, StreamEvent, StreamSink, STREAM_SINK};
 use futures_util::future::BoxFuture;
+use polaris_core::RuntimeTuning;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -16,8 +17,6 @@ type Target = (
     polaris_core::TaskId,
     polaris_core::AgentId,
 );
-
-const MAX_TOOL_ARGS_PREVIEW: usize = 65_536;
 
 pub(super) struct Pending {
     // Polled exclusively by execute_step. The mutex keeps Executor Sync
@@ -54,6 +53,8 @@ pub(super) fn retains_preview(tool_calls: &[FunctionCall]) -> bool {
 }
 
 pub(super) struct Preview {
+    tuning: RuntimeTuning,
+    args_full: bool,
     target: Option<Target>,
     secrets: Option<Vec<String>>,
     text: String,
@@ -65,6 +66,7 @@ pub(super) struct Preview {
 }
 
 pub(super) struct LiveStepGuard {
+    text_limit: usize,
     target: Target,
     secrets: Option<Vec<String>>,
     status: String,
@@ -76,16 +78,19 @@ impl LiveStepGuard {
         step: &ExecutorStep,
     ) -> Option<Self> {
         let target = durable?.clone();
-        let (status, detail) = format_live_step(step)?;
+        let tuning = target.0.tuning();
+        let text_limit = tuning.preview_text_kib as usize * 1024;
+        let (status, detail) = format_live_step(step, &tuning)?;
         let secrets = target.0.cached_secrets().await;
         let detail = detail
-            .map(|d| preview_text(&d, secrets.as_deref()))
+            .map(|d| preview_text(&d, secrets.as_deref(), text_limit))
             .filter(|d| !d.is_empty());
-        let status = preview_text(&status, secrets.as_deref());
+        let status = preview_text(&status, secrets.as_deref(), text_limit);
         target
             .0
             .generation_progress(target.1, target.2, status.clone(), String::new(), detail);
         Some(Self {
+            text_limit,
             target,
             secrets,
             status,
@@ -96,6 +101,7 @@ impl LiveStepGuard {
         let target = self.target.clone();
         let secrets = self.secrets.clone();
         let status = self.status.clone();
+        let text_limit = self.text_limit;
         Arc::new(move |stdout: &str, stderr: &str| {
             let mut detail = format!("$ {command}");
             if !stdout.is_empty() {
@@ -106,7 +112,7 @@ impl LiveStepGuard {
                 detail.push_str("\n\n[stderr]\n");
                 detail.push_str(stderr);
             }
-            let detail = preview_text(&detail, secrets.as_deref());
+            let detail = preview_text(&detail, secrets.as_deref(), text_limit);
             target.0.generation_progress(
                 target.1,
                 target.2,
@@ -130,7 +136,7 @@ impl Drop for LiveStepGuard {
     }
 }
 
-pub(super) fn preview_text(text: &str, secrets: Option<&[String]>) -> String {
+fn preview_text(text: &str, secrets: Option<&[String]>, limit: usize) -> String {
     let redacted = crate::secrets::redact_with_secrets(text, secrets);
     // Redact complete matches first, then withhold any unfinished credential
     // at the edge of the latest chunk, including overlapping prefixes.
@@ -147,7 +153,7 @@ pub(super) fn preview_text(text: &str, secrets: Option<&[String]>) -> String {
             end = end.min(start + i);
         }
     }
-    let mut start = end.saturating_sub(16384);
+    let mut start = end.saturating_sub(limit);
     while !redacted.is_char_boundary(start) {
         start += 1;
     }
@@ -185,11 +191,10 @@ fn short_name(path: &str) -> &str {
 }
 
 fn single_line_excerpt(text: &str, max_chars: usize) -> String {
-    let compact: String = text
+    let mut chars = text
         .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut chars = compact.chars();
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1);
     let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
         format!("{head}…")
@@ -240,7 +245,7 @@ fn format_replace_preview(file: Option<&str>, old: Option<&str>, new: Option<&st
     (!out.is_empty()).then_some(out)
 }
 
-fn format_live_step(step: &ExecutorStep) -> Option<(String, Option<String>)> {
+fn format_live_step(step: &ExecutorStep, tuning: &RuntimeTuning) -> Option<(String, Option<String>)> {
     let status_with_intent = |verb: &str, target: Option<&str>, intent: &str| {
         let mut s = String::from(verb);
         if let Some(t) = target.filter(|t| !t.trim().is_empty()) {
@@ -250,7 +255,7 @@ fn format_live_step(step: &ExecutorStep) -> Option<(String, Option<String>)> {
         let intent = intent.trim();
         if !intent.is_empty() {
             s.push_str(" · ");
-            s.push_str(&single_line_excerpt(intent, 48));
+            s.push_str(&single_line_excerpt(intent, tuning.intent_chars as usize));
         }
         s
     };
@@ -267,7 +272,7 @@ fn format_live_step(step: &ExecutorStep) -> Option<(String, Option<String>)> {
             let preview = if contents.is_empty() {
                 file.clone()
             } else {
-                format!("{file}\n\n{}", tail_excerpt(contents, 4096))
+                format!("{file}\n\n{}", tail_excerpt(contents, tuning.edit_preview_kib as usize * 1024))
             };
             Some((
                 status_with_intent("正在写入", Some(file), intent),
@@ -302,8 +307,10 @@ fn format_live_step(step: &ExecutorStep) -> Option<(String, Option<String>)> {
     }
 }
 
-/// Extract a top-level string field from a possibly incomplete JSON object stream.
-pub(super) fn extract_partial_json_string(raw: &str, target_key: &str) -> Option<String> {
+/// Decode each visible top-level string once, even if the last chunk ends
+/// inside an escaped string. Nested objects never contribute preview fields.
+fn preview_fields(raw: &str) -> std::collections::BTreeMap<String, String> {
+    let mut fields = std::collections::BTreeMap::new();
     let bytes = raw.as_bytes();
     let mut i = 0;
     let skip_ws = |i: &mut usize| {
@@ -313,47 +320,28 @@ pub(super) fn extract_partial_json_string(raw: &str, target_key: &str) -> Option
     };
     skip_ws(&mut i);
     if bytes.get(i) != Some(&b'{') {
-        return None;
+        return fields;
     }
     i += 1;
-
     loop {
         skip_ws(&mut i);
-        if i >= bytes.len() || bytes[i] == b'}' {
-            return None;
-        }
-        if bytes[i] == b',' {
-            i += 1;
-            continue;
-        }
-        if bytes[i] != b'"' {
-            return None;
-        }
-        let (key, closed) = parse_json_string(raw, &mut i)?;
-        if !closed {
-            return None;
-        }
+        let Some((key, true)) = parse_json_string(raw, &mut i) else { break };
         skip_ws(&mut i);
-        if bytes.get(i) != Some(&b':') {
-            return None;
-        }
+        if bytes.get(i) != Some(&b':') { break; }
         i += 1;
         skip_ws(&mut i);
-        if i >= bytes.len() {
-            return None;
+        if bytes.get(i) == Some(&b'"') {
+            let Some((value, closed)) = parse_json_string(raw, &mut i) else { break };
+            fields.entry(key).or_insert(value);
+            if !closed { break; }
+        } else if skip_json_value(raw, &mut i).is_none() {
+            break;
         }
-        if bytes[i] == b'"' {
-            let (value, _) = parse_json_string(raw, &mut i)?;
-            if key == target_key {
-                return Some(value);
-            }
-        } else {
-            if key == target_key {
-                return None;
-            }
-            skip_json_value(raw, &mut i)?;
-        }
+        skip_ws(&mut i);
+        if bytes.get(i) != Some(&b',') { break; }
+        i += 1;
     }
+    fields
 }
 
 fn parse_json_string(raw: &str, i: &mut usize) -> Option<(String, bool)> {
@@ -387,14 +375,16 @@ fn parse_json_string(raw: &str, i: &mut usize) -> Option<(String, bool)> {
                         if *i + 4 > bytes.len() {
                             return Some((out, false));
                         }
-                        let hex = &raw[*i..*i + 4];
+                        let Some(hex) = raw.get(*i..*i + 4) else { return Some((out, false)); };
                         let Ok(code) = u16::from_str_radix(hex, 16) else {
                             return Some((out, false));
                         };
                         *i += 4;
                         if (0xD800..=0xDBFF).contains(&code) {
-                            if *i + 6 <= bytes.len() && &raw[*i..*i + 2] == "\\u" {
-                                if let Ok(low) = u16::from_str_radix(&raw[*i + 2..*i + 6], 16) {
+                            if *i + 6 <= bytes.len() && raw[*i..].starts_with("\\u") {
+                                if let Some(low) = raw.get(*i + 2..*i + 6)
+                                    .and_then(|s| u16::from_str_radix(s, 16).ok())
+                                {
                                     if (0xDC00..=0xDFFF).contains(&low) {
                                         *i += 6;
                                         let combined = 0x10000
@@ -466,15 +456,18 @@ fn skip_json_value(raw: &str, i: &mut usize) -> Option<()> {
     None
 }
 
-fn render_tool_preview(name: &str, args: &str, done: bool) -> (String, Option<String>, Option<String>) {
+fn render_tool_preview(
+    name: &str, args: &str, done: bool, tuning: &RuntimeTuning,
+) -> (String, Option<String>, Option<String>) {
+    let mut fields = preview_fields(args);
     let prefix = if done { "正在处理" } else { "正在准备" };
-    let intent = extract_partial_json_string(args, "intent")
+    let intent = fields.remove("intent")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let file = extract_partial_json_string(args, "file")
+    let file = fields.remove("file")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let path = extract_partial_json_string(args, "path")
+    let path = fields.remove("path")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
@@ -485,30 +478,30 @@ fn render_tool_preview(name: &str, args: &str, done: bool) -> (String, Option<St
     }
     if let Some(intent) = &intent {
         status.push_str(" · ");
-        status.push_str(&single_line_excerpt(intent, 48));
+        status.push_str(&single_line_excerpt(intent, tuning.intent_chars as usize));
     }
 
     let detail = match name {
-        "run" => extract_partial_json_string(args, "command")
+        "run" => fields.remove("command")
             .filter(|c| !c.trim().is_empty())
             .map(|cmd| format!("$ {cmd}")),
         "replace" => {
-            let old = extract_partial_json_string(args, "old");
-            let new = extract_partial_json_string(args, "new");
+            let old = fields.remove("old");
+            let new = fields.remove("new");
             format_replace_preview(file.as_deref(), old.as_deref(), new.as_deref())
         }
         "edit" => {
-            let contents = extract_partial_json_string(args, "contents");
+            let contents = fields.remove("contents");
             match (file.as_deref(), contents.as_deref().filter(|c| !c.is_empty())) {
-                (Some(f), Some(c)) => Some(format!("{f}\n\n{}", tail_excerpt(c, 4096))),
+                (Some(f), Some(c)) => Some(format!("{f}\n\n{}", tail_excerpt(c, tuning.edit_preview_kib as usize * 1024))),
                 (Some(f), None) => Some(f.to_owned()),
-                (None, Some(c)) => Some(tail_excerpt(c, 4096).to_owned()),
+                (None, Some(c)) => Some(tail_excerpt(c, tuning.edit_preview_kib as usize * 1024).to_owned()),
                 (None, None) => None,
             }
         }
         "read" => file,
         "inspect" => {
-            let pattern = extract_partial_json_string(args, "pattern")
+            let pattern = fields.remove("pattern")
                 .filter(|p| !p.trim().is_empty());
             match (path, pattern) {
                 (Some(p), Some(pat)) => Some(format!("{p} ({pat})")),
@@ -518,20 +511,20 @@ fn render_tool_preview(name: &str, args: &str, done: bool) -> (String, Option<St
             }
         }
         "done" | "deliver" | "blocked" | "handoff" => None,
-        _ => extract_partial_json_string(args, "query")
-            .or_else(|| extract_partial_json_string(args, "content"))
-            .or_else(|| extract_partial_json_string(args, "prompt"))
-            .or_else(|| extract_partial_json_string(args, "goal"))
+        _ => fields.remove("query")
+            .or_else(|| fields.remove("content"))
+            .or_else(|| fields.remove("prompt"))
+            .or_else(|| fields.remove("goal"))
             .filter(|s| !s.trim().is_empty())
             .map(|s| tail_excerpt(&s, 2048).to_owned()),
     };
 
     let text = match name {
-        "done" | "deliver" => extract_partial_json_string(args, "summary")
+        "done" | "deliver" => fields.remove("summary")
             .filter(|s| !s.trim().is_empty()),
-        "blocked" => extract_partial_json_string(args, "reason")
+        "blocked" => fields.remove("reason")
             .filter(|s| !s.trim().is_empty()),
-        "handoff" => extract_partial_json_string(args, "reply")
+        "handoff" => fields.remove("reply")
             .filter(|s| !s.trim().is_empty()),
         _ => None,
     };
@@ -547,13 +540,7 @@ impl Preview {
         let Some((store, task, agent)) = &self.target else {
             return;
         };
-        if partial
-            && self
-                .last
-                .is_some_and(|last| last.elapsed() < Duration::from_millis(60))
-        {
-            return;
-        }
+        let text_limit = self.tuning.preview_text_kib as usize * 1024;
         let combined = match (self.text.trim().is_empty(), self.tool_text.as_deref()) {
             (true, None) => None,
             (false, None) => Some(std::borrow::Cow::Borrowed(self.text.as_str())),
@@ -571,11 +558,11 @@ impl Preview {
             }
         };
         let visible = combined
-            .map(|text| preview_text(&text, self.secrets.as_deref()))
+            .map(|text| preview_text(&text, self.secrets.as_deref(), text_limit))
             .unwrap_or_default();
-        let status = preview_text(&status, self.secrets.as_deref());
+        let status = preview_text(&status, self.secrets.as_deref(), text_limit);
         let detail = detail
-            .map(|d| preview_text(&d, self.secrets.as_deref()))
+            .map(|d| preview_text(&d, self.secrets.as_deref(), text_limit))
             .filter(|d| !d.is_empty());
         store.generation_progress(*task, *agent, status, visible, detail);
         self.last = partial.then(Instant::now);
@@ -601,6 +588,12 @@ impl Preview {
         }
     }
 
+    fn partial_ready(&self) -> bool {
+        self.target.is_some() && self.last.is_none_or(|last| {
+            last.elapsed() >= Duration::from_millis(self.tuning.preview_interval_ms.into())
+        })
+    }
+
     pub(super) fn event(&mut self, event: StreamEvent) {
         if !self.active {
             return;
@@ -609,32 +602,42 @@ impl Preview {
             StreamEvent::Reasoning => self.send("正在思考".into(), None, false),
             StreamEvent::Text(delta) => {
                 self.text.push_str(&delta);
-                self.send("正在生成回复".into(), None, true);
+                if self.partial_ready() {
+                    self.send("正在生成回复".into(), None, true);
+                }
             }
             StreamEvent::ToolStarted(name) => {
                 let status = format!("正在准备{}", tool_action_label(&name));
                 self.tool_name = Some(name);
+                self.args_full = false;
                 self.tool_args.clear();
                 self.tool_text = None;
                 self.send(status, None, false);
             }
             StreamEvent::ToolDelta(delta) => {
-                if self.tool_args.len() < MAX_TOOL_ARGS_PREVIEW {
-                    let room = MAX_TOOL_ARGS_PREVIEW - self.tool_args.len();
-                    let take = truncate(&delta, room);
+                let Some(name) = self.tool_name.as_deref() else { return };
+                if self.target.is_none() { return; }
+                if !self.args_full {
+                    let limit = self.tuning.tool_args_preview_kib as usize * 1024;
+                    let take = truncate(&delta, limit - self.tool_args.len());
                     self.tool_args.push_str(take);
+                    self.args_full = take.len() < delta.len() || self.tool_args.len() == limit;
                 }
-                if let Some(name) = self.tool_name.clone() {
-                    let (status, text, detail) = render_tool_preview(&name, &self.tool_args, false);
-                    self.tool_text = text;
-                    self.send(status, detail, true);
-                }
+                // Buffer the original prefix, but parse and redact only a frame
+                // that can actually be sent. ToolDone below is never throttled.
+                if !self.partial_ready() { return; }
+                let (status, text, detail) =
+                    render_tool_preview(name, &self.tool_args, false, &self.tuning);
+                if self.args_full { self.tool_name = None; }
+                self.tool_text = text;
+                self.send(status, detail, true);
             }
             StreamEvent::ToolDone(call) => {
-                self.tool_name = Some(call.name.clone());
-                self.tool_args = call.arguments.clone();
+                if self.target.is_none() { return; }
+                self.tool_name = None;
+                self.tool_args.clear();
                 let (status, text, detail) =
-                    render_tool_preview(&call.name, &call.arguments, true);
+                    render_tool_preview(&call.name, &call.arguments, true, &self.tuning);
                 self.tool_text = text;
                 self.send(status, detail, false);
             }
@@ -663,6 +666,8 @@ impl Executor {
             None => None,
         };
         let mut preview = Preview {
+            tuning: self.tuning(),
+            args_full: false,
             target: self.durable.clone(),
             secrets,
             text: String::new(),

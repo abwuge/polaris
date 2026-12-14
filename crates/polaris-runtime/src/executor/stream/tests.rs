@@ -227,30 +227,26 @@ fn preview_keeps_partial_and_complete_credentials_out_of_every_snapshot() {
     let secret = &secrets[0];
     for end in 1..secret.len() {
         assert_eq!(
-            preview_text(&format!("结果 {}", &secret[..end]), Some(&secrets)),
+            preview_text(&format!("结果 {}", &secret[..end]), Some(&secrets), 16_384),
             "结果 "
         );
     }
     assert_eq!(
-        preview_text(&format!("结果 {secret}"), Some(&secrets)),
+        preview_text(&format!("结果 {secret}"), Some(&secrets), 16_384),
         "结果 [REDACTED]"
     );
-    let bounded = preview_text(&"语言".repeat(10000), Some(&secrets));
+    let bounded = preview_text(&"语言".repeat(10000), Some(&secrets), 16_384);
     assert!(bounded.len() <= 16384 && bounded.ends_with("语言"));
 }
 
 #[test]
 fn partial_json_extractor_and_tool_preview_expose_streaming_fields() {
     let raw = r#"{"file":"web/src/App.svelte","intent":"更新状态","old":"old\nline","new":"new\nli"#;
-    assert_eq!(
-        extract_partial_json_string(raw, "file").as_deref(),
-        Some("web/src/App.svelte")
-    );
-    assert_eq!(
-        extract_partial_json_string(raw, "new").as_deref(),
-        Some("new\nli")
-    );
-    let (status, text, detail) = render_tool_preview("replace", raw, false);
+    let tuning = RuntimeTuning::default();
+    let fields = preview_fields(raw);
+    assert_eq!(fields["file"], "web/src/App.svelte");
+    assert_eq!(fields["new"], "new\nli");
+    let (status, text, detail) = render_tool_preview("replace", raw, false, &tuning);
     assert!(status.contains("正在准备修改文件 App.svelte"));
     assert!(status.contains("更新状态"));
     assert!(text.is_none());
@@ -262,6 +258,7 @@ fn partial_json_extractor_and_tool_preview_expose_streaming_fields() {
         "run",
         r#"{"command":"cargo test --lib","intent":"验证单测"}"#,
         false,
+        &tuning,
     );
     assert!(run_status.contains("正在准备运行命令"));
     assert!(run_text.is_none());
@@ -271,6 +268,7 @@ fn partial_json_extractor_and_tool_preview_expose_streaming_fields() {
         "done",
         r###"{"summary":"## 修复完成\n- 支持 **Markdown** 流式渲染"###,
         false,
+        &tuning,
     );
     assert!(done_status.contains("正在准备整理结果"));
     assert_eq!(
@@ -356,4 +354,68 @@ async fn streaming_preserves_assistant_commentary_and_emits_live_tool_details() 
     }
     assert!(saw_tool_prep_detail, "expected streaming tool call detail preview");
     assert!(saw_live_stdout, "expected live stdout detail during command execution");
+}
+
+#[test]
+fn preview_fields_keep_utf8_boundaries_and_skip_nested_arguments() {
+    let raw = r#"{"nested":[{"intent":"nested"}],"intent":"ok","file":"\uD83D\uDE00"}"#;
+    let fields = preview_fields(raw);
+    assert_eq!(fields["intent"], "ok");
+    assert_eq!(fields["file"], "😀");
+    for malformed in [r#"{"file":"\u汉字"}"#, r#"{"file":"\uD83D\u汉字"}"#] {
+        for (end, _) in malformed.char_indices() {
+            let _ = preview_fields(&malformed[..end]);
+        }
+    }
+    assert_eq!(single_line_excerpt("  a\n b  中文  ", 4), "a b …");
+}
+
+#[tokio::test]
+async fn preview_limit_never_splices_across_a_split_utf8_character() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::Store::open(dir.path().join("preview.db")).await.unwrap());
+    let mut settings = polaris_core::AppSettings::default();
+    settings.tuning.tool_args_preview_kib = 1;
+    store.save_app_settings(&settings).await.unwrap();
+    let model = Model::new(dir.path(), vec![]);
+    let mut ex = executor(model, dir.path()).with_durable_context(
+        store, polaris_core::TaskId::new(), polaris_core::AgentId::new(),
+    );
+    let mut preview = ex.start_preview().await;
+    preview.event(StreamEvent::ToolStarted("edit".into()));
+    preview.event(StreamEvent::ToolDelta(format!("{}文", "x".repeat(1023))));
+    preview.event(StreamEvent::ToolDelta("y".into()));
+    assert!(preview.args_full);
+    assert_eq!(preview.tool_args, "x".repeat(1023));
+}
+
+#[tokio::test]
+async fn burst_of_tool_deltas_keeps_final_preview_authoritative() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::Store::open(dir.path().join("preview.db")).await.unwrap());
+    let task = polaris_core::TaskId::new();
+    let agent = polaris_core::AgentId::new();
+    let model = Model::new(dir.path(), vec![]);
+    let mut ex = executor(model, dir.path()).with_durable_context(store.clone(), task, agent);
+    let mut updates = store.subscribe_updates();
+    let mut preview = ex.start_preview().await;
+    let args = format!(r#"{{"file":"page","contents":"{}end","intent":"write"}}"#, "a".repeat(65_536));
+    let started = Instant::now();
+    preview.event(StreamEvent::ToolStarted("edit".into()));
+    for chunk in args.as_bytes().chunks(128) {
+        preview.event(StreamEvent::ToolDelta(String::from_utf8(chunk.to_vec()).unwrap()));
+    }
+    preview.event(StreamEvent::ToolDone(FunctionCall {
+        name: "edit".into(), arguments: args, call_id: "edit-1".into(),
+    }));
+    let elapsed = started.elapsed();
+    assert!(preview.tool_args.is_empty(), "a complete call should not be retained twice");
+    let mut frames = 0;
+    let mut final_detail = None;
+    while let Ok(crate::store::TaskUpdate::Generation { detail, .. }) = updates.try_recv() {
+        frames += 1;
+        final_detail = detail;
+    }
+    eprintln!("64 KiB tool replay, 128-byte chunks: {elapsed:?}, {frames} frames");
+    assert!(final_detail.unwrap().ends_with("end"));
 }
