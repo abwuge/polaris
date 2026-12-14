@@ -14,7 +14,7 @@ function makeTask(
     id,
     owner,
     temporary: false,
-    archived_at: null,
+    archived_at: null, unread: null,
     title,
     goal_text: title,
     status,

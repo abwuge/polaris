@@ -31,8 +31,15 @@ async fn row(store: &Store, id: TaskId) -> TaskSummary {
         .unwrap()
 }
 
+async fn acknowledge(store: &Store, id: TaskId) -> Uuid {
+    let outcome = row(store, id).await.unread.unwrap();
+    store.mark_task_read(id, outcome.revision).await.unwrap();
+    assert!(row(store, id).await.unread.is_none());
+    outcome.revision
+}
+
 async fn age(store: &Store, id: TaskId) {
-    sqlx::query("UPDATE tasks SET updated_at=? WHERE id=?")
+    sqlx::query("UPDATE task_outcomes SET read_at=? WHERE task_id=? AND read_at IS NOT NULL")
         .bind((Utc::now() - chrono::Duration::minutes(5)).to_rfc3339())
         .bind(id.to_string())
         .execute(&store.pool)
@@ -70,6 +77,7 @@ async fn archive_is_idempotent_metadata_and_a_replay_does_not_restore() {
         .await
         .unwrap();
     assert_eq!(row(&store, id).await.archived_at, archived.archived_at);
+    assert_eq!(row(&store, id).await.unread, before.unread);
     assert!(changes.try_recv().is_err());
     assert_eq!(
         serde_json::to_value(store.chat_messages(id).await.unwrap()).unwrap(),
@@ -101,7 +109,7 @@ async fn temporary_archive_observes_the_whole_tree_and_message_delivery() {
         .set_task_status(root, TaskStatus::Succeeded)
         .await
         .unwrap();
-    age(&store, root).await;
+    acknowledge(&store, root).await;
     assert!(store.set_task_archived(root, true).await.is_err());
     assert!(store.set_task_archived(child, true).await.is_err());
     assert!(store.archive_pass(1).await.unwrap().is_none());
@@ -109,14 +117,14 @@ async fn temporary_archive_observes_the_whole_tree_and_message_delivery() {
         .set_task_status(child, TaskStatus::Halted)
         .await
         .unwrap();
-    age(&store, child).await;
     assert!(store.archive_pass(1).await.unwrap().is_none());
     store
         .set_task_status(child, TaskStatus::Aborted)
         .await
         .unwrap();
     assert!(store.archive_pass(900).await.unwrap().unwrap() > Duration::from_secs(800));
-    age(&store, child).await;
+    assert!(row(&store, child).await.unread.is_none());
+    age(&store, root).await;
     assert_eq!(store.archive_pass(1).await.unwrap(), Some(Duration::ZERO));
     assert!(row(&store, root).await.archived_at.is_some());
     let msg = Uuid::new_v4();
@@ -126,15 +134,65 @@ async fn temporary_archive_observes_the_whole_tree_and_message_delivery() {
         .unwrap();
     let reopened = row(&store, root).await;
     assert!(reopened.temporary && reopened.archived_at.is_none());
-    age(&store, child).await;
     assert!(store.archive_pass(1).await.unwrap().is_none());
     let role = store.agents(child).await.unwrap()[0].id;
     store.finish_delivery(msg, role, None).await.unwrap();
+    store
+        .set_task_status(child, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    assert!(store.archive_pass(1).await.unwrap().is_none());
+    acknowledge(&store, child).await;
+    age(&store, child).await;
     store.archive_pass(1).await.unwrap();
     assert!(row(&store, root).await.archived_at.is_some());
     store.set_task_archived(root, false).await.unwrap();
     assert!(!row(&store, root).await.temporary);
     assert!(store.archive_pass(1).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn only_the_first_read_of_the_latest_result_starts_the_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let store = Store::open(&path).await.unwrap();
+    let id = start(&store, true).await;
+    store
+        .finish_task_and_pending_chat(id, TaskStatus::Failed)
+        .await
+        .unwrap();
+    let first = row(&store, id).await.unread.unwrap();
+    assert!(first.message_id.is_none());
+    assert!(store.archive_pass(1).await.unwrap().is_none());
+    drop(store);
+
+    let store = Store::open(&path).await.unwrap();
+    assert_eq!(row(&store, id).await.unread, Some(first));
+    assert!(store
+        .resume_submitted_task(TaskId::new(), "retry", id)
+        .await
+        .unwrap());
+    assert!(row(&store, id).await.unread.is_none());
+    let agent = store.agents(id).await.unwrap()[0].id;
+    assert!(store
+        .complete_task_after_chat(id, 0, agent, "reviewed result")
+        .await
+        .unwrap());
+    let latest = row(&store, id).await.unread.unwrap();
+    assert_ne!(first.revision, latest.revision);
+    assert_eq!(
+        latest.message_id.unwrap(),
+        store.chat_messages(id).await.unwrap().last().unwrap().id
+    );
+    store.mark_task_read(id, first.revision).await.unwrap();
+    assert_eq!(row(&store, id).await.unread, Some(latest));
+    assert!(store.archive_pass(1).await.unwrap().is_none());
+
+    acknowledge(&store, id).await;
+    age(&store, id).await;
+    store.mark_task_read(id, latest.revision).await.unwrap();
+    assert_eq!(store.archive_pass(1).await.unwrap(), Some(Duration::ZERO));
+    assert!(row(&store, id).await.archived_at.is_some());
 }
 
 #[tokio::test]
@@ -151,6 +209,7 @@ async fn terminal_tasks_catch_up_on_restart_and_respond_to_a_shorter_delay() {
             .finish_task_and_pending_chat(task, TaskStatus::Failed)
             .await
             .unwrap();
+        acknowledge(&store, task).await;
         age(&store, task).await;
     }
     drop(store);
@@ -169,12 +228,10 @@ async fn terminal_tasks_catch_up_on_restart_and_respond_to_a_shorter_delay() {
     assert!(row(&store, regular).await.archived_at.is_none());
     assert!(row(&store, kept).await.archived_at.is_none());
     let request = TaskId::new();
-    assert!(
-        store
-            .resume_submitted_task(request, "retry", failed)
-            .await
-            .unwrap()
-    );
+    assert!(store
+        .resume_submitted_task(request, "retry", failed)
+        .await
+        .unwrap());
     changes.try_recv().unwrap();
     let active = row(&store, failed).await;
     assert!(active.temporary && active.archived_at.is_none());
@@ -183,16 +240,16 @@ async fn terminal_tasks_catch_up_on_restart_and_respond_to_a_shorter_delay() {
         .finish_task_and_pending_chat(failed, TaskStatus::Aborted)
         .await
         .unwrap();
+    acknowledge(&store, failed).await;
+    changes.try_recv().unwrap();
     timeout(Duration::from_secs(5), changes.recv())
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        !store
-            .resume_submitted_task(request, "retry", failed)
-            .await
-            .unwrap()
-    );
+    assert!(!store
+        .resume_submitted_task(request, "retry", failed)
+        .await
+        .unwrap());
     assert!(row(&store, failed).await.archived_at.is_some());
     store.delete_task(failed).await.unwrap();
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_archives")

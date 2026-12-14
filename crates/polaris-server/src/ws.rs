@@ -665,6 +665,12 @@ pub async fn handle_text_connection(
                     reply.error("无法请求停止此成员，请查看任务和成员的当前状态");
                 }
             }
+            Command::MarkTaskRead { task_id, revision } => {
+                match state.store.mark_task_read(task_id, revision).await {
+                    Ok(()) => reply.ok(),
+                    Err(error) => reply.error(error),
+                }
+            }
             Command::SetTaskArchived { task_id, archived } => {
                 match state.store.set_task_archived(task_id, archived).await {
                     Ok(()) => reply.ok(),
@@ -913,6 +919,7 @@ async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
             id: row.id,
             temporary: row.temporary,
             archived_at: row.archived_at,
+            unread: row.unread,
             owner: row.owner,
             title: row.title,
             goal_text: row.goal_text,
@@ -3587,12 +3594,20 @@ mod memory_protocol_tests {
         store.set_task_status(task_id, TaskStatus::Halted).await.unwrap();
         assert!(matches!(roundtrip(&other, &mut updates, 2, Command::SubscribeTask { task_id }).await,
             ServerEvent::TaskSnapshot { status: TaskStatus::Halted, .. }));
+        let ServerEvent::TaskList { tasks } = roundtrip(&tx, &mut rx, 3, Command::ListTasks).await else {
+            panic!("expected task list");
+        };
+        let revision = tasks[0].unread.expect("subscriptions do not acknowledge results").revision;
+        let mark = Command::MarkTaskRead { task_id, revision };
+        assert!(matches!(roundtrip(&tx, &mut rx, 4, mark.clone()).await, ServerEvent::Ok { .. }));
+        assert!(matches!(receive(&mut updates).await.payload, ServerEvent::TasksChanged));
+        assert!(matches!(roundtrip(&tx, &mut rx, 5, mark).await, ServerEvent::Ok { .. }));
         for archived in [true, false] {
             assert!(matches!(roundtrip(&tx, &mut rx, 3, change(archived)).await, ServerEvent::Ok { .. }));
             assert!(matches!(receive(&mut updates).await.payload, ServerEvent::TasksChanged));
             assert!(matches!(roundtrip(&other, &mut updates, 4, Command::ListTasks).await,
                 ServerEvent::TaskList { tasks } if tasks.len() == 1 && tasks[0].id == task_id
-                    && tasks[0].archived_at.is_some() == archived && !tasks[0].temporary));
+                    && tasks[0].archived_at.is_some() == archived && !tasks[0].temporary && tasks[0].unread.is_none()));
             assert!(matches!(roundtrip(&other, &mut updates, 5, Command::GetTaskSnapshot { task_id }).await,
                 ServerEvent::TaskSnapshot { goal_text, status: TaskStatus::Halted, .. }
                     if goal_text == "Still available"));

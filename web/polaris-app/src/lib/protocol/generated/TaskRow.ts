@@ -2,5 +2,6 @@
 import type { TaskId } from "./TaskId";
 import type { TaskOwner } from "./TaskOwner";
 import type { TaskStatus } from "./TaskStatus";
+import type { UnreadOutcome } from "./UnreadOutcome";
 
-export type TaskRow = { id: TaskId, temporary: boolean, archived_at: string | null, owner: TaskOwner | null, title: string | null, goal_text: string, status: TaskStatus, workspace: string, updated_at: string, };
+export type TaskRow = { id: TaskId, temporary: boolean, archived_at: string | null, unread: UnreadOutcome | null, owner: TaskOwner | null, title: string | null, goal_text: string, status: TaskStatus, workspace: string, updated_at: string, };

@@ -36,6 +36,14 @@ pub enum TaskStatus {
     Aborted,
 }
 
+/// The latest unseen user-facing result. A stop or failure may have no message.
+/// The revision changes even when two successive runs have the same status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UnreadOutcome {
+    pub revision: Uuid,
+    pub message_id: Option<Uuid>,
+}
+
 /// The role that created an independent execution context. User-created tasks
 /// have no owner; a child task's own root assistant still has no role parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

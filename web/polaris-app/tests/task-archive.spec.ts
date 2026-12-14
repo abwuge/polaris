@@ -37,7 +37,7 @@ const id = '550e8400-e29b-41d4-a716-446655440051';
 function conversation(): TaskRow {
   return {
     id, owner: null, title: 'Clean up a test workspace', goal_text: 'Inspect a test workspace',
-    workspace: '/private/tmp/example', status: 'succeeded', temporary: true, archived_at: null,
+    workspace: '/private/tmp/example', status: 'succeeded', temporary: true, archived_at: null, unread: null,
     updated_at: '2026-12-12T12:00:00Z',
   };
 }

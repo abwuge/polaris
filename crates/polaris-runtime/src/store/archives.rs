@@ -1,12 +1,13 @@
 //! Archiving changes a conversation's sidebar placement, never its outcome.
 //! A conversation is the root and all its owned tasks. A temporary conversation
-//! becomes eligible only once the entire tree has settled.
+//! becomes eligible only after its latest results have been seen.
 
 use super::{Result, Store, StoreError};
 use chrono::Utc;
 use polaris_core::TaskId;
 use sqlx::SqliteConnection;
 use std::{sync::Arc, time::Duration};
+use uuid::Uuid;
 
 // Keep the indexed starter set small. Check the same conditions again inside
 // the write statement so a new message or a resumed task wins a timer race.
@@ -16,10 +17,12 @@ const IDLE: &str = "
         UNION ALL
         SELECT tree.root, t.id FROM tree JOIN tasks t ON t.owner_task_id=tree.id
     ), idle AS (
-        SELECT root, MAX(unixepoch(t.updated_at, 'subsec')) AS last_activity
+        SELECT root, MAX(unixepoch(o.read_at, 'subsec')) AS last_read
         FROM tree JOIN tasks t ON t.id=tree.id
+        LEFT JOIN task_outcomes o ON o.task_id=t.id
         GROUP BY root
         HAVING MIN(t.status IN ('succeeded','failed','aborted'))=1
+           AND MIN(o.read_at IS NOT NULL OR (t.id!=root AND o.task_id IS NULL))=1
            AND MAX(EXISTS(
                 SELECT 1 FROM chat_messages m JOIN chat_deliveries d ON d.message_id=m.id
                 WHERE m.task_id=t.id AND d.status IN ('pending','processing')
@@ -27,6 +30,52 @@ const IDLE: &str = "
     )";
 
 impl Store {
+    /// Publish the revision in the same transaction as its exact delivery.
+    /// Owned work is reviewed through the parent's result, unless the user
+    /// has started a separate conversation directly with that child.
+    pub(crate) async fn record_outcome(
+        conn: &mut SqliteConnection,
+        task: TaskId,
+        message: Option<Uuid>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO task_outcomes(task_id,revision,message_id)
+             SELECT id,?,? FROM tasks t
+             WHERE id=? AND status NOT IN ('pending','running')
+               AND (owner_task_id IS NULL OR EXISTS(
+                   SELECT 1 FROM chat_messages m WHERE m.task_id=t.id AND m.sender_type='user'
+               ))
+             ON CONFLICT(task_id) DO UPDATE SET
+                 revision=excluded.revision,message_id=excluded.message_id,read_at=NULL",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(message.map(|id| id.to_string()))
+        .bind(task.to_string())
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// A duplicate receipt cannot extend the deadline. A delayed receipt for
+    /// a previous result cannot acknowledge a newer turn on the same task.
+    pub async fn mark_task_read(&self, task: TaskId, revision: Uuid) -> Result<()> {
+        let result = sqlx::query(
+            "UPDATE task_outcomes SET read_at=?
+             WHERE task_id=? AND revision=? AND read_at IS NULL
+               AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=task_id AND status NOT IN ('pending','running'))",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(task.to_string())
+        .bind(revision.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() > 0 {
+            self.notify_task_metadata();
+            self.notify_archive_work();
+        }
+        Ok(())
+    }
+
     /// Explicitly restoring or keeping a temporary conversation makes it
     /// permanent. Its old clock must not immediately hide it again.
     pub async fn set_task_archived(&self, task: TaskId, archived: bool) -> Result<()> {
@@ -76,6 +125,10 @@ impl Store {
     /// A fresh message, retry or continuation reopens the containing tree.
     /// Keep the temporary choice for later turns. Call only after replay checks.
     pub(crate) async fn reopen_archive(conn: &mut SqliteConnection, task: TaskId) -> Result<bool> {
+        let invalidated = sqlx::query("DELETE FROM task_outcomes WHERE task_id=?")
+            .bind(task.to_string())
+            .execute(&mut *conn)
+            .await?;
         let changed = sqlx::query(
             "WITH RECURSIVE parents(id,owner) AS (
                 SELECT id,owner_task_id FROM tasks WHERE id=?
@@ -88,7 +141,7 @@ impl Store {
         .bind(task.to_string())
         .execute(conn)
         .await?;
-        Ok(changed.rows_affected() != 0)
+        Ok(changed.rows_affected() != 0 || invalidated.rows_affected() != 0)
     }
 
     pub(crate) fn notify_task_metadata(&self) {
@@ -122,7 +175,7 @@ impl Store {
 
     async fn archive_pass(&self, delay: u32) -> Result<Option<Duration>> {
         let wait: Option<f64> = sqlx::query_scalar(&format!(
-            "{IDLE} SELECT MIN(last_activity) + ? - unixepoch('subsec') FROM idle"
+            "{IDLE} SELECT MIN(last_read) + ? - unixepoch('subsec') FROM idle"
         ))
         .bind(delay)
         .fetch_one(&self.pool)
@@ -135,7 +188,7 @@ impl Store {
         }
         let updated = sqlx::query(&format!(
             "{IDLE} UPDATE task_archives SET archived_at=? WHERE task_id IN (
-                SELECT root FROM idle WHERE last_activity + ? <= unixepoch('subsec')
+                SELECT root FROM idle WHERE last_read + ? <= unixepoch('subsec')
             )"
         ))
         .bind(Utc::now().to_rfc3339())

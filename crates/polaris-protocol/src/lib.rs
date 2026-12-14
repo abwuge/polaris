@@ -67,6 +67,10 @@ pub enum Command {
         task_id: TaskId,
         agent_id: polaris_core::AgentId,
     },
+    MarkTaskRead {
+        task_id: TaskId,
+        revision: Uuid,
+    },
     /// The target is the root conversation. Explicit restoration keeps it permanently.
     SetTaskArchived {
         task_id: TaskId,
@@ -210,6 +214,7 @@ pub struct TaskRow {
     pub id: TaskId,
     pub temporary: bool,
     pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub unread: Option<polaris_core::UnreadOutcome>,
     pub owner: Option<polaris_core::TaskOwner>,
     pub title: Option<String>,
     pub goal_text: String,

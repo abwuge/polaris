@@ -21,7 +21,7 @@ pub use settings::{
     AppSettings, ContextSettings, FileSettings, ModelLimits, ModelOption, PluginSetting, ProviderAccount,
     ProviderProfile, ReasoningEffort, RoleSettings,
 };
-pub use task::{TaskId, TaskOwner, TaskState, TaskStatus};
+pub use task::{TaskId, TaskOwner, TaskState, TaskStatus, UnreadOutcome};
 
 pub mod chat;
 pub use chat::*;

@@ -122,6 +122,7 @@ pub struct TaskSummary {
     pub id: TaskId,
     pub temporary: bool,
     pub archived_at: Option<DateTime<Utc>>,
+    pub unread: Option<polaris_core::UnreadOutcome>,
     pub owner: Option<TaskOwner>,
     pub title: Option<String>,
     pub goal_text: String,
@@ -311,6 +312,12 @@ impl Store {
             )",
             "CREATE INDEX IF NOT EXISTS idx_temporary_open ON task_archives(task_id)
              WHERE temporary=1 AND archived_at IS NULL",
+            "CREATE TABLE IF NOT EXISTS task_outcomes (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                revision TEXT NOT NULL,
+                message_id TEXT,
+                read_at TEXT
+            )",
             "CREATE TABLE IF NOT EXISTS agent_nodes (
                 id TEXT PRIMARY KEY,
                 task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -817,12 +824,23 @@ impl Store {
     }
 
     pub async fn set_task_status(&self, id: TaskId, status: TaskStatus) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?")
             .bind(task_status_str(status))
             .bind(Utc::now().to_rfc3339())
             .bind(id.0.to_string())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        let reopened = if matches!(status, TaskStatus::Running | TaskStatus::Pending) {
+            Self::reopen_archive(&mut tx, id).await?
+        } else {
+            Self::record_outcome(&mut tx, id, None).await?;
+            false
+        };
+        tx.commit().await?;
+        if reopened {
+            self.notify_task_metadata();
+        }
         self.notify_archive_work();
         Ok(())
     }
@@ -899,9 +917,11 @@ impl Store {
         let rows = sqlx::query(
             "SELECT t.id, t.status, t.workspace, g.text AS goal_text,
                     t.owner_task_id, t.owner_agent_id, t.title, t.updated_at,
-                    COALESCE(a.temporary,0) AS temporary, a.archived_at
+                    COALESCE(a.temporary,0) AS temporary, a.archived_at,
+                    o.revision AS unread_revision, o.message_id AS unread_message_id
              FROM tasks t
              LEFT JOIN task_archives a ON a.task_id = t.id
+             LEFT JOIN task_outcomes o ON o.task_id = t.id AND o.read_at IS NULL
              LEFT JOIN goals g ON g.id = t.goal_id
              ORDER BY t.updated_at DESC, t.created_at DESC",
         )
@@ -928,6 +948,14 @@ impl Store {
                 id: TaskId(parse_uuid(r.get("id"))?),
                 temporary: r.try_get("temporary")?,
                 archived_at: r.try_get("archived_at")?,
+                unread: match r.try_get::<Option<&str>, _>("unread_revision")? {
+                    Some(revision) => Some(polaris_core::UnreadOutcome {
+                        revision: parse_uuid(revision)?,
+                        message_id: r.try_get::<Option<&str>, _>("unread_message_id")?
+                            .map(parse_uuid).transpose()?,
+                    }),
+                    None => None,
+                },
                 owner,
                 title: r.try_get("title")?,
                 goal_text: goal_text.unwrap_or_else(|| "(unknown goal)".to_string()),

@@ -880,8 +880,14 @@ impl Store {
                 Box::pin(Self::record_independent_completion(&mut tx, task, role, original, &saved)).await?;
             }
         }
+        if !running {
+            Self::record_outcome(&mut tx, task, ids.last().copied()).await?;
+        }
         tx.commit().await?;
         self.publish_chat(task, ids);
+        if !running {
+            self.notify_task_metadata();
+        }
         self.notify_archive_work();
         if wake { let _ = self.chat_ready.send(task); }
         Ok(())
@@ -1026,6 +1032,7 @@ impl Store {
         let ids: Vec<String> = sqlx::query_scalar("UPDATE chat_deliveries SET status='interrupted',error='执行中断；继续原任务或原角色时恢复' WHERE status IN ('pending','processing') AND message_id IN (SELECT id FROM chat_messages WHERE task_id=?) RETURNING message_id")
             .bind(task.0.to_string()).fetch_all(&mut *tx).await?;
         let ids = chat_ids(ids)?;
+        Self::record_outcome(&mut tx, task, None).await?;
         tx.commit().await?;
         self.publish_chat(task, ids);
         self.notify_archive_work();
@@ -1239,6 +1246,7 @@ impl Store {
         }
         let mut ids = chat_ids(ids)?;
         ids.push(message_id);
+        Self::record_outcome(&mut tx, task, Some(message_id)).await?;
         tx.commit().await?;
         self.publish_chat(task, ids);
         self.notify_archive_work();

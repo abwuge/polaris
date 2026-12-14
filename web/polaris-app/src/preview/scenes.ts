@@ -216,6 +216,7 @@ export function createMockState(previewPluginSource?: string): MockState {
       owner: null,
       temporary: false,
       archived_at: null,
+      unread: null,
       title: "Artifact preview plugin & UI scaffold",
       goal_text: "Build sandboxed artifact preview plugin and interactive frontend preview workflow",
       status: "running",
@@ -227,6 +228,7 @@ export function createMockState(previewPluginSource?: string): MockState {
       owner: null,
       temporary: true,
       archived_at: null,
+      unread: { revision: "preview-settings-outcome", message_id: null },
       title: "Settings layout refinement",
       goal_text: "Simplify settings views with inline units and InfoHint popovers",
       status: "succeeded",
@@ -238,6 +240,7 @@ export function createMockState(previewPluginSource?: string): MockState {
       owner: null,
       temporary: false,
       archived_at: null,
+      unread: null,
       title: "Cloudflare staging deploy check",
       goal_text: "Verify static bundle CSP headers on staging",
       status: "failed",
@@ -249,6 +252,7 @@ export function createMockState(previewPluginSource?: string): MockState {
       owner: null,
       temporary: false,
       archived_at: null,
+      unread: null,
       title: "Token contrast audit",
       goal_text: "Audit light and dark surface contrast ratios",
       status: "succeeded",
@@ -260,6 +264,7 @@ export function createMockState(previewPluginSource?: string): MockState {
       owner: null,
       temporary: false,
       archived_at: iso(20),
+      unread: null,
       title: "Workspace indexing check",
       goal_text: "Check the temporary workspace after indexing",
       status: "succeeded",
@@ -548,6 +553,11 @@ export function createMockResponder(state: MockState) {
         return { type: "hello_accepted", server_version: "preview", server_id: "polaris-preview" };
       case "list_tasks":
         return { type: "task_list", tasks: state.tasks };
+      case "mark_task_read": {
+        const task = state.tasks.find((t) => t.id === command.task_id);
+        if (task?.unread?.revision === command.revision) task.unread = null;
+        return { type: "ok", correlation: seq };
+      }
       case "set_task_archived": {
         const task = state.tasks.find((t) => t.id === command.task_id);
         if (task) {

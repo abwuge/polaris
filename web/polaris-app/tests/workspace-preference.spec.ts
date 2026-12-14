@@ -5,9 +5,9 @@ import { openFixtureApp } from './app-fixture';
 test('recent and opened temporary tasks do not change the project workspace', async ({ page }) => {
   const seen: Command[] = [];
   const tasks: TaskRow[] = [
-    {id:'layout-task-0',owner:null,title:'Temporary acceptance',goal_text:'Temporary acceptance',status:'succeeded',workspace:'/private/tmp/acceptance',temporary:false,archived_at:null,updated_at:'2026-12-12T12:00:00Z'},
-    {id:'layout-task-1',owner:{task_id:'layout-task-0',agent_id:'owner'},title:'Owned fixture',goal_text:'Owned fixture',status:'succeeded',workspace:'/private/tmp/child',temporary:false,archived_at:null,updated_at:'2026-12-12T11:59:00Z'},
-    {id:'layout-task-2',owner:null,title:'Normal project',goal_text:'Normal project',status:'succeeded',workspace:'/workspace/layout',temporary:false,archived_at:null,updated_at:'2026-12-12T11:58:00Z'},
+    {id:'layout-task-0',owner:null,title:'Temporary acceptance',goal_text:'Temporary acceptance',status:'succeeded',workspace:'/private/tmp/acceptance',temporary:false,archived_at:null,unread:null,updated_at:'2026-12-12T12:00:00Z'},
+    {id:'layout-task-1',owner:{task_id:'layout-task-0',agent_id:'owner'},title:'Owned fixture',goal_text:'Owned fixture',status:'succeeded',workspace:'/private/tmp/child',temporary:false,archived_at:null,unread:null,updated_at:'2026-12-12T11:59:00Z'},
+    {id:'layout-task-2',owner:null,title:'Normal project',goal_text:'Normal project',status:'succeeded',workspace:'/workspace/layout',temporary:false,archived_at:null,unread:null,updated_at:'2026-12-12T11:58:00Z'},
   ];
   await openFixtureApp(page, {command(command) {
     seen.push(command);
