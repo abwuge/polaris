@@ -2526,10 +2526,14 @@ async fn child_in_review_is_not_stalled_and_does_not_hide_sibling_or_user() {
     store.save_app_settings(&settings).await.unwrap();
     let task = runner.prepare("Write ready.txt and busy.txt".into()).await.unwrap();
     let assistant = store.agents(task).await.unwrap()[0].id;
-    let run = tokio::spawn(async move { runner.run_prepared(task).await });
+    let mut run = tokio::spawn(async move { runner.run_prepared(task).await });
+    // Both roles must reach their gates before advancing the watchdog. Setup
+    // (including the real file check) is bounded by the runner's wall budget.
+    tokio::select! {
+        _ = async { tokio::join!(working.entered.notified(), quality.entered.notified()) } => {}
+        result = &mut run => panic!("run ended before worker and reviewer were ready: {result:?}"),
+    }
     let timeout = Duration::from_secs(5);
-    tokio::time::timeout(timeout, working.entered.notified()).await.unwrap();
-    tokio::time::timeout(timeout, quality.entered.notified()).await.unwrap();
     let busy = store.agents(task).await.unwrap().into_iter()
         .find(|node| node.title == "working").unwrap().id;
     tokio::time::pause();
