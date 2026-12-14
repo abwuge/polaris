@@ -113,10 +113,13 @@ impl Policy {
         }
         text.push('\n');
         text.push_str(include_str!("../../../../prompts/common.md"));
+        if self.phase_chars != RuntimeTuning::default().phase_chars as usize {
+            writeln!(text, "Limit phase labels to {} characters.", self.phase_chars).unwrap();
+        }
         writeln!(
             text,
-            "\nLimit phase labels to {} characters. For replace, old and new together may use at most {} UTF-8 bytes.",
-            self.phase_chars, self.replace_bytes
+            "\nFor replace, old and new together may use at most {} UTF-8 bytes.",
+            self.replace_bytes
         )
         .unwrap();
         if conversations {

@@ -76,6 +76,7 @@ fn only_the_transport_selects_syntax_and_only_the_role_selects_actions() {
                 );
                 assert!(!prompt.contains("call_mcp_tool"));
                 assert_eq!(prompt.matches(&advertised).count(), 1);
+                assert!(!prompt.contains("Limit phase labels"));
             }
             if format != Format::Json {
                 assert!(controller.contains("plain assistant message"));
