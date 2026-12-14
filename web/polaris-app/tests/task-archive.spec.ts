@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { fixtureSettings, openFixtureApp, respond } from './app-fixture';
 import { expectNoHorizontalOverflow, expectUnobstructed } from './layout';
-import type { ChatMessage, Command, ServerEvent, TaskRow } from '../src/lib/protocol/generated';
+import type { AgentNode, ChatMessage, Command, ServerEvent, TaskRow } from '../src/lib/protocol/generated';
 
 test('temporary lifetime is independent of memory and resets after a successful submission', async ({ page }) => {
   const starts: Extract<Command, { type: 'start_task' }>[] = [];
@@ -227,6 +227,58 @@ test('a read receipt needs the exact delivery in the foreground and a late ackno
   await expect.poll(() => receipts).toEqual(['first', 'second']);
   await expect(recent).toHaveAccessibleDescription(/Completed/);
 });
+
+for (const inSnapshot of [true, false]) {
+  test(inSnapshot ? 'opening an unread private result goes to its member channel'
+                  : 'a later private result leaves the current channel alone', async ({ page }) => {
+    const task = conversation();
+    const assistant: AgentNode = {
+      id: 'assistant', task_id: id, parent_id: null, role: 'assistant', title: 'Root',
+      model_binding: null, instruction: '', verification: null, status: 'succeeded', result: '',
+    };
+    const member: AgentNode = { ...assistant, id: 'peer', parent_id: assistant.id, role: 'executor', title: 'Peer' };
+    const question: ChatMessage = {
+      ...delivery(2), sender: { type: 'user' }, recipients: [member.id], kind: 'message', private: true,
+      content: 'Please clarify', deliveries: [{ role: member.id, status: 'delivered', error: null }],
+    };
+    const reply: ChatMessage = {
+      ...delivery(3), sender: { type: 'role', role: member.id }, kind: 'reply',
+      reply_to: question.id, content: 'Private clarification',
+    };
+    task.unread = { revision: 'private', message_id: reply.id };
+    const receipts: string[] = [];
+    let sendReply: () => void;
+    await openFixtureApp(page, { command(command, _, socket, seq) {
+      if (command.type === 'list_tasks') return { type: 'task_list', tasks: [task] };
+      if (command.type === 'subscribe_task') {
+        const snapshot = respond(command, seq);
+        const payload = { type: 'task_chat', task_id: id, messages: [reply] };
+        sendReply = () => socket.send(JSON.stringify({ seq: 999, correlation: null, payload }));
+        if (snapshot.type === 'task_snapshot') return {
+          ...snapshot, status: task.status, agents: [assistant, member],
+          messages: inSnapshot ? [delivery(1), question, reply] : [delivery(1), question],
+        };
+      }
+      if (command.type === 'mark_task_read') {
+        receipts.push(command.revision);
+        return { type: 'ok', correlation: seq };
+      }
+    }});
+    await page.locator('[data-section="recent"] .task-item').click();
+    if (!inSnapshot) {
+      await expect(page.getByText('Reviewed result 1')).toBeVisible();
+      sendReply!();
+      await page.getByRole('button', { name: 'Members', exact: true }).click();
+      await expect(page.getByText('Peer', { exact: true }).first()).toBeVisible();
+      await expect(page.getByText('Reviewed result 1')).toBeVisible();
+      await expect(page.getByText(reply.content)).toHaveCount(0);
+      expect(receipts).toEqual([]);
+      await page.getByText('Peer', { exact: true }).first().click();
+    }
+    await expect(page.getByText(reply.content)).toBeVisible();
+    await expect.poll(() => receipts).toEqual(['private']);
+  });
+}
 
 test('reading earlier messages keeps the offscreen final result unread', async ({ page }) => {
   const task = conversation();

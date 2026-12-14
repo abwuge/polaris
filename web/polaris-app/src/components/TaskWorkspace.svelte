@@ -147,8 +147,15 @@
     }
   });
 
+  // This component is keyed by task. Follow a private result on the initial
+  // snapshot only. Later replies must not move a reader to another channel.
+  let initialChannel = true;
   $effect(() => {
-    const sourceId = session.sourceMessage;
+    let sourceId = session.sourceMessage;
+    if (initialChannel && session.taskMemory !== null) {
+      initialChannel = false;
+      if (activeChannel === "assistant") sourceId ??= ownTask?.unread?.message_id ?? null;
+    }
     if (!sourceId) return;
     if (session.messages.some((m) => m.id === sourceId)) {
       activeChannel = findMessageChannel(
