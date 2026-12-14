@@ -3047,6 +3047,37 @@ async fn document_review_uses_the_rounds_cumulative_byte_limit_even_after_settin
 }
 
 #[tokio::test]
+async fn recovering_an_unpublished_local_verdict_adds_review_without_repeating_the_edit() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("README.md"), "typo\n").unwrap();
+    let root = Script::new(vec![
+        json!({"step":"replace","file":"README.md","old":"typo","new":"fixed","intent":"fix typo"}),
+        done(),
+    ]);
+    let quality = Script::new(vec![json!({"passed":true,"reason":"Recovered write verified"})]);
+    let (runner, store) = setup(&work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
+    let task = runner.prepare("Correct the README typo".into()).await.unwrap();
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(db.path().join("test.db")),
+    ).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_delivery BEFORE INSERT ON chat_messages
+        WHEN NEW.kind='delivery' BEGIN SELECT RAISE(ABORT, 'delivery interrupted'); END")
+        .execute(&pool).await.unwrap();
+    let error = runner.run_prepared(task).await.err().expect("delivery should be interrupted");
+    assert!(error.to_string().contains("delivery interrupted"), "{error}");
+    assert!(quality.calls.lock().unwrap().is_empty());
+    sqlx::query("DROP TRIGGER fail_delivery").execute(&pool).await.unwrap();
+    assert!(store.resume_submitted_task(TaskId::new(), "finish pending delivery", task).await.unwrap());
+    let report = runner.run_continued(task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    assert!(report.verification.unwrap().independent_reviewed);
+    assert_eq!(quality.calls.lock().unwrap().len(), 1);
+    assert_eq!(root.calls.lock().unwrap().len(), 2);
+    assert_eq!(std::fs::read_to_string(work.path().join("README.md")).unwrap(), "fixed\n");
+}
+
+#[tokio::test]
 async fn meaningful_check_is_run_once_and_reused_for_single_file_delivery() {
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();

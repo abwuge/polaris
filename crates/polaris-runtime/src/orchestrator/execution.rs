@@ -687,7 +687,8 @@ impl RunContext {
                     if control.review.rejected.as_ref().is_some_and(|previous| previous.user_seq == user_seq) {
                         review_reasons.push("unresolved independent review rejection".into());
                     }
-                    let requires_verification = !review_reasons.is_empty() || !review_verification.checks.is_empty()
+                    let independent = !review_reasons.is_empty();
+                    let requires_verification = independent || !review_verification.checks.is_empty()
                         || control.review.operations.has_effect() || evidence.is_some();
                     tracing::info!(task_id=%self.task, agent_id=%node.id, ?review_reasons,
                         checks=review_verification.checks.len(), "delivery verification requirements");
@@ -699,31 +700,41 @@ impl RunContext {
                             continue;
                         }
                         fingerprint = delivery_fingerprint(fingerprint, &artifacts);
-                        let accepted = if is_root && self.root_followup.is_some() {
-                            self.runner.store.accepted_delivery_before(self.task, node.id, self.chat_start).await?
-                        } else { None };
-                        // Reopen unfinished evidence from the same assignment. A
-                        // completed public delivery is an authoritative boundary.
-                        let evidence_after = if review_saved_work {
-                            accepted.as_ref().map_or(0, |message| message.seq)
-                        } else { self.chat_start };
-                        let review_roles = self.runner.store.review_roles(self.task, node.id).await?;
-                        tool_output = self.runner.store
-                            .recent_tool_output(self.task, node.id, evidence_after).await?;
-                        tool_output.extend(self.runner.store.descendant_review_output(
-                            self.task, node.id, evidence_after, &review_roles).await?);
-                        let observed_outputs = tool_output.len();
-                        if !artifacts.is_empty() {
-                            let validated: Vec<_> = artifacts.iter().map(|a| serde_json::json!({
-                                "name":a.reference.name,"mime":a.reference.mime,"size_bytes":a.reference.size_bytes,"sha256":a.reference.sha256
-                            })).collect();
-                            tool_output.push(format!("Runtime-validated attachment bytes for this delivery: {}", serde_json::to_string(&validated).unwrap_or_default()));
+                        let workspace_fingerprint = evidence.as_ref().map(|e| e.fingerprint);
+                        control.review.retain_current_checks(workspace_fingerprint, user_seq);
+                        let signature = ReviewProgress::review_signature(fingerprint, user_seq, &review_verification, &summary);
+                        // Recovery can add an obligation even if the file bytes
+                        // and proposal still match a local read-back verdict.
+                        if control.review.reviewed_signature.as_ref() != Some(&signature)
+                            || independent && control.review.outcome.as_ref().is_some_and(|v| !v.independent_reviewed)
+                        {
+                            control.review.outcome = None;
                         }
+                        // Verified local writes and a matching successful verdict
+                        // need no review transcript. A rejection still needs the
+                        // observed output IDs to detect an unchanged resubmission.
+                        let (accepted, review_roles) = if !independent
+                            || control.review.outcome.as_ref().is_some_and(|outcome| outcome.passed)
+                        {
+                            (None, HashSet::new())
+                        } else {
+                            let store = &self.runner.store;
+                            let accepted = if is_root && self.root_followup.is_some() {
+                                store.accepted_delivery_before(self.task, node.id, self.chat_start).await?
+                            } else { None };
+                            let after = if review_saved_work {
+                                accepted.as_ref().map_or(0, |message| message.seq)
+                            } else { self.chat_start };
+                            let roles = store.review_roles(self.task, node.id).await?;
+                            tool_output = store.recent_tool_output(self.task, node.id, after).await?;
+                            tool_output.extend(store.descendant_review_output(self.task, node.id, after, &roles).await?);
+                            (accepted, roles)
+                        };
                         let mut text_revision = false;
-                        if let Some(previous) = control.review.rejected.clone().filter(|_| control.review.outcome.is_none()) {
+                        if let Some(previous) = control.review.rejected.as_ref().filter(|_| control.review.outcome.is_none()) {
                             let unchanged = previous.checks == review_verification.checks
                                 && previous.user_seq == user_seq
-                                && tool_output[..observed_outputs].iter().all(|output|
+                                && tool_output.iter().all(|output|
                                     previous.tool_output.contains(&crate::util::hash(output)));
                             // A new attachment or new wording alone cannot resolve
                             // a rejection for absent or failed verification.
@@ -737,22 +748,17 @@ impl RunContext {
                                     || control.review.reviewed_text_revision
                                     || previous.summary.trim() == summary.trim()
                                 {
+                                    let reason = previous.reason.clone();
                                     executor.clear_preview();
                                     control.review.clear_proposal();
-                                    executor.inject_intervention(previous.reason.clone());
+                                    executor.inject_intervention(reason.clone());
                                     executor.checkpoint(Some(&control), None).await?;
-                                    return Err(OrchestratorError::Incomplete(previous.reason));
+                                    return Err(OrchestratorError::Incomplete(reason));
                                 }
                                 text_revision = true;
                             } else {
                                 control.review.reviewed_text_revision = false;
                             }
-                        }
-                        let workspace_fingerprint = evidence.as_ref().map(|e| e.fingerprint);
-                        control.review.retain_current_checks(workspace_fingerprint, user_seq);
-                        let signature = ReviewProgress::review_signature(fingerprint, user_seq, &review_verification, &summary);
-                        if control.review.reviewed_signature.as_ref() != Some(&signature) {
-                            control.review.outcome = None;
                         }
                         executor.checkpoint(Some(&control), None).await?;
                         if let Some(outcome) = control.review.outcome.clone() {
@@ -761,10 +767,16 @@ impl RunContext {
                         // Only evidence goes into the review. No code path
                         // schedules commands from the verification contract.
                         let check_results = &control.review.acceptance_checks;
-                        let outcome = if review_reasons.is_empty() {
+                        let outcome = if !independent {
                             ReviewVerdict::verified_writes()
                         } else {
                         self.check_request_admission()?;
+                        if !artifacts.is_empty() {
+                            let validated: Vec<_> = artifacts.iter().map(|a| serde_json::json!({
+                                "name":a.reference.name,"mime":a.reference.mime,"size_bytes":a.reference.size_bytes,"sha256":a.reference.sha256
+                            })).collect();
+                            tool_output.push(format!("Runtime-validated attachment bytes for this delivery: {}", serde_json::to_string(&validated).unwrap_or_default()));
+                        }
                         let execution_events = self.runner.store.review_events(
                             self.task, self.event_start, node.id, &review_roles,
                         ).await?;
