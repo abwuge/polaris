@@ -164,13 +164,46 @@ pub struct AppSettings {
     pub task_budget: crate::Budget,
     pub context: ContextSettings,
     pub files: FileSettings,
+    /// Optional runtime overrides. The server returns every effective value.
+    #[serde(default)]
+    pub tuning: crate::RuntimeTuning,
+    #[serde(default)]
+    pub prompt_overrides: std::collections::BTreeMap<String, crate::PromptProfile>,
     #[serde(deserialize_with = "required_option")]
     pub default_max_revisions: Option<u64>,
+}
+
+impl AppSettings {
+    pub fn prompt_profile(&self, model_id: &str) -> crate::PromptProfile {
+        self.prompt_overrides.get(model_id).copied().unwrap_or(self.tuning.prompt_profile)
+    }
+
+    pub fn validate_tuning(&self) -> Result<(), String> {
+        self.tuning.validate()?;
+        if self.prompt_overrides.keys().any(|id| {
+            id.is_empty() || id.trim() != id || id.chars().any(char::is_control)
+        }) {
+            return Err("请填写不含首尾空格和控制字符的模型 ID".into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn model_overrides_are_exact_and_can_restore_automatic_selection() {
+        use crate::PromptProfile;
+        let mut settings = AppSettings::default();
+        settings.tuning.prompt_profile = PromptProfile::Generic;
+        settings.prompt_overrides.insert("model".into(), PromptProfile::Auto);
+        assert_eq!(settings.prompt_profile("model"), PromptProfile::Auto);
+        assert_eq!(settings.prompt_profile("model-2"), PromptProfile::Generic);
+        settings.prompt_overrides.insert(" ".into(), PromptProfile::Gpt);
+        assert!(settings.validate_tuning().is_err());
+    }
 
     #[test]
     fn settings_require_current_fields_and_role_names() {

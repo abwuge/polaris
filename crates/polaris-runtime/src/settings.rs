@@ -34,7 +34,21 @@ impl Store {
         for s in stmts {
             sqlx::query(s).execute(&self.pool).await?;
         }
+        match self.load_app_settings().await {
+            Ok(settings) => {
+                self.tuning.send_replace(settings.tuning);
+            }
+            // A damaged row must still be visible to GetSettings and repairable
+            // via RestoreDefaultSettings. Never overwrite it at startup.
+            Err(StoreError::Json(_) | StoreError::Invalid(_)) => {}
+            Err(error) => return Err(error),
+        }
         Ok(())
+    }
+
+    /// Snapshot once per operation, without querying SQLite on hot paths.
+    pub fn tuning(&self) -> polaris_core::RuntimeTuning {
+        *self.tuning.borrow()
     }
 
     pub async fn list_providers(&self) -> Result<Vec<ProviderProfile>> {
@@ -183,12 +197,15 @@ impl Store {
             .await?;
         if let Some(r) = row {
             let raw: String = r.get("value");
-            return Ok(serde_json::from_str(&raw)?);
+            let settings: AppSettings = serde_json::from_str(&raw)?;
+            settings.validate_tuning().map_err(StoreError::Invalid)?;
+            return Ok(settings);
         }
         Ok(AppSettings::default())
     }
 
     pub async fn save_app_settings(&self, s: &AppSettings) -> Result<()> {
+        s.validate_tuning().map_err(StoreError::Invalid)?;
         if s.context.keep_recent_steps == 0 || s.context.trigger_bytes == Some(0) {
             return Err(StoreError::Invalid(
                 "压缩触发长度和保留步数必须大于 0".into(),
@@ -240,6 +257,8 @@ impl Store {
             )));
         }
         let json = serde_json::to_string(s)?;
+        // Publish in SQLite commit order even if two clients save together.
+        let _writer = self.settings_writer.lock().await;
         sqlx::query(
             "INSERT INTO app_settings(key, value) VALUES ('app', ?)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -247,6 +266,11 @@ impl Store {
         .bind(json)
         .execute(&self.pool)
         .await?;
+        self.tuning.send_if_modified(|policy| {
+            if *policy == s.tuning { return false; }
+            *policy = s.tuning;
+            true
+        });
         self.notify_memory_work();
         Ok(())
     }
@@ -367,6 +391,29 @@ mod settings_tests {
         assert!(saved.memory.embedding.remote.credential_id.is_empty());
         assert_eq!(saved.quality_gate.profile_id, "another-provider");
         assert_eq!(saved.default_workspace, "/work");
+    }
+
+    #[tokio::test]
+    async fn runtime_tuning_is_live_persistent_and_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("polaris.db");
+        let store = Store::open(&path).await.unwrap();
+        let observer = store.clone();
+        let mut settings = AppSettings::default();
+        assert_eq!(observer.tuning(), settings.tuning);
+        settings.tuning.command_timeout_secs = 37;
+        settings.tuning.prompt_profile = polaris_core::PromptProfile::Gemini;
+        store.save_app_settings(&settings).await.unwrap();
+        assert_eq!(observer.tuning(), settings.tuning);
+        let mut invalid = settings.clone();
+        invalid.tuning.command_timeout_secs = 0;
+        assert!(store.save_app_settings(&invalid).await.is_err());
+        assert_eq!(observer.tuning(), settings.tuning);
+        let reopened = Store::open(&path).await.unwrap();
+        assert_eq!(reopened.tuning(), settings.tuning);
+        assert_eq!(reopened.load_app_settings().await.unwrap().tuning, settings.tuning);
+        reopened.save_app_settings(&AppSettings::default()).await.unwrap();
+        assert_eq!(reopened.tuning(), polaris_core::RuntimeTuning::default());
     }
 
     #[tokio::test]

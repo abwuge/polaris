@@ -1,3 +1,4 @@
+import { DEFAULT_SETTINGS } from "../lib/protocol/generated";
 import type {
   AgentNode,
   AppSettings,
@@ -136,29 +137,12 @@ export interface MockState {
 }
 
 export function createMockState(previewPluginSource?: string): MockState {
-  const roles = { profile_id: "", model_override: "" };
-  const settings: AppSettings = {
-    executor: roles,
-    quality_gate: roles,
-    tech_director: roles,
-    primary_provider: "openai-main",
-    model_preference: "gpt-5.2",
-    default_workspace: WORKSPACE_PRIMARY,
-    task_budget: { max_steps: null, max_tokens: null, max_wall_clock_secs: null },
-    default_max_revisions: null,
-    context: { enabled: true, trigger_bytes: null, keep_recent_steps: 4 },
-    files: { max_file_mib: 16, max_files: 12, max_total_mib: 64 },
-    memory: {
-      enabled: true,
-      maintenance_paused: false,
-      reflection: roles,
-      recall_max_chars: null,
-      reflection_max_tokens: null,
-      reflection_daily_tokens: null,
-      reflection_timeout_secs: 60,
-      embedding: { provider: null, remote: { credential_id: "", endpoint: "", model: "" } },
-    },
-  };
+  const settings = structuredClone(DEFAULT_SETTINGS);
+  settings.primary_provider = "openai-main";
+  settings.model_preference = "gpt-5.2";
+  settings.default_workspace = WORKSPACE_PRIMARY;
+  settings.context.keep_recent_steps = 4;
+  settings.memory.reflection_timeout_secs = 60;
 
   const providers: ProviderListItem[] = [
     {
@@ -546,10 +530,13 @@ export function createMockResponder(state: MockState) {
         return { type: "task_list", tasks: state.tasks };
       case "get_settings":
         return { type: "settings", settings: state.settings };
-      case "save_settings":
-        state.settings = command;
-        return { type: "settings", settings: state.settings };
+      case "save_settings": {
+        const { type: _, ...settings } = command;
+        state.settings = settings;
+        return { type: "ok", correlation: seq };
+      }
       case "restore_default_settings":
+        state.settings = structuredClone(DEFAULT_SETTINGS);
         return { type: "settings", settings: state.settings };
       case "list_providers":
         return { type: "provider_list", providers: state.providers, pending_login: null, protocols: ["openai_responses"] };

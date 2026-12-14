@@ -3,6 +3,12 @@ import type { Budget } from "./Budget";
 import type { ContextSettings } from "./ContextSettings";
 import type { FileSettings } from "./FileSettings";
 import type { MemorySettings } from "./MemorySettings";
+import type { PromptProfile } from "./PromptProfile";
 import type { RoleSettings } from "./RoleSettings";
+import type { RuntimeTuning } from "./RuntimeTuning";
 
-export type AppSettings = { memory: MemorySettings, executor: RoleSettings, primary_provider: string, model_preference: string, quality_gate: RoleSettings, tech_director: RoleSettings, default_workspace: string, task_budget: Budget, context: ContextSettings, files: FileSettings, default_max_revisions: number | null, };
+export type AppSettings = { memory: MemorySettings, executor: RoleSettings, primary_provider: string, model_preference: string, quality_gate: RoleSettings, tech_director: RoleSettings, default_workspace: string, task_budget: Budget, context: ContextSettings, files: FileSettings,
+/**
+ * Optional runtime overrides. The server returns every effective value.
+ */
+tuning: RuntimeTuning, prompt_overrides: { [key in string]: PromptProfile }, default_max_revisions: number | null, };

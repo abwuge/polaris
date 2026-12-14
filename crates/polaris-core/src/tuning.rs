@@ -1,0 +1,180 @@
+//! User-adjustable runtime policy. Range checks and the settings editor share
+//! this declaration. Bounds constrain resource use even for non-UI clients.
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptProfile {
+    #[default]
+    Auto,
+    Generic,
+    Gpt,
+    Gemini,
+    Claude,
+    Deepseek,
+    Grok,
+    Local,
+}
+
+#[derive(Serialize)]
+pub struct TuningField {
+    pub key: &'static str,
+    pub min: u32,
+    pub max: u32,
+    pub unit: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct TuningGroup {
+    pub key: &'static str,
+    pub applies: &'static str,
+    pub fields: &'static [TuningField],
+}
+
+// Each line gives the effective default, inclusive range, and display unit.
+// The UI translates keys and timing labels, without maintaining another list.
+macro_rules! runtime_tuning {
+    ($($group:ident ($applies:ident) {
+        $($key:ident: $default:literal, $min:literal..=$max:literal, $unit:literal;)+
+    })+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct RuntimeTuning {
+            pub prompt_profile: PromptProfile,
+            $($(pub $key: u32,)+)+
+        }
+
+        impl Default for RuntimeTuning {
+            fn default() -> Self {
+                Self { prompt_profile: PromptProfile::default(), $($($key: $default,)+)+ }
+            }
+        }
+
+        impl RuntimeTuning {
+            pub const GROUPS: &'static [TuningGroup] = &[$(TuningGroup {
+                key: stringify!($group),
+                applies: stringify!($applies),
+                fields: &[$(TuningField {
+                    key: stringify!($key), min: $min, max: $max, unit: $unit,
+                },)+],
+            },)+];
+
+            pub fn validate(&self) -> Result<(), String> {
+                $($(
+                    if !($min..=$max).contains(&self.$key) {
+                        return Err(format!("{} 必须在 {}–{} 之间", stringify!($key), $min, $max));
+                    }
+                )+)+
+                Ok(())
+            }
+        }
+    };
+}
+
+runtime_tuning! {
+    tools(session) {
+        replace_kib: 4, 1..=1_024, "KiB";
+    }
+    requests(request) {
+        max_retries: 10, 0..=30, "";
+        retry_delay_ms: 200, 1..=60_000, "ms";
+        retry_cap_secs: 60, 1..=3_600, "s";
+        retry_jitter_pct: 10, 0..=75, "%";
+        format_repairs: 2, 0..=30, "";
+        tool_repairs: 16, 0..=50, "";
+    }
+    models(lookup) {
+        discovery_timeout_secs: 5, 1..=300, "s";
+        catalog_ttl_secs: 30, 0..=86_400, "s";
+        external_catalog_ttl_secs: 300, 0..=86_400, "s";
+    }
+    context(request) {
+        compact_at_pct: 90, 1..=100, "%";
+        tool_result_kib: 0, 0..=65_536, "KiB";
+        conversation_page_kib: 16, 1..=4_096, "KiB";
+        conversation_list_kib: 4, 1..=1_024, "KiB";
+        match_excerpt_chars: 400, 16..=8_192, "chars";
+        handoff_kib: 2, 0..=1_024, "KiB";
+    }
+    commands(command) {
+        command_timeout_secs: 600, 1..=86_400, "s";
+        command_output_kib: 2_048, 1..=65_536, "KiB";
+        command_preview_kib: 16, 1..=256, "KiB";
+        command_interval_ms: 80, 10..=5_000, "ms";
+    }
+    preview(stream) {
+        preview_interval_ms: 60, 10..=5_000, "ms";
+        tool_args_preview_kib: 64, 1..=1_024, "KiB";
+        preview_text_kib: 16, 1..=256, "KiB";
+        edit_preview_kib: 4, 1..=256, "KiB";
+        intent_chars: 48, 8..=512, "chars";
+    }
+    diff(edit) {
+        diff_preview_kib: 24, 1..=1_024, "KiB";
+        diff_context_lines: 3, 0..=100, "lines";
+        diff_cells: 250_000, 0..=4_000_000, "";
+    }
+    review(review) {
+        child_idle_secs: 90, 5..=86_400, "s";
+        review_receipt_kib: 64, 0..=4_096, "KiB";
+        review_tail_bytes: 512, 0..=65_536, "B";
+        review_operation_bytes: 240, 16..=8_192, "B";
+    }
+    embeddings(lookup) {
+        query_cache_entries: 128, 0..=4_096, "";
+        embedding_timeout_secs: 30, 1..=600, "s";
+    }
+    maintenance(cycle) {
+        maintenance_poll_secs: 60, 1..=3_600, "s";
+        embedding_retry_secs: 60, 1..=86_400, "s";
+        expiry_interval_secs: 60, 1..=86_400, "s";
+        dream_start_secs: 60, 0..=86_400, "s";
+        dream_interval_secs: 15, 1..=86_400, "s";
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tuning_schema_covers_defaults_and_enforces_every_range() {
+        let tuning = RuntimeTuning::default();
+        tuning.validate().unwrap();
+        let defaults = serde_json::to_value(tuning).unwrap();
+        let fields: Vec<_> = RuntimeTuning::GROUPS.iter().flat_map(|group| group.fields).collect();
+        assert_eq!(fields.len() + 1, defaults.as_object().unwrap().len());
+        for field in fields {
+            let n = defaults[field.key].as_u64().unwrap() as u32;
+            assert!((field.min..=field.max).contains(&n));
+            for value in [field.min, field.max, field.max + 1, field.min.saturating_sub(1)] {
+                let mut settings = defaults.clone();
+                settings[field.key] = value.into();
+                let settings: RuntimeTuning = serde_json::from_value(settings).unwrap();
+                assert_eq!(
+                    settings.validate().is_ok(),
+                    (field.min..=field.max).contains(&value),
+                    "{} = {value}", field.key,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_policy_overrides_are_typed() {
+        let tuning: RuntimeTuning = serde_json::from_value(json!({
+            "prompt_profile": "claude", "max_retries": 0,
+        })).unwrap();
+        assert_eq!(tuning, RuntimeTuning {
+            prompt_profile: PromptProfile::Claude, max_retries: 0, ..RuntimeTuning::default()
+        });
+        for invalid in [
+            json!({"max_retry": 1}), json!({"max_retries": -1}),
+            json!({"max_retries": 1.5}), json!({"prompt_profile": "invalid"}),
+        ] {
+            assert!(serde_json::from_value::<RuntimeTuning>(invalid).is_err());
+        }
+    }
+}

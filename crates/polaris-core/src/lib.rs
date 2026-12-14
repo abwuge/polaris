@@ -8,6 +8,8 @@ pub mod event;
 pub mod goal;
 pub mod memory;
 pub mod settings;
+pub mod tuning;
+pub use tuning::{PromptProfile, RuntimeTuning};
 pub use memory::*;
 pub mod task;
 

@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
-import type { AppSettings, Command, MemoryRecord, MemoryUsage, ServerEvent } from '../src/lib/protocol/generated';
-import { openFixtureApp } from './app-fixture';
+import type { Command, MemoryRecord, MemoryUsage, ServerEvent } from '../src/lib/protocol/generated';
+import { fixtureSettings, openFixtureApp } from './app-fixture';
 
 function record(id: string, version = 2, overrides: Partial<MemoryRecord> = {}): MemoryRecord {
   return {
@@ -156,21 +156,8 @@ test('memory panel uses compact icon chrome, health dot vs warning pills, card b
 test('memory header expands warning pills on paused maintenance, index error, or conflicts', async ({ page }) => {
   await openFixtureApp(page, { command(command) {
     if (command.type === 'get_settings') {
-      const roles = { profile_id: '', model_override: '' };
-      const settings: AppSettings = {
-        executor: roles, quality_gate: roles, tech_director: roles,
-        primary_provider: 'layout-provider', model_preference: '', default_workspace: '/workspace/layout',
-        task_budget: { max_steps: null, max_tokens: null, max_wall_clock_secs: null },
-        default_max_revisions: null,
-        context: { enabled: true, trigger_bytes: null, keep_recent_steps: 6 },
-        files: { max_file_mib: 16, max_files: 12, max_total_mib: 64 },
-        memory: {
-          enabled: true, maintenance_paused: true, reflection: roles,
-          recall_max_chars: null, reflection_max_tokens: null, reflection_daily_tokens: null,
-          reflection_timeout_secs: 60,
-          embedding: { provider: null, remote: { credential_id: '', endpoint: '', model: '' } },
-        },
-      };
+      const settings = fixtureSettings();
+      settings.memory.maintenance_paused = true;
       return { type: 'settings', settings };
     }
     if (command.type === 'get_memories') {

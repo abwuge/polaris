@@ -1,1 +1,1 @@
-export const PROTOCOL_VERSION = "0.52";
+export const PROTOCOL_VERSION = "0.53";
