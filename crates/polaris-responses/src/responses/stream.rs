@@ -50,13 +50,14 @@ impl<'a> ResponseStream<'a> {
             if self.data.is_empty() {
                 return Ok(false);
             }
-            let data = std::mem::take(&mut self.data);
-            if data.trim() != "[DONE]" {
-                let event =
-                    serde_json::from_str(&data).map_err(|e| LlmError::Parse(e.to_string()))?;
-                self.event(&event)?;
-                return Ok(true);
+            if self.data.trim() == "[DONE]" {
+                self.data.clear();
+                return Ok(false);
             }
+            let event = serde_json::from_str(&self.data).map_err(|e| LlmError::Parse(e.to_string()))?;
+            self.data.clear();
+            self.event(&event)?;
+            return Ok(true);
         } else if let Some(data) = line.strip_prefix("data:") {
             if !self.data.is_empty() {
                 self.data.push('\n');

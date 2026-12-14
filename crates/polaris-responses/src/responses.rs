@@ -98,7 +98,7 @@ pub(crate) async fn send_http(
         error_mapper, &history.parameters, body["input"].as_array().unwrap(),
     );
     let mut deadline = Instant::now() + idle;
-    'stream: loop {
+    loop {
         let bytes = match timeout_at(deadline, stream.next()).await {
             Ok(Some(Ok(bytes))) => bytes,
             Ok(None) => break,
@@ -111,16 +111,11 @@ pub(crate) async fn send_http(
                 break;
             }
         };
-        buffer.extend_from_slice(&bytes);
-        while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
-            let line = String::from_utf8(buffer.drain(..=end).collect())
-                .map_err(|e| LlmError::Parse(e.to_string()))?;
-            if result.line(line.trim_end_matches(['\r', '\n']))? {
-                deadline = Instant::now() + idle;
-            }
-            if result.completed() {
-                break 'stream;
-            }
+        if feed_sse(&mut result, &mut buffer, &bytes)? {
+            deadline = Instant::now() + idle;
+        }
+        if result.completed() {
+            break;
         }
     }
     if !result.completed() && !buffer.is_empty() {
@@ -142,8 +137,36 @@ pub(crate) async fn send_http(
     Ok(response)
 }
 
-/// Resume directly from the original native window. The caller supplies
-/// additions, not a transcript to compare with or reconstruct.
+/// Scan each network fragment once. Complete lines borrow the network buffer,
+/// and only a line spanning fragments needs a copy. UTF-8 may split anywhere.
+fn feed_sse(
+    stream: &mut ResponseStream<'_>,
+    pending: &mut Vec<u8>,
+    chunk: &[u8],
+) -> Result<bool, LlmError> {
+    let mut progress = false;
+    for part in chunk.split_inclusive(|&b| b == b'\n') {
+        if !part.ends_with(b"\n") {
+            pending.extend_from_slice(part);
+            break;
+        }
+        let line = if pending.is_empty() {
+            part
+        } else {
+            pending.extend_from_slice(part);
+            pending.as_slice()
+        };
+        let line = std::str::from_utf8(line).map_err(|error| LlmError::Parse(error.to_string()))?;
+        progress |= stream.line(line.trim_end_matches(['\r', '\n']))?;
+        pending.clear();
+        if stream.completed() {
+            break;
+        }
+    }
+    Ok(progress)
+}
+
+/// Resume directly from the original native window with the caller's additions.
 pub(crate) fn prepare_replay(endpoint: &str, scope: &str, request: LlmRequest) -> Result<(ReplayHistory, Option<usize>), LlmError> {
     let scope = format!("{}:{}", endpoint.trim_end_matches('/'), scope);
     let mut parameters = parameters(&request);
@@ -211,6 +234,41 @@ mod tests {
         stream.line(&format!("data: {data}"))?;
         stream.line("").map(drop)
     }
+    #[test]
+    fn sse_decodes_any_fragment_boundary_and_stops_at_completion() {
+        let wire = concat!(
+            ": heartbeat\r\n\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\r\n",
+            "data: \"delta\":\"完成 🪐\"}\r\n\r\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}\n\n",
+            "data: invalid-after-completion\n\n",
+        ).as_bytes();
+        for width in 1..=wire.len() {
+            let mut stream = ResponseStream::default();
+            let mut pending = Vec::new();
+            let mut progress = false;
+            for chunk in wire.chunks(width) {
+                progress |= feed_sse(&mut stream, &mut pending, chunk).unwrap();
+                if stream.completed() { break; }
+            }
+            assert!(pending.is_empty() && progress);
+            let result = stream.finish().unwrap();
+            assert_eq!(result.text, "完成 🪐");
+            assert_eq!(result.usage.total(), 7);
+        }
+    }
+
+    #[test]
+    fn sse_partial_lines_and_heartbeats_do_not_extend_the_deadline() {
+        let mut stream = ResponseStream::default();
+        let mut pending = Vec::new();
+        for part in [b": ping\n\n".as_slice(), b"data: {\"type\":", b"\"response.in_progress\"}\r\n"] {
+            assert!(!feed_sse(&mut stream, &mut pending, part).unwrap());
+        }
+        assert!(feed_sse(&mut stream, &mut pending, b"\n").unwrap());
+        assert!(matches!(feed_sse(&mut stream, &mut pending, b"data: \xff\n"), Err(LlmError::Parse(_))));
+    }
+
     #[tokio::test]
     async fn loopback_interrupted_responses_discard_partial_output() {
         use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, net::TcpListener};
