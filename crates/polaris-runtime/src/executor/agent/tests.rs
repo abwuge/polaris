@@ -301,7 +301,8 @@ async fn agent_receives_and_enforces_the_same_configured_utf8_limit() {
     assert!(instructions.contains("transcript cursors"));
     assert!(!instructions.contains("delegate"));
     assert!(!instructions.contains("functions directly"));
-    assert!(!assignments[0].tools.iter().any(|tool| tool.to_string().contains("4096")));
+    let default_limit = (polaris_core::RuntimeTuning::default().replace_kib * 1024).to_string();
+    assert!(!assignments[0].tools.iter().any(|tool| tool.to_string().contains(&default_limit)));
     let replies = script.replies.lock().unwrap();
     assert!(matches!(&replies[0], AgentInput::ToolResult { is_error: true, content, .. }
         if content.contains("1024") && content.contains("1025")));
@@ -325,6 +326,9 @@ async fn oversized_replace_returns_tool_error_instead_of_aborting_task() {
         AgentEvent::Text("done".into()),
         finish(),
     ]);
+    let mut settings = polaris_core::AppSettings::default();
+    settings.tuning.replace_kib = 4;
+    executor.configure_prompt(&settings);
     let file = work.path().join("sample.txt");
     std::fs::write(&file, format!("{huge}\nhello\n")).unwrap();
 

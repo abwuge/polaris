@@ -3015,6 +3015,33 @@ async fn bounded_exact_change_is_verified_independently_of_delivery_format() {
 }
 
 #[tokio::test]
+async fn default_replace_accepts_measured_edits_without_waiving_independent_review() {
+    let defaults = polaris_core::RuntimeTuning::default();
+    assert_eq!((defaults.replace_kib, defaults.document_edit_bytes), (64, 4096));
+    // Match the combined UTF-8 byte counts from two rejected tool calls.
+    for (file, total) in [("Panel.svelte", 7796), ("README.md", 4689)] {
+        let work = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let old = "a".repeat(total / 2);
+        let new = "b".repeat(total - old.len());
+        std::fs::write(work.path().join(file), &old).unwrap();
+        let root = Script::new(vec![
+            json!({"step":"replace","file":file,"old":old,"new":new,"intent":"replace the block"}),
+            done(),
+        ]);
+        let quality = Script::new(vec![json!({"passed":true,"reason":"Checked the replacement"})]);
+        let (runner, _) = setup(&work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
+        let task = runner.prepare("Update the specified block".into()).await.unwrap();
+        let report = runner.run_prepared(task).await.unwrap();
+        assert_eq!(report.status, TaskStatus::Succeeded);
+        assert_eq!(std::fs::read_to_string(work.path().join(file)).unwrap(), new);
+        assert_eq!(root.calls.lock().unwrap().len(), 2);
+        assert_eq!(quality.calls.lock().unwrap().len(), 1);
+        assert!(report.verification.unwrap().independent_reviewed);
+    }
+}
+
+#[tokio::test]
 async fn document_review_uses_the_rounds_cumulative_byte_limit_even_after_settings_change() {
     for (file, limit, expected) in [
         ("README.md", 0, true),

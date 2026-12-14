@@ -39,6 +39,7 @@ fn only_the_transport_selects_syntax_and_only_the_role_selects_actions() {
             profile,
             ..Default::default()
         };
+        let advertised = format!("{} UTF-8 bytes", policy.replace_bytes);
         for format in [Format::Json, Format::Functions, Format::Agent] {
             let controller = policy.render("model", format, AgentRole::Assistant, true, true);
             let technical = policy.render("model", format, AgentRole::TechDirector, true, true);
@@ -74,7 +75,7 @@ fn only_the_transport_selects_syntax_and_only_the_role_selects_actions() {
                     format == Format::Agent
                 );
                 assert!(!prompt.contains("call_mcp_tool"));
-                assert_eq!(prompt.matches("4096 UTF-8 bytes").count(), 1);
+                assert_eq!(prompt.matches(&advertised).count(), 1);
             }
             if format != Format::Json {
                 assert!(controller.contains("plain assistant message"));
