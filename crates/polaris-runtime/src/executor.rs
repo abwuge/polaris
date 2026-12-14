@@ -1346,7 +1346,18 @@ impl Executor {
     }
 
     fn push_history(&mut self, entry: HistoryEntry) {
-        self.state.pending_input.push(PendingInput::Observation(self.history.len()));
+        // The provider already has its own submission. Its synthetic "done:"
+        // or "reply:" echo carries no tool result. Keep the full local record
+        // and acknowledge only an outstanding native function call.
+        if self.durable.is_some() && matches!(entry.step,
+            ExecutorStep::Done { .. } | ExecutorStep::Reply { .. } | ExecutorStep::Deliver { .. })
+        {
+            if let Some(call) = &mut self.state.pending_call {
+                call.feedback = Some("Submission received for validation.".into());
+            }
+        } else {
+            self.state.pending_input.push(PendingInput::Observation(self.history.len()));
+        }
         self.history.push(entry);
     }
 
@@ -2629,6 +2640,28 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("new guidance"));
+    }
+
+    #[tokio::test]
+    async fn native_submission_keeps_its_call_receipt_without_echoing_the_proposal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::Store::open(dir.path().join("native.db")).await.unwrap());
+        let task = store.queue_task("verify".into(), dir.path().to_str().unwrap(), true).await.unwrap();
+        let agent = store.agents(task).await.unwrap()[0].id;
+        let mut ex = native_executor(Remote::new(11, false), dir.path(), store, task, agent).await;
+        ex.state.pending_call = Some(PendingCall {
+            id: "submit".into(), observation: ex.history.len(), feedback: None,
+        });
+        let summary = "original delivery".repeat(1024);
+        ex.execute_step(ExecutorStep::Done { summary: summary.clone() }, None).await.unwrap();
+        ex.append_context("new evidence".into());
+        let batch = ex.freeze_input().await.unwrap();
+        let output = batch.output.unwrap();
+        assert_eq!(output["call_id"], "submit");
+        assert!(!output["output"].as_str().unwrap().contains(&summary));
+        assert!(!batch.messages.iter().any(|m| m.content.contains(&summary)));
+        assert!(batch.messages.iter().any(|m| m.content == "new evidence"));
+        assert_eq!(ex.terminal_summary(), Some(summary));
     }
 
     #[tokio::test]

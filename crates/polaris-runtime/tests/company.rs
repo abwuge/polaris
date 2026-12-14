@@ -150,6 +150,7 @@ async fn assistant_followup_extends_the_previous_request() {
         && m.content.contains(&id)), "the new turn must explicitly select the current request");
     assert!(delta.iter().any(|m| m.content.contains(&id) && m.content.contains(&current.content)));
     assert_eq!(delta.iter().map(|m| m.content.matches(&current.content).count()).sum::<usize>(), 1);
+    assert_eq!(delta.iter().map(|m| m.content.matches("assigned changes made and checked").count()).sum::<usize>(), 1);
 }
 
 #[tokio::test]
@@ -2979,7 +2980,7 @@ async fn completed_turn_preserves_large_tool_outputs_and_appends_followup() {
         let next=serde_json::to_string(&calls.last().unwrap().messages).unwrap();
         assert!(prev.contains("CENTER_MARKER_MUST_BE_IN_NEXT_PROMPT"));
         assert!(next.contains("CENTER_MARKER_MUST_BE_IN_NEXT_PROMPT"));
-        assert!(next.contains("Accepted design: keep collapsible execution status."));
+        assert_eq!(next.matches("Accepted design: keep collapsible execution status.").count(), 1);
         assert!(next.contains("Explain just the interaction."));
         assert!(next.len()>=prev.len());
         assert!(calls.last().unwrap().response_input().starts_with(&calls[calls.len()-2].response_input()));
