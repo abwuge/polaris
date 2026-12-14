@@ -107,6 +107,21 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "reflection_retry_secs": 30,
     "reflection_cooldown_secs": 3600,
     "temporary_archive_secs": 900,
+    "client_hello_secs": 10,
+    "client_write_secs": 15,
+    "client_event_queue": 8,
+    "client_provider_requests": 8,
+    "recent_events_limit": 500,
+    "relation_cache_entries": 512,
+    "db_connections": 8,
+    "db_lock_timeout_ms": 5000,
+    "task_update_queue": 1024,
+    "chat_ready_queue": 64,
+    "task_metadata_queue": 64,
+    "system_event_queue": 256,
+    "memory_refresh_ms": 250,
+    "update_drain_secs": 60,
+    "credential_cache_secs": 5,
     "maintenance_poll_secs": 60,
     "embedding_retry_secs": 60,
     "expiry_interval_secs": 60,
@@ -516,6 +531,120 @@ export const TUNING_GROUPS = [
         "key": "temporary_archive_secs",
         "min": 1,
         "max": 604800,
+        "unit": "s"
+      }
+    ]
+  },
+  {
+    "key": "connections",
+    "applies": "connection",
+    "fields": [
+      {
+        "key": "client_hello_secs",
+        "min": 1,
+        "max": 300,
+        "unit": "s"
+      },
+      {
+        "key": "client_write_secs",
+        "min": 1,
+        "max": 300,
+        "unit": "s"
+      },
+      {
+        "key": "client_event_queue",
+        "min": 1,
+        "max": 128,
+        "unit": ""
+      },
+      {
+        "key": "client_provider_requests",
+        "min": 1,
+        "max": 128,
+        "unit": ""
+      }
+    ]
+  },
+  {
+    "key": "snapshots",
+    "applies": "subscription",
+    "fields": [
+      {
+        "key": "recent_events_limit",
+        "min": 1,
+        "max": 10000,
+        "unit": ""
+      },
+      {
+        "key": "relation_cache_entries",
+        "min": 0,
+        "max": 32768,
+        "unit": ""
+      }
+    ]
+  },
+  {
+    "key": "storage",
+    "applies": "server",
+    "fields": [
+      {
+        "key": "db_connections",
+        "min": 2,
+        "max": 64,
+        "unit": ""
+      },
+      {
+        "key": "db_lock_timeout_ms",
+        "min": 50,
+        "max": 120000,
+        "unit": "ms"
+      },
+      {
+        "key": "task_update_queue",
+        "min": 16,
+        "max": 16384,
+        "unit": ""
+      },
+      {
+        "key": "chat_ready_queue",
+        "min": 1,
+        "max": 4096,
+        "unit": ""
+      },
+      {
+        "key": "task_metadata_queue",
+        "min": 1,
+        "max": 4096,
+        "unit": ""
+      },
+      {
+        "key": "system_event_queue",
+        "min": 8,
+        "max": 8192,
+        "unit": ""
+      }
+    ]
+  },
+  {
+    "key": "service",
+    "applies": "operation",
+    "fields": [
+      {
+        "key": "memory_refresh_ms",
+        "min": 0,
+        "max": 60000,
+        "unit": "ms"
+      },
+      {
+        "key": "update_drain_secs",
+        "min": 1,
+        "max": 86400,
+        "unit": "s"
+      },
+      {
+        "key": "credential_cache_secs",
+        "min": 0,
+        "max": 5,
         "unit": "s"
       }
     ]

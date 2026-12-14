@@ -153,6 +153,29 @@ runtime_tuning! {
     conversations(schedule) {
         temporary_archive_secs: 900, 1..=604_800, "s";
     }
+    connections(connection) {
+        client_hello_secs: 10, 1..=300, "s";
+        client_write_secs: 15, 1..=300, "s";
+        client_event_queue: 8, 1..=128, "";
+        client_provider_requests: 8, 1..=128, "";
+    }
+    snapshots(subscription) {
+        recent_events_limit: 500, 1..=10_000, "";
+        relation_cache_entries: 512, 0..=32_768, "";
+    }
+    storage(server) {
+        db_connections: 8, 2..=64, "";
+        db_lock_timeout_ms: 5_000, 50..=120_000, "ms";
+        task_update_queue: 1_024, 16..=16_384, "";
+        chat_ready_queue: 64, 1..=4_096, "";
+        task_metadata_queue: 64, 1..=4_096, "";
+        system_event_queue: 256, 8..=8_192, "";
+    }
+    service(operation) {
+        memory_refresh_ms: 250, 0..=60_000, "ms";
+        update_drain_secs: 60, 1..=86_400, "s";
+        credential_cache_secs: 5, 0..=5, "s";
+    }
     maintenance(cycle) {
         maintenance_poll_secs: 60, 1..=3_600, "s";
         embedding_retry_secs: 60, 1..=86_400, "s";
