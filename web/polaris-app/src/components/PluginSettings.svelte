@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Trash2 } from "@lucide/svelte";
+  import { ChevronDown, RotateCcw, Trash2 } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
   import {
     i18n,
@@ -16,6 +16,12 @@
 
   let { session }: { session: Session } = $props();
   let configs = $state<Record<string, Record<string, string>>>({});
+  let expanded = $state<Record<string, boolean>>({});
+
+  function edit(id: string, field: string, value: string): void {
+    configs[id] = { ...configs[id], [field]: value };
+  }
+
   let localPlugins = $state(installedTransports());
   let busy = $state(false);
   let packageFile: HTMLInputElement;
@@ -209,28 +215,65 @@
           </div>
           {#if error}<p class="plugin-error">{tDynamic(error)}</p>{/if}
           {#if manifest.settings.length}
-            <form class="plugin-form" onsubmit={(event) => {
-              event.preventDefault();
-              void apply(async () => {
-                await session.request({ type: "set_plugin_config", id: manifest.id, config: { ...config, ...configs[manifest.id] } });
-                delete configs[manifest.id];
-                await session.request({ type: "list_plugins" });
-              }, () => t("plugins.notice.settingsSaved"));
-            }}>
-              {#each manifest.settings as field (field.id)}
-                <div class="field">
-                  <label class="field-label" for={manifest.id + "-" + field.id}>{tDynamic(field.label)}</label>
-                  <input id={manifest.id + "-" + field.id} placeholder={tDynamic(field.placeholder)}
-                    value={configs[manifest.id]?.[field.id] ?? config[field.id] ?? field.default}
-                    oninput={(event) => {
-                      configs[manifest.id] = { ...configs[manifest.id], [field.id]: event.currentTarget.value };
-                    }} />
-                </div>
-              {/each}
-              <div>
-                <button class="sm" disabled={busy}>{t("plugins.saveSettings")}</button>
-              </div>
-            </form>
+            {@const fields = manifest.settings}
+            {@const open = expanded[manifest.id] ?? fields.length === 1}
+            {@const values = Object.fromEntries(fields.map((field) =>
+              [field.id, configs[manifest.id]?.[field.id] ?? config[field.id] ?? field.default],
+            ))}
+            <details class="disclosure plugin-fields" {open}
+              ontoggle={(event) => { expanded[manifest.id] = event.currentTarget.open; }}>
+              <summary>
+                <span class="row-gap">
+                  {t("plugins.fields")}
+                  {#if manifest.kind === "agent"}
+                    <InfoHint text={t("plugins.hostTimeouts")} />
+                  {/if}
+                </span>
+                <ChevronDown size={14} />
+              </summary>
+              {#if open}
+                <form class="disclosure-body" onsubmit={(event) => {
+                  event.preventDefault();
+                  void apply(async () => {
+                    await session.request({ type: "set_plugin_config", id: manifest.id, config: values });
+                    delete configs[manifest.id];
+                    await session.request({ type: "list_plugins" });
+                  }, () => t("plugins.notice.settingsSaved"));
+                }}>
+                  <div class="field-grid">
+                    {#each fields as field (field.id)}
+                      {@const id = manifest.id + "-" + field.id}
+                      {@const label = tDynamic(field.label)}
+                      {@const value = values[field.id]}
+                      {@const fallback = field.default || t("settings.emptyValue")}
+                      {@const hint = [tDynamic(field.placeholder), t("settings.defaultValue", { value: fallback })].filter(Boolean).join(" · ")}
+                      <div class="field" class:wide={fields.length === 1}>
+                        <div class="field-label">
+                          <label for={id}>{label}</label>
+                          {#if value !== field.default}
+                            <button type="button" class="icon-btn reset-field" disabled={busy}
+                              aria-label={t("settings.restoreField", { label, value: fallback })}
+                              title={t("settings.restoreField", { label, value: fallback })}
+                              onclick={() => edit(manifest.id, field.id, field.default)}>
+                              <RotateCcw size={13} />
+                            </button>
+                          {/if}
+                          <InfoHint text={hint} label={t("common.helpFor", { label })} align="end" />
+                        </div>
+                        <input {id} {value} disabled={busy} placeholder={tDynamic(field.placeholder)}
+                          inputmode={/^\d+$/.test(field.default) ? "numeric" : "text"}
+                          oninput={(event) => edit(manifest.id, field.id, event.currentTarget.value)} />
+                      </div>
+                    {/each}
+                  </div>
+                  <div>
+                    <button class="sm" disabled={busy || fields.every(({ id }) => values[id] === config[id])}>
+                      {t("plugins.saveSettings")}
+                    </button>
+                  </div>
+                </form>
+              {/if}
+            </details>
           {/if}
         </div>
       {/each}
@@ -314,7 +357,12 @@
     border-color: color-mix(in srgb, var(--status-danger) 35%, transparent);
   }
   .plugin-error { font-size: 12px; color: var(--status-danger); }
-  .plugin-form { display: flex; flex-direction: column; gap: 10px; padding-top: 4px; }
+  details.plugin-fields { overflow: visible; background: var(--bg-surface); }
+  .field { min-width: 0; }
+  .wide { grid-column: 1 / -1; }
+  .field-label { min-height: 20px; }
+  .field-label label { flex: 1; overflow-wrap: anywhere; }
+  .reset-field { height: 20px; width: 20px; flex-shrink: 0; }
   .plugin-empty {
     padding: 24px;
     text-align: center;

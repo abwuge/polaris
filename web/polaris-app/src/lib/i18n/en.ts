@@ -803,6 +803,11 @@ export const enMessages = {
   "memorySettings.dailyRequiresPerRun": "Setting a daily limit also requires setting a per-run output limit.",
 
   // ---- Plugins ----
+  "plugins.fields": "Plugin settings",
+  "plugins.hostTimeouts": "The host also sets timeouts under Runtime. If either timeout expires, the request stops.",
+  "settings.restoreField": "Reset {label} to {value}",
+  "settings.defaultValue": "Default {value}",
+  "settings.emptyValue": "empty",
   "plugins.title": "Installed Plugins",
   "plugins.uploading": "Uploading {pct}%",
   "plugins.installZip": "Install ZIP Plugin",
