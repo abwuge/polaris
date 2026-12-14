@@ -101,6 +101,16 @@ runtime_tuning! {
         model_connect_secs: 15, 1..=3_600, "s";
         model_idle_secs: 300, 1..=86_400, "s";
     }
+    repetition(client) {
+        repeat_text_chars: 1_024, 128..=2_048, "chars";
+        repeat_argument_chars: 4_096, 2_048..=8_192, "chars";
+        repeat_window_chars: 8_192, 8_192..=32_768, "chars";
+        repeat_stride_chars: 64, 8..=1_024, "chars";
+        repeat_copies: 8, 3..=32, "";
+        repeat_fill_chars: 1_024, 128..=32_768, "chars";
+        repeat_tail_chars: 256, 64..=4_096, "chars";
+        repeat_tail_symbols: 8, 1..=32, "";
+    }
     plugins(worker) {
         plugin_in_flight: 64, 1..=1_024, "";
         plugin_frame_secs: 30, 1..=3_600, "s";

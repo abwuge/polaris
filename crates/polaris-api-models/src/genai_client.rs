@@ -455,12 +455,16 @@ impl ApiProvider {
         let timeouts = (tuning.model_connect_secs, tuning.model_idle_secs, tuning.catalog_connect_secs);
         let mut current = self.pools.lock().unwrap();
         if let Some(pools) = current.as_ref().filter(|p| p.timeouts == timeouts) {
-            return Ok(pools.clone());
+            let mut pools = pools.clone();
+            pools.inference.repetition = (*tuning).into();
+            return Ok(pools);
         }
         let secs = |n: u32| Duration::from_secs(n.into());
         let pools = ClientPools {
             timeouts,
-            inference: polaris_responses::Transport::new(secs(tuning.model_connect_secs), secs(tuning.model_idle_secs)),
+            inference: polaris_responses::Transport::new(
+                secs(tuning.model_connect_secs), secs(tuning.model_idle_secs), (*tuning).into(),
+            ),
             // Never forward provider-specific authentication headers to another origin.
             catalog: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())

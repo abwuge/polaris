@@ -61,7 +61,7 @@ pub(crate) async fn send_http(
 ) -> Result<LlmResponse, LlmError> {
     // A redirected or transparently retried POST can be an additional paid
     // generation. Only the runtime can reserve a second bounded attempt.
-    let idle = http.idle;
+    let (idle, repetition) = (http.idle, http.repetition);
     let http = if polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.try_with(|_| ()).is_ok() {
         http.single_attempt()
     } else { http.regular() };
@@ -95,7 +95,7 @@ pub(crate) async fn send_http(
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
     let mut result = ResponseStream::new(
-        error_mapper, &history.parameters, body["input"].as_array().unwrap(),
+        error_mapper, &history.parameters, body["input"].as_array().unwrap(), repetition,
     );
     let mut deadline = Instant::now() + idle;
     loop {

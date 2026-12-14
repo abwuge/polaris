@@ -19,7 +19,7 @@ async fn main() -> Result<()> {
     let policy = plugin_io::WorkerPolicy::from_host()?;
     let provider = Arc::new(chatgpt::ChatGptProvider {
         auth: chatgpt::ChatGptAuth::new(home.into())?,
-        transport: polaris_responses::Transport::new(policy.model_connect, policy.model_idle),
+        transport: polaris_responses::Transport::new(policy.model_connect, policy.model_idle, policy.repetition),
     });
     let attempts = Arc::new(Mutex::new(HashMap::new()));
     let sessions = Arc::new(Mutex::new(HashMap::<Uuid, (String, Arc<dyn LlmClient>)>::new()));

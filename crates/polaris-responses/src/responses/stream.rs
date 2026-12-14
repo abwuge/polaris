@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 #[derive(Default)]
 pub(crate) struct ResponseStream<'a> {
     error_mapper: ErrorMapper,
+    repetition: crate::RepetitionPolicy,
     tools: &'a [Value],
     input: &'a [Value],
     data: String,
@@ -35,9 +36,11 @@ impl<'a> ResponseStream<'a> {
         error_mapper: ErrorMapper,
         parameters: &'a Value,
         input: &'a [Value],
+        repetition: crate::RepetitionPolicy,
     ) -> Self {
         Self {
             error_mapper,
+            repetition,
             tools: parameters["tools"].as_array().map_or(&[], Vec::as_slice),
             input,
             ..Self::default()
@@ -106,7 +109,7 @@ impl<'a> ResponseStream<'a> {
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 if self
                     .reasoning_watch
-                    .repeated(event["delta"].as_str().unwrap_or_default(), false)
+                    .repeated(event["delta"].as_str().unwrap_or_default(), false, &self.repetition)
                 {
                     return Err(LlmError::Repetition);
                 }
@@ -178,7 +181,7 @@ impl<'a> ResponseStream<'a> {
                     if self.text.is_empty() {
                         self.text_delta(&final_text)?;
                     } else {
-                        if Watch::default().repeated(&final_text, false) {
+                        if Watch::default().repeated(&final_text, false, &self.repetition) {
                             return Err(LlmError::Repetition);
                         }
                         self.text = final_text;
@@ -210,7 +213,7 @@ impl<'a> ResponseStream<'a> {
     }
 
     fn text_delta(&mut self, text: &str) -> Result<(), LlmError> {
-        if self.text_watch.repeated(text, false) {
+        if self.text_watch.repeated(text, false, &self.repetition) {
             return Err(LlmError::Repetition);
         }
         self.text.push_str(text);
@@ -262,7 +265,7 @@ impl<'a> ResponseStream<'a> {
             return Err(invalid_call());
         }
         self.arguments.push_str(delta);
-        if self.argument_watch.repeated(delta, true) {
+        if self.argument_watch.repeated(delta, true, &self.repetition) {
             return Err(LlmError::Repetition);
         }
         if !delta.is_empty() {
@@ -337,7 +340,9 @@ impl<'a> ResponseStream<'a> {
             }
             let end = objects.byte_offset();
             let (prefix, tail) = self.arguments.split_at(end);
-            if !runaway_tail(tail) || Watch::default().repeated(prefix, true) {
+            if !runaway_tail(tail, &self.repetition)
+                || Watch::default().repeated(prefix, true, &self.repetition)
+            {
                 return Err(LlmError::Repetition);
             }
             self.arguments.truncate(end);

@@ -4,7 +4,7 @@ pub mod remote_compaction;
 pub mod responses;
 pub mod responses_ws;
 pub mod transport_error;
-use polaris_plugin_sdk::llm::*;
+use polaris_plugin_sdk::{llm::*, plugin_io::RepetitionPolicy};
 
 fn responses_usage(value: &serde_json::Value) -> TokenUsage {
     let count = |value: &serde_json::Value| value.as_u64().and_then(|n| u32::try_from(n).ok());
@@ -25,10 +25,11 @@ pub struct Transport {
     bounded: reqwest::Client,
     pub(crate) connect: std::time::Duration,
     pub(crate) idle: std::time::Duration,
+    pub repetition: RepetitionPolicy,
 }
 
 impl Transport {
-    pub fn new(connect: std::time::Duration, idle: std::time::Duration) -> Self {
+    pub fn new(connect: std::time::Duration, idle: std::time::Duration, repetition: RepetitionPolicy) -> Self {
         let builder = || reqwest::Client::builder().connect_timeout(connect).read_timeout(idle);
         Self {
             regular: builder().build().expect("HTTP client"),
@@ -39,6 +40,7 @@ impl Transport {
                 .expect("bounded HTTP client"),
             connect,
             idle,
+            repetition,
         }
     }
 
@@ -54,7 +56,7 @@ impl Transport {
 impl Default for Transport {
     fn default() -> Self {
         let policy = polaris_plugin_sdk::plugin_io::WorkerPolicy::default();
-        Self::new(policy.model_connect, policy.model_idle)
+        Self::new(policy.model_connect, policy.model_idle, policy.repetition)
     }
 }
 

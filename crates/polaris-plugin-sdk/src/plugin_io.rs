@@ -83,6 +83,42 @@ impl PluginConfiguration {
 const DEAD: &str = "插件进程已退出";
 const POLICY: &str = "POLARIS_PLUGIN_POLICY";
 
+/// Only the Responses detector needs these limits. They travel with the
+/// transport so API clients and plugin clients evaluate the same stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepetitionPolicy {
+    pub text: usize,
+    pub arguments: usize,
+    pub window: usize,
+    pub stride: usize,
+    pub copies: usize,
+    pub fill: usize,
+    pub tail: usize,
+    pub symbols: usize,
+}
+
+impl From<RuntimeTuning> for RepetitionPolicy {
+    fn from(tuning: RuntimeTuning) -> Self {
+        Self {
+            text: tuning.repeat_text_chars as usize,
+            arguments: tuning.repeat_argument_chars as usize,
+            window: tuning.repeat_window_chars as usize,
+            stride: tuning.repeat_stride_chars as usize,
+            copies: tuning.repeat_copies as usize,
+            fill: tuning.repeat_fill_chars as usize,
+            tail: tuning.repeat_tail_chars as usize,
+            symbols: tuning.repeat_tail_symbols as usize,
+        }
+    }
+}
+
+impl Default for RepetitionPolicy {
+    fn default() -> Self {
+        RuntimeTuning::default().into()
+    }
+}
+
 /// A worker and its descendants share one transport policy for their lifetime.
 /// Only transport limits cross the process boundary, never application settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -99,6 +135,7 @@ pub struct WorkerPolicy {
     pub agent_close: Duration,
     pub model_connect: Duration,
     pub model_idle: Duration,
+    pub repetition: RepetitionPolicy,
 }
 
 impl From<RuntimeTuning> for WorkerPolicy {
@@ -116,6 +153,7 @@ impl From<RuntimeTuning> for WorkerPolicy {
             agent_close: secs(tuning.plugin_agent_close_secs),
             model_connect: secs(tuning.model_connect_secs),
             model_idle: secs(tuning.model_idle_secs),
+            repetition: tuning.into(),
         }
     }
 }

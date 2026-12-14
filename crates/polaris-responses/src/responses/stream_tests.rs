@@ -34,7 +34,7 @@ async fn sse_dispatches_a_complete_item_once_and_replays_portable_ids() {
     let seen = events.clone();
     STREAM_SINK.scope(Arc::new(move |e| seen.lock().unwrap().push(e)), async {
         let params = params();
-        let mut stream = ResponseStream::new(None, &params, &[]);
+        let mut stream = ResponseStream::new(None, &params, &[], Default::default());
         let reasoning = json!({"type":"reasoning","id":"rs_tmp","encrypted_content":"opaque"});
         let message = json!({"type":"message","id":"msg_tmp","role":"assistant","content":[{"type":"output_text","text":"Checking."}]});
         for event in [
@@ -75,7 +75,7 @@ async fn sse_dispatches_a_complete_item_once_and_replays_portable_ids() {
 #[test]
 fn terminal_snapshot_without_deltas_or_done_can_be_tool_only_or_text() {
     let params = params();
-    let mut stream = ResponseStream::new(None, &params, &[]);
+    let mut stream = ResponseStream::new(None, &params, &[], Default::default());
     stream.event(&completed(vec![call()])).unwrap();
     let result = stream.finish().unwrap();
     assert_eq!(result.tool_calls[0].arguments, call()["arguments"]);
@@ -100,20 +100,20 @@ fn malformed_unregistered_and_truncated_calls_do_not_dispatch() {
     ] {
         let mut item = call();
         item[key] = value.into();
-        let mut stream = ResponseStream::new(None, &params, &[]);
+        let mut stream = ResponseStream::new(None, &params, &[], Default::default());
         assert!(stream.event(&done(item)).is_err());
     }
     let prior = [call()];
-    let mut stream = ResponseStream::new(None, &params, &prior);
+    let mut stream = ResponseStream::new(None, &params, &prior, Default::default());
     assert!(stream.event(&done(call())).is_err());
-    let mut stream = ResponseStream::new(None, &params, &[]);
+    let mut stream = ResponseStream::new(None, &params, &[], Default::default());
     stream.event(&added()).unwrap();
     stream.event(&args("{}")).unwrap();
     assert!(stream.event(&done(call())).is_err());
     assert!(stream
         .disconnected(LlmError::transient(TransientKind::Timeout))
         .is_err());
-    let mut stream = ResponseStream::new(None, &params, &[]);
+    let mut stream = ResponseStream::new(None, &params, &[], Default::default());
     assert!(stream.event(&completed(vec![call(), call()])).is_err());
 }
 
@@ -133,11 +133,11 @@ fn explicit_error_changed_call_and_multiple_calls_after_dispatch_never_retry() {
         completed(vec![call(), second]),
         completed(vec![changed]),
     ] {
-        let mut stream = ResponseStream::new(None, &params, &[]);
+        let mut stream = ResponseStream::new(None, &params, &[], Default::default());
         stream.event(&done(call())).unwrap();
         assert!(matches!(stream.event(&event), Err(LlmError::Provider(_))));
     }
-    let mut stream = ResponseStream::new(None, &params, &[]);
+    let mut stream = ResponseStream::new(None, &params, &[], Default::default());
     stream.event(&done(call())).unwrap();
     stream.line("data: malformed").unwrap();
     assert!(matches!(stream.line(""), Err(LlmError::Parse(_))));
@@ -147,7 +147,7 @@ fn explicit_error_changed_call_and_multiple_calls_after_dispatch_never_retry() {
 fn recover_only_the_one_complete_tool_on_repetition_or_disconnect() {
     let params = params();
     for kind in ["suffix", "text", "timeout", "eof"] {
-        let mut stream = ResponseStream::new(None, &params, &[]);
+        let mut stream = ResponseStream::new(None, &params, &[], Default::default());
         stream
             .event(&done(
                 json!({"type":"reasoning","id":"tmp","encrypted_content":"opaque"}),
@@ -195,7 +195,7 @@ fn recover_only_the_one_complete_tool_on_repetition_or_disconnect() {
 fn incomplete_or_ambiguous_arguments_and_plain_loops_are_never_salvaged() {
     let params = params();
     for prefix in ["{", "{}", "{}junk", r#"{"partial":1}{"second":2}"#] {
-        let mut stream = ResponseStream::new(None, &params, &[]);
+        let mut stream = ResponseStream::new(None, &params, &[], Default::default());
         if prefix != "{}" {
             stream.event(&added()).unwrap();
         }
@@ -205,7 +205,7 @@ fn incomplete_or_ambiguous_arguments_and_plain_loops_are_never_salvaged() {
             Err(LlmError::Repetition)
         ));
     }
-    let mut stream = ResponseStream::new(None, &params, &[]);
+    let mut stream = ResponseStream::new(None, &params, &[], Default::default());
     assert!(matches!(
         stream.event(&text(&"again".repeat(300))),
         Err(LlmError::Repetition)
@@ -240,7 +240,7 @@ fn a_delta_cannot_substitute_another_tool_or_item() {
         ("item_id", json!("fc_2")),
         ("output_index", json!(2)),
     ] {
-        let mut stream = ResponseStream::new(None, &params, &[]);
+        let mut stream = ResponseStream::new(None, &params, &[], Default::default());
         let mut start = added();
         start["output_index"] = 1.into();
         stream.event(&start).unwrap();

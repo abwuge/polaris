@@ -139,7 +139,7 @@ impl Session {
                 };
 
                 match connection
-                    .exchange(&history.parameters, &history.input, appended_at, error_mapper)
+                    .exchange(&history.parameters, &history.input, appended_at, error_mapper, &http.repetition)
                     .await
                 {
                     Ok((mut response, id, output)) => {
@@ -248,6 +248,7 @@ impl Connection {
         input: &[Value],
         appended_at: Option<usize>,
         error_mapper: responses::ErrorMapper,
+        repetition: &crate::RepetitionPolicy,
     ) -> Result<(LlmResponse, Option<String>, Vec<Value>), ExchangeError> {
         let continuation = self
             .previous_id
@@ -276,7 +277,7 @@ impl Connection {
             .map_err(|_| ExchangeError::Inference(LlmError::transient(TransientKind::Timeout)))?
             .map_err(|_| ExchangeError::Inference(LlmError::transient(TransientKind::Connection)))?;
 
-        let mut stream = ResponseStream::new(error_mapper, parameters, input);
+        let mut stream = ResponseStream::new(error_mapper, parameters, input, *repetition);
         let mut output_started = false;
         let mut deadline = Instant::now() + self.idle;
         let id = loop {

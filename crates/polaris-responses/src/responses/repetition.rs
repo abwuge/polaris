@@ -2,8 +2,7 @@
 //! A short alphabet alone is normal inside a long file or a JSON string.
 use std::collections::VecDeque;
 
-const WINDOW: usize = 8192;
-const STRIDE: usize = 64;
+use crate::RepetitionPolicy;
 
 #[derive(Default)]
 pub(super) struct Watch {
@@ -14,10 +13,10 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    pub fn repeated(&mut self, delta: &str, arguments: bool) -> bool {
+    pub fn repeated(&mut self, delta: &str, arguments: bool, policy: &RepetitionPolicy) -> bool {
         for c in delta.chars() {
             self.json.push(c);
-            if self.recent.len() == WINDOW {
+            if self.recent.len() == policy.window {
                 self.recent.pop_front();
             }
             self.recent.push_back(c);
@@ -28,34 +27,47 @@ impl Watch {
             };
             // Once a complete action is available, a runaway tail can be
             // discarded without ever counting its contents as code.
-            if self.fill >= 1024 || (self.json.trailing >= 256 && self.fill >= 256) {
+            if self.fill >= policy.fill
+                || (self.json.trailing >= policy.tail && self.fill >= policy.tail)
+            {
                 return true;
             }
             self.until_check += 1;
-            if self.until_check < STRIDE {
+            if self.until_check < policy.stride {
                 continue;
             }
             self.until_check = 0;
             let chars = self.recent.make_contiguous();
-            if self.json.trailing >= 256 && small_alphabet(&chars[chars.len() - 256..]) {
+            if self.json.trailing >= policy.tail
+                && small_alphabet(&chars[chars.len() - policy.tail..], policy.symbols)
+            {
                 return true;
             }
-            // Allow larger repeated fragments in native arguments (file bodies
-            // and shell scripts). Require at least eight verbatim copies.
+            // Native arguments may contain large repeated regions of legitimate code.
             let mut first = 1;
-            for size in [1024, 2048, 4096, WINDOW] {
+            let mut size = policy.text;
+            loop {
+                if arguments && self.json.trailing < size {
+                    size = size.max(policy.arguments);
+                }
                 if size > chars.len() {
                     break;
                 }
-                if arguments && self.json.trailing < size && size < 4096 {
-                    continue;
-                }
                 let suffix = &chars[chars.len() - size..];
-                if period(suffix, first, 8).is_some() {
+                if period(suffix, first, policy.copies).is_some() {
                     return true;
                 }
+                if size >= policy.window {
+                    break;
+                }
                 // A period of a longer suffix must also fit its shorter tail.
-                first = size / 8 + 1;
+                first = size / policy.copies + 1;
+                let bound = if arguments && size < policy.arguments {
+                    policy.arguments
+                } else {
+                    policy.window
+                };
+                size = (size * 2).min(bound);
             }
         }
         false
@@ -64,19 +76,19 @@ impl Watch {
 
 /// Recovery requires the *entire* suffix to be filler or a single repeating
 /// sequence. Seeing a loop somewhere after invalid arguments is insufficient.
-pub(super) fn runaway_tail(tail: &str) -> bool {
+pub(super) fn runaway_tail(tail: &str, policy: &RepetitionPolicy) -> bool {
     if tail.contains(['{', '[']) {
         return false;
     }
     if tail.chars().all(|c| c.is_whitespace() || c == '.') {
-        return tail.chars().count() >= 256;
+        return tail.chars().count() >= policy.tail;
     }
     let tail = tail.trim_start();
-    let sample: Vec<_> = tail.chars().take(WINDOW).collect();
-    if sample.len() < 256 {
+    let sample: Vec<_> = tail.chars().take(policy.window).collect();
+    if sample.len() < policy.tail {
         return false;
     }
-    let Some(period) = period(&sample, 1, 8) else {
+    let Some(period) = period(&sample, 1, policy.copies) else {
         return false;
     };
     tail.chars()
@@ -104,16 +116,14 @@ fn period(chars: &[char], first: usize, copies: usize) -> Option<usize> {
     })
 }
 
-fn small_alphabet(chars: &[char]) -> bool {
-    let mut alphabet = ['\0'; 8];
-    let mut used = 0;
+fn small_alphabet(chars: &[char], limit: usize) -> bool {
+    let mut alphabet = Vec::with_capacity(limit);
     for &c in chars {
-        if !alphabet[..used].contains(&c) {
-            if used == alphabet.len() {
+        if !alphabet.contains(&c) {
+            if alphabet.len() == limit {
                 return false;
             }
-            alphabet[used] = c;
-            used += 1;
+            alphabet.push(c);
         }
     }
     true
@@ -189,6 +199,7 @@ mod tests {
 
     #[test]
     fn repeated_suffixes_are_detected_across_delta_boundaries() {
+        let policy = RepetitionPolicy::default();
         for text in [
             format!("{{\"step\":\"run\"}}{}", " \n.\n".repeat(80)),
             format!("{{\"step\":\"run\"}}{}", "1s\n".repeat(120)),
@@ -197,18 +208,60 @@ mod tests {
             " ".repeat(1200),
         ] {
             let mut watch = Watch::default();
-            assert!(text.chars().any(|c| watch.repeated(&c.to_string(), false)));
+            assert!(text
+                .chars()
+                .any(|c| watch.repeated(&c.to_string(), false, &policy)));
         }
     }
 
     #[test]
+    fn custom_windows_distinguish_text_arguments_and_complete_json() {
+        let policy = RepetitionPolicy {
+            text: 130,
+            arguments: 2_100,
+            stride: 10,
+            copies: 4,
+            fill: 200,
+            tail: 64,
+            symbols: 2,
+            window: 9_000,
+        };
+        let mut watch = Watch::default();
+        assert!(!watch.repeated(&"ab".repeat(64), false, &policy));
+        assert!(watch.repeated("ab", false, &policy));
+        let mut watch = Watch::default();
+        assert!(!watch.repeated(&"abc".repeat(699), true, &policy));
+        assert!(watch.repeated("abc", true, &policy));
+        assert!(Watch::default().repeated(&".".repeat(200), true, &policy));
+        assert!(!Watch::default().repeated(&".".repeat(199), true, &policy));
+        let mut watch = Watch::default();
+        assert!(!watch.repeated("{}", true, &policy));
+        assert!(watch.repeated(&"ab".repeat(34), true, &policy));
+        assert!(runaway_tail(&"ab".repeat(32), &policy));
+        assert!(!runaway_tail(&format!("{}x", "ab".repeat(32)), &policy));
+        assert!(!runaway_tail(&format!("{}[]", "ab".repeat(32)), &policy));
+        let mut watch = Watch::default();
+        for i in 0..2_000 {
+            assert!(!watch.repeated(&format!("value{i}\n"), true, &policy));
+        }
+        assert_eq!(watch.recent.len(), policy.window);
+    }
+
+    #[test]
     fn only_a_wholly_repeating_tail_can_be_trimmed() {
-        assert!(runaway_tail(&"  .\n".repeat(100)));
-        assert!(runaway_tail(&"1s\n".repeat(100)));
-        assert!(runaway_tail(&"重复内容。".repeat(200)));
-        assert!(!runaway_tail(&format!("not a loop{}", ".".repeat(1000))));
-        assert!(!runaway_tail(&format!("{}extra", ".".repeat(1000))));
-        assert!(!runaway_tail(&"{}".repeat(300)));
+        let policy = RepetitionPolicy::default();
+        assert!(runaway_tail(&"  .\n".repeat(100), &policy));
+        assert!(runaway_tail(&"1s\n".repeat(100), &policy));
+        assert!(runaway_tail(&"重复内容。".repeat(200), &policy));
+        assert!(!runaway_tail(
+            &format!("not a loop{}", ".".repeat(1000)),
+            &policy
+        ));
+        assert!(!runaway_tail(
+            &format!("{}extra", ".".repeat(1000)),
+            &policy
+        ));
+        assert!(!runaway_tail(&"{}".repeat(300), &policy));
     }
 
     #[test]
@@ -220,8 +273,9 @@ mod tests {
             code.push_str(&format!("\nconst N{i}: u32 = {i};"));
         }
         let args = serde_json::json!({"contents": code, "key":{"nested":true}}).to_string();
-        assert!(!watch.repeated(&args, true));
-        assert_eq!(watch.recent.len(), WINDOW);
-        assert!(watch.repeated(&".".repeat(256), true));
+        let policy = RepetitionPolicy::default();
+        assert!(!watch.repeated(&args, true, &policy));
+        assert_eq!(watch.recent.len(), policy.window);
+        assert!(watch.repeated(&".".repeat(policy.tail), true, &policy));
     }
 }

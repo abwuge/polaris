@@ -68,6 +68,14 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "external_catalog_ttl_secs": 300,
     "model_connect_secs": 15,
     "model_idle_secs": 300,
+    "repeat_text_chars": 1024,
+    "repeat_argument_chars": 4096,
+    "repeat_window_chars": 8192,
+    "repeat_stride_chars": 64,
+    "repeat_copies": 8,
+    "repeat_fill_chars": 1024,
+    "repeat_tail_chars": 256,
+    "repeat_tail_symbols": 8,
     "plugin_in_flight": 64,
     "plugin_frame_secs": 30,
     "plugin_request_secs": 360,
@@ -270,6 +278,60 @@ export const TUNING_GROUPS = [
         "min": 1,
         "max": 86400,
         "unit": "s"
+      }
+    ]
+  },
+  {
+    "key": "repetition",
+    "applies": "client",
+    "fields": [
+      {
+        "key": "repeat_text_chars",
+        "min": 128,
+        "max": 2048,
+        "unit": "chars"
+      },
+      {
+        "key": "repeat_argument_chars",
+        "min": 2048,
+        "max": 8192,
+        "unit": "chars"
+      },
+      {
+        "key": "repeat_window_chars",
+        "min": 8192,
+        "max": 32768,
+        "unit": "chars"
+      },
+      {
+        "key": "repeat_stride_chars",
+        "min": 8,
+        "max": 1024,
+        "unit": "chars"
+      },
+      {
+        "key": "repeat_copies",
+        "min": 3,
+        "max": 32,
+        "unit": ""
+      },
+      {
+        "key": "repeat_fill_chars",
+        "min": 128,
+        "max": 32768,
+        "unit": "chars"
+      },
+      {
+        "key": "repeat_tail_chars",
+        "min": 64,
+        "max": 4096,
+        "unit": "chars"
+      },
+      {
+        "key": "repeat_tail_symbols",
+        "min": 1,
+        "max": 32,
+        "unit": ""
       }
     ]
   },

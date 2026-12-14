@@ -19,7 +19,7 @@ print(json.dumps({"id":req["id"],"result":{"Ok":policy}}),flush=True)
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let parent = WorkerPolicy::from_host().unwrap();
     let policy: WorkerPolicy = polaris_core::RuntimeTuning {
-        plugin_in_flight: 3, plugin_frame_secs: 7, model_idle_secs: 42,
+        plugin_in_flight: 3, plugin_frame_secs: 7, model_idle_secs: 42, repeat_stride_chars: 32,
         ..Default::default()
     }.into();
     let worker = Worker::start_with_args(&executable, &["--encoder"], tmp.path(), tmp.path(), policy).unwrap();
@@ -28,6 +28,7 @@ print(json.dumps({"id":req["id"],"result":{"Ok":policy}}),flush=True)
     assert_eq!(echoed.max_in_flight, 3);
     assert_eq!(echoed.frame_write, Duration::from_secs(7));
     assert_eq!(echoed.model_idle, Duration::from_secs(42));
+    assert_eq!(echoed.repetition.stride, 32);
     assert_eq!(WorkerPolicy::from_host().unwrap(), parent);
     worker.stop();
 }
