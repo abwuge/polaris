@@ -77,7 +77,7 @@ pub(super) fn tools(
     );
     add(
         "inspect",
-        "List workspace entries or search for a literal pattern. Offset counts prior matches.",
+        "Without pattern, list immediate entries. With a case-sensitive literal pattern, recursively search relative paths and UTF-8 text under path, honoring ignore files. Offset counts prior matches.",
         json!({"path":string(),"pattern":optional_string(),"offset":integer(),"max_bytes":integer()}),
         &["path"],
     );
