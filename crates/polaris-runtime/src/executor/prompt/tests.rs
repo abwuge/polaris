@@ -40,8 +40,9 @@ fn only_the_transport_selects_syntax_and_only_the_role_selects_actions() {
             ..Default::default()
         };
         for format in [Format::Json, Format::Functions, Format::Agent] {
-            let controller = policy.render("model", format, true, true, true);
-            let worker = policy.render("model", format, false, false, false);
+            let controller = policy.render("model", format, AgentRole::Assistant, true, true);
+            let technical = policy.render("model", format, AgentRole::TechDirector, true, true);
+            let worker = policy.render("model", format, AgentRole::Executor, false, false);
             assert!(controller.contains("integration_checks"));
             assert!(controller.contains("memory_reflection"));
             assert!(!worker.contains("memory_reflection"));
@@ -49,7 +50,20 @@ fn only_the_transport_selects_syntax_and_only_the_role_selects_actions() {
             assert!(!worker.contains("handoff"));
             assert!(!worker.contains("conversation_send"));
             assert!(!worker.contains("Use deliver"));
-            for prompt in [&controller, &worker] {
+            assert!(controller.contains("project_rules"));
+            assert!(technical.contains("integration_checks"));
+            assert!(technical.contains("to the parent with done"));
+            for child in [&technical, &worker] {
+                for field in [
+                    "Use deliver",
+                    "project_rules",
+                    "task_title",
+                    "preserve_prior",
+                ] {
+                    assert!(!child.contains(field), "{field} leaked into a child prompt");
+                }
+            }
+            for prompt in [&controller, &technical, &worker] {
                 assert_eq!(prompt.contains("\"step\""), format == Format::Json);
                 assert_eq!(
                     prompt.contains("functions directly"),
@@ -84,7 +98,7 @@ fn exact_override_and_limit_are_stable_across_checkpoint_restore() {
             "task".into(),
             vec![],
         )
-        .as_controller()
+        .with_role(AgentRole::Assistant)
         .with_conversations()
     };
     let mut settings = AppSettings::default();
@@ -114,4 +128,28 @@ fn exact_override_and_limit_are_stable_across_checkpoint_restore() {
     restored.restore_state(serde_json::from_str(&saved).unwrap());
     assert_eq!(initial, restored.instructions());
     assert!(!initial.contains("google/gemini"));
+}
+
+#[test]
+fn restored_context_cannot_grant_root_authority_to_a_technical_child() {
+    let build = |role| {
+        Executor::new(
+            Script::new(vec![]),
+            "test".into(),
+            ".".into(),
+            "task".into(),
+            vec![],
+        )
+        .with_role(role)
+    };
+    let root = build(AgentRole::Assistant);
+    let mut child = build(AgentRole::TechDirector);
+    child.restore_state(root.save_state());
+    let delivery = r#"{"step":"deliver","summary":"Ready","files":["result.txt"]}"#;
+    assert!(root.decode(delivery, false).is_ok());
+    assert!(child
+        .decode(delivery, false)
+        .is_err_and(|error| error.contains("Use done")));
+    assert!(!child.instructions().contains("project_rules"));
+    assert!(child.instructions().contains("integration_checks"));
 }

@@ -153,7 +153,7 @@ async fn delegation_yields_to_an_addressed_message_and_receives_the_report_in_on
         AgentEvent::Text("verified".into()),
         finish(),
     ]);
-    let mut executor = executor.as_controller();
+    let mut executor = executor.with_role(polaris_core::AgentRole::Assistant);
     executor.step().await.unwrap();
     let step = executor.begin_delegation();
     assert_eq!(executor.take_usage().total(), 43);

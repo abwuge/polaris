@@ -978,7 +978,7 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
         &db,
         root,
         Script::new(vec![edit("result.txt", "done"), verify(check_result), done()]),
-        technical,
+        technical.clone(),
         Arc::new(Quality),
     )
     .await;
@@ -999,6 +999,10 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
         .find(|n| Some(n.id) == worker.parent_id)
         .unwrap();
     assert_eq!(parent.role, AgentRole::TechDirector);
+    let technical_calls = technical.calls.lock().unwrap();
+    let instructions = technical_calls[0].system.as_deref().unwrap();
+    assert!(instructions.contains("integration_checks") && instructions.contains("to the parent with done"));
+    assert!(!instructions.contains("project_rules") && !instructions.contains("\"step\":\"deliver\""));
     assert_eq!(
         nodes
             .iter()

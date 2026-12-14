@@ -1,7 +1,7 @@
 //! A role shares one execution contract. Only its transport selects the
 //! response syntax. A model preset cannot add tools or change permissions.
 use super::Executor;
-use polaris_core::{AppSettings, PromptProfile, RuntimeTuning};
+use polaris_core::{AgentRole, AppSettings, PromptProfile, RuntimeTuning};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
@@ -75,7 +75,7 @@ impl Executor {
         self.state.prompt.render(
             &self.model.id,
             format,
-            self.state.can_delegate,
+            self.role,
             self.conversations,
             self.memory_enabled,
         )
@@ -87,16 +87,21 @@ impl Policy {
         self,
         model: &str,
         format: Format,
-        controller: bool,
+        role: AgentRole,
         conversations: bool,
         memory: bool,
     ) -> String {
-        let mut text = if controller {
-            include_str!("../../../../prompts/controller.md")
-        } else {
-            include_str!("../../../../prompts/executor.md")
+        let controller = super::can_delegate(role);
+        let root = role == AgentRole::Assistant;
+        let mut text = match role {
+            AgentRole::Assistant => include_str!("../../../../prompts/root.md"),
+            AgentRole::TechDirector => "You own the subsystem assigned by your parent. Plan and integrate its parts in this workspace. Return verified results and any file paths to the parent with done.\n",
+            _ => include_str!("../../../../prompts/executor.md"),
+        }.to_owned();
+        if controller {
+            text.push('\n');
+            text.push_str(include_str!("../../../../prompts/controller.md"));
         }
-        .to_owned();
         text.push('\n');
         text.push_str(include_str!("../../../../prompts/common.md"));
         writeln!(
@@ -119,6 +124,9 @@ impl Policy {
         text.push('\n');
         if format == Format::Json {
             text.push_str(include_str!("../../../../prompts/json/actions.md"));
+            if root {
+                text.push_str(include_str!("../../../../prompts/json/root.md"));
+            }
             if controller {
                 text.push_str(include_str!("../../../../prompts/json/controller.md"));
             }
@@ -133,8 +141,11 @@ impl Policy {
             }
         } else {
             text.push_str("Never print a tool invocation in a message. Wait for the receipt before a dependent action.\n");
+            if root {
+                text.push_str("Answer ordinary questions with a plain assistant message.\n");
+            }
             if controller {
-                text.push_str("Answer ordinary questions with a plain assistant message. Use handoff only for an addressed message or supervision alert during delegation. An empty handoffs list is valid.\n");
+                text.push_str("Use handoff only for an addressed message or supervision alert during delegation. An empty handoffs list is valid.\n");
             }
             if conversations {
                 text.push_str("Use conversation_send for peer coordination.\n");

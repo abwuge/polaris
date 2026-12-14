@@ -398,8 +398,7 @@ impl RunContext {
             let ids = self.runner.store.context_state(self.task,node.id,"inherited-activity").await?.unwrap_or_default();
             executor.inherit_activity(ids);
         }
-        if node.role != AgentRole::Executor { executor = executor.as_controller(); }
-        executor = executor.with_conversations();
+        executor = executor.with_role(node.role).with_conversations();
         if self.memory_enabled().await { executor.enable_memory(); }
         let request_title = is_root && !self.review_saved_work;
         let has_saved = executor.restore_context().await?;

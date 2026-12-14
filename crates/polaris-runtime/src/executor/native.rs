@@ -1,5 +1,6 @@
 //! The advertised functions are also the allowlist for this role's dispatch.
 use crate::llm::FunctionCall;
+use polaris_core::AgentRole;
 use serde_json::{json, Value};
 
 fn string() -> Value {
@@ -22,12 +23,14 @@ fn object(fields: Value, required: &[&str]) -> Value {
 }
 
 pub(super) fn tools(
-    controller: bool,
+    role: AgentRole,
     conversations: bool,
     images: bool,
     memory: bool,
     waiting: bool,
 ) -> Vec<Value> {
+    let controller = super::can_delegate(role);
+    let root = role == AgentRole::Assistant;
     let mut definitions = Vec::new();
     let mut add = |name: &str, description: &str, mut fields: Value, required: &[&str]| {
         let mut required = required.to_vec();
@@ -40,8 +43,10 @@ pub(super) fn tools(
             fields["phase"] = string();
             fields["review_criteria"] = strings();
             if controller {
-                fields["task_title"] = string();
                 fields["review_reasoning_effort"] = optional_string();
+            }
+            if root {
+                fields["task_title"] = string();
                 fields["project_rules"] = json!({"type":"array","items":object(json!({
                     "message_id":string(),"quote":string(),"rule":string()
                 }), &["message_id","quote","rule"])});
@@ -82,8 +87,12 @@ pub(super) fn tools(
         json!({"file":string(),"contents":string()}),
         &["file", "contents"],
     );
-    add("replace", "Replace one unique exact match within the assigned UTF-8 byte limit.",
-        json!({"file":string(),"old":string(),"new":string()}), &["file","old","new"]);
+    add(
+        "replace",
+        "Replace one unique exact match within the assigned UTF-8 byte limit.",
+        json!({"file":string(),"old":string(),"new":string()}),
+        &["file", "old", "new"],
+    );
     add("run", "Run a shell command in the workspace. Set required for an acceptance check that must pass.",
         json!({"command":string(),"required":boolean()}), &["command"]);
     add(
@@ -101,7 +110,7 @@ pub(super) fn tools(
     add("blocked", "Pause only if all remaining necessary work depends on an external action. Explain how to proceed.",
         json!({"reason":string()}), &["reason"]);
 
-    if controller && images {
+    if root && images {
         add(
             "generate_image",
             "Create a PNG in the output directory. Use a simple unused filename ending in .png.",
@@ -145,12 +154,14 @@ pub(super) fn tools(
             json!({"tasks":{"type":"array","items":assignment},"integration_checks":strings()}),
             &["tasks"],
         );
-        add(
-            "deliver",
-            "Deliver existing files from the workspace or turn output directory.",
-            json!({"summary":string(),"files":strings(),"preserve_prior":boolean()}),
-            &["summary", "files"],
-        );
+        if root {
+            add(
+                "deliver",
+                "Deliver existing files from the workspace or turn output directory.",
+                json!({"summary":string(),"files":strings(),"preserve_prior":boolean()}),
+                &["summary", "files"],
+            );
+        }
         if waiting {
             let message = object(
                 json!({"recipients":strings(),"content":string()}),

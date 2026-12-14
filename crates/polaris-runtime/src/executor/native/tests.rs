@@ -11,7 +11,7 @@ fn call(name: &str, args: Value) -> FunctionCall {
 
 #[test]
 fn advertised_calls_match_executor_operations() {
-    let all = tools(true, true, true, true, true);
+    let all = tools(AgentRole::Assistant, true, true, true, true);
     let id = uuid::Uuid::new_v4();
     let samples = [
         ("inspect", json!({"path":"."})),
@@ -106,7 +106,7 @@ fn advertised_calls_match_executor_operations() {
 
 #[test]
 fn native_tools_are_scoped_to_available_capabilities() {
-    let limited = tools(false, false, false, false, false);
+    let limited = tools(AgentRole::Executor, false, false, false, false);
     let names: Vec<_> = limited
         .iter()
         .map(|t| t["name"].as_str().unwrap())
@@ -122,18 +122,39 @@ fn native_tools_are_scoped_to_available_capabilities() {
         }
     }
 
-    let child = tools(false, true, false, true, false);
+    let child = tools(AgentRole::Executor, true, false, true, false);
     assert!(child.iter().any(|t| t["name"] == "conversation_read"));
     assert!(child.iter().any(|t| t["name"] == "recall"));
     assert!(!child.iter().any(|t| t["name"] == "conversation_start_task"));
-    let active = tools(true, true, true, true, false);
+    let active = tools(AgentRole::Assistant, true, true, true, false);
     let handoff = call("handoff", json!({"reply":"ready","handoffs":[]}));
     assert!(decision(&handoff, &active).is_err());
+
+    let technical = tools(AgentRole::TechDirector, true, true, true, true);
+    for name in [
+        "delegate",
+        "list_models",
+        "conversation_start_task",
+        "handoff",
+    ] {
+        assert!(technical.iter().any(|tool| tool["name"] == name));
+    }
+    for tool in &technical {
+        assert_ne!(tool["name"], "deliver");
+        assert_ne!(tool["name"], "generate_image");
+        let fields = &tool["parameters"]["properties"];
+        assert!(fields.get("task_title").is_none());
+        assert!(fields.get("project_rules").is_none());
+    }
+    assert!(decision(&handoff, &technical).is_ok());
+    let delivery = call("deliver", json!({"summary":"Ready","files":["out.txt"]}));
+    assert!(decision(&delivery, &technical).is_err());
+    assert!(decision(&delivery, &active).is_ok());
 }
 
 #[test]
 fn metadata_accompanies_the_operation_without_changing_its_arguments() {
-    let available = tools(true, true, true, true, false);
+    let available = tools(AgentRole::Assistant, true, true, true, false);
     let mut expected = json!({
         "need":{"lookup":"read","memory_id":"hit","version":2},
         "intent":"verify","phase":"Read","review_criteria":["Verified"],"review_reasoning_effort":"vendor-deep",
@@ -149,7 +170,7 @@ fn metadata_accompanies_the_operation_without_changing_its_arguments() {
 
 #[test]
 fn reject_spoofed_or_invalid_calls_before_dispatch() {
-    let available = tools(true, true, true, true, true);
+    let available = tools(AgentRole::Assistant, true, true, true, true);
     for (name, args) in [
         ("unknown", json!({})),
         ("read", json!({"file":"a","intent":"read","step":"run"})),

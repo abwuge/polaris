@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use polaris_core::{EventKind, ToolCall};
+use polaris_core::{AgentRole, EventKind, ToolCall};
 
 use crate::command::{self, ExecOutput};
 use crate::conversations::{ConversationAccess, ConversationAction};
@@ -265,7 +265,13 @@ fn has_functions(client: &dyn LlmClient) -> bool {
     client.agent().is_some() || client.supports_native_tools()
 }
 
+fn can_delegate(role: AgentRole) -> bool {
+    matches!(role, AgentRole::Assistant | AgentRole::TechDirector)
+}
+
 pub struct Executor {
+    // Authority comes from the live node, never from a saved model checkpoint.
+    role: AgentRole,
     assignment: Option<agent::Assignment>,
     pending_stream: Option<stream::Pending>,
     preview_guard: Option<stream::PreviewGuard>,
@@ -316,7 +322,6 @@ struct ExecutorState {
     assignment_need:Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     observed_context: Option<crate::llm::capacity::ObservedContext>,
-    can_delegate: bool,
     goal_text: String,
     dod: Vec<String>,
     workspace: PathBuf,
@@ -408,6 +413,7 @@ impl Executor {
     ) -> Self {
         let profile = prompt::automatic(&model.id, client.provider_protocol());
         Self {
+            role: AgentRole::Executor,
             assignment: None,
             pending_stream: None,
             preview_guard: None,
@@ -421,7 +427,7 @@ impl Executor {
                 goal_text, dod, workspace,
                 batches: 0, files_from: 0,
                 assignment_need: None, observed_context: None,
-                can_delegate: false, initialized: false, title_requested: false,
+                initialized: false, title_requested: false,
                 pending_input: Vec::new(), inflight: None, pending_call: None, followup: None, task_title: None,
                 active_assignment: None, project_peers: None,
                 observations_delivered_through: 0, pending_intervention: None,
@@ -601,8 +607,8 @@ impl Executor {
         self.memory_enabled = true;
     }
 
-    pub fn as_controller(mut self) -> Self {
-        self.state.can_delegate = true;
+    pub fn with_role(mut self, role: AgentRole) -> Self {
+        self.role = role;
         self
     }
 
@@ -889,7 +895,9 @@ impl Executor {
                         // No provider call was made. Start an isolated native
                         // assignment with the current request and frozen input.
                         self.state.agent_session = None;
-                        let mut initial = self.initial_messages();
+                        let current = self.state.active_assignment.as_ref().map(|(_, text)| text.as_str())
+                            .or(self.state.followup.as_deref());
+                        let mut initial = self.initial_messages(current);
                         let batch = self.state.inflight.as_mut().expect("frozen agent input");
                         initial.retain(|message| !batch.messages.iter().any(|m| m.content == message.content));
                         initial.append(&mut batch.messages);
@@ -952,7 +960,7 @@ impl Executor {
                         let decision = if waiting {
                             ModelDecision::Reply(crate::chat::ChatReply::text(summary))
                         } else {
-                            let step = if self.state.can_delegate { ExecutorStep::Reply { summary } }
+                            let step = if self.role == AgentRole::Assistant { ExecutorStep::Reply { summary } }
                                 else { ExecutorStep::Done { summary } };
                             ModelDecision::Plan(OperationPlan{steps:vec![step],review_criteria:vec![],review_reasoning_effort:None,phase:None,assistant_text:None})
                         };
@@ -1124,7 +1132,7 @@ impl Executor {
 
     fn functions(&self, waiting: bool) -> Vec<serde_json::Value> {
         if has_functions(self.client.as_ref()) {
-            native::tools(self.state.can_delegate, self.conversations, self.visual_tool.is_some(), self.memory_enabled, waiting)
+            native::tools(self.role, self.conversations, self.visual_tool.is_some(), self.memory_enabled, waiting)
         } else { vec![] }
     }
 
@@ -1344,7 +1352,7 @@ impl Executor {
         self.history.push(entry);
     }
 
-    fn initial_messages(&self) -> Vec<Message> {
+    fn initial_messages(&self, context: Option<&str>) -> Vec<Message> {
         let mut goal = format!("## Goal\n{}", self.state.goal_text);
         if !self.state.dod.is_empty() {
             goal.push_str("\n\n## Delegated verification\n");
@@ -1353,16 +1361,15 @@ impl Executor {
             }
         }
         let mut messages = vec![Message { role: Role::User, content: goal, images: vec![] }];
-        if let Some(context) = self.state.active_assignment.as_ref().map(|(_, text)| text)
-            .or(self.state.followup.as_ref())
-        {
-            messages.push(Message { role: Role::User, content: context.clone(), images: vec![] });
+        if let Some(context) = context {
+            messages.push(Message { role: Role::User, content: context.to_owned(), images: vec![] });
         }
         messages
     }
 
     fn pending_messages(&self) -> Vec<Message> {
-        let mut messages = if self.state.initialized { vec![] } else { self.initial_messages() };
+        // Active reassignment is already queued after prior observations.
+        let mut messages = if self.state.initialized { vec![] } else { self.initial_messages(self.state.followup.as_deref()) };
         messages.extend(self.state.pending_input.iter().map(|item|match item {
             PendingInput::Observation(index)=>self.history_message(*index,&self.history[*index]),
             PendingInput::Message(message)=>message.clone(),
@@ -1438,7 +1445,7 @@ impl Executor {
                 return Err("check requires a nonempty test command".into()),
             _ => {}
         }
-        if matches!(step, ExecutorStep::ListModels { .. }) && !self.state.can_delegate {
+        if matches!(step, ExecutorStep::ListModels { .. }) && !can_delegate(self.role) {
             return Err("only a controller can list delegation models".into());
         }
         if let ExecutorStep::GenerateImage { prompt, filename, size, .. } = step {
@@ -1454,8 +1461,11 @@ impl Executor {
         if let ExecutorStep::Deliver { summary, files, .. } = step {
             // Artifact preparation enforces the configured count and byte limits
             // together and returns a recoverable correction on failure.
-            if !self.state.can_delegate || summary.trim().is_empty() || files.is_empty() || files.iter().any(|file| file.trim().is_empty()) {
-                return Err("deliver requires a controller, a summary and nonempty file paths".into());
+            if self.role != AgentRole::Assistant {
+                return Err("Only the root assistant can deliver files. Use done to return their paths to your parent.".into());
+            }
+            if summary.trim().is_empty() || files.is_empty() || files.iter().any(|file| file.trim().is_empty()) {
+                return Err("deliver requires a summary and nonempty file paths".into());
             }
         }
         if let ExecutorStep::Delegate { tasks, integration_checks, .. } = step {
@@ -1488,7 +1498,7 @@ impl Executor {
         let _live_guard = stream::LiveStepGuard::start(self.durable.as_ref(), step).await;
         match step {
             ExecutorStep::Delegate { intent, .. } => {
-                if !self.state.can_delegate {
+                if !can_delegate(self.role) {
                     return Err(ExecutorError::Parse("this role cannot delegate".into(), String::new()));
                 }
                 Ok(("子任务待执行".into(), StepEvent::report((self.history.len()+1) as u64,
@@ -1665,7 +1675,7 @@ impl Executor {
             }
             ExecutorStep::Conversation { action, intent } => {
                 let result = match conversations {
-                    _ if !self.state.can_delegate && matches!(action, ConversationAction::StartTask { .. }) =>
+                    _ if !can_delegate(self.role) && matches!(action, ConversationAction::StartTask { .. }) =>
                         Err("只有负责人可以创建独立子任务".into()),
                     Some(access) => access.execute_with_room(action,self.tool_room()).await.map_err(|error| error.to_string()),
                     None => Err("当前运行环境不提供对话访问".into()),
@@ -2428,6 +2438,8 @@ mod tests {
         restored.continue_from_state("New user request".into());
         let after = restored.request(restored.pending_messages()).response_input();
         assert!(after.starts_with(&before));
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(after.last().unwrap()["content"], "New user request");
         assert_eq!(restored.history.len(), 3);
         for (i, entry) in restored.history.iter().enumerate() {
             assert!(entry.observation.ends_with(&format!("末尾关键证据{i}")));
@@ -2991,7 +3003,7 @@ mod tests {
             response(r#"{"step":"done","summary":"continued without an invalid batch"}"#, 7),
         ]);
         let mut ex = Executor::new(client.clone(), ModelId::from("test"), ws.path().to_owned(), "goal".into(), vec![]);
-        ex.state.can_delegate = true;
+        ex.role = AgentRole::Assistant;
         let line = ex.step().await.unwrap();
         assert!(matches!(line.kind, EventKind::ExecutorExited { reason, .. } if reason == "continued without an invalid batch"));
         let requests = client.requests.lock().unwrap();

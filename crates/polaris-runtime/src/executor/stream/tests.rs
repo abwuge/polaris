@@ -117,7 +117,7 @@ fn executor(model: Arc<dyn LlmClient>, root: &Path) -> Executor {
         "verify".into(),
         vec![],
     )
-    .as_controller()
+    .with_role(polaris_core::AgentRole::Assistant)
 }
 
 #[tokio::test]
