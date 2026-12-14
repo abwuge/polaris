@@ -73,23 +73,21 @@ enum ServerCommand {
 
 #[derive(Deserialize)]
 struct ServerJson {
-    host: String,
+    host: IpAddr,
     token: String,
-    bound_ip: String,
+    bound_ip: IpAddr,
     port: u16,
     pid: u32,
     server_id: String,
     version: String,
     started_at: String,
-    control_timeout_secs: Option<u32>,
-    update: Option<UpdateEndpoint>,
+    control_timeout_secs: u32,
+    update: UpdateEndpoint,
 }
 
 impl ServerJson {
     fn control_timeout(&self) -> Duration {
-        let seconds = self.control_timeout_secs
-            .unwrap_or_else(|| polaris_core::RuntimeTuning::default().control_timeout_secs);
-        Duration::from_secs(seconds.into())
+        Duration::from_secs(self.control_timeout_secs.into())
     }
 }
 
@@ -156,7 +154,7 @@ fn main() -> Result<()> {
         }
         if args.print_endpoint {
             let active = read_server_json(&home)?.context("running server did not publish an endpoint")?;
-            return print_endpoint(&active.host, active.port, &active.token);
+            return print_endpoint(active.host, active.port, &active.token);
         }
         anyhow::bail!("another polaris-server is running; shut it down first");
     }
@@ -178,7 +176,7 @@ fn open_lock(path: &Path) -> Result<std::fs::File> {
         .with_context(|| format!("opening {}", path.display()))
 }
 
-fn print_endpoint(host: &str, port: u16, token: &str) -> Result<()> {
+fn print_endpoint(host: IpAddr, port: u16, token: &str) -> Result<()> {
     use std::io::Write;
     let mut pipe = std::io::stdout().lock();
     writeln!(pipe, "POLARIS_ENDPOINT host={host} port={port} token={token}")?;
@@ -296,7 +294,7 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
     if args.print_endpoint {
         // A desktop can close during startup. Never abort restored work just
         // because its parent stopped listening for the acknowledgement.
-        if let Err(error) = print_endpoint(&host, local.port(), &token) {
+        if let Err(error) = print_endpoint(host, local.port(), &token) {
             tracing::warn!(%error, "unable to notify launching process");
         }
     }
@@ -522,9 +520,7 @@ async fn update_command(home: &Path, binary: Option<&Path>) -> Result<()> {
 
 async fn request_replacement(info: ServerJson, binary: Option<&Path>) -> Result<()> {
     let timeout = info.control_timeout();
-    let endpoint = info
-        .update
-        .context("the recorded server does not support graceful update")?;
+    let endpoint = info.update;
     validate_token(&endpoint.token).context("invalid local update token")?;
     let binary = match binary {
         Some(path) => canonical_executable(path)?,
@@ -585,10 +581,10 @@ fn status_command(home: &Path) -> Result<()> {
 
     let alive = pid_alive(info.pid);
     let state = if alive { "running" } else { "stale" };
-    let url = format!("http://{}:{}/info", info.host, info.port);
+    let url = format!("http://{}/info", SocketAddr::new(info.host, info.port));
     println!("polaris-server: {state}");
     println!("  pid: {}", info.pid);
-    println!("  bind: {}:{}", info.bound_ip, info.port);
+    println!("  bind: {}", SocketAddr::new(info.bound_ip, info.port));
     println!("  url: {url}");
     println!("  server_id: {}", info.server_id);
     println!("  version: {}", info.version);
@@ -634,7 +630,7 @@ fn restart_command(home: &Path, args: &Args) -> Result<()> {
                 .build()?
                 .block_on(request_replacement(info, None));
         }
-        Some(info) => SocketAddr::new(info.bound_ip.parse()?, info.port).to_string(),
+        Some(info) => SocketAddr::new(info.bound_ip, info.port).to_string(),
         None => args.bind.clone(),
     };
 
@@ -862,14 +858,14 @@ fn write_server_json(
     version: &str,
     update: &UpdateEndpoint,
     tuning: &polaris_core::RuntimeTuning,
-) -> Result<String> {
+) -> Result<IpAddr> {
     let path = paths::server_json_path(home);
     let tmp_path = home.join(format!("server.json.tmp.{}", std::process::id()));
     let pid = std::process::id();
     let host = match addr.ip() {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED) => Ipv4Addr::LOCALHOST.to_string(),
-        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED) => std::net::Ipv6Addr::LOCALHOST.to_string(),
-        ip => ip.to_string(),
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED) => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED) => std::net::Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
     };
     let json = serde_json::json!({
         "host": host,
@@ -909,9 +905,20 @@ mod tests {
         )?;
         let info = read_server_json(dir.path())?.unwrap();
         assert_eq!(info.control_timeout(), Duration::from_secs(17));
-        assert_eq!(info.host, "127.0.0.1");
-        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(paths::server_json_path(dir.path()))?)?;
+        assert_eq!(info.host, Ipv4Addr::LOCALHOST);
+        let path = paths::server_json_path(dir.path());
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         assert_eq!(json["desktop_probe_ms"], 930);
+        json.as_object_mut().unwrap().remove("control_timeout_secs");
+        assert!(serde_json::from_value::<ServerJson>(json).is_err());
+
+        write_server_json(
+            dir.path(), &"[::]:1234".parse()?,
+            &generate_token(), "fixture", "test", &control, &tuning,
+        )?;
+        let info = read_server_json(dir.path())?.unwrap();
+        assert_eq!(info.host, std::net::Ipv6Addr::LOCALHOST);
+        assert_eq!(SocketAddr::new(info.host, info.port).to_string(), "[::1]:1234");
         Ok(())
     }
 
