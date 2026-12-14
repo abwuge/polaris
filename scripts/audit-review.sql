@@ -77,3 +77,35 @@ WITH RECURSIVE branch(task, subject, id) AS (
 SELECT substr(task_id, 1, 6) AS task, count(*) AS previous_rows, sum(before_bytes) AS previous_bytes,
        count(after_bytes) AS review_rows, coalesce(sum(after_bytes), 0) AS review_bytes
 FROM projected GROUP BY task_id ORDER BY previous_bytes DESC;
+
+-- Each successful read hashes the exact page returned. Equal path, offset,
+-- file size and page SHA-256 identify a repeated observation within a task.
+-- Count later reads in one role separately from the first read in each other
+-- role. A match can represent necessary revalidation or separate workspaces.
+WITH timeline AS (
+    SELECT b.task_id, b.agent_id, e.value AS receipt,
+           sum(CASE WHEN json_extract(e.value, '$.step.step') IN ('inspect', 'read')
+                    THEN 0 ELSE 1 END)
+             OVER (PARTITION BY b.task_id, b.agent_id ORDER BY b.seq, e.key) AS scan
+    FROM context_batches b, json_each(b.body, '$[0]') e
+    WHERE b.stream = 'executor'
+), reads AS (
+    SELECT task_id, agent_id, scan,
+           json_extract(receipt, '$.step.file') AS path,
+           coalesce(json_extract(receipt, '$.step.offset'), 0) AS start,
+           json_extract(receipt, '$.read_total') AS total,
+           json_extract(receipt, '$.content_digest') AS digest,
+           length(CAST(json_extract(receipt, '$.observation') AS BLOB)) AS bytes
+    FROM timeline
+    WHERE json_extract(receipt, '$.step.step') = 'read'
+      AND json_extract(receipt, '$.content_digest') IS NOT NULL
+), pages AS (
+    SELECT task_id, path, start, total, digest, bytes, count(*) AS n,
+           count(DISTINCT agent_id) AS roles, count(DISTINCT agent_id || ':' || scan) AS scans
+    FROM reads GROUP BY task_id, path, start, total, digest, bytes
+)
+SELECT substr(task_id, 1, 6) AS task, sum(n) AS successful_reads, sum(bytes*n) AS read_bytes,
+       sum(n-roles) AS within_role_repeats, sum(bytes*(n-roles)) AS within_role_bytes,
+       sum(roles-1) AS additional_roles, sum(bytes*(roles-1)) AS additional_role_bytes,
+       sum(n-scans) AS repeats_in_uninterrupted_read_or_inspect
+FROM pages GROUP BY task_id ORDER BY read_bytes DESC;
