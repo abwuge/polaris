@@ -11,7 +11,62 @@
       "label": "Local Model Directory",
       "placeholder": "Leave empty to download and cache automatically",
       "default": ""
+    },
+    {
+      "id": "cpu-threads",
+      "label": "CPU Threads",
+      "placeholder": "Positive integer",
+      "default": "2"
+    },
+    {
+      "id": "query-batch-size",
+      "label": "Query Batch Size",
+      "placeholder": "Positive integer",
+      "default": "4"
+    },
+    {
+      "id": "background-batch-size",
+      "label": "Background Batch Size",
+      "placeholder": "Positive integer; smaller batches let queries preempt indexing",
+      "default": "1"
+    },
+    {
+      "id": "idle-unload-secs",
+      "label": "Unload Model After Idle (seconds)",
+      "placeholder": "0 keeps the model loaded",
+      "default": "300"
+    },
+    {
+      "id": "download-concurrency",
+      "label": "Download Concurrency",
+      "placeholder": "Positive integer",
+      "default": "4"
+    },
+    {
+      "id": "download-range-mib",
+      "label": "Download Range Size (MiB)",
+      "placeholder": "Positive integer",
+      "default": "8"
+    },
+    {
+      "id": "large-download-threshold-mib",
+      "label": "Parallel Download Threshold (MiB)",
+      "placeholder": "Positive integer",
+      "default": "64"
+    },
+    {
+      "id": "connect-timeout-secs",
+      "label": "Connection Timeout (seconds)",
+      "placeholder": "Positive integer",
+      "default": "15"
+    },
+    {
+      "id": "download-timeout-secs",
+      "label": "Download Timeout (seconds)",
+      "placeholder": "Positive integer",
+      "default": "600"
     }
   ],
-  "browser_extension": false
+  "browser_extension": false,
+  "space_settings": []
 }

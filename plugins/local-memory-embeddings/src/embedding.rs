@@ -1,11 +1,77 @@
-//! One CPU model per server; a dedicated thread gives query requests priority.
+//! Pinned model assets and one priority encoder owned by a disposable process.
 fn hash(text: &str) -> String { format!("{:x}", Sha256::digest(text.as_bytes())) }
 use fastembed::{
     InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel,
 };
 use futures_util::StreamExt;
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct LocalConfig { pub model_dir: String }
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LocalConfig {
+    pub model_dir: String,
+    pub cpu_threads: usize,
+    pub query_batch_size: usize,
+    pub background_batch_size: usize,
+    pub idle_unload_secs: u64,
+    pub download_concurrency: usize,
+    pub download_range_mib: u64,
+    pub large_download_threshold_mib: u64,
+    pub connect_timeout_secs: u64,
+    pub download_timeout_secs: u64,
+}
+
+impl Default for LocalConfig {
+    fn default() -> Self {
+        // The manifest is also the settings editor's source of defaults.
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let settings = manifest["settings"].as_array().unwrap().iter()
+            .map(|field| (
+                field["id"].as_str().unwrap().to_owned(),
+                field["default"].as_str().unwrap().to_owned(),
+            ))
+            .collect();
+        Self::parse(&settings).expect("valid embedded plugin settings")
+    }
+}
+
+impl LocalConfig {
+    pub fn parse(settings: &std::collections::BTreeMap<String, String>) -> Result<Self, String> {
+        let text = |key: &str| settings.get(key).ok_or_else(|| format!("missing {key} setting"));
+        let number = |key: &str| text(key)?.parse::<u64>().map_err(|_| format!("{key} must be an integer"));
+        let positive = |key: &str| {
+            let n = number(key)?;
+            if n == 0 { Err(format!("{key} must be positive")) } else { Ok(n) }
+        };
+        let size = |key: &str| usize::try_from(positive(key)?).map_err(|_| format!("{key} is too large"));
+        let config = Self {
+            model_dir: text("model-dir")?.clone(),
+            cpu_threads: size("cpu-threads")?,
+            query_batch_size: size("query-batch-size")?,
+            background_batch_size: size("background-batch-size")?,
+            idle_unload_secs: number("idle-unload-secs")?,
+            download_concurrency: size("download-concurrency")?,
+            download_range_mib: positive("download-range-mib")?,
+            large_download_threshold_mib: positive("large-download-threshold-mib")?,
+            connect_timeout_secs: positive("connect-timeout-secs")?,
+            download_timeout_secs: positive("download-timeout-secs")?,
+        };
+        for (key, mib) in [
+            ("download-range-mib", config.download_range_mib),
+            ("large-download-threshold-mib", config.large_download_threshold_mib),
+        ] {
+            usize::try_from(mib.checked_mul(1024 * 1024).ok_or_else(|| format!("{key} is too large"))?)
+                .map_err(|_| format!("{key} is too large"))?;
+        }
+        for (key, seconds) in [
+            ("idle-unload-secs", config.idle_unload_secs),
+            ("connect-timeout-secs", config.connect_timeout_secs),
+            ("download-timeout-secs", config.download_timeout_secs),
+        ] {
+            if Instant::now().checked_add(Duration::from_secs(seconds)).is_none() {
+                return Err(format!("{key} is too large"));
+            }
+        }
+        Ok(config)
+    }
+}
 use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -13,9 +79,9 @@ use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 type Encoded = Vec<Vec<f32>>;
 struct Request {
@@ -51,11 +117,9 @@ impl PriorityQueue {
     fn pop_blocking(&self) -> Option<Request> {
         let mut q = self.state.lock().unwrap();
         loop {
+            if q.closed { return None; }
             if let Some(req) = q.query.pop_front().or_else(|| q.background.pop_front()) {
                 return Some(req);
-            }
-            if q.closed {
-                return None;
             }
             q = self.ready.wait(q).unwrap();
         }
@@ -66,22 +130,66 @@ impl PriorityQueue {
     fn close(&self) {
         let mut q = self.state.lock().unwrap();
         q.closed = true;
+        q.query.clear();
+        q.background.clear();
         self.ready.notify_all();
     }
 }
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+impl FileStamp {
+    fn read(path: &Path) -> Result<Self, String> {
+        let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            len: metadata.len(), modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        })
+    }
+}
+struct VerifiedDir {
+    path: PathBuf,
+    files: Vec<(PathBuf, FileStamp)>,
+}
+impl VerifiedDir {
+    fn new(path: PathBuf) -> Result<Self, String> {
+        let manifest: Manifest = serde_json::from_str(include_str!("model-manifest.json")).map_err(|error| error.to_string())?;
+        let files = manifest.files.keys().map(|file| {
+            let file = path.join(file);
+            FileStamp::read(&file).map(|stamp| (file, stamp))
+        }).collect::<Result<_, _>>()?;
+        Ok(Self { path, files })
+    }
+    fn unchanged(&self) -> bool {
+        self.files.iter().all(|(path, old)| FileStamp::read(path).is_ok_and(|new| &new == old))
+    }
+}
+
 #[derive(Default)]
 struct State {
     key: String,
     status: String,
-    queue: Option<Arc<PriorityQueue>>,
+    dir: Option<VerifiedDir>,
     generation: u64,
     init: Option<tokio::task::AbortHandle>,
 }
 #[derive(Clone)]
-pub struct Embeddings {
+pub struct Assets {
     home: PathBuf,
     state: Arc<Mutex<State>>,
     next: Arc<AtomicU64>,
+    changed: watch::Sender<()>,
 }
 #[derive(Deserialize)]
 struct Manifest {
@@ -90,9 +198,9 @@ struct Manifest {
     files: HashMap<String, String>,
     sizes: HashMap<String, u64>,
 }
-impl Embeddings {
+impl Assets {
     pub fn new(home: PathBuf) -> Self {
-        Self { home, state: Arc::new(Mutex::new(State::default())), next: Arc::new(AtomicU64::new(1)) }
+        Self { home, state: Arc::new(Mutex::new(State::default())), next: Arc::new(AtomicU64::new(1)), changed: watch::channel(()).0 }
     }
 
     pub fn status(&self) -> String {
@@ -105,8 +213,8 @@ impl Embeddings {
     pub fn deactivate(&self) {
         let mut state = self.state.lock().unwrap();
         if let Some(init) = state.init.take() { init.abort(); }
-        if let Some(queue) = state.queue.take() { queue.close(); }
         *state = State::default();
+        self.changed.send_replace(());
     }
     /// Initialization/download never blocks a task. Failures retry after the worker's backoff.
     pub fn ensure(&self, settings: &LocalConfig) {
@@ -116,7 +224,6 @@ impl Embeddings {
             return;
         }
         if let Some(init) = s.init.take() { init.abort(); }
-        if let Some(queue) = s.queue.take() { queue.close(); }
         let generation = self.next.fetch_add(1, Ordering::Relaxed);
         *s = State {
             key: key.clone(),
@@ -128,40 +235,15 @@ impl Embeddings {
         let settings = settings.clone();
         drop(s);
         let init = tokio::spawn(async move {
-            let result = this.local_dir(&settings, generation).await;
+            let result = this.local_dir(&settings, generation).await.and_then(VerifiedDir::new);
             match result {
                 Ok(dir) => {
-                    let this2 = this.clone();
-                    std::thread::Builder::new()
-                        .name("polaris-embedding".into())
-                        .spawn(move || match load_model(&dir) {
-                            Ok(mut model) => {
-                                let queue = Arc::new(PriorityQueue::default());
-                                {
-                                    let mut s = this2.state.lock().unwrap();
-                                    if s.generation != generation {
-                                        return;
-                                    }
-                                    s.queue = Some(queue.clone());
-                                    s.status =
-                                        "local: ready (384 dimensions, CPU threads=2)".into();
-                                }
-                                while let Some(req) = queue.pop_blocking() {
-                                    if req.answer.is_closed() {
-                                        continue;
-                                    }
-                                    let res = encode(
-                                        &mut model,
-                                        req.texts,
-                                        req.query,
-                                        if req.query { None } else { Some(&queue) },
-                                    );
-                                    let _ = req.answer.send(res);
-                                }
-                            }
-                            Err(_) => this2.failed(generation, "model initialization failed"),
-                        })
-                        .expect("embedding worker thread");
+                    let mut state = this.state.lock().unwrap();
+                    if state.generation == generation {
+                        state.dir = Some(dir);
+                        state.status = "local: idle (model unloaded)".into();
+                        this.changed.send_replace(());
+                    }
                 }
                 Err(error) => this.failed(generation,if error.contains("range") {"model range download failed; completed ranges retained"}else if error.contains("checksum") {"model checksum verification failed"}else {"model download failed; partial download retained, keyword recall remains available"}),
             }
@@ -174,13 +256,14 @@ impl Embeddings {
         let mut s = self.state.lock().unwrap();
         if s.generation == generation {
             s.status = msg.into();
-            if let Some(queue) = s.queue.take() { queue.close(); }
+            s.dir = None;
+            self.changed.send_replace(());
         }
     }
     pub fn retry(&self, settings: &LocalConfig) {
         let key = Self::key(settings);
         let mut s = self.state.lock().unwrap();
-        if s.key == key && s.queue.is_none() && s.status.contains("failed") {
+        if s.key == key && s.dir.is_none() && s.status.contains("failed") {
             s.key.clear();
         }
         drop(s);
@@ -238,9 +321,9 @@ impl Embeddings {
             if let Some(total) = manifest
                 .sizes
                 .get(file)
-                .filter(|size| **size > 64 * 1024 * 1024)
+                .filter(|size| **size > settings.large_download_threshold_mib * 1024 * 1024)
             {
-                self.download_large(&manifest, file, &tmp, offset, *total, generation)
+                self.download_large(&manifest, file, &tmp, offset, *total, generation, settings)
                     .await?;
                 let verify = tmp.clone();
                 let checksum = expected.clone();
@@ -257,8 +340,8 @@ impl Embeddings {
                 continue;
             }
             let download = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .timeout(Duration::from_secs(600))
+                .connect_timeout(Duration::from_secs(settings.connect_timeout_secs))
+                .timeout(Duration::from_secs(settings.download_timeout_secs))
                 .build()
                 .map_err(|e| e.to_string())?;
             let mut request = download.get(format!(
@@ -311,6 +394,7 @@ impl Embeddings {
         }
         Ok(dir)
     }
+    #[allow(clippy::too_many_arguments)]
     async fn download_large(
         &self,
         manifest: &Manifest,
@@ -319,6 +403,7 @@ impl Embeddings {
         offset: u64,
         total: u64,
         generation: u64,
+        settings: &LocalConfig,
     ) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
         if offset > total {
@@ -327,14 +412,14 @@ impl Embeddings {
                 .map_err(|e| e.to_string())?;
             return Err("invalid partial model".into());
         }
-        const PART: u64 = 8 * 1024 * 1024;
+        let part = settings.download_range_mib * 1024 * 1024;
         let ranges: Vec<_> = (offset..total)
-            .step_by(PART as usize)
-            .map(|start| (start, (start + PART - 1).min(total - 1)))
+            .step_by(part as usize)
+            .map(|start| (start, start.saturating_add(part - 1).min(total - 1)))
             .collect();
         let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(600))
+            .connect_timeout(Duration::from_secs(settings.connect_timeout_secs))
+            .timeout(Duration::from_secs(settings.download_timeout_secs))
             .build()
             .map_err(|e| e.to_string())?;
         let pieces = futures_util::stream::iter(ranges.iter().copied().map(|(start, end)| {
@@ -390,7 +475,7 @@ impl Embeddings {
                 Ok((start, path))
             }
         }))
-        .buffer_unordered(4);
+        .buffer_unordered(settings.download_concurrency);
         tokio::pin!(pieces);
         let mut completed = offset;
         let mut paths = Vec::new();
@@ -426,31 +511,72 @@ impl Embeddings {
         }
         Ok(())
     }
-    pub async fn embed(
-        &self,
-        settings: &LocalConfig,
-        texts: Vec<String>,
-        query: bool,
-    ) -> Result<Encoded, String> {
+    /// Wait for this exact asset generation. Cancellation/config changes wake
+    /// waiters; normal maintenance observes status without loading ONNX.
+    pub async fn ready(&self, settings: &LocalConfig) -> Result<PathBuf, String> {
+        let mut changed = self.changed.subscribe();
         self.ensure(settings);
-        let (generation, queue) = {
-            let state = self.state.lock().unwrap();
-            (state.generation, state.queue.clone().ok_or("local model not ready")?)
-        };
-        let (tx, rx) = oneshot::channel();
-        let req = Request {
-            texts,
-            query,
-            answer: tx,
-        };
-        queue.push(req)?;
-        let res = rx.await.map_err(|_| "embedding request cancelled")??;
-        if self.state.lock().unwrap().generation != generation {
-            return Err("embedding model changed during request".into());
+        let key = Self::key(settings);
+        loop {
+            let reverify = {
+                let mut state = self.state.lock().unwrap();
+                if state.key != key { return Err("embedding configuration changed".into()); }
+                if let Some(dir) = &state.dir {
+                    if dir.unchanged() { return Ok(dir.path.clone()); }
+                    state.key.clear();
+                    true
+                } else {
+                    if state.status.contains("failed") { return Err(state.status.clone()); }
+                    false
+                }
+            };
+            if reverify { self.ensure(settings); continue; }
+            changed.changed().await.map_err(|_| "embedding initialization cancelled")?;
         }
-        Ok(res)
     }
 }
+
+/// The parent terminates the owning process on idle. Dropping only TextEmbedding
+/// does not reliably release ONNX allocator arenas on macOS.
+pub struct Encoder {
+    queue: Arc<PriorityQueue>,
+}
+impl Encoder {
+    pub async fn new(dir: PathBuf, settings: LocalConfig) -> Result<Self, String> {
+        let queue = Arc::new(PriorityQueue::default());
+        let pending = queue.clone();
+        let (initialized, ready) = oneshot::channel();
+        std::thread::Builder::new().name("polaris-embedding".into()).spawn(move || {
+            struct CloseQueue(Arc<PriorityQueue>);
+            impl Drop for CloseQueue { fn drop(&mut self) { self.0.close(); } }
+            let _close = CloseQueue(pending.clone());
+            let mut model = match load_model(&dir, &settings) {
+                Ok(model) => model,
+                Err(error) => { let _ = initialized.send(Err(error)); return; }
+            };
+            if initialized.send(Ok(())).is_err() { return; }
+            while let Some(req) = pending.pop_blocking() {
+                if req.answer.is_closed() { continue; }
+                let result = encode(
+                    &mut model, req.texts, req.query,
+                    if req.query { None } else { Some(&pending) }, &settings, &|| req.answer.is_closed(),
+                );
+                let _ = req.answer.send(result);
+            }
+        }).map_err(|error| error.to_string())?;
+        ready.await.map_err(|_| "embedding initialization cancelled")??;
+        Ok(Self { queue })
+    }
+    pub async fn embed(&self, texts: Vec<String>, query: bool) -> Result<Encoded, String> {
+        let (answer, response) = oneshot::channel();
+        self.queue.push(Request { texts, query, answer })?;
+        response.await.map_err(|_| "embedding request cancelled")?
+    }
+}
+impl Drop for Encoder {
+    fn drop(&mut self) { self.queue.close(); }
+}
+
 fn verify_file(path: &Path, expected: &str) -> bool {
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(path) else {
@@ -467,7 +593,7 @@ fn verify_file(path: &Path, expected: &str) -> bool {
     }
     format!("{:x}", digest.finalize()) == expected
 }
-fn load_model(dir: &Path) -> Result<TextEmbedding, String> {
+fn load_model(dir: &Path, settings: &LocalConfig) -> Result<TextEmbedding, String> {
     let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| e.to_string());
     let config = read("config.json")?;
     let metadata: serde_json::Value = serde_json::from_slice(&config).map_err(|e| e.to_string())?;
@@ -488,7 +614,7 @@ fn load_model(dir: &Path) -> Result<TextEmbedding, String> {
         model,
         InitOptionsUserDefined::new()
             .with_max_length(model_window)
-            .with_intra_threads(2),
+            .with_intra_threads(settings.cpu_threads),
     )
     .map_err(|e| e.to_string())
 }
@@ -497,6 +623,8 @@ fn encode(
     texts: Vec<String>,
     query: bool,
     priority: Option<&PriorityQueue>,
+    settings: &LocalConfig,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Encoded, String> {
     let mut tokenizer = model.tokenizer.clone();
     // Fastembed has already intersected the tokenizer's declared maximum
@@ -512,6 +640,7 @@ fn encode(
     let mut chunks = Vec::new();
     let mut groups = Vec::with_capacity(texts.len());
     for text in texts {
+        if cancelled() { return Err("embedding request cancelled".into()); }
         let first = chunks.len();
         let encoded = tokenizer.encode(text, false).map_err(|e| e.to_string())?;
         let mut ids = encoded.get_ids();
@@ -519,6 +648,7 @@ fn encode(
             chunks.push((prefix.to_owned(), 0));
         }
         while !ids.is_empty() {
+            if cancelled() { return Err("embedding request cancelled".into()); }
             let mut take = ids.len().min(capacity);
             // Keep the original decode/encode normalization for short inputs.
             // Re-encoding a slice can expand it, especially next to a boundary.
@@ -539,17 +669,19 @@ fn encode(
         groups.push(first..chunks.len());
     }
     let mut vectors = Vec::with_capacity(chunks.len());
-    for batch in chunks.chunks(if query { 4 } else { 1 }) {
+    let batch_size = if query { settings.query_batch_size } else { settings.background_batch_size };
+    for batch in chunks.chunks(batch_size) {
+        if cancelled() { return Err("embedding request cancelled".into()); }
         if let Some(priority) = priority {
             while let Some(request) = priority.pop_query() {
                 if !request.answer.is_closed() {
-                    let result = encode(model, request.texts, true, None);
+                    let result = encode(model, request.texts, true, None, settings, &|| request.answer.is_closed());
                     let _ = request.answer.send(result);
                 }
             }
         }
         let inputs: Vec<_> = batch.iter().map(|(text, _)| text.as_str()).collect();
-        let output = model.embed(inputs, Some(4)).map_err(|e| e.to_string())?;
+        let output = model.embed(inputs, Some(batch_size)).map_err(|e| e.to_string())?;
         if output.len() != batch.len() { return Err("embedding model returned the wrong batch length".into()); }
         vectors.extend(output);
     }
@@ -595,6 +727,71 @@ fn model_endpoint() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_defaults_parse_and_invalid_resource_settings_are_rejected() {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let settings: std::collections::BTreeMap<String, String> = manifest["settings"]
+            .as_array().unwrap().iter()
+            .map(|field| (field["id"].as_str().unwrap().to_owned(), field["default"].as_str().unwrap().to_owned()))
+            .collect();
+        let parsed = LocalConfig::parse(&settings).unwrap();
+        assert!(parsed == LocalConfig::default());
+        for key in ["cpu-threads", "query-batch-size", "background-batch-size",
+            "download-concurrency", "download-range-mib", "large-download-threshold-mib",
+            "connect-timeout-secs", "download-timeout-secs"] {
+            let mut invalid = settings.clone();
+            invalid.insert(key.into(), "0".into());
+            assert!(LocalConfig::parse(&invalid).is_err(), "{key}");
+        }
+        let mut unlimited_idle = settings.clone();
+        unlimited_idle.insert("idle-unload-secs".into(), "0".into());
+        assert_eq!(LocalConfig::parse(&unlimited_idle).unwrap().idle_unload_secs, 0);
+        let mut overflow = settings;
+        overflow.insert("download-range-mib".into(), u64::MAX.to_string());
+        assert!(LocalConfig::parse(&overflow).is_err());
+    }
+
+    fn request(query: bool) -> (Request, oneshot::Receiver<Result<Encoded, String>>) {
+        let (answer, receiver) = oneshot::channel();
+        (Request { texts: vec![], query, answer }, receiver)
+    }
+
+    #[test]
+    fn queued_queries_preempt_background_requests() {
+        let queue = PriorityQueue::default();
+        let (background, _background_reply) = request(false);
+        let (query, _query_reply) = request(true);
+        queue.push(background).unwrap();
+        queue.push(query).unwrap();
+        assert!(queue.pop_blocking().unwrap().query);
+        assert!(!queue.pop_blocking().unwrap().query);
+    }
+
+    #[test]
+    fn closing_releases_pending_requests_instead_of_draining_obsolete_work() {
+        let queue = PriorityQueue::default();
+        let (first, mut first_reply) = request(false);
+        let (second, mut second_reply) = request(true);
+        queue.push(first).unwrap();
+        queue.push(second).unwrap();
+        queue.close();
+        assert!(matches!(first_reply.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        assert!(matches!(second_reply.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        assert!(queue.pop_blocking().is_none());
+        assert!(queue.push(request(true).0).is_err());
+    }
+
+    #[test]
+    fn waiting_queue_wakes_for_requests_without_a_polling_timer() {
+        let queue = Arc::new(PriorityQueue::default());
+        let waiting = queue.clone();
+        let thread = std::thread::spawn(move || waiting.pop_blocking());
+        let (next, _reply) = request(true);
+        queue.push(next).unwrap();
+        assert!(thread.join().unwrap().unwrap().query);
+    }
+
     #[test]
     fn logical_queries_weight_the_tail_and_preserve_batch_alignment() {
         let mut vectors = vec![vec![1.,0.],vec![0.,1.],vec![0.12345,0.87654]].into_iter();
