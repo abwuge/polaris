@@ -121,7 +121,8 @@ pub(crate) async fn record_reads(
     store: &Store,
     task: TaskId,
     agent: AgentId,
-    reads: &[(String, String)],
+    reads: &[&str],
+    anchor: &str,
     requested_topic: Option<&str>,
 ) -> Result<()> {
     if reads.is_empty() {
@@ -137,69 +138,66 @@ pub(crate) async fn record_reads(
             topic = goal.trim().to_owned();
         }
     }
-    let mut tx = store.pool.begin().await?;
-    for (node, anchor) in reads {
-        sqlx::query("INSERT INTO acquisition_reads(task_id,agent_id,node,topic,prompt_anchor) SELECT ?,?,id,?,? FROM acquisitions WHERE id=?
-            ON CONFLICT(task_id,agent_id,node,topic) DO UPDATE SET prompt_anchor=excluded.prompt_anchor WHERE acquisition_reads.prompt_anchor!=excluded.prompt_anchor")
-            .bind(task.to_string()).bind(agent.to_string()).bind(&topic).bind(anchor).bind(node).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
+    // All sources in this delivery share the same discovery position.
+    sqlx::query("INSERT INTO acquisition_reads(task_id,agent_id,node,topic,prompt_anchor)
+        SELECT ?,?,id,?,? FROM acquisitions WHERE id IN (SELECT value FROM json_each(?))
+        ON CONFLICT(task_id,agent_id,node,topic) DO UPDATE SET prompt_anchor=excluded.prompt_anchor
+        WHERE acquisition_reads.prompt_anchor!=excluded.prompt_anchor")
+        .bind(task.to_string()).bind(agent.to_string()).bind(topic).bind(anchor)
+        .bind(serde_json::to_string(reads)?).execute(&store.pool).await?;
     Ok(())
 }
 
 /// The exact delivered snapshot stays in the model transcript. Authorization
 /// is independent of relevance, available room, and the current file revision.
-pub(crate) async fn authorized_sources(
+pub(crate) async fn sources_authorized(
     service: &MemoryService,
     task: TaskId,
     sources: &[AcquiredSource],
     settings: &polaris_core::MemorySettings,
-) -> Result<Vec<AcquiredSource>> {
-    if sources.is_empty() || !settings.enabled || !service.store.memory_task_enabled(task).await? {
-        return Ok(Vec::new());
-    }
+) -> Result<bool> {
+    if sources.is_empty() { return Ok(true); }
+    if !settings.enabled || !service.store.memory_task_enabled(task).await? { return Ok(false); }
     let ids: Vec<_> = sources.iter().map(|source| source.node_id.clone()).collect();
     let nodes = index::nodes(service, task, &settings.embedding, Some(&ids), "").await?;
     let allowed: BTreeSet<_> = nodes.iter().map(|node| node.id.as_str()).collect();
     let owner = task.to_string();
-    let mut retained = Vec::new();
     for source in sources {
         // A handoff locator refers only to a same-task public tool anchor.
         // Revalidate its metadata without loading the observation body.
         if source.directory_entry {
-            if nodes.iter().any(|n| n.id == source.node_id && n.public && n.owner == owner)
-                && service.store.redact(&source.message.content).await == source.message.content {
-                retained.push(source.clone());
+            if !nodes.iter().any(|n| n.id == source.node_id && n.public && n.owner == owner)
+                || service.store.redact(&source.message.content).await != source.message.content {
+                return Ok(false);
             }
             continue;
         }
         // A source nominated directly by the parent can lack an index node.
         if !allowed.contains(source.node_id.as_str())
             && index::public_message(&service.store.pool, task, &source.node_id).await?.is_none() {
-            continue;
+            return Ok(false);
         }
         let payload = source.message.content.split_once('\n')
             .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok()).unwrap_or_default();
         let origin = ["message_id", "historical_message_id", "historical_file_receipt"].iter()
             .find_map(|key| payload[*key].as_str());
         if let Some(id) = origin {
-            let Some(original) = index::public_message(&service.store.pool, task, id).await? else { continue };
+            let Some(original) = index::public_message(&service.store.pool, task, id).await? else { return Ok(false) };
             if let Some(text) = payload["historical_result"].as_str() {
                 let original_text = payload["range"].as_array().and_then(|range| {
                     let start = usize::try_from(range.first()?.as_u64()?).ok()?;
                     let end = usize::try_from(range.get(1)?.as_u64()?).ok()?;
                     original.content.get(start..end)
                 }).unwrap_or(&original.content);
-                if original_text != text || service.store.redact(text).await != text { continue; }
+                if original_text != text || service.store.redact(text).await != text { return Ok(false); }
             }
         }
         if let Some(text) = payload["content"].as_str() {
-            if service.store.redact(text).await != text { continue; }
+            if service.store.redact(text).await != text { return Ok(false); }
         }
-        if service.store.redact(&source.message.content).await != source.message.content { continue; }
-        retained.push(source.clone());
+        if service.store.redact(&source.message.content).await != source.message.content { return Ok(false); }
     }
-    Ok(retained)
+    Ok(true)
 }
 
 impl AcquiredSource {
@@ -212,9 +210,14 @@ impl AcquiredSource {
 
 /// Only the discovery position of newly delivered material is recorded. It is
 /// never used to reposition an old snapshot or regenerate its contents.
-pub(crate) fn source_anchor(request: &LlmRequest) -> String {
-    request.messages.iter().fold(String::new(), |chain, message|
-        hash(&format!("{chain}{}", serde_json::to_string(message).expect("serializable message"))))
+pub(crate) fn source_anchor(messages: &[Message]) -> String {
+    use sha2::{Digest, Sha256};
+    messages.iter().fold(String::new(), |chain, message| {
+        let mut digest = Sha256::new();
+        digest.update(chain.as_bytes());
+        serde_json::to_writer(&mut digest, message).expect("serializable message");
+        format!("{:x}", digest.finalize())
+    })
 }
 
 pub(crate) async fn remember_selection(

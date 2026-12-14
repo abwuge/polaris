@@ -54,6 +54,30 @@ async fn ask(
 }
 
 #[tokio::test]
+async fn one_discovery_records_only_existing_nodes_at_the_exact_message_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("test.db")).await.unwrap();
+    let task = store.queue_task("review".into(), ".", true).await.unwrap();
+    let agent = AgentId::new();
+    let messages = [
+        evidence_message(serde_json::json!({"text":"line\n\"quoted\""})),
+        evidence_message(serde_json::json!({"output":"原文".repeat(8192)})),
+    ];
+    let expected = messages.iter().fold(String::new(), |chain, message|
+        hash(&format!("{chain}{}", serde_json::to_string(message).unwrap())));
+    let anchor = source_anchor(&messages);
+    assert_eq!(anchor, expected);
+    for node in ["one", "two"] {
+        sqlx::query("INSERT INTO acquisitions(id,task_id,agent_id,topic,sources) VALUES(?,?,?,'review','[]')")
+            .bind(node).bind(task.to_string()).bind(agent.to_string()).execute(&store.pool).await.unwrap();
+    }
+    record_reads(&store, task, agent, &["one", "two", "one", "missing"], &anchor, None).await.unwrap();
+    let rows: Vec<(String,String)> = sqlx::query_as("SELECT node,prompt_anchor FROM acquisition_reads ORDER BY node")
+        .fetch_all(&store.pool).await.unwrap();
+    assert_eq!(rows, vec![("one".into(), expected.clone()), ("two".into(), expected)]);
+}
+
+#[tokio::test]
 async fn child_forks_without_handoff_and_rechecks_files_and_revoked_sources_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("test.db");

@@ -229,23 +229,12 @@ mod tests {
         assert!(item.file_read.is_none() && item.source_ids.is_empty() && item.files.is_empty());
         let service = MemoryService::new(store.clone(), dir.path().into());
         let settings = store.load_app_settings().await.unwrap().memory;
-        assert_eq!(
-            authorized_sources(&service, task, &found.sources, &settings)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        assert!(sources_authorized(&service, task, &found.sources, &settings).await.unwrap());
         sqlx::query("UPDATE chat_messages SET recipient_count=1 WHERE id=?")
             .bind(&item.node_id)
             .execute(&store.pool)
             .await
             .unwrap();
-        assert!(
-            authorized_sources(&service, task, &found.sources, &settings)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(!sources_authorized(&service, task, &found.sources, &settings).await.unwrap());
     }
 }

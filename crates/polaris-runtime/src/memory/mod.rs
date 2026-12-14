@@ -1048,7 +1048,7 @@ impl MemoryEnricher {
     /// A live steering message must not trigger a second recall. Verify the
     /// existing session's evidence before forwarding the new instruction.
     pub(crate) async fn authorized_cursor(&self, cursor: &Value) -> crate::store::Result<bool> {
-        let history: RecallHistory = serde_json::from_value(cursor.clone())?;
+        let history: RecallHistory = serde::Deserialize::deserialize(cursor)?;
         if history.known.is_empty() && history.sources.is_empty() { return Ok(true); }
         let store = &self.service.store;
         let settings = store.load_app_settings().await?.memory;
@@ -1060,10 +1060,9 @@ impl MemoryEnricher {
     async fn authorized_history(
         &self, history: &RecallHistory, enabled: bool, project: &str, settings: &MemorySettings,
     ) -> crate::store::Result<bool> {
-        let valid = crate::acquisition::authorized_sources(
+        if !crate::acquisition::sources_authorized(
             &self.service, self.task_id, &history.sources, settings,
-        ).await?;
-        if valid.len() != history.sources.len() { return Ok(false); }
+        ).await? { return Ok(false); }
         if history.known.is_empty() { return Ok(true); }
         if !enabled { return Ok(false); }
         let store = &self.service.store;
@@ -1294,7 +1293,7 @@ impl MemoryEnricher {
         let stream = request.prompt_cache_key.as_ref().map(|key| format!("memory:{key}"));
         let mut history: RecallHistory = match &stream {
             Some(stream) if base_staged.contains_key(stream) =>
-                serde_json::from_value(base_staged[stream].clone()).map_err(|e| LlmError::Parse(e.to_string()))?,
+                serde::Deserialize::deserialize(&base_staged[stream]).map_err(|e| LlmError::Parse(e.to_string()))?,
             Some(stream) => match self.service.store.context_state(self.task_id, self.agent, stream).await {
                 Ok(history) => history.unwrap_or_default(),
                 Err(error) => return Err(LlmError::Provider(error.to_string()).into()),
@@ -1425,9 +1424,9 @@ impl MemoryEnricher {
                 if let Some(proof)=&source.file_read { proofs.push(proof.clone()); }
             }
         }
-        let anchor = crate::acquisition::source_anchor(&request);
         let read_nodes: Vec<_> = selected_sources.iter().filter(|source| !source.directory_entry)
-            .map(|source| (source.node_id.clone(), anchor.clone())).collect();
+            .map(|source| source.node_id.as_str()).collect();
+        let anchor = (!read_nodes.is_empty()).then(|| crate::acquisition::source_anchor(&request.messages));
         for source in selected_sources {
             if execution {
                 history.sources.push(source.clone());
@@ -1482,8 +1481,9 @@ impl MemoryEnricher {
             crate::acquisition::accept_files(&[]);
             return Ok((response, true, 0));
         }
-        if !read_nodes.is_empty() {
-            if let Err(error) = crate::acquisition::record_reads(&self.service.store, self.task_id, self.agent, &read_nodes,lookup.as_ref().map(|_|need.as_str())).await {
+        if let Some(anchor) = anchor {
+            if let Err(error) = crate::acquisition::record_reads(&self.service.store, self.task_id, self.agent,
+                &read_nodes, &anchor, lookup.as_ref().map(|_| need.as_str())).await {
                 tracing::warn!(%error, "unable to record shared source reads");
             }
         }
