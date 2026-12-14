@@ -1494,6 +1494,23 @@ mod memory_protocol_tests {
         }
     }
 
+    // These scenarios send one user message per turn. The execution context
+    // identifies it by ID and the addressed stream carries its original body.
+    fn current_followup(request: &polaris_runtime::llm::LlmRequest) -> Option<(&str, serde_json::Value)> {
+        let turn = request.messages.iter().rev()
+            .find(|m| m.content.contains("Previous task status:"))?;
+        let mut selected = request.messages.iter()
+            .filter_map(|m| m.content.strip_prefix("Messages addressed to your role:\n"))
+            .flat_map(|body| serde_json::from_str::<Vec<serde_json::Value>>(body).unwrap())
+            .filter(|entry| entry["sender"]["type"] == "user"
+                && turn.content.contains(entry["id"].as_str().unwrap()));
+        let current = selected.next().expect("the current turn must select a visible user message");
+        assert!(selected.next().is_none(), "the same turn selected multiple user messages");
+        let text = current["content"].as_str().unwrap();
+        assert_eq!(request.messages.iter().map(|m| m.content.matches(text).count()).sum::<usize>(), 1);
+        Some((&turn.content, current))
+    }
+
     fn acceptance_input(request: &polaris_runtime::llm::LlmRequest) -> serde_json::Value {
         assert!(request.system.as_deref().unwrap_or_default().contains("independent acceptance review"));
         request.messages.iter().rev()
@@ -2266,8 +2283,10 @@ mod memory_protocol_tests {
                 let server = state(store.clone(), &data, FollowupModel { before_cutover: None, requests });
                 restore_queued_work(&server).await.unwrap();
                 let first = timeout(DEADLINE, observed.recv()).await.unwrap().unwrap();
-                assert!(first.messages.iter().any(|message| message.content.contains(FOLLOWUP_QUESTION)
-                    && message.content.contains("Previous task status: Failed")));
+                let (turn, current) = current_followup(&first).unwrap();
+                assert!(turn.contains("Previous task status: Failed"));
+                assert_eq!(current["id"], question.to_string());
+                assert_eq!(current["content"], FOLLOWUP_QUESTION);
                 assert!(first.messages.iter().any(|message| message.content.contains("record one diagnostic step")));
                 let review = timeout(DEADLINE, observed.recv()).await.unwrap().unwrap();
                 assert!(acceptance_input(&review)["check_results"].as_array().unwrap().is_empty());
@@ -2702,30 +2721,23 @@ mod memory_protocol_tests {
         impl LlmClient for ScriptedModel {
             async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
                 let system = request.system.as_deref().unwrap_or_default();
-                let text =
-                    if system.contains("independent acceptance review") {
-                        r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#.into()
-                    } else if system.contains("task role speaking directly with the user") {
-                        panic!("assistant follow-ups must use the execution model");
-                    } else if request.messages.iter().any(|message| {
-                        message.content.contains(r#"Latest requests, in order: ["What was written?"]"#)
-                    }) {
-                        r#"{"step":"done","summary":"The file contains third."}"#.into()
-                    } else {
-                        let goal = request
-                            .messages
-                            .iter()
-                            .map(|message| message.content.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let contents = if goal.contains("Write third") {
-                            "third"
-                        } else if goal.contains("Write second") {
-                            "second"
-                        } else {
-                            "first"
-                        };
-                        match self.0.fetch_add(1, Ordering::SeqCst) {
+                let review = system.contains("independent acceptance review");
+                let current = if review { None } else { current_followup(&request) };
+                let selected = current.as_ref().and_then(|(_, entry)| entry["content"].as_str());
+                let text = if review {
+                    r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#.into()
+                } else if system.contains("task role speaking directly with the user") {
+                    panic!("assistant follow-ups must use the execution model");
+                } else if selected == Some("What was written?") {
+                    r#"{"step":"done","summary":"The file contains third."}"#.into()
+                } else {
+                    let contents = match selected {
+                        None => "first",
+                        Some("Write second") => "second",
+                        Some("Write third") => "third",
+                        Some(other) => panic!("unexpected follow-up: {other}"),
+                    };
+                    match self.0.fetch_add(1, Ordering::SeqCst) {
                         0 => serde_json::json!({
                             "step":"edit","file":"out.txt","contents":contents,"intent":"write file",
                             "task_title": match contents {
@@ -2739,7 +2751,7 @@ mod memory_protocol_tests {
                             "task_title":"Ignore unsolicited titles"
                         }).to_string(),
                     }
-                    };
+                };
                 self.1.lock().unwrap().push(request);
                 Ok(LlmResponse { tool_calls: vec![], replay: None,
                     text,
@@ -3050,12 +3062,12 @@ mod memory_protocol_tests {
         }
         assert!(execution[0].messages.iter().any(|message| message.content.contains("Suggest a title for the user's initial task")));
         assert!(execution[2].messages.iter().any(|message| message.content.contains("Current title (JSON string or null): \"Write an output file\"")));
-        assert!(execution[2].messages.iter().any(|message| message
-            .content
-            .contains("Latest requests, in order: [\"Write second\"]")));
-        assert!(execution[4].messages.iter().any(|message| message
-            .content
-            .contains("Latest requests, in order: [\"Write third\"]")));
+        assert_eq!(current_followup(execution[2]).unwrap().1["content"], "Write second");
+        assert_eq!(current_followup(execution[4]).unwrap().1["content"], "Write third");
+        let (_, latest) = current_followup(execution[6]).unwrap();
+        assert_eq!(latest["id"], question_id.to_string());
+        assert_eq!(latest["content"], "What was written?");
+        assert_eq!(std::fs::read_to_string(workspace.join("out.txt")).unwrap(), "third");
 
         let addressed_quote = serde_json::to_value(&quote).unwrap();
         assert!(execution.last().unwrap().messages.iter().any(|message| {
