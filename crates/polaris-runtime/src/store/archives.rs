@@ -1,0 +1,153 @@
+//! Archiving changes a conversation's sidebar placement, never its outcome.
+//! A conversation is the root and all its owned tasks. A temporary conversation
+//! becomes eligible only once the entire tree has settled.
+
+use super::{Result, Store, StoreError};
+use chrono::Utc;
+use polaris_core::TaskId;
+use sqlx::SqliteConnection;
+use std::{sync::Arc, time::Duration};
+
+// Keep the indexed starter set small. Check the same conditions again inside
+// the write statement so a new message or a resumed task wins a timer race.
+const IDLE: &str = "
+    WITH RECURSIVE tree(root, id) AS (
+        SELECT task_id, task_id FROM task_archives WHERE temporary=1 AND archived_at IS NULL
+        UNION ALL
+        SELECT tree.root, t.id FROM tree JOIN tasks t ON t.owner_task_id=tree.id
+    ), idle AS (
+        SELECT root, MAX(unixepoch(t.updated_at, 'subsec')) AS last_activity
+        FROM tree JOIN tasks t ON t.id=tree.id
+        GROUP BY root
+        HAVING MIN(t.status IN ('succeeded','failed','aborted'))=1
+           AND MAX(EXISTS(
+                SELECT 1 FROM chat_messages m JOIN chat_deliveries d ON d.message_id=m.id
+                WHERE m.task_id=t.id AND d.status IN ('pending','processing')
+           ))=0
+    )";
+
+impl Store {
+    /// Explicitly restoring or keeping a temporary conversation makes it
+    /// permanent. Its old clock must not immediately hide it again.
+    pub async fn set_task_archived(&self, task: TaskId, archived: bool) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let id = task.to_string();
+        let busy: Option<bool> = sqlx::query_scalar(
+            "WITH RECURSIVE tree(id,status) AS (
+                SELECT id,status FROM tasks WHERE id=? AND owner_task_id IS NULL
+                UNION ALL
+                SELECT t.id,t.status FROM tasks t JOIN tree ON t.owner_task_id=tree.id
+            ) SELECT MAX(status IN ('pending','running')) FROM tree",
+        )
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let Some(busy) = busy else {
+            return Err(StoreError::Invalid("请选择已有的主对话".into()));
+        };
+        let change = if archived {
+            if busy {
+                return Err(StoreError::Invalid(
+                    "对话或子任务仍在进行，结束后可归档".into(),
+                ));
+            }
+            sqlx::query(
+                "INSERT INTO task_archives(task_id,archived_at) VALUES(?,?)
+                 ON CONFLICT(task_id) DO UPDATE SET archived_at=excluded.archived_at
+                 WHERE task_archives.archived_at IS NULL",
+            )
+            .bind(&id)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&mut *tx)
+            .await?
+        } else {
+            sqlx::query("DELETE FROM task_archives WHERE task_id=?")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?
+        };
+        tx.commit().await?;
+        if change.rows_affected() > 0 {
+            self.notify_task_metadata();
+        }
+        Ok(())
+    }
+
+    /// A fresh message, retry or continuation reopens the containing tree.
+    /// Keep the temporary choice for later turns. Call only after replay checks.
+    pub(crate) async fn reopen_archive(conn: &mut SqliteConnection, task: TaskId) -> Result<bool> {
+        let changed = sqlx::query(
+            "WITH RECURSIVE parents(id,owner) AS (
+                SELECT id,owner_task_id FROM tasks WHERE id=?
+                UNION ALL
+                SELECT t.id,t.owner_task_id FROM tasks t JOIN parents p ON p.owner=t.id
+            )
+            UPDATE task_archives SET archived_at=NULL
+            WHERE task_id=(SELECT id FROM parents WHERE owner IS NULL) AND archived_at IS NOT NULL",
+        )
+        .bind(task.to_string())
+        .execute(conn)
+        .await?;
+        Ok(changed.rows_affected() != 0)
+    }
+
+    pub(crate) fn notify_task_metadata(&self) {
+        let _ = self.task_metadata.send(());
+    }
+
+    pub(crate) fn notify_archive_work(&self) {
+        self.archive_work.notify_one();
+    }
+
+    /// A single server worker handles restart catch-up, task settlement and
+    /// delay changes. There are no per-task timers and no idle polling.
+    pub async fn maintain_archives(self: Arc<Self>) {
+        let mut settings = self.subscribe_tuning();
+        loop {
+            let delay = settings.borrow_and_update().temporary_archive_secs;
+            let next = match self.archive_pass(delay).await {
+                Ok(wait) => wait,
+                Err(error) => {
+                    tracing::warn!(%error, "temporary conversation archive failed");
+                    Some(Duration::from_secs(delay.into()))
+                }
+            };
+            tokio::select! {
+                _ = self.archive_work.notified() => {}
+                _ = settings.changed() => {}
+                _ = tokio::time::sleep(next.unwrap_or_default()), if next.is_some() => {}
+            }
+        }
+    }
+
+    async fn archive_pass(&self, delay: u32) -> Result<Option<Duration>> {
+        let wait: Option<f64> = sqlx::query_scalar(&format!(
+            "{IDLE} SELECT MIN(last_activity) + ? - unixepoch('subsec') FROM idle"
+        ))
+        .bind(delay)
+        .fetch_one(&self.pool)
+        .await?;
+        let Some(wait) = wait else {
+            return Ok(None);
+        };
+        if wait > 0.0 {
+            return Ok(Some(Duration::from_secs_f64(wait)));
+        }
+        let updated = sqlx::query(&format!(
+            "{IDLE} UPDATE task_archives SET archived_at=? WHERE task_id IN (
+                SELECT root FROM idle WHERE last_activity + ? <= unixepoch('subsec')
+            )"
+        ))
+        .bind(Utc::now().to_rfc3339())
+        .bind(delay)
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() > 0 {
+            self.notify_task_metadata();
+        }
+        Ok(Some(Duration::ZERO))
+    }
+}
+
+#[cfg(test)]
+mod tests;

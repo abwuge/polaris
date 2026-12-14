@@ -19,6 +19,8 @@ use sqlx::{Pool, Row, Sqlite, SqliteConnection};
 use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
 
+mod archives;
+
 /// Images supplied by a new request are part of its identity. A restart instead
 /// inherits immutable images from the source task identified by the retry command.
 #[derive(Clone, Copy)]
@@ -120,6 +122,8 @@ impl TaskUpdate {
 #[derive(Clone, Debug)]
 pub struct TaskSummary {
     pub id: TaskId,
+    pub temporary: bool,
+    pub archived_at: Option<DateTime<Utc>>,
     pub owner: Option<TaskOwner>,
     pub title: Option<String>,
     pub goal_text: String,
@@ -137,7 +141,8 @@ pub struct Store {
     pub(crate) settings_writer: Arc<tokio::sync::Mutex<()>>,
     pub(crate) chat_ready: broadcast::Sender<TaskId>,
     updates: broadcast::Sender<TaskUpdate>,
-    title_changed: broadcast::Sender<()>,
+    task_metadata: broadcast::Sender<()>,
+    archive_work: Arc<Notify>,
     memory_changed: broadcast::Sender<()>,
     memory_work: Arc<Notify>,
 }
@@ -177,7 +182,8 @@ impl Store {
             settings_writer: Default::default(),
             chat_ready: broadcast::channel(64).0,
             updates: broadcast::channel(1024).0,
-            title_changed: broadcast::channel(64).0,
+            task_metadata: broadcast::channel(64).0,
+            archive_work: Arc::new(Notify::new()),
             memory_changed: broadcast::channel(64).0,
             memory_work: Arc::new(Notify::new()),
         };
@@ -194,8 +200,8 @@ impl Store {
         self.updates.subscribe()
     }
 
-    pub fn subscribe_title_changes(&self) -> broadcast::Receiver<()> {
-        self.title_changed.subscribe()
+    pub fn subscribe_task_metadata(&self) -> broadcast::Receiver<()> {
+        self.task_metadata.subscribe()
     }
 
     pub fn subscribe_memory_changed(&self) -> broadcast::Receiver<()> {
@@ -295,6 +301,13 @@ impl Store {
             )",
             "CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_task_id, owner_agent_id) WHERE owner_task_id IS NOT NULL",
             "CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON tasks(workspace)",
+            "CREATE TABLE IF NOT EXISTS task_archives (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                temporary INTEGER NOT NULL DEFAULT 0 CHECK(temporary IN (0,1)),
+                archived_at TEXT
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_temporary_open ON task_archives(task_id)
+             WHERE temporary=1 AND archived_at IS NULL",
             "CREATE TABLE IF NOT EXISTS agent_nodes (
                 id TEXT PRIMARY KEY,
                 task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -603,6 +616,7 @@ impl Store {
             text,
             workspace,
             use_memory,
+            false,
             status,
             images,
             model_plan,
@@ -618,6 +632,7 @@ impl Store {
         text: String,
         workspace: &str,
         use_memory: bool,
+        temporary: bool,
         status: TaskStatus,
         images: InitialImages<'_>,
         model_plan: Option<&crate::llm::models::ModelPlan>,
@@ -643,6 +658,12 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         Self::insert_task(&mut tx, task_id, text, workspace, use_memory, status, None).await?;
+        if temporary {
+            sqlx::query("INSERT INTO task_archives(task_id,temporary) VALUES(?,1)")
+                .bind(task_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
         if !images.is_empty() || model_plan.is_some() {
             let images_json = (!images.is_empty())
                 .then(|| serde_json::to_string(images))
@@ -695,7 +716,11 @@ impl Store {
             .bind(task.to_string())
             .execute(&mut *tx)
             .await?;
+        let reopened = Self::reopen_archive(&mut tx, task).await?;
         tx.commit().await?;
+        if reopened {
+            self.notify_task_metadata();
+        }
         Ok(true)
     }
 
@@ -795,6 +820,7 @@ impl Store {
             .bind(id.0.to_string())
             .execute(&self.pool)
             .await?;
+        self.notify_archive_work();
         Ok(())
     }
 
@@ -833,7 +859,11 @@ impl Store {
             .bind(task.to_string())
             .execute(&mut *tx)
             .await?;
+        let reopened = previous.is_some() && Self::reopen_archive(&mut tx, task).await?;
         tx.commit().await?;
+        if reopened {
+            self.notify_task_metadata();
+        }
         Ok(round)
     }
 
@@ -864,8 +894,10 @@ impl Store {
     pub async fn list_task_summaries(&self) -> Result<Vec<TaskSummary>> {
         let rows = sqlx::query(
             "SELECT t.id, t.status, t.workspace, g.text AS goal_text,
-                    t.owner_task_id, t.owner_agent_id, t.title, t.updated_at
+                    t.owner_task_id, t.owner_agent_id, t.title, t.updated_at,
+                    COALESCE(a.temporary,0) AS temporary, a.archived_at
              FROM tasks t
+             LEFT JOIN task_archives a ON a.task_id = t.id
              LEFT JOIN goals g ON g.id = t.goal_id
              ORDER BY t.updated_at DESC, t.created_at DESC",
         )
@@ -890,6 +922,8 @@ impl Store {
                 .map_err(|e| StoreError::Invalid(format!("invalid updated_at: {e}")))?;
             out.push(TaskSummary {
                 id: TaskId(parse_uuid(r.get("id"))?),
+                temporary: r.try_get("temporary")?,
+                archived_at: r.try_get("archived_at")?,
                 owner,
                 title: r.try_get("title")?,
                 goal_text: goal_text.unwrap_or_else(|| "(unknown goal)".to_string()),
@@ -1200,7 +1234,7 @@ impl Store {
         tx.commit().await?;
         let _ = self.updates.send(TaskUpdate::Event(event.clone()));
         if title_updated {
-            let _ = self.title_changed.send(());
+            self.notify_task_metadata();
         }
         Ok(())
     }

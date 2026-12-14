@@ -182,6 +182,8 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
         Err(e) => tracing::warn!("reconciling orphaned tasks failed: {e}"),
     }
 
+    tokio::spawn(store.clone().maintain_archives());
+
     let (global_tx, _) = broadcast::channel(256);
     let server_id = uuid::Uuid::new_v4();
     let server_version = env!("CARGO_PKG_VERSION").to_string();

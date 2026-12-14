@@ -205,7 +205,7 @@ pub async fn handle_text_connection(
                     });
                     // Start pumping global broadcasts to this client.
                     let mut grx = state.global_tx.subscribe();
-                    let mut titles = state.store.subscribe_title_changes();
+                    let mut metadata = state.store.subscribe_task_metadata();
                     if *state.pool.maintenance.admission().await != Phase::Open {
                         let _ = out_tx.send((None, ServerEvent::UpdateStatus { updating: true })).await;
                     }
@@ -224,7 +224,7 @@ pub async fn handle_text_connection(
                                     }
                                     Err(_) => break,
                                 },
-                                result = titles.recv() => match result {
+                                result = metadata.recv() => match result {
                                     Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => ServerEvent::TasksChanged,
                                     Err(_) => break,
                                 }
@@ -997,7 +997,7 @@ async fn start_task(
     let workspace_text = workspace.display().to_string();
     let (orchestrator, initial) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
     let task_id = state.store.create_submitted_task_with_digest(
-        request_id, &digest, goal_text, &workspace_text, use_memory, TaskStatus::Running, images, Some(&initial),
+        request_id, &digest, goal_text, &workspace_text, use_memory, false, TaskStatus::Running, images, Some(&initial),
     ).await?;
     state.pool.set_cancel(task_id, orchestrator.cancel_handle()).await;
     let activity = state.pool.maintenance.activity();

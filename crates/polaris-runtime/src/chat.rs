@@ -191,7 +191,12 @@ impl Store {
         if user_submission {
             self.ingest_chat_correction(&mut tx, &message).await?;
         }
+        let reopened = matches!(message.sender, ChatSender::User | ChatSender::Conversation { .. })
+            && Self::reopen_archive(&mut tx, message.task_id).await?;
         tx.commit().await?;
+        if reopened {
+            self.notify_task_metadata();
+        }
         self.publish_chat(message.task_id, vec![message.id]);
         if !message.deliveries.is_empty() {
             let _ = self.chat_ready.send(message.task_id);
@@ -877,6 +882,7 @@ impl Store {
         }
         tx.commit().await?;
         self.publish_chat(task, ids);
+        self.notify_archive_work();
         if wake { let _ = self.chat_ready.send(task); }
         Ok(())
     }
@@ -996,6 +1002,7 @@ impl Store {
             .await?;
         if let Some(task) = task {
             self.publish_chat(TaskId(Uuid::parse_str(&task).map_err(|e| StoreError::Invalid(e.to_string()))?), vec![id]);
+            self.notify_archive_work();
         }
         Ok(())
     }
@@ -1021,6 +1028,7 @@ impl Store {
         let ids = chat_ids(ids)?;
         tx.commit().await?;
         self.publish_chat(task, ids);
+        self.notify_archive_work();
         Ok(())
     }
 
@@ -1233,6 +1241,7 @@ impl Store {
         ids.push(message_id);
         tx.commit().await?;
         self.publish_chat(task, ids);
+        self.notify_archive_work();
         Ok(true)
     }
 
