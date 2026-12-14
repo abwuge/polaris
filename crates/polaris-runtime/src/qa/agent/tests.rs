@@ -228,7 +228,7 @@ async fn orchestrator_sends_real_check_back_to_the_same_native_reviewer() {
         finish(),
     ]]);
     let role = |client| RoleClient { client, model: ModelId::new("test-agent") };
-    let runner = Orchestrator::new(store, OrchestratorConfig {
+    let runner = Orchestrator::new(store.clone(), OrchestratorConfig {
         workspace: work.path().to_owned(),
         budget: Default::default(),
         context: Default::default(),
@@ -247,6 +247,17 @@ async fn orchestrator_sends_real_check_back_to_the_same_native_reviewer() {
     assert!(verification.independent_reviewed && verification.passed);
     assert_eq!(verification.check_results.len(), 1);
     assert_eq!(verification.check_results[0].stdout.trim(), "measurement-log");
+    let nodes = store.agents(task).await.unwrap();
+    let root = nodes.iter().find(|node| node.role == polaris_core::AgentRole::Assistant).unwrap();
+    let qa = nodes.iter().find(|node| node.role == polaris_core::AgentRole::QualityGate).unwrap();
+    let control = store.context_state::<Value>(task, root.id, "execution").await.unwrap().unwrap();
+    let history = store.context_state::<Value>(task, qa.id, &format!("review:{}", root.id))
+        .await.unwrap().unwrap();
+    assert_eq!(control["review"]["acceptance_checks"][0]["stdout"], verification.check_results[0].stdout);
+    for verdict in [&control["review"]["outcome"], &history["last_verdict"][1]] {
+        assert_eq!(verdict["passed"], true);
+        assert!(verdict.get("check_results").is_none() && verdict.get("failed_checks").is_none());
+    }
     assert_eq!(reviewer.assignments.lock().unwrap().len(), 1);
     let replies = reviewer.replies.lock().unwrap();
     assert!(matches!(&replies[..], [AgentInput::Message { text, .. }]

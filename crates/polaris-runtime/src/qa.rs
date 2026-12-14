@@ -8,7 +8,7 @@ const PROMPT: &str = concat!(
 To request missing originals, return {"open_evidence":["evidence_id"]} with only new IDs from this review. Wait for the receipts before deciding."#
 );
 
-use crate::verification::{CheckResult, FailedCheck, VerificationOutcome};
+use crate::verification::{CheckResult, ReviewVerdict, VerificationOutcome};
 use crate::llm::{LlmClient, LlmError, Message, ModelId, Role, TokenUsage};
 use crate::roles::{message_request, parse_response, RoleError, RoleResult};
 use polaris_core::{AgentId, Verification, EventSeq, TaskId};
@@ -56,10 +56,9 @@ pub(crate) struct ReviewCheck {
     pub intent: String,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
+#[derive(Debug)]
 pub(crate) enum ReviewStep {
-    Verdict(VerificationOutcome),
+    Verdict(ReviewVerdict),
     Check(ReviewCheck),
 }
 
@@ -86,7 +85,7 @@ struct ReviewHistory {
     last_output_ids: Vec<String>,
     goal: String,
     evidence_ids: HashSet<String>,
-    last_verdict: Option<(String, VerificationOutcome)>,
+    last_verdict: Option<(String, ReviewVerdict)>,
 }
 
 /// Kept only by the executing subject while its requested check runs.
@@ -129,7 +128,7 @@ impl QualityGate {
     ) -> RoleResult<VerificationOutcome> {
         let (decision, usage) = self.evaluate_at(task_id, evidence, check_results, None, &mut None).await?;
         match decision {
-            ReviewStep::Verdict(outcome) => Ok((outcome, usage)),
+            ReviewStep::Verdict(outcome) => Ok((outcome.with_checks(check_results), usage)),
             ReviewStep::Check(_) => Err(RoleError { message: "No workspace for independent check".into(),
                 usage, budget_blocked: false }),
         }
@@ -364,7 +363,7 @@ impl QualityGate {
             }
         };
         let usage = spent;
-        let outcome = VerificationOutcome {
+        let outcome = ReviewVerdict {
             passed: parsed.passed,
             independent_reviewed: true,
             missing_checks,
@@ -374,12 +373,6 @@ impl QualityGate {
             } else {
                 dod.criteria.clone()
             },
-            failed_checks: check_results.iter().filter(|check| check.exit_code != 0)
-                .map(|check| FailedCheck {
-                    command: check.command.clone(), exit_code: check.exit_code,
-                    tail: format!("{}\n{}", check.stdout, check.stderr),
-                }).collect(),
-            check_results: check_results.to_vec(),
         };
         if continuing {
             history = ReviewHistory::default();
@@ -785,11 +778,19 @@ mod tests {
         assert!(missing.check_results.is_empty());
         for exit_code in [1, 0] {
             let check = CheckResult {
-                command: "test".into(), exit_code, stdout: "".into(),
+                command: "test".into(), exit_code, stdout: "current output".into(),
                 review_intent: None,
-                stderr: "".into(), truncated: false,
+                stderr: "current error".into(), truncated: false,
             };
-            let (outcome, _) = gate.evaluate(task, evidence(), &[check]).await.unwrap();
+            let checks = [check];
+            let (outcome, _) = gate.evaluate(task, evidence(), &checks).await.unwrap();
+            let (cached, usage) = gate.evaluate(task, evidence(), &checks).await.unwrap();
+            assert_eq!(usage.total(), 0);
+            assert_eq!(cached.check_results[0].stdout, "current output");
+            assert_eq!(cached.check_results[0].stderr, "current error");
+            if exit_code != 0 {
+                assert_eq!(cached.failed_checks[0].tail, "current output\ncurrent error");
+            }
             assert!(outcome.independent_reviewed);
             assert_eq!(outcome.passed, exit_code == 0);
             assert_eq!(outcome.check_results[0].exit_code, exit_code);

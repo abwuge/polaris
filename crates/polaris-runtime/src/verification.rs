@@ -98,6 +98,18 @@ impl OperationVerification {
     }
 }
 
+/// Only the decision belongs in the review cache and executor checkpoint.
+/// The check results are owned by the executor and identified by the review
+/// signature. Expand them once when the caller needs a complete report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ReviewVerdict {
+    pub passed: bool,
+    pub independent_reviewed: bool,
+    pub missing_checks: Vec<String>,
+    pub reason: String,
+    pub criteria: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerificationOutcome {
     pub passed: bool,
@@ -141,7 +153,7 @@ impl CheckResult {
     }
 }
 
-impl VerificationOutcome {
+impl ReviewVerdict {
     /// Only bounded, verified writes without other obligations reach this path.
     pub(crate) fn verified_writes() -> Self {
         Self {
@@ -150,12 +162,27 @@ impl VerificationOutcome {
             missing_checks: Vec::new(),
             reason: "已核对写入内容".into(),
             criteria: Vec::new(),
-            failed_checks: Vec::new(),
-            check_results: Vec::new(),
         }
     }
 
-    pub(crate) fn has_check_gap(&self) -> bool {
-        !self.failed_checks.is_empty() || !self.missing_checks.is_empty()
+    pub(crate) fn has_check_gap(&self, checks: &[CheckResult]) -> bool {
+        !self.missing_checks.is_empty() || checks.iter().any(|check| check.exit_code != 0)
+    }
+
+    pub(crate) fn with_checks(self, checks: &[CheckResult]) -> VerificationOutcome {
+        let checks = if self.independent_reviewed { checks } else { &[] };
+        VerificationOutcome {
+            passed: self.passed,
+            independent_reviewed: self.independent_reviewed,
+            missing_checks: self.missing_checks,
+            reason: self.reason,
+            criteria: self.criteria,
+            failed_checks: checks.iter().filter(|check| check.exit_code != 0)
+                .map(|check| FailedCheck {
+                    command: check.command.clone(), exit_code: check.exit_code,
+                    tail: format!("{}\n{}", check.stdout, check.stderr),
+                }).collect(),
+            check_results: checks.to_vec(),
+        }
     }
 }

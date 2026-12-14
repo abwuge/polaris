@@ -558,7 +558,7 @@ impl Orchestrator {
                 status,
                 steps: usage.steps,
                 usage,
-                verification: run.last_verification.lock().await.clone(),
+                verification: run.last_verification.lock().await.take(),
             };
             match result {
                 Err(OrchestratorError::Role(error)) if error.budget_blocked => Ok(report),
@@ -922,12 +922,13 @@ impl RunContext {
         }
     }
 
-    async fn call<T: Serialize, F: Future<Output = RoleResult<T>>>(
+    async fn call<T, F: Future<Output = RoleResult<T>>>(
         &self,
         node: &AgentNode,
         model: &ModelId,
         work: &str,
         stop: Option<&CancellationToken>,
+        summary: fn(&T) -> &str,
         future: F,
     ) -> Result<T> {
         self.check_budget().await?;
@@ -950,14 +951,7 @@ impl RunContext {
         self.charge(tokens, 0).await?;
         match result {
             Ok((value, _)) => {
-                let encoded = serde_json::to_value(&value).unwrap_or_default();
-                let summary = ["rationale", "reason", "instruction", "reply"]
-                    .iter()
-                    .find_map(|key| encoded.get(*key).and_then(|v| v.as_str()))
-                    .or_else(|| encoded.as_str())
-                    .unwrap_or("调用完成")
-                    .to_owned();
-                self.role_event(node, model, RoleStatus::Completed, summary.clone(), tokens)
+                self.role_event(node, model, RoleStatus::Completed, summary(&value).to_owned(), tokens)
                     .await?;
                 Ok(value)
             }
@@ -1023,6 +1017,7 @@ impl RunContext {
                         &binding.model,
                         "处理用户消息",
                         None,
+                        |_| "调用完成",
                         crate::chat::respond_pending_with_context(
                             &self.runner.store,
                             self.task,

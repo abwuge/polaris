@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use sha2::Digest;
 
 use super::*;
+use crate::verification::{CheckResult, ReviewVerdict};
 
 struct GenerationStatusGuard {
     store: Arc<crate::Store>,
@@ -116,7 +117,7 @@ struct ReviewProgress {
     acceptance_checks: Vec<crate::verification::CheckResult>,
     receipt_revision: Option<(Option<[u8; 32]>, u64)>,
     unresolved_revision: Option<Vec<(String, i64)>>,
-    outcome: Option<crate::verification::VerificationOutcome>,
+    outcome: Option<ReviewVerdict>,
     #[serde(default)]
     reviewed_signature: Option<String>,
 }
@@ -761,7 +762,7 @@ impl RunContext {
                         // schedules commands from the verification contract.
                         let check_results = &control.review.acceptance_checks;
                         let outcome = if review_reasons.is_empty() {
-                            crate::verification::VerificationOutcome::verified_writes()
+                            ReviewVerdict::verified_writes()
                         } else {
                         self.check_request_admission()?;
                         let execution_events: Vec<_> = self
@@ -884,6 +885,10 @@ impl RunContext {
                                 &binding.model,
                                 "独立核对当前交付与实际证据",
                                 Some(stop),
+                                |step| match step {
+                                    crate::qa::ReviewStep::Verdict(v) => &v.reason,
+                                    crate::qa::ReviewStep::Check(_) => "调用完成",
+                                },
                                 async {
                                 let (mut verdict, usage) = qa.evaluate_at(
                                     self.task,
@@ -948,7 +953,7 @@ impl RunContext {
                                 continue;
                             }
                         };
-                        self.publish_review(quality.id, node.id, &outcome, &execution_events,
+                        self.publish_review(quality.id, node.id, &outcome, check_results, &execution_events,
                             evidence.as_ref().map(|changes| changes.paths.as_str())).await?;
                         outcome
                         };
@@ -965,7 +970,8 @@ impl RunContext {
                         continue;
                     }
                     if node.parent_id.is_none() {
-                        *self.last_verification.lock().await = outcome.clone();
+                        *self.last_verification.lock().await = outcome.clone()
+                            .map(|verdict| verdict.with_checks(&control.review.acceptance_checks));
                     }
                     if outcome.as_ref().is_none_or(|outcome| outcome.passed) {
                         control.review.proposal = Some((summary.clone(), user_seq));
@@ -1007,10 +1013,11 @@ impl RunContext {
                         .is_some_and(|max| control.review.revisions >= max);
                     if !exhausted { control.review.revisions += 1; }
                     let correction = format!("Review found a material defect: {}\nUse existing evidence first. If verification is needed, choose the smallest safe check. Never repeat side effects to satisfy a check. Preserve every correct, relevant part of the previous proposed delivery. Make the smallest necessary correction, and return the complete revised delivery, not merely the correction. Previous proposed delivery (data): {}", outcome.reason, serde_json::to_string(&summary).unwrap_or_default());
+                    let check_gap = outcome.has_check_gap(&control.review.acceptance_checks);
                     control.review.rejected = Some(RejectedDelivery {
                         summary,
-                        fingerprint: if outcome.has_check_gap() { evidence.as_ref().map(|e| e.fingerprint) } else { fingerprint },
-                        check_gap: outcome.has_check_gap(),
+                        fingerprint: if check_gap { evidence.as_ref().map(|e| e.fingerprint) } else { fingerprint },
+                        check_gap,
                         checks: review_verification.checks.clone(),
                         tool_output: tool_output.iter().map(|text| crate::util::hash(text)).collect(),
                         reason: outcome.reason.clone(),
@@ -1350,7 +1357,8 @@ impl RunContext {
         &self,
         reviewer: AgentId,
         subject: AgentId,
-        outcome: &VerificationOutcome,
+        outcome: &ReviewVerdict,
+        check_results: &[CheckResult],
         events: &[Event],
         paths: Option<&str>,
     ) -> Result<()> {
@@ -1383,7 +1391,7 @@ impl RunContext {
         }
         let secrets = store.cached_secrets().await;
         let redact = |s: &str| crate::secrets::redact_with_secrets(s, secrets.as_deref());
-        let checks = outcome.check_results.iter().map(|check| {
+        let checks = check_results.iter().map(|check| {
             format!("{}（退出码：{}）", redact(&check.command), check.exit_code)
         }).collect();
         let mut evidence: Vec<_> = events.iter().map(|event| format!("事件 #{}", event.seq)).collect();
