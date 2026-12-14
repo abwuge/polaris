@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { ToolGroupState } from "../lib/session.svelte";
   import {
     ArrowRight,
     Check,
@@ -26,10 +27,12 @@
   import ToolStepDetail from "./ToolStepDetail.svelte";
 
   let {
+    expansion,
     messages,
     liveSummary = null,
     oncontextmenu,
   }: {
+    expansion: ToolGroupState;
     messages: ChatMessage[];
     liveSummary?: string | null;
     oncontextmenu: (
@@ -39,66 +42,61 @@
   } = $props();
 
   const views = $derived(messages.map(toStepView));
-  const chapters = $derived(groupToolChapters(messages));
+  const chapters = $derived(groupToolChapters(views));
   const phaseMode = $derived(hasNamedPhases(chapters));
   const isRunning = $derived(Boolean(liveSummary));
-  const single = $derived(views.length === 1 && !phaseMode && !isRunning ? views[0] : null);
   const latest = $derived(views.at(-1)!);
   const hasUnhealedError = $derived(chapters.some((chapter) => chapter.unhealed));
   const retryCount = $derived(views.filter((view) => view.failed).length);
 
-  // Manual user toggles; null means follow adaptive spotlight defaults.
-  let manualRootOpen = $state<boolean | null>(null);
-  let manualChapterOpen = $state<Record<string, boolean>>({});
-  let openSteps = $state<Record<string, boolean>>({});
-  let peekedByChapter = $state<Record<string, string>>({});
-
+  const single = $derived(
+    views.length === 1 && !phaseMode && !isRunning && expansion.root === undefined ? views[0] : null,
+  );
   const rootOpen = $derived(
-    manualRootOpen !== null ? manualRootOpen : isRunning || hasUnhealedError,
+    expansion.root ?? (!single && (
+      isRunning || hasUnhealedError || views.some((step) => expansion.steps.has(step.message.id))
+    )),
   );
 
   function isChapterOpen(chapter: PhaseChapter, index: number): boolean {
-    const manual = manualChapterOpen[chapter.key];
-    if (manual !== undefined) return manual;
-    const isLast = index === chapters.length - 1;
-    if (chapter.unhealed) return true;
-    if (isRunning && isLast) return true;
-    return false;
+    return expansion.chapters.get(chapter.key) ?? (
+      chapter.unhealed ||
+      (isRunning && index === chapters.length - 1) ||
+      chapter.steps.some((step) => expansion.steps.has(step.message.id))
+    );
   }
 
+  // Keep a live or failed section open once the reader has seen it. An
+  // explicit false remains authoritative when more tools or errors arrive.
+  $effect(() => {
+    if (!rootOpen) return;
+    expansion.root ??= true;
+    if (!phaseMode) return;
+    chapters.forEach((chapter, index) => {
+      if (!expansion.chapters.has(chapter.key) && isChapterOpen(chapter, index)) {
+        expansion.chapters.set(chapter.key, true);
+      }
+    });
+  });
+
   function toggleRoot(): void {
-    manualRootOpen = !rootOpen;
+    expansion.root = !rootOpen;
   }
 
   function toggleChapter(chapter: PhaseChapter, index: number): void {
     const next = !isChapterOpen(chapter, index);
-    manualChapterOpen = { ...manualChapterOpen, [chapter.key]: next };
-    if (next && peekedByChapter[chapter.key]) {
-      const copy = { ...peekedByChapter };
-      delete copy[chapter.key];
-      peekedByChapter = copy;
-    }
+    expansion.chapters.set(chapter.key, next);
+    if (next) expansion.peek.delete(chapter.key);
   }
 
   function togglePeek(chapterKey: string, stepId: string, event: MouseEvent): void {
     event.stopPropagation();
-    if (peekedByChapter[chapterKey] === stepId) {
-      const copy = { ...peekedByChapter };
-      delete copy[chapterKey];
-      peekedByChapter = copy;
-    } else {
-      peekedByChapter = { ...peekedByChapter, [chapterKey]: stepId };
-    }
-  }
-
-  function closePeek(chapterKey: string): void {
-    const copy = { ...peekedByChapter };
-    delete copy[chapterKey];
-    peekedByChapter = copy;
+    if (expansion.peek.get(chapterKey) === stepId) expansion.peek.delete(chapterKey);
+    else expansion.peek.set(chapterKey, stepId);
   }
 
   function toggleStep(id: string): void {
-    openSteps = { ...openSteps, [id]: !openSteps[id] };
+    if (!expansion.steps.delete(id)) expansion.steps.add(id);
   }
 
   function stepTone(step: ToolStepView): "err" | "ok" | "accent" | "neutral" {
@@ -161,7 +159,7 @@
 {/snippet}
 
 {#snippet railStepRow(step: ToolStepView, subRail: boolean)}
-  {@const expanded = Boolean(openSteps[step.message.id])}
+  {@const expanded = expansion.steps.has(step.message.id)}
   {@const tone = stepTone(step)}
   <article
     class="msg is-tool rail-step"
@@ -323,7 +321,7 @@
                 {@const isLast = idx === chapters.length - 1}
                 {@const isLiveChapter = isRunning && isLast}
                 {@const expanded = isChapterOpen(chapter, idx)}
-                {@const peekId = !expanded ? peekedByChapter[chapter.key] : undefined}
+                {@const peekId = !expanded ? expansion.peek.get(chapter.key) : undefined}
                 {@const peekStep = peekId
                   ? chapter.steps.find((s) => s.message.id === peekId)
                   : undefined}
@@ -415,7 +413,7 @@
                         <ToolStepDetail
                           step={peekStep}
                           showHeader={true}
-                          onclose={() => closePeek(chapter.key)}
+                          onclose={() => expansion.peek.delete(chapter.key)}
                         />
                       </article>
                     {/if}

@@ -583,6 +583,7 @@
             item.sender.type === "role" &&
             item.sender.role === agentNode?.id}
           <ToolStepGroup
+            expansion={session.toolGroup(item.messages[0])}
             messages={item.messages}
             liveSummary={isTrailingLive ? liveAgentSummary : null}
             oncontextmenu={openMessageMenu}

@@ -1,4 +1,4 @@
-import { SvelteMap } from "svelte/reactivity";
+import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { formatDuration } from "./format";
 import { ClipboardImages } from "./clipboard-images.svelte";
 import { DEFAULT_SETTINGS, type ImageAttachment } from "./protocol/generated";
@@ -66,6 +66,15 @@ export type SettingsTab =
   | "runtime"
   | "plugins"
   | "connection";
+
+// Only presentation choices live here. Messages and tool output stay in the
+// subscribed task stream. An absent choice still allows the live default.
+export class ToolGroupState {
+  root = $state<boolean>();
+  readonly chapters = new SvelteMap<string, boolean>();
+  readonly steps = new SvelteSet<string>();
+  readonly peek = new SvelteMap<string, string>();
+}
 
 export class Session {
   view = $state<View>("tasks");
@@ -187,6 +196,22 @@ export class Session {
   pendingLogin = $state<PendingAccountLogin | null>(null);
   // Keep the launch draft through a trip to settings, never across servers.
   taskDraft = $state(newTaskDraft());
+  readonly #toolGroups = new Map<string, Map<string, ToolGroupState>>();
+
+  toolGroup(first: ChatMessage): ToolGroupState {
+    let groups = this.#toolGroups.get(first.task_id);
+    if (!groups) {
+      groups = new Map();
+      this.#toolGroups.set(first.task_id, groups);
+    }
+    let group = groups.get(first.id);
+    if (!group) {
+      group = new ToolGroupState();
+      groups.set(first.id, group);
+    }
+    return group;
+  }
+
   client: PolarisClient | null = null;
   #generation = 0;
   #catalogRevision = 0;
@@ -309,6 +334,7 @@ export class Session {
     this.connectionName = profile.label;
     if (this.connectionProfileId !== profile.id) {
       this.taskDraft = newTaskDraft();
+      this.#toolGroups.clear();
       this.archiveOpen = false;
     }
     this.connectionProfileId = profile.id;
@@ -672,7 +698,13 @@ export class Session {
         this.#rows = event.tasks;
         if (linked && this.selectedRoot?.archived_at) this.archiveOpen = true;
         this.#restoreIgnored(event.tasks);
-        if (this.selected && !this.tasks.some((task) => task.id === this.selected)) {
+        // Only a complete server list can confirm deletion. A reconnect can
+        // temporarily empty #rows, and archived conversations still exist.
+        const ids = new Set(event.tasks.map((task) => task.id));
+        for (const id of this.#toolGroups.keys()) {
+          if (!ids.has(id)) this.#toolGroups.delete(id);
+        }
+        if (this.selected && !ids.has(this.selected)) {
           this.send({ type: "unsubscribe_task", task_id: this.selected });
           this.clearTask();
         }

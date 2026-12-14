@@ -313,8 +313,7 @@ export function toStepView(message: ChatMessage): ToolStepView {
 
 const AUTO_GROUP_MIN_STEPS = 4;
 
-export function groupToolChapters(messages: ChatMessage[]): PhaseChapter[] {
-  const views = messages.map(toStepView);
+export function groupToolChapters(views: ToolStepView[]): PhaseChapter[] {
   const explicitPhases = views.some((step) => step.phase !== null);
   const autoGroup = !explicitPhases && views.length >= AUTO_GROUP_MIN_STEPS;
 
@@ -326,7 +325,7 @@ export function groupToolChapters(messages: ChatMessage[]): PhaseChapter[] {
       prev.steps.push(step);
     } else {
       chapters.push({
-        key: `${chapters.length}:${label ?? "_"}`,
+        key: step.message.id,
         label,
         steps: [step],
         hasError: false,
