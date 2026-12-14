@@ -53,7 +53,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
   "tuning": {
     "prompt_profile": "auto",
-    "replace_kib": 4,
+    "replace_kib": 64,
     "max_retries": 10,
     "retry_delay_ms": 200,
     "retry_cap_secs": 60,

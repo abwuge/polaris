@@ -79,7 +79,7 @@ macro_rules! runtime_tuning {
 
 runtime_tuning! {
     tools(session) {
-        replace_kib: 4, 1..=1_024, "KiB";
+        replace_kib: 64, 1..=1_024, "KiB";
     }
     requests(request) {
         max_retries: 10, 0..=30, "";
