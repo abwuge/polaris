@@ -170,12 +170,12 @@ impl Timeline {
         self.replay.as_ref().map_or_else(|| wire_bytes(&(&self.system,&self.messages,&self.items)), |r| wire_bytes(&r.input))
     }
 
-    fn due(&self, settings: &ContextSettings, limits: Option<ModelLimits>) -> bool {
+    fn due(&self, settings: &ContextSettings, limits: Option<ModelLimits>, threshold_pct: u32) -> bool {
         if !settings.enabled || !self.has_history() || self.measured.is_none() { return false; }
         settings.trigger_bytes.is_some_and(|limit| self.size() >= limit)
             || limits.and_then(|l| l.input.into_iter().chain(l.context).min()).is_some_and(|limit| {
                 let usage = self.measured.as_ref().unwrap();
-                (u64::from(usage.input) + u64::from(usage.output)) * 10 >= u64::from(limit) * 9
+                (u64::from(usage.input) + u64::from(usage.output)) * 100 >= u64::from(limit) * u64::from(threshold_pct)
             })
     }
 
@@ -427,7 +427,7 @@ impl DurableTransport {
         let model = addition.model.clone();
         let instruction_hash = addition.system.as_deref().map(crate::util::hash);
         let prompt_cache_key = addition.prompt_cache_key.clone();
-        if state.due(&turn.settings, turn.limits) {
+        if state.due(&turn.settings, turn.limits, self.store.tuning().compact_at_pct) {
             self.compact(
                 &stream,
                 CompactTarget {

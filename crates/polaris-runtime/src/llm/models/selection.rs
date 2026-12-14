@@ -617,7 +617,9 @@ mod tests {
         assert_eq!(models.limits_for_profile("p", "next").await.unwrap().input, Some(4));
         assert_eq!(provider.0.load(Ordering::SeqCst), 4, "capacity queried an unrelated connection");
         tokio::time::pause();
-        tokio::time::advance(super::super::CATALOG_TTL).await;
+        tokio::time::advance(std::time::Duration::from_secs(
+            polaris_core::RuntimeTuning::default().catalog_ttl_secs.into()
+        )).await;
         tokio::time::resume();
         assert_eq!(models.limits_for_profile("p", "next").await.unwrap().input, Some(5));
         assert_eq!(models.model_options(&profile).await.unwrap()[0].limits.unwrap().input, Some(5));

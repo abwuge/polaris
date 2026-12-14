@@ -3,7 +3,7 @@ use super::LlmError;
 use super::{CompactResponse, LlmClient, LlmRequest, LlmResponse};
 #[cfg(test)]
 use async_trait::async_trait;
-use polaris_core::{AgentId, TaskId};
+use polaris_core::{AgentId, RuntimeTuning, TaskId};
 #[cfg(test)]
 use std::sync::Arc;
 use std::{
@@ -13,9 +13,6 @@ use std::{
 };
 #[cfg(test)]
 use tokio::time::{sleep_until, Instant};
-
-pub(crate) const MAX_RETRIES: u32 = 10;
-const BACKOFF_CAP: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 pub(crate) fn scoped(
@@ -48,7 +45,7 @@ impl LlmClient for Client {
     }
 
     async fn compact(&self, request: LlmRequest) -> Result<CompactResponse, LlmError> {
-        retry(MAX_RETRIES, Some((self.task, self.agent)), || {
+        retry(RuntimeTuning::default(), Some((self.task, self.agent)), || {
             self.inner.compact(request.clone())
         })
         .await
@@ -60,7 +57,7 @@ impl LlmClient for Client {
         self.inner.input_token_bound(request).await
     }
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        retry(MAX_RETRIES, Some((self.task, self.agent)), || {
+        retry(RuntimeTuning::default(), Some((self.task, self.agent)), || {
             self.inner.complete(request.clone())
         })
         .await
@@ -68,20 +65,23 @@ impl LlmClient for Client {
 }
 
 pub(crate) async fn retry<T, F: Future<Output = Result<T, LlmError>>>(
-    max_retries: u32,
+    tuning: RuntimeTuning,
     scope: Option<(TaskId, AgentId)>,
     mut attempt: impl FnMut() -> F,
 ) -> Result<T, LlmError> {
     let mut result = attempt().await;
     let random = RandomState::new();
-    let mut backoff = Duration::from_millis(200);
+    let max_retries = tuning.max_retries;
+    let cap = Duration::from_secs(tuning.retry_cap_secs.into());
+    let jitter = u64::from(tuning.retry_jitter_pct);
+    let mut backoff = Duration::from_millis(tuning.retry_delay_ms.into()).min(cap);
     for retry in 1..=max_retries {
         let Err(LlmError::Transient { kind, retry_after }) = &result else { break };
         // Active streams have no wall-clock deadline. Only transport inactivity
         // or a retryable provider error consumes an attempt.
         let delay = retry_after.unwrap_or_else(|| {
-            let percent = 90 + random.hash_one(retry) % 21;
-            backoff * (percent as u32) / 100
+            let percent = 100 - jitter + random.hash_one(retry) % (jitter * 2 + 1);
+            (backoff * (percent as u32) / 100).min(cap)
         });
         tracing::warn!(?scope, kind = %kind, retry, delay_ms = delay.as_millis(), "retrying model request");
         super::stream_event(super::StreamEvent::Retry(format!("{kind}，正在重试 {retry}/{max_retries}")));
@@ -92,7 +92,7 @@ pub(crate) async fn retry<T, F: Future<Output = Result<T, LlmError>>>(
         } else {
             attempt().await
         };
-        backoff = (backoff * 2).min(BACKOFF_CAP);
+        backoff = (backoff * 2).min(cap);
     }
     result
 }
@@ -102,6 +102,28 @@ mod tests {
     use super::*;
     use crate::llm::TransientKind;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn configured_retries_back_off_with_a_cap_or_stop_immediately() {
+        for (max_retries, expected_millis) in [(0, 0), (3, 2_500)] {
+            let policy = RuntimeTuning {
+                max_retries,
+                retry_delay_ms: 500,
+                retry_cap_secs: 1,
+                retry_jitter_pct: 0,
+                ..RuntimeTuning::default()
+            };
+            let mut calls = 0;
+            let start = Instant::now();
+            let result = retry::<(), _>(policy, None, || {
+                calls += 1;
+                std::future::ready(Err(LlmError::transient(TransientKind::Timeout)))
+            }).await;
+            assert!(result.is_err());
+            assert_eq!(calls, max_retries + 1);
+            assert_eq!(start.elapsed(), Duration::from_millis(expected_millis));
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn permanent_errors_and_incomplete_responses_do_not_replay() {
@@ -114,7 +136,7 @@ mod tests {
             let original = serde_json::to_value(&error).unwrap();
             let mut error = Some(error);
             let start = Instant::now();
-            let result = retry::<(), _>(MAX_RETRIES, None, || {
+            let result = retry::<(), _>(RuntimeTuning::default(), None, || {
                 std::future::ready(Err(error.take().expect("unexpected replay")))
             })
             .await;
@@ -128,7 +150,7 @@ mod tests {
         let mut calls = 0;
         let timeout = Duration::from_secs(300);
         let start = Instant::now();
-        let result = retry(MAX_RETRIES, None, || {
+        let result = retry(RuntimeTuning::default(), None, || {
             calls += 1;
             let call = calls;
             async move {
@@ -151,7 +173,7 @@ mod tests {
     async fn ten_retries_honor_retry_after_and_only_fall_back_on_the_last_attempt() {
         let start = Instant::now();
         let mut calls = 0;
-        let result = retry::<(), _>(MAX_RETRIES, None, || {
+        let result = retry::<(), _>(RuntimeTuning::default(), None, || {
             calls += 1;
             let call = calls;
             async move {
@@ -168,7 +190,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_active_retry_can_take_longer_than_the_old_recovery_window() {
         let mut calls = 0;
-        let result = retry(MAX_RETRIES, None, || {
+        let result = retry(RuntimeTuning::default(), None, || {
             calls += 1;
             let call = calls;
             async move {

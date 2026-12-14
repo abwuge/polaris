@@ -29,9 +29,6 @@ fn resolve_effort(
         .unwrap_or_else(|| levels[levels.len() / 2].clone())
 }
 
-const CATALOG_TTL: Duration = Duration::from_secs(30);
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
-
 struct Catalog {
     fetched: Instant,
     options: Result<Arc<Vec<ModelOption>>, String>,
@@ -106,12 +103,22 @@ impl Models {
         }
         anyhow::bail!("请在设置中连接并选择主模型")
     }
+
+    fn discovery_timeout(&self) -> Duration {
+        Duration::from_secs(self.store.tuning().discovery_timeout_secs.into())
+    }
+
     // Each connection shares one in-flight fetch. Invalidating its slot detaches
     // any outstanding fetch, so an old response cannot repopulate the cache.
     async fn catalog(&self, profile: &ProviderProfile) -> Result<Arc<Vec<ModelOption>>> {
         let signature = serde_json::to_string(profile)?;
         // Detailed catalogs can take longer to download than the standard cache lifetime.
-        let ttl = if profile.model_catalog_url.is_some() { Duration::from_secs(300) } else { CATALOG_TTL };
+        let tuning = self.store.tuning();
+        let ttl = Duration::from_secs(u64::from(if profile.model_catalog_url.is_some() {
+            tuning.external_catalog_ttl_secs
+        } else {
+            tuning.catalog_ttl_secs
+        }));
         let slot = {
             let mut inventory = self.inventory.lock().unwrap();
             let entry = inventory.entry(profile.id.clone()).or_insert_with(|| Inventory {
@@ -141,10 +148,10 @@ impl Models {
             if max_tokens.is_some() && plugin.agent_only() {
                 return None;
             }
-            if !tokio::time::timeout(DISCOVERY_TIMEOUT, plugin.ready(&profile)).await.ok()?.ok()? {
+            if !tokio::time::timeout(self.discovery_timeout(), plugin.ready(&profile)).await.ok()?.ok()? {
                 return None;
             }
-            let models = tokio::time::timeout(DISCOVERY_TIMEOUT, self.catalog(&profile))
+            let models = tokio::time::timeout(self.discovery_timeout(), self.catalog(&profile))
                 .await.ok().and_then(Result::ok).map(|v| (*v).clone()).unwrap_or_default();
             Some((profile, models))
         })).await;
@@ -177,7 +184,7 @@ impl Models {
 
     pub(crate) async fn limits_for_profile(&self, profile: &str, model: &str) -> Option<polaris_core::ModelLimits> {
         let profile = self.profile(profile).await.ok()?;
-        let options = tokio::time::timeout(DISCOVERY_TIMEOUT, self.catalog(&profile))
+        let options = tokio::time::timeout(self.discovery_timeout(), self.catalog(&profile))
             .await.ok()?.ok()?;
         options.iter().find(|option| option.id == model)?.limits
     }
@@ -197,7 +204,7 @@ impl Models {
             &role.model_override
         };
         anyhow::ensure!(!id.is_empty(), "请为 {} 选择模型", provider.name);
-        let options = tokio::time::timeout(DISCOVERY_TIMEOUT, self.catalog(provider))
+        let options = tokio::time::timeout(self.discovery_timeout(), self.catalog(provider))
             .await.ok().and_then(Result::ok);
         let option = options.as_ref().and_then(|items| items.iter().find(|item| item.id == *id));
         let effort = resolve_effort(option, role.reasoning_effort.as_ref(), inherited);
