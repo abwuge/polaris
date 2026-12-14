@@ -624,3 +624,93 @@ test('reconnection and archiving preserve choices, deletion and another profile 
   await recent.click();
   await expect(step).toHaveAttribute('aria-expanded', 'false');
 });
+
+test('a tab reload preserves live and manual tool choices without storing output or rewriting unchanged snapshots', async ({ page }) => {
+  const task: TaskRow = {
+    id: '00000000-0000-4000-8000-000000000111', owner: null, temporary: false, archived_at: null, unread: null,
+    title: 'Tool progress', workspace: '/workspace/layout', status: 'running', goal_text: runningTask,
+    updated_at: '2026-12-14T12:20:00Z',
+  };
+  const calls = [
+    toolMsg(1, { kind: 'read', phase: 'Find', intent: 'Inspect source', output: 'Do not store this text' }),
+    toolMsg(2, { kind: 'read', phase: 'Check', intent: 'Verify result', output: 'Verification text' }),
+  ].map((m) => ({ ...m, task_id: task.id }));
+  let running = true;
+  let socket: WebSocketRoute;
+  let snapshot: ServerEvent;
+  await page.addInitScript(() => {
+    const set = Storage.prototype.setItem;
+    const counters = Object.assign(window, { toolWrites: 0 });
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith('polaris.tools/')) counters.toolWrites++;
+      set.call(this, key, value);
+    };
+  });
+  await openFixtureApp(page, {
+    connect(ws) { socket = ws; },
+    command(command, _, __, seq) {
+      if (command.type === 'list_tasks') return { type: 'task_list', tasks: [task] };
+      if (command.type !== 'subscribe_task') return;
+      const previous = respond(command, seq);
+      if (previous.type !== 'task_snapshot') return;
+      const status = running ? 'running' : 'succeeded';
+      snapshot = { ...previous, status, agents: [{ ...makeAssistant(status), task_id: task.id }], messages: calls,
+        recent_events: running ? [{ ...roleActivityEvent(4, 'running', 'Working'), task_id: task.id }] : [] };
+      return snapshot;
+    },
+  });
+  const root = page.locator('.rail-summary-bar');
+  const chapters = page.locator('.chapter-title-btn');
+  const detail = page.locator('#chat-message-' + calls[0].id + ' .rail-step-head');
+  await page.locator('[data-section="recent"] .task-item').first().click();
+  await expect(root).toHaveAttribute('aria-expanded', 'true');
+  await expect(chapters.last()).toHaveAttribute('aria-expanded', 'true');
+  const writes = () => page.evaluate(() => Reflect.get(window, 'toolWrites'));
+  await expect.poll(writes).toBe(1);
+  // No clicks before this reload. The final snapshot is quiet.
+  running = false;
+  task.status = 'succeeded';
+  await page.reload();
+  await expect(root).toHaveAttribute('aria-expanded', 'true');
+  await expect(chapters.last()).toHaveAttribute('aria-expanded', 'true');
+  expect(await writes()).toBe(0);
+  for (let i = 0; i < 5; i++) pushEvent(socket!, 800 + i, snapshot!);
+  await chapters.first().click();
+  await detail.click();
+  await expect.poll(writes).toBe(2);
+  const saved = await page.evaluate(() => JSON.stringify(sessionStorage));
+  expect(saved).toContain(calls[0].id);
+  expect(saved).not.toContain('Do not store this text');
+  expect(saved).not.toContain('fixture');
+  await page.reload();
+  await expect(root).toHaveAttribute('aria-expanded', 'true');
+  await expect(chapters.first()).toHaveAttribute('aria-expanded', 'true');
+  await expect(chapters.last()).toHaveAttribute('aria-expanded', 'true');
+  await expect(detail).toHaveAttribute('aria-expanded', 'true');
+  expect(await writes()).toBe(0);
+
+  await chapters.last().click();
+  await page.locator('.chapter-item').last().locator('.mini-chip').first().click();
+  await root.click();
+  running = true;
+  await page.reload();
+  await expect(root).toHaveAttribute('aria-expanded', 'false');
+  await root.click();
+  await expect(chapters.last()).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('.chapter-peek')).toContainText('Verification text');
+
+  running = false;
+  await page.evaluate(() => {
+    for (const key of Object.keys(sessionStorage)) {
+      if (key.startsWith('polaris.tools/')) sessionStorage.setItem(key, '{bad');
+    }
+  });
+  await page.reload();
+  await expect(root).toHaveAttribute('aria-expanded', 'false');
+  await page.addInitScript(() => Object.defineProperty(window, 'sessionStorage', {
+    get() { throw new DOMException('Storage blocked', 'SecurityError'); },
+  }));
+  await page.reload();
+  await root.click();
+  await expect(root).toHaveAttribute('aria-expanded', 'true');
+});

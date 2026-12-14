@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import type { ToolGroupState } from "../lib/session.svelte";
   import {
     ArrowRight,
@@ -70,33 +71,41 @@
   // explicit false remains authoritative when more tools or errors arrive.
   $effect(() => {
     if (!rootOpen) return;
-    expansion.root ??= true;
-    if (!phaseMode) return;
-    chapters.forEach((chapter, index) => {
-      if (!expansion.chapters.has(chapter.key) && isChapterOpen(chapter, index)) {
-        expansion.chapters.set(chapter.key, true);
-      }
-    });
+    let changed = expansion.root === undefined;
+    if (changed) expansion.root = true;
+    if (phaseMode) {
+      chapters.forEach((chapter, index) => {
+        if (!expansion.chapters.has(chapter.key) && isChapterOpen(chapter, index)) {
+          expansion.chapters.set(chapter.key, true);
+          changed = true;
+        }
+      });
+    }
+    if (changed) untrack(() => expansion.save());
   });
 
   function toggleRoot(): void {
     expansion.root = !rootOpen;
+    expansion.save();
   }
 
   function toggleChapter(chapter: PhaseChapter, index: number): void {
     const next = !isChapterOpen(chapter, index);
     expansion.chapters.set(chapter.key, next);
     if (next) expansion.peek.delete(chapter.key);
+    expansion.save();
   }
 
   function togglePeek(chapterKey: string, stepId: string, event: MouseEvent): void {
     event.stopPropagation();
     if (expansion.peek.get(chapterKey) === stepId) expansion.peek.delete(chapterKey);
     else expansion.peek.set(chapterKey, stepId);
+    expansion.save();
   }
 
   function toggleStep(id: string): void {
     if (!expansion.steps.delete(id)) expansion.steps.add(id);
+    expansion.save();
   }
 
   function stepTone(step: ToolStepView): "err" | "ok" | "accent" | "neutral" {

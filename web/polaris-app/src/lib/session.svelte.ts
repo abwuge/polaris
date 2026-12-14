@@ -125,6 +125,40 @@ export class ToolGroupState {
   readonly chapters = new SvelteMap<string, boolean>();
   readonly steps = new SvelteSet<string>();
   readonly peek = new SvelteMap<string, string>();
+
+  constructor(private readonly key: string) {
+    try {
+      const raw = sessionStorage.getItem(key);
+      if (!raw) return;
+      const { root, chapters, steps, peek } = JSON.parse(raw);
+      const validPairs = (pairs: unknown, type: "boolean" | "string") =>
+        Array.isArray(pairs) && pairs.every((pair) => Array.isArray(pair) &&
+          pair.length === 2 && typeof pair[0] === "string" && typeof pair[1] === type);
+      if ((root !== undefined && typeof root !== "boolean") ||
+          !Array.isArray(steps) || !steps.every((id) => typeof id === "string") ||
+          !validPairs(chapters, "boolean") || !validPairs(peek, "string")) return;
+      this.root = root;
+      for (const [id, open] of chapters) this.chapters.set(id, open);
+      for (const id of steps) this.steps.add(id);
+      for (const [id, step] of peek) this.peek.set(id, step);
+    } catch {
+      // Malformed data or blocked tab storage leaves the normal defaults.
+    }
+  }
+
+  save(): void {
+    try {
+      if (this.root === undefined && !this.chapters.size && !this.steps.size && !this.peek.size) {
+        sessionStorage.removeItem(this.key);
+        return;
+      }
+      sessionStorage.setItem(this.key, JSON.stringify({
+        root: this.root, chapters: [...this.chapters], steps: [...this.steps], peek: [...this.peek],
+      }));
+    } catch {
+      // In-memory choices still work when the browser refuses storage.
+    }
+  }
 }
 
 export class Session {
@@ -264,11 +298,29 @@ export class Session {
     return view;
   }
 
+  get #toolPrefix(): string {
+    return `polaris.tools/${encodeURIComponent(this.connectionProfileId)}/`;
+  }
+
+  #pruneStoredTools(ids: Set<string>): void {
+    try {
+      const prefix = this.#toolPrefix;
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const key = sessionStorage.key(i);
+        if (key?.startsWith(prefix) && !ids.has(key.slice(prefix.length).split("/", 1)[0])) {
+          sessionStorage.removeItem(key);
+        }
+      }
+    } catch {
+      // Storage is optional, including during initial list reconciliation.
+    }
+  }
+
   toolGroup(first: ChatMessage): ToolGroupState {
     const { tools } = this.#taskView(first.task_id);
     let group = tools.get(first.id);
     if (!group) {
-      group = new ToolGroupState();
+      group = new ToolGroupState(`${this.#toolPrefix}${first.task_id}/${first.id}`);
       tools.set(first.id, group);
     }
     return group;
@@ -784,12 +836,14 @@ export class Session {
         // A deep link may subscribe before the first task list arrives.
         // Later metadata changes must not switch views underneath the reader.
         const linked = this.selected && !this.selectedRoot;
+        const previous = this.#rows;
         this.#rows = event.tasks;
         if (linked && this.selectedRoot?.archived_at) this.archiveOpen = true;
         this.#restoreIgnored(event.tasks);
         // Only a complete server list can confirm deletion. A reconnect can
         // temporarily empty #rows, and archived conversations still exist.
         const ids = new Set(event.tasks.map((task) => task.id));
+        if (!previous.length || previous.some((row) => !ids.has(row.id))) this.#pruneStoredTools(ids);
         for (const id of this.#taskViews.keys()) {
           if (!ids.has(id)) this.#taskViews.delete(id);
         }
