@@ -4,7 +4,7 @@ use polaris_plugin_sdk::{
     plugin_io::{PluginConfiguration, TransportHost, Worker, VERSION},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Seek, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -457,13 +457,31 @@ impl Plugins {
                         .then(|| crate::model_plugin::AgentPrivacy::new(&self.home, &self.token)),
                 }));
             }
-            if let Some(space) = &entry.manifest.embedding_space {
-                embeddings.insert(entry.manifest.id.clone(), Arc::new(WorkerEmbedding { worker: worker.clone(), space: format!("{}:{}", space, polaris_runtime::util::hash(&serde_json::to_string(&entry.settings.config).unwrap())) }) as Arc<dyn EmbeddingProvider>);
+            if let Some(space) = embedding_space(&entry.manifest, &entry.settings.config) {
+                embeddings.insert(
+                    entry.manifest.id.clone(),
+                    Arc::new(WorkerEmbedding { worker: worker.clone(), space }) as Arc<dyn EmbeddingProvider>,
+                );
             }
         }
         self.models.set_providers(providers);
         self.embeddings.set_providers(embeddings);
     }
+}
+
+/// Resource limits can change without invalidating vectors. Sign only settings
+/// declared to affect the model or preprocessing, in canonical key order.
+fn embedding_space(manifest: &PluginManifest, config: &BTreeMap<String, String>) -> Option<String> {
+    let space = manifest.embedding_space.as_ref()?;
+    let signed = match manifest.space_settings.as_deref() {
+        Some([]) => return Some(space.clone()),
+        Some(keys) => {
+            let selected: BTreeMap<_, _> = keys.iter().map(|key| (key, &config[key])).collect();
+            serde_json::to_string(&selected).unwrap()
+        }
+        None => serde_json::to_string(config).unwrap(),
+    };
+    Some(format!("{space}:{}", polaris_runtime::util::hash(&signed)))
 }
 
 fn default_config(manifest: &PluginManifest) -> BTreeMap<String, String> {
@@ -581,7 +599,19 @@ fn read_manifest(path: &Path) -> Result<PluginManifest> {
     }
     anyhow::ensure!(manifest.kind != PluginKind::Embedding || manifest.id != polaris_runtime::memory::embedding::REMOTE_PROVIDER, "插件 ID 与内置 Provider 冲突");
     anyhow::ensure!(manifest.settings.len() <= 32 && manifest.settings.iter().all(|field| valid_id(&field.id) && field.default.len() <= 4096), "插件设置定义无效");
-    validate_config(&manifest, &default_config(&manifest))?;
+    let defaults = default_config(&manifest);
+    validate_config(&manifest, &defaults)?;
+    if let Some(space) = &manifest.embedding_space {
+        anyhow::ensure!(!space.trim().is_empty(), "Missing embedding space");
+    }
+    if let Some(keys) = &manifest.space_settings {
+        anyhow::ensure!(
+            manifest.kind == PluginKind::Embedding
+                && keys.iter().all(|key| defaults.contains_key(key))
+                && keys.iter().collect::<BTreeSet<_>>().len() == keys.len(),
+            "Invalid embedding space settings"
+        );
+    }
     if let Some(account) = &manifest.account {
         anyhow::ensure!(valid_id(&account.protocol), "账号接入协议无效");
         if let Some(usage_url) = &account.usage_url {
@@ -630,6 +660,55 @@ mod tests {
         zip.start_file(worker_name(), options).unwrap();
         zip.write_all(include_bytes!("../tests/fixtures/plugin-worker.py")).unwrap();
         zip.finish().unwrap()
+    }
+
+    #[test]
+    fn only_semantic_settings_invalidate_embedding_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut metadata = json!({
+            "version": VERSION, "id":"encoder", "name":"Encoder", "description":"",
+            "kind":"embedding", "embedding_space":"fixed-model", "browser_extension":false,
+            "settings":[
+                {"id":"model-dir","label":"","placeholder":"","default":""},
+                {"id":"cpu-threads","label":"","placeholder":"","default":"2"},
+                {"id":"format","label":"","placeholder":"","default":"standard"}
+            ]
+        });
+        let read = |metadata: &serde_json::Value| {
+            fs::write(dir.path().join(MANIFEST), serde_json::to_vec(metadata).unwrap()).unwrap();
+            read_manifest(dir.path())
+        };
+        let all = read(&metadata).unwrap();
+        let original = default_config(&all);
+        let mut edited = original.clone();
+        edited.insert("cpu-threads".into(), "4".into());
+        assert_ne!(embedding_space(&all, &original), embedding_space(&all, &edited));
+
+        metadata["space_settings"] = json!([]);
+        let fixed = read(&metadata).unwrap();
+        assert_eq!(embedding_space(&fixed, &original).as_deref(), Some("fixed-model"));
+        assert_eq!(embedding_space(&fixed, &original), embedding_space(&fixed, &edited));
+
+        metadata["space_settings"] = json!(["model-dir", "format"]);
+        let subset = read(&metadata).unwrap();
+        assert_eq!(embedding_space(&subset, &original), embedding_space(&subset, &edited));
+        edited.insert("model-dir".into(), "/new".into());
+        assert_ne!(embedding_space(&subset, &original), embedding_space(&subset, &edited));
+        assert_eq!(embedding_space(&fixed, &original), embedding_space(&fixed, &edited));
+        metadata["space_settings"] = json!(["format", "model-dir"]);
+        assert_eq!(embedding_space(&subset, &edited), embedding_space(&read(&metadata).unwrap(), &edited));
+
+        for invalid in [json!(["missing"]), json!(["format", "format"])] {
+            metadata["space_settings"] = invalid;
+            assert!(read(&metadata).is_err());
+        }
+        metadata["space_settings"] = json!([]);
+        metadata["embedding_space"] = json!(" ");
+        assert!(read(&metadata).is_err());
+        metadata["kind"] = json!("transport");
+        metadata["embedding_space"] = json!(null);
+        metadata["browser_extension"] = json!(true);
+        assert!(read(&metadata).is_err());
     }
 
     async fn setup(home: &Path) -> (Plugins, Embeddings, Arc<Models>) {

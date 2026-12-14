@@ -293,6 +293,10 @@ pub struct PluginManifest {
     pub kind: PluginKind,
     pub account: Option<AccountPluginUi>,
     pub embedding_space: Option<String>,
+    /// Omit to sign all settings. An empty list declares a fixed embedding space.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub space_settings: Option<Vec<String>>,
     #[serde(default)]
     pub preview: Option<PreviewPluginMeta>,
     #[serde(default)]

@@ -5,4 +5,8 @@ import type { PluginKind } from "./PluginKind";
 import type { PluginSetting } from "./PluginSetting";
 import type { PreviewPluginMeta } from "./PreviewPluginMeta";
 
-export type PluginManifest = { version: number, id: string, name: string, description: string, kind: PluginKind, account: AccountPluginUi | null, embedding_space: string | null, preview: PreviewPluginMeta | null, locale: LocalePluginMeta | null, settings: Array<PluginSetting>, browser_extension: boolean, };
+export type PluginManifest = { version: number, id: string, name: string, description: string, kind: PluginKind, account: AccountPluginUi | null, embedding_space: string | null,
+/**
+ * Omit to sign all settings. An empty list declares a fixed embedding space.
+ */
+space_settings?: Array<string>, preview: PreviewPluginMeta | null, locale: LocalePluginMeta | null, settings: Array<PluginSetting>, browser_extension: boolean, };
