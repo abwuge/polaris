@@ -150,6 +150,9 @@ runtime_tuning! {
         reflection_retry_secs: 30, 1..=3_600, "s";
         reflection_cooldown_secs: 3_600, 1..=86_400, "s";
     }
+    conversations(schedule) {
+        temporary_archive_secs: 900, 1..=604_800, "s";
+    }
     maintenance(cycle) {
         maintenance_poll_secs: 60, 1..=3_600, "s";
         embedding_retry_secs: 60, 1..=86_400, "s";

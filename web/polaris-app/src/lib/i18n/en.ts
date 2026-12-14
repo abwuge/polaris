@@ -837,6 +837,8 @@ export const enMessages = {
   "tuning.group.review": "Supervision & review",
   "tuning.group.embeddings": "Memory vectors",
   "tuning.group.reflection": "Memory reflection",
+  "tuning.group.conversations": "Conversation archive",
+  "tuning.applies.schedule": "Reschedules automatic archiving when saved.",
   "tuning.group.maintenance": "Background maintenance",
   "tuning.applies.session": "Applies to new execution sessions.",
   "tuning.applies.request": "Applies to the next request.",
@@ -965,6 +967,9 @@ export const enMessages = {
   "tuning.hint.catalog_timeout_secs": "Limits one request to the provider’s standard model list.",
   "tuning.field.external_catalog_timeout_secs": "External catalog request timeout",
   "tuning.hint.external_catalog_timeout_secs": "Limits one request to a configured custom catalog URL.",
+
+  "tuning.field.temporary_archive_secs": "Temporary chat archive delay",
+  "tuning.hint.temporary_archive_secs": "After a temporary task ends, wait this long before archiving its conversation. The conversation remains available in the archive.",
 
   // ---- Plugins ----
   "plugins.fields": "Plugin settings",

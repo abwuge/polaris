@@ -837,6 +837,8 @@ const messages: Record<string, string> = {
   "tuning.group.review": "监督与质检",
   "tuning.group.embeddings": "记忆向量",
   "tuning.group.reflection": "记忆提炼",
+  "tuning.group.conversations": "对话归档",
+  "tuning.applies.schedule": "保存后重新计算归档时间。",
   "tuning.group.maintenance": "后台维护",
   "tuning.applies.session": "新建执行会话时生效。",
   "tuning.applies.request": "下一次请求生效。",
@@ -965,6 +967,9 @@ const messages: Record<string, string> = {
   "tuning.hint.catalog_timeout_secs": "限制单次厂商标准模型列表请求的时间。",
   "tuning.field.external_catalog_timeout_secs": "外部目录请求超时",
   "tuning.hint.external_catalog_timeout_secs": "限制单次自定义目录请求的时间。",
+
+  "tuning.field.temporary_archive_secs": "临时对话归档等待时间",
+  "tuning.hint.temporary_archive_secs": "临时任务结束后，等待这段时间再自动归档会话。归档后仍可查看。",
 
   // ---- Plugins ----
   "plugins.fields": "插件参数",

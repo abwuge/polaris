@@ -106,6 +106,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "reflection_retries": 2,
     "reflection_retry_secs": 30,
     "reflection_cooldown_secs": 3600,
+    "temporary_archive_secs": 900,
     "maintenance_poll_secs": 60,
     "embedding_retry_secs": 60,
     "expiry_interval_secs": 60,
@@ -503,6 +504,18 @@ export const TUNING_GROUPS = [
         "key": "reflection_cooldown_secs",
         "min": 1,
         "max": 86400,
+        "unit": "s"
+      }
+    ]
+  },
+  {
+    "key": "conversations",
+    "applies": "schedule",
+    "fields": [
+      {
+        "key": "temporary_archive_secs",
+        "min": 1,
+        "max": 604800,
         "unit": "s"
       }
     ]
