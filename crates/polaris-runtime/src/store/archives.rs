@@ -9,10 +9,17 @@ use sqlx::SqliteConnection;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
+// Closed tasks can still be answering a member message. Both manual and
+// scheduled archive checks use the sparse queue, including every descendant.
+const PENDING_CHAT: &str = "t.id IN (
+    SELECT m.task_id FROM chat_deliveries d CROSS JOIN chat_messages m ON m.id=d.message_id
+    WHERE d.status IN ('pending','processing')
+)";
+
 // Keep the indexed starter set small. Check the same conditions again inside
 // the write statement so a new message or a resumed task wins a timer race.
-const IDLE: &str = "
-    WITH RECURSIVE tree(root, id) AS (
+fn idle_query(statement: &str) -> String {
+    format!("WITH RECURSIVE tree(root, id) AS (
         SELECT a.task_id, a.task_id
         FROM task_archives a JOIN task_outcomes o ON o.task_id=a.task_id
         WHERE a.temporary=1 AND a.archived_at IS NULL AND o.read_at IS NOT NULL
@@ -25,11 +32,9 @@ const IDLE: &str = "
         GROUP BY root
         HAVING MIN(t.status IN ('succeeded','failed','aborted'))=1
            AND MIN(o.read_at IS NOT NULL OR o.task_id IS NULL)=1
-           AND MAX(EXISTS(
-                SELECT 1 FROM chat_messages m JOIN chat_deliveries d ON d.message_id=m.id
-                WHERE m.task_id=t.id AND d.status IN ('pending','processing')
-           ))=0
-    )";
+           AND MAX({PENDING_CHAT})=0
+    ) {statement}")
+}
 
 impl Store {
     /// Publish the revision in the same transaction as its exact delivery.
@@ -83,13 +88,13 @@ impl Store {
     pub async fn set_task_archived(&self, task: TaskId, archived: bool) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let id = task.to_string();
-        let busy: Option<bool> = sqlx::query_scalar(
+        let busy: Option<bool> = sqlx::query_scalar(&format!(
             "WITH RECURSIVE tree(id,status) AS (
                 SELECT id,status FROM tasks WHERE id=? AND owner_task_id IS NULL
                 UNION ALL
                 SELECT t.id,t.status FROM tasks t JOIN tree ON t.owner_task_id=tree.id
-            ) SELECT MAX(status IN ('pending','running')) FROM tree",
-        )
+            ) SELECT MAX(t.status IN ('pending','running') OR {PENDING_CHAT}) FROM tree t"
+        ))
         .bind(&id)
         .fetch_one(&mut *tx)
         .await?;
@@ -176,8 +181,8 @@ impl Store {
     }
 
     async fn archive_pass(&self, delay: u32) -> Result<Option<Duration>> {
-        let wait: Option<f64> = sqlx::query_scalar(&format!(
-            "{IDLE} SELECT MIN(last_read) + ? - unixepoch('subsec') FROM idle"
+        let wait: Option<f64> = sqlx::query_scalar(&idle_query(
+            "SELECT MIN(last_read) + ? - unixepoch('subsec') FROM idle",
         ))
         .bind(delay)
         .fetch_one(&self.pool)
@@ -188,10 +193,10 @@ impl Store {
         if wait > 0.0 {
             return Ok(Some(Duration::from_secs_f64(wait)));
         }
-        let updated = sqlx::query(&format!(
-            "{IDLE} UPDATE task_archives SET archived_at=? WHERE task_id IN (
+        let updated = sqlx::query(&idle_query(
+            "UPDATE task_archives SET archived_at=? WHERE task_id IN (
                 SELECT root FROM idle WHERE last_read + ? <= unixepoch('subsec')
-            )"
+            )",
         ))
         .bind(Utc::now().to_rfc3339())
         .bind(delay)

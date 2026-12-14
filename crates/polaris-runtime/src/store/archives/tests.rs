@@ -262,6 +262,44 @@ async fn terminal_tasks_catch_up_on_restart_and_respond_to_a_shorter_delay() {
 }
 
 #[tokio::test]
+async fn a_followup_wins_a_race_with_manual_archive_on_the_entire_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("db")).await.unwrap();
+    let root = start(&store, true).await;
+    let mut agent = store.agents(root).await.unwrap().remove(0);
+    agent.status = AgentStatus::Running;
+    store.put_agent(&agent).await.unwrap();
+    let owner = TaskOwner { task_id: root, agent_id: agent.id };
+    let child = store
+        .queue_owned_task(TaskId::new(), owner, "child".into(), "/tmp", false)
+        .await
+        .unwrap();
+    for id in [root, child] {
+        store.set_task_status(id, TaskStatus::Succeeded).await.unwrap();
+    }
+
+    for id in [root, child] {
+        let role = store.agents(id).await.unwrap()[0].id;
+        let message = Uuid::new_v4();
+        // Whichever writer wins, a new message must remain in recent work.
+        let (archive, sent) = tokio::join!(
+            store.set_task_archived(root, true),
+            store.send_user_message(id, message, "follow up".into(), vec![role], false, None),
+        );
+        sent.unwrap();
+        assert!(matches!(archive, Ok(()) | Err(StoreError::Invalid(_))));
+        assert!(row(&store, root).await.archived_at.is_none());
+        assert!(store.set_task_archived(root, true).await.is_err());
+        assert!(store.mark_chat_processing(message, role).await.unwrap());
+        assert!(store.set_task_archived(root, true).await.is_err());
+        store.finish_delivery(message, role, Some("unavailable")).await.unwrap();
+        assert!(row(&store, root).await.archived_at.is_none());
+        assert_eq!(row(&store, id).await.unread.unwrap().message_id, Some(message));
+        store.set_task_archived(root, true).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_failed_followup_delivery_is_the_result_only_when_the_task_is_closed() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("db")).await.unwrap();
