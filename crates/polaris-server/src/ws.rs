@@ -278,7 +278,7 @@ pub async fn handle_text_connection(
                     let todo = state.store.project_todo(id).await?;
                     anyhow::ensure!(!todo.closed, "请先重新打开待办");
                     let goal = if todo.description.is_empty() { todo.title } else { format!("{}\n\n{}", todo.title, todo.description) };
-                    start_task(&state, (TaskId(request_id), &signature), goal, todo.workspace.into(), true, InitialImages::Pasted(&[]), None).await
+                    start_task(&state, (TaskId(request_id), &signature), goal, todo.workspace.into(), true, false, InitialImages::Pasted(&[]), None).await
                 }.await;
                 match result {
                     Ok(task_id) => {
@@ -631,8 +631,8 @@ pub async fn handle_text_connection(
                 };
                 let signature = serde_json::to_string(&command).expect("serializable task request");
                 let result = match command {
-                    Command::StartTask { request_id, goal, workspace, use_memory, reasoning, .. } => {
-                        start_task(&state, (TaskId(request_id), &signature), goal, workspace, use_memory, InitialImages::Pasted(images.as_deref().unwrap_or_default()), reasoning).await
+                    Command::StartTask { request_id, goal, workspace, use_memory, temporary, reasoning, .. } => {
+                        start_task(&state, (TaskId(request_id), &signature), goal, workspace, use_memory, temporary, InitialImages::Pasted(images.as_deref().unwrap_or_default()), reasoning).await
                     }
                     Command::RetryTask { request_id, task_id } => {
                         retry_task(&state, (TaskId(request_id), &signature), task_id).await
@@ -663,6 +663,12 @@ pub async fn handle_text_connection(
                     reply.ok();
                 } else {
                     reply.error("无法请求停止此成员，请查看任务和成员的当前状态");
+                }
+            }
+            Command::SetTaskArchived { task_id, archived } => {
+                match state.store.set_task_archived(task_id, archived).await {
+                    Ok(()) => reply.ok(),
+                    Err(error) => reply.error(error),
                 }
             }
             Command::DeleteTask { task_id } => {
@@ -905,6 +911,8 @@ async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
         .into_iter()
         .map(|row| TaskRow {
             id: row.id,
+            temporary: row.temporary,
+            archived_at: row.archived_at,
             owner: row.owner,
             title: row.title,
             goal_text: row.goal_text,
@@ -961,6 +969,7 @@ async fn start_task(
     goal_text: String,
     workspace: std::path::PathBuf,
     use_memory: bool,
+    temporary: bool,
     images: InitialImages<'_>,
     reasoning: Option<TaskReasoning>,
 ) -> anyhow::Result<TaskId> {
@@ -998,7 +1007,7 @@ async fn start_task(
     let workspace_text = workspace.display().to_string();
     let (orchestrator, initial) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
     let task_id = state.store.create_submitted_task_with_digest(
-        request_id, &digest, goal_text, &workspace_text, use_memory, false, TaskStatus::Running, images, Some(&initial),
+        request_id, &digest, goal_text, &workspace_text, use_memory, temporary, TaskStatus::Running, images, Some(&initial),
     ).await?;
     state.pool.set_cancel(task_id, orchestrator.cancel_handle()).await;
     let activity = state.pool.maintenance.activity();
@@ -1708,7 +1717,7 @@ mod memory_protocol_tests {
         let new_task = Command::StartTask {
             images: None,
             request_id: Uuid::new_v4(),
-            goal: "new task during update".into(), workspace: workspace.clone(), use_memory: false,
+            goal: "new task during update".into(), workspace: workspace.clone(), use_memory: false, temporary: false,
             reasoning: None,
         };
         assert!(matches!(roundtrip(&tx, &mut rx, 3, new_task).await,
@@ -2834,9 +2843,14 @@ mod memory_protocol_tests {
             goal: "Write out.txt".into(),
             workspace: workspace.clone(),
             use_memory: false,
+            temporary: true,
             reasoning: None,
         };
         let submitted = start(Some(vec![image.clone()]));
+        let mut changed_lifetime = submitted.clone();
+        if let Command::StartTask { ref mut temporary, .. } = changed_lifetime {
+            *temporary = false;
+        }
         let ServerEvent::TaskStarted { task_id } = roundtrip(&tx, &mut rx, 2, submitted.clone()).await
         else {
             panic!("expected the task to start");
@@ -2845,6 +2859,8 @@ mod memory_protocol_tests {
             roundtrip(&tx, &mut rx, 17, submitted).await,
             ServerEvent::TaskStarted { task_id: replayed } if replayed == task_id
         ));
+        assert!(matches!(roundtrip(&tx, &mut rx, 19, changed_lifetime).await,
+            ServerEvent::Err { message, .. } if message.contains("此请求 ID 已用于不同的提交")));
         let changed_image = polaris_core::ImageAttachment {
             data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC".into(),
             ..image.clone()
@@ -2933,6 +2949,7 @@ mod memory_protocol_tests {
             assert!(matches!(roundtrip(&tx, &mut rx, 31, Command::ListTasks).await,
                 ServerEvent::TaskList { tasks } if tasks.len() == 1
                     && tasks[0].id == task_id && tasks[0].goal_text == "Write out.txt"
+                    && tasks[0].temporary && tasks[0].archived_at.is_none()
                     && tasks[0].title.as_deref() == Some(expected_title)));
             assert!(matches!(roundtrip(&tx, &mut rx, 32, Command::GetTaskSnapshot { task_id }).await,
                 ServerEvent::TaskSnapshot { title, goal_text, .. }
@@ -3332,7 +3349,7 @@ mod memory_protocol_tests {
             store:store.clone(),login:Default::default(),pool:Default::default(),global_tx,
             token:"test".into(),server_id:Uuid::new_v4(),server_version:"test".into(),
         };
-        let parent=start_task(&state,(TaskId::new(),"owned-test"),"OWNED_PARENT_MARKER".into(),workspace.clone(),false,InitialImages::Pasted(&[]),None).await.unwrap();
+        let parent=start_task(&state,(TaskId::new(),"owned-test"),"OWNED_PARENT_MARKER".into(),workspace.clone(),false,false,InitialImages::Pasted(&[]),None).await.unwrap();
         timeout(Duration::from_secs(10), model.entered.notified()).await.unwrap();
         let root=store.agents(parent).await.unwrap()[0].id;
         let rows=build_task_list(&store).await.unwrap();
@@ -3426,6 +3443,7 @@ mod memory_protocol_tests {
             "Compute an earlier result".into(),
             workspace.clone(),
             false,
+            false,
             InitialImages::Pasted(&[]),
             None,
         )
@@ -3439,6 +3457,7 @@ mod memory_protocol_tests {
             (TaskId::new(), "test"),
             "Find the earlier result and ask for confirmation".into(),
             workspace,
+            false,
             false,
             InitialImages::Pasted(&[]),
             None,
@@ -3467,7 +3486,7 @@ mod memory_protocol_tests {
 
         let workspace = dir.path().join("workspace").canonicalize().unwrap();
         let start = |goal: &str| start_task(&state, (TaskId::new(), "parallel"),
-            goal.to_owned(), workspace.clone(), false,
+            goal.to_owned(), workspace.clone(), false, false,
             InitialImages::Pasted(&[]), None);
         let owner = start("Own shared configuration").await.unwrap();
         let verifier = start("Verify shared configuration").await.unwrap();
@@ -3553,6 +3572,37 @@ mod memory_protocol_tests {
     async fn receive(rx: &mut mpsc::Receiver<String>) -> Frame<ServerEvent> {
         let text = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
         serde_json::from_str(&text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn archive_updates_other_clients_without_unsubscribing_or_deleting_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let store = state.store.clone();
+        let task_id = store.queue_task("Still available".into(), "/tmp", false).await.unwrap();
+        let (tx, mut rx, connection) = connect_test_client(state.clone()).await;
+        let (other, mut updates, listener) = connect_test_client(state).await;
+        let change = |archived| Command::SetTaskArchived { task_id, archived };
+        assert!(matches!(roundtrip(&tx, &mut rx, 2, change(true)).await, ServerEvent::Err { .. }));
+        store.set_task_status(task_id, TaskStatus::Halted).await.unwrap();
+        assert!(matches!(roundtrip(&other, &mut updates, 2, Command::SubscribeTask { task_id }).await,
+            ServerEvent::TaskSnapshot { status: TaskStatus::Halted, .. }));
+        for archived in [true, false] {
+            assert!(matches!(roundtrip(&tx, &mut rx, 3, change(archived)).await, ServerEvent::Ok { .. }));
+            assert!(matches!(receive(&mut updates).await.payload, ServerEvent::TasksChanged));
+            assert!(matches!(roundtrip(&other, &mut updates, 4, Command::ListTasks).await,
+                ServerEvent::TaskList { tasks } if tasks.len() == 1 && tasks[0].id == task_id
+                    && tasks[0].archived_at.is_some() == archived && !tasks[0].temporary));
+            assert!(matches!(roundtrip(&other, &mut updates, 5, Command::GetTaskSnapshot { task_id }).await,
+                ServerEvent::TaskSnapshot { goal_text, status: TaskStatus::Halted, .. }
+                    if goal_text == "Still available"));
+            store.publish_status(task_id, TaskStatus::Halted);
+            assert!(matches!(receive(&mut updates).await.payload, ServerEvent::TaskStatusChanged { .. }));
+        }
+        drop(tx);
+        drop(other);
+        connection.await.unwrap();
+        listener.await.unwrap();
     }
 
     #[tokio::test]

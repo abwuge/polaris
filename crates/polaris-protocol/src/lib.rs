@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.53";
+pub const PROTOCOL_VERSION: &str = "0.54";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +44,7 @@ pub enum Command {
         goal: String,
         workspace: PathBuf,
         use_memory: bool,
+        temporary: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         reasoning: Option<TaskReasoning>,
@@ -65,6 +66,11 @@ pub enum Command {
     StopAgent {
         task_id: TaskId,
         agent_id: polaris_core::AgentId,
+    },
+    /// The target is the root conversation. Explicit restoration keeps it permanently.
+    SetTaskArchived {
+        task_id: TaskId,
+        archived: bool,
     },
     DeleteTask {
         task_id: TaskId,
@@ -202,6 +208,8 @@ pub enum Command {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct TaskRow {
     pub id: TaskId,
+    pub temporary: bool,
+    pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
     pub owner: Option<polaris_core::TaskOwner>,
     pub title: Option<String>,
     pub goal_text: String,
@@ -512,15 +520,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn task_commands_require_explicit_memory_choice() {
+    fn task_commands_require_explicit_memory_and_archive_choices() {
         let mut value = serde_json::json!({"type":"start_task","goal":"task","workspace":"/tmp","request_id":Uuid::new_v4()});
         assert!(serde_json::from_value::<Command>(value.clone()).is_err());
         for enabled in [true, false] {
             value["use_memory"] = enabled.into();
-            let command: Command = serde_json::from_value(value.clone()).unwrap();
-            assert!(
-                matches!(command, Command::StartTask { use_memory, .. } if use_memory == enabled)
-            );
+            assert!(serde_json::from_value::<Command>(value.clone()).is_err());
+            for temp in [true, false] {
+                value["temporary"] = temp.into();
+                let command: Command = serde_json::from_value(value.clone()).unwrap();
+                assert!(matches!(command,
+                    Command::StartTask { use_memory, temporary, .. }
+                        if use_memory == enabled && temporary == temp));
+            }
+            value.as_object_mut().unwrap().remove("temporary");
         }
     }
 

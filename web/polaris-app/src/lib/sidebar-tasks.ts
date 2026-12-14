@@ -127,6 +127,7 @@ function matchesQuery(entry: SidebarTaskEntry, query: string): boolean {
 export function buildSidebarTaskSections(
   tasks: TaskRow[],
   query: string,
+  archived = false,
 ): SidebarTaskSections {
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const roots: TaskRow[] = [];
@@ -134,7 +135,7 @@ export function buildSidebarTaskSections(
 
   for (const task of tasks) {
     if (!task.owner) {
-      roots.push(task);
+      if (Boolean(task.archived_at) === archived) roots.push(task);
       continue;
     }
     let rootId = task.owner.task_id;
@@ -160,7 +161,7 @@ export function buildSidebarTaskSections(
       parseTimestampMs(task.updated_at),
       ...children.map((child) => parseTimestampMs(child.updated_at)),
     ];
-    const effectiveUpdatedMs = Math.max(0, ...timestamps);
+    const effectiveUpdatedMs = task.archived_at ? parseTimestampMs(task.archived_at) : Math.max(0, ...timestamps);
     const allStatuses: TaskStatus[] = [
       task.status,
       ...children.map((child) => child.status),
@@ -182,6 +183,14 @@ export function buildSidebarTaskSections(
   const filtered = normalizedQuery
     ? entries.filter((entry) => matchesQuery(entry, normalizedQuery))
     : entries;
+
+  if (archived) {
+    return {
+      recent: [], recentFocusBoundary: -1, projects: [],
+      all: filtered.sort(compareTimeDesc),
+      totalRootCount: entries.length, matchedRootCount: filtered.length,
+    };
+  }
 
   // 1. Recent: focus (running > failed > halted) first, then most recently updated.
   // Shows max(runningCount, 8) items without an expand button (all matches while searching).

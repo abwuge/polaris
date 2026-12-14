@@ -13,6 +13,8 @@ function makeTask(
   return {
     id,
     owner,
+    temporary: false,
+    archived_at: null,
     title,
     goal_text: title,
     status,

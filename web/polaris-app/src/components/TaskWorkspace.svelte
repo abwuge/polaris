@@ -1,6 +1,8 @@
 <script lang="ts">
   import {
     Square,
+    Archive,
+    Timer,
     Clock,
     Cpu,
     Footprints,
@@ -322,6 +324,15 @@
             data-status={session.status}
           ></span>
         {/if}
+        {#if session.selectedRoot?.archived_at}
+          <span class="lifetime-icon" role="img" aria-label={t("app.nav.archive")} title={t("app.archivedHint")}>
+            <Archive size={14} />
+          </span>
+        {:else if session.selectedRoot?.temporary}
+          <span class="lifetime-icon" role="img" aria-label={t("app.temporaryTask")} title={session.temporaryHint}>
+            <Timer size={14} />
+          </span>
+        {/if}
         {#if parentTask}
           <button type="button" class="sm ghost" title={parentTask.title || parentTask.goal_text}
             onclick={() => onOpen(parentTask.id)}>{t("ws.parentTask")}</button>
@@ -615,6 +626,8 @@
 </div>
 
 <style>
+  .lifetime-icon { display: inline-flex; color: var(--text-muted); flex: none; }
+
   .workspace {
     display: flex;
     flex-direction: column;

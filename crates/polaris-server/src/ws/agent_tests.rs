@@ -57,6 +57,7 @@ async fn submit(state: &AppState, dir: &Path, effort: &str) -> anyhow::Result<Ta
         "review sample".into(),
         dir.into(),
         false,
+        false,
         InitialImages::Pasted(&[]),
         Some(TaskReasoning {
             all_roles: None,

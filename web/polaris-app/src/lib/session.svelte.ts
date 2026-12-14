@@ -1,4 +1,5 @@
 import { SvelteMap } from "svelte/reactivity";
+import { formatDuration } from "./format";
 import { ClipboardImages } from "./clipboard-images.svelte";
 import type { ImageAttachment } from "./protocol/generated";
 import { restoreTransportPlugins } from "./protocol/wire";
@@ -52,7 +53,7 @@ function catalogKey(provider: ProviderListItem): string {
 }
 
 function newTaskDraft() {
-  return { goal: "", clipboard: new ClipboardImages(), useMemory: true, allRoles: false, busy: false };
+  return { goal: "", clipboard: new ClipboardImages(), useMemory: true, temporary: false, allRoles: false, busy: false };
 }
 
 export type View = "tasks" | "todos" | "memory" | "settings";
@@ -85,6 +86,7 @@ export class Session {
   #status = $state("");
   #ignored = new SvelteMap<string, string>();
   selected = $state<string | null>(null);
+  archiveOpen = $state(false);
   sourceMessage = $state<string | null>(null);
   updating = $state(false);
 
@@ -93,6 +95,26 @@ export class Session {
     this.#ignored.get(row.id) === row.status ? { ...row, status: "succeeded" } : row));
   status = $derived(this.selected && this.#ignored.get(this.selected) === this.#status
     ? "succeeded" : this.#status);
+
+  // A conversation has one place in the sidebar, including when a linked
+  // child is opened directly. Keep all tasks available to the workspace.
+  selectedRoot = $derived.by(() => {
+    let row = this.tasks.find((task) => task.id === this.selected);
+    const visited = new Set<string>();
+    while (row?.owner && !visited.has(row.id)) {
+      visited.add(row.id);
+      const parent: string = row.owner.task_id;
+      row = this.tasks.find((task) => task.id === parent);
+    }
+    return row;
+  });
+
+  get temporaryHint(): string {
+    const seconds = this.settings?.tuning.temporary_archive_secs;
+    if (!seconds) return t("app.temporaryTask");
+    const delay = seconds % 60 ? `${seconds}s` : formatDuration(seconds);
+    return t("app.temporaryHint", { delay });
+  }
 
   canIgnore(status: string): boolean {
     return status === "failed" || status === "halted";
@@ -272,7 +294,10 @@ export class Session {
     this.connection = "connecting";
     this.updating = false;
     this.connectionName = profile.label;
-    if (this.connectionProfileId !== profile.id) this.taskDraft = newTaskDraft();
+    if (this.connectionProfileId !== profile.id) {
+      this.taskDraft = newTaskDraft();
+      this.archiveOpen = false;
+    }
     this.connectionProfileId = profile.id;
     this.error = "";
     try {
@@ -489,6 +514,7 @@ export class Session {
     this.view = "settings";
   }
   newTask(): void {
+    this.archiveOpen = false;
     if (this.selected) {
       this.send({ type: "unsubscribe_task", task_id: this.selected });
     }
@@ -503,6 +529,7 @@ export class Session {
       this.send({ type: "unsubscribe_task", task_id: this.selected });
     this.clearTask();
     this.selected = id;
+    if (this.selectedRoot) this.archiveOpen = Boolean(this.selectedRoot.archived_at);
     this.#subscribeTask(id);
   }
   #subscribeTask(id: string): void {
@@ -619,14 +646,19 @@ export class Session {
       case "err":
         this.fail(event.message);
         break;
-      case "task_list":
+      case "task_list": {
+        // A deep link may subscribe before the first task list arrives.
+        // Later metadata changes must not switch views underneath the reader.
+        const linked = this.selected && !this.selectedRoot;
         this.#rows = event.tasks;
+        if (linked && this.selectedRoot?.archived_at) this.archiveOpen = true;
         this.#restoreIgnored(event.tasks);
         if (this.selected && !this.tasks.some((task) => task.id === this.selected)) {
           this.send({ type: "unsubscribe_task", task_id: this.selected });
           this.clearTask();
         }
         break;
+      }
       case "provider_list":
         this.providers = event.providers;
         const connected = event.providers.filter((provider) => provider.ready);
@@ -671,6 +703,7 @@ export class Session {
         this.#refreshCommand({ type: "list_tasks" });
         break;
       case "task_started":
+        this.archiveOpen = false;
         this.view = "tasks";
         this.openTask(event.task_id);
         this.#refreshCommand({ type: "list_tasks" });

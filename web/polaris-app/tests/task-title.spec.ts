@@ -12,7 +12,7 @@ test('task title replaces the fallback without changing the selected conversatio
       if (command.type === 'subscribe_task') subscription = socket;
       if (command.type === 'list_tasks') {
         return { type: 'task_list', tasks: [{
-          id: taskId, owner: null, goal_text: runningTask, title: savedTitle,
+          id: taskId, owner: null, temporary: false, archived_at: null, goal_text: runningTask, title: savedTitle,
           status: 'running', workspace: '/workspace/layout',
           updated_at: '2026-12-12T12:00:00Z',
         }] };
@@ -52,7 +52,7 @@ test('only overflowing task titles scroll on hover, without adding a status line
   await openFixtureApp(page, {
     command(command) {
       if (command.type === 'list_tasks') return { type: 'task_list', tasks: titles.map((title, i) => ({
-        id: `layout-task-${i}`, owner: null, title, goal_text: runningTask,
+        id: `layout-task-${i}`, owner: null, temporary: false, archived_at: null, title, goal_text: runningTask,
         status: 'running' as const, workspace: '/workspace/layout',
         updated_at: new Date(Date.UTC(2026, 11, 12, 12, 0 - i)).toISOString(),
       })) };

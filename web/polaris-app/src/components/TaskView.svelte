@@ -4,6 +4,7 @@
     ArrowUp,
     ArrowUpRight,
     Sparkles,
+    Timer,
     AlertTriangle,
     WifiOff,
     LoaderCircle,
@@ -19,6 +20,7 @@
 
   let { session, onOpen }: { session: Session; onOpen: (id: string) => void } = $props();
 
+  const temporaryHintId = $props.id();
   const draft = $derived(session.taskDraft);
   const clipboard = $derived(draft.clipboard);
   let changingModel = $state(false);
@@ -100,6 +102,7 @@
         goal: submitted.goal.trim(),
         workspace: resolvedWorkspace,
         use_memory: submitted.useMemory,
+        temporary: submitted.temporary,
         reasoning,
         ...(clipboard.images.length ? { images: [...clipboard.images] } : {}),
       }),
@@ -108,6 +111,7 @@
       submitted.goal = "";
       submitted.clipboard.clear();
       submitted.useMemory = true;
+      submitted.temporary = false;
       submitted.allRoles = false;
     }
     submitted.busy = false;
@@ -259,6 +263,20 @@
               <TaskMemoryToggle enabled={draft.useMemory} disabled={busy} tooltipAlign="start"
                 ontoggle={(enabled) => { draft.useMemory = enabled; }} />
             {/if}
+            <button
+              type="button"
+              class="temporary-toggle"
+              aria-pressed={draft.temporary}
+              aria-label={t("app.temporaryTask")}
+              aria-describedby={temporaryHintId}
+              title={session.temporaryHint}
+              disabled={busy}
+              onclick={() => { draft.temporary = !draft.temporary; }}
+            >
+              <Timer size={15} />
+              {#if draft.temporary}<span>{t("app.temporaryTask")}</span>{/if}
+            </button>
+            <span hidden id={temporaryHintId}>{session.temporaryHint}</span>
           </div>
 
           <div class="composer-submit">
@@ -427,6 +445,27 @@
     flex-wrap: wrap;
     gap: 10px;
     min-width: 0;
+  }
+
+  .temporary-toggle {
+    min-width: 30px;
+    height: 30px;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--text-muted);
+    padding: 0 7px;
+    font-size: 12px;
+  }
+
+  .temporary-toggle[aria-pressed="true"] {
+    color: var(--text-primary);
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
+  @media (max-width: 520px) {
+    .composer-footer { gap: 6px; padding-inline: 10px; }
+    .composer-meta { gap: 6px; }
   }
 
   .composer-submit {

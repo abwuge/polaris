@@ -52,6 +52,12 @@
     } else if (next === "workspace") {
       await clickWhenReady(".nav-tabs button", 0);
       await clickWhenReady(".task-item", 0);
+    } else if (next === "archive") {
+      await clickWhenReady(".sidebar:has(.task-item) .nav-tabs button", 2);
+      await clickWhenReady('[data-section="archive"] .task-item');
+      if (document.querySelector<HTMLElement>(".mobile-topbar")?.offsetHeight) {
+        await clickWhenReady(".mobile-topbar .icon-btn");
+      }
     } else if (next === "memory") {
       await clickWhenReady(".brand-memory-btn");
     } else if (next === "todos") {

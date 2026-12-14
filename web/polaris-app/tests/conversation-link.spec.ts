@@ -11,7 +11,7 @@ test('copies a conversation link and opens its task after browser reload', async
     command(command) {
       if (command.type === 'list_tasks') {
         return { type: 'task_list', tasks: [{
-          id, owner: null, title, goal_text: title, status: 'succeeded', workspace: '/workspace/layout',
+          id, owner: null, temporary: false, archived_at: null, title, goal_text: title, status: 'succeeded', workspace: '/workspace/layout',
           updated_at: '2026-12-12T12:00:00Z',
         }] };
       }

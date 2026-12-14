@@ -4,6 +4,9 @@
   import polarisIcon from "../../../assets/branding/polaris-icon.svg";
   import {
     MessageSquare,
+    Archive,
+    RotateCcw,
+    TimerOff,
     CheckSquare,
     BrainCircuit,
     Settings,
@@ -37,7 +40,7 @@
   let taskQuery = $state("");
   let mobileNavOpen = $state(false);
   let taskMenu = $state<{ task: TaskRow; x: number; y: number } | null>(null);
-  let menuAction = $state<HTMLButtonElement>();
+  let menuElement = $state<HTMLDivElement>();
   let menuAnchor: HTMLElement | undefined;
   let deleteDialog: HTMLDialogElement;
   let deleting = $state<TaskRow | null>(null);
@@ -55,13 +58,12 @@
     const bounds = menuAnchor.getBoundingClientRect();
     const x = event.type === "contextmenu" && event.clientX ? event.clientX : bounds.right;
     const y = event.type === "contextmenu" && event.clientY ? event.clientY : bounds.bottom;
-    taskMenu = {
-      task,
-      x: Math.max(8, Math.min(x, window.innerWidth - 184)),
-      y: Math.max(8, Math.min(y, window.innerHeight - (session.canIgnore(task.status) ? 132 : 92))),
-    };
+    taskMenu = { task, x, y };
     await tick();
-    menuAction?.focus();
+    if (!menuElement || !taskMenu) return;
+    taskMenu.x = Math.max(8, Math.min(x, window.innerWidth - menuElement.offsetWidth - 8));
+    taskMenu.y = Math.max(8, Math.min(y, window.innerHeight - menuElement.offsetHeight - 8));
+    menuElement.querySelector("button")?.focus();
   }
 
   function closeTaskMenu(restoreFocus = false): void {
@@ -77,6 +79,11 @@
       if (!url) throw new Error(t("app.error.copyLinkFailed"));
       await copyConversationUrl(url);
     }, t("app.notice.linkCopied"));
+  }
+
+  function setArchived(task: TaskRow, archived: boolean): void {
+    closeTaskMenu(true);
+    void session.perform(() => session.request({ type: "set_task_archived", task_id: task.id, archived }));
   }
 
   async function chooseTaskAction(task: TaskRow): Promise<void> {
@@ -146,18 +153,17 @@
     }
   });
 
-  const rootTasks = $derived(session.tasks.filter((task) => !task.owner));
-  const selectedRoot = $derived.by(() => {
-    let id = session.selected;
-    let current = session.tasks.find((task) => task.id === id);
-    const seen = new Set<string>();
-    while (current?.owner && !seen.has(current.id)) {
-      seen.add(current.id);
-      id = current.owner.task_id;
-      current = session.tasks.find((task) => task.id === id);
-    }
-    return id;
-  });
+  const archiveFocused = $derived(!todosFocused && session.archiveOpen);
+  const tasksFocused = $derived(!todosFocused && !session.archiveOpen);
+  const rootTasks = $derived(session.tasks.filter((task) => !task.owner && !task.archived_at));
+
+  function showConversations(archive: boolean): void {
+    const switching = archive !== session.archiveOpen;
+    session.view = "tasks";
+    session.archiveOpen = archive;
+    if (switching) taskQuery = "";
+    else mobileNavOpen = false;
+  }
 
   $effect(() => {
     const currentNotice = session.notice;
@@ -285,6 +291,7 @@
       window.history.pushState(null, "", window.location.pathname + window.location.search);
     }
     session.newTask();
+    taskQuery = "";
     mobileNavOpen = false;
   }
 
@@ -360,22 +367,19 @@
       <nav class="nav-tabs adaptive-nav" aria-label={t("app.navLabel")}>
         <button
           type="button"
-          class:active={session.view === "tasks"}
-          class:expanded={!todosFocused}
-          class:compact={todosFocused}
+          class:active={tasksFocused}
+          class:expanded={tasksFocused}
+          class:compact={!tasksFocused}
           aria-label={t("app.nav.tasks")}
           title={t("app.nav.tasks")}
-          onclick={() => {
-            session.view = "tasks";
-            mobileNavOpen = false;
-          }}
+          onclick={() => showConversations(false)}
         >
           <MessageSquare size={14} />
-          {#if !todosFocused}
+          {#if tasksFocused}
             <span class="nav-label">{t("app.nav.tasks")}</span>
           {/if}
           {#if runningCount > 0}
-            <span class={todosFocused ? "nav-corner-badge" : "nav-badge"}>
+            <span class={tasksFocused ? "nav-badge" : "nav-corner-badge"}>
               {runningCount > 99 ? "99+" : runningCount}
             </span>
           {/if}
@@ -405,16 +409,29 @@
             </span>
           {/if}
         </button>
+        <button
+          type="button"
+          class:active={archiveFocused}
+          class:expanded={archiveFocused}
+          class:compact={!archiveFocused}
+          aria-label={t("app.nav.archive")}
+          aria-pressed={archiveFocused}
+          title={t("app.nav.archive")}
+          onclick={() => showConversations(true)}
+        >
+          <Archive size={14} />
+          {#if archiveFocused}<span class="nav-label">{t("app.nav.archive")}</span>{/if}
+        </button>
       </nav>
     </div>
 
-    {#if rootTasks.length > 4}
+    {#if session.archiveOpen || rootTasks.length > 4 || taskQuery}
       <div class="sidebar-search">
         <div class="search-box">
           <span class="search-icon"><Search size={13} /></span>
           <input
             aria-label={t("app.filterTasks")}
-            placeholder={t("app.filterTasksPlaceholder")}
+            placeholder={t(session.archiveOpen ? "sidebar.archiveFilter" : "app.filterTasksPlaceholder")}
             bind:value={taskQuery}
           />
         </div>
@@ -423,9 +440,10 @@
 
     <SidebarTaskList
       tasks={session.tasks}
+      archived={session.archiveOpen}
       query={taskQuery}
       selectedTaskId={session.selected}
-      selectedRootId={selectedRoot}
+      selectedRootId={session.selectedRoot?.id}
       tasksViewActive={session.view === "tasks"}
       activeMenuTaskId={taskMenu?.task.id ?? null}
       onSelectTask={(id) => selectTask(id)}
@@ -542,9 +560,28 @@
 
 
 {#if taskMenu}
-  <div class="task-context-menu" role="menu" aria-label={t("app.taskActions")}
+  <div class="task-context-menu" role="menu" bind:this={menuElement} aria-label={t("app.taskActions")}
     style:left={`${taskMenu.x}px`} style:top={`${taskMenu.y}px`}>
-    <button type="button" class="danger" role="menuitem" bind:this={menuAction}
+    {#if !taskMenu.task.owner && !activeTask(taskMenu.task)}
+      {#if taskMenu.task.archived_at}
+        <button type="button" role="menuitem"
+          title={taskMenu.task.temporary ? t("app.keepHint") : undefined}
+          onclick={() => taskMenu && setArchived(taskMenu.task, false)}>
+          <RotateCcw size={14} /> {t("app.restoreConversation")}
+        </button>
+      {:else}
+        <button type="button" role="menuitem" onclick={() => taskMenu && setArchived(taskMenu.task, true)}>
+          <Archive size={14} /> {t("app.archiveConversation")}
+        </button>
+      {/if}
+    {/if}
+    {#if taskMenu.task.temporary && !taskMenu.task.archived_at}
+      <button type="button" role="menuitem" title={t("app.keepHint")}
+        onclick={() => taskMenu && setArchived(taskMenu.task, false)}>
+        <TimerOff size={14} /> {t("app.keepConversation")}
+      </button>
+    {/if}
+    <button type="button" class="danger" role="menuitem"
       onclick={() => taskMenu && chooseTaskAction(taskMenu.task)}>
       {#if activeTask(taskMenu.task)}
         <Square size={14} /> {t("app.stopTask")}
@@ -594,7 +631,11 @@
   .task-context-menu {
     position: fixed;
     z-index: 100;
-    width: 176px;
+    width: max-content;
+    min-width: 176px;
+    max-width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px);
+    overflow-y: auto;
     padding: 4px;
     border: 1px solid var(--border);
     border-radius: 8px;

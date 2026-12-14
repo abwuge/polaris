@@ -12,7 +12,7 @@ export function fixtureSettings() {
 
 export const runningTask = '检查前端布局 / Check frontend layout';
 const tasks: TaskRow[] = Array.from({ length: 5 }, (_, index) => ({
-  id: `layout-task-${index}`, owner: null, status: index ? 'succeeded' : 'running',
+  id: `layout-task-${index}`, owner: null, temporary: false, archived_at: null, status: index ? 'succeeded' : 'running',
   title: null,
   goal_text: index ? `Previous layout task ${index}` : runningTask,
   workspace: '/workspace/layout',

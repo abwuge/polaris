@@ -11,7 +11,7 @@
   let enteringPath = $state(false);
   let path = $state("");
   const name = $derived(current.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || current);
-  const recent = $derived([...new Set([current, session.settings?.default_workspace, ...session.tasks.filter((task) => !task.owner).map((task) => task.workspace)].filter((path): path is string => Boolean(path)))].slice(0, 6));
+  const recent = $derived([...new Set([current, session.settings?.default_workspace, ...session.tasks.filter((task) => !task.owner && !task.archived_at && !task.temporary).map((task) => task.workspace)].filter((path): path is string => Boolean(path)))].slice(0, 6));
 
   function choose(value: string): void {
     if (!value.trim()) return;

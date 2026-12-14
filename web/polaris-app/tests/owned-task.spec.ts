@@ -7,8 +7,8 @@ test('owned tasks appear under their creating role and not in recent tasks', asy
   const child = '550e8400-e29b-41d4-a716-446655440002';
   const root = '550e8400-e29b-41d4-a716-446655440003';
   const tasks: TaskRow[] = [
-    {id:parent,owner:null,title:'Parent task',goal_text:'Parent task',status:'running',workspace:'/workspace/layout',updated_at:'2026-12-12T12:00:00Z'},
-    {id:child,owner:{task_id:parent,agent_id:root},title:'Owned child',goal_text:'Owned child',status:'succeeded',workspace:'/workspace/layout',updated_at:'2026-12-12T11:59:00Z'},
+    {id:parent,owner:null,title:'Parent task',goal_text:'Parent task',status:'running',workspace:'/workspace/layout',temporary:false,archived_at:null,updated_at:'2026-12-12T12:00:00Z'},
+    {id:child,owner:{task_id:parent,agent_id:root},title:'Owned child',goal_text:'Owned child',status:'succeeded',workspace:'/workspace/layout',temporary:false,archived_at:null,updated_at:'2026-12-12T11:59:00Z'},
   ];
   const agent: AgentNode = {id:root,task_id:parent,parent_id:null,role:'assistant',model_binding:null,title:'Root role',instruction:'',verification:null,status:'waiting',result:''};
   const usage = {metered_events:1,input_tokens:10,output_tokens:5,cached_input_tokens:0,input_tokens_without_cache_breakdown:0};

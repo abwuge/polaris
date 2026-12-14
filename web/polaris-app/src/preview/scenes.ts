@@ -17,7 +17,7 @@ import type {
   TaskRow,
 } from "../lib/protocol/generated";
 
-export type PreviewSceneId = "launchpad" | "workspace" | "memory" | "todos" | "settings";
+export type PreviewSceneId = "launchpad" | "workspace" | "archive" | "memory" | "todos" | "settings";
 
 export interface PreviewSceneDescriptor {
   id: PreviewSceneId;
@@ -28,6 +28,7 @@ export interface PreviewSceneDescriptor {
 export const PREVIEW_SCENES: PreviewSceneDescriptor[] = [
   { id: "launchpad", label: "Launchpad", description: "New task composer and grouped sidebar" },
   { id: "workspace", label: "Workspace", description: "Chat stream, tool rail, attachments, and team inspector" },
+  { id: "archive", label: "Archive", description: "Retained conversations and restore actions" },
   { id: "memory", label: "Memory", description: "Memory records, relationship graph, and conflict states" },
   { id: "todos", label: "Todos", description: "Active and completed project follow-ups" },
   { id: "settings", label: "Settings", description: "Models, execution, memory, runtime, plugins, and theme" },
@@ -213,6 +214,8 @@ export function createMockState(previewPluginSource?: string): MockState {
     {
       id: "task-preview-main",
       owner: null,
+      temporary: false,
+      archived_at: null,
       title: "Artifact preview plugin & UI scaffold",
       goal_text: "Build sandboxed artifact preview plugin and interactive frontend preview workflow",
       status: "running",
@@ -222,6 +225,8 @@ export function createMockState(previewPluginSource?: string): MockState {
     {
       id: "task-settings-polish",
       owner: null,
+      temporary: true,
+      archived_at: null,
       title: "Settings layout refinement",
       goal_text: "Simplify settings views with inline units and InfoHint popovers",
       status: "succeeded",
@@ -231,6 +236,8 @@ export function createMockState(previewPluginSource?: string): MockState {
     {
       id: "task-blocked-check",
       owner: null,
+      temporary: false,
+      archived_at: null,
       title: "Cloudflare staging deploy check",
       goal_text: "Verify static bundle CSP headers on staging",
       status: "failed",
@@ -240,11 +247,24 @@ export function createMockState(previewPluginSource?: string): MockState {
     {
       id: "task-design-tokens",
       owner: null,
+      temporary: false,
+      archived_at: null,
       title: "Token contrast audit",
       goal_text: "Audit light and dark surface contrast ratios",
       status: "succeeded",
       workspace: WORKSPACE_SECONDARY,
       updated_at: iso(290),
+    },
+    {
+      id: "task-preview-archive",
+      owner: null,
+      temporary: false,
+      archived_at: iso(20),
+      title: "Workspace indexing check",
+      goal_text: "Check the temporary workspace after indexing",
+      status: "succeeded",
+      workspace: WORKSPACE_SECONDARY,
+      updated_at: iso(120),
     },
   ];
 
@@ -528,6 +548,14 @@ export function createMockResponder(state: MockState) {
         return { type: "hello_accepted", server_version: "preview", server_id: "polaris-preview" };
       case "list_tasks":
         return { type: "task_list", tasks: state.tasks };
+      case "set_task_archived": {
+        const task = state.tasks.find((t) => t.id === command.task_id);
+        if (task) {
+          task.archived_at = command.archived ? new Date().toISOString() : null;
+          if (!command.archived) task.temporary = false;
+        }
+        return { type: "ok", correlation: seq };
+      }
       case "get_settings":
         return { type: "settings", settings: state.settings };
       case "save_settings": {

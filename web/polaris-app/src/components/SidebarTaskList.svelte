@@ -6,6 +6,7 @@
     Ellipsis,
     Folder,
     GitFork,
+    Timer,
     Plus,
   } from "@lucide/svelte";
   import type { TaskRow } from "../lib/protocol/generated";
@@ -22,6 +23,7 @@
 
   let {
     tasks,
+    archived = false,
     query = "",
     selectedTaskId = null,
     selectedRootId = null,
@@ -32,6 +34,7 @@
     onNewTaskInWorkspace,
   }: {
     tasks: TaskRow[];
+    archived?: boolean;
     query?: string;
     selectedTaskId?: string | null;
     selectedRootId?: string | null;
@@ -55,7 +58,7 @@
   });
 
   const isSearching = $derived(query.trim().length > 0);
-  const sections = $derived(buildSidebarTaskSections(tasks, query));
+  const sections = $derived(buildSidebarTaskSections(tasks, query, archived));
 
   function toggleSection(key: string): void {
     collapsedSections = { ...collapsedSections, [key]: !collapsedSections[key] };
@@ -94,7 +97,7 @@
     !isExactSelected &&
     selectedRootId === task.id &&
     hasChildren}
-  {@const timeText = formatRelativeTime(task.updated_at, nowMs)}
+  {@const timeText = formatRelativeTime(task.archived_at ?? task.updated_at, nowMs)}
   {@const tooltip = `${title}\n${taskStatusLabel(task.status)} · ${workspaceShortName(task.workspace)}`}
 
   <div class="task-tree-entry" role="listitem">
@@ -114,12 +117,13 @@
       >
         <span
           class="status-dot"
-          class:running={task.status === "running" || task.status === "pending"}
-          class:succeeded={task.status === "succeeded"}
-          class:failed={task.status === "failed"}
-          class:halted={task.status === "halted"}
+          class:running={!archived && (task.status === "running" || task.status === "pending")}
+          class:succeeded={!archived && task.status === "succeeded"}
+          class:failed={!archived && task.status === "failed"}
+          class:halted={!archived && task.status === "halted"}
         ></span>
         <span class="task-item-title"><span>{title}</span></span>
+        {#if task.temporary && !archived}<Timer size={12} aria-label={t("app.temporaryTask")} />{/if}
       </button>
 
       <div class="task-row-trailing">
@@ -258,9 +262,15 @@
 
 <div class="sidebar-tasks" aria-label={t("sidebar.tasksLabel")}>
   {#if sections.matchedRootCount === 0}
-    {#if isSearching}
-      <div class="sidebar-empty">{t("sidebar.empty")}</div>
+    {#if isSearching || archived}
+      <div class="sidebar-empty">{t(isSearching ? "sidebar.empty" : "sidebar.archiveEmpty")}</div>
     {/if}
+  {:else if archived}
+    <div class="major-list" data-section="archive" role="list" aria-label={t("app.nav.archive")}>
+      {#each sections.all as entry (entry.task.id)}
+        {@render taskRow(entry, "archive")}
+      {/each}
+    </div>
   {:else}
     <!-- 1. Recent (focus pinned + recent, fixed max(running, 8) rows) -->
     {@const recentCollapsed = !isSearching && Boolean(collapsedSections["sec:recent"])}
