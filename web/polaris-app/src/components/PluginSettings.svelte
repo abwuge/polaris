@@ -10,13 +10,20 @@
   } from "../lib/i18n";
   import { checkPackage, readLocalInterface, uploadPackage } from "../lib/plugin-package";
   import { registerPreviewSource, unloadPreviewPlugin } from "../lib/preview-plugins.svelte";
-  import type { PluginInfo } from "../lib/protocol/generated";
+  import type { PluginInfo, PluginSetting } from "../lib/protocol/generated";
+  import { inRange } from "../lib/runtime-settings";
   import { installedTransports, installTransport, removeTransport } from "../lib/protocol/wire";
   import InfoHint from "./InfoHint.svelte";
 
   let { session }: { session: Session } = $props();
   let configs = $state<Record<string, Record<string, string>>>({});
   let expanded = $state<Record<string, boolean>>({});
+
+  function invalidValue({ range }: PluginSetting, value: string): boolean {
+    if (!range) return false;
+    const [min, max] = range;
+    return !/^\d+$/.test(value) || !inRange(Number(value), { min, max });
+  }
 
   function edit(id: string, field: string, value: string): void {
     configs[id] = { ...configs[id], [field]: value };
@@ -220,12 +227,13 @@
             {@const values = Object.fromEntries(fields.map((field) =>
               [field.id, configs[manifest.id]?.[field.id] ?? config[field.id] ?? field.default],
             ))}
+            {@const invalid = fields.some((field) => invalidValue(field, values[field.id]))}
             <details class="disclosure plugin-fields" {open}
               ontoggle={(event) => { expanded[manifest.id] = event.currentTarget.open; }}>
               <summary>
                 <span class="row-gap">
                   {t("plugins.fields")}
-                  {#if manifest.kind === "agent"}
+                  {#if manifest.kind === "agent" || manifest.kind === "account"}
                     <InfoHint text={t("plugins.hostTimeouts")} />
                   {/if}
                 </span>
@@ -234,6 +242,7 @@
               {#if open}
                 <form class="disclosure-body" onsubmit={(event) => {
                   event.preventDefault();
+                  if (invalid) return;
                   void apply(async () => {
                     await session.request({ type: "set_plugin_config", id: manifest.id, config: values });
                     delete configs[manifest.id];
@@ -246,7 +255,10 @@
                       {@const label = tDynamic(field.label)}
                       {@const value = values[field.id]}
                       {@const fallback = field.default || t("settings.emptyValue")}
-                      {@const hint = [tDynamic(field.placeholder), t("settings.defaultValue", { value: fallback })].filter(Boolean).join(" · ")}
+                      {@const range = field.range ? { min: field.range[0], max: field.range[1] } : undefined}
+                      {@const limits = range ? t("tuning.limits", { value: fallback, ...range }) : t("settings.defaultValue", { value: fallback })}
+                      {@const hint = [tDynamic(field.placeholder), limits].filter(Boolean).join(" · ")}
+                      {@const badInput = invalidValue(field, value)}
                       <div class="field" class:wide={fields.length === 1}>
                         <div class="field-label">
                           <label for={id}>{label}</label>
@@ -261,13 +273,18 @@
                           <InfoHint text={hint} label={t("common.helpFor", { label })} align="end" />
                         </div>
                         <input {id} {value} disabled={busy} placeholder={tDynamic(field.placeholder)}
-                          inputmode={/^\d+$/.test(field.default) ? "numeric" : "text"}
+                          type={range ? "number" : "text"} inputmode={range ? "numeric" : "text"}
+                          min={range?.min} max={range?.max} step={range ? 1 : undefined}
+                          required={!!range} aria-invalid={badInput}
                           oninput={(event) => edit(manifest.id, field.id, event.currentTarget.value)} />
+                        {#if badInput && range}
+                          <span class="field-hint plugin-error">{t("tuning.integer", range)}</span>
+                        {/if}
                       </div>
                     {/each}
                   </div>
                   <div>
-                    <button class="sm" disabled={busy || fields.every(({ id }) => values[id] === config[id])}>
+                    <button class="sm" disabled={busy || invalid || fields.every((field) => values[field.id] === (config[field.id] ?? field.default))}>
                       {t("plugins.saveSettings")}
                     </button>
                   </div>

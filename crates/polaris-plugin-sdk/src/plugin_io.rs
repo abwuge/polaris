@@ -67,8 +67,8 @@ impl PluginConfiguration {
             let raw = settings.get(id).with_context(|| format!("Missing plugin setting {id}"))?;
             anyhow::ensure!(raw.len() <= 4096, "Plugin setting {id} exceeds 4096 bytes");
             let value = if let Some([min, max]) = field.range {
-                let n = raw.trim().parse::<u32>().ok()
-                    .filter(|number| (min..=max).contains(number))
+                let n = raw.parse::<u32>().ok()
+                    .filter(|number| !raw.starts_with('+') && (min..=max).contains(number))
                     .with_context(|| format!("{id} must be an integer in {min}–{max}"))?;
                 Value::from(n)
             } else {
@@ -553,7 +553,7 @@ mod tests {
             settings.insert("threads".into(), n.into());
             assert!(PluginConfiguration::decode::<Value>(MANIFEST, &settings).is_ok());
         }
-        for n in ["", "-1", "1.5", "0", "9", "4294967296"] {
+        for n in ["", "-1", "+1", " 2", "2 ", "1.5", "1e0", "0", "9", "4294967296"] {
             settings.insert("threads".into(), n.into());
             assert!(PluginConfiguration::decode::<Value>(MANIFEST, &settings).is_err());
         }

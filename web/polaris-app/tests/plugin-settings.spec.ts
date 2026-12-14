@@ -30,7 +30,19 @@ test('editing one resource limit preserves the whole plugin configuration', asyn
   const save = page.getByRole('button', { name: 'Save Settings' });
   await expect(save).toBeDisabled();
   await expect(page.locator('.plugin-fields input')).toHaveCount(manifest.settings.length);
+  const [min, max] = manifest.settings.find(({ id }) => id === 'cpu-threads')!.range!;
+  await expect(cpu).toHaveAttribute('type', 'number');
+  await expect(cpu).toHaveAttribute('min', String(min));
+  await expect(cpu).toHaveAttribute('max', String(max));
+  await expect(page.locator('.plugin-fields input[type="text"]')).toHaveValue(original['model-dir']);
+  for (const invalid of ['', String(min - 1), '1.5', String(max + 1), '2e1']) {
+    await cpu.fill(invalid);
+    await expect(cpu).toHaveAttribute('aria-invalid', 'true');
+    await expect(page.getByText(`Enter a whole number from ${min} to ${max}.`)).toBeVisible();
+    await expect(save).toBeDisabled();
+  }
   await cpu.fill('5');
+  await expect(cpu).toHaveAttribute('aria-invalid', 'false');
   await toggle.click();
   await toggle.click();
   await expect(cpu).toHaveValue('5');
