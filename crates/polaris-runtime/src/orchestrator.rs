@@ -978,10 +978,10 @@ impl RunContext {
     fn process_chat(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let _guard = self.chat_lock.lock().await;
-            for node in self.runner.store.agents(self.task).await? {
+            for node in self.runner.store.pending_chat_agents(self.task, self.root).await? {
                 // A waiting controller services its own addressed messages with
                 // the full executor. Do not race that loop with a reply-only call.
-                if node.id == self.root || node.status == AgentStatus::Waiting
+                if node.status == AgentStatus::Waiting
                     || self.runner.active_roles.token(node.id).is_some()
                     || self.delegated_in_flight.lock().unwrap().contains(&node.id)
                 {

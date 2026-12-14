@@ -88,6 +88,11 @@ struct RecoveryShellAction {
     shell_exit_code: Option<i32>,
 }
 
+const CHAT_ROWS: &str = "SELECT m.seq, m.body,
+    (SELECT json_group_array(json_object('role', json(d.role), 'status', d.status, 'error', d.error))
+     FROM chat_deliveries d WHERE d.message_id=m.id) AS deliveries
+    FROM chat_messages m WHERE ";
+
 impl Store {
     pub(crate) async fn initialize_chat_schema(&self) -> Result<()> {
         for stmt in [
@@ -118,6 +123,8 @@ impl Store {
                 error TEXT,
                 PRIMARY KEY(message_id,role)
             )",
+            "CREATE INDEX IF NOT EXISTS chat_pending ON chat_deliveries(role,message_id)
+             WHERE status IN ('pending','processing')",
             "CREATE TABLE IF NOT EXISTS artifact_blobs (
                 sha256 TEXT PRIMARY KEY,
                 content BLOB NOT NULL
@@ -395,12 +402,7 @@ impl Store {
     ) -> Result<Vec<ChatMessage>> {
         // A delivery update can name a single old message in a long task. Drive
         // that lookup from the supplied IDs, keeping the sequence range indexed.
-        let mut query = sqlx::QueryBuilder::new(
-            "SELECT m.seq, m.body,
-                (SELECT json_group_array(json_object('role', json(d.role), 'status', d.status, 'error', d.error))
-                 FROM chat_deliveries d WHERE d.message_id=m.id) AS deliveries
-             FROM chat_messages m WHERE ",
-        );
+        let mut query = sqlx::QueryBuilder::new(CHAT_ROWS);
         let task = task.to_string();
         let after = after_seq.min(i64::MAX as u64) as i64;
         if pending.is_empty() {
@@ -412,6 +414,21 @@ impl Store {
                 .push(") p CROSS JOIN chat_messages c ON c.id=p.value WHERE c.task_id=")
                 .push_bind(task).push(")");
         }
+        self.read_chat(query).await
+    }
+
+    fn role_chat_query(task: TaskId, role: AgentId) -> sqlx::QueryBuilder<'static, sqlx::Sqlite> {
+        let mut query = sqlx::QueryBuilder::new(CHAT_ROWS);
+        query.push("m.task_id=").push_bind(task.to_string())
+            .push(" AND (m.sender_role=").push_bind(role.to_string())
+            .push(" OR EXISTS (SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=")
+            .push_bind(role.to_string()).push("))");
+        query
+    }
+
+    async fn read_chat(
+        &self, mut query: sqlx::QueryBuilder<'_, sqlx::Sqlite>,
+    ) -> Result<Vec<ChatMessage>> {
         let rows = query.push(" ORDER BY m.seq").build().fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|row| {
@@ -576,12 +593,7 @@ impl Store {
     }
 
     pub async fn role_chat(&self, task: TaskId, role: AgentId) -> Result<Vec<ChatMessage>> {
-        Ok(self
-            .chat_messages(task)
-            .await?
-            .into_iter()
-            .filter(|m| m.sender == ChatSender::Role(role) || m.recipients.contains(&role))
-            .collect())
+        self.read_chat(Self::role_chat_query(task, role)).await
     }
 
     pub(crate) async fn delivered_in_request(
@@ -618,6 +630,27 @@ impl Store {
 
     pub async fn pending_chat(&self, task: TaskId, role: AgentId) -> Result<Option<ChatMessage>> {
         self.pending_chat_after(task, role, 0).await
+    }
+
+    /// Idle members are only candidates for a reply if they have a delivery.
+    /// The root owns its inbox. Read the other recipients from the sparse
+    /// delivery queue instead of checking every member after every step.
+    pub(crate) async fn pending_chat_agents(
+        &self, task: TaskId, root: AgentId,
+    ) -> Result<Vec<AgentNode>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT a.body FROM agent_nodes a
+             WHERE a.task_id=?1 AND a.id<>?2 AND a.id IN (
+                 SELECT json_extract(d.role,'$') FROM chat_deliveries d
+                 CROSS JOIN chat_messages m ON m.id=d.message_id
+                 WHERE d.status IN ('pending','processing') AND m.task_id=?1
+             ) ORDER BY a.rowid",
+        )
+        .bind(task.to_string())
+        .bind(root.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(|body| Ok(serde_json::from_str(&body)?)).collect()
     }
 
     pub async fn tasks_with_pending_chat(&self) -> Result<Vec<TaskId>> {
@@ -725,7 +758,9 @@ impl Store {
         task: TaskId,
         role: AgentId,
     ) -> Result<(Vec<String>, Vec<String>)> {
-        let history = self.role_chat(task, role).await?;
+        let mut query = Self::role_chat_query(task, role);
+        query.push(" AND (m.sender_type='user' OR m.kind='delivery')");
+        let history = self.read_chat(query).await?;
         let (pending, previous): (Vec<_>, Vec<_>) = history.into_iter().partition(|message| {
             message.deliveries.iter().any(|delivery| {
                 delivery.role == role
@@ -921,14 +956,17 @@ impl Store {
     pub(crate) async fn review_guidance(
         &self, task: TaskId, role: AgentId, through: u64, after: u64,
     ) -> Result<Vec<serde_json::Value>> {
-        Ok(self.role_chat(task, role).await?.into_iter()
-            .filter(|m| (m.seq > after || m.deliveries.iter().any(|d| d.role == role
-                && matches!(d.status, DeliveryStatus::Pending | DeliveryStatus::Processing)))
-                && m.seq <= through && !m.private
-                && !m.deliveries.iter().any(|d| d.role==role && d.status==DeliveryStatus::Delivered)
-                && m.recipients.contains(&role)
-                && (matches!(m.sender, ChatSender::User | ChatSender::Conversation { .. })
-                    || (m.kind == ChatKind::Handoff && m.deliveries.iter().any(|d| d.role == role))))
+        let mut query = Self::role_chat_query(task, role);
+        query.push(" AND m.private=0 AND (m.sender_type IN ('user','conversation') OR m.kind='handoff')
+                     AND m.seq<=").push_bind(through.min(i64::MAX as u64) as i64);
+        Ok(self.read_chat(query).await?.into_iter()
+            .filter(|m| {
+                let delivery = m.deliveries.iter().find(|d| d.role == role).map(|d| d.status);
+                m.recipients.contains(&role)
+                    && (!matches!(m.sender, ChatSender::Role(_)) || delivery.is_some())
+                    && delivery != Some(DeliveryStatus::Delivered)
+                    && (m.seq > after || matches!(delivery, Some(DeliveryStatus::Pending | DeliveryStatus::Processing)))
+            })
             .map(|m| serde_json::json!({
                 "id":m.id, "seq":m.seq, "sender":m.sender,
                 "kind":m.kind, "content":m.content, "quote":m.quote, "images":m.images.len()
@@ -2051,6 +2089,52 @@ mod tests {
             let result = store.chat_since(task, cursor, &pending).await.unwrap();
             assert_eq!(result.iter().map(|m| m.id).collect::<Vec<_>>(), [ids[0], ids[3]]);
         }
+    }
+
+    #[tokio::test]
+    async fn role_queries_skip_irrelevant_receipts_and_keep_live_delivery_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("scope.sqlite")).await.unwrap();
+        let task = store.queue_task("scope".into(), "/work", false).await.unwrap();
+        let root = store.agents(task).await.unwrap().remove(0);
+        let worker = AgentId::new();
+        store.put_agent(&AgentNode {
+            id: worker, role: AgentRole::Executor, parent_id: Some(root.id), ..root.clone()
+        }).await.unwrap();
+        let request = |text: &str, private| UserMessage {
+            task, id: Uuid::new_v4(), content: text.into(), recipients: vec![worker],
+            broadcast: false, confirmation: None, private, quote: None, images: vec![],
+        };
+        let old = store.submit_user_message(request("unfinished", false)).await.unwrap();
+        store.mark_chat_processing(old.id, worker).await.unwrap();
+        store.submit_user_message(request("private", true)).await.unwrap();
+        let shared = store.send_user_message(task, Uuid::new_v4(), "shared".into(),
+            vec![], true, Some("YES")).await.unwrap();
+        store.finish_delivery(shared.id, worker, None).await.unwrap();
+        store.role_message(task, worker, vec![], ChatKind::Delivery, "accepted".into(), None).await.unwrap();
+        store.role_message(task, root.id, vec![worker], ChatKind::Handoff, "assignment".into(), None).await.unwrap();
+        let correction = store.action_handoff(task, root.id, vec![worker], "correction".into(), None).await;
+        let correction = store.append_chat(correction).await.unwrap();
+        let latest = store.submit_user_message(request("later", false)).await.unwrap();
+
+        // An undecodable worker tool row must not even be parsed by these queries.
+        let tool = store.role_message(task, worker, vec![], ChatKind::Tool, "large".into(), None).await.unwrap();
+        sqlx::query("UPDATE chat_messages SET body='{}' WHERE id=?")
+            .bind(tool.id.to_string()).execute(&store.pool).await.unwrap();
+        let visible = store.role_chat(task, root.id).await.unwrap();
+        assert_eq!(visible.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+            ["shared", "assignment", "correction"]);
+        let review = store.review_guidance(task, worker, correction.seq, old.seq).await.unwrap();
+        assert_eq!(review.iter().map(|m| m["content"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["unfinished", "correction"]);
+        let (requests, previous) = store.followup_context(task, worker).await.unwrap();
+        assert_eq!(requests, ["unfinished", "private", "later"]);
+        assert_eq!(previous, ["accepted"]);
+        let pending = store.pending_chat_agents(task, root.id).await.unwrap();
+        assert_eq!(pending.iter().map(|node| node.id).collect::<Vec<_>>(), [worker]);
+        store.complete_role_deliveries(task, worker, latest.seq).await.unwrap();
+        assert!(store.pending_chat_agents(task, root.id).await.unwrap().is_empty());
+        assert_eq!(store.pending_chat(task, root.id).await.unwrap().unwrap().id, shared.id);
     }
 
     #[tokio::test]
