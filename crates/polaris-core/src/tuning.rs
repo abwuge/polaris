@@ -149,6 +149,26 @@ runtime_tuning! {
         query_cache_entries: 128, 0..=4_096, "";
         embedding_timeout_secs: 30, 1..=600, "s";
     }
+    recall(lookup) {
+        recall_min_pct: 10, 1..=100, "%";
+        recall_semantic_pct: 30, 0..=100, "%";
+        recall_path_pct: 15, 0..=100, "%";
+        recall_path_match_pct: 20, 0..=100, "%";
+        recall_confidence_pct: 20, 0..=100, "%";
+        recall_link_min_pct: 20, 0..=100, "%";
+        recall_link_decay_pct: 50, 0..=100, "%";
+    }
+    calibration(lookup) {
+        recall_specificity_pct: 50, 0..=100, "%";
+        recall_coverage_pct: 50, 0..=100, "%";
+        recall_outlier_pct: 150, 0..=1_000, "%";
+    }
+    duplicates(lookup) {
+        recall_literal_chars: 16, 1..=4_096, "chars";
+        recall_duplicate_pct: 90, 1..=100, "%";
+        recall_shared_pct: 35, 1..=100, "%";
+        recall_similarity_pct: 97, 1..=100, "%";
+    }
     reflection(cycle) {
         reflection_preview_kib: 1, 1..=256, "KiB";
         reflection_diagnostic_kib: 4, 1..=256, "KiB";

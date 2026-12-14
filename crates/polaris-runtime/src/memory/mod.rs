@@ -45,7 +45,7 @@ struct RecallInput<'a> {
     projection: Option<RecallProjection>,
     room: Room,
     acquired: Option<&'a crate::acquisition::Acquired>,
-    settings: Option<&'a MemorySettings>,
+    settings: Option<&'a AppSettings>,
     task_enabled: Option<bool>,
     project: Option<&'a str>,
 }
@@ -476,10 +476,12 @@ impl MemoryService {
         let settings = match settings {
             Some(settings) => settings,
             None => {
-                owned_settings = self.store.load_app_settings().await?.memory;
+                owned_settings = self.store.load_app_settings().await?;
                 &owned_settings
             }
         };
+        let policy = retrieval::Policy::from(&settings.tuning);
+        let settings = &settings.memory;
         let project = match project {
             Some(project) => project.to_owned(),
             None => {
@@ -611,10 +613,10 @@ impl MemoryService {
         let (mut scores, tokens, complete, vectors) = if read_id.is_some() || records.is_empty() {
             (vec![], 0, true, HashMap::new())
         } else {
-            self.search_queries(&settings.embedding, &records, &searches, lookup.is_some()).await?
+            self.search_queries(&settings.embedding, &records, &searches, lookup.is_some(), &policy).await?
         };
         for (found, query) in scores.iter_mut().zip(&searches) {
-            retrieval::calibrate(found, query, lookup.is_some());
+            retrieval::calibrate(found, query, lookup.is_some(), &policy);
         }
         usage.embedding_tokens = usage.embedding_tokens.saturating_add(tokens);
 
@@ -641,7 +643,7 @@ impl MemoryService {
             if let Some(old) = previous_ranges.get(r.id.as_str()) {
                 if r.version == old.version {
                     let text = retrieval::passage(&r.content, old.start as usize, old.end as usize);
-                    if !retrieval::covered(&text, visible_context) {
+                    if !retrieval::covered(&text, visible_context, &policy) {
                         retained.insert(r.id.clone(), ContextItem {
                             memory_id: r.id.clone(), version: r.version, title: r.title.clone(), content: text,
                             content_start: old.start, content_total: r.content.chars().count() as u32,
@@ -671,26 +673,26 @@ impl MemoryService {
             decision_terms.insert(r.id.clone(), witnessed);
             let lex = best.lexical;
             let semantic = similarity;
-            let fixed = best.entrance * 0.15;
+            let fixed = best.entrance * policy.path;
             let reused = acquired.is_some_and(|a| a.memory_versions.get(&r.id) == Some(&r.version));
-            let score = (lex + semantic.max(0.0) * 0.3 + fixed)
-                * (0.8 + r.confidence * 0.2);
+            let score = (lex + semantic.max(0.0) * policy.semantic + fixed)
+                * (1.0 - policy.confidence + r.confidence * policy.confidence);
             let continuing = prior.is_some_and(|h| h.active.iter().any(|p| p.id == r.id)) &&
                 !r.title.trim().is_empty() && searches.iter().any(|q| q.text.to_lowercase().contains(&r.title.to_lowercase()));
             let score = if reused && !searches.is_empty() && score > 0.0 { score.max(1.0) }
-                else if continuing {score.max(0.1)} else {score};
+                else if continuing {score.max(policy.minimum)} else {score};
             let reason = format!("段落={lex:.2}（{source}）, 语义={semantic:.2}, 入口={fixed:.2}");
             let end = if reused && best.end == 0 { r.content.chars().count() } else { best.end };
             ranges.insert(r.id.clone(), (best.start, end));
             candidates.push((r, score, reason));
         }
         // Spread only through candidates eligible in this task and role.
-        let links = if matches!(lookup, Some(crate::executor::MemoryLookup::Search { .. })) {
-            associations(&candidates)
+        let links = if policy.link_decay > 0.0 && matches!(lookup, Some(crate::executor::MemoryLookup::Search { .. })) {
+            associations(&candidates, policy.link_minimum)
         } else { HashMap::new() };
         for (r, score, reason) in &mut candidates {
             if let Some(hops) = links.get(&r.id) {
-                *score += 0.5f32.powf(*hops as f32 + 1.);
+                *score += policy.link_decay.powf(*hops as f32 + 1.);
                 reason.push_str(if *hops == 1 {
                     ", 一跳关联"
                 } else if *hops == 2 {
@@ -711,7 +713,7 @@ impl MemoryService {
         // alone can also occur at an unrelated position in another search.
         let query_key = if searching {
             let texts: Vec<_> = searches.iter().map(|q| &q.text).collect();
-            hash(&serde_json::to_string(&(&project, role, &texts))?)[..16].to_owned()
+            hash(&serde_json::to_string(&(&project, role, &texts, &policy))?)[..16].to_owned()
         } else { String::new() };
         let encode_cursor = |id: &str| format!("{query_key}.{id}");
         let mut selection_room = room;
@@ -773,7 +775,7 @@ impl MemoryService {
             }
             let direct = lookup.and_then(|need| need.page(&r.id, r.version));
             if read_id.is_some() && direct.is_none() { continue; }
-            if direct.is_none() && *score < 0.1 {
+            if direct.is_none() && *score < policy.minimum {
                 *usage.excluded.entry("相关性不足".into()).or_default() += 1;
                 continue;
             }
@@ -787,13 +789,14 @@ impl MemoryService {
                 ranges[&r.id]
             };
             let projection = retrieval::passage(&r.content, start, end);
-            let already_visible = retrieval::covered(&projection, visible_context) || retrieval::covered(&projection, &added_text);
+            let already_visible = retrieval::covered(&projection, visible_context, &policy)
+                || retrieval::covered(&projection, &added_text, &policy);
             if direct.is_none() && (already_visible || (!projection.is_empty() && delivered.contains(projection.trim()))) {
                 *usage.excluded.entry("当前上下文已有相同内容".into()).or_default() += 1;
                 continue;
             }
             let incremental = &decision_terms[&r.id];
-            let repeated_claim = witnesses.iter().any(|other| retrieval::same_claim(other, r, &vectors));
+            let repeated_claim = witnesses.iter().any(|other| retrieval::same_claim(other, r, &vectors, &policy));
             // Another provenance ID for the same satisfied question is not a
             // new reason to interrupt the business task. Different kinds of
             // applicable evidence can still complement one another.
@@ -892,7 +895,7 @@ impl MemoryService {
         Ok((usage, validation, if complete { refresh_at } else { now }, room))
     }
 }
-fn associations(candidates: &[(MemoryRecord, f32, String)]) -> HashMap<String, usize> {
+fn associations(candidates: &[(MemoryRecord, f32, String)], minimum: f32) -> HashMap<String, usize> {
     let eligible: HashSet<_> = candidates.iter().map(|(r, _, _)| r.id.as_str()).collect();
     let mut neighbors: HashMap<&str, Vec<&str>> = HashMap::new();
     for (record, _, _) in candidates {
@@ -909,7 +912,7 @@ fn associations(candidates: &[(MemoryRecord, f32, String)]) -> HashMap<String, u
 
     let mut frontier: Vec<_> = candidates
         .iter()
-        .filter(|(_, score, _)| *score > 0.2)
+        .filter(|(_, score, _)| *score > minimum)
         .map(|(r, _, _)| r.id.as_str())
         .collect();
     let mut visited: HashSet<_> = frontier.iter().copied().collect();
@@ -1093,7 +1096,7 @@ impl MemoryEnricher {
     async fn recall_revision(
         &self,
         model: &str,
-        settings: &MemorySettings,
+        settings: &AppSettings,
         project: &str,
         room: Room,
         need: &str,
@@ -1104,8 +1107,9 @@ impl MemoryEnricher {
         .bind(project)
         .fetch_one(&self.service.store.pool)
         .await?;
-        let space = self.service.embeddings.key(&settings.embedding);
-        Ok(hash(&serde_json::to_string(&(model, project, self.role, space, revision, room, need))?))
+        let policy = retrieval::Policy::from(&settings.tuning);
+        let space = (policy.semantic > 0.0).then(|| self.service.embeddings.key(&settings.memory.embedding));
+        Ok(hash(&serde_json::to_string(&(model, project, self.role, space, revision, room, need, policy))?))
     }
 }
 
@@ -1386,7 +1390,7 @@ impl MemoryEnricher {
         let visible: Vec<_> = request.messages.iter().map(|m| m.content.as_str())
             .chain(request.context_items.iter().filter_map(|item| item["output"].as_str())).collect();
         let revision = if execution && enabled && room.ceiling() > 0 && lookup.is_none() && acquired.sources.is_empty() {
-            self.recall_revision(&request.model.id, &app.memory, &project, room, &need).await.ok()
+            self.recall_revision(&request.model.id, &app, &project, room, &need).await.ok()
         } else {
             None
         };
@@ -1405,7 +1409,7 @@ impl MemoryEnricher {
                 projection: Some(projection),
                 room,
                 acquired: Some(&acquired),
-                settings: Some(&app.memory),
+                settings: Some(&app),
                 task_enabled: Some(task_enabled),
                 project: Some(&project),
             };

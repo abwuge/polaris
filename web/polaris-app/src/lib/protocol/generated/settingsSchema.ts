@@ -102,6 +102,20 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "review_operation_bytes": 240,
     "query_cache_entries": 128,
     "embedding_timeout_secs": 30,
+    "recall_min_pct": 10,
+    "recall_semantic_pct": 30,
+    "recall_path_pct": 15,
+    "recall_path_match_pct": 20,
+    "recall_confidence_pct": 20,
+    "recall_link_min_pct": 20,
+    "recall_link_decay_pct": 50,
+    "recall_specificity_pct": 50,
+    "recall_coverage_pct": 50,
+    "recall_outlier_pct": 150,
+    "recall_literal_chars": 16,
+    "recall_duplicate_pct": 90,
+    "recall_shared_pct": 35,
+    "recall_similarity_pct": 97,
     "reflection_preview_kib": 1,
     "reflection_diagnostic_kib": 4,
     "reflection_retries": 2,
@@ -494,6 +508,108 @@ export const TUNING_GROUPS = [
         "min": 1,
         "max": 600,
         "unit": "s"
+      }
+    ]
+  },
+  {
+    "key": "recall",
+    "applies": "lookup",
+    "fields": [
+      {
+        "key": "recall_min_pct",
+        "min": 1,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "recall_semantic_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "recall_path_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "recall_path_match_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "recall_confidence_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "recall_link_min_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "recall_link_decay_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      }
+    ]
+  },
+  {
+    "key": "calibration",
+    "applies": "lookup",
+    "fields": [
+      {
+        "key": "recall_specificity_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "recall_coverage_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "recall_outlier_pct",
+        "min": 0,
+        "max": 1000,
+        "unit": "%"
+      }
+    ]
+  },
+  {
+    "key": "duplicates",
+    "applies": "lookup",
+    "fields": [
+      {
+        "key": "recall_literal_chars",
+        "min": 1,
+        "max": 4096,
+        "unit": "chars"
+      },
+      {
+        "key": "recall_duplicate_pct",
+        "min": 1,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "recall_shared_pct",
+        "min": 1,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "recall_similarity_pct",
+        "min": 1,
+        "max": 100,
+        "unit": "%"
       }
     ]
   },

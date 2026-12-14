@@ -90,14 +90,15 @@ async fn search_forks_by_current_need_and_revision_without_persisting_corpus_sco
     r.content = "amber".into();
     let old = service.store.memory_commit(r, 0, "user", "fixture").await.unwrap().after;
     let settings = EmbeddingSettings::default();
+    let policy = retrieval::Policy::from(&service.store.tuning());
     let queries = ["amber", "indigo"].map(|text| retrieval::Query::new("test", text.into()));
-    let (fork, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&old), &queries, false).await.unwrap();
+    let (fork, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&old), &queries, false, &policy).await.unwrap();
     assert_eq!(fork[0][0].lexical, 1.0);
     assert_eq!(fork[1][0].lexical, 0.0);
     let mut edit = old.clone();
     edit.content = "indigo".into();
     let revised = service.store.memory_commit(edit, old.version, "user", "revision").await.unwrap().after;
-    let (changed, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&revised), &queries[1..], false).await.unwrap();
+    let (changed, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&revised), &queries[1..], false, &policy).await.unwrap();
     assert_eq!(changed[0][0].lexical, 1.0);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM sqlite_schema WHERE name='memory_searches'")
         .fetch_one(&service.store.pool).await.unwrap(),0);
@@ -113,11 +114,12 @@ async fn recall_matches_overlapping_terms_without_counting_embedded_ascii() {
     other.id = "second".into();
     other.content = "Rust Rust Rust".into();
     let records = [r, other];
+    let policy = retrieval::Policy::from(&service.store.tuning());
     let queries = [retrieval::Query::new("test", "rust 检索设置".into())];
     for slice in [&records[..1], &records[..]] {
         for explicit in [false, true] {
             let (found, _, _, _) = service
-                .search_queries(&EmbeddingSettings::default(), slice, &queries, explicit)
+                .search_queries(&EmbeddingSettings::default(), slice, &queries, explicit, &policy)
                 .await
                 .unwrap();
             let best = &found[0][0];
@@ -930,13 +932,53 @@ async fn exact_reads_only_open_relevant_rows_and_still_check_supersession() {
 }
 
 #[tokio::test]
+async fn ranking_limits_apply_to_the_next_query_without_changing_memory() {
+    let (workspace, service, task) = setup().await;
+    let source = service.store.memory_evidence(task, "user_statement", "fixture").await.unwrap();
+    let mut r = record(workspace.path().to_str().unwrap(), source.id);
+    r.confidence = 0.5;
+    r.paths.clear();
+    service.store.memory_commit(r, 0, "user", "fixture").await.unwrap();
+    let recall = || service.compose(task, AgentRole::Assistant, "rust memory recall");
+    assert_eq!(recall().await.unwrap().packet.items.len(), 1);
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.tuning.recall_min_pct = 100;
+    service.store.save_app_settings(&settings).await.unwrap();
+    assert!(recall().await.unwrap().packet.items.is_empty());
+    settings.tuning.recall_confidence_pct = 0;
+    service.store.save_app_settings(&settings).await.unwrap();
+    assert_eq!(recall().await.unwrap().packet.items.len(), 1);
+}
+
+#[test]
+fn duplicate_policy_cannot_suppress_distinct_numeric_conditions() {
+    let mut a = record("fixture", "source".into());
+    let mut b = record("fixture", "source".into());
+    a.content = "sensor must stay dry".into();
+    b.content = "sensor must stay dry indoors".into();
+    let mut t = RuntimeTuning::default();
+    let same = |t: &RuntimeTuning| retrieval::same_claim(&a, &b, &HashMap::new(), &retrieval::Policy::from(t));
+    assert!(!same(&t));
+    t.recall_duplicate_pct = 80;
+    assert!(same(&t));
+    t.recall_duplicate_pct = 1;
+    b.content.push_str(" below 20 degrees");
+    assert!(!retrieval::same_claim(&a, &b, &HashMap::new(), &retrieval::Policy::from(&t)));
+}
+
+#[tokio::test]
 async fn recall_revision_tracks_changes_to_global_and_project_evidence() {
     let (workspace, service, task) = setup().await;
     let project = scope(workspace.path().to_str().unwrap());
     let enricher = MemoryEnricher::new(service.clone(), task, AgentRole::Executor, AgentId::new());
-    let settings = service.store.load_app_settings().await.unwrap().memory;
+    let settings = service.store.load_app_settings().await.unwrap();
     let stamp = || enricher.recall_revision("model", &settings, &project, Room::default(), "need");
     let initial = stamp().await.unwrap();
+    let mut changed = settings.clone();
+    changed.tuning.client_write_secs += 1;
+    assert_eq!(initial, enricher.recall_revision("model", &changed, &project, Room::default(), "need").await.unwrap());
+    changed.tuning.recall_min_pct += 1;
+    assert_ne!(initial, enricher.recall_revision("model", &changed, &project, Room::default(), "need").await.unwrap());
     let source = service.store.memory_evidence(task, "user_statement", "fixture").await.unwrap();
     let stored = service.store.memory_commit(record("global", source.id), 0, "user", "fixture").await.unwrap().after;
     let created = stamp().await.unwrap();

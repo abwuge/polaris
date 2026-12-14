@@ -5,6 +5,48 @@ use crate::store::Result;
 use polaris_core::{EmbeddingSettings, MemoryPurpose, MemoryRecord};
 use std::collections::{BTreeSet, HashMap};
 
+// Include only ranking and duplicate policy in recall stamps and search
+// cursors. Network timeouts and unrelated settings must leave them intact.
+#[derive(serde::Serialize)]
+pub(super) struct Policy {
+    pub minimum: f32,
+    pub semantic: f32,
+    pub path: f32,
+    path_match: f32,
+    pub confidence: f32,
+    pub link_minimum: f32,
+    pub link_decay: f32,
+    literal_chars: usize,
+    duplicate: f32,
+    shared: f32,
+    similarity: f32,
+    specificity: f32,
+    coverage: f32,
+    outlier: f32,
+}
+
+impl From<&polaris_core::RuntimeTuning> for Policy {
+    fn from(t: &polaris_core::RuntimeTuning) -> Self {
+        let pct = |n: u32| n as f32 / 100.0;
+        Self {
+            minimum: pct(t.recall_min_pct),
+            semantic: pct(t.recall_semantic_pct),
+            path: pct(t.recall_path_pct),
+            path_match: pct(t.recall_path_match_pct),
+            confidence: pct(t.recall_confidence_pct),
+            link_minimum: pct(t.recall_link_min_pct),
+            link_decay: pct(t.recall_link_decay_pct),
+            literal_chars: t.recall_literal_chars as usize,
+            duplicate: pct(t.recall_duplicate_pct),
+            shared: pct(t.recall_shared_pct),
+            similarity: pct(t.recall_similarity_pct),
+            specificity: pct(t.recall_specificity_pct),
+            coverage: pct(t.recall_coverage_pct),
+            outlier: pct(t.recall_outlier_pct),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Match {
     pub lexical: f32,
@@ -113,14 +155,15 @@ impl<'a> Matcher<'a> {
         &self.hits
     }
 
-    fn search(&mut self, record: &MemoryRecord) -> Match {
+    fn search(&mut self, record: &MemoryRecord, policy: &Policy) -> Match {
         let total = self.words.len().max(1) as f32;
         let title_terms = self.matches(&record.title).to_vec();
         let entrance = record
             .paths
             .iter()
             .filter(|p| {
-                !p.disclosure.is_empty() && self.matches(&p.disclosure).len() as f32 / total > 0.2
+                policy.path > 0.0 && !p.disclosure.is_empty()
+                    && self.matches(&p.disclosure).len() as f32 / total > policy.path_match
             })
             .map(|p| p.priority.clamp(0, 100) as f32 / 100.0)
             .fold(0.0, f32::max);
@@ -199,13 +242,14 @@ impl MemoryService {
     /// Score eligible source records for unmet needs. Vector reads are keyed to
     /// this candidate set; a failed plugin yields lexical discovery immediately.
     pub(super) async fn search_queries(
-        &self, settings: &EmbeddingSettings, records: &[MemoryRecord], queries: &[Query<'_>], explicit: bool,
+        &self, settings: &EmbeddingSettings, records: &[MemoryRecord], queries: &[Query<'_>],
+        explicit: bool, policy: &Policy,
     ) -> Result<(Vec<Scores>, u32, bool, Vectors)> {
         let mut docs = Vectors::new();
         let mut billed = 0;
         let mut encoded = Vec::new();
         let mut complete = true;
-        if !queries.is_empty() && !records.is_empty() && self.embeddings.available(settings) {
+        if policy.semantic > 0.0 && !queries.is_empty() && !records.is_empty() && self.embeddings.available(settings) {
             let space = self.embeddings.key(settings);
             let ids = serde_json::to_string(&records.iter().map(|r| &r.id).collect::<Vec<_>>())?;
             let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
@@ -235,7 +279,7 @@ impl MemoryService {
             let mut matcher = Matcher::new(&query.words, explicit, records.len());
             let mut found = Vec::with_capacity(records.len());
             for r in records {
-                let mut m = matcher.search(r);
+                let mut m = matcher.search(r, policy);
                 if let Some(value) = encoded.get(i).zip(docs.get(&r.id)).and_then(|(q,v)| super::cosine(q,v)) {
                     m.semantic = value;
                     m.indexed = true;
@@ -265,7 +309,7 @@ pub(super) fn covered_source(record: &MemoryRecord, files: &BTreeSet<String>, so
 
 /// Semantic duplicate suppression requires shared provenance and purpose. A
 /// different number/condition or a different cause in one source is retained.
-pub(super) fn same_claim(a: &MemoryRecord, b: &MemoryRecord, vectors: &Vectors) -> bool {
+pub(super) fn same_claim(a: &MemoryRecord, b: &MemoryRecord, vectors: &Vectors, policy: &Policy) -> bool {
     if a.purpose != b.purpose || a.status != b.status || a.valid_from != b.valid_from ||
         a.valid_until != b.valid_until || !a.source_ids.iter().any(|s| b.source_ids.contains(s)) { return false; }
     // query_words already sorts and deduplicates. Only inspect qualifiers
@@ -275,7 +319,7 @@ pub(super) fn same_claim(a: &MemoryRecord, b: &MemoryRecord, vectors: &Vectors) 
     if aw.is_empty() || bw.is_empty() { return false; }
     let common = aw.iter().filter(|w| bw.binary_search(w).is_ok()).count();
     let overlap = common as f32 / (aw.len() + bw.len() - common) as f32;
-    if overlap < 0.35 { return false; }
+    if overlap < policy.shared.min(policy.duplicate) { return false; }
     let qualifiers = |s: &str| -> Vec<String> {
         let text=s.to_lowercase();
         let mut keys:Vec<_> = text.split(|c:char| !c.is_alphanumeric()).filter(|w| w.chars().any(char::is_numeric))
@@ -286,9 +330,9 @@ pub(super) fn same_claim(a: &MemoryRecord, b: &MemoryRecord, vectors: &Vectors) 
         keys.sort(); keys.dedup(); keys
     };
     if qualifiers(&a.content) != qualifiers(&b.content) {return false;}
-    overlap >= 0.9 || vectors.get(&a.id).zip(vectors.get(&b.id))
+    overlap >= policy.duplicate || vectors.get(&a.id).zip(vectors.get(&b.id))
         .and_then(|(x, y)| super::cosine(x, y))
-        .is_some_and(|v| v >= 0.97)
+        .is_some_and(|v| v >= policy.similarity)
 }
 
 /// Stop a preview at a lexical boundary. Exact reads may address any Unicode
@@ -309,10 +353,10 @@ pub(super) fn passage(text: &str, start: usize, end: usize) -> String {
 
 /// Suppress literal material already in the business request or another selected
 /// projection. A design rationale absent from the source still gets through.
-pub(super) fn covered(text: &str, context: &[&str]) -> bool {
+pub(super) fn covered(text: &str, context: &[&str], policy: &Policy) -> bool {
     let text = text.trim();
     // A bare identifier may be the query itself, without conveying the fact.
-    text.chars().count() >= 16 && context.iter().any(|part| part.contains(text))
+    text.chars().nth(policy.literal_chars - 1).is_some() && context.iter().any(|part| part.contains(text))
 }
 
 /// Calibrate against this role's eligible corpus. Raw cosine from different
@@ -324,6 +368,7 @@ pub(super) fn calibrate(
     scores: &mut [Match],
     query: &Query<'_>,
     explicit: bool,
+    policy: &Policy,
 ) {
     let words = &query.words;
     if words.is_empty() || scores.is_empty() {
@@ -362,7 +407,7 @@ pub(super) fn calibrate(
         let topic_anchor = found.title_terms.iter().any(|&i| {
             let word = &words[i];
             let identifiable = if word.is_ascii() { word.len() >= 4 } else { word.chars().count() >= 3 };
-            identifiable && weights[i] > information * 0.5
+            identifiable && weights[i] > information * policy.specificity
         });
         let full_match = count == words.len();
         let salient_short_query = count * 3 >= words.len()
@@ -373,7 +418,7 @@ pub(super) fn calibrate(
         // A lone incidental word in a long request is common. A complete
         // short query or several terms identifying a small part of this corpus
         // can justify unsolicited memory. Explicit search can be broader.
-        let unusual = found.semantic > q3 + 1.5 * (q3 - q1) && cosines.len() >= 4;
+        let unusual = found.semantic > q3 + policy.outlier * (q3 - q1) && cosines.len() >= 4;
         // Across workspaces require evidence of the decision's topic. Sparse
         // coincidence in a long body cannot establish that its conditions apply.
         let shared_topic = found.title_terms.iter().filter(|&&i| {
@@ -387,9 +432,9 @@ pub(super) fn calibrate(
         let grounded = relevant && count > 0
             && (named || full_match
                 || salient_short_query
-                || (count >= 2 && mass >= information * 0.5
-                    && (explicit || topic_anchor || mass >= attainable * 0.5))
-                || (explicit && mass >= information * 0.5));
+                || (count >= 2 && mass >= information * policy.specificity
+                    && (explicit || topic_anchor || mass >= attainable * policy.coverage))
+                || (explicit && mass >= information * policy.specificity));
         found.lexical = if grounded {
             let specificity = mass / (mass + information);
             specificity.max(if full_match { 1.0 } else { 0.0 })
