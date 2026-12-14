@@ -5,6 +5,7 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use polaris_core::{AppSettings, Decision, Event, ProviderProfile, TaskId, TaskStatus};
+pub use polaris_core::PluginSetting;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
@@ -272,15 +273,6 @@ pub struct PreviewPluginMeta {
 pub struct LocalePluginMeta {
     pub locale: String,
     pub native_name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub struct PluginSetting {
-    pub id: String,
-    pub label: String,
-    pub placeholder: String,
-    pub default: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

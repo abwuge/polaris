@@ -493,8 +493,7 @@ fn default_config(manifest: &PluginManifest) -> BTreeMap<String, String> {
 }
 
 fn validate_config(manifest: &PluginManifest, config: &BTreeMap<String, String>) -> Result<()> {
-    anyhow::ensure!(config.len() == manifest.settings.len() && manifest.settings.iter().all(|field| config.get(&field.id).is_some_and(|value| value.len() <= 4096)), "插件设置与清单不匹配");
-    Ok(())
+    PluginConfiguration::validated_values(&manifest.settings, config).map(drop)
 }
 
 fn unpack_package(file: fs::File, path: &Path) -> Result<(PluginManifest, Option<String>)> {
@@ -602,7 +601,7 @@ fn read_manifest(path: &Path) -> Result<PluginManifest> {
         );
     }
     anyhow::ensure!(manifest.kind != PluginKind::Embedding || manifest.id != polaris_runtime::memory::embedding::REMOTE_PROVIDER, "插件 ID 与内置 Provider 冲突");
-    anyhow::ensure!(manifest.settings.len() <= 32 && manifest.settings.iter().all(|field| valid_id(&field.id) && field.default.len() <= 4096), "插件设置定义无效");
+    anyhow::ensure!(manifest.settings.len() <= 32 && manifest.settings.iter().all(|field| valid_id(&field.id)), "插件设置定义无效");
     let defaults = default_config(&manifest);
     validate_config(&manifest, &defaults)?;
     if let Some(space) = &manifest.embedding_space {
@@ -675,7 +674,7 @@ mod tests {
             "kind":"embedding", "embedding_space":"fixed-model", "browser_extension":false,
             "settings":[
                 {"id":"model-dir","label":"","placeholder":"","default":""},
-                {"id":"cpu-threads","label":"","placeholder":"","default":"2"},
+                {"id":"cpu-threads","label":"","placeholder":"","default":"2","range":[1,8]},
                 {"id":"format","label":"","placeholder":"","default":"standard"}
             ]
         });
@@ -686,7 +685,13 @@ mod tests {
         let all = read(&metadata).unwrap();
         let original = default_config(&all);
         let mut edited = original.clone();
+        edited.insert("cpu-threads".into(), "9".into());
+        assert!(validate_config(&all, &edited).is_err());
         edited.insert("cpu-threads".into(), "4".into());
+        validate_config(&all, &edited).unwrap();
+        metadata["settings"][1]["range"] = json!([3, 8]);
+        assert!(read(&metadata).is_err());
+        metadata["settings"][1]["range"] = json!([1, 8]);
         assert_ne!(embedding_space(&all, &original), embedding_space(&all, &edited));
 
         metadata["space_settings"] = json!([]);

@@ -15,6 +15,19 @@ where
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSetting {
+    pub id: String,
+    pub label: String,
+    pub placeholder: String,
+    pub default: String,
+    /// An inclusive integer range. Omit for a text setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub range: Option<[u32; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ProviderAccount {
     pub email: String,
     pub client_id: String,

@@ -1,6 +1,6 @@
 //! JSON-lines transport shared by the host and native plugins.
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
     path::Path,
     process::Stdio,
@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use polaris_core::RuntimeTuning;
+use polaris_core::{PluginSetting, RuntimeTuning};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
@@ -35,8 +35,49 @@ pub struct TransportHost {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginConfiguration {
-    pub settings: std::collections::BTreeMap<String, String>,
+    pub settings: BTreeMap<String, String>,
     pub transport: Option<TransportHost>,
+}
+
+impl PluginConfiguration {
+    fn fields(manifest: &str) -> Result<Vec<PluginSetting>> {
+        #[derive(Deserialize)]
+        struct Manifest {
+            settings: Vec<PluginSetting>,
+        }
+        Ok(serde_json::from_str::<Manifest>(manifest)?.settings)
+    }
+
+    pub fn defaults(manifest: &str) -> Result<BTreeMap<String, String>> {
+        Ok(Self::fields(manifest)?.into_iter().map(|field| (field.id, field.default)).collect())
+    }
+
+    /// The transport stores strings. Numeric fields become integers only after
+    /// checking the same range the host and editor read from the manifest.
+    pub fn decode<T: DeserializeOwned>(manifest: &str, settings: &BTreeMap<String, String>) -> Result<T> {
+        let fields = Self::fields(manifest)?;
+        Ok(serde_json::from_value(Self::validated_values(&fields, settings)?)?)
+    }
+
+    pub fn validated_values(fields: &[PluginSetting], settings: &BTreeMap<String, String>) -> Result<Value> {
+        anyhow::ensure!(fields.len() == settings.len(), "Plugin settings do not match manifest");
+        let mut values = serde_json::Map::new();
+        for field in fields {
+            let id = &field.id;
+            let raw = settings.get(id).with_context(|| format!("Missing plugin setting {id}"))?;
+            anyhow::ensure!(raw.len() <= 4096, "Plugin setting {id} exceeds 4096 bytes");
+            let value = if let Some([min, max]) = field.range {
+                let n = raw.trim().parse::<u32>().ok()
+                    .filter(|number| (min..=max).contains(number))
+                    .with_context(|| format!("{id} must be an integer in {min}–{max}"))?;
+                Value::from(n)
+            } else {
+                Value::String(raw.clone())
+            };
+            anyhow::ensure!(values.insert(id.clone(), value).is_none(), "Duplicate plugin setting {id}");
+        }
+        Ok(Value::Object(values))
+    }
 }
 
 const DEAD: &str = "插件进程已退出";
@@ -497,6 +538,30 @@ mod tests {
 
     async fn write_line(writer: &mut (impl AsyncWrite + Unpin), value: &impl Serialize) -> Result<()> {
         write_frame(writer, value, WorkerPolicy::default().frame_write).await
+    }
+
+    #[test]
+    fn settings_decode_checks_numeric_ranges_without_coercing_text() {
+        const MANIFEST: &str = r#"{"settings":[
+            {"id":"threads","label":"Threads","placeholder":"","default":"2","range":[1,8]},
+            {"id":"path","label":"Path","placeholder":"","default":"007"}
+        ]}"#;
+        let mut settings = PluginConfiguration::defaults(MANIFEST).unwrap();
+        let values: Value = PluginConfiguration::decode(MANIFEST, &settings).unwrap();
+        assert_eq!(values, serde_json::json!({"threads":2,"path":"007"}));
+        for n in ["1", "8"] {
+            settings.insert("threads".into(), n.into());
+            assert!(PluginConfiguration::decode::<Value>(MANIFEST, &settings).is_ok());
+        }
+        for n in ["", "-1", "1.5", "0", "9", "4294967296"] {
+            settings.insert("threads".into(), n.into());
+            assert!(PluginConfiguration::decode::<Value>(MANIFEST, &settings).is_err());
+        }
+        settings.remove("threads");
+        assert!(PluginConfiguration::decode::<Value>(MANIFEST, &settings).is_err());
+        settings.insert("threads".into(), "2".into());
+        settings.insert("undeclared".into(), "secret".into());
+        assert!(PluginConfiguration::decode::<Value>(MANIFEST, &settings).is_err());
     }
 
     #[tokio::test]
