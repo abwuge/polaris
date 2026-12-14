@@ -279,6 +279,8 @@ async fn agent_continues_after_each_check_and_opens_each_original_once() {
         open("after-check", &[&original_id, &check_id]),
         Text(r#"{"run_check":{"command":"second","intent":"verify second"}}"#.into()),
         finish(),
+        Text("I will check the earlier evidence again.".into()),
+        open("repeat", &[&original_id, &check_id]),
         Text(r#"{"passed":true,"reason":"Verified both results"}"#.into()),
         finish(),
     ]]);
@@ -326,7 +328,19 @@ async fn agent_continues_after_each_check_and_opens_each_original_once() {
     }
     assert_eq!(client.assignments.lock().unwrap().len(), 1);
     let replies = client.replies.lock().unwrap();
-    assert_eq!(replies.len(), 4);
+    assert_eq!(replies.len(), 5);
+    let AgentInput::ToolResult {
+        call_id,
+        content,
+        is_error: true,
+    } = &replies[4] else {
+        panic!("expected a recoverable duplicate receipt");
+    };
+    assert_eq!(call_id, "repeat");
+    let repeated: Value = serde_json::from_str(content).unwrap();
+    assert_eq!(repeated["already_opened"], serde_json::json!([original_id, check_id]));
+    assert!(repeated.get("opened_evidence").is_none());
+    assert!(!content.contains("Original") && !content.contains(&checks[0].stdout));
     let AgentInput::ToolResult { content, .. } = &replies[2] else {
         panic!("expected check result");
     };
@@ -429,7 +443,8 @@ async fn unfinished_ambiguous_or_unauthorized_review_never_passes() {
             arguments: "{}".into(),
             call_id: "x".into(),
         })],
-        vec![open("first", &["id"]), open("repeat", &["id"])],
+        vec![open("first", &["id"]), open("first", &["id"])],
+        vec![open("first", &["id"]), open("new", &["id", "unknown"])],
     ];
     let count = scripts.len();
     let client = Script::new(scripts);
@@ -453,5 +468,5 @@ async fn unfinished_ambiguous_or_unauthorized_review_never_passes() {
         .await;
         assert!(result.is_err());
     }
-    assert_eq!(client.replies.lock().unwrap().len(), 1);
+    assert_eq!(client.replies.lock().unwrap().len(), 2);
 }

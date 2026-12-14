@@ -97,21 +97,29 @@ impl Session {
                             .ok_or_else(|| LlmError::Provider("代理请求了未授权的工具".into()))?;
                         let Open { mut ids } = serde_json::from_str(&call.arguments)
                             .map_err(|e| LlmError::Parse(e.to_string()))?;
-                        // Two identical observations can share a content ID.
-                        // Send each requested original once, in the requested order.
-                        ids.retain(|id| self.opened.insert(id.clone()));
                         if call.call_id.trim().is_empty()
                             || !self.calls.insert(call.call_id.clone())
                             || ids.is_empty()
                         {
-                            return Err(LlmError::Provider("证据请求为空或重复".into()));
+                            return Err(LlmError::Provider("证据请求为空或调用编号重复".into()));
                         }
-                        let originals = scope.open(&ids).await?;
+                        // A fresh call can refer to earlier receipts in the same review.
+                        // Reply to it without reopening originals or ending the session.
+                        let repeated = ids.iter().all(|id| self.opened.contains(id));
+                        let content = if repeated {
+                            json!({
+                                "already_opened": ids,
+                                "message": "Use the originals already returned in this session."
+                            })
+                        } else {
+                            ids.retain(|id| self.opened.insert(id.clone()));
+                            json!({"opened_evidence": scope.open(&ids).await?})
+                        };
                         self.inner
                             .input(AgentInput::ToolResult {
                                 call_id: call.call_id,
-                                content: json!({"opened_evidence": originals}).to_string(),
-                                is_error: false,
+                                content: content.to_string(),
+                                is_error: repeated,
                             })
                             .await
                             .map_err(provider)?;
