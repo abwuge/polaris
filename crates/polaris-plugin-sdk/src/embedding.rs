@@ -18,7 +18,7 @@ pub fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use crate::plugin_io::Worker;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -64,10 +64,10 @@ impl EmbeddingProvider for WorkerEmbedding {
         self.worker.call("guarantees_zero_tokens", ()).await.unwrap_or(false)
     }
     async fn prepare(&self, retry: bool) -> Result<String, String> {
-        self.worker.call_with_timeout("prepare", retry, Duration::from_secs(2)).await.map_err(|e| e.to_string())
+        self.worker.call_with_timeout("prepare", retry, self.worker.policy().embedding).await.map_err(|e| e.to_string())
     }
     async fn deactivate(&self) {
-        let _ = self.worker.call_with_timeout::<()>("deactivate", (), Duration::from_secs(2)).await;
+        let _ = self.worker.call_with_timeout::<()>("deactivate", (), self.worker.policy().embedding).await;
     }
     async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingBatch, String> {
         self.worker.call("embed", request).await.map_err(|e| e.to_string())

@@ -10,7 +10,6 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -383,7 +382,7 @@ impl Plugins {
             .and_then(|entry| entry.worker.clone())
             .context("此连接未启用代理插件")?;
         let groups: Vec<AgentUsageGroup> = worker
-            .call_with_timeout("agent_usage", &profile.id, Duration::from_secs(30)).await?;
+            .call_with_timeout("agent_usage", &profile.id, worker.policy().agent_usage).await?;
         anyhow::ensure!(
             groups.iter().flat_map(|group| &group.buckets)
                 .filter_map(|bucket| bucket.remaining_fraction)
@@ -408,7 +407,7 @@ impl Plugins {
         for worker in workers {
             for key in keys {
                 if let Err(error) = worker
-                    .call_with_timeout::<()>("agent_forget", key, Duration::from_secs(10))
+                    .call_with_timeout::<()>("agent_forget", key, worker.policy().agent_close)
                     .await
                 {
                     tracing::warn!(%error, session_key = %key, "agent session cleanup failed");
@@ -420,8 +419,13 @@ impl Plugins {
     async fn start(
         &self, path: &Path, manifest: &PluginManifest, config: &BTreeMap<String, String>,
     ) -> Result<Arc<Worker>> {
-        let worker = Worker::start(&path.join(worker_name()), &self.data_path(&manifest.id), &self.home.join("credentials"))?;
-        let (version, id): (u32, String) = worker.call_with_timeout("describe", (), Duration::from_secs(5)).await.context("插件握手失败")?;
+        let worker = Worker::start(
+            &path.join(worker_name()),
+            &self.data_path(&manifest.id),
+            &self.home.join("credentials"),
+            self.models.tuning().into(),
+        )?;
+        let (version, id): (u32, String) = worker.call_with_timeout("describe", (), worker.policy().setup).await.context("插件握手失败")?;
         anyhow::ensure!(version == VERSION && id == manifest.id, "插件程序与清单不匹配");
         if manifest.browser_extension || !manifest.settings.is_empty() {
             self.configure(&worker, manifest, config).await?;
@@ -440,7 +444,7 @@ impl Plugins {
         let transport = (manifest.kind == PluginKind::Transport).then(|| TransportHost {
             host: format!("ws://{}/ws", self.endpoint), token: self.token.clone(),
         });
-        worker.call_with_timeout::<()>("configure", PluginConfiguration { settings: config.clone(), transport }, Duration::from_secs(5)).await.context("插件配置失败")
+        worker.call_with_timeout::<()>("configure", PluginConfiguration { settings: config.clone(), transport }, worker.policy().setup).await.context("插件配置失败")
     }
 
     fn publish(&self, entries: &BTreeMap<String, Entry>) {
@@ -636,6 +640,7 @@ fn write_settings(path: &Path, settings: &Settings) -> Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use polaris_core::{EmbeddingSettings, ProviderProfile};
     use polaris_plugin_sdk::llm::{LlmRequest, ModelId};
     use serde_json::json;

@@ -49,6 +49,10 @@ impl Models {
         Self { providers: RwLock::new(providers), store, inventory: Mutex::default() }
     }
 
+    pub fn tuning(&self) -> polaris_core::RuntimeTuning {
+        self.store.tuning()
+    }
+
     pub fn set_providers(&self, providers: Vec<Arc<dyn ModelProvider>>) {
         *self.providers.write().unwrap() = providers;
         self.invalidate_inventory();

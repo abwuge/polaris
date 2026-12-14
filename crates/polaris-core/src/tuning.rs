@@ -89,6 +89,21 @@ runtime_tuning! {
         catalog_ttl_secs: 30, 0..=86_400, "s";
         external_catalog_ttl_secs: 300, 0..=86_400, "s";
     }
+    transport(client) {
+        model_connect_secs: 15, 1..=3_600, "s";
+        model_idle_secs: 300, 1..=86_400, "s";
+    }
+    plugins(worker) {
+        plugin_in_flight: 64, 1..=1_024, "";
+        plugin_frame_secs: 30, 1..=3_600, "s";
+        plugin_request_secs: 360, 1..=86_400, "s";
+        plugin_setup_secs: 5, 1..=3_600, "s";
+        plugin_embedding_secs: 2, 1..=3_600, "s";
+        plugin_session_close_secs: 5, 1..=3_600, "s";
+        plugin_agent_usage_secs: 30, 1..=86_400, "s";
+        plugin_agent_poll_secs: 45, 1..=86_400, "s";
+        plugin_agent_close_secs: 10, 1..=3_600, "s";
+    }
     context(request) {
         compact_at_pct: 90, 1..=100, "%";
         tool_result_kib: 0, 0..=65_536, "KiB";

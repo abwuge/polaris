@@ -20,7 +20,7 @@ async fn main() -> anyhow::Result<()> {
     let store = Arc::new(Store::open(&db).await?);
     let memory = MemoryService::new(store.clone(), home.clone());
     let executable = PathBuf::from(std::env::var("POLARIS_MEMORY_PLUGIN")?);
-    let plugin = polaris_plugin_sdk::plugin_io::Worker::start(&executable, &home, &home.join("credentials"))?;
+    let plugin = polaris_plugin_sdk::plugin_io::Worker::start(&executable, &home, &home.join("credentials"), store.tuning().into())?;
     let space = std::env::var("POLARIS_MEMORY_SPACE")?;
     let config: std::collections::BTreeMap<String, String> = serde_json::from_str(&std::env::var("POLARIS_MEMORY_PLUGIN_CONFIG")?)?;
     plugin.call::<()>("configure", polaris_plugin_sdk::plugin_io::PluginConfiguration { settings: config, transport: None }).await?;

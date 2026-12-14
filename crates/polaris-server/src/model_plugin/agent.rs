@@ -4,7 +4,6 @@ use super::*;
 use polaris_plugin_sdk::agent::{
     AgentAssignment, AgentClient, AgentEvent, AgentInput, AgentSession,
 };
-use std::time::Duration;
 
 mod privacy;
 pub use privacy::Privacy;
@@ -49,7 +48,7 @@ impl AgentClient for Binding {
 
     async fn forget(&self, session_key: &str) -> Result<()> {
         self.worker
-            .call_with_timeout::<()>("agent_forget", session_key, Duration::from_secs(10))
+            .call_with_timeout::<()>("agent_forget", session_key, self.worker.policy().agent_close)
             .await
     }
 }
@@ -73,7 +72,7 @@ impl AgentSession for Session {
 
     async fn poll(&self) -> Result<Vec<AgentEvent>> {
         self.worker
-            .call_with_timeout("agent_poll", self.id, Duration::from_secs(45))
+            .call_with_timeout("agent_poll", self.id, self.worker.policy().agent_poll)
             .await
     }
 }
@@ -85,7 +84,7 @@ impl Drop for Session {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 if let Err(error) = worker
-                    .call_with_timeout::<()>("agent_close", id, Duration::from_secs(10))
+                    .call_with_timeout::<()>("agent_close", id, worker.policy().agent_close)
                     .await
                 {
                     tracing::warn!(%error, "agent shutdown unavailable");

@@ -97,7 +97,7 @@ impl Drop for Client {
             let worker = self.worker.clone();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move {
-                    let _ = worker.call_with_timeout::<()>("close_session", id, std::time::Duration::from_secs(5)).await;
+                    let _ = worker.call_with_timeout::<()>("close_session", id, worker.policy().session_close).await;
                 });
             }
         }

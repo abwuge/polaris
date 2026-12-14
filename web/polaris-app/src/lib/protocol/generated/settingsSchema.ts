@@ -63,6 +63,17 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "discovery_timeout_secs": 5,
     "catalog_ttl_secs": 30,
     "external_catalog_ttl_secs": 300,
+    "model_connect_secs": 15,
+    "model_idle_secs": 300,
+    "plugin_in_flight": 64,
+    "plugin_frame_secs": 30,
+    "plugin_request_secs": 360,
+    "plugin_setup_secs": 5,
+    "plugin_embedding_secs": 2,
+    "plugin_session_close_secs": 5,
+    "plugin_agent_usage_secs": 30,
+    "plugin_agent_poll_secs": 45,
+    "plugin_agent_close_secs": 10,
     "compact_at_pct": 90,
     "tool_result_kib": 0,
     "conversation_page_kib": 16,
@@ -177,6 +188,84 @@ export const TUNING_GROUPS = [
         "key": "external_catalog_ttl_secs",
         "min": 0,
         "max": 86400,
+        "unit": "s"
+      }
+    ]
+  },
+  {
+    "key": "transport",
+    "applies": "client",
+    "fields": [
+      {
+        "key": "model_connect_secs",
+        "min": 1,
+        "max": 3600,
+        "unit": "s"
+      },
+      {
+        "key": "model_idle_secs",
+        "min": 1,
+        "max": 86400,
+        "unit": "s"
+      }
+    ]
+  },
+  {
+    "key": "plugins",
+    "applies": "worker",
+    "fields": [
+      {
+        "key": "plugin_in_flight",
+        "min": 1,
+        "max": 1024,
+        "unit": ""
+      },
+      {
+        "key": "plugin_frame_secs",
+        "min": 1,
+        "max": 3600,
+        "unit": "s"
+      },
+      {
+        "key": "plugin_request_secs",
+        "min": 1,
+        "max": 86400,
+        "unit": "s"
+      },
+      {
+        "key": "plugin_setup_secs",
+        "min": 1,
+        "max": 3600,
+        "unit": "s"
+      },
+      {
+        "key": "plugin_embedding_secs",
+        "min": 1,
+        "max": 3600,
+        "unit": "s"
+      },
+      {
+        "key": "plugin_session_close_secs",
+        "min": 1,
+        "max": 3600,
+        "unit": "s"
+      },
+      {
+        "key": "plugin_agent_usage_secs",
+        "min": 1,
+        "max": 86400,
+        "unit": "s"
+      },
+      {
+        "key": "plugin_agent_poll_secs",
+        "min": 1,
+        "max": 86400,
+        "unit": "s"
+      },
+      {
+        "key": "plugin_agent_close_secs",
+        "min": 1,
+        "max": 3600,
         "unit": "s"
       }
     ]

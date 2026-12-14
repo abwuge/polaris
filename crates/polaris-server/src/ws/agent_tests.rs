@@ -16,7 +16,7 @@ async fn setup(dir: &Path) -> AppState {
     .unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
     let plugin = Arc::new(AccountPlugin {
-        worker: Worker::start(&worker, dir, dir).unwrap(),
+        worker: Worker::start(&worker, dir, dir, Default::default()).unwrap(),
         agent: Some(crate::model_plugin::AgentPrivacy::new(
             dir,
             "device-sentinel",

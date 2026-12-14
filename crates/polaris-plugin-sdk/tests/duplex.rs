@@ -1,9 +1,36 @@
 #![cfg(unix)]
 use polaris_plugin_sdk::{
     llm::{StreamEvent, HTTP_FALLBACK, SINGLE_ACCOUNTED_SEND, STREAM_SINK},
-    plugin_io::Worker,
+    plugin_io::{Worker, WorkerPolicy},
 };
 use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+
+#[tokio::test]
+async fn worker_arguments_and_transport_policy_are_scoped_to_the_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let executable = tmp.path().join("worker");
+    std::fs::write(&executable, r#"#!/usr/bin/env python3
+import json,os,sys
+assert sys.argv[1:] == ["--encoder"]
+policy = json.loads(os.environ["POLARIS_PLUGIN_POLICY"])
+req = json.loads(sys.stdin.readline())["Request"]
+print(json.dumps({"id":req["id"],"result":{"Ok":policy}}),flush=True)
+"#).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let parent = WorkerPolicy::from_host().unwrap();
+    let policy: WorkerPolicy = polaris_core::RuntimeTuning {
+        plugin_in_flight: 3, plugin_frame_secs: 7, model_idle_secs: 42,
+        ..Default::default()
+    }.into();
+    let worker = Worker::start_with_args(&executable, &["--encoder"], tmp.path(), tmp.path(), policy).unwrap();
+    let echoed: WorkerPolicy = worker.call("probe", ()).await.unwrap();
+    assert_eq!(echoed, policy);
+    assert_eq!(echoed.max_in_flight, 3);
+    assert_eq!(echoed.frame_write, Duration::from_secs(7));
+    assert_eq!(echoed.model_idle, Duration::from_secs(42));
+    assert_eq!(WorkerPolicy::from_host().unwrap(), parent);
+    worker.stop();
+}
 
 #[tokio::test]
 async fn interleaved_completions_route_to_their_own_task_and_cancel_independently() {
@@ -34,7 +61,7 @@ send(probe, result={"Ok": "ready"})
     )
     .unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let worker = Worker::start(&executable, tmp.path(), tmp.path()).unwrap();
+    let worker = Worker::start(&executable, tmp.path(), tmp.path(), Default::default()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         let (first, mut first_events) = tokio::sync::mpsc::unbounded_channel();
         let (second, mut second_events) = tokio::sync::mpsc::unbounded_channel();
@@ -78,7 +105,7 @@ sys.stdout.write(json.dumps({"id":second["id"],"result":{"Ok":"ok"}})+"\n")
 sys.stdout.flush()
 "#).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let worker = Worker::start(&executable, tmp.path(), tmp.path()).unwrap();
+    let worker = Worker::start(&executable, tmp.path(), tmp.path(), Default::default()).unwrap();
     // Interpreter/process startup is not part of the transport deadline.
     // Wait for readiness before exercising the bounded concurrent exchange.
     tokio::time::timeout(Duration::from_secs(20), async {

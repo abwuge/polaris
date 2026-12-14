@@ -4,6 +4,7 @@ use std::{
     future::Future,
     path::Path,
     process::Stdio,
+    time::Duration,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -11,6 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use polaris_core::RuntimeTuning;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
@@ -38,9 +40,61 @@ pub struct PluginConfiguration {
 }
 
 const DEAD: &str = "插件进程已退出";
-const FRAME_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(360);
-const MAX_IN_FLIGHT: usize = 64;
+const POLICY: &str = "POLARIS_PLUGIN_POLICY";
+
+/// A worker and its descendants share one transport policy for their lifetime.
+/// Only transport limits cross the process boundary, never application settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerPolicy {
+    pub max_in_flight: u32,
+    pub frame_write: Duration,
+    pub request: Duration,
+    pub setup: Duration,
+    pub embedding: Duration,
+    pub session_close: Duration,
+    pub agent_usage: Duration,
+    pub agent_poll: Duration,
+    pub agent_close: Duration,
+    pub model_connect: Duration,
+    pub model_idle: Duration,
+}
+
+impl From<RuntimeTuning> for WorkerPolicy {
+    fn from(tuning: RuntimeTuning) -> Self {
+        let secs = |value: u32| Duration::from_secs(value.into());
+        Self {
+            max_in_flight: tuning.plugin_in_flight,
+            frame_write: secs(tuning.plugin_frame_secs),
+            request: secs(tuning.plugin_request_secs),
+            setup: secs(tuning.plugin_setup_secs),
+            embedding: secs(tuning.plugin_embedding_secs),
+            session_close: secs(tuning.plugin_session_close_secs),
+            agent_usage: secs(tuning.plugin_agent_usage_secs),
+            agent_poll: secs(tuning.plugin_agent_poll_secs),
+            agent_close: secs(tuning.plugin_agent_close_secs),
+            model_connect: secs(tuning.model_connect_secs),
+            model_idle: secs(tuning.model_idle_secs),
+        }
+    }
+}
+
+impl Default for WorkerPolicy {
+    fn default() -> Self {
+        RuntimeTuning::default().into()
+    }
+}
+
+impl WorkerPolicy {
+    /// Standalone processes use the same defaults as a fresh installation.
+    pub fn from_host() -> Result<Self> {
+        match std::env::var(POLICY) {
+            Ok(value) => serde_json::from_str(&value).context("invalid plugin transport policy"),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 struct ModelContext {
@@ -110,6 +164,7 @@ enum Job {
 }
 
 pub struct Worker {
+    policy: WorkerPolicy,
     jobs: mpsc::UnboundedSender<Job>,
     next: AtomicU64,
     task: tokio::task::AbortHandle,
@@ -132,9 +187,22 @@ impl Drop for Cancel<'_> {
 }
 
 impl Worker {
-    pub fn start(executable: &Path, data_dir: &Path, credentials: &Path) -> Result<Arc<Self>> {
+    pub fn start(executable: &Path, data_dir: &Path, credentials: &Path, policy: WorkerPolicy) -> Result<Arc<Self>> {
+        Self::start_with_args(executable, &[], data_dir, credentials, policy)
+    }
+
+    pub fn start_with_args(
+        executable: &Path,
+        args: &[&str],
+        data_dir: &Path,
+        credentials: &Path,
+        policy: WorkerPolicy,
+    ) -> Result<Arc<Self>> {
+        anyhow::ensure!(policy.max_in_flight > 0, "worker concurrency must be positive");
         std::fs::create_dir_all(data_dir)?;
         let mut child = Command::new(executable)
+            .args(args)
+            .env(POLICY, serde_json::to_string(&policy)?)
             .env_remove("POLARIS_HOME")
             .env("POLARIS_PLUGIN_DATA", data_dir)
             .env("POLARIS_CREDENTIALS_DIR", credentials)
@@ -157,7 +225,7 @@ impl Worker {
             let (outgoing, mut frames) = mpsc::unbounded_channel();
             let writer = async {
                 while let Some(message) = frames.recv().await {
-                    if write_line(&mut input, &message).await.is_err() {
+                    if write_frame(&mut input, &message, policy.frame_write).await.is_err() {
                         break;
                     }
                 }
@@ -211,10 +279,15 @@ impl Worker {
             jobs,
             next: AtomicU64::new(1),
             task: task.abort_handle(),
-            capacity: Semaphore::new(MAX_IN_FLIGHT),
+            capacity: Semaphore::new(policy.max_in_flight as usize),
+            policy,
             alive,
             closed,
         }))
+    }
+
+    pub fn policy(&self) -> &WorkerPolicy {
+        &self.policy
     }
 
     pub fn closed(&self) -> watch::Receiver<bool> {
@@ -232,7 +305,7 @@ impl Worker {
     }
 
     pub async fn call<T: DeserializeOwned>(&self, method: &str, data: impl Serialize) -> Result<T> {
-        self.call_with_timeout(method, data, REQUEST_TIMEOUT).await
+        self.call_with_timeout(method, data, self.policy.request).await
     }
 
     /// Provider transports enforce stream idle limits. A progressing completion
@@ -241,7 +314,7 @@ impl Worker {
         self.request(
             "complete",
             data,
-            REQUEST_TIMEOUT,
+            self.policy.request,
             Some(ModelContext::capture()),
         )
         .await
@@ -251,7 +324,7 @@ impl Worker {
         &self,
         method: &str,
         data: impl Serialize,
-        deadline: std::time::Duration,
+        deadline: Duration,
     ) -> Result<T> {
         self.request(method, data, deadline, None).await
     }
@@ -260,7 +333,7 @@ impl Worker {
         &self,
         method: &str,
         data: impl Serialize,
-        deadline: std::time::Duration,
+        deadline: Duration,
         model: Option<ModelContext>,
     ) -> Result<T> {
         anyhow::ensure!(self.is_alive(), DEAD);
@@ -334,6 +407,7 @@ where
     Fut: Future<Output = Result<Value>> + Send + 'static,
 {
     use futures_util::FutureExt;
+    let frame_write = WorkerPolicy::from_host()?.frame_write;
     let mut lines = BufReader::new(input).lines();
     let (completed, mut responses) = mpsc::unbounded_channel::<Response>();
     let (outgoing, mut frames) = mpsc::unbounded_channel::<Response>();
@@ -341,7 +415,7 @@ where
 
     let writer = async {
         while let Some(response) = frames.recv().await {
-            write_line(&mut stdout, &response).await?;
+            write_frame(&mut stdout, &response, frame_write).await?;
         }
         Ok(())
     };
@@ -401,12 +475,16 @@ where
     result
 }
 
-async fn write_line(writer: &mut (impl AsyncWrite + Unpin), value: &impl Serialize) -> Result<()> {
+async fn write_frame(
+    writer: &mut (impl AsyncWrite + Unpin),
+    value: &impl Serialize,
+    timeout: Duration,
+) -> Result<()> {
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
     // A non-reading worker must not remain "alive" with a permanently
     // blocked pipe. A partial frame is fatal, so close the whole connection.
-    tokio::time::timeout(FRAME_WRITE_TIMEOUT, async {
+    tokio::time::timeout(timeout, async {
         writer.write_all(&line).await?;
         writer.flush().await
     }).await.context("插件通信写入超时")??;
@@ -416,6 +494,11 @@ async fn write_line(writer: &mut (impl AsyncWrite + Unpin), value: &impl Seriali
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn write_line(writer: &mut (impl AsyncWrite + Unpin), value: &impl Serialize) -> Result<()> {
+        write_frame(writer, value, WorkerPolicy::default().frame_write).await
+    }
+
     #[tokio::test]
     async fn model_scopes_end_on_cancellation_and_do_not_reach_ordinary_requests() {
         let (mut input, plugin_input) = tokio::io::duplex(4096);
