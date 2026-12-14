@@ -305,6 +305,14 @@ impl ScopedSession {
         let mut cursors = state.cursors.clone();
         state.guide(&mut request, &mut cursors, None).await?;
         if !request.messages.is_empty() {
+            if let Some(memory) = &state.memory {
+                let key = request.prompt_cache_key.as_deref().context(AGENT_CURSORS_MISSING)?;
+                let cursor = cursors.get(&format!("memory:{key}")).context(AGENT_CURSORS_MISSING)?;
+                if !memory.authorized_cursor(cursor).await? {
+                    state.clear_persisted_session().await;
+                    return Err(LlmError::Provider(AGENT_CONTEXT_REVOKED.into()).into());
+                }
+            }
             let (text, images) = join(request.messages);
             self.session
                 .input(AgentInput::Message { text, images })

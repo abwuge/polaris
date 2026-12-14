@@ -199,6 +199,37 @@ impl polaris_plugin_sdk::agent::AgentSession for Waiting {
 }
 
 #[tokio::test]
+async fn steering_a_live_session_rechecks_revoked_memory_before_sending() {
+    let (dir, service, prior) = setup().await;
+    let store = &service.store;
+    let workspace = dir.path().to_str().unwrap();
+    let task = store.queue_task("test".into(), workspace, true).await.unwrap();
+    let root = store.agents(task).await.unwrap().remove(0);
+    let source = store.memory_evidence(prior, "user_statement", "fixture").await.unwrap();
+    let mut rule = record(workspace, source.id);
+    rule.paths.clear();
+    rule.content = "previously authorized evidence".into();
+    let saved = store.memory_commit(rule, 0, "user", "fixture").await.unwrap().after;
+    let waiting = Arc::new(Waiting::default());
+    let client = crate::llm::pipeline::TurnPipeline::role(
+        waiting.clone(), store.clone(), task, root.role, root.id, Some(service.clone()), None, None,
+    );
+    let lookup = MemoryLookup::Read { memory_id: saved.id, version: saved.version, offset: 0 };
+    let start = AgentAssignment { session_key: Some(Uuid::new_v4().to_string()), ..assignment() };
+    let session = REQUESTED_MEMORY.scope(Some(lookup), client.agent().unwrap().start(start)).await.unwrap();
+    assert!(waiting.received.lock().unwrap()[0].contains("previously authorized evidence"));
+    store.set_memory_task_enabled(task, false).await.unwrap();
+    store.send_user_message(task, Uuid::new_v4(), "do not forward".into(), vec![root.id], false, None)
+        .await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(3), REQUESTED_MEMORY.scope(None, session.poll()))
+        .await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("权限已变更"));
+    assert_eq!(waiting.received.lock().unwrap().len(), 1);
+    assert!(!store.has_context_state(task, root.id, "agent-cursors").await.unwrap());
+    assert!(store.pending_chat(task, root.id).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn addressed_messages_steer_the_live_session_once_and_in_order() {
     let (dir, service, _) = setup().await;
     let store = &service.store;

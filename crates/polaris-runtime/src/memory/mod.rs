@@ -1050,7 +1050,25 @@ struct RecallStamp {
 }
 
 impl MemoryEnricher {
-    async fn authorized_history(&self, history: &RecallHistory, enabled: bool, project: &str) -> crate::store::Result<bool> {
+    /// A live steering message must not trigger a second recall. Verify the
+    /// existing session's evidence before forwarding the new instruction.
+    pub(crate) async fn authorized_cursor(&self, cursor: &Value) -> crate::store::Result<bool> {
+        let history: RecallHistory = serde_json::from_value(cursor.clone())?;
+        if history.known.is_empty() && history.sources.is_empty() { return Ok(true); }
+        let store = &self.service.store;
+        let settings = store.load_app_settings().await?.memory;
+        let enabled = settings.enabled && store.memory_task_enabled(self.task_id).await?;
+        let (_, workspace) = store.get_task(self.task_id).await?;
+        self.authorized_history(&history, enabled, &scope(&workspace), &settings).await
+    }
+
+    async fn authorized_history(
+        &self, history: &RecallHistory, enabled: bool, project: &str, settings: &MemorySettings,
+    ) -> crate::store::Result<bool> {
+        let valid = crate::acquisition::authorized_sources(
+            &self.service, self.task_id, &history.sources, settings,
+        ).await?;
+        if valid.len() != history.sources.len() { return Ok(false); }
         if history.known.is_empty() { return Ok(true); }
         if !enabled { return Ok(false); }
         let store = &self.service.store;
@@ -1316,11 +1334,8 @@ impl MemoryEnricher {
         let (task_state, workspace) = self.service.store.get_task(self.task_id).await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
         let project = scope(&workspace);
-        let valid_sources = crate::acquisition::authorized_sources(&self.service, self.task_id, &history.sources, &app.memory).await
+        let revoked = !self.authorized_history(&history, enabled, &project, &app.memory).await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
-        let authorized = self.authorized_history(&history, enabled, &project).await
-            .map_err(|e| LlmError::Provider(e.to_string()))?;
-        let revoked = !authorized || valid_sources.len() != history.sources.len();
         let explicit_revocation = revoked.then_some("memory/source authorization revoked");
         if revoked || crate::llm::durable::is_revoked() {
             history = RecallHistory::default();
