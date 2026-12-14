@@ -47,3 +47,25 @@ SELECT count(*) AS roles_with_receipts,
            AS reviewer_duplicate_bytes
 FROM controls LEFT JOIN reviews USING (task_id, agent_id)
 WHERE json_array_length(receipts) > 0;
+
+-- For the same end-of-task snapshot, compare decoded event JSON with the
+-- exact branch evidence sent to the root reviewer. The source log is untouched.
+WITH RECURSIVE branch(task, subject, id) AS (
+    SELECT task_id, id, id FROM agent_nodes WHERE role = 'assistant' AND parent_id IS NULL
+    UNION
+    SELECT a.task_id, b.subject, a.id FROM agent_nodes a JOIN branch b
+        ON a.task_id = b.task AND a.parent_id = b.id
+), projected AS (
+    SELECT e.task_id,
+           length(CAST(e.kind_json AS BLOB)) AS before_bytes,
+           CASE WHEN b.id IS NOT NULL
+                     AND e.kind_type NOT IN ('role_activity', 'quality_review', 'executor_exited')
+                     AND NOT (e.agent_id = b.subject AND e.kind_type = 'agent_changed')
+                THEN length(CAST(CASE WHEN e.kind_type = 'agent_changed'
+                     THEN json_set(e.kind_json, '$.node.instruction', '', '$.node.result', '')
+                     ELSE e.kind_json END AS BLOB)) END AS after_bytes
+    FROM events e LEFT JOIN branch b ON e.task_id = b.task AND e.agent_id = b.id
+)
+SELECT substr(task_id, 1, 6) AS task, count(*) AS previous_rows, sum(before_bytes) AS previous_bytes,
+       count(after_bytes) AS review_rows, coalesce(sum(after_bytes), 0) AS review_bytes
+FROM projected GROUP BY task_id ORDER BY previous_bytes DESC;

@@ -765,27 +765,9 @@ impl RunContext {
                             ReviewVerdict::verified_writes()
                         } else {
                         self.check_request_admission()?;
-                        let execution_events: Vec<_> = self
-                            .runner
-                            .store
-                            .events_after(self.task, self.event_start)
-                            .await?
-                            .into_iter()
-                            .filter(|e| {
-                                e.agent_id.is_some_and(|id| review_roles.contains(&id))
-                                    && !matches!(e.kind, EventKind::RoleActivity { .. } | EventKind::QualityReview { .. } | EventKind::ExecutorExited { .. })
-                                    && !(e.agent_id == Some(node.id) && matches!(e.kind, EventKind::AgentChanged { .. }))
-                            })
-                            .map(|mut event| {
-                                // Status transitions are original merge/order evidence;
-                                // no need to duplicate role instructions or reports.
-                                if let EventKind::AgentChanged { node } = &mut event.kind {
-                                    node.instruction.clear();
-                                    node.result.clear();
-                                }
-                                event
-                            })
-                            .collect();
+                        let execution_events = self.runner.store.review_events(
+                            self.task, self.event_start, node.id, &review_roles,
+                        ).await?;
                         let quality = self.quality_node().await?;
                         let mut binding = self.binding(quality.role).await?;
                         if let Some(effort) = control.review.reasoning_effort.as_ref().filter(|_| !self.all_roles) {

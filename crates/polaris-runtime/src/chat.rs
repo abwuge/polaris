@@ -531,9 +531,10 @@ impl Store {
         .await?;
         let owned_json = serde_json::to_string(&owned)?;
         let after_i64 = after.min(i64::MAX as u64) as i64;
-        let rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT m.seq, m.body FROM chat_messages m
-             WHERE m.seq>?3 AND m.kind='tool' AND m.private=0
+        let rows = sqlx::query(
+            "SELECT m.seq, m.id, m.task_id, m.sender_role, json_extract(m.body,'$.content') AS observation
+             FROM chat_messages m
+             WHERE m.seq>?3 AND m.kind='tool' AND m.private=0 AND m.sender_type='role'
                AND NOT EXISTS(SELECT 1 FROM chat_messages p WHERE p.id=m.reply_to AND p.private=1)
                AND ((m.task_id=?1
                      AND m.sender_role IN (SELECT value FROM json_each(?4))
@@ -548,14 +549,16 @@ impl Store {
         .bind(&owned_json)
         .fetch_all(&self.pool)
         .await?;
-        let mut output = Vec::new();
-        for (seq, body) in rows {
-            let mut message: ChatMessage = serde_json::from_str(&body)?;
-            message.seq = seq as u64;
-            let ChatSender::Role(role) = message.sender else { continue };
+        // Keep the same wire representation (and thus evidence IDs) without
+        // deserializing duplicated tool streams, diffs or artifact metadata.
+        let mut output = Vec::with_capacity(rows.len());
+        for row in rows {
             output.push(serde_json::json!({
-                "source_message_id": message.id, "seq": message.seq,
-                "task_id": message.task_id, "agent_id": role, "observation": message.content,
+                "source_message_id": row.try_get::<&str, _>("id")?,
+                "seq": row.try_get::<i64, _>("seq")?,
+                "task_id": row.try_get::<&str, _>("task_id")?,
+                "agent_id": row.try_get::<&str, _>("sender_role")?,
+                "observation": row.try_get::<&str, _>("observation")?,
             }).to_string());
         }
         // Independent task event sequences are local to their task. Carry
@@ -2155,13 +2158,16 @@ mod tests {
         let leaf = make(owner.id, "leaf");
         let other = make(root.id, "other");
         for n in [&owner,&leaf,&other] { store.put_agent(n).await.unwrap(); }
-        store.role_message(task, leaf.id, vec![owner.id], ChatKind::Tool, "leaf check receipt".into(), None).await.unwrap();
+        let leaf_receipt = store.role_message(task, leaf.id, vec![owner.id], ChatKind::Tool,
+            "leaf check receipt\n数据 \"quoted\" 🧪".into(), None).await.unwrap();
         store.role_message(task, other.id, vec![root.id], ChatKind::Tool, "unrelated sibling receipt".into(), None).await.unwrap();
         store.send_user_message(task, Uuid::new_v4(), "not a tool receipt".into(), vec![leaf.id], false, None).await.unwrap();
         let receipts = store.descendant_review_output(task, owner.id, 0, &store.review_roles(task, owner.id).await.unwrap()).await.unwrap();
         assert_eq!(receipts.len(), 1);
-        assert!(receipts[0].contains("leaf check receipt"));
-        assert!(receipts[0].contains(&leaf.id.to_string()));
+        assert_eq!(receipts[0], serde_json::json!({
+            "source_message_id": leaf_receipt.id, "seq": leaf_receipt.seq,
+            "task_id": leaf_receipt.task_id, "agent_id": leaf.id, "observation": leaf_receipt.content,
+        }).to_string());
         assert!(!receipts[0].contains("unrelated sibling receipt"));
         assert_eq!(store.descendant_review_output(task, root.id, 0, &store.review_roles(task, root.id).await.unwrap()).await.unwrap().len(), 2);
         assert_eq!(store.review_roles(task, owner.id).await.unwrap(),

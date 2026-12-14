@@ -1264,34 +1264,13 @@ impl Store {
                  OR kind_type = 'quality_review'
                  OR (kind_type = 'role_activity'
                      AND json_extract(kind_json, '$.role') = 'quality_gate')
-             ) ORDER BY seq DESC",
+             ) ORDER BY seq",
         )
         .bind(task_id.0.to_string())
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let kind: EventKind = serde_json::from_str(r.get::<&str, _>("kind_json"))?;
-            let timestamp: DateTime<Utc> =
-                DateTime::parse_from_rfc3339(r.get::<&str, _>("timestamp"))
-                    .map_err(|e| StoreError::Invalid(e.to_string()))?
-                    .with_timezone(&Utc);
-            out.push(Event {
-                seq: EventSeq(r.get::<i64, _>("seq") as u64),
-                task_id,
-                agent_id: r
-                    .get::<Option<String>, _>("agent_id")
-                    .map(|s| Uuid::parse_str(&s).map(polaris_core::AgentId))
-                    .transpose()
-                    .map_err(|e| StoreError::Invalid(e.to_string()))?,
-                timestamp,
-                kind,
-                executor_intent: r.get("executor_intent"),
-            });
-        }
-        out.reverse();
-        Ok(out)
+        Self::decode_events(task_id, rows)
     }
 
     /// All events with seq strictly greater than `after`. Used by the UI to
@@ -1306,6 +1285,36 @@ impl Store {
         .bind(after.0 as i64)
         .fetch_all(&self.pool)
         .await?;
+        Self::decode_events(task_id, rows)
+    }
+
+    /// Preserve original branch ordering and child status transitions, without
+    /// loading other roles' activity or repeating their instructions and reports.
+    pub(crate) async fn review_events(
+        &self, task_id: TaskId, after: EventSeq, subject: AgentId,
+        branch: &std::collections::HashSet<AgentId>,
+    ) -> Result<Vec<Event>> {
+        let rows = sqlx::query(
+            "SELECT seq, timestamp, executor_intent, agent_id,
+                    CASE WHEN kind_type='agent_changed'
+                         THEN json_set(kind_json,'$.node.instruction','','$.node.result','')
+                         ELSE kind_json END AS kind_json
+             FROM events WHERE task_id=? AND seq>?
+               AND agent_id IN (SELECT value FROM json_each(?))
+               AND kind_type NOT IN ('role_activity','quality_review','executor_exited')
+               AND NOT (agent_id=? AND kind_type='agent_changed')
+             ORDER BY seq",
+        )
+        .bind(task_id.to_string())
+        .bind(after.0 as i64)
+        .bind(serde_json::to_string(branch)?)
+        .bind(subject.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        Self::decode_events(task_id, rows)
+    }
+
+    fn decode_events(task_id: TaskId, rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<Event>> {
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let kind: EventKind = serde_json::from_str(r.get::<&str, _>("kind_json"))?;
@@ -1636,6 +1645,46 @@ fn parse_intervention(s: &str) -> Result<InterventionLevel> {
 #[cfg(test)]
 mod generation_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn review_events_keep_only_ordered_branch_evidence_without_mutating_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("events.db")).await.unwrap();
+        let task = store.queue_task("goal".into(), "/work", false).await.unwrap();
+        let root = store.agents(task).await.unwrap().remove(0);
+        let child = AgentNode {
+            id: AgentId::new(), parent_id: Some(root.id), role: AgentRole::Executor,
+            instruction: "full instruction".into(), result: "full report".into(), ..root.clone()
+        };
+        let report = EventKind::SelfReport {
+            step: 1, current_action: "checked".into(), completed: vec![],
+            blocked: None, self_assessment: None,
+        };
+        let start = store.last_event_seq(task).await.unwrap().0 + 1;
+        for (i, (actor, kind)) in [
+            (root.id, report.clone()),
+            (root.id, EventKind::AgentChanged { node: root.clone() }),
+            (child.id, EventKind::AgentChanged { node: child.clone() }),
+            (AgentId::new(), report.clone()),
+            (child.id, EventKind::ExecutorExited { exit_code: 0, reason: "done".into() }),
+            (root.id, report),
+        ].into_iter().enumerate() {
+            store.append_event(&Event {
+                task_id: task, agent_id: Some(actor), seq: EventSeq(start + i as u64),
+                kind, timestamp: Utc::now(), executor_intent: None,
+            }).await.unwrap();
+        }
+        let branch = [root.id, child.id].into_iter().collect();
+        let events = store.review_events(task, EventSeq(start), root.id, &branch).await.unwrap();
+        assert_eq!(events.iter().map(|e| e.seq.0).collect::<Vec<_>>(), [start + 2, start + 5]);
+        assert!(matches!(&events[0].kind, EventKind::AgentChanged { node }
+            if node.id == child.id && node.instruction.is_empty() && node.result.is_empty()));
+        let original = store.events_after(task, EventSeq(start)).await.unwrap();
+        assert!(matches!(&original[1].kind, EventKind::AgentChanged { node }
+            if node.instruction == child.instruction && node.result == child.result));
+        let recent = store.recent_events(task, 2).await.unwrap();
+        assert_eq!(recent.iter().map(|e| e.seq.0).collect::<Vec<_>>(), [start + 4, start + 5]);
+    }
 
     #[tokio::test]
     async fn generation_is_live_only_and_keeps_the_task_and_agent_identity() {
