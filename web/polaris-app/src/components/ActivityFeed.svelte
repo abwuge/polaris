@@ -18,24 +18,25 @@
   let {
     nodes,
     events,
+    limit,
     decisions,
   }: {
     nodes: AgentNode[];
     events: Event[];
+    limit: number;
     decisions: Decision[];
   } = $props();
 
-  const notableEvents = $derived(
-    events
-      .filter(
-        (e) =>
-          e.kind.type === "tool_call" ||
-          e.kind.type === "self_report" ||
-          e.kind.type === "executor_exited",
-      )
-      .slice(-80)
-      .reverse(),
-  );
+  const notableEvents = $derived.by(() => {
+    const recent: Event[] = [];
+    for (let i = events.length - 1; i >= 0 && recent.length < limit; i--) {
+      const { type } = events[i].kind;
+      if (type === "tool_call" || type === "self_report" || type === "executor_exited") {
+        recent.push(events[i]);
+      }
+    }
+    return recent;
+  });
 
   const modelUsage = $derived(
     events.flatMap(({ kind, seq, timestamp }) =>

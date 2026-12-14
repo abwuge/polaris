@@ -12,7 +12,7 @@
     X,
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
-  import type { AgentId } from "../lib/protocol/generated";
+  import { DEFAULT_SETTINGS, type AgentId } from "../lib/protocol/generated";
   import { observeRead } from "../lib/read-receipt";
   import { connectionDetailLabel, t, tDynamic, taskStatusLabel } from "../lib/i18n";
   import { formatDuration, formatTokens } from "../lib/format";
@@ -645,6 +645,7 @@
             <TaskAssignments {session} />
 
             <ActivityFeed
+              limit={(session.settings ?? DEFAULT_SETTINGS).tuning.activity_events_limit}
               nodes={session.agents}
               events={session.events}
               decisions={session.decisions}

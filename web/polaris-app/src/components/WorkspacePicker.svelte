@@ -2,6 +2,7 @@
   import { ChevronDown, FolderOpen } from "@lucide/svelte";
   import { t } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
+  import { DEFAULT_SETTINGS } from "../lib/protocol/generated";
 
   let { session, current, onChoose }: { session: Session; current: string; onChoose: (path: string) => void } = $props();
   let root: HTMLDivElement;
@@ -11,7 +12,18 @@
   let enteringPath = $state(false);
   let path = $state("");
   const name = $derived(current.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || current);
-  const recent = $derived([...new Set([current, session.settings?.default_workspace, ...session.tasks.filter((task) => !task.owner && !task.archived_at && !task.temporary).map((task) => task.workspace)].filter((path): path is string => Boolean(path)))].slice(0, 6));
+  const recent = $derived.by(() => {
+    const limit = (session.settings ?? DEFAULT_SETTINGS).tuning.recent_workspaces_limit;
+    const paths = new Set<string>();
+    if (current) paths.add(current);
+    const home = session.settings?.default_workspace;
+    if (home && paths.size < limit) paths.add(home);
+    for (const task of session.tasks) {
+      if (paths.size >= limit) break;
+      if (!task.owner && !task.archived_at && !task.temporary && task.workspace) paths.add(task.workspace);
+    }
+    return [...paths];
+  });
 
   function choose(value: string): void {
     if (!value.trim()) return;

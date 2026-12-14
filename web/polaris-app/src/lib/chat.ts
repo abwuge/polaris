@@ -1,4 +1,4 @@
-import type { AgentId, AgentNode, ChatMessage, ChatSender } from "./protocol/generated";
+import { DEFAULT_SETTINGS, type AgentId, type AgentNode, type ChatMessage, type ChatSender } from "./protocol/generated";
 import { i18n, t } from "./i18n";
 
 export function participants(message: ChatMessage): AgentId[] {
@@ -195,9 +195,11 @@ export type TimelineItem =
       grouped: boolean;
     };
 
-const GROUP_WINDOW_MS = 5 * 60 * 1000;
-
-export function buildTimeline(messages: ChatMessage[]): TimelineItem[] {
+export function buildTimeline(
+  messages: ChatMessage[],
+  groupSeconds = DEFAULT_SETTINGS.tuning.chat_group_secs,
+): TimelineItem[] {
+  const groupWindowMs = groupSeconds * 1000;
   const items: TimelineItem[] = [];
   let lastDay = "";
   let lastSender = "";
@@ -247,7 +249,8 @@ export function buildTimeline(messages: ChatMessage[]): TimelineItem[] {
       currentSender === lastSender &&
       !Number.isNaN(currentMs) &&
       lastTimestamp > 0 &&
-      Math.abs(currentMs - lastTimestamp) <= GROUP_WINDOW_MS;
+      groupWindowMs > 0 &&
+      Math.abs(currentMs - lastTimestamp) <= groupWindowMs;
 
     items.push({
       type: "message",
