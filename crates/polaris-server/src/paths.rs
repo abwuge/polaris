@@ -18,6 +18,10 @@ pub fn server_lock_path(home: &Path) -> PathBuf {
     home.join("server.lock")
 }
 
+pub fn server_start_lock_path(home: &Path) -> PathBuf {
+    home.join("server.start.lock")
+}
+
 pub fn device_token_path(home: &Path) -> PathBuf {
     home.join("device-token")
 }

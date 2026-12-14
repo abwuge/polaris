@@ -71,16 +71,26 @@ enum ServerCommand {
     },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ServerJson {
     host: String,
+    token: String,
     bound_ip: String,
     port: u16,
     pid: u32,
     server_id: String,
     version: String,
     started_at: String,
+    control_timeout_secs: Option<u32>,
     update: Option<UpdateEndpoint>,
+}
+
+impl ServerJson {
+    fn control_timeout(&self) -> Duration {
+        let seconds = self.control_timeout_secs
+            .unwrap_or_else(|| polaris_core::RuntimeTuning::default().control_timeout_secs);
+        Duration::from_secs(seconds.into())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -133,32 +143,50 @@ fn main() -> Result<()> {
     std::env::set_var("POLARIS_HOME", &home);
     init_tracing();
 
-    // Single-instance lock.
-    let lock_path = paths::server_lock_path(&home);
-    let lock_file = std::fs::OpenOptions::new()
+    // Serialize initialization until the winner publishes a ready endpoint.
+    // Keep the lifetime lock separate for CLI, desktop and replacement starts.
+    let startup = open_lock(&paths::server_start_lock_path(&home))?;
+    FileExt::lock_exclusive(&startup).context("waiting for server initialization")?;
+    let lifetime = open_lock(&paths::server_lock_path(&home))?;
+    if args.wait_for_server_lock {
+        FileExt::lock_exclusive(&lifetime).context("waiting for previous server to exit")?;
+    } else if let Err(error) = FileExt::try_lock_exclusive(&lifetime) {
+        if error.raw_os_error() != fs2::lock_contended_error().raw_os_error() {
+            return Err(error).context("locking server data directory");
+        }
+        if args.print_endpoint {
+            let active = read_server_json(&home)?.context("running server did not publish an endpoint")?;
+            return print_endpoint(&active.host, active.port, &active.token);
+        }
+        anyhow::bail!("another polaris-server is running; shut it down first");
+    }
+
+    // The lifetime lock outlives the runtime and all its background tasks.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve(args, home, startup))
+}
+
+fn open_lock(path: &Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("opening {}", lock_path.display()))?;
-    if args.wait_for_server_lock {
-        FileExt::lock_exclusive(&lock_file).context("waiting for previous server to exit")?;
-    } else if FileExt::try_lock_exclusive(&lock_file).is_err() {
-        anyhow::bail!(
-            "another polaris-server is running (lock: {}); shut it down first",
-            lock_path.display()
-        );
-    }
-
-    // The lock outlives the runtime, including its remaining background tasks.
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(serve(args, home))
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))
 }
 
-async fn serve(args: Args, home: PathBuf) -> Result<()> {
+fn print_endpoint(host: &str, port: u16, token: &str) -> Result<()> {
+    use std::io::Write;
+    let mut pipe = std::io::stdout().lock();
+    writeln!(pipe, "POLARIS_ENDPOINT host={host} port={port} token={token}")?;
+    pipe.flush()?;
+    Ok(())
+}
+
+async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> {
     let bind: SocketAddr = args.bind.parse().context("--bind must be host:port")?;
     let listener = tokio::net::TcpListener::bind(bind)
         .await
@@ -254,24 +282,23 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
         }
     });
 
-    write_server_json(
+    let host = write_server_json(
         &home,
         &local,
         &token,
         &server_id.to_string(),
         &server_version,
         &update,
+        &store.tuning(),
     )?;
-
     restore_queued_work(&state).await.context("restoring queued work")?;
-
+    drop(startup);
     if args.print_endpoint {
-        println!(
-            "POLARIS_ENDPOINT host={} port={} token={}",
-            local.ip(),
-            local.port(),
-            token
-        );
+        // A desktop can close during startup. Never abort restored work just
+        // because its parent stopped listening for the acknowledgement.
+        if let Err(error) = print_endpoint(&host, local.port(), &token) {
+            tracing::warn!(%error, "unable to notify launching process");
+        }
     }
 
     info!(
@@ -372,7 +399,7 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
                             &path,
                             &replacement_home,
                             &local.to_string(),
-                            args.print_endpoint,
+                            false,
                             true,
                         )
                     }) {
@@ -494,6 +521,7 @@ async fn update_command(home: &Path, binary: Option<&Path>) -> Result<()> {
 }
 
 async fn request_replacement(info: ServerJson, binary: Option<&Path>) -> Result<()> {
+    let timeout = info.control_timeout();
     let endpoint = info
         .update
         .context("the recorded server does not support graceful update")?;
@@ -505,7 +533,7 @@ async fn request_replacement(info: ServerJson, binary: Option<&Path>) -> Result<
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
+        .timeout(timeout)
         .build()?;
     let response = client
         .post(format!("http://127.0.0.1:{}/update", endpoint.port))
@@ -590,8 +618,11 @@ fn stop_command(home: &Path) -> Result<()> {
     }
 
     terminate_pid(info.pid).with_context(|| format!("stopping pid {}", info.pid))?;
-    wait_for_stop(info.pid, Duration::from_secs(5));
-    println!("polaris-server: stop requested for pid {}", info.pid);
+    if wait_for_stop(home, info.control_timeout())? {
+        println!("polaris-server: stopped pid {}", info.pid);
+    } else {
+        println!("polaris-server: stop requested for pid {}, still shutting down", info.pid);
+    }
     Ok(())
 }
 
@@ -630,7 +661,6 @@ fn spawn_server(
         .append(true)
         .open(home.join("logs/server.log"))
         .context("opening server log")?;
-    let log_file2 = log_file.try_clone().context("cloning server log")?;
     let mut cmd = ProcessCommand::new(exe);
     cmd.arg("--bind").arg(bind);
     cmd.arg("--data-dir").arg(home);
@@ -638,16 +668,17 @@ fn spawn_server(
         cmd.arg("--wait-for-server-lock");
     }
     if print_endpoint {
-        cmd.arg("--print-endpoint");
+        // Only an explicit foreground CLI request may receive the credential.
+        cmd.arg("--print-endpoint").stdout(Stdio::inherit());
+    } else {
+        cmd.stdout(Stdio::null());
     }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_file2));
+    cmd.stdin(Stdio::null()).stderr(Stdio::from(log_file));
     cmd.spawn()
         .with_context(|| format!("starting {} on {bind}", exe.display()))
 }
@@ -664,13 +695,21 @@ fn read_server_json(home: &Path) -> Result<Option<ServerJson>> {
     Ok(Some(parsed))
 }
 
-fn wait_for_stop(pid: u32, timeout: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if !pid_alive(pid) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+fn wait_for_stop(home: &Path, timeout: Duration) -> Result<bool> {
+    // The lifetime lock is released on clean exit and process termination.
+    // Stop is a short-lived CLI command, so a timeout can leave the waiter
+    // blocked until the command exits without affecting the running service.
+    let lifetime = open_lock(&paths::server_lock_path(home))?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let result = FileExt::lock_shared(&lifetime);
+        drop(lifetime);
+        let _ = sender.send(result);
+    })?;
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result.map(|()| true).context("waiting for server shutdown"),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -736,6 +775,7 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
 
 fn init_tracing() {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -821,14 +861,15 @@ fn write_server_json(
     server_id: &str,
     version: &str,
     update: &UpdateEndpoint,
-) -> Result<()> {
+    tuning: &polaris_core::RuntimeTuning,
+) -> Result<String> {
     let path = paths::server_json_path(home);
     let tmp_path = home.join(format!("server.json.tmp.{}", std::process::id()));
     let pid = std::process::id();
-    let host = if addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
-        "127.0.0.1".to_string()
-    } else {
-        addr.ip().to_string()
+    let host = match addr.ip() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED) => Ipv4Addr::LOCALHOST.to_string(),
+        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED) => std::net::Ipv6Addr::LOCALHOST.to_string(),
+        ip => ip.to_string(),
     };
     let json = serde_json::json!({
         "host": host,
@@ -839,17 +880,51 @@ fn write_server_json(
         "server_id": server_id,
         "version": version,
         "started_at": chrono::Utc::now().to_rfc3339(),
+        "desktop_probe_ms": tuning.desktop_probe_ms,
+        "control_timeout_secs": tuning.control_timeout_secs,
         "update": update,
     });
     let text = serde_json::to_string_pretty(&json)?;
     write_private_text_file(&tmp_path, &text)?;
     std::fs::rename(&tmp_path, &path)?;
-    Ok(())
+    Ok(host)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoint_records_the_active_probe_and_control_timeouts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tuning = polaris_core::RuntimeTuning {
+            desktop_probe_ms: 930,
+            control_timeout_secs: 17,
+            ..Default::default()
+        };
+        let control = UpdateEndpoint { port: 3388, token: generate_token() };
+        write_server_json(
+            dir.path(), &SocketAddr::from((Ipv4Addr::UNSPECIFIED, 1234)),
+            &generate_token(), "fixture", "test", &control, &tuning,
+        )?;
+        let info = read_server_json(dir.path())?.unwrap();
+        assert_eq!(info.control_timeout(), Duration::from_secs(17));
+        assert_eq!(info.host, "127.0.0.1");
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(paths::server_json_path(dir.path()))?)?;
+        assert_eq!(json["desktop_probe_ms"], 930);
+        Ok(())
+    }
+
+    #[test]
+    fn stop_observes_the_server_lifetime_lock_and_respects_its_deadline() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lifetime = open_lock(&paths::server_lock_path(dir.path()))?;
+        FileExt::lock_exclusive(&lifetime)?;
+        assert!(!wait_for_stop(dir.path(), Duration::ZERO)?);
+        drop(lifetime);
+        assert!(wait_for_stop(dir.path(), Duration::from_secs(5))?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn update_without_a_receiver_leaves_admission_open() -> Result<()> {

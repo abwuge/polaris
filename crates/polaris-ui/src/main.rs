@@ -1,8 +1,5 @@
 use std::borrow::Cow;
-use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use tao::dpi::LogicalSize;
@@ -13,6 +10,9 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 use wry::http::{header, Request, Response, StatusCode};
 use wry::WebViewBuilder;
+
+mod bootstrap;
+use bootstrap::{ensure_server, ServerJson};
 
 #[cfg(any(target_os = "macos", test))]
 mod conversation_link;
@@ -295,45 +295,13 @@ mod conversation_delivery_tests {
     }
 }
 
-#[derive(serde::Deserialize)]
-struct ServerJson {
-    host: String,
-    port: u16,
-    token: String,
-}
-
-fn ensure_server() -> Result<ServerJson> {
-    let home = polaris_home();
-    std::fs::create_dir_all(&home)?;
-    let server_json = home.join("server.json");
-
-    if let Ok(server) = read_server_json(&server_json) {
-        if server_reachable(&server) {
-            return Ok(server);
-        }
-    }
-
-    spawn_server(&home)?;
-    let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_secs(8) {
-        std::thread::sleep(Duration::from_millis(150));
-        if let Ok(server) = read_server_json(&server_json) {
-            if server_reachable(&server) {
-                return Ok(server);
-            }
-        }
-    }
-
-    anyhow::bail!("polaris-server failed to start within 8s")
-}
-
 fn desktop_profile_script(server: &ServerJson) -> String {
     let profile = serde_json::json!({
         "id": "desktop-local",
         "label": "Local",
-        "url": format!("{}:{}", server.host, server.port),
+        "url": server.address().to_string(),
         "token": server.token,
-        "ws": format!("ws://{}:{}/ws", server.host, server.port),
+        "ws": format!("ws://{}/ws", server.address()),
         "transport": "websocket",
     });
     let macos_hooks = if cfg!(target_os = "macos") {
@@ -562,142 +530,6 @@ fn mime_for(path: &str) -> &'static str {
         Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
     }
-}
-
-fn read_server_json(path: &Path) -> Result<ServerJson> {
-    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
-}
-
-fn polaris_home() -> PathBuf {
-    if let Ok(env) = std::env::var("POLARIS_HOME") {
-        return PathBuf::from(env);
-    }
-    if let Some(home) = dirs::home_dir() {
-        return home.join(".polaris");
-    }
-    PathBuf::from(".polaris")
-}
-
-fn spawn_server(home: &Path) -> Result<()> {
-    let exe = locate_server_binary()?;
-    let log_dir = home.join("logs");
-    let (stdout, stderr) = match std::fs::create_dir_all(&log_dir).and_then(|()| {
-        let out = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_dir.join("server.log"))?;
-        let err = out.try_clone()?;
-        Ok((Stdio::from(out), Stdio::from(err)))
-    }) {
-        Ok(pair) => pair,
-        Err(_) => (Stdio::null(), Stdio::null()),
-    };
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("--bind")
-        .arg("127.0.0.1:0")
-        .arg("--data-dir")
-        .arg(home)
-        .stdout(stdout)
-        .stderr(stderr)
-        .stdin(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(path) = login_shell_path() {
-        cmd.env("PATH", path);
-    }
-    cmd.spawn()
-        .with_context(|| format!("spawning {}", exe.display()))?;
-    Ok(())
-}
-
-// LaunchServices does not inherit tool paths from the user's login shell.
-#[cfg(target_os = "macos")]
-fn login_shell_path() -> Option<String> {
-    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
-    let output = std::process::Command::new(shell)
-        .args(["-lc", "exec /usr/bin/printenv PATH"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout)
-        .ok()?
-        .lines()
-        .last()
-        .filter(|path| !path.is_empty())
-        .map(str::to_owned)
-}
-
-fn locate_server_binary() -> Result<PathBuf> {
-    let candidates = [
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join(server_bin_name()))),
-        Some(PathBuf::from("./target/release").join(server_bin_name())),
-        Some(PathBuf::from("./target/debug").join(server_bin_name())),
-    ];
-    for candidate in candidates.into_iter().flatten() {
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    if let Ok(path) = which_binary("polaris-server") {
-        return Ok(path);
-    }
-    anyhow::bail!("polaris-server binary not found alongside polaris-ui or in target/")
-}
-
-fn server_bin_name() -> &'static str {
-    if cfg!(windows) {
-        "polaris-server.exe"
-    } else {
-        "polaris-server"
-    }
-}
-
-fn which_binary(name: &str) -> Result<PathBuf> {
-    let path = std::env::var_os("PATH").context("no PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    anyhow::bail!("{name} not in PATH");
-}
-
-fn server_reachable(server: &ServerJson) -> bool {
-    use std::io::{Read, Write};
-
-    let Ok(addr) = format!("{}:{}", server.host, server.port).parse::<SocketAddr>() else {
-        return false;
-    };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    let req = format!(
-        "GET /info HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
-        server.host, server.port
-    );
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 1024];
-    let Ok(n) = stream.read(&mut buf) else {
-        return false;
-    };
-    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
-    head.starts_with("HTTP/1.1 200")
-        && head.contains("\"server_id\"")
-        && head.contains("\"protocol\"")
 }
 
 #[cfg(test)]
