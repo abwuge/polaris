@@ -298,3 +298,38 @@ test('an open mobile drawer prevents reading a failure hidden behind it', async 
   await expect.poll(() => receipts).toEqual(['failure']);
   await page.close();
 });
+
+test('failed follow-up is acknowledged only after the delivery error is shown', async ({ page }) => {
+  const task = conversation();
+  const sent: ChatMessage = {
+    ...delivery(1), id: 'sent', sender: { type: 'user' }, kind: 'message', content: 'Can you check again?',
+    deliveries: [{ role: 'assistant', status: 'pending', error: null }],
+  };
+  task.unread = { revision: 'delivery-error', message_id: sent.id };
+  const receipts: string[] = [];
+  let publishError: () => void;
+  await openFixtureApp(page, { command(command, _, socket, seq) {
+    if (command.type === 'list_tasks') return { type: 'task_list', tasks: [task] };
+    if (command.type === 'subscribe_task') {
+      const snapshot = respond(command, seq);
+      publishError = () => {
+        const failed = { ...sent, deliveries: [{ role: 'assistant', status: 'failed', error: 'Workspace unavailable' }] };
+        const payload = { type: 'task_chat', task_id: id, messages: [failed] };
+        socket.send(JSON.stringify({ seq: 999, correlation: null, payload }));
+      };
+      if (snapshot.type === 'task_snapshot') return { ...snapshot, status: task.status, messages: [sent] };
+    }
+    if (command.type === 'mark_task_read') {
+      receipts.push(command.revision);
+      return { type: 'ok', correlation: seq };
+    }
+  }});
+  await page.locator('[data-section="recent"] .task-item').click();
+  await expect(page.locator('.delivery-chip.pending')).toBeVisible();
+  await page.evaluate(() => new Promise<void>((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  expect(receipts).toEqual([]);
+  publishError!();
+  await expect(page.locator('.delivery-chip.failed')).toContainText('Workspace unavailable');
+  await expect.poll(() => receipts).toEqual(['delivery-error']);
+});

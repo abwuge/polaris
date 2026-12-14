@@ -880,12 +880,10 @@ impl Store {
                 Box::pin(Self::record_independent_completion(&mut tx, task, role, original, &saved)).await?;
             }
         }
-        if !running {
-            Self::record_outcome(&mut tx, task, ids.last().copied()).await?;
-        }
+        let unread = !running && Self::record_outcome(&mut tx, task, ids.last().copied()).await?;
         tx.commit().await?;
         self.publish_chat(task, ids);
-        if !running {
+        if unread {
             self.notify_task_metadata();
         }
         self.notify_archive_work();
@@ -995,6 +993,7 @@ impl Store {
         role: AgentId,
         error: Option<&str>,
     ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let task: Option<String> = sqlx::query_scalar("UPDATE chat_deliveries SET status=?,error=? WHERE message_id=? AND role=? AND status IN ('pending','processing') RETURNING (SELECT task_id FROM chat_messages WHERE id=chat_deliveries.message_id)")
             .bind(if error.is_some() {
                 "failed"
@@ -1004,12 +1003,19 @@ impl Store {
             .bind(error)
             .bind(id.to_string())
             .bind(serde_json::to_string(&role)?)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await?;
-        if let Some(task) = task {
-            self.publish_chat(TaskId(Uuid::parse_str(&task).map_err(|e| StoreError::Invalid(e.to_string()))?), vec![id]);
-            self.notify_archive_work();
+        let Some(task) = task else { return Ok(()); };
+        let task = TaskId(Uuid::parse_str(&task).map_err(|e| StoreError::Invalid(e.to_string()))?);
+        // A closed conversation can fail to start a follow-up (for example,
+        // its workspace is gone). The delivery error is then the only result.
+        let unread = error.is_some() && Self::record_outcome(&mut tx, task, Some(id)).await?;
+        tx.commit().await?;
+        self.publish_chat(task, vec![id]);
+        if unread {
+            self.notify_task_metadata();
         }
+        self.notify_archive_work();
         Ok(())
     }
 

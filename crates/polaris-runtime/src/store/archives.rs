@@ -37,8 +37,8 @@ impl Store {
         conn: &mut SqliteConnection,
         task: TaskId,
         message: Option<Uuid>,
-    ) -> Result<()> {
-        sqlx::query(
+    ) -> Result<bool> {
+        let result = sqlx::query(
             "INSERT INTO task_outcomes(task_id,revision,message_id)
              SELECT id,?,? FROM tasks t
              WHERE id=? AND status NOT IN ('pending','running')
@@ -53,7 +53,7 @@ impl Store {
         .bind(task.to_string())
         .execute(conn)
         .await?;
-        Ok(())
+        Ok(result.rows_affected() != 0)
     }
 
     /// A duplicate receipt cannot extend the deadline. A delayed receipt for

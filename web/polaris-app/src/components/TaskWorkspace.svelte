@@ -212,8 +212,12 @@
     let target: Element | null;
     if (outcome.message_id) {
       // The list and the selected task stream can arrive in either order.
-      if (!activeMessages.some((message) => message.id === outcome.message_id)) return;
-      target = document.getElementById(`chat-message-${outcome.message_id}`)?.querySelector(".msg-body") ?? null;
+      const message = activeMessages.find((item) => item.id === outcome.message_id);
+      if (!message) return;
+      // A failed follow-up keeps its error on the original sent message.
+      // The request itself may already be visible before the error arrives.
+      const selector = message.kind === "message" ? ".delivery-chip.failed" : ".msg-body";
+      target = document.getElementById(`chat-message-${message.id}`)?.querySelector(selector) ?? null;
     } else {
       if (activeChannel !== "assistant") return;
       target = workspace.querySelector(task.status === "failed" ? ".task-failure" : ".ws-header [data-status]");

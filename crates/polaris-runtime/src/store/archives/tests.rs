@@ -260,3 +260,47 @@ async fn terminal_tasks_catch_up_on_restart_and_respond_to_a_shorter_delay() {
     worker.abort();
     let _ = worker.await;
 }
+
+#[tokio::test]
+async fn a_failed_followup_delivery_is_the_result_only_when_the_task_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("db")).await.unwrap();
+    let id = start(&store, true).await;
+    let role = store.agents(id).await.unwrap()[0].id;
+    for closed in [false, true] {
+        if closed {
+            store
+                .set_task_status(id, TaskStatus::Succeeded)
+                .await
+                .unwrap();
+            acknowledge(&store, id).await;
+            age(&store, id).await;
+        }
+        let message = Uuid::new_v4();
+        store
+            .send_user_message(id, message, "follow up".into(), vec![], false, None)
+            .await
+            .unwrap();
+        assert!(store.archive_pass(1).await.unwrap().is_none());
+        store
+            .finish_delivery(message, role, Some("workspace missing"))
+            .await
+            .unwrap();
+        if !closed {
+            assert!(row(&store, id).await.unread.is_none());
+            continue;
+        }
+        let latest = row(&store, id).await;
+        assert_eq!(latest.status, TaskStatus::Succeeded);
+        assert_eq!(latest.unread.unwrap().message_id, Some(message));
+        assert!(store.archive_pass(1).await.unwrap().is_none());
+        acknowledge(&store, id).await;
+        store
+            .finish_delivery(message, role, Some("duplicate"))
+            .await
+            .unwrap();
+        assert!(row(&store, id).await.unread.is_none());
+        age(&store, id).await;
+        assert_eq!(store.archive_pass(1).await.unwrap(), Some(Duration::ZERO));
+    }
+}
