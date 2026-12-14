@@ -16,7 +16,12 @@ fn workspace_file_lock(workspace: &Path) -> Arc<RwLock<()>> {
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
     let mut locks = STRUCTURED_FILE_IO.lock().unwrap_or_else(|e| e.into_inner());
-    if locks.len() > 64 {
+    if let Some(lock) = locks.get(&key) {
+        return lock.clone();
+    }
+    // Reclaim idle entries before growing the table. A checked-out lock
+    // always has another owner and cannot be evicted.
+    if locks.len() == locks.capacity() {
         locks.retain(|_, lock| Arc::strong_count(lock) > 1);
     }
     locks.entry(key).or_default().clone()
@@ -423,6 +428,16 @@ fn lcs_diff<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp<'a>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_workspace_lock_survives_other_workspaces_and_aliases() {
+        let root = tempfile::tempdir().unwrap();
+        let active = workspace_file_lock(root.path());
+        for i in 0..100 {
+            let _ = workspace_file_lock(&root.path().join(i.to_string()));
+        }
+        assert!(Arc::ptr_eq(&active, &workspace_file_lock(&root.path().join("."))));
+    }
 
     #[test]
     fn page_reads_validate_only_the_requested_utf8_range() {

@@ -8,7 +8,6 @@ use std::{
 use tokio::{
     sync::{watch, Mutex, MutexGuard},
     task::JoinHandle,
-    time::{interval_at, MissedTickBehavior},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -72,7 +71,12 @@ impl Maintenance {
     /// Wait for admitted work to finish. The gate must already be draining.
     pub async fn idle(&self) {
         let mut active = self.active.subscribe();
-        let _ = active.wait_for(|count| *count == 0).await;
+        let _ = active.wait_for(|count| {
+            if *count > 0 {
+                tracing::debug!(remaining = *count, "waiting for admitted work");
+            }
+            *count == 0
+        }).await;
     }
 
     /// Drain the two independent prerequisites. Only the runtime knows when
@@ -86,9 +90,6 @@ impl Maintenance {
         max_wait: Duration,
     ) -> DrainOutcome {
         let mut idle = std::pin::pin!(self.idle());
-        let period = Duration::from_secs(5);
-        let mut progress = interval_at(tokio::time::Instant::now() + period, period);
-        progress.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let deadline = tokio::time::sleep(max_wait.saturating_sub(admitted_at.elapsed()));
         tokio::pin!(deadline);
         let mut waiting_for_work = true;
@@ -118,14 +119,6 @@ impl Maintenance {
                     tracing::warn!(active = *self.active.borrow(), waiting_for_work, waiting_for_memory,
                         "update drain deadline reached; keeping the old service");
                     break;
-                }
-                _ = progress.tick() => {
-                    tracing::info!(
-                        active = *self.active.borrow(),
-                        admitted_wait_ms = waiting_for_work.then(|| admitted_at.elapsed().as_millis() as u64),
-                        memory_wait_ms = waiting_for_memory.then(|| memory_stop_at.elapsed().as_millis() as u64),
-                        "still draining for server update"
-                    );
                 }
             }
         }
