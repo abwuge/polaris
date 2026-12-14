@@ -387,23 +387,6 @@ fn allow_navigation(url: &str) -> bool {
         || url.starts_with("blob:")
 }
 
-#[cfg(test)]
-mod navigation_tests {
-    use super::allow_navigation;
-
-    #[test]
-    fn allows_app_and_sandbox_preview_urls_only() {
-        assert!(allow_navigation("polaris://app/index.html"));
-        assert!(allow_navigation("about:srcdoc"));
-        assert!(allow_navigation("about:blank"));
-        assert!(allow_navigation("blob:polaris://app/1234"));
-        assert!(!allow_navigation("https://example.com"));
-        assert!(!allow_navigation("http://127.0.0.1:8080/"));
-        assert!(!allow_navigation("file:///etc/passwd"));
-        assert!(!allow_navigation("javascript:alert(1)"));
-    }
-}
-
 fn is_external_http_url(url: &str) -> bool {
     (url.starts_with("https://") || url.starts_with("http://"))
         && !url.bytes().any(|b| b.is_ascii_control() || b == b' ')
@@ -715,4 +698,21 @@ fn server_reachable(server: &ServerJson) -> bool {
     head.starts_with("HTTP/1.1 200")
         && head.contains("\"server_id\"")
         && head.contains("\"protocol\"")
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::allow_navigation;
+
+    #[test]
+    fn allows_app_and_sandbox_preview_urls_only() {
+        assert!(allow_navigation("polaris://app/index.html"));
+        assert!(allow_navigation("about:srcdoc"));
+        assert!(allow_navigation("about:blank"));
+        assert!(allow_navigation("blob:polaris://app/1234"));
+        assert!(!allow_navigation("https://example.com"));
+        assert!(!allow_navigation("http://127.0.0.1:8080/"));
+        assert!(!allow_navigation("file:///etc/passwd"));
+        assert!(!allow_navigation("javascript:alert(1)"));
+    }
 }
