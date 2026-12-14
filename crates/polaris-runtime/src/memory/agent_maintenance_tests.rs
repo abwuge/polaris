@@ -142,6 +142,98 @@ async fn reflection_agent_denies_another_tasks_id_and_never_runs_tools_from_text
 }
 
 #[tokio::test]
+async fn timed_out_reflection_backs_off_then_resumes_smaller_pages_without_losing_budget() {
+    struct StalledAgent;
+
+    #[async_trait::async_trait]
+    impl LlmClient for StalledAgent {
+        fn agent(&self) -> Option<&dyn AgentClient> {
+            Some(self)
+        }
+        async fn complete(&self, _: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+            panic!("expected a native maintenance assignment")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentClient for StalledAgent {
+        async fn start(&self, _: AgentAssignment) -> anyhow::Result<Box<dyn AgentSession>> {
+            std::future::pending().await
+        }
+    }
+
+    let (dir, service, task) = setup().await;
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.memory.reflection_timeout_secs = 1;
+    settings.tuning.reflection_page_kib = 32;
+    service.store.save_app_settings(&settings).await.unwrap();
+    let original: String = (0..6500).map(|n| format!("{n} 观察记录 🧭\n")).collect();
+    let source = service.store.memory_evidence(task, "user_statement", &original).await.unwrap();
+    service.store.memory_enqueue(task).await.unwrap();
+    assert!(service.process_next_job(Some((Arc::new(StalledAgent), binding()))).await.unwrap());
+    let failed = service.snapshot(None, None).await.unwrap().jobs.remove(0);
+    assert_eq!(failed.status, "pending");
+    assert!(failed.message.contains("reflection timed out"), "{}", failed.message);
+    assert_eq!(failed.input_tokens, None);
+    assert!(failed.unconfirmed_tokens > 0);
+    assert_eq!(failed.tokens_used, failed.unconfirmed_tokens);
+    drop(service);
+
+    let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+    let service = MemoryService::new(store.clone(), dir.path().into());
+    let (id, offset, bytes): (String, i64, i64) = sqlx::query_as(
+        "SELECT source_id,next_char,page_bytes FROM memory_reflection_pages WHERE task_id=?",
+    )
+    .bind(task.to_string())
+    .fetch_one(&store.pool)
+    .await
+    .unwrap();
+    assert_eq!(id, source.id);
+    assert_eq!(offset, 0);
+    assert!(bytes > 0 && bytes < i64::from(settings.tuning.reflection_page_kib) * 1024);
+    assert!(!service.process_next_job(Some((Script::new(vec![]), binding()))).await.unwrap());
+
+    // Let only this temp database's retry become due. Preserve the retry marker.
+    sqlx::query("UPDATE memory_jobs SET next_run=unixepoch()-1 WHERE id=?")
+        .bind(&failed.id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let mut joined = String::new();
+    let mut pages = 0;
+    while joined.len() < original.len() {
+        let script = Script::new(vec![vec![Text(r#"{"changes":[]}"#.into()), finish()]]);
+        assert!(service.process_next_job(Some((script.clone(), binding()))).await.unwrap());
+        let assignments = script.assignments.lock().unwrap();
+        let assignment = &assignments[0];
+        let body = assignment.goal.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|v| v["evidence"].is_array()).unwrap();
+        assert_eq!(body["first_source_offset_chars"], joined.chars().count());
+        assert_eq!(body["evidence"][0]["id"], source.id);
+        let chunk = body["evidence"][0]["content"].as_str().unwrap();
+        assert!(!chunk.is_empty() && chunk.len() < original.len());
+        joined.push_str(chunk);
+        assert!(original.starts_with(&joined));
+        pages += 1;
+    }
+    assert_eq!(joined, original);
+    assert!(store.memory_reflection_evidence(task, 1).await.unwrap().is_empty());
+    let done = service.snapshot(None, None).await.unwrap().jobs.remove(0);
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.unconfirmed_tokens, failed.unconfirmed_tokens);
+    assert_eq!(done.input_tokens, Some(40 * pages));
+    assert_eq!(done.output_tokens, Some(3 * pages));
+    assert_eq!(done.cached_input_tokens, Some(12 * pages));
+    assert_eq!(done.tokens_used, failed.unconfirmed_tokens + 43 * pages);
+    let budget: i64 = sqlx::query_scalar("SELECT SUM(tokens) FROM memory_budget")
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(budget, i64::from(done.tokens_used));
+}
+
+#[tokio::test]
 async fn finite_reflection_limits_prevent_agent_dispatch_and_reservation() {
     for (per_call, daily) in [(Some(300), None), (Some(6000), Some(100_000))] {
         let (_dir, service, task) = setup().await;
