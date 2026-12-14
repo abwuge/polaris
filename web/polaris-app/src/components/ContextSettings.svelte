@@ -2,6 +2,7 @@
   import { ChevronDown, SlidersHorizontal } from "@lucide/svelte";
   import { t } from "../lib/i18n";
   import type { ContextSettings, FileSettings } from "../lib/protocol/generated";
+  import { fileFields, fileRange, inRange } from "../lib/runtime-settings";
   import InfoHint from "./InfoHint.svelte";
   import OptionalNumber from "./OptionalNumber.svelte";
 
@@ -82,76 +83,31 @@
     </div>
 
     <div class="setting-rows">
-      <div class="setting-row">
-        <div class="setting-info">
-          <span class="setting-title">
-            <label for="files-max-file-mib"><strong>{t("context.files.maxFileSize")}</strong></label>
-            <InfoHint
-              text={t("context.files.maxFileSizeHint")}
-              label={t("common.helpFor", { label: t("context.files.maxFileSize") })}
-            />
-          </span>
+      {#each fileFields as field (field.key)}
+        {@const id = "files-" + field.key.replaceAll("_", "-")}
+        {@const label = t(`context.files.${field.label}`)}
+        {@const range = fileRange(files, field.key)}
+        {@const invalid = !inRange(files[field.key], range)}
+        <div class="setting-row">
+          <div class="setting-info">
+            <span class="setting-title">
+              <label for={id}><strong>{label}</strong></label>
+              <InfoHint text={t(`context.files.${field.label}Hint`)} label={t("common.helpFor", { label })} />
+            </span>
+            {#if invalid}<span class="field-hint invalid">{t("tuning.integer", range)}</span>{/if}
+          </div>
+          <div class="unit-input compact-unit">
+            <input {id} type="number" {...range} aria-invalid={invalid} bind:value={files[field.key]} />
+            <span class="unit-suffix" aria-hidden="true">{field.key === "max_files" ? t("context.files.filesUnit") : "MiB"}</span>
+          </div>
         </div>
-        <div class="unit-input compact-unit">
-          <input
-            id="files-max-file-mib"
-            type="number"
-            min="1"
-            max="64"
-            bind:value={files.max_file_mib}
-          />
-          <span class="unit-suffix" aria-hidden="true">MiB</span>
-        </div>
-      </div>
-
-      <div class="setting-row">
-        <div class="setting-info">
-          <span class="setting-title">
-            <label for="files-max-files"><strong>{t("context.files.maxFiles")}</strong></label>
-            <InfoHint
-              text={t("context.files.maxFilesHint")}
-              label={t("common.helpFor", { label: t("context.files.maxFiles") })}
-            />
-          </span>
-        </div>
-        <div class="unit-input compact-unit">
-          <input
-            id="files-max-files"
-            type="number"
-            min="1"
-            max="24"
-            bind:value={files.max_files}
-          />
-          <span class="unit-suffix" aria-hidden="true">{t("context.files.filesUnit")}</span>
-        </div>
-      </div>
-
-      <div class="setting-row">
-        <div class="setting-info">
-          <span class="setting-title">
-            <label for="files-max-total-mib"><strong>{t("context.files.maxTotalSize")}</strong></label>
-            <InfoHint
-              text={t("context.files.maxTotalSizeHint")}
-              label={t("common.helpFor", { label: t("context.files.maxTotalSize") })}
-            />
-          </span>
-        </div>
-        <div class="unit-input compact-unit">
-          <input
-            id="files-max-total-mib"
-            type="number"
-            min="1"
-            max="256"
-            bind:value={files.max_total_mib}
-          />
-          <span class="unit-suffix" aria-hidden="true">MiB</span>
-        </div>
-      </div>
+      {/each}
     </div>
   </section>
 {/if}
 
 <style>
+  .invalid { color: var(--status-danger); }
   .settings-card {
     display: flex;
     flex-direction: column;

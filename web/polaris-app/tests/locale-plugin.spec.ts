@@ -83,6 +83,10 @@ test('built Chinese locale plugin translates UI, persists language switching, an
 
   // Switch back to English in Connection & Appearance and verify persistence across reload
   await page.locator('.sidebar').getByRole('button', { name: '设置', exact: true }).click();
+  await page.getByRole('navigation', { name: '设置分类' }).getByRole('button', { name: '运行参数' }).click();
+  await expect(page.getByLabel('默认提示词策略', { exact: true })).toHaveValue('auto');
+  await page.getByRole('searchbox', { name: '按名称或参数名搜索' }).fill('查询向量');
+  await expect(page.getByRole('spinbutton', { name: '查询向量缓存条数' })).toBeVisible();
   await page.getByRole('navigation', { name: '设置分类' }).getByRole('button', { name: '连接与外观' }).click();
   const select = page.locator('#ui-language');
   await expect(select).toHaveValue('zh-CN');

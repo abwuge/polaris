@@ -17,11 +17,14 @@
     RotateCcw,
     X,
   } from "@lucide/svelte";
+  import { tick } from "svelte";
   import type { Session, SettingsTab } from "../lib/session.svelte";
   import type { AppSettings } from "../lib/protocol/generated";
   import { i18n, t } from "../lib/i18n";
   import { protocolLabel, providerPlugins, providerPluginFor } from "../lib/provider-plugin";
   import InfoHint from "./InfoHint.svelte";
+  import { invalidSection } from "../lib/runtime-settings";
+  import RuntimeSettings from "./RuntimeSettings.svelte";
   import PluginSettings from "./PluginSettings.svelte";
   import PrimaryModel from "./PrimaryModel.svelte";
   import RoleBinding from "./RoleBinding.svelte";
@@ -42,6 +45,7 @@
   } = $props();
 
   let draft = $state<AppSettings | null>(null);
+  const invalid = $derived(draft && invalidSection(draft));
   const cappedRoles = $derived(session.cappedAgentRoles(draft));
   let draftProfileId = $state("");
   let selected = $state("");
@@ -52,6 +56,20 @@
   const effectiveTab = $derived<SettingsTab>(
     !session.connected && tab !== "plugins" ? "connection" : tab,
   );
+
+  let rail: HTMLElement;
+  let pane: HTMLDivElement;
+  $effect(() => {
+    rail.querySelector(`[data-settings-tab="${effectiveTab}"]`)?.scrollIntoView({ block: "nearest", inline: "center" });
+    pane.scrollTop = 0;
+  });
+
+  async function reviewInvalid() {
+    if (!invalid) return;
+    setTab(invalid);
+    await tick();
+    pane.querySelector<HTMLInputElement>('input[aria-invalid="true"]')?.focus();
+  }
 
   const item = $derived(
     session.providers.find((p) => p.profile.id === selected) ?? null,
@@ -107,7 +125,7 @@
   }
 
   async function save(): Promise<void> {
-    if (!draft) return;
+    if (!draft || invalid) return;
     busy = true;
     const ok = await session.perform(
       () => session.saveSettings($state.snapshot(draft!)),
@@ -158,6 +176,7 @@
       isDirty &&
       (effectiveTab === "models" ||
         effectiveTab === "execution" ||
+        effectiveTab === "runtime" ||
         effectiveTab === "memory"),
   );
 
@@ -165,6 +184,7 @@
     { id: "models", label: t("settings.tab.models") },
     { id: "execution", label: t("settings.tab.execution") },
     { id: "memory", label: t("settings.tab.memory") },
+    { id: "runtime", label: t("settings.tab.runtime") },
     { id: "plugins", label: t("settings.tab.plugins") },
     { id: "connection", label: t("settings.tab.connection") },
   ]);
@@ -184,11 +204,13 @@
   <div class="settings-body">
     <aside class="settings-sidebar">
       <div class="rail-heading">{t("settings.title")}</div>
-      <nav class="settings-rail" aria-label={t("settings.navLabel")}>
+      <nav bind:this={rail} class="settings-rail" aria-label={t("settings.navLabel")}>
         {#each navItems as nav}
           <button
             type="button"
             class="settings-nav-btn"
+            data-settings-tab={nav.id}
+            aria-current={effectiveTab === nav.id ? "page" : undefined}
             class:active={effectiveTab === nav.id}
             onclick={() => setTab(nav.id)}
           >
@@ -198,6 +220,8 @@
               <Cpu size={15} />
             {:else if nav.id === "memory"}
               <BrainCircuit size={15} />
+            {:else if nav.id === "runtime"}
+              <SlidersHorizontal size={15} />
             {:else if nav.id === "plugins"}
               <Puzzle size={15} />
             {:else}
@@ -210,7 +234,7 @@
     </aside>
 
     <div class="settings-pane">
-      <div class="settings-scroll">
+      <div bind:this={pane} class="settings-scroll">
         <div class="settings-stack">
           <div class="pane-head">
             <h1>{activeNavLabel}</h1>
@@ -521,6 +545,8 @@
                   </div>
                 </div>
               </details>
+            {:else if effectiveTab === "runtime"}
+              <RuntimeSettings {session} bind:settings={draft} />
             {:else}
               <MemorySettings
                 bind:config={draft.memory}
@@ -539,13 +565,19 @@
 
       {#if showSaveFooter}
         <footer class="settings-footer">
-          <span class="dirty-label">{t("settings.unsaved")}</span>
+          {#if invalid}
+            <button class="sm ghost invalid" type="button" onclick={reviewInvalid}>
+              {t("settings.invalidSection", { section: t(`settings.tab.${invalid}`) })}
+            </button>
+          {:else}
+            <span class="dirty-label">{t("settings.unsaved")}</span>
+          {/if}
           <div class="row-gap">
             <button type="button" class="sm ghost" disabled={busy} onclick={discard}>
               <RotateCcw size={13} />
               <span>{t("settings.discard")}</span>
             </button>
-            <button type="button" class="primary sm" disabled={busy} onclick={save}>
+            <button type="button" class="primary sm" disabled={busy || Boolean(invalid)} onclick={save}>
               <Check size={14} />
               <span>{busy ? t("common.saving") : t("settings.save")}</span>
             </button>
@@ -569,7 +601,7 @@
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: 204px minmax(0, 1fr);
+    grid-template-columns: 244px minmax(0, 1fr);
     overflow: hidden;
   }
 
@@ -679,6 +711,8 @@
     flex-direction: column;
     gap: 3px;
   }
+
+  .settings-footer .invalid { color: var(--status-danger); white-space: normal; }
 
   .settings-footer {
     display: flex;
@@ -914,6 +948,7 @@
     .rail-heading {
       display: none;
     }
+    .settings-nav-btn { flex-shrink: 0; }
     .settings-rail {
       flex-direction: row;
       overflow-x: auto;

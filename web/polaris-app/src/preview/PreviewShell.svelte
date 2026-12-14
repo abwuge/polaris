@@ -19,14 +19,6 @@
   let theme = $state<"dark" | "light">("dark");
   let collapsed = $state(false);
 
-  const TAB_INDEX: Record<string, number> = {
-    models: 0,
-    execution: 1,
-    memory: 2,
-    plugins: 3,
-    connection: 4,
-  };
-
   function applyTheme(next: "dark" | "light"): void {
     theme = next;
     document.documentElement.dataset.themeMode = next;
@@ -66,10 +58,7 @@
       await clickWhenReady(".nav-tabs button", 1);
     } else if (next === "settings") {
       await clickWhenReady(".footer-settings-btn");
-      const tabIdx = TAB_INDEX[settingsTab ?? initialTab];
-      if (tabIdx !== undefined) {
-        await clickWhenReady(".settings-nav-btn", tabIdx);
-      }
+      await clickWhenReady(`[data-settings-tab="${CSS.escape(settingsTab ?? initialTab)}"]`);
     }
   }
 

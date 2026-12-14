@@ -60,6 +60,7 @@ export type SettingsTab =
   | "models"
   | "execution"
   | "memory"
+  | "runtime"
   | "plugins"
   | "connection";
 

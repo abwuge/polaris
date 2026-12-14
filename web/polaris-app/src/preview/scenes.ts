@@ -30,7 +30,7 @@ export const PREVIEW_SCENES: PreviewSceneDescriptor[] = [
   { id: "workspace", label: "Workspace", description: "Chat stream, tool rail, attachments, and team inspector" },
   { id: "memory", label: "Memory", description: "Memory records, relationship graph, and conflict states" },
   { id: "todos", label: "Todos", description: "Active and completed project follow-ups" },
-  { id: "settings", label: "Settings", description: "Models, execution/files, memory, plugins, and theme" },
+  { id: "settings", label: "Settings", description: "Models, execution, memory, runtime, plugins, and theme" },
 ];
 
 const WORKSPACE_PRIMARY = "/Users/dev/project/polaris";
