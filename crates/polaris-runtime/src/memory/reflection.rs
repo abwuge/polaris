@@ -1,6 +1,6 @@
 mod evidence;
 
-use super::{lexical_score, query_words, scope, MemoryService};
+use super::{lexical_score, new_memory_path, percent, query_words, scope, MemoryService};
 use crate::{
     llm::{agent_evidence, LlmClient, LlmError, LlmRequest, Message, ModelId, Role},
     store::{Result, StoreError},
@@ -721,12 +721,13 @@ impl MemoryService {
         existing: &[MemoryRecord],
         progress: EvidenceProgress<'_>,
     ) -> Result<()> {
+        let tuning = self.store.tuning();
         let mut prepared = Vec::new();
         for mut proposal in proposals {
             let direct_sources = proposal.source_ids.clone();
             let distinct_from = proposal.distinct_from.clone();
             let Some(witnesses) = self.ground_proposal(&mut proposal).await? else { continue; };
-            if let Some((mut record, version, reason)) = self.prepare_proposal(workspace, proposal).await? {
+            if let Some((mut record, version, reason)) = self.prepare_proposal(workspace, proposal, &tuning).await? {
                 let reason = self.store.prepare_memory_change(&mut record, version, "agent", &reason).await?;
                 prepared.push((record, version, reason, direct_sources, witnesses, distinct_from));
             }
@@ -997,6 +998,7 @@ impl MemoryService {
         &self,
         workspace: &str,
         mut p: MemoryProposal,
+        tuning: &RuntimeTuning,
     ) -> Result<Option<(MemoryRecord, u32, String)>> {
         if !["create", "update", "archive"].contains(&p.action.as_str())
             || (p.action != "archive" && p.purpose.is_none())
@@ -1108,11 +1110,11 @@ impl MemoryService {
             record.content = p.content;
             record.confidence = p
                 .confidence
-                .clamp(0.0, if p.inference { 0.65 } else { 1.0 });
+                .clamp(0.0, if p.inference { percent(tuning.inference_confidence_pct) } else { 1.0 });
             record.inference = p.inference;
             record.status = if p.status == "conflict" {
                 "conflict".into()
-            } else if record.inference || record.confidence < 0.7 {
+            } else if record.inference || record.confidence < percent(tuning.active_confidence_pct) {
                 "tentative".into()
             } else {
                 "active".into()
@@ -1127,11 +1129,7 @@ impl MemoryService {
         }
         record.source_ids = all_sources;
         if record.paths.is_empty() {
-            record.paths.push(MemoryPath {
-                uri: format!("memory://{}", record.id),
-                disclosure: record.title.clone(),
-                priority: 40,
-            });
+            record.paths.push(new_memory_path(&record, tuning));
         }
         if p.action != "create" {
             let old = self.store.memory_record(&record.id).await?;

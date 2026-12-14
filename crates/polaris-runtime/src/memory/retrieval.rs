@@ -27,7 +27,7 @@ pub(super) struct Policy {
 
 impl From<&polaris_core::RuntimeTuning> for Policy {
     fn from(t: &polaris_core::RuntimeTuning) -> Self {
-        let pct = |n: u32| n as f32 / 100.0;
+        use super::percent as pct;
         Self {
             minimum: pct(t.recall_min_pct),
             semantic: pct(t.recall_semantic_pct),

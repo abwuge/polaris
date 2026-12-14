@@ -689,7 +689,7 @@ impl Store {
                     Self::insert_evidence(&mut tx, task, "user_statement", &evidence, false).await?;
                 }
                 record.status = "conflict".into();
-                record.confidence = record.confidence.min(0.5);
+                record.confidence = record.confidence.min(super::percent(self.tuning().conflict_confidence_pct));
                 Self::write_memory_change(&mut tx, record, version, "user", "用户指出此版本内容错误".into()).await?;
             }
         }

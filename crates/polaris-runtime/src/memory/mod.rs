@@ -28,6 +28,18 @@ use uuid::Uuid;
 
 use crate::util::{hash, scope};
 
+fn percent(n: u32) -> f32 {
+    n as f32 / 100.0
+}
+
+fn new_memory_path(record: &MemoryRecord, tuning: &RuntimeTuning) -> MemoryPath {
+    MemoryPath {
+        uri: format!("memory://{}", record.id),
+        disclosure: record.title.clone(),
+        priority: tuning.memory_path_priority as i32,
+    }
+}
+
 /// Authorization and navigation decisions for this model request.
 #[derive(Default)]
 struct HistoryValidation {

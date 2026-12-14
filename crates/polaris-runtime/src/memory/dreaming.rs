@@ -1,14 +1,14 @@
 //! Idle, evidence-grounded consolidation over small groups of existing memories.
 use super::{
-    cosine, lexical_score, query_words, reflection::maintenance_json, valid,
-    MemoryService,
+    cosine, lexical_score, new_memory_path, percent, query_words, reflection::maintenance_json,
+    valid, MemoryService,
 };
 use crate::{
     llm::{LlmClient, LlmRequest, Message, ModelId, Role},
     store::{Result, StoreError},
 };
 use chrono::Utc;
-use polaris_core::{MemoryEvidence, MemoryPath, MemoryRecord, MemorySettings};
+use polaris_core::{AppSettings, MemoryEvidence, MemoryRecord, MemorySettings, RuntimeTuning};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, Sqlite, Transaction};
 use std::{
@@ -116,7 +116,8 @@ impl MemoryService {
         &self,
         model: Option<(Arc<dyn LlmClient>, ModelId)>,
     ) -> Result<bool> {
-        let settings = self.store.load_app_settings().await?.memory;
+        let app = self.store.load_app_settings().await?;
+        let settings = &app.memory;
         if !settings.enabled || settings.maintenance_paused {
             return Ok(false);
         }
@@ -148,7 +149,7 @@ impl MemoryService {
             return Ok(false);
         };
         let anchor: MemoryRecord = serde_json::from_str(&anchor)?;
-        let (records, entries, more_peers) = self.dream_cluster(&anchor, &settings).await?;
+        let (records, entries, more_peers) = self.dream_cluster(&anchor, &app).await?;
         if entries.len() < 2 {
             self.mark_dream_review(&anchor).await?;
             return Ok(false);
@@ -184,7 +185,7 @@ impl MemoryService {
 
         let mut continue_review = false;
         let result = self
-            .resolve_dream(&settings, model, &records, entries, &inputs, &mut continue_review)
+            .resolve_dream(&app, model, &records, entries, &inputs, &mut continue_review)
             .await;
         let (status, message) = match result {
             Ok(true) => ("completed", "已根据历史证据更新记忆".into()),
@@ -229,7 +230,7 @@ impl MemoryService {
     async fn dream_cluster(
         &self,
         anchor: &MemoryRecord,
-        settings: &MemorySettings,
+        app: &AppSettings,
     ) -> Result<(Vec<MemoryRecord>, Vec<Entry>, bool)> {
         let now = Utc::now();
         let Some(entry) = self.dream_entry(anchor).await? else {
@@ -251,30 +252,27 @@ impl MemoryService {
             .fetch_all(&self.store.pool).await?.into_iter()
             .map(|body| serde_json::from_str::<MemoryRecord>(&body))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let ids = std::iter::once(&anchor.id)
-            .chain(pool.iter().map(|r| &r.id))
-            .collect::<Vec<_>>();
-        let vectors = self.dream_vectors(settings, &ids).await?;
-        let anchor_words = query_words(&anchor.title);
-        let anchor_text = format!(
-            "{} {}",
-            anchor.title,
-            anchor.content
-        )
-        .to_lowercase();
+        let tuning = &app.tuning;
+        let vectors = if tuning.dream_semantic_pct == 0 {
+            HashMap::new()
+        } else {
+            let ids = std::iter::once(&anchor.id).chain(pool.iter().map(|r| &r.id)).collect::<Vec<_>>();
+            self.dream_vectors(&app.memory, &ids).await?
+        };
+        let query = (tuning.dream_lexical_pct > 0).then(|| (
+            query_words(&anchor.title),
+            format!("{} {}", anchor.title, anchor.content).to_lowercase(),
+        ));
         let mut ranked = Vec::new();
         for record in pool {
             if valid(&record, now).is_some() || !same_roles(anchor, &record) {
                 continue;
             }
-            let text = format!(
-                "{} {}",
-                record.title,
-                record.content
-            )
-            .to_lowercase();
-            let lexical = lexical_score(&anchor_words, &text)
-                .min(lexical_score(&query_words(&record.title), &anchor_text));
+            let lexical = query.as_ref().map_or(0.0, |(words, anchor_text)| {
+                let text = format!("{} {}", record.title, record.content).to_lowercase();
+                lexical_score(words, &text)
+                    .min(lexical_score(&query_words(&record.title), anchor_text))
+            });
             let semantic = vectors
                 .get(&anchor.id)
                 .into_iter()
@@ -294,10 +292,7 @@ impl MemoryService {
                 .any(|source| anchor.source_ids.contains(source));
             let linked =
                 anchor.related_ids.contains(&record.id) || record.related_ids.contains(&anchor.id);
-            if lexical >= 0.55 || semantic >= 0.86 || shared || linked {
-                let score = lexical.max(semantic)
-                    + if shared { 0.3 } else { 0.0 }
-                    + if linked { 0.2 } else { 0.0 };
+            if let Some(score) = pair_score(tuning, lexical, semantic, shared, linked) {
                 ranked.push((record, score));
             }
         }
@@ -407,13 +402,15 @@ impl MemoryService {
 
     async fn resolve_dream(
         &self,
-        settings: &MemorySettings,
+        app: &AppSettings,
         model: Option<(Arc<dyn LlmClient>, ModelId)>,
         records: &[MemoryRecord],
         mut entries: Vec<Entry>,
         inputs: &[(String, u32)],
         continue_review: &mut bool,
     ) -> Result<bool> {
+        let settings = &app.memory;
+        let tuning = &app.tuning;
         let model = match model {
             Some(model) => model,
             None => {
@@ -440,7 +437,7 @@ impl MemoryService {
             temperature: None,
             max_tokens: settings.reflection_max_tokens,
         };
-        let configured_bytes = self.store.load_app_settings().await?.context.trigger_bytes;
+        let configured_bytes = app.context.trigger_bytes;
         let answer = loop {
             let within_user_budget = configured_bytes.is_none_or(|limit| request.messages[0].content.len() as u64 <= limit);
             let within_model_budget = limits.is_none() || crate::llm::capacity::Room::for_request(&request, limits, None, None).bytes > 0;
@@ -536,7 +533,8 @@ impl MemoryService {
                 record.content = content;
                 record.status = "tentative".into();
                 record.confidence =
-                    0.6_f32.min(support.iter().map(|r| r.confidence).fold(1.0, f32::min));
+                    percent(tuning.generalization_confidence_pct)
+                        .min(support.iter().map(|r| r.confidence).fold(1.0, f32::min));
                 record.inference = true;
                 record.scope_reason = reason.clone();
                 record.valid_from = None;
@@ -549,11 +547,7 @@ impl MemoryService {
                     .collect();
                 record.supersedes.clear();
                 record.source_ids = source_ids;
-                record.paths = vec![MemoryPath {
-                    uri: format!("memory://{}", record.id),
-                    disclosure: record.title.clone(),
-                    priority: 40,
-                }];
+                record.paths = vec![new_memory_path(&record, tuning)];
                 (record, 0, reason)
             }
             decision => {
@@ -645,7 +639,8 @@ impl MemoryService {
                             target.title, target.content, other.title, other.content
                         );
                         record.status = "conflict".into();
-                        record.confidence = target.confidence.min(other.confidence).min(0.5);
+                        record.confidence = target.confidence.min(other.confidence)
+                            .min(percent(tuning.conflict_confidence_pct));
                         record.inference = true;
                         record.supersedes = vec![target.id.clone(), other.id.clone()];
                         record.source_ids = self.store.memory_source_ids(&target.id).await?;
@@ -653,11 +648,7 @@ impl MemoryService {
                             .source_ids
                             .extend(self.store.memory_source_ids(&other.id).await?);
                         record.related_ids.retain(|id| id != &other.id);
-                        record.paths = vec![MemoryPath {
-                            uri: format!("memory://{}", record.id),
-                            disclosure: record.title.clone(),
-                            priority: 40,
-                        }];
+                        record.paths = vec![new_memory_path(&record, tuning)];
                     }
                 }
                 (record, if conflict { 0 } else { target.version }, reason)
@@ -671,6 +662,35 @@ impl MemoryService {
             .await?;
         Ok(true)
     }
+}
+
+fn pair_score(
+    tuning: &RuntimeTuning, lexical: f32, semantic: f32, shared: bool, linked: bool,
+) -> Option<f32> {
+    let matches = (tuning.dream_lexical_pct > 0 && lexical >= percent(tuning.dream_lexical_pct))
+        || (tuning.dream_semantic_pct > 0 && semantic >= percent(tuning.dream_semantic_pct));
+    (matches || shared || linked).then(|| {
+        lexical.max(semantic)
+            + if shared { percent(tuning.dream_shared_pct) } else { 0.0 }
+            + if linked { percent(tuning.dream_linked_pct) } else { 0.0 }
+    })
+}
+
+#[test]
+fn consolidation_thresholds_and_link_bonuses_are_independent() {
+    let mut tuning = RuntimeTuning {
+        dream_lexical_pct: 61, dream_semantic_pct: 90, dream_shared_pct: 25, dream_linked_pct: 50,
+        ..Default::default()
+    };
+    assert_eq!(pair_score(&tuning, 0.60, 0.89, false, false), None);
+    assert_eq!(pair_score(&tuning, 0.61, 0.15, false, false), Some(0.61));
+    assert_eq!(pair_score(&tuning, 0.25, 0.90, false, false), Some(0.90));
+    assert_eq!(pair_score(&tuning, 0.25, 0.10, true, true), Some(1.0));
+    tuning.dream_lexical_pct = 0;
+    tuning.dream_semantic_pct = 0;
+    assert_eq!(pair_score(&tuning, 0.0, 0.0, false, false), None);
+    assert_eq!(pair_score(&tuning, 0.0, 0.0, true, false), Some(0.25));
+    assert_eq!(pair_score(&tuning, 0.0, 0.0, false, true), Some(0.5));
 }
 
 fn same_roles(a: &MemoryRecord, b: &MemoryRecord) -> bool {

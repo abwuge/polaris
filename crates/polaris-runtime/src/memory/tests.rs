@@ -1040,7 +1040,7 @@ async fn locks_conflicts_and_superseding_do_not_leak_old_facts() {
         ..Default::default()
     };
     assert!(m
-        .prepare_proposal(tmp.path().to_str().unwrap(), p)
+        .prepare_proposal(tmp.path().to_str().unwrap(), p, &m.store.tuning())
         .await
         .is_err());
     let mut a = locked.clone();
@@ -1461,6 +1461,11 @@ async fn dream_record(
 #[tokio::test]
 async fn dreaming_generalizes_across_completed_tasks_and_preserves_originals() {
     let (tmp, service, first) = setup().await;
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.tuning.generalization_confidence_pct = 21;
+    settings.tuning.memory_path_priority = 11;
+    settings.tuning.dream_semantic_pct = 0;
+    service.store.save_app_settings(&settings).await.unwrap();
     let one = tmp.path().to_str().unwrap();
     let other = tmp.path().join("second workspace");
     std::fs::create_dir(&other).unwrap();
@@ -1493,6 +1498,8 @@ async fn dreaming_generalizes_across_completed_tasks_and_preserves_originals() {
         .find(|r| r.scope == "global")
         .unwrap();
     assert_eq!(rule.status, "tentative");
+    assert_eq!(rule.confidence, 0.21);
+    assert_eq!(rule.paths[0].priority, 11);
     assert!(rule.inference);
     assert_eq!(rule.source_ids.len(), 2);
     assert_eq!(
@@ -1659,6 +1666,9 @@ async fn dreaming_discovers_an_indexed_pair_and_marks_both_claims_as_disputed() 
         .unwrap();
     let mut settings = service.store.load_app_settings().await.unwrap();
     settings.memory.embedding.provider = Some("fixture".into());
+    settings.tuning.dream_lexical_pct = 0;
+    settings.tuning.dream_semantic_pct = 100;
+    settings.tuning.conflict_confidence_pct = 27;
     service.embeddings.set_providers(std::collections::BTreeMap::from([("fixture".into(), Arc::new(FixtureEmbedding) as Arc<dyn polaris_plugin_sdk::embedding::EmbeddingProvider>)]));
     service.store.save_app_settings(&settings).await.unwrap();
     let key = service.embeddings.key(&settings.memory.embedding);
@@ -1688,6 +1698,7 @@ async fn dreaming_discovers_an_indexed_pair_and_marks_both_claims_as_disputed() 
     assert!(disputed.content.contains(&a.content) && disputed.content.contains(&b.content));
     assert_eq!(disputed.supersedes, vec![a.id.clone(), b.id.clone()]);
     assert_eq!(disputed.source_ids.len(), 2);
+    assert_eq!(disputed.confidence, 0.27);
     let usage = service
         .compose(first, AgentRole::Executor, "warmup cold measurements")
         .await
@@ -1879,6 +1890,51 @@ async fn maintenance_recovers_unclaimed_primary_evidence_and_respects_task_permi
 }
 
 #[tokio::test]
+async fn new_claims_follow_confidence_settings_without_promoting_inferences() {
+    let (workspace, service, task) = setup().await;
+    let project = workspace.path().to_str().unwrap();
+    let user = service.store.memory_evidence(task, "user_statement", "Prefer verified builds").await.unwrap();
+    let tuning = RuntimeTuning {
+        active_confidence_pct: 75, inference_confidence_pct: 87, memory_path_priority: 13,
+        ..Default::default()
+    };
+    for (confidence, inference, expected, status) in [
+        (0.74, false, 0.74, "tentative"),
+        (0.75, false, 0.75, "active"),
+        (0.98, true, 0.87, "tentative"),
+    ] {
+        let p = MemoryProposal {
+            action: "create".into(), purpose: Some(MemoryPurpose::UserPreference),
+            title: "Verified builds".into(), content: "Prefer verified builds".into(),
+            source_ids: vec![user.id.clone()], reason: "Use verified results".into(),
+            confidence, inference, ..Default::default()
+        };
+        let (claim, _, _) = service.prepare_proposal(project, p, &tuning).await.unwrap().unwrap();
+        assert_eq!(claim.confidence, expected);
+        assert_eq!(claim.status, status);
+        assert_eq!(claim.paths[0].priority, 13);
+    }
+}
+
+#[tokio::test]
+async fn feedback_caps_only_the_disputed_revision() {
+    let (workspace, service, task) = setup().await;
+    let store = &service.store;
+    let source = store.memory_evidence(task, "user_statement", "Use the verified build").await.unwrap();
+    let claim = record(workspace.path().to_str().unwrap(), source.id);
+    let item = store.memory_commit(claim, 0, "user", "first").await.unwrap().after;
+    let usage = service.compose(task, AgentRole::Executor, "rust memory recall").await.unwrap();
+    let mut settings = store.load_app_settings().await.unwrap();
+    settings.tuning.conflict_confidence_pct = 23;
+    store.save_app_settings(&settings).await.unwrap();
+    store.memory_usage_feedback(&usage.id, &item.id, "error", "Changed").await.unwrap();
+    let updated = store.memory_record(&item.id).await.unwrap();
+    assert_eq!(updated.status, "conflict");
+    assert_eq!(updated.confidence, 0.23);
+    assert_eq!(updated.version, item.version + 1);
+}
+
+#[tokio::test]
 async fn new_claims_require_primary_evidence_and_user_preferences_require_user_evidence() {
     use super::reflection::MemoryPurpose;
     let (workspace, service, task) = setup().await;
@@ -1892,19 +1948,19 @@ async fn new_claims_require_primary_evidence_and_user_preferences_require_user_e
         title: "preferred workspace".into(), content: "the group chat".into(), purpose: Some(MemoryPurpose::UserPreference),
         reason: "change the next entry point".into(), source_ids: vec![narration.id], ..Default::default()
     };
-    assert!(service.prepare_proposal(project, p.clone()).await.unwrap().is_none());
+    assert!(service.prepare_proposal(project, p.clone(), &service.store.tuning()).await.unwrap().is_none());
     p.source_ids = vec![observation.id.clone()];
-    assert!(service.prepare_proposal(project, p.clone()).await.unwrap().is_none());
+    assert!(service.prepare_proposal(project, p.clone(), &service.store.tuning()).await.unwrap().is_none());
     p.source_ids = vec![user.id];
-    assert!(service.prepare_proposal(project, p.clone()).await.unwrap().is_some());
+    assert!(service.prepare_proposal(project, p.clone(), &service.store.tuning()).await.unwrap().is_some());
     p.purpose = Some(MemoryPurpose::SourceNavigation);
     p.source_ids = vec![observation.id];
     p.content = "Check the observed identifier in verifier.rs".into();
     p.source_locator = "verifier.rs".into();
-    assert!(service.prepare_proposal(project, p.clone()).await.unwrap().is_none());
+    assert!(service.prepare_proposal(project, p.clone(), &service.store.tuning()).await.unwrap().is_none());
     let located = service.store.memory_evidence(task, "tool_observation", "Found the preflight in verifier.rs").await.unwrap();
     p.source_ids = vec![located.id];
-    assert!(service.prepare_proposal(project, p).await.unwrap().is_some());
+    assert!(service.prepare_proposal(project, p, &service.store.tuning()).await.unwrap().is_some());
 }
 
 #[tokio::test]
