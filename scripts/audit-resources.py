@@ -4,7 +4,9 @@
 macOS uses proc_pid_rusage (rusage_info_v4); Linux uses /proc. CPU and I/O are
 cumulative process counters, not SSD NAND writes. Short-lived child processes
 between samples are not observed. Antigravity's existing language server is
-reported separately because it may serve other work.
+reported separately because it may serve other work. On macOS, polaris_webkit
+is a separate scope for WebKit XPCs sharing both coalitions with the desktop
+app. Missing or unrecognized coalition information is never a positive match.
 """
 import argparse
 import ctypes
@@ -59,6 +61,50 @@ def usage(pid):
     }
 
 
+def coalition_ids(pid):
+    # XNU bsd/sys/proc_info_private.h defines PROC_PIDCOALITIONINFO (20):
+    # resource and jetsam IDs (mach/coalition.h), then three reserved u64s.
+    # This private flavor can be unavailable even when libproc is present.
+    info = (ctypes.c_uint64 * 5)()
+    size = ctypes.sizeof(info)
+    if LIBPROC.proc_pidinfo(pid, 20, 0, ctypes.byref(info), size) != size:
+        return None
+    if info[0] and info[1]:
+        return info[0], info[1]
+    return None
+
+
+def webkit_processes(processes):
+    # XPCs have launchd, not the webview host, as their parent. Only use
+    # a launchd-started app as anchor; a CLI can share its shell's coalition.
+    anchors = {}
+    for pid, (parent, path) in processes.items():
+        if parent == 1 and path.endswith(".app/Contents/MacOS/polaris-ui"):
+            ids = coalition_ids(pid)
+            if ids:
+                anchors[ids] = pid
+    matched = {}
+    counts = {"ui_anchors": len(anchors), "matched": 0, "other": 0, "unattributed": 0}
+    for pid, (parent, path) in processes.items():
+        if not (path.startswith("/System/Library/Frameworks/WebKit.framework/")
+                and "/XPCServices/" in path):
+            continue
+        ids = coalition_ids(pid) if anchors else None
+        if ids is None:
+            counts["unattributed"] += 1
+        elif ids not in anchors:
+            counts["other"] += 1
+        else:
+            matched[pid] = {
+                "ppid": parent,
+                "ui_pid": anchors[ids],
+                "resource_coalition_id": ids[0],
+                "jetsam_coalition_id": ids[1],
+            }
+            counts["matched"] += 1
+    return matched, counts
+
+
 def sample(data):
     state = json.loads(data.joinpath("server.json").read_text())
     server = int(state["pid"])
@@ -74,16 +120,25 @@ def sample(data):
         changed = bool(children - selected)
         selected |= children
     records = []
+    webkit, extra = {}, {}
+    if sys.platform == "darwin":
+        webkit, extra["webkit_attribution"] = webkit_processes(processes)
     for pid, (_, name) in processes.items():
-        shared = "Antigravity.app/" in name and name.endswith("/language_server")
-        if pid not in selected and not shared and not name.endswith("/polaris-ui"):
+        if pid in webkit:
+            scope = "polaris_webkit"
+        elif "Antigravity.app/" in name and name.endswith("/language_server"):
+            scope = "shared_antigravity"
+        elif pid in selected or name.endswith("/polaris-ui"):
+            scope = "polaris"
+        else:
             continue
         try:
             records.append({
                 "pid": pid,
                 "name": Path(name).name,
                 "executable": name,
-                "scope": "shared_antigravity" if shared else "polaris",
+                "scope": scope,
+                **webkit.get(pid, {}),
                 **usage(pid),
             })
         except (OSError, ValueError, ProcessLookupError):
@@ -92,7 +147,7 @@ def sample(data):
     for name in ("polaris.db", "polaris.db-wal", "polaris.db-shm"):
         path = data / name
         files[name] = path.stat().st_size if path.exists() else 0
-    return {"time": time.time(), "server_pid": server, "processes": records, "files": files, "cpu_timebase": TIMEBASE if sys.platform == "darwin" else 1}
+    return {"time": time.time(), "server_pid": server, "processes": records, "files": files, "cpu_timebase": TIMEBASE if sys.platform == "darwin" else 1, **extra}
 
 
 def main():
@@ -124,6 +179,8 @@ if sys.platform == "darwin":
     ctypes.CDLL("/usr/lib/libSystem.B.dylib").mach_timebase_info(ctypes.byref(_timebase))
     TIMEBASE = _timebase.numer / _timebase.denom
     LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    LIBPROC.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    LIBPROC.proc_pidinfo.restype = ctypes.c_int
     LIBPROC.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
     LIBPROC.proc_pid_rusage.restype = ctypes.c_int
 if __name__ == "__main__":
