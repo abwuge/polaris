@@ -56,7 +56,7 @@ pub(super) struct Preview {
     tuning: RuntimeTuning,
     args_full: bool,
     target: Option<Target>,
-    secrets: Option<Vec<String>>,
+    secrets: Option<Arc<[String]>>,
     text: String,
     tool_name: Option<String>,
     tool_args: String,
@@ -68,7 +68,7 @@ pub(super) struct Preview {
 pub(super) struct LiveStepGuard {
     text_limit: usize,
     target: Target,
-    secrets: Option<Vec<String>>,
+    secrets: Option<Arc<[String]>>,
     status: String,
 }
 

@@ -4,8 +4,8 @@
 //! before the runtime acts on it. On restart we replay from the event log.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use polaris_core::{
@@ -70,12 +70,6 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-#[derive(Default)]
-pub(crate) struct SecretCache {
-    pub(crate) loaded_at: Option<Instant>,
-    pub(crate) values: Option<Vec<String>>,
-}
-
 /// The active turn, not a historical task status heuristic. A stopped or
 /// failed turn stays here until the same work is continued or a new turn starts.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -136,14 +130,14 @@ pub struct TaskSummary {
 pub struct Store {
     pub(crate) pool: Pool<Sqlite>,
     pub(crate) credentials_dir: PathBuf,
-    pub(crate) secret_cache: Arc<Mutex<SecretCache>>,
+    pub(crate) secret_cache: Arc<tokio::sync::Mutex<Option<crate::secrets::SecretCache>>>,
     pub(crate) tuning: tokio::sync::watch::Sender<polaris_core::RuntimeTuning>,
     pub(crate) settings_writer: Arc<tokio::sync::Mutex<()>>,
     pub(crate) chat_ready: broadcast::Sender<TaskId>,
     updates: broadcast::Sender<TaskUpdate>,
     task_metadata: broadcast::Sender<()>,
     archive_work: Arc<Notify>,
-    memory_changed: broadcast::Sender<()>,
+    memory_changed: tokio::sync::watch::Sender<()>,
     memory_work: Arc<Notify>,
 }
 
@@ -166,30 +160,40 @@ impl Store {
             .filename(path)
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-            .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
-
-        let pool = SqlitePoolOptions::new()
-            .max_connections(8)
-            .connect_with(opts)
-            .await?;
+            .foreign_keys(true);
+        let connect = |tuning: &polaris_core::RuntimeTuning| {
+            let timeout = Duration::from_millis(tuning.db_lock_timeout_ms.into());
+            SqlitePoolOptions::new()
+                .max_connections(tuning.db_connections)
+                .connect_with(opts.clone().busy_timeout(timeout))
+        };
+        // The pool settings live in this database. Reuse the bootstrap pool
+        // unless the saved limits require different connection options.
+        let defaults = polaris_core::RuntimeTuning::default();
+        let mut pool = connect(&defaults).await?;
+        let tuning = Self::initialize_settings_schema(&pool).await?;
+        if tuning.db_connections != defaults.db_connections
+            || tuning.db_lock_timeout_ms != defaults.db_lock_timeout_ms
+        {
+            pool.close().await;
+            pool = connect(&tuning).await?;
+        }
 
         let store = Self {
             pool,
             credentials_dir,
-            secret_cache: Arc::new(Mutex::new(SecretCache::default())),
-            tuning: tokio::sync::watch::channel(Default::default()).0,
+            secret_cache: Default::default(),
+            tuning: tokio::sync::watch::channel(tuning).0,
             settings_writer: Default::default(),
-            chat_ready: broadcast::channel(64).0,
-            updates: broadcast::channel(1024).0,
-            task_metadata: broadcast::channel(64).0,
+            chat_ready: broadcast::channel(tuning.chat_ready_queue as usize).0,
+            updates: broadcast::channel(tuning.task_update_queue as usize).0,
+            task_metadata: broadcast::channel(tuning.task_metadata_queue as usize).0,
             archive_work: Arc::new(Notify::new()),
-            memory_changed: broadcast::channel(64).0,
+            memory_changed: tokio::sync::watch::channel(()).0,
             memory_work: Arc::new(Notify::new()),
         };
         store.initialize_schema().await?;
         store.initialize_chat_schema().await?;
-        store.initialize_settings_schema().await?;
         store.initialize_memory_schema().await?;
         crate::acquisition::initialize(&store).await?;
         store.initialize_todo_schema().await?;
@@ -204,7 +208,7 @@ impl Store {
         self.task_metadata.subscribe()
     }
 
-    pub fn subscribe_memory_changed(&self) -> broadcast::Receiver<()> {
+    pub fn subscribe_memory_changed(&self) -> tokio::sync::watch::Receiver<()> {
         self.memory_changed.subscribe()
     }
 
@@ -245,13 +249,6 @@ impl Store {
 
     pub fn publish_status(&self, task: TaskId, status: TaskStatus) {
         let _ = self.updates.send(TaskUpdate::Status(task, status));
-    }
-
-    pub fn invalidate_secret_cache(&self) {
-        if let Ok(mut cache) = self.secret_cache.lock() {
-            cache.loaded_at = None;
-            cache.values = None;
-        }
     }
 
     /// Leave interrupted work available for explicit continuation in its original task.

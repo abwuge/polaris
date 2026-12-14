@@ -27,10 +27,6 @@ mod task_stream;
 mod agent_tests;
 use task_stream::{build_snapshot, stream_task_updates, task_models};
 
-// Allow one encoded frame per direction. Queue only a small number of unencoded
-// events because snapshots can include a full conversation and inline images.
-const EVENT_QUEUE: usize = 8;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 type Outbound = (Option<u64>, ServerEvent);
 type Output = mpsc::Sender<Outbound>;
 
@@ -56,17 +52,19 @@ impl Reply<'_> {
 }
 
 pub async fn handle_ws(ws: WebSocket, state: AppState) {
+    let write_timeout = Duration::from_secs(state.store.tuning().client_write_secs.into());
     let (mut sender, mut receiver) = ws.split();
+    // At most one encoded frame per direction. Snapshot frames can carry images.
     let (in_tx, in_rx) = mpsc::channel::<String>(1);
     let (raw_out_tx, mut raw_out_rx) = mpsc::channel::<String>(1);
 
     let writer = tokio::spawn(async move {
         while let Some(text) = raw_out_rx.recv().await {
-            if !matches!(tokio::time::timeout(WRITE_TIMEOUT, sender.send(Message::Text(text))).await, Ok(Ok(()))) {
+            if !matches!(tokio::time::timeout(write_timeout, sender.send(Message::Text(text))).await, Ok(Ok(()))) {
                 return;
             }
         }
-        let _ = tokio::time::timeout(WRITE_TIMEOUT, sender.close()).await;
+        let _ = tokio::time::timeout(write_timeout, sender.close()).await;
     });
 
     let reader = tokio::spawn(async move {
@@ -106,7 +104,10 @@ pub async fn handle_text_connection(
     let conn_started = Instant::now();
 
     let mut provider_requests = tokio::task::JoinSet::new();
-    let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(EVENT_QUEUE);
+    let tuning = state.store.tuning();
+    let write_timeout = Duration::from_secs(tuning.client_write_secs.into());
+    let hello_timeout = Duration::from_secs(tuning.client_hello_secs.into());
+    let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(tuning.client_event_queue as usize);
     let writer = tokio::spawn(async move {
         let mut seq = 0;
         while let Some((correlation, payload)) = tokio::select! {
@@ -125,7 +126,7 @@ pub async fn handle_text_connection(
                     break;
                 }
             };
-            if raw_out_tx.send_timeout(text, WRITE_TIMEOUT).await.is_err() {
+            if raw_out_tx.send_timeout(text, write_timeout).await.is_err() {
                 break;
             }
             seq += 1;
@@ -148,7 +149,7 @@ pub async fn handle_text_connection(
         text = async { if authed {
         receiver.recv().await
     } else {
-        match tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv()).await {
+        match tokio::time::timeout(hello_timeout, receiver.recv()).await {
             Ok(msg) => msg,
             Err(_) => {
                 let _ = out_tx.send((
@@ -426,7 +427,7 @@ pub async fn handle_text_connection(
                                     }
                                 }
                                 app.store.put_provider(&profile).await?;
-                                app.store.invalidate_secret_cache();
+                                app.store.invalidate_secret_cache().await;
                                 app.models.invalidate_provider(&id);
                                 Ok::<_, anyhow::Error>(id)
                             }
@@ -488,7 +489,7 @@ pub async fn handle_text_connection(
                 // Provider I/O must not reserve a response slot while waiting.
                 drop(reply);
                 while provider_requests.try_join_next().is_some() {}
-                if provider_requests.len() >= EVENT_QUEUE {
+                if provider_requests.len() >= tuning.client_provider_requests as usize {
                     provider_requests.join_next().await;
                 }
                 let models_service = state.models.clone();
@@ -857,7 +858,7 @@ pub async fn handle_text_connection(
                 .await;
                 match result {
                     Ok(()) => {
-                        state.store.invalidate_secret_cache();
+                        state.store.invalidate_secret_cache().await;
                         state.models.invalidate_provider(&provider_id);
                         reply.ok();
                         state.broadcast_global(ServerEvent::ProvidersChanged);
@@ -3602,6 +3603,22 @@ mod memory_protocol_tests {
             assert!(matches!(frame.payload, ServerEvent::Pong));
         }
         producer.await.unwrap();
+        connection.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hello_deadline_uses_the_new_connection_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let mut settings = AppSettings::default();
+        settings.tuning.client_hello_secs = 1;
+        settings.tuning.client_event_queue = 1;
+        state.store.save_app_settings(&settings).await.unwrap();
+        let (_tx, receiver) = mpsc::channel(1);
+        let (out, mut rx) = mpsc::channel(1);
+        let connection = tokio::spawn(handle_text_connection(receiver, out, state, "test"));
+        assert!(matches!(receive(&mut rx).await.payload,
+            ServerEvent::HelloRejected { reason } if reason == "hello timeout"));
         connection.await.unwrap();
     }
 

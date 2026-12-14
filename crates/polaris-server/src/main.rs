@@ -184,7 +184,7 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
 
     tokio::spawn(store.clone().maintain_archives());
 
-    let (global_tx, _) = broadcast::channel(256);
+    let (global_tx, _) = broadcast::channel(store.tuning().system_event_queue as usize);
     let server_id = uuid::Uuid::new_v4();
     let server_version = env!("CARGO_PKG_VERSION").to_string();
 
@@ -236,19 +236,20 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
 
     let memory_tx = state.global_tx.clone();
     let mut memory_events = store.subscribe_memory_changed();
+    let tuning = store.subscribe_tuning();
     let embedding_status = notify_memory.embeddings.status_changed();
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                res = memory_events.recv() => match res {
-                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => break,
-                },
+                res = memory_events.changed() => if res.is_err() { break; },
                 () = embedding_status.notified() => {}
             }
             // Coalesce bursty memory writes into one client refresh.
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            while memory_events.try_recv().is_ok() {}
+            let delay = tuning.borrow().memory_refresh_ms;
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay.into())).await;
+            }
+            memory_events.borrow_and_update();
             let _ = memory_tx.send(polaris_protocol::ServerEvent::MemoryChanged);
         }
     });
@@ -330,7 +331,8 @@ async fn serve(args: Args, home: PathBuf) -> Result<()> {
                     let memory_stop_at = Instant::now();
                     memory_stop.send_replace(true);
                     let drained = gate.wait_for_update(
-                        &mut memory_job, admitted_at, memory_stop_at, Duration::from_secs(60),
+                        &mut memory_job, admitted_at, memory_stop_at,
+                        Duration::from_secs(store.tuning().update_drain_secs.into()),
                     ).await;
                     if !drained.ready() {
                         // Keep the old stop signal asserted. A maintenance iteration may

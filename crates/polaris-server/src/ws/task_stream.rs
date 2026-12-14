@@ -12,6 +12,7 @@ pub(super) struct TaskProjection {
     progress: ProgressView,
     descendant_seqs: HashMap<TaskId, EventSeq>,
     non_descendants: HashSet<TaskId>,
+    non_descendant_limit: usize,
 }
 
 pub(super) async fn build_snapshot(
@@ -26,7 +27,8 @@ pub(super) async fn build_snapshot(
     ) && std::path::Path::new(&workspace).is_dir();
     let goal = store.get_goal(task.goal_id).await?;
     let stored_title = store.task_title(task_id).await?;
-    let recent_events = store.recent_events(task_id, 500).await?;
+    let tuning = store.tuning();
+    let recent_events = store.recent_events(task_id, tuning.recent_events_limit).await?;
     // Include a title updated after task_title and before the event cursor.
     let title = recent_events
         .iter()
@@ -58,6 +60,7 @@ pub(super) async fn build_snapshot(
         progress: progress.clone(),
         descendant_seqs,
         non_descendants: HashSet::new(),
+        non_descendant_limit: tuning.relation_cache_entries as usize,
     };
     Ok((
         ServerEvent::TaskSnapshot {
@@ -216,8 +219,8 @@ pub(super) async fn stream_task_updates(
                     ) = store
                         .subtree_usage_and_seqs(task, projection.cursor)
                         .await?;
-                } else {
-                    if projection.non_descendants.len() >= 512 {
+                } else if projection.non_descendant_limit > 0 {
+                    if projection.non_descendants.len() >= projection.non_descendant_limit {
                         projection.non_descendants.clear();
                     }
                     projection.non_descendants.insert(other);

@@ -12,7 +12,7 @@ use crate::store::{Result, Store, StoreError};
 use polaris_plugin_sdk::credentials::write_credential;
 
 impl Store {
-    pub(crate) async fn initialize_settings_schema(&self) -> Result<()> {
+    pub(crate) async fn initialize_settings_schema(pool: &sqlx::SqlitePool) -> Result<polaris_core::RuntimeTuning> {
         let stmts = [
             "CREATE TABLE IF NOT EXISTS providers (
                 id TEXT PRIMARY KEY,
@@ -32,18 +32,15 @@ impl Store {
             )",
         ];
         for s in stmts {
-            sqlx::query(s).execute(&self.pool).await?;
+            sqlx::query(s).execute(pool).await?;
         }
-        match self.load_app_settings().await {
-            Ok(settings) => {
-                self.tuning.send_replace(settings.tuning);
-            }
+        match Self::read_app_settings(pool).await {
+            Ok(settings) => Ok(settings.tuning),
             // A damaged row must still be visible to GetSettings and repairable
             // via RestoreDefaultSettings. Never overwrite it at startup.
-            Err(StoreError::Json(_) | StoreError::Invalid(_)) => {}
-            Err(error) => return Err(error),
+            Err(StoreError::Json(_) | StoreError::Invalid(_)) => Ok(Default::default()),
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 
     /// Snapshot once per operation, without querying SQLite on hot paths.
@@ -162,7 +159,7 @@ impl Store {
             .await?;
         tx.commit().await?;
         write_credential(&self.credentials_dir, id, "").map_err(StoreError::Invalid)?;
-        self.invalidate_secret_cache();
+        self.invalidate_secret_cache().await;
         Ok(())
     }
 
@@ -196,8 +193,12 @@ impl Store {
     }
 
     pub async fn load_app_settings(&self) -> Result<AppSettings> {
+        Self::read_app_settings(&self.pool).await
+    }
+
+    async fn read_app_settings(pool: &sqlx::SqlitePool) -> Result<AppSettings> {
         let row = sqlx::query("SELECT value FROM app_settings WHERE key = 'app'")
-            .fetch_optional(&self.pool)
+            .fetch_optional(pool)
             .await?;
         if let Some(r) = row {
             let raw: String = r.get("value");
@@ -406,6 +407,8 @@ mod settings_tests {
         let mut settings = AppSettings::default();
         assert_eq!(observer.tuning(), settings.tuning);
         settings.tuning.command_timeout_secs = 37;
+        settings.tuning.db_connections = 3;
+        settings.tuning.db_lock_timeout_ms = 1_234;
         settings.tuning.prompt_profile = polaris_core::PromptProfile::Gemini;
         store.save_app_settings(&settings).await.unwrap();
         assert_eq!(observer.tuning(), settings.tuning);
@@ -415,6 +418,10 @@ mod settings_tests {
         assert_eq!(observer.tuning(), settings.tuning);
         let reopened = Store::open(&path).await.unwrap();
         assert_eq!(reopened.tuning(), settings.tuning);
+        assert_eq!(reopened.pool.options().get_max_connections(), 3);
+        let lock_wait: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+            .fetch_one(&reopened.pool).await.unwrap();
+        assert_eq!(lock_wait, 1_234);
         assert_eq!(reopened.load_app_settings().await.unwrap().tuning, settings.tuning);
         reopened.save_app_settings(&AppSettings::default()).await.unwrap();
         assert_eq!(reopened.tuning(), polaris_core::RuntimeTuning::default());

@@ -261,7 +261,7 @@ async fn live_reflection_reuses_execution_prefix_and_applies_during_work() {
             if snapshot.jobs.iter().any(|job| job.status == "completed") {
                 break snapshot;
             }
-            updates.recv().await.unwrap();
+            updates.changed().await.unwrap();
         }
     }).await.expect("queued live reflection should wake memory maintenance");
     stop.send(true).unwrap();
