@@ -16,122 +16,142 @@
     {
       "id": "cli-status-seconds",
       "label": "CLI sign-in check (s)",
-      "placeholder": "1–86400",
-      "default": "4"
+      "placeholder": "",
+      "default": "4",
+      "range": [1, 86400]
     },
     {
       "id": "cli-login-seconds",
       "label": "Google sign-in (s)",
-      "placeholder": "1–86400",
-      "default": "270"
+      "placeholder": "",
+      "default": "270",
+      "range": [1, 86400]
     },
     {
       "id": "cli-usage-seconds",
       "label": "Quota lookup (s)",
-      "placeholder": "1–86400",
-      "default": "20"
+      "placeholder": "",
+      "default": "20",
+      "range": [1, 86400]
     },
     {
       "id": "acp-open-seconds",
       "label": "ACP startup and model list (s)",
-      "placeholder": "1–86400",
-      "default": "45"
+      "placeholder": "",
+      "default": "45",
+      "range": [1, 86400]
     },
     {
       "id": "acp-idle-seconds",
       "label": "ACP progress timeout (s)",
-      "placeholder": "1–86400",
-      "default": "300"
+      "placeholder": "",
+      "default": "300",
+      "range": [1, 86400]
     },
     {
       "id": "acp-write-seconds",
       "label": "ACP write timeout (s)",
-      "placeholder": "1–86400",
-      "default": "15"
+      "placeholder": "",
+      "default": "15",
+      "range": [1, 86400]
     },
     {
       "id": "acp-close-seconds",
       "label": "ACP shutdown (s)",
-      "placeholder": "1–86400",
-      "default": "3"
+      "placeholder": "",
+      "default": "3",
+      "range": [1, 86400]
     },
     {
       "id": "session-close-seconds",
       "label": "Session shutdown (s)",
-      "placeholder": "1–86400",
-      "default": "5"
+      "placeholder": "",
+      "default": "5",
+      "range": [1, 86400]
     },
     {
       "id": "poll-seconds",
       "label": "Event poll timeout (s)",
-      "placeholder": "1–86400",
-      "default": "10"
+      "placeholder": "",
+      "default": "10",
+      "range": [1, 86400]
     },
     {
       "id": "poll-batch",
       "label": "Events per poll",
-      "placeholder": "1–4096",
-      "default": "64"
+      "placeholder": "",
+      "default": "64",
+      "range": [1, 4096]
     },
     {
       "id": "event-queue",
       "label": "Queued events",
-      "placeholder": "1–4096",
-      "default": "128"
+      "placeholder": "",
+      "default": "128",
+      "range": [1, 4096]
     },
     {
       "id": "message-queue",
       "label": "Queued follow-ups",
-      "placeholder": "1–512",
-      "default": "16"
+      "placeholder": "",
+      "default": "16",
+      "range": [1, 512]
     },
     {
       "id": "acp-frame-kib",
       "label": "ACP frame limit (KiB)",
-      "placeholder": "1–16384",
-      "default": "16384"
+      "placeholder": "",
+      "default": "16384",
+      "range": [1, 16384]
     },
     {
       "id": "mcp-clients",
       "label": "MCP connections",
-      "placeholder": "1–256",
-      "default": "64"
+      "placeholder": "",
+      "default": "64",
+      "range": [1, 256]
     },
     {
       "id": "mcp-header-seconds",
       "label": "MCP header timeout (s)",
-      "placeholder": "1–86400",
-      "default": "10"
+      "placeholder": "",
+      "default": "10",
+      "range": [1, 86400]
     },
     {
       "id": "mcp-body-seconds",
       "label": "MCP body timeout (s)",
-      "placeholder": "1–86400",
-      "default": "10"
+      "placeholder": "",
+      "default": "10",
+      "range": [1, 86400]
     },
     {
       "id": "mcp-body-kib",
       "label": "MCP request limit (KiB)",
-      "placeholder": "1–8192",
-      "default": "8192"
+      "placeholder": "",
+      "default": "8192",
+      "range": [1, 8192]
     },
     {
       "id": "mcp-inline-bytes",
       "label": "MCP result page (bytes)",
-      "placeholder": "512–10240",
-      "default": "10240"
+      "placeholder": "",
+      "default": "10240",
+      "range": [512, 10240]
     },
     {
       "id": "mcp-before-bytes",
       "label": "Before a search hit (bytes)",
-      "placeholder": "0–10240",
-      "default": "160"
+      "placeholder": "",
+      "default": "160",
+      "range": [0, 10240]
     },
     {
       "id": "mcp-after-bytes",
       "label": "After a search hit (bytes)",
-      "placeholder": "0–10240",
-      "default": "480"
+      "placeholder": "",
+      "default": "480",
+      "range": [0, 10240]
     }
   ],
   "browser_extension": false

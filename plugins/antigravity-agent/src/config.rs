@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{ensure, Context, Result};
-use serde::Deserialize;
+use polaris_plugin_sdk::plugin_io::PluginConfiguration;
 
 #[derive(Debug)]
 pub struct Config {
@@ -34,42 +34,17 @@ pub struct PageLimits {
     pub after: usize,
 }
 
-// agy 1.5.29/1.5.30 replace larger text with a file path. Roles cannot open
-// those files, so a smaller page is allowed but a larger one is not.
-const AGY_TEXT_LIMIT: usize = 10 * 1024;
-
-#[derive(Deserialize)]
-struct Manifest {
-    settings: Vec<Field>,
-}
-
-#[derive(Deserialize)]
-struct Field {
-    id: String,
-    default: String,
-}
+const PLUGIN: &str = include_str!("../plugin.json");
 
 impl Config {
     pub fn defaults() -> Result<Self> {
-        let manifest: Manifest = serde_json::from_str(include_str!("../plugin.json"))?;
-        Self::parse(
-            manifest
-                .settings
-                .into_iter()
-                .map(|field| (field.id, field.default))
-                .collect(),
-        )
+        Self::parse(PluginConfiguration::defaults(PLUGIN)?)
     }
 
-    pub fn parse(mut values: BTreeMap<String, String>) -> Result<Self> {
-        let mut number = |id: &str, min: usize, max: usize| -> Result<usize> {
-            values
-                .remove(id)
-                .and_then(|raw| raw.trim().parse::<usize>().ok())
-                .filter(|n| (min..=max).contains(n))
-                .with_context(|| format!("{id} 应为 {min}–{max} 之间的整数"))
-        };
-        let mut seconds = |id: &str| number(id, 1, 86400).map(|n| Duration::from_secs(n as u64));
+    pub fn parse(settings: BTreeMap<String, String>) -> Result<Self> {
+        let mut values: BTreeMap<String, usize> = PluginConfiguration::decode(PLUGIN, &settings)?;
+        let mut number = |id: &str| values.remove(id).with_context(|| format!("Missing {id}"));
+        let mut seconds = |id: &str| number(id).map(|n| Duration::from_secs(n as u64));
         let config = Self {
             status: seconds("cli-status-seconds")?,
             login: seconds("cli-login-seconds")?,
@@ -82,16 +57,16 @@ impl Config {
             poll: seconds("poll-seconds")?,
             header: seconds("mcp-header-seconds")?,
             body: seconds("mcp-body-seconds")?,
-            batch: number("poll-batch", 1, 4096)?,
-            events: number("event-queue", 1, 4096)?,
-            messages: number("message-queue", 1, 512)?,
-            frame_bytes: number("acp-frame-kib", 1, 16384)? * 1024,
-            clients: number("mcp-clients", 1, 256)?,
-            body_bytes: number("mcp-body-kib", 1, 8192)? * 1024,
+            batch: number("poll-batch")?,
+            events: number("event-queue")?,
+            messages: number("message-queue")?,
+            frame_bytes: number("acp-frame-kib")? * 1024,
+            clients: number("mcp-clients")?,
+            body_bytes: number("mcp-body-kib")? * 1024,
             page: PageLimits {
-                inline: number("mcp-inline-bytes", 512, AGY_TEXT_LIMIT)?,
-                before: number("mcp-before-bytes", 0, AGY_TEXT_LIMIT)?,
-                after: number("mcp-after-bytes", 0, AGY_TEXT_LIMIT)?,
+                inline: number("mcp-inline-bytes")?,
+                before: number("mcp-before-bytes")?,
+                after: number("mcp-after-bytes")?,
             },
         };
         ensure!(values.is_empty(), "Antigravity 配置包含未知字段");
@@ -116,26 +91,15 @@ mod tests {
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../plugin.json")).unwrap();
         let fields = manifest["settings"].as_array().unwrap();
-        let defaults: BTreeMap<String, String> = fields
-            .iter()
-            .map(|field| {
-                (
-                    field["id"].as_str().unwrap().to_owned(),
-                    field["default"].as_str().unwrap().to_owned(),
-                )
-            })
-            .collect();
+        let defaults = PluginConfiguration::defaults(PLUGIN).unwrap();
         assert_eq!(fields.len(), defaults.len());
-        assert_eq!(Config::defaults().unwrap().page.inline, AGY_TEXT_LIMIT);
+        // Larger ACP results are replaced with an inaccessible file path.
+        assert_eq!(Config::defaults().unwrap().page.inline, 10 * 1024);
         for field in fields {
             let id = field["id"].as_str().unwrap();
-            let (min, max) = field["placeholder"]
-                .as_str()
-                .unwrap()
-                .split_once('–')
-                .unwrap();
-            let min: usize = min.parse().unwrap();
-            let max: usize = max.parse().unwrap();
+            let min = field["range"][0].as_u64().unwrap() as usize;
+            let max = field["range"][1].as_u64().unwrap() as usize;
+            if id == "mcp-inline-bytes" { assert_eq!(max, 10 * 1024); }
             for value in [min.checked_sub(1), Some(max + 1), None] {
                 let mut settings = defaults.clone();
                 settings.insert(

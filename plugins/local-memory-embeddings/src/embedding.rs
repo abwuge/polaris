@@ -4,7 +4,9 @@ use fastembed::{
     InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel,
 };
 use futures_util::StreamExt;
+use polaris_plugin_sdk::plugin_io::PluginConfiguration;
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct LocalConfig {
     pub model_dir: String,
     pub cpu_threads: usize,
@@ -18,58 +20,18 @@ pub struct LocalConfig {
     pub download_timeout_secs: u64,
 }
 
+const PLUGIN: &str = include_str!("../plugin.json");
+
 impl Default for LocalConfig {
     fn default() -> Self {
-        // The manifest is also the settings editor's source of defaults.
-        let manifest: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
-        let settings = manifest["settings"].as_array().unwrap().iter()
-            .map(|field| (
-                field["id"].as_str().unwrap().to_owned(),
-                field["default"].as_str().unwrap().to_owned(),
-            ))
-            .collect();
+        let settings = PluginConfiguration::defaults(PLUGIN).expect("embedded plugin manifest");
         Self::parse(&settings).expect("valid embedded plugin settings")
     }
 }
 
 impl LocalConfig {
     pub fn parse(settings: &std::collections::BTreeMap<String, String>) -> Result<Self, String> {
-        let text = |key: &str| settings.get(key).ok_or_else(|| format!("missing {key} setting"));
-        let number = |key: &str| text(key)?.parse::<u64>().map_err(|_| format!("{key} must be an integer"));
-        let positive = |key: &str| {
-            let n = number(key)?;
-            if n == 0 { Err(format!("{key} must be positive")) } else { Ok(n) }
-        };
-        let size = |key: &str| usize::try_from(positive(key)?).map_err(|_| format!("{key} is too large"));
-        let config = Self {
-            model_dir: text("model-dir")?.clone(),
-            cpu_threads: size("cpu-threads")?,
-            query_batch_size: size("query-batch-size")?,
-            background_batch_size: size("background-batch-size")?,
-            idle_unload_secs: number("idle-unload-secs")?,
-            download_concurrency: size("download-concurrency")?,
-            download_range_mib: positive("download-range-mib")?,
-            large_download_threshold_mib: positive("large-download-threshold-mib")?,
-            connect_timeout_secs: positive("connect-timeout-secs")?,
-            download_timeout_secs: positive("download-timeout-secs")?,
-        };
-        for (key, mib) in [
-            ("download-range-mib", config.download_range_mib),
-            ("large-download-threshold-mib", config.large_download_threshold_mib),
-        ] {
-            usize::try_from(mib.checked_mul(1024 * 1024).ok_or_else(|| format!("{key} is too large"))?)
-                .map_err(|_| format!("{key} is too large"))?;
-        }
-        for (key, seconds) in [
-            ("idle-unload-secs", config.idle_unload_secs),
-            ("connect-timeout-secs", config.connect_timeout_secs),
-            ("download-timeout-secs", config.download_timeout_secs),
-        ] {
-            if Instant::now().checked_add(Duration::from_secs(seconds)).is_none() {
-                return Err(format!("{key} is too large"));
-            }
-        }
-        Ok(config)
+        PluginConfiguration::decode(PLUGIN, settings).map_err(|error| error.to_string())
     }
 }
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -739,11 +701,7 @@ mod tests {
 
     #[test]
     fn manifest_defaults_parse_and_invalid_resource_settings_are_rejected() {
-        let manifest: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
-        let settings: std::collections::BTreeMap<String, String> = manifest["settings"]
-            .as_array().unwrap().iter()
-            .map(|field| (field["id"].as_str().unwrap().to_owned(), field["default"].as_str().unwrap().to_owned()))
-            .collect();
+        let settings = PluginConfiguration::defaults(PLUGIN).unwrap();
         let parsed = LocalConfig::parse(&settings).unwrap();
         assert!(parsed == LocalConfig::default());
         for key in ["cpu-threads", "query-batch-size", "background-batch-size",
@@ -751,6 +709,11 @@ mod tests {
             "connect-timeout-secs", "download-timeout-secs"] {
             let mut invalid = settings.clone();
             invalid.insert(key.into(), "0".into());
+            assert!(LocalConfig::parse(&invalid).is_err(), "{key}");
+        }
+        for key in ["cpu-threads", "query-batch-size", "download-concurrency", "idle-unload-secs"] {
+            let mut invalid = settings.clone();
+            invalid.insert(key.into(), "999999999".into());
             assert!(LocalConfig::parse(&invalid).is_err(), "{key}");
         }
         let mut unlimited_idle = settings.clone();

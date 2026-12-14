@@ -15,56 +15,65 @@
     {
       "id": "cpu-threads",
       "label": "CPU Threads",
-      "placeholder": "Positive integer",
-      "default": "2"
+      "placeholder": "",
+      "default": "2",
+      "range": [1, 128]
     },
     {
       "id": "query-batch-size",
       "label": "Query Batch Size",
-      "placeholder": "Positive integer",
-      "default": "4"
+      "placeholder": "",
+      "default": "4",
+      "range": [1, 64]
     },
     {
       "id": "background-batch-size",
       "label": "Background Batch Size",
-      "placeholder": "Positive integer; smaller batches let queries preempt indexing",
-      "default": "1"
+      "placeholder": "Smaller batches let queries interrupt indexing sooner",
+      "default": "1",
+      "range": [1, 64]
     },
     {
       "id": "idle-unload-secs",
       "label": "Unload Model After Idle (seconds)",
       "placeholder": "0 keeps the model loaded",
-      "default": "300"
+      "default": "300",
+      "range": [0, 604800]
     },
     {
       "id": "download-concurrency",
       "label": "Download Concurrency",
-      "placeholder": "Positive integer",
-      "default": "4"
+      "placeholder": "",
+      "default": "4",
+      "range": [1, 32]
     },
     {
       "id": "download-range-mib",
       "label": "Download Range Size (MiB)",
-      "placeholder": "Positive integer",
-      "default": "8"
+      "placeholder": "",
+      "default": "8",
+      "range": [1, 128]
     },
     {
       "id": "large-download-threshold-mib",
       "label": "Parallel Download Threshold (MiB)",
-      "placeholder": "Positive integer",
-      "default": "64"
+      "placeholder": "",
+      "default": "64",
+      "range": [1, 4095]
     },
     {
       "id": "connect-timeout-secs",
       "label": "Connection Timeout (seconds)",
-      "placeholder": "Positive integer",
-      "default": "15"
+      "placeholder": "",
+      "default": "15",
+      "range": [1, 3600]
     },
     {
       "id": "download-timeout-secs",
       "label": "Download Timeout (seconds)",
-      "placeholder": "Positive integer",
-      "default": "600"
+      "placeholder": "",
+      "default": "600",
+      "range": [1, 86400]
     }
   ],
   "browser_extension": false,
