@@ -129,6 +129,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "recall_duplicate_pct": 90,
     "recall_shared_pct": 35,
     "recall_similarity_pct": 97,
+    "reflection_page_kib": 32,
     "reflection_preview_kib": 1,
     "reflection_diagnostic_kib": 4,
     "reflection_retries": 2,
@@ -744,6 +745,12 @@ export const TUNING_GROUPS = [
     "key": "reflection",
     "applies": "cycle",
     "fields": [
+      {
+        "key": "reflection_page_kib",
+        "min": 0,
+        "max": 65536,
+        "unit": "KiB"
+      },
       {
         "key": "reflection_preview_kib",
         "min": 1,

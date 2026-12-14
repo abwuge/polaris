@@ -78,6 +78,36 @@ test('search, validate and save one shared draft with exact-model prompt overrid
   await expect(page.getByLabel('layout-model', { exact: true })).toHaveValue('gemini');
 });
 
+test('runtime reflection pages and per-request timeout share one validated draft', async ({ page }) => {
+  const saved = await runtime(page);
+  const save = page.getByRole('button', { name: 'Save Settings' });
+  await page.getByRole('searchbox').fill('reflection_page_kib');
+  const budget = page.locator('#runtime-reflection_page_kib');
+  await expect(budget).toHaveValue('32');
+  await budget.fill('65537');
+  await expect(save).toBeDisabled();
+  await budget.fill('0');
+  await expect(save).toBeEnabled();
+  await budget.fill('16');
+  await page.locator('[data-settings-tab="memory"]').click();
+  await page.getByText('Recall & Reflection Limits', { exact: true }).click();
+  const timeout = page.locator('#mem-timeout');
+  await expect(timeout).toHaveValue(String(fixtureSettings().memory.reflection_timeout_secs));
+  for (const invalid of ['', '0', '2.5']) {
+    await timeout.fill(invalid);
+    await expect(timeout).toHaveAttribute('aria-invalid', 'true');
+    await expect(save).toBeDisabled();
+  }
+  await page.locator('[data-settings-tab="runtime"]').click();
+  await page.getByRole('button', { name: 'Check Memory' }).click();
+  await expect(timeout).toBeFocused();
+  await timeout.fill('45');
+  await save.click();
+  await expect.poll(() => saved.length).toBe(1);
+  expect(saved[0].tuning.reflection_page_kib).toBe(16);
+  expect(saved[0].memory.reflection_timeout_secs).toBe(45);
+});
+
 test('file limits use the same bounds as the server and total size covers a single file', async ({ page }) => {
   await runtime(page);
   await page.locator('[data-settings-tab="execution"]').click();

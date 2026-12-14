@@ -44,8 +44,13 @@ export function inRange(value: number, { min, max }: { min: number; max: number 
   return Number.isSafeInteger(value) && value >= min && value <= max;
 }
 
+export function validReflectionTimeout(seconds: number) {
+  return Number.isSafeInteger(seconds) && seconds > 0;
+}
+
 // The same draft is shared across settings tabs, including collapsed groups.
-export function invalidSection({ tuning, files }: AppSettings) {
+export function invalidSection({ tuning, files, memory }: AppSettings) {
+  if (!validReflectionTimeout(memory.reflection_timeout_secs)) return "memory";
   if (fileFields.some(({ key }) => !inRange(files[key], fileRange(files, key)))) return "execution";
   if (TUNING_GROUPS.some(({ fields }) => fields.some((field) => !inRange(tuning[field.key], field)))) {
     return "runtime";

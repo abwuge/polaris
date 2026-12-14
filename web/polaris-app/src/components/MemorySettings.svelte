@@ -13,6 +13,7 @@
     PluginManifest,
   } from "../lib/protocol/generated";
   import { t, tDynamic } from "../lib/i18n";
+  import { validReflectionTimeout } from "../lib/runtime-settings";
   import InfoHint from "./InfoHint.svelte";
   import OptionalNumber from "./OptionalNumber.svelte";
 
@@ -28,9 +29,10 @@
     embeddingPlugins: PluginManifest[];
   } = $props();
 
+  const invalidTimeout = $derived(!validReflectionTimeout(config.reflection_timeout_secs));
   let limitsOpen = $state(false);
   $effect(() => {
-    if (agentConflict) limitsOpen = true;
+    if (agentConflict || invalidTimeout) limitsOpen = true;
   });
 </script>
 
@@ -174,16 +176,23 @@
         bind:value={config.reflection_daily_tokens}
       />
       <div class="field">
-        <label class="field-label" for="mem-timeout">{t("memorySettings.timeout")}</label>
+        <div class="field-label">
+          <label for="mem-timeout">{t("memorySettings.timeout")}</label>
+          <InfoHint text={t("memorySettings.timeoutHint")} label={t("common.helpFor", { label: t("memorySettings.timeout") })} align="end" />
+        </div>
         <div class="unit-input">
           <input
             id="mem-timeout"
             type="number"
             min="1"
+            step="1"
+            required
+            aria-invalid={invalidTimeout}
             bind:value={config.reflection_timeout_secs}
           />
           <span class="unit-suffix" aria-hidden="true">{t("settings.limits.seconds")}</span>
         </div>
+        {#if invalidTimeout}<span class="warn-hint">{t("memorySettings.timeoutInvalid")}</span>{/if}
       </div>
     </div>
 

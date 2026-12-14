@@ -187,6 +187,7 @@ runtime_tuning! {
         recall_similarity_pct: 97, 1..=100, "%";
     }
     reflection(cycle) {
+        reflection_page_kib: 32, 0..=65_536, "KiB";
         reflection_preview_kib: 1, 1..=256, "KiB";
         reflection_diagnostic_kib: 4, 1..=256, "KiB";
         reflection_retries: 2, 0..=12, "";
