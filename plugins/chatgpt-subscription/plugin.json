@@ -12,6 +12,35 @@
     "usage_url": "https://chatgpt.com/settings/usage",
     "cost_description": "subscription quota"
   },
-  "settings": [],
+  "settings": [
+    {
+      "id": "account-timeout-secs",
+      "label": "Account requests (s)",
+      "placeholder": "",
+      "default": "60",
+      "range": [1, 3600]
+    },
+    {
+      "id": "login-timeout-secs",
+      "label": "Browser sign-in wait (s)",
+      "placeholder": "",
+      "default": "300",
+      "range": [1, 86400]
+    },
+    {
+      "id": "callback-timeout-secs",
+      "label": "Sign-in callback read (s)",
+      "placeholder": "",
+      "default": "5",
+      "range": [1, 300]
+    },
+    {
+      "id": "refresh-margin-secs",
+      "label": "Refresh before expiry (s)",
+      "placeholder": "",
+      "default": "60",
+      "range": [0, 900]
+    }
+  ],
   "browser_extension": false
 }

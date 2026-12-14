@@ -18,7 +18,7 @@ async fn main() -> Result<()> {
     let home = std::env::var_os("POLARIS_CREDENTIALS_DIR").context("missing POLARIS_CREDENTIALS_DIR")?;
     let policy = plugin_io::WorkerPolicy::from_host()?;
     let provider = Arc::new(chatgpt::ChatGptProvider {
-        auth: chatgpt::ChatGptAuth::new(home.into()),
+        auth: chatgpt::ChatGptAuth::new(home.into())?,
         transport: polaris_responses::Transport::new(policy.model_connect, policy.model_idle),
     });
     let attempts = Arc::new(Mutex::new(HashMap::new()));
@@ -30,6 +30,11 @@ async fn main() -> Result<()> {
         async move {
             Ok(match method.as_str() {
                 "describe" => json!([plugin_io::VERSION, "chatgpt-subscription"]),
+                "configure" => {
+                    let config: plugin_io::PluginConfiguration = serde_json::from_value(data)?;
+                    provider.auth.configure(&config.settings)?;
+                    json!(())
+                }
                 "ready" => json!(provider.ready(&serde_json::from_value(data)?).await?),
                 "account" => json!(
                     provider

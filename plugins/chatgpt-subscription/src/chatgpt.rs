@@ -5,10 +5,16 @@ use chrono::Utc;
 use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
 use polaris_core::{ModelOption, ProviderAccount};
 use polaris_plugin_sdk::credentials::{read_credential, write_credential, write_credential_with_secrets};
-use reqwest::{Client, Url};
+use polaris_plugin_sdk::plugin_io::PluginConfiguration;
+use reqwest::{Client, Method, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -65,7 +71,19 @@ struct Discovery {
     revocation_endpoint: String,
 }
 
+const MANIFEST: &str = include_str!("../plugin.json");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct AuthLimits {
+    account_timeout_secs: u64,
+    login_timeout_secs: u64,
+    callback_timeout_secs: u64,
+    refresh_margin_secs: i64,
+}
+
 pub struct ChatGptAuth {
+    limits: RwLock<AuthLimits>,
     root: PathBuf,
     http: Client,
     // One owner for rotating tokens, shared by business and reflection clients.
@@ -83,17 +101,32 @@ pub struct LoginAttempt {
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 impl ChatGptAuth {
-    pub fn new(root: PathBuf) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(root: PathBuf) -> Result<Arc<Self>> {
+        let defaults = PluginConfiguration::defaults(MANIFEST)?;
+        Ok(Arc::new(Self {
             root,
-            http: Client::builder()
-                .timeout(Duration::from_secs(60))
-                .build()
-                .expect("HTTP client"),
+            limits: RwLock::new(PluginConfiguration::decode(MANIFEST, &defaults)?),
+            http: Client::builder().build()?,
             registrations: Mutex::new(None),
             login: Arc::new(Mutex::new(())),
-        })
+        }))
     }
+
+    pub fn configure(&self, values: &BTreeMap<String, String>) -> Result<()> {
+        let limits = PluginConfiguration::decode(MANIFEST, values)?;
+        *self.limits.write().unwrap() = limits;
+        Ok(())
+    }
+
+    fn limits(&self) -> AuthLimits {
+        *self.limits.read().unwrap()
+    }
+
+    fn request(&self, method: Method, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.http.request(method, url)
+            .timeout(Duration::from_secs(self.limits().account_timeout_secs))
+    }
+
     fn load(&self, records: &mut Option<HashMap<String, Registration>>) -> Result<()> {
         if records.is_none() {
             *records = Some(
@@ -205,7 +238,7 @@ impl ChatGptAuth {
         })
     }
     pub async fn finish(&self, attempt: LoginAttempt) -> Result<(String, ProviderAccount)> {
-        tokio::time::timeout(Duration::from_secs(300), self.receive_callback(attempt))
+        tokio::time::timeout(Duration::from_secs(self.limits().login_timeout_secs), self.receive_callback(attempt))
             .await
             .context("ChatGPT 登录超时，请重新登录")?
     }
@@ -213,7 +246,7 @@ impl ChatGptAuth {
         loop {
             let (mut socket, _) = attempt.listener.accept().await?;
             let mut request = Vec::new();
-            let read = tokio::time::timeout(Duration::from_secs(5), async {
+            let read = tokio::time::timeout(Duration::from_secs(self.limits().callback_timeout_secs), async {
                 while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
                     let byte = socket.read_u8().await?;
                     request.push(byte);
@@ -283,8 +316,7 @@ impl ChatGptAuth {
         )?;
         let code = params.get("code").context("授权码缺失")?;
         let tokens: TokenSet = self
-            .http
-            .post(TOKEN_URL)
+            .request(Method::POST, TOKEN_URL)
             .form(&[
                 ("grant_type", "authorization_code"),
                 ("client_id", client_id),
@@ -348,8 +380,7 @@ impl ChatGptAuth {
     }
     async fn discovery(&self) -> Result<Discovery> {
         let discovery: Discovery = self
-            .http
-            .get(format!("{ISSUER}/.well-known/openid-configuration"))
+            .request(Method::GET, format!("{ISSUER}/.well-known/openid-configuration"))
             .send()
             .await?
             .error_for_status()?
@@ -363,8 +394,7 @@ impl ChatGptAuth {
     async fn verify_identity(&self, token: &str, client_id: &str, nonce: &str) -> Result<Identity> {
         let discovery = self.discovery().await?;
         let jwks: JwkSet = self
-            .http
-            .get(discovery.jwks_uri)
+            .request(Method::GET, discovery.jwks_uri)
             .send()
             .await?
             .error_for_status()?
@@ -380,14 +410,13 @@ impl ChatGptAuth {
         if !registration.account().authorized {
             bail!("请授权 Polaris 使用 ChatGPT 订阅");
         }
-        if registration.expires_at <= Utc::now().timestamp() + 60 {
+        if registration.expires_at <= Utc::now().timestamp() + self.limits().refresh_margin_secs {
             let refresh = registration
                 .refresh_token
                 .as_deref()
                 .context("ChatGPT 登录已过期，请重新登录")?;
             let response = self
-                .http
-                .post(TOKEN_URL)
+                .request(Method::POST, TOKEN_URL)
                 .form(&[
                     ("grant_type", "refresh_token"),
                     ("client_id", registration.client_id.as_str()),
@@ -448,8 +477,7 @@ impl ChatGptAuth {
         }
         let token = self.access_token(id).await?;
         let catalog: Catalog = self
-            .http
-            .get(format!("{RESOURCE}/models"))
+            .request(Method::GET, format!("{RESOURCE}/models"))
             .bearer_auth(token)
             .send()
             .await?
@@ -504,8 +532,7 @@ impl ChatGptAuth {
         let confirmed = if let Some((token, hint)) = token {
             match self.discovery().await {
                 Ok(d) => self
-                    .http
-                    .post(d.revocation_endpoint)
+                    .request(Method::POST, d.revocation_endpoint)
                     .form(&[
                         ("token", token),
                         ("token_type_hint", hint),
@@ -662,6 +689,26 @@ impl ModelProvider for ChatGptProvider {
 mod tests {
     use super::*;
     #[test]
+    fn account_limits_are_validated_before_replacing_the_active_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = ChatGptAuth::new(dir.path().join("credentials")).unwrap();
+        let mut settings = PluginConfiguration::defaults(MANIFEST).unwrap();
+        settings.insert("account-timeout-secs".into(), "11".into());
+        settings.insert("refresh-margin-secs".into(), "0".into());
+        auth.configure(&settings).unwrap();
+        let active = auth.limits();
+        assert_eq!(active.refresh_margin_secs, 0);
+        let request = auth.request(Method::GET, ISSUER).build().unwrap();
+        assert_eq!(request.timeout(), Some(&Duration::from_secs(11)));
+        settings.insert("login-timeout-secs".into(), "0".into());
+        assert!(auth.configure(&settings).is_err());
+        assert_eq!(auth.limits(), active);
+        settings.remove("login-timeout-secs");
+        assert!(auth.configure(&settings).is_err());
+        assert_eq!(auth.limits(), active);
+    }
+
+    #[test]
     fn registration_ids_are_bound_to_the_pending_account() {
         assert!(callback_client_id(None, None).is_err());
         assert!(callback_client_id(None, Some("dynamic_agent_client")).is_err());
@@ -672,7 +719,7 @@ mod tests {
     #[tokio::test]
     async fn login_uses_pkce_loopback_and_releases_pending_attempt() {
         let dir = tempfile::tempdir().unwrap();
-        let auth = ChatGptAuth::new(dir.path().join("credentials"));
+        let auth = ChatGptAuth::new(dir.path().join("credentials")).unwrap();
         let first = auth.begin(None).await.unwrap();
         let url = Url::parse(&first.url).unwrap();
         let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
@@ -742,7 +789,7 @@ mod tests {
     #[tokio::test]
     async fn callback_rejects_wrong_state_then_consumes_declined_consent() {
         let dir = tempfile::tempdir().unwrap();
-        let auth = ChatGptAuth::new(dir.path().join("credentials"));
+        let auth = ChatGptAuth::new(dir.path().join("credentials")).unwrap();
         let attempt = auth.begin(None).await.unwrap();
         let callback = attempt.redirect_uri.clone();
         let state = attempt.state.clone();
