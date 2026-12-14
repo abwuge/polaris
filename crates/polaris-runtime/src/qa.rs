@@ -218,7 +218,8 @@ impl QualityGate {
         let mut spent = TokenUsage::default();
         // References may be chosen for new evidence before its first send.
         // An earlier review request and reply are never replaced by a new one.
-        let initial_receipt_room = (64_u64 * 1024)
+        let tuning = self.store.tuning();
+        let initial_receipt_room = (u64::from(tuning.review_receipt_kib) * 1024)
             .min(execution.as_ref().and_then(|c|c.task_tokens_left).unwrap_or(u64::MAX));
         let mut agent_session = None;
         let mut known_checks = HashSet::new();
@@ -259,6 +260,7 @@ impl QualityGate {
             let from_history = recovered.is_some();
             let submission = || history.submission(&evidence, &checks, &missing_checks, &new_outputs, accepted,
                 SubmissionOptions {
+                    tuning: &tuning,
                     by_reference, workspace: execution.is_some(), unconfirmed,
                     fresh_session: reviewer.is_some() && !continuing,
                     known_checks: continuing.then_some(&known_checks),
@@ -390,6 +392,7 @@ impl QualityGate {
 }
 
 struct SubmissionOptions<'a> {
+    tuning: &'a polaris_core::RuntimeTuning,
     by_reference: bool,
     workspace: bool,
     unconfirmed: bool,
@@ -461,7 +464,7 @@ impl ReviewHistory {
             if by_reference || options.fresh_session || value.get("review_intent").is_some() || evidence.tool_output.is_empty() {
                 for (field, text) in [("stdout_tail", stdout), ("stderr_tail", stderr)] {
                     if !text.is_empty() {
-                        let mut start = text.len().saturating_sub(512);
+                        let mut start = text.len().saturating_sub(options.tuning.review_tail_bytes as usize);
                         while !text.is_char_boundary(start) { start += 1; }
                         receipt[field] = text[start..].into();
                     }
@@ -490,7 +493,7 @@ impl ReviewHistory {
             let mut reference = serde_json::json!({
                 "evidence_id": id,
                 "source_bytes": text.len(),
-                "operation": crate::executor::truncate(operation, 240),
+                "operation": crate::executor::truncate(operation, options.tuning.review_operation_bytes as usize),
             });
             if let Some(source) = original {
                 for field in ["source_message_id", "seq", "task_id", "agent_id", "event_seq"] {
