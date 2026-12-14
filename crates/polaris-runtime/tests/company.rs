@@ -2720,6 +2720,35 @@ async fn review_of_new_action_does_not_reopen_accepted_original_goal() {
 }
 
 #[tokio::test]
+async fn delivery_uses_the_configured_file_count_and_corrects_invalid_submissions() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let count = FileSettings::default().max_files as usize;
+    let files: Vec<_> = (0..=count).map(|i| format!("item-{i}.txt")).collect();
+    for name in &files {
+        std::fs::write(work.path().join(name), "content").unwrap();
+    }
+    let root = Script::new(vec![
+        json!({"step":"done","summary":"Wrong action","files":files}),
+        json!({"step":"deliver","summary":"Too many files","files":files}),
+        json!({"step":"deliver","summary":"Requested files","files":&files[..count]}),
+    ]);
+    let (runner, store) = setup(
+        &work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), Script::new(vec![]),
+    ).await;
+    let report = runner.run("Attach the requested files".into()).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    let messages = store.chat_messages(report.task_id).await.unwrap();
+    let deliveries: Vec<_> = messages.iter().filter(|m| m.kind == ChatKind::Delivery).collect();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].content, "Requested files");
+    assert_eq!(deliveries[0].artifacts.len(), count);
+    let calls = root.calls.lock().unwrap();
+    assert!(calls[1].messages.iter().any(|m| m.content.contains("Use deliver with summary and files")));
+    assert!(calls[2].messages.iter().any(|m| m.content.contains(&format!("between 1 and {count} files"))));
+}
+
+#[tokio::test]
 async fn artifact_delivery_is_validated_and_survives_source_deletion() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let work = tempfile::tempdir().unwrap();

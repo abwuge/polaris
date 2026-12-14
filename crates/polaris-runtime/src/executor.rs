@@ -1415,8 +1415,10 @@ impl Executor {
         }
 
         if let ExecutorStep::Deliver { summary, files, .. } = step {
-            if !self.state.can_delegate || summary.trim().is_empty() || files.is_empty() || files.len() > 8 || files.iter().any(|file| file.trim().is_empty()) {
-                return Err("deliver requires a controller, a summary, and 1 to 8 nonempty file paths".into());
+            // Artifact preparation enforces the configured count and byte limits
+            // together and returns a recoverable correction on failure.
+            if !self.state.can_delegate || summary.trim().is_empty() || files.is_empty() || files.iter().any(|file| file.trim().is_empty()) {
+                return Err("deliver requires a controller, a summary and nonempty file paths".into());
             }
         }
         if let ExecutorStep::Delegate { tasks, integration_checks, .. } = step {
@@ -1843,6 +1845,12 @@ pub(crate) fn resolve_workspace_path(workspace: &Path, file: &str) -> io::Result
 fn parse_decision(text: &str, waiting: bool) -> std::result::Result<(ModelDecision, Option<String>), String> {
     fn decode(json: &str, waiting: bool) -> std::result::Result<(ModelDecision, Option<String>), String> {
         let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        // Serde ignores extra fields in step metadata. Do not silently drop
+        // requested attachments when a model chooses the wrong final action.
+        let misplaced_files = |step: &serde_json::Value| step.get("files").is_some() && step["step"] != "deliver";
+        if misplaced_files(&value) || value["steps"].as_array().is_some_and(|steps| steps.iter().any(misplaced_files)) {
+            return Err("Use deliver with summary and files to attach files.".into());
+        }
         let title = value.get("task_title").and_then(|v| normalize_task_title(v.as_str()?));
         let phase = value.get("phase").and_then(|v| normalize_phase(v.as_str()?));
         if waiting && value.get("reply").is_some() && value.get("step").is_none() && value.get("steps").is_none() {
