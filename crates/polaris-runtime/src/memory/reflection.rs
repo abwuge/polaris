@@ -242,7 +242,7 @@ impl MemoryService {
         {
             return Ok(false);
         }
-        // Recover transient failures automatically, with hourly backoff and a daily budget.
+        // Recover transient failures after the configured cooldown, within the daily budget.
         sqlx::query("UPDATE memory_jobs SET status='pending',attempts=0 WHERE status='failed' AND next_run<=?").bind(Utc::now().timestamp()).execute(&self.store.pool).await?;
         let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query(
@@ -311,7 +311,8 @@ impl MemoryService {
             }
             Err(error) => {
                 let daily = matches!(&error,StoreError::Invalid(message) if message.contains("daily reflection budget"));
-                let status = if daily || attempts < 2 {
+                let tuning = settings.tuning;
+                let status = if daily || attempts < i64::from(tuning.reflection_retries) {
                     "pending"
                 } else {
                     "failed"
@@ -323,12 +324,13 @@ impl MemoryService {
                         .and_utc()
                         .timestamp()
                 } else {
-                    Utc::now().timestamp()
-                        + if status == "failed" {
-                            3600
-                        } else {
-                            30 * (1 << attempts)
-                        }
+                    let cooldown = i64::from(tuning.reflection_cooldown_secs);
+                    let delay = if status == "failed" {
+                        cooldown
+                    } else {
+                        (i64::from(tuning.reflection_retry_secs) << attempts.max(0)).min(cooldown)
+                    };
+                    Utc::now().timestamp() + delay
                 };
                 let detail = self.store.redact(&error.to_string()).await;
                 if !daily {
@@ -477,7 +479,7 @@ impl MemoryService {
         while let Some(row) = rows.try_next().await? {
             let body: &str = row.get("body");
             let mut entry: MemoryEvidence = serde_json::from_str(body)?;
-            let mut view = evidence::view(&entry, &goal.text);
+            let mut view = evidence::view(&entry, &goal.text, &app.tuning);
             let mut bytes = serde_json::to_string(&view)?.len();
             if !evidence.is_empty() && bytes > allowance.saturating_sub(used) {
                 more = true;
@@ -510,7 +512,7 @@ impl MemoryService {
         drop(rows);
         if evidence.is_empty() { return Ok(None); }
         if views.len() > 1 && views.iter().any(|v| v["excerpted"] == true) {
-            used = evidence::refine(&evidence, &mut views, &goal.text, allowance.saturating_sub(used));
+            used = evidence::refine(&evidence, &mut views, &goal.text, allowance.saturating_sub(used), &app.tuning);
         }
         let page_bytes = bound.unwrap_or(used.max(overhead)).max(1);
         let project = scope(&workspace);

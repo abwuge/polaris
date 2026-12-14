@@ -2,25 +2,30 @@
 //! IDs, quote validation and provenance always refer to the original evidence.
 use super::query_words;
 use crate::executor::truncate;
-use polaris_core::MemoryEvidence;
+use polaris_core::{MemoryEvidence, RuntimeTuning};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-
-// Byte targets for previews, never limits on stored evidence or what a reviewer
-// can open. Failed checks usually need the diagnostic and its surrounding text.
-const PREVIEW: usize = 1024;
-const DIAGNOSTIC: usize = 4096;
 
 // Read the selected batch backwards. Lines that later observations revisit
 // and strings actually used in subsequent commands are navigation clues.
 // They never give a source more authority or create new evidence.
-#[derive(Default)]
 struct References {
+    preview: usize,
+    diagnostic: usize,
     lines: HashSet<String>,
     literals: HashSet<String>,
 }
 
 impl References {
+    fn new(tuning: &RuntimeTuning) -> Self {
+        Self {
+            preview: tuning.reflection_preview_kib as usize * 1024,
+            diagnostic: tuning.reflection_diagnostic_kib as usize * 1024,
+            lines: HashSet::new(),
+            literals: HashSet::new(),
+        }
+    }
+
     fn observe(&mut self, source: &MemoryEvidence) {
         if source.kind != "tool_observation" {
             return;
@@ -32,19 +37,19 @@ impl References {
             self.lines.extend(
                 text.lines()
                     .map(str::trim)
-                    .filter(|s| (24..=PREVIEW / 2).contains(&s.len()))
+                    .filter(|s| (24..=self.preview / 2).contains(&s.len()))
                     .map(str::to_owned),
             );
         }
         if let Some(command) = data["step"]["command"].as_str() {
-            self.literals.extend(literals(command).map(str::to_owned));
+            self.literals.extend(literals(command, self.preview).map(str::to_owned));
         }
     }
 }
 
-fn literals(text: &str) -> impl Iterator<Item = &str> {
+fn literals(text: &str, preview: usize) -> impl Iterator<Item = &str> {
     text.split(['"', '\'', '`'])
-        .filter(|s| (5..=PREVIEW / 2).contains(&s.len()))
+        .filter(move |s| (5..=preview / 2).contains(&s.len()))
 }
 
 pub(super) fn refine(
@@ -52,8 +57,9 @@ pub(super) fn refine(
     views: &mut [Value],
     goal: &str,
     mut free: usize,
+    tuning: &RuntimeTuning,
 ) -> usize {
-    let mut references = References::default();
+    let mut references = References::new(tuning);
     let mut total = 0;
     for (source, preview) in sources.iter().zip(views).rev() {
         let mut size = preview.to_string().len();
@@ -72,8 +78,8 @@ pub(super) fn refine(
     total
 }
 
-pub(super) fn view(item: &MemoryEvidence, goal: &str) -> Value {
-    project(item, goal, &References::default())
+pub(super) fn view(item: &MemoryEvidence, goal: &str, tuning: &RuntimeTuning) -> Value {
+    project(item, goal, &References::new(tuning))
 }
 
 fn project(item: &MemoryEvidence, goal: &str, references: &References) -> Value {
@@ -82,7 +88,7 @@ fn project(item: &MemoryEvidence, goal: &str, references: &References) -> Value 
             "id":item.id, "kind":item.kind, "truncated":item.truncated, "content":item.content
         })
     };
-    if item.kind == "user_statement" || item.content.len() <= PREVIEW {
+    if item.kind == "user_statement" || item.content.len() <= references.preview.min(references.diagnostic) {
         return full();
     }
     let Ok(data) = serde_json::from_str::<Value>(&item.content) else {
@@ -106,7 +112,7 @@ fn project(item: &MemoryEvidence, goal: &str, references: &References) -> Value 
     } else {
         return full();
     };
-    let budget = if failed { DIAGNOSTIC } else { PREVIEW };
+    let budget = if failed { references.diagnostic } else { references.preview };
     if item.content.len() <= budget {
         return full();
     }
@@ -114,8 +120,8 @@ fn project(item: &MemoryEvidence, goal: &str, references: &References) -> Value 
     // identifying fields, with individual long values explicitly excerpted.
     if let Some(fields) = step.as_object_mut() {
         for value in fields.values_mut() {
-            if let Some(text) = value.as_str().filter(|s| s.len() > PREVIEW / 2) {
-                *value = Value::String(excerpt(text, PREVIEW / 2, &HashSet::new(), references));
+            if let Some(text) = value.as_str().filter(|s| s.len() > references.preview / 2) {
+                *value = Value::String(excerpt(text, references.preview / 2, &HashSet::new(), references));
             }
         }
     }
@@ -161,7 +167,7 @@ fn excerpt(text: &str, room: usize, terms: &HashSet<String>, references: &Refere
                 .sum();
             if references.lines.contains(line.trim()) {
                 score += line.trim().len();
-                if literals(line).any(|s| references.literals.contains(s)) {
+                if literals(line, references.preview).any(|s| references.literals.contains(s)) {
                     score += room;
                 }
             }

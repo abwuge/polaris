@@ -145,8 +145,8 @@ impl MemoryService {
     pub fn new(store: Arc<Store>, home: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             models: Arc::new(crate::llm::models::Models::new(store.clone(), Vec::new())),
+            embeddings: Embeddings::new(home).with_tuning(store.tuning.subscribe()),
             store,
-            embeddings: Embeddings::new(home),
             acquisition_ready: Default::default(),
             index_cursor: Default::default(),
         })
@@ -240,8 +240,8 @@ impl MemoryService {
             let indexing=tokio::spawn(crate::acquisition::maintain(this.clone(),stop.clone()));
             let status_changed = this.embeddings.status_changed();
             let started_at = tokio::time::Instant::now();
-            let mut last_prepare_retry = started_at - Duration::from_secs(60);
-            let mut last_expire = started_at - Duration::from_secs(60);
+            let mut last_prepare_retry = None;
+            let mut last_expire = None;
             let mut last_dream = started_at;
             let mut dreaming: Option<JoinHandle<()>> = None;
             while !stop.as_ref().is_some_and(|stop| *stop.borrow()) {
@@ -249,9 +249,11 @@ impl MemoryService {
                 let now = tokio::time::Instant::now();
                 if let Ok(settings) = this.store.load_app_settings().await {
                     if settings.memory.enabled {
-                        let retry_prepare = now.duration_since(last_prepare_retry) >= Duration::from_secs(60);
+                        let tuning = settings.tuning;
+                        let elapsed = |last, secs: u32| now.duration_since(last) >= Duration::from_secs(secs.into());
+                        let retry_prepare = last_prepare_retry.is_none_or(|last| elapsed(last, tuning.embedding_retry_secs));
                         if retry_prepare {
-                            last_prepare_retry = now;
+                            last_prepare_retry = Some(now);
                         }
                         this.embeddings
                             .prepare(&settings.memory.embedding, retry_prepare)
@@ -260,8 +262,8 @@ impl MemoryService {
                             match this.process_next_job(None).await {
                                 Ok(true) => did_work = true,
                                 Ok(false)
-                                    if now.duration_since(started_at) >= Duration::from_secs(60)
-                                        && now.duration_since(last_dream) >= Duration::from_secs(15)
+                                    if elapsed(started_at, tuning.dream_start_secs)
+                                        && elapsed(last_dream, tuning.dream_interval_secs)
                                         && dreaming
                                             .as_ref()
                                             .is_none_or(|job| job.is_finished()) =>
@@ -281,8 +283,8 @@ impl MemoryService {
                                     tracing::warn!("memory maintenance job failed: {error}")
                                 }
                             }
-                            if now.duration_since(last_expire) >= Duration::from_secs(60) {
-                                last_expire = now;
+                            if last_expire.is_none_or(|last| elapsed(last, tuning.expiry_interval_secs)) {
+                                last_expire = Some(now);
                                 let _ = this.expire().await;
                             }
                         }
@@ -337,10 +339,9 @@ impl MemoryService {
         .ok()
         .flatten()
         .flatten();
-        let wait_secs = next_job
-            .map(|at| (at - now).clamp(1, 60) as u64)
-            .unwrap_or(60);
-        Duration::from_secs(wait_secs)
+        let poll = i64::from(self.store.tuning().maintenance_poll_secs);
+        let wait_secs = next_job.map_or(poll, |at| (at - now).clamp(1, poll));
+        Duration::from_secs(wait_secs as u64)
     }
     async fn expire(&self) -> crate::store::Result<()> {
         let due: Vec<String> = sqlx::query_scalar(
@@ -398,7 +399,9 @@ impl MemoryService {
             Ok(v) => v,
             Err(_) => {
                 sqlx::query("INSERT INTO memory_index_failures VALUES(?,?,?) ON CONFLICT(memory_id,model_key) DO UPDATE SET next_run=excluded.next_run")
-                    .bind(&record.id).bind(&key).bind(Utc::now().timestamp()+60).execute(&self.store.pool).await?;
+                    .bind(&record.id).bind(&key)
+                    .bind(Utc::now().timestamp() + i64::from(self.store.tuning().embedding_retry_secs))
+                    .execute(&self.store.pool).await?;
                 self.store.notify_memory_changed();
                 return Ok(false);
             }

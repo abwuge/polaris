@@ -125,6 +125,13 @@ runtime_tuning! {
         query_cache_entries: 128, 0..=4_096, "";
         embedding_timeout_secs: 30, 1..=600, "s";
     }
+    reflection(cycle) {
+        reflection_preview_kib: 1, 1..=256, "KiB";
+        reflection_diagnostic_kib: 4, 1..=256, "KiB";
+        reflection_retries: 2, 0..=12, "";
+        reflection_retry_secs: 30, 1..=3_600, "s";
+        reflection_cooldown_secs: 3_600, 1..=86_400, "s";
+    }
     maintenance(cycle) {
         maintenance_poll_secs: 60, 1..=3_600, "s";
         embedding_retry_secs: 60, 1..=86_400, "s";

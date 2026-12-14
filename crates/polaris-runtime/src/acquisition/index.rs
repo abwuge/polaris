@@ -239,10 +239,11 @@ pub(super) async fn index_next(
     // Failed work yields to other topics until the embedding worker's next
     // health retry. Empty encodings are never treated as usable vectors.
     sqlx::query("INSERT INTO acquisition_vectors(topic,space,vector,tokens,retry_after)
-        SELECT ?1,?2,?3,?4,CASE WHEN length(?3)=0 THEN unixepoch()+60 ELSE NULL END
+        SELECT ?1,?2,?3,?4,CASE WHEN length(?3)=0 THEN unixepoch()+?5 ELSE NULL END
         WHERE EXISTS(SELECT 1 FROM acquisition_labels WHERE topic=?1)
         ON CONFLICT(topic) DO UPDATE SET space=excluded.space,vector=excluded.vector,tokens=excluded.tokens,retry_after=excluded.retry_after")
-        .bind(cursor.as_str()).bind(space).bind(bytes).bind(i64::from(tokens)).execute(&service.store.pool).await?;
+        .bind(cursor.as_str()).bind(space).bind(bytes).bind(i64::from(tokens))
+        .bind(service.store.tuning().embedding_retry_secs).execute(&service.store.pool).await?;
     Ok(true)
 }
 

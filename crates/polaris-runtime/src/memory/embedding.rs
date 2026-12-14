@@ -1,6 +1,6 @@
 //! Provider-independent vector indexing and a built-in remote API provider.
 use crate::util::hash;
-use polaris_core::{EmbeddingSettings, RemoteEmbeddingSettings};
+use polaris_core::{EmbeddingSettings, RemoteEmbeddingSettings, RuntimeTuning};
 use polaris_plugin_sdk::embedding::{EmbeddingBatch, EmbeddingProvider, EmbeddingRequest};
 pub use polaris_plugin_sdk::embedding::{cosine, normalize};
 use std::{
@@ -9,8 +9,6 @@ use std::{
     sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
-
-const QUERY_VECTOR_CACHE_LIMIT: usize = 128;
 
 pub const REMOTE_PROVIDER: &str = "remote";
 type Encoded = Vec<Vec<f32>>;
@@ -46,10 +44,8 @@ impl State {
         self.query_order.push_back(digest.to_owned());
     }
 
-    fn cache_query(&mut self, digest: String, vector: Vec<f32>) {
-        self.touch_query(&digest);
-        self.query_vectors.insert(digest, vector);
-        while self.query_vectors.len() > QUERY_VECTOR_CACHE_LIMIT {
+    fn trim_queries(&mut self, limit: usize) {
+        while self.query_vectors.len() > limit {
             if let Some(oldest) = self.query_order.pop_front() {
                 self.query_vectors.remove(&oldest);
             } else {
@@ -66,18 +62,13 @@ pub struct Embeddings {
     activation: Arc<tokio::sync::Mutex<()>>,
     providers: Arc<RwLock<BTreeMap<String, Arc<dyn EmbeddingProvider>>>>,
     http: reqwest::Client,
+    tuning: tokio::sync::watch::Receiver<RuntimeTuning>,
     status_changed: Arc<tokio::sync::Notify>,
 }
 
 impl Embeddings {
     pub fn new(home: PathBuf) -> Self {
-        Self::with_http_client(
-            home,
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .unwrap(),
-        )
+        Self::with_http_client(home, reqwest::Client::new())
     }
 
     pub fn with_http_client(home: PathBuf, http: reqwest::Client) -> Self {
@@ -87,8 +78,14 @@ impl Embeddings {
             activation: Default::default(),
             providers: Default::default(),
             http,
+            tuning: tokio::sync::watch::channel(RuntimeTuning::default()).1,
             status_changed: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub(super) fn with_tuning(mut self, tuning: tokio::sync::watch::Receiver<RuntimeTuning>) -> Self {
+        self.tuning = tuning;
+        self
     }
 
     pub fn status_changed(&self) -> Arc<tokio::sync::Notify> {
@@ -106,6 +103,7 @@ impl Embeddings {
             Some(REMOTE_PROVIDER) => Some(Arc::new(RemoteProvider {
                 config: settings.remote.clone(),
                 http: self.http.clone(),
+                timeout: Duration::from_secs(self.tuning.borrow().embedding_timeout_secs.into()),
                 home: self.home.clone(),
             })),
             Some(id) => self.providers.read().unwrap().get(id).filter(|p| p.available()).cloned(),
@@ -255,6 +253,13 @@ impl Embeddings {
         selection: &Selection,
         texts: Vec<String>,
     ) -> Result<(Encoded, u32), String> {
+        let limit = self.tuning.borrow().query_cache_entries as usize;
+        // Shrinking or disabling the cache takes effect on the next query,
+        // even when every requested vector would otherwise be a cache hit.
+        if limit == 0 {
+            self.state.lock().unwrap().trim_queries(0);
+            return self.embed_uncached(settings, selection, texts, true).await;
+        }
         let mut vectors = vec![Vec::new(); texts.len()];
         let mut missing = Vec::new();
         let mut requests = Vec::new();
@@ -263,6 +268,7 @@ impl Embeddings {
             if state.selection.as_ref().is_none_or(|s| !s.same(selection)) {
                 return Err("embedding provider changed during request".into());
             }
+            state.trim_queries(limit);
             for (index, text) in texts.into_iter().enumerate() {
                 let digest = hash(&text);
                 if let Some(hit) = state.query_vectors.get(&digest).cloned() {
@@ -280,15 +286,21 @@ impl Embeddings {
         if state.selection.as_ref().is_none_or(|s| !s.same(selection)) {
             return Err("embedding provider changed during request".into());
         }
+        let limit = self.tuning.borrow().query_cache_entries as usize;
         for ((index, digest), vector) in missing.into_iter().zip(encoded) {
-            vectors[index] = vector.clone();
-            state.cache_query(digest, vector);
+            if limit > 0 {
+                state.touch_query(&digest);
+                state.query_vectors.insert(digest, vector.clone());
+            }
+            vectors[index] = vector;
         }
+        state.trim_queries(limit);
         Ok((vectors, tokens))
     }
 }
 
 struct RemoteProvider {
+    timeout: Duration,
     config: RemoteEmbeddingSettings,
     http: reqwest::Client,
     home: PathBuf,
@@ -308,6 +320,7 @@ impl EmbeddingProvider for RemoteProvider {
         }
         let mut req = self.http
             .post(format!("{}/embeddings", s.endpoint.trim_end_matches('/')))
+            .timeout(self.timeout)
             .json(&serde_json::json!({"model":s.model,"input":texts,"encoding_format":"float"}));
         if !s.credential_id.is_empty() {
             if let Some(key) = polaris_plugin_sdk::credentials::read_credential(&self.home.join("credentials"), &s.credential_id)? {
@@ -348,6 +361,25 @@ mod declared_cost_tests {
         }
         async fn embed(&self, req: EmbeddingRequest) -> Result<EmbeddingBatch, String> {
             Ok(EmbeddingBatch { vectors: vec![vec![1.];req.texts.len()], tokens: 0 })
+        }
+    }
+
+    #[tokio::test]
+    async fn shrinking_or_disabling_the_vector_cache_takes_effect_on_hits() {
+        let (tx, rx) = tokio::sync::watch::channel(RuntimeTuning::default());
+        let subject = Embeddings::new(PathBuf::new()).with_tuning(rx);
+        let meter = Arc::new(Meter { declarations: AtomicUsize::new(0) });
+        let settings = EmbeddingSettings { provider: Some("fixture".into()), ..Default::default() };
+        subject.set_providers(BTreeMap::from([("fixture".into(), meter as Arc<dyn EmbeddingProvider>)]));
+        subject.embed(&settings, vec!["a".into(), "b".into()], true).await.unwrap();
+        assert_eq!(subject.state.lock().unwrap().query_vectors.len(), 2);
+        for limit in [1, 0, 2] {
+            tx.send_modify(|t| t.query_cache_entries = limit);
+            subject.embed(&settings, vec!["b".into()], true).await.unwrap();
+            let state = subject.state.lock().unwrap();
+            let count = usize::from(limit != 0);
+            assert_eq!(state.query_vectors.len(), count);
+            assert_eq!(state.query_order.len(), count);
         }
     }
 

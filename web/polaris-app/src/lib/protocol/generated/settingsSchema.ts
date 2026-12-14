@@ -87,6 +87,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "review_operation_bytes": 240,
     "query_cache_entries": 128,
     "embedding_timeout_secs": 30,
+    "reflection_preview_kib": 1,
+    "reflection_diagnostic_kib": 4,
+    "reflection_retries": 2,
+    "reflection_retry_secs": 30,
+    "reflection_cooldown_secs": 3600,
     "maintenance_poll_secs": 60,
     "embedding_retry_secs": 60,
     "expiry_interval_secs": 60,
@@ -352,6 +357,42 @@ export const TUNING_GROUPS = [
         "key": "embedding_timeout_secs",
         "min": 1,
         "max": 600,
+        "unit": "s"
+      }
+    ]
+  },
+  {
+    "key": "reflection",
+    "applies": "cycle",
+    "fields": [
+      {
+        "key": "reflection_preview_kib",
+        "min": 1,
+        "max": 256,
+        "unit": "KiB"
+      },
+      {
+        "key": "reflection_diagnostic_kib",
+        "min": 1,
+        "max": 256,
+        "unit": "KiB"
+      },
+      {
+        "key": "reflection_retries",
+        "min": 0,
+        "max": 12,
+        "unit": ""
+      },
+      {
+        "key": "reflection_retry_secs",
+        "min": 1,
+        "max": 3600,
+        "unit": "s"
+      },
+      {
+        "key": "reflection_cooldown_secs",
+        "min": 1,
+        "max": 86400,
         "unit": "s"
       }
     ]

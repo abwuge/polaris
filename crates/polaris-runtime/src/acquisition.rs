@@ -839,6 +839,7 @@ pub(crate) async fn maintain(
     mut stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
     let mut cursor = String::new();
+    let mut tuning = service.store.tuning.subscribe();
     loop {
         if stop.as_ref().is_some_and(|s| *s.borrow()) {
             break;
@@ -862,10 +863,12 @@ pub(crate) async fn maintain(
                 std::future::pending::<()>().await;
             }
         };
+        let idle = std::time::Duration::from_secs(tuning.borrow_and_update().maintenance_poll_secs.into());
         tokio::select! {
             _=changed=>{if stop.as_ref().is_some_and(|s|*s.borrow()||s.has_changed().is_err()){break;}},
             _=service.acquisition_ready.notified()=>{},
-            _=tokio::time::sleep(std::time::Duration::from_secs(60))=>{},
+            _=tuning.changed()=>{},
+            _=tokio::time::sleep(idle)=>{},
         }
     }
 }
