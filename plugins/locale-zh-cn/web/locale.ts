@@ -1010,6 +1010,9 @@ const messages: Record<string, string> = {
   "tuning.field.credential_cache_secs": "脱敏缓存时间",
   "tuning.hint.credential_cache_secs": "短时复用凭据脱敏规则，减少重复读盘。设为 0 每次重新读取。",
 
+  "tuning.field.document_edit_bytes": "文档编辑的独立验收阈值",
+  "tuning.hint.document_edit_bytes": "文档累计替换超过此字节数后，必须独立进行语义验收。设为 0 时每次文档编辑都要验收。源码和配置变更始终需要验收。",
+
   // ---- Plugins ----
   "plugins.fields": "插件参数",
   "plugins.hostTimeouts": "运行参数中也有宿主超时设置。任一端超时，当前请求即停止。",

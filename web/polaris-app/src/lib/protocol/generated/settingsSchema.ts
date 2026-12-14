@@ -54,6 +54,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   "tuning": {
     "prompt_profile": "auto",
     "replace_kib": 4,
+    "document_edit_bytes": 4096,
     "max_retries": 10,
     "retry_delay_ms": 200,
     "retry_cap_secs": 60,
@@ -142,6 +143,12 @@ export const TUNING_GROUPS = [
         "min": 1,
         "max": 1024,
         "unit": "KiB"
+      },
+      {
+        "key": "document_edit_bytes",
+        "min": 0,
+        "max": 1048576,
+        "unit": "B"
       }
     ]
   },

@@ -1010,6 +1010,9 @@ export const enMessages = {
   "tuning.field.credential_cache_secs": "Redaction cache lifetime",
   "tuning.hint.credential_cache_secs": "Reuse credential patterns briefly to redact output without repeated disk reads. Set to 0 to reread every time.",
 
+  "tuning.field.document_edit_bytes": "Document review threshold",
+  "tuning.hint.document_edit_bytes": "Require a separate semantic review once cumulative document replacements exceed this size. Set to 0 to review every document edit. Source and configuration edits always need review.",
+
   // ---- Plugins ----
   "plugins.fields": "Plugin settings",
   "plugins.hostTimeouts": "The host also sets timeouts under Runtime. If either timeout expires, the request stops.",

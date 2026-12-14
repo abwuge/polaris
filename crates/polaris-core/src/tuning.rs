@@ -75,6 +75,7 @@ macro_rules! runtime_tuning {
 runtime_tuning! {
     tools(session) {
         replace_kib: 4, 1..=1_024, "KiB";
+        document_edit_bytes: 4_096, 0..=1_048_576, "B";
     }
     requests(request) {
         max_retries: 10, 0..=30, "";
