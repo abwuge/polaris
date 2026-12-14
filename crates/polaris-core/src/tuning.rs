@@ -189,6 +189,17 @@ runtime_tuning! {
         client_event_queue: 8, 1..=128, "";
         client_provider_requests: 8, 1..=128, "";
     }
+    client_requests(request) {
+        client_request_secs: 15, 1..=3_600, "s";
+        client_provider_secs: 125, 1..=86_400, "s";
+        client_upload_secs: 60, 1..=3_600, "s";
+    }
+    reconnect(reconnect) {
+        reconnect_attempts: 5, 0..=30, "";
+        reconnect_delay_ms: 1_000, 25..=60_000, "ms";
+        reconnect_cap_ms: 8_000, 25..=3_600_000, "ms";
+        reconnect_open_secs: 10, 1..=300, "s";
+    }
     snapshots(subscription) {
         recent_events_limit: 500, 1..=10_000, "";
         relation_cache_entries: 512, 0..=32_768, "";

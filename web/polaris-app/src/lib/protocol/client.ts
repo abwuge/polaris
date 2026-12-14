@@ -1,5 +1,6 @@
 import type { Command, Frame, ServerEvent } from "./generated";
-import { PROTOCOL_VERSION } from "./generated";
+import { DEFAULT_SETTINGS, PROTOCOL_VERSION } from "./generated";
+import { requestTimeoutMs } from "../runtime-settings";
 
 import { connectWire, type WireOptions, type TextWire } from "./wire";
 import { t } from "../i18n";
@@ -19,20 +20,25 @@ type PendingRequest = {
 
 export class ConnectionLost extends Error {}
 
+const defaultTuning = () => DEFAULT_SETTINGS.tuning;
+
 export class PolarisClient {
   #seq = 0;
   #wire: TextWire;
+  #tuning: typeof defaultTuning;
   #onEvent?: (event: ServerEvent) => void;
   #pending = new Map<number, PendingRequest>();
   #closed = false;
 
-  constructor(wire: TextWire, onEvent?: (event: ServerEvent) => void) {
+  constructor(wire: TextWire, onEvent?: (event: ServerEvent) => void, tuning = defaultTuning) {
+    this.#tuning = tuning;
     this.#wire = wire;
     this.#onEvent = onEvent;
   }
 
-  static async connect(options: ConnectOptions): Promise<PolarisClient> {
-    const client = new PolarisClient(await connectWire(options.transport, options), options.onEvent);
+  static async connect(options: ConnectOptions, tuning = defaultTuning): Promise<PolarisClient> {
+    const wire = await connectWire(options.transport, options);
+    const client = new PolarisClient(wire, options.onEvent, tuning);
     client.bindEvents(options.onClose);
 
     try {
@@ -69,7 +75,8 @@ export class PolarisClient {
     return seq;
   }
 
-  request(command: Command, timeoutMs = 15_000): Promise<ServerEvent> {
+  request(command: Command): Promise<ServerEvent> {
+    const timeoutMs = requestTimeoutMs(command.type, this.#tuning());
     const seq = this.send(command);
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {

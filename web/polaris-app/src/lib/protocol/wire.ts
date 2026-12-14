@@ -8,6 +8,7 @@ export interface TextWire extends EventTarget {
 export interface WireOptions {
   url: string;
   token: string;
+  openTimeoutMs: number;
   onStatus?: (stage: string, detail: string) => void;
 }
 
@@ -106,7 +107,7 @@ const websocket: TransportPlugin = {
     options.onStatus?.("connecting", "opening websocket");
     const ws = new WebSocket(options.url);
     try {
-      await waitForWebSocket(ws, "websocket");
+      await waitForWebSocket(ws, "websocket", options.openTimeoutMs);
     } catch (error) {
       ws.close();
       throw error;
@@ -129,12 +130,12 @@ export async function connectWire(id: string, options: WireOptions): Promise<Tex
   return transport.connect(options);
 }
 
-export function waitForWebSocket(ws: WebSocket, label: string): Promise<void> {
+function waitForWebSocket(ws: WebSocket, label: string, timeoutMs: number): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = window.setTimeout(() => {
       cleanup();
       reject(new Error(`${label} open timeout`));
-    }, 10_000);
+    }, timeoutMs);
     const cleanup = () => {
       window.clearTimeout(timer);
       ws.removeEventListener("open", onOpen);

@@ -128,6 +128,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "client_write_secs": 15,
     "client_event_queue": 8,
     "client_provider_requests": 8,
+    "client_request_secs": 15,
+    "client_provider_secs": 125,
+    "client_upload_secs": 60,
+    "reconnect_attempts": 5,
+    "reconnect_delay_ms": 1000,
+    "reconnect_cap_ms": 8000,
+    "reconnect_open_secs": 10,
     "recent_events_limit": 500,
     "relation_cache_entries": 512,
     "db_connections": 8,
@@ -706,6 +713,60 @@ export const TUNING_GROUPS = [
         "min": 1,
         "max": 128,
         "unit": ""
+      }
+    ]
+  },
+  {
+    "key": "client_requests",
+    "applies": "request",
+    "fields": [
+      {
+        "key": "client_request_secs",
+        "min": 1,
+        "max": 3600,
+        "unit": "s"
+      },
+      {
+        "key": "client_provider_secs",
+        "min": 1,
+        "max": 86400,
+        "unit": "s"
+      },
+      {
+        "key": "client_upload_secs",
+        "min": 1,
+        "max": 3600,
+        "unit": "s"
+      }
+    ]
+  },
+  {
+    "key": "reconnect",
+    "applies": "reconnect",
+    "fields": [
+      {
+        "key": "reconnect_attempts",
+        "min": 0,
+        "max": 30,
+        "unit": ""
+      },
+      {
+        "key": "reconnect_delay_ms",
+        "min": 25,
+        "max": 60000,
+        "unit": "ms"
+      },
+      {
+        "key": "reconnect_cap_ms",
+        "min": 25,
+        "max": 3600000,
+        "unit": "ms"
+      },
+      {
+        "key": "reconnect_open_secs",
+        "min": 1,
+        "max": 300,
+        "unit": "s"
       }
     ]
   },

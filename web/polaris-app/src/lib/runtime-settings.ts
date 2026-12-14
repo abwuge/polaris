@@ -2,8 +2,30 @@ import {
   FILE_LIMITS,
   TUNING_GROUPS,
   type AppSettings,
+  type Command,
+  type RuntimeTuning,
   type FileSettings,
 } from "./protocol/generated";
+
+export function requestTimeoutMs(type: Command["type"], tuning: RuntimeTuning): number {
+  switch (type) {
+    case "list_provider_models":
+    case "get_agent_usage":
+    case "sign_out_account":
+    case "delete_provider":
+      return tuning.client_provider_secs * 1000;
+    case "upload_plugin_chunk":
+    case "finish_plugin_install":
+      return tuning.client_upload_secs * 1000;
+    default:
+      return tuning.client_request_secs * 1000;
+  }
+}
+
+export function reconnectDelayMs(attempt: number, tuning: RuntimeTuning): number | null {
+  if (attempt >= tuning.reconnect_attempts) return null;
+  return Math.min(tuning.reconnect_cap_ms, tuning.reconnect_delay_ms * 2 ** attempt);
+}
 
 export const fileFields = [
   { key: "max_file_mib", label: "maxFileSize" },

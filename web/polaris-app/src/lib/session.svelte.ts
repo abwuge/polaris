@@ -1,7 +1,8 @@
 import { SvelteMap } from "svelte/reactivity";
 import { formatDuration } from "./format";
 import { ClipboardImages } from "./clipboard-images.svelte";
-import type { ImageAttachment } from "./protocol/generated";
+import { DEFAULT_SETTINGS, type ImageAttachment } from "./protocol/generated";
+import { reconnectDelayMs } from "./runtime-settings";
 import { restoreTransportPlugins } from "./protocol/wire";
 import { clearPreviewPlugins, syncPreviewPlugins } from "./preview-plugins.svelte";
 import type { PendingAccountLogin, PluginInfo } from "./protocol/generated";
@@ -197,6 +198,10 @@ export class Session {
   #inflight = new Map<string, { promise: Promise<void>; again: boolean }>();
   #reconnectTimer = 0;
   #reconnectAttempts = 0;
+  #retryTuning = DEFAULT_SETTINGS.tuning;
+  get #clientTuning() {
+    return this.settings?.tuning ?? this.#retryTuning;
+  }
   #resuming = false;
   #unconfirmedWork = new Set<UnconfirmedWork>();
   // Project selection is a user preference, not a side effect of a task
@@ -258,13 +263,14 @@ export class Session {
     if (this.profiles[0]) await this.connect(this.profiles[0]);
   }
   #scheduleReconnect(profile: ConnectionProfile, generation: number, resume: { task: string | null }): void {
-    if (this.#reconnectAttempts >= 5) {
+    const delay = reconnectDelayMs(this.#reconnectAttempts, this.#clientTuning);
+    if (delay === null) {
       this.#resuming = false;
       this.#rejectUnconfirmedWork();
       return;
     }
     this.#resuming = true;
-    const delay = Math.min(8000, 1000 * 2 ** this.#reconnectAttempts++);
+    this.#reconnectAttempts++;
     this.#reconnectTimer = window.setTimeout(() => {
       if (generation === this.#generation) void this.connect(profile, resume);
     }, delay);
@@ -281,6 +287,8 @@ export class Session {
     this.#inflight.clear();
     this.client?.close();
     this.client = null;
+    // Retries keep the last working policy, but a new profile starts clean.
+    this.#retryTuning = resume ? this.#clientTuning : DEFAULT_SETTINGS.tuning;
     this.settings = null;
     this.settingsError = "";
     this.providers = [];
@@ -308,6 +316,7 @@ export class Session {
         url: profile.ws,
         token: profile.token,
         transport: profile.transport,
+        openTimeoutMs: this.#clientTuning.reconnect_open_secs * 1000,
         clientKind: window.__POLARIS_BOOTSTRAP__ ? "desktop_native" : "web",
         onStatus: (_stage, detail) => {
           if (generation === this.#generation)
@@ -326,7 +335,7 @@ export class Session {
             this.#scheduleReconnect(profile, generation, { task: this.selected });
           }
         },
-      });
+      }, () => this.#clientTuning);
       if (generation !== this.#generation) {
         client.close();
         return false;
@@ -428,15 +437,8 @@ export class Session {
       });
     }
     if (!this.client) throw new Error(t("session.error.connectFirst"));
-    const timeout =
-      command.type === "list_provider_models" ||
-      command.type === "get_agent_usage" ||
-      command.type === "sign_out_account" ||
-      command.type === "delete_provider"
-        ? 125_000
-        : 15_000;
     const client = this.client;
-    const result = await client.request(command, timeout);
+    const result = await client.request(command);
     if (client !== this.client) return result;
     if (command.type === "set_api_key") {
       delete this.modelCatalogs[command.provider_id];

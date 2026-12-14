@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { DEFAULT_SETTINGS, FILE_LIMITS, TUNING_GROUPS, type AppSettings } from '../src/lib/protocol/generated';
+import { reconnectDelayMs, requestTimeoutMs } from '../src/lib/runtime-settings';
 import { fixtureSettings, openFixtureApp } from './app-fixture';
 import { expectNoHorizontalOverflow, expectUnobstructed } from './layout';
 
@@ -103,4 +104,46 @@ test('mobile navigation, notes and save controls stay reachable', async ({ page 
   await page.locator('#runtime-replace_kib').fill('16');
   await expectUnobstructed(page.getByRole('button', { name: 'Save Settings' }));
   await expectNoHorizontalOverflow(page);
+});
+
+test('runtime delegates request deadlines and retry backoff to the active policy', () => {
+  const tuning = { ...fixtureSettings().tuning,
+    client_request_secs: 2, client_provider_secs: 3, client_upload_secs: 4,
+    reconnect_attempts: 3, reconnect_delay_ms: 100, reconnect_cap_ms: 150,
+  };
+  expect(requestTimeoutMs('get_settings', tuning)).toBe(2_000);
+  expect(requestTimeoutMs('get_agent_usage', tuning)).toBe(3_000);
+  expect(requestTimeoutMs('upload_plugin_chunk', tuning)).toBe(4_000);
+  expect(requestTimeoutMs('finish_plugin_install', tuning)).toBe(4_000);
+  expect([0, 1, 2, 3].map((i) => reconnectDelayMs(i, tuning))).toEqual([100, 150, 150, null]);
+  expect(reconnectDelayMs(0, { ...tuning, reconnect_attempts: 0 })).toBeNull();
+});
+
+test('runtime reconnects retain the last settings through failed handshakes', async ({ page }) => {
+  let disconnect!: () => Promise<void>;
+  let attempts = 0;
+  const settings = fixtureSettings();
+  Object.assign(settings.tuning, { reconnect_attempts: 2, reconnect_delay_ms: 25, reconnect_cap_ms: 50 });
+  await page.clock.install();
+  await openFixtureApp(page, {
+    connect(socket, attempt) {
+      attempts = attempt;
+      if (attempt === 1) disconnect = () => socket.close();
+    },
+    command(command, attempt, socket) {
+      if (command.type === 'get_settings') return { type: 'settings', settings };
+      if (command.type === 'hello' && attempt > 1) {
+        void socket.close();
+        return false;
+      }
+    },
+  });
+  await page.locator('.footer-settings-btn').click();
+  await page.locator('[data-settings-tab="runtime"]').click();
+  await page.getByRole('searchbox', { name: 'Search by name or key' }).fill('reconnect_attempts');
+  await expect(page.locator('#runtime-reconnect_attempts')).toHaveValue('2');
+  await disconnect();
+  await expect.poll(() => attempts, { timeout: 2_500 }).toBe(3);
+  await page.clock.fastForward(30_000);
+  expect(attempts).toBe(3);
 });

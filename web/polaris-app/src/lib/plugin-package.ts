@@ -29,10 +29,10 @@ export async function uploadPackage(
     for (let offset = 0; offset < file.size; offset += chunkSize) {
       const end = Math.min(offset + chunkSize, file.size);
       const bytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
-      await client.request({ type: "upload_plugin_chunk", data: base64(bytes) }, 60_000);
+      await client.request({ type: "upload_plugin_chunk", data: base64(bytes) });
       progress(end / file.size);
     }
-    const result = await client.request({ type: "finish_plugin_install" }, 60_000);
+    const result = await client.request({ type: "finish_plugin_install" });
     if (result.type !== "plugin_installed") throw new Error(t("plugins.error.installUnconfirmed"));
     return result;
   } catch (error) {
