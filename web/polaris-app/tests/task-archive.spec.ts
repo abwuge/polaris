@@ -228,9 +228,12 @@ test('a read receipt needs the exact delivery in the foreground and a late ackno
   await expect(recent).toHaveAccessibleDescription(/Completed/);
 });
 
-for (const inSnapshot of [true, false]) {
-  test(inSnapshot ? 'opening an unread private result goes to its member channel'
-                  : 'a later private result leaves the current channel alone', async ({ page }) => {
+for (const { name, inSnapshot, delayedList } of [
+  { name: 'opening an unread private result goes to its member channel', inSnapshot: true, delayedList: false },
+  { name: 'a private result opens from a direct link when the task list arrives last', inSnapshot: true, delayedList: true },
+  { name: 'a later private result leaves the current channel alone', inSnapshot: false, delayedList: false },
+]) {
+  test(name, async ({ page }) => {
     const task = conversation();
     const assistant: AgentNode = {
       id: 'assistant', task_id: id, parent_id: null, role: 'assistant', title: 'Root',
@@ -248,8 +251,14 @@ for (const inSnapshot of [true, false]) {
     task.unread = { revision: 'private', message_id: reply.id };
     const receipts: string[] = [];
     let sendReply: () => void;
+    let releaseList: (() => void) | undefined;
     await openFixtureApp(page, { command(command, _, socket, seq) {
-      if (command.type === 'list_tasks') return { type: 'task_list', tasks: [task] };
+      if (command.type === 'list_tasks') {
+        const payload: ServerEvent = { type: 'task_list', tasks: [task] };
+        if (!delayedList) return payload;
+        releaseList = () => socket.send(JSON.stringify({ seq, correlation: seq, payload }));
+        return false;
+      }
       if (command.type === 'subscribe_task') {
         const snapshot = respond(command, seq);
         const payload = { type: 'task_chat', task_id: id, messages: [reply] };
@@ -264,7 +273,15 @@ for (const inSnapshot of [true, false]) {
         return { type: 'ok', correlation: seq };
       }
     }});
-    await page.locator('[data-section="recent"] .task-item').click();
+    if (delayedList) {
+      await expect.poll(() => Boolean(releaseList)).toBe(true);
+      await page.goto('/#conversation/' + id);
+      await expect(page.getByText('Reviewed result 1')).toBeVisible();
+      expect(receipts).toEqual([]);
+      releaseList!();
+    } else {
+      await page.locator('[data-section="recent"] .task-item').click();
+    }
     if (!inSnapshot) {
       await expect(page.getByText('Reviewed result 1')).toBeVisible();
       sendReply!();

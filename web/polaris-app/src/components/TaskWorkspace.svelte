@@ -147,14 +147,14 @@
     }
   });
 
-  // This component is keyed by task. Follow a private result on the initial
-  // snapshot only. Later replies must not move a reader to another channel.
+  // A direct link can receive the snapshot before its task list row. Choose
+  // the initial channel once both arrive, without following later replies.
   let initialChannel = true;
   $effect(() => {
     let sourceId = session.sourceMessage;
-    if (initialChannel && session.taskMemory !== null) {
+    if (initialChannel && ownTask && session.taskMemory !== null) {
       initialChannel = false;
-      if (activeChannel === "assistant") sourceId ??= ownTask?.unread?.message_id ?? null;
+      if (activeChannel === "assistant") sourceId ??= ownTask.unread?.message_id ?? null;
     }
     if (!sourceId) return;
     if (session.messages.some((m) => m.id === sourceId)) {
