@@ -2469,6 +2469,96 @@ async fn silent_child_wakes_parent_once_without_periodic_model_polling() {
     assert!(calls[1].messages.iter().any(|m|m.content.contains("quiet_children")&&m.content.contains("quiet_seconds")));
 }
 
+#[derive(Default)]
+struct BlockingQuality {
+    entered: Notify,
+    release: Notify,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl LlmClient for BlockingQuality {
+    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Quality.complete(request).await
+    }
+}
+
+#[tokio::test]
+async fn child_in_review_is_not_stalled_and_does_not_hide_sibling_or_user() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        delegate(vec![
+            subtask("reviewed", "executor", "write ready.txt", &check_file("ready.txt")),
+            subtask("working", "technical", "write busy.txt", &check_file("busy.txt")),
+        ]),
+        json!({"reply":"Quiet warning handled","handoffs":[]}),
+        json!({"reply":"The second file is in progress","handoffs":[]}),
+        done(),
+    ]);
+    let worker = Script::new(vec![edit("ready.txt", "done"), done()]);
+    let working = Arc::new(RepairingWorker {
+        script: Script::new(vec![edit("busy.txt", "done"), done()]),
+        entered: Notify::new(),
+        resume: Notify::new(),
+    });
+    let quality = Arc::new(BlockingQuality::default());
+    let (runner, store) = setup(
+        &work, &db, root.clone(), worker, working.clone(), quality.clone(),
+    ).await;
+    let mut settings = store.load_app_settings().await.unwrap();
+    settings.tuning.child_idle_secs = 5;
+    store.save_app_settings(&settings).await.unwrap();
+    let task = runner.prepare("Write ready.txt and busy.txt".into()).await.unwrap();
+    let assistant = store.agents(task).await.unwrap()[0].id;
+    let run = tokio::spawn(async move { runner.run_prepared(task).await });
+    let timeout = Duration::from_secs(5);
+    tokio::time::timeout(timeout, working.entered.notified()).await.unwrap();
+    tokio::time::timeout(timeout, quality.entered.notified()).await.unwrap();
+    let busy = store.agents(task).await.unwrap().into_iter()
+        .find(|node| node.title == "working").unwrap().id;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(7)).await;
+    tokio::time::resume();
+    tokio::time::timeout(timeout, async {
+        while !store.chat_messages(task).await.unwrap().iter()
+            .any(|m| m.content.contains("Quiet warning handled"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the active sibling should reach the configured deadline");
+    {
+        let calls = root.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let warning = calls[1].messages.iter()
+            .filter_map(|m| serde_json::from_str::<Value>(&m.content).ok())
+            .find(|m| m["type"] == "supervise_during_delegation").unwrap();
+        let quiet = warning["quiet_children"].as_array().unwrap();
+        assert_eq!(quiet.len(), 1);
+        assert_eq!(quiet[0]["id"], json!(busy));
+        assert!(quiet[0]["quiet_seconds"].as_u64().unwrap() >= 5);
+    }
+    let message = store.send_user_message(task, uuid::Uuid::new_v4(),
+        "What is the progress?".into(), vec![assistant], false, None).await.unwrap();
+    tokio::time::timeout(timeout, async {
+        while !store.chat_messages(task).await.unwrap().iter()
+            .any(|m| m.reply_to == Some(message.id) && m.content.contains("second file"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the user must get a reply before review finishes");
+    assert!(!run.is_finished());
+    quality.release.notify_one();
+    working.resume.notify_one();
+    let report = tokio::time::timeout(timeout, run).await.unwrap().unwrap().unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    assert_eq!(root.calls.lock().unwrap().len(), 4);
+}
+
 #[tokio::test]
 async fn successful_checks_are_not_rerun_for_new_read_only_review_evidence() {
     let work = tempfile::tempdir().unwrap();
@@ -3257,22 +3347,6 @@ async fn quality_role_and_original_prefix_survive_accepted_round_boundary() {
 
 #[tokio::test]
 async fn outputted_reply_stays_visible_during_quality_review_and_upgrades_in_place() {
-    struct BlockingQuality {
-        entered: Notify,
-        release: Notify,
-        verdicts: Mutex<VecDeque<Value>>,
-    }
-
-    #[async_trait]
-    impl LlmClient for BlockingQuality {
-        async fn complete(&self, _request: LlmRequest) -> Result<LlmResponse, LlmError> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            let verdict = self.verdicts.lock().unwrap().pop_front().expect("verdict");
-            Ok(response(verdict))
-        }
-    }
-
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     let reply_text = "## 修改结果\n已完成写入并核对。";
@@ -3280,11 +3354,7 @@ async fn outputted_reply_stays_visible_during_quality_review_and_upgrades_in_pla
         edit("result.txt", "verified content"),
         json!({"step":"reply","summary":reply_text}),
     ]);
-    let quality = Arc::new(BlockingQuality {
-        entered: Notify::new(),
-        release: Notify::new(),
-        verdicts: Mutex::new(VecDeque::from([json!({"passed":true,"reason":"Verified"})])),
-    });
+    let quality = Arc::new(BlockingQuality::default());
     let (runner, store) = setup(
         &work,
         &db,

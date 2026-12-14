@@ -331,7 +331,7 @@ impl RunContext {
                 }
             }
             if node.id == self.root && result.is_ok() {
-                self.runner.active_roles.touch(node.id, Some(node.status));
+                self.runner.active_roles.touch(node.id, node.status);
                 self.emit(node.id, EventKind::AgentChanged { node }, None).await?;
             } else {
                 self.save_node(&node).await?;
@@ -585,6 +585,9 @@ impl RunContext {
                         executor.clear_preview();
                         return Err(OrchestratorError::Blocked(summary));
                     }
+                    // The executor has exited. Time spent waiting for independent
+                    // checks or QA is not a stall. The next executor step re-arms it.
+                    self.runner.active_roles.touch(node.id, AgentStatus::Waiting);
                     // Independent execution is part of the creating role's
                     // work, not a detached top-level task. Let it finish while
                     // servicing messages, then require a fresh completion decision.
@@ -1067,8 +1070,7 @@ impl RunContext {
         let mut ready = self.runner.store.chat_ready.subscribe();
         tokio::pin!(work);
         let mut handled_through = started_at_user_seq;
-        let mut watchdog = tokio::time::interval(Duration::from_secs(15));
-        watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let idle = Duration::from_secs(self.runner.store.tuning().child_idle_secs.into());
         loop {
             if self.is_updating() {
                 return work.await;
@@ -1100,12 +1102,7 @@ impl RunContext {
                 result = &mut work => return result,
                 message = pending => WaitingTrigger::Addressed(message?),
                 Some(notice) = notices.recv() => notice,
-                _ = watchdog.tick() => {
-                    let quiet = self.runner.active_roles.stalled_children(
-                        parent.id, tokio::time::Instant::now(), Duration::from_secs(90));
-                    if quiet.is_empty() { continue; }
-                    WaitingTrigger::ChildQuiet(quiet)
-                }
+                quiet = self.runner.active_roles.stalled_children(parent.id, idle) => WaitingTrigger::ChildQuiet(quiet),
             };
             if let WaitingTrigger::Addressed(message) = &trigger {
                 handled_through = handled_through.max(message.seq);
@@ -1248,7 +1245,7 @@ impl RunContext {
                 "type":"supervise_during_delegation",
                 "quiet_children":quiet.iter().map(|(id, seconds)| serde_json::json!({"id":id,"quiet_seconds":seconds})).collect::<Vec<_>>(),
                 "children":statuses,
-                "instruction":"These direct children have emitted no execution activity for at least 90 seconds. This is a warning, not proof of failure. Consider whether a useful action, handoff or stop is warranted; otherwise reply briefly and let work continue. No repeated model polling."
+                "instruction":"Each listed child has had no execution activity for quiet_seconds. Check whether a handoff or intervention is useful. A quiet period alone does not establish failure. Otherwise reply briefly and let work continue without polling."
             }), "委派期间检查静默子任务"),
         };
         executor.begin_waiting_request(context);

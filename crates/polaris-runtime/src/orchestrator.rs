@@ -172,31 +172,42 @@ impl ActiveRoles {
         RoleRun { roles: self.clone(), id: node.id, stop }
     }
 
-    fn touch(&self, id: AgentId, status: Option<AgentStatus>) {
+    fn touch(&self, id: AgentId, status: AgentStatus) {
         if let Some(role) = self.0.lock().unwrap().get_mut(&id) {
-            if let Some(status) = status { role.status = status; }
+            role.status = status;
             role.last_activity = tokio::time::Instant::now();
             role.stall_reported = false;
         }
     }
 
-    /// A single notification per uninterrupted quiet period. Waiting
-    /// controllers own their own descendant supervision, so don't report them
-    /// merely because they are waiting on healthy children.
-    fn stalled_children(&self, parent: AgentId, now: tokio::time::Instant, limit: Duration) -> Vec<(AgentId, u64)> {
-        let mut roles = self.0.lock().unwrap();
-        let mut stalled = Vec::new();
-        for (&id, role) in roles.iter_mut() {
-            let quiet = now.saturating_duration_since(role.last_activity);
-            if role.parent == Some(parent) && role.status == AgentStatus::Running
-                && !role.stop.is_cancelled() && !role.stall_reported && quiet >= limit
-            {
-                role.stall_reported = true;
-                stalled.push((id, quiet.as_secs()));
+    /// Wake the controller once per quiet period of an active executor.
+    /// Rechecking a deadline must not restart the chat query or call a model.
+    async fn stalled_children(&self, parent: AgentId, limit: Duration) -> Vec<(AgentId, u64)> {
+        loop {
+            let now = tokio::time::Instant::now();
+            // A child registered after this scan cannot stall before now + limit.
+            let mut next = now + limit;
+            let mut stalled = Vec::new();
+            for (&id, role) in self.0.lock().unwrap().iter_mut() {
+                if role.parent != Some(parent) || role.status != AgentStatus::Running
+                    || role.stop.is_cancelled() || role.stall_reported
+                {
+                    continue;
+                }
+                let deadline = role.last_activity + limit;
+                if deadline > now {
+                    next = next.min(deadline);
+                } else {
+                    role.stall_reported = true;
+                    stalled.push((id, now.duration_since(role.last_activity).as_secs()));
+                }
             }
+            if !stalled.is_empty() {
+                stalled.sort_by_key(|(id, _)| id.0);
+                return stalled;
+            }
+            tokio::time::sleep_until(next).await;
         }
-        stalled.sort_by_key(|(id, _)| id.0);
-        stalled
     }
 
     fn token(&self, id: AgentId) -> Option<CancellationToken> {
@@ -829,7 +840,7 @@ impl RunContext {
     }
     async fn save_node(&self, node: &AgentNode) -> Result<()> {
         self.runner.store.put_agent(node).await?;
-        self.runner.active_roles.touch(node.id, Some(node.status));
+        self.runner.active_roles.touch(node.id, node.status);
         self.emit(
             node.id,
             EventKind::AgentChanged { node: node.clone() },
@@ -846,7 +857,7 @@ impl RunContext {
         summary: String,
         tokens: TokenUsage,
     ) -> Result<()> {
-        self.runner.active_roles.touch(node.id, None);
+        self.runner.active_roles.touch(node.id, node.status);
         self.emit(
             node.id,
             EventKind::RoleActivity {
