@@ -42,6 +42,7 @@ impl Watch {
             }
             // Allow larger repeated fragments in native arguments (file bodies
             // and shell scripts). Require at least eight verbatim copies.
+            let mut first = 1;
             for size in [1024, 2048, 4096, WINDOW] {
                 if size > chars.len() {
                     break;
@@ -50,9 +51,11 @@ impl Watch {
                     continue;
                 }
                 let suffix = &chars[chars.len() - size..];
-                if (1..=size / 8).any(|p| suffix[p..] == suffix[..size - p]) {
+                if period(suffix, first, 8).is_some() {
                     return true;
                 }
+                // A period of a longer suffix must also fit its shorter tail.
+                first = size / 8 + 1;
             }
         }
         false
@@ -73,13 +76,32 @@ pub(super) fn runaway_tail(tail: &str) -> bool {
     if sample.len() < 256 {
         return false;
     }
-    let Some(period) = (1..=sample.len() / 8).find(|&p| sample[p..] == sample[..sample.len() - p])
-    else {
+    let Some(period) = period(&sample, 1, 8) else {
         return false;
     };
     tail.chars()
         .zip(sample[..period].iter().cycle())
         .all(|(a, &b)| a == b)
+}
+
+// A non-uniform pattern must repeat its first transition. Reject candidates
+// without that transition before comparing a potentially long shared prefix.
+fn period(chars: &[char], first: usize, copies: usize) -> Option<usize> {
+    let last = chars.len() / copies;
+    if first > last {
+        return None;
+    }
+    let Some(edge) = chars[..=last].iter().position(|&c| c != chars[0]) else {
+        return chars[last..]
+            .iter()
+            .all(|&c| c == chars[0])
+            .then_some(first);
+    };
+    (first.max(edge + 1)..=last).find(|&p| {
+        chars[p + edge - 1] == chars[0]
+            && chars[p + edge] == chars[edge]
+            && chars[p..] == chars[..chars.len() - p]
+    })
 }
 
 fn small_alphabet(chars: &[char]) -> bool {
@@ -146,6 +168,24 @@ impl Object {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn periods_match_direct_comparison_with_and_without_a_shorter_window() {
+        for len in 0..=12 {
+            for bits in 0..(1 << len) {
+                let chars: Vec<_> = (0..len)
+                    .map(|i| if bits & (1 << i) == 0 { 'β' } else { '中' })
+                    .collect();
+                for copies in [2, 3, 4, 8] {
+                    for first in 1..=len / copies + 1 {
+                        let expected =
+                            (first..=len / copies).find(|&p| chars[p..] == chars[..len - p]);
+                        assert_eq!(period(&chars, first, copies), expected);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn repeated_suffixes_are_detected_across_delta_boundaries() {
