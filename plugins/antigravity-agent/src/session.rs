@@ -1,7 +1,6 @@
 use std::{
     path::PathBuf,
     sync::{Arc, Weak},
-    time::Duration,
 };
 
 use anyhow::{ensure, Context, Result};
@@ -12,7 +11,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{acp, mcp::Server};
+use crate::{acp, mcp::Server, Config};
 
 pub const CLOSED: &str = "Antigravity 会话已关闭";
 
@@ -31,12 +30,19 @@ impl Session {
         data_dir: PathBuf,
         profile_id: String,
         key_guard: Option<OwnedMutexGuard<()>>,
+        config: Arc<Config>,
     ) -> Result<Self> {
-        let (tx, events) = mpsc::channel(128);
-        let (messages, rx) = mpsc::channel(16);
+        let (tx, events) = mpsc::channel(config.events);
+        let (messages, rx) = mpsc::channel(config.messages);
         let (stop, cancelled) = oneshot::channel();
-        let endpoint =
-            Arc::new(Server::open(std::mem::take(&mut assignment.tools), tx.clone()).await?);
+        let endpoint = Arc::new(
+            Server::open(
+                std::mem::take(&mut assignment.tools),
+                tx.clone(),
+                config.clone(),
+            )
+            .await?,
+        );
         endpoint.append_reference(&mut assignment.instructions);
         let server = Arc::downgrade(&endpoint);
         let task = tokio::spawn(async move {
@@ -58,7 +64,10 @@ impl Session {
             }
         });
         Ok(Self {
-            events: Arc::new(Events(Mutex::new(events))),
+            events: Arc::new(Events {
+                queue: Mutex::new(events),
+                config,
+            }),
             server,
             stop,
             task,
@@ -94,23 +103,31 @@ impl Session {
 
     pub async fn close(mut self) {
         let _ = self.stop.send(());
+        let deadline = self.events.config.session_close;
         drop(self.events);
-        if timeout(Duration::from_secs(5), &mut self.task)
-            .await
-            .is_err()
-        {
+        if timeout(deadline, &mut self.task).await.is_err() {
             self.task.abort();
         }
     }
 }
 
-pub struct Events(Mutex<mpsc::Receiver<AgentEvent>>);
+pub struct Events {
+    queue: Mutex<mpsc::Receiver<AgentEvent>>,
+    config: Arc<Config>,
+}
 
 impl Events {
     pub async fn poll(&self) -> Result<Vec<AgentEvent>> {
-        let mut queue = self.0.try_lock().context("此会话已有等待中的事件读取")?;
+        let mut queue = self
+            .queue
+            .try_lock()
+            .context("此会话已有等待中的事件读取")?;
         let mut batch = Vec::new();
-        let received = timeout(Duration::from_secs(10), queue.recv_many(&mut batch, 64)).await;
+        let received = timeout(
+            self.config.poll,
+            queue.recv_many(&mut batch, self.config.batch),
+        )
+        .await;
         ensure!(!matches!(received, Ok(0)), CLOSED);
         Ok(batch)
     }

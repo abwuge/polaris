@@ -1,6 +1,7 @@
 mod account;
 mod acp;
 mod cli;
+mod config;
 mod mcp;
 mod session;
 mod store;
@@ -18,9 +19,11 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use account::Registration;
+use config::Config;
 use session::Session;
 
 struct State {
+    config: Arc<Config>,
     data_dir: PathBuf,
     registration: Registration,
     sessions: HashMap<Uuid, Session>,
@@ -53,6 +56,7 @@ async fn main() -> Result<()> {
         .context("missing POLARIS_PLUGIN_DATA")?
         .into();
     let state = Arc::new(Mutex::new(State {
+        config: Arc::new(Config::defaults()?),
         registration: Registration::load(data.clone())?,
         data_dir: data,
         sessions: HashMap::new(),
@@ -69,14 +73,25 @@ async fn main() -> Result<()> {
 async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
     Ok(match method {
         "describe" => json!([plugin_io::VERSION, "antigravity-agent"]),
+        "configure" => {
+            let payload: plugin_io::PluginConfiguration = from_value(data)?;
+            ensure!(payload.transport.is_none(), "Antigravity 不接受传输配置");
+            let config = Config::parse(payload.settings)?;
+            state.lock().await.config = Arc::new(config);
+            Value::Null
+        }
         "begin_login" => {
             let id = state.lock().await.registration.begin(from_value(data)?)?;
             json!([id, ""])
         }
         "finish_login" => {
             let id = from_value(data)?;
-            state.lock().await.registration.check_attempt(id)?;
-            let (email, models) = Registration::connect().await?;
+            let config = {
+                let state = state.lock().await;
+                state.registration.check_attempt(id)?;
+                state.config.clone()
+            };
+            let (email, models) = Registration::connect(&config).await?;
             json!(state.lock().await.registration.finish(id, email, models)?)
         }
         "ready" | "account" => {
@@ -85,9 +100,12 @@ async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
             } else {
                 from_value(data)?
             };
-            let account = state.lock().await.registration.account(&id);
+            let (account, config) = {
+                let state = state.lock().await;
+                (state.registration.account(&id), state.config.clone())
+            };
             let status = match account {
-                Some(account) => Some(account.status().await),
+                Some(account) => Some(account.status(&config).await),
                 None => None,
             };
             if method == "ready" {
@@ -102,12 +120,15 @@ async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
             } else {
                 from_value(data)?
             };
-            let email = state.lock().await.registration.email(&id)?;
-            cli::verify(&email).await?;
+            let (email, config) = {
+                let state = state.lock().await;
+                (state.registration.email(&id)?, state.config.clone())
+            };
+            cli::verify(&email, &config).await?;
             let result = if method == "models" {
-                json!(acp::models().await?)
+                json!(acp::models(&config).await?)
             } else {
-                cli::usage().await?
+                cli::usage(&config).await?
             };
             state.lock().await.registration.email(&id)?;
             result
@@ -155,8 +176,15 @@ async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
             ensure!(!state.sessions.contains_key(&id), "Antigravity 会话重复");
             let email = state.registration.email(&profile.id)?;
             let data_dir = state.data_dir.clone();
-            let session =
-                Session::start(assignment, email, data_dir, profile.id, key_guard).await?;
+            let session = Session::start(
+                assignment,
+                email,
+                data_dir,
+                profile.id,
+                key_guard,
+                state.config.clone(),
+            )
+            .await?;
             state.sessions.insert(id, session);
             if let Some(key) = session_key {
                 state.active_keys.insert(key, id);

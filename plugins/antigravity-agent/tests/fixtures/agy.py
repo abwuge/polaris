@@ -216,8 +216,12 @@ for line in sys.stdin:
             assert 'error' in mcp('tools/call', dict(call, name='unavailable'))
             answer = mcp('tools/call', call)['result']
             text = answer['content'][0]['text']
-            if tool == 'large':
-                assert len(text.encode()) <= 10240 and 'last-marker' not in text
+            if tool == 'inline':
+                assert len(text.encode()) > 512 and text.endswith('last-marker')
+                assert 'result_id=' not in text
+            elif tool in ('large', 'small-page'):
+                inline = 512 if tool == 'small-page' else 10240
+                assert len(text.encode()) <= inline and 'last-marker' not in text
                 result_id = text.split('result_id=')[1].split(',')[0]
                 permission('call_mcp_tool', 'read_tool_result', True)
                 page = dict(call, name='read_tool_result',

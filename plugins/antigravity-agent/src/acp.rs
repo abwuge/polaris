@@ -1,5 +1,5 @@
 //! One unmodified agy ACP process owns one assignment and its follow-ups.
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{collections::HashSet, path::Path};
 
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::StreamExt;
@@ -18,19 +18,17 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 
-use crate::{cli, mcp::Server, store::SessionDir};
+use crate::{cli, mcp::Server, store::SessionDir, Config};
 
-const OPEN_TIMEOUT: Duration = Duration::from_secs(45);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const LOST: &str = "Antigravity 会话中断，请检查 agy 登录和网络连接";
 const MODE: &str = "Antigravity 会话未保持默认权限模式，已停止任务";
 const PROTOCOL: &str = "当前 agy 未提供所需的 ACP 功能，请更新 Antigravity CLI";
 pub type Message = (String, Vec<ImageAttachment>);
 
-pub async fn models() -> Result<Vec<ModelOption>> {
-    timeout(OPEN_TIMEOUT, async {
-        let (mut client, config) = Client::open("", None, None, None).await?;
-        let catalog = client.catalog(&config).await;
+pub async fn models(config: &Config) -> Result<Vec<ModelOption>> {
+    timeout(config.open, async {
+        let (mut client, options) = Client::open(config, "", None, None, None).await?;
+        let catalog = client.catalog(&options).await;
         client.close(false).await;
         catalog
     })
@@ -61,9 +59,11 @@ pub async fn run(
         None => (None, None),
     };
     let profile_path = session_dir.as_ref().map(SessionDir::profile_path);
-    let opening = timeout(OPEN_TIMEOUT, async {
-        cli::verify(email).await?;
+    let config = server.config();
+    let opening = timeout(config.open, async {
+        cli::verify(email, config).await?;
         let (mut client, options) = Client::open(
+            config,
             &assignment.instructions,
             Some(server),
             profile_path,
@@ -76,7 +76,7 @@ pub async fn run(
             }
         }
         client.bind(options, &assignment.model).await?;
-        cli::verify(email).await?;
+        cli::verify(email, config).await?;
         server.bind(&client.session)?;
         Ok::<_, anyhow::Error>(client)
     });
@@ -110,7 +110,8 @@ pub async fn run(
     result
 }
 
-struct Client {
+struct Client<'a> {
+    config: &'a Config,
     child: Child,
     stdin: ChildStdin,
     stdout: FramedRead<ChildStdout, LinesCodec>,
@@ -120,8 +121,9 @@ struct Client {
     images: bool,
 }
 
-impl Client {
+impl<'a> Client<'a> {
     async fn open(
+        config: &'a Config,
         instructions: &str,
         server: Option<&Server>,
         profile_dir: Option<&Path>,
@@ -135,10 +137,11 @@ impl Client {
             .to_owned();
         let mut child = command.spawn().context("启动 agy acp 失败")?;
         let mut client = Self {
+            config,
             stdin: child.stdin.take().context(LOST)?,
             stdout: FramedRead::new(
                 child.stdout.take().context(LOST)?,
-                LinesCodec::new_with_max_length(16 * 1024 * 1024),
+                LinesCodec::new_with_max_length(config.frame_bytes),
             ),
             child,
             _dir: dir,
@@ -261,7 +264,7 @@ impl Client {
     async fn write(&mut self, frame: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&frame)?;
         bytes.push(b'\n');
-        timeout(Duration::from_secs(15), self.stdin.write_all(&bytes))
+        timeout(self.config.write, self.stdin.write_all(&bytes))
             .await
             .context(LOST)?
             .context(LOST)
@@ -342,10 +345,10 @@ impl Client {
                     progress = Instant::now();
                     continue;
                 }
-                _ = sleep_until(progress + IDLE_TIMEOUT), if !prompts.is_empty() => {
+                _ = sleep_until(progress + self.config.idle), if !prompts.is_empty() => {
                     // CLI quota retries can otherwise keep returning empty
                     // polls indefinitely. Host tools have their own deadlines.
-                    ensure!(server.awaiting_host(), "Antigravity 5 分钟没有返回进度，请检查额度和网络连接");
+                    ensure!(server.awaiting_host(), "Antigravity {} 秒没有返回进度，请检查额度和网络连接", self.config.idle.as_secs());
                     progress = Instant::now();
                     continue;
                 }
@@ -424,7 +427,7 @@ impl Client {
     }
 
     async fn close(mut self, cancel: bool) {
-        let _ = timeout(Duration::from_secs(3), async move {
+        let _ = timeout(self.config.acp_close, async move {
             if cancel {
                 self.write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}})).await?;
             }

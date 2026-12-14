@@ -3,13 +3,14 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
 };
 
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::{process::Command, time::timeout};
+
+use crate::Config;
 
 const INSTALL: &str = "请在运行 Polaris 服务的电脑上安装或更新 Antigravity CLI（agy）";
 const LOGIN: &str = "请在运行 Polaris 服务的电脑上通过 agy 登录 Google 账号后重新连接";
@@ -84,10 +85,10 @@ fn command() -> Result<Command> {
     Ok(cli)
 }
 
-pub async fn identity() -> Result<Option<String>> {
+async fn identity(config: &Config) -> Result<Option<String>> {
     let cwd = private_dir()?;
     let output = timeout(
-        Duration::from_secs(4),
+        config.status,
         command()?
             .current_dir(cwd.path())
             .args(["login", "--status"])
@@ -119,13 +120,13 @@ fn google_email(status: &str) -> Result<String> {
     Ok(email.to_owned())
 }
 
-pub async fn login() -> Result<String> {
-    if let Some(email) = identity().await? {
+pub async fn login(config: &Config) -> Result<String> {
+    if let Some(email) = identity(config).await? {
         return Ok(email);
     }
     let cwd = private_dir()?;
     let status = timeout(
-        Duration::from_secs(270),
+        config.login,
         command()?
             .current_dir(cwd.path())
             .arg("login")
@@ -136,11 +137,11 @@ pub async fn login() -> Result<String> {
     .context("Google 登录超时，请重新连接")?
     .context(INSTALL)?;
     ensure!(status.success(), LOGIN);
-    identity().await?.context(LOGIN)
+    identity(config).await?.context(LOGIN)
 }
 
-pub async fn verify(expected: &str) -> Result<()> {
-    let email = identity().await?.context(LOGIN)?;
+pub async fn verify(expected: &str, config: &Config) -> Result<()> {
+    let email = identity(config).await?.context(LOGIN)?;
     ensure!(
         email == expected,
         "本机 agy 已切换 Google 账号，请切回原账号或删除旧连接后再连接"
@@ -148,10 +149,10 @@ pub async fn verify(expected: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn usage() -> Result<Value> {
+pub async fn usage(config: &Config) -> Result<Value> {
     let cwd = private_dir()?;
     let output = timeout(
-        Duration::from_secs(20),
+        config.usage,
         command()?
             .current_dir(cwd.path())
             .args(["usage", "--json"])

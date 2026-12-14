@@ -6,7 +6,7 @@ use polaris_plugin_sdk::llm::models::ConnectedAccount;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{acp, cli};
+use crate::{acp, cli, Config};
 
 const NOT_CONNECTED: &str = "请先连接本机 Antigravity 账号";
 const STALE: &str = "此登录请求已失效，请重新连接";
@@ -20,8 +20,8 @@ pub struct Account {
 }
 
 impl Account {
-    pub async fn status(&self) -> ProviderAccount {
-        let signed_in = self.connected && cli::verify(&self.email).await.is_ok();
+    pub async fn status(&self, config: &Config) -> ProviderAccount {
+        let signed_in = self.connected && cli::verify(&self.email, config).await.is_ok();
         ProviderAccount {
             email: self.email.clone(),
             client_id: "agy".into(),
@@ -88,10 +88,10 @@ impl Registration {
         Ok(())
     }
 
-    pub async fn connect() -> Result<(String, Vec<polaris_core::ModelOption>)> {
-        let email = cli::login().await?;
-        let catalog = acp::models().await?;
-        cli::verify(&email).await?;
+    pub async fn connect(config: &Config) -> Result<(String, Vec<polaris_core::ModelOption>)> {
+        let email = cli::login(config).await?;
+        let catalog = acp::models(config).await?;
+        cli::verify(&email, config).await?;
         Ok((email, catalog))
     }
 

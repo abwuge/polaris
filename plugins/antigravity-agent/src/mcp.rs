@@ -4,7 +4,6 @@ use std::{
     collections::{BTreeMap, HashMap},
     convert::Infallible,
     sync::{Arc, Mutex, OnceLock},
-    time::Duration,
 };
 
 use anyhow::{ensure, Context, Result};
@@ -27,6 +26,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use crate::Config;
+
 mod results;
 
 pub struct Server {
@@ -35,6 +36,7 @@ pub struct Server {
 }
 
 struct Endpoint {
+    config: Arc<Config>,
     host: String,
     path: String,
     tools: BTreeMap<String, Value>,
@@ -45,7 +47,11 @@ struct Endpoint {
 }
 
 impl Server {
-    pub async fn open(functions: Vec<Value>, events: mpsc::Sender<AgentEvent>) -> Result<Self> {
+    pub async fn open(
+        functions: Vec<Value>,
+        events: mpsc::Sender<AgentEvent>,
+        config: Arc<Config>,
+    ) -> Result<Self> {
         let mut tools = BTreeMap::new();
         for function in functions {
             let name = function["name"]
@@ -78,9 +84,14 @@ impl Server {
             session: OnceLock::new(),
             events,
             pending: Mutex::default(),
-            results: results::Pages::default(),
+            results: results::Pages::new(config.page),
+            config,
         });
         Ok(Self { listener, endpoint })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.endpoint.config
     }
 
     pub fn servers(&self) -> Value {
@@ -147,7 +158,7 @@ impl Server {
             .unwrap()
             .remove(id)
             .context("工具请求不存在或已结束")?;
-        let content = self.endpoint.results.first(id, content);
+        let content = self.endpoint.results.first(id, content)?;
         answer
             .send(results::response(content, is_error))
             .map_err(|_| {
@@ -161,7 +172,7 @@ impl Server {
         loop {
             tokio::select! {
                 Some(_) = clients.join_next(), if !clients.is_empty() => {}
-                accepted = self.listener.accept(), if clients.len() < 64 => {
+                accepted = self.listener.accept(), if clients.len() < self.config().clients => {
                     let (stream, _) = accepted?;
                     let endpoint = self.endpoint.clone();
                     clients.spawn(async move {
@@ -170,7 +181,7 @@ impl Server {
                         });
                         let _ = http1::Builder::new()
                             .timer(hyper_util::rt::TokioTimer::new())
-                            .header_read_timeout(Duration::from_secs(10))
+                            .header_read_timeout(endpoint.config.header)
                             .serve_connection(TokioIo::new(stream), service).await;
                     });
                 }
@@ -255,8 +266,8 @@ impl Endpoint {
         if request.method() != Method::POST {
             return status(StatusCode::METHOD_NOT_ALLOWED);
         }
-        let body = Limited::new(request.into_body(), 8 * 1024 * 1024);
-        let Ok(Ok(bytes)) = timeout(Duration::from_secs(10), body.collect()).await else {
+        let body = Limited::new(request.into_body(), self.config.body_bytes);
+        let Ok(Ok(bytes)) = timeout(self.config.body, body.collect()).await else {
             return status(StatusCode::BAD_REQUEST);
         };
         let Ok(message) = serde_json::from_slice::<Value>(&bytes.to_bytes()) else {
@@ -347,7 +358,9 @@ mod tests {
                 .map(|name| json!({"name":name, "parameters":{"type":"object"}}))
                 .collect();
             let (tx, _rx) = mpsc::channel(1);
-            let server = Server::open(tools, tx).await.unwrap();
+            let server = Server::open(tools, tx, Arc::new(Config::defaults().unwrap()))
+                .await
+                .unwrap();
             let mut instructions = "assignment".to_owned();
             server.append_reference(&mut instructions);
             assert!(!instructions.contains(&server.endpoint.path));
@@ -394,6 +407,7 @@ mod tests {
         let server = Server::open(
             vec![json!({"name":"open","parameters":{"type":"object"}})],
             tx,
+            Arc::new(Config::defaults().unwrap()),
         )
         .await
         .unwrap();

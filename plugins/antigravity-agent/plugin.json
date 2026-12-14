@@ -12,6 +12,127 @@
     "usage_url": null,
     "cost_description": "Antigravity subscription quota"
   },
-  "settings": [],
+  "settings": [
+    {
+      "id": "cli-status-seconds",
+      "label": "CLI sign-in check (s)",
+      "placeholder": "1–86400",
+      "default": "4"
+    },
+    {
+      "id": "cli-login-seconds",
+      "label": "Google sign-in (s)",
+      "placeholder": "1–86400",
+      "default": "270"
+    },
+    {
+      "id": "cli-usage-seconds",
+      "label": "Quota lookup (s)",
+      "placeholder": "1–86400",
+      "default": "20"
+    },
+    {
+      "id": "acp-open-seconds",
+      "label": "ACP startup and model list (s)",
+      "placeholder": "1–86400",
+      "default": "45"
+    },
+    {
+      "id": "acp-idle-seconds",
+      "label": "ACP progress timeout (s)",
+      "placeholder": "1–86400",
+      "default": "300"
+    },
+    {
+      "id": "acp-write-seconds",
+      "label": "ACP write timeout (s)",
+      "placeholder": "1–86400",
+      "default": "15"
+    },
+    {
+      "id": "acp-close-seconds",
+      "label": "ACP shutdown (s)",
+      "placeholder": "1–86400",
+      "default": "3"
+    },
+    {
+      "id": "session-close-seconds",
+      "label": "Session shutdown (s)",
+      "placeholder": "1–86400",
+      "default": "5"
+    },
+    {
+      "id": "poll-seconds",
+      "label": "Event poll timeout (s)",
+      "placeholder": "1–86400",
+      "default": "10"
+    },
+    {
+      "id": "poll-batch",
+      "label": "Events per poll",
+      "placeholder": "1–4096",
+      "default": "64"
+    },
+    {
+      "id": "event-queue",
+      "label": "Queued events",
+      "placeholder": "1–4096",
+      "default": "128"
+    },
+    {
+      "id": "message-queue",
+      "label": "Queued follow-ups",
+      "placeholder": "1–512",
+      "default": "16"
+    },
+    {
+      "id": "acp-frame-kib",
+      "label": "ACP frame limit (KiB)",
+      "placeholder": "1–16384",
+      "default": "16384"
+    },
+    {
+      "id": "mcp-clients",
+      "label": "MCP connections",
+      "placeholder": "1–256",
+      "default": "64"
+    },
+    {
+      "id": "mcp-header-seconds",
+      "label": "MCP header timeout (s)",
+      "placeholder": "1–86400",
+      "default": "10"
+    },
+    {
+      "id": "mcp-body-seconds",
+      "label": "MCP body timeout (s)",
+      "placeholder": "1–86400",
+      "default": "10"
+    },
+    {
+      "id": "mcp-body-kib",
+      "label": "MCP request limit (KiB)",
+      "placeholder": "1–8192",
+      "default": "8192"
+    },
+    {
+      "id": "mcp-inline-bytes",
+      "label": "MCP result page (bytes)",
+      "placeholder": "512–10240",
+      "default": "10240"
+    },
+    {
+      "id": "mcp-before-bytes",
+      "label": "Before a search hit (bytes)",
+      "placeholder": "0–10240",
+      "default": "160"
+    },
+    {
+      "id": "mcp-after-bytes",
+      "label": "After a search hit (bytes)",
+      "placeholder": "0–10240",
+      "default": "480"
+    }
+  ],
   "browser_extension": false
 }

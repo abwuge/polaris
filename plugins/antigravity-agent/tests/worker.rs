@@ -13,6 +13,15 @@ use tokio::{
 };
 use uuid::Uuid;
 
+fn configuration() -> Value {
+    let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+    let mut config = json!({"settings":{}, "transport":null});
+    for field in manifest["settings"].as_array().unwrap() {
+        config["settings"][field["id"].as_str().unwrap()] = field["default"].clone();
+    }
+    config
+}
+
 struct Worker {
     _process: Child,
     home: TempDir,
@@ -55,6 +64,7 @@ impl Worker {
             worker.call("describe", Value::Null).await,
             json!([polaris_plugin_sdk::plugin_io::VERSION, "antigravity-agent"])
         );
+        worker.call("configure", configuration()).await;
         let begin = worker.call("begin_login", Value::Null).await;
         assert_eq!(begin[1], "");
         let login = worker.call("finish_login", begin[0].clone()).await;
@@ -198,6 +208,45 @@ async fn concurrent_roles_only_accept_their_own_exactly_once_tool_results() {
     }
     worker.close(first).await;
     worker.close(second).await;
+}
+
+#[tokio::test]
+async fn configuration_is_atomic_and_only_new_sessions_adopt_a_smaller_page() {
+    let mut worker = Worker::connect().await;
+    let before = worker.start("inline", "tool").await;
+    let mut config = configuration();
+    config["settings"]["mcp-inline-bytes"] = json!("512");
+    worker.call("configure", config.clone()).await;
+    config["settings"]["mcp-inline-bytes"] = json!("10241");
+    let error = worker.request("configure", config).await.unwrap_err();
+    assert!(error.contains("mcp-inline-bytes"));
+    let after = worker.start("small-page", "tool").await;
+    for id in [before, after] {
+        let calls = worker.until(&id, "tool").await;
+        let reply = json!({"tool_result":{
+            "call_id":calls[0]["tool"]["call_id"],
+            "content":format!("{}\nlast-marker", "审".repeat(300)),
+            "is_error":false
+        }});
+        worker.call("agent_input", json!([id, reply])).await;
+        let events = worker.until(&id, "finished").await;
+        assert_eq!(events[0]["text"], "received-tool");
+        assert!(events.iter().all(|event| event.get("tool").is_none()));
+        worker.close(id).await;
+    }
+}
+
+#[tokio::test]
+async fn idle_deadline_uses_the_configured_value_and_reports_it() {
+    let mut worker = Worker::connect().await;
+    let mut config = configuration();
+    config["settings"]["acp-idle-seconds"] = json!("1");
+    worker.call("configure", config).await;
+    let id = worker.start("", "hold").await;
+    let events = worker.until(&id, "failed").await;
+    assert_eq!(events[0]["text"], "ready");
+    assert!(events[1]["failed"].as_str().unwrap().contains("1 秒"));
+    worker.close(id).await;
 }
 
 #[tokio::test]
