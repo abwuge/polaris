@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -73,7 +74,8 @@ enum Entry {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Snapshot {
-    entries: BTreeMap<PathBuf, Entry>,
+    // Checkpoints and blocking evidence readers share an immutable baseline.
+    entries: Arc<BTreeMap<PathBuf, Entry>>,
 }
 
 pub(crate) struct Changes {
@@ -91,8 +93,8 @@ impl Snapshot {
             .map_err(io::Error::other)?
     }
 
-    pub(crate) async fn evidence_async(self, root: PathBuf) -> io::Result<Option<Changes>> {
-        tokio::task::spawn_blocking(move || self.evidence(&root))
+    pub(crate) async fn evidence_async(self, root: PathBuf, path_limit: usize) -> io::Result<Option<Changes>> {
+        tokio::task::spawn_blocking(move || self.evidence(&root, path_limit))
             .await
             .map_err(io::Error::other)?
     }
@@ -178,21 +180,30 @@ impl Snapshot {
             };
             entries.insert(path, entry);
         }
-        Ok(Self { entries })
+        Ok(Self { entries: Arc::new(entries) })
     }
 
+    // Both snapshots are sorted. Advance once through each so unchanged paths
+    // need neither a second lookup nor a separate set for deduplication.
     fn changes<'a>(&'a self, after: &'a Self) -> Vec<&'a Path> {
-        self.entries
-            .keys()
-            .chain(after.entries.keys())
-            .filter(|path| self.entries.get(*path) != after.entries.get(*path))
-            .map(PathBuf::as_path)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        let mut changes = Vec::new();
+        let mut remaining = after.entries.iter().peekable();
+        for (path, before) in self.entries.iter() {
+            while let Some((added, _)) = remaining.next_if(|(next, _)| *next < path) {
+                changes.push(added.as_path());
+            }
+            if remaining
+                .next_if(|(next, _)| *next == path)
+                .is_none_or(|(_, entry)| entry != before)
+            {
+                changes.push(path.as_path());
+            }
+        }
+        changes.extend(remaining.map(|(added, _)| added.as_path()));
+        changes
     }
 
-    pub(crate) fn evidence(&self, root: &Path) -> io::Result<Option<Changes>> {
+    pub(crate) fn evidence(&self, root: &Path, path_limit: usize) -> io::Result<Option<Changes>> {
         let after = Self::capture_including(root, self.entries.keys())?;
         let changed = self.changes(&after);
         if changed.is_empty() {
@@ -250,9 +261,12 @@ impl Snapshot {
                     "deleted"
                 }
             };
-            if index < 100 {
+            if index < path_limit {
                 paths.push(format!("{action}: {}", path.display()));
             }
+        }
+        if changed.len() > path_limit {
+            paths.push(format!("… {} additional changed paths", changed.len() - path_limit));
         }
         Ok(Some(Changes {
             files,
@@ -294,13 +308,13 @@ impl ChildWorkspace {
             .prefix("polaris-worker-")
             .tempdir()?;
         let mut entries = BTreeMap::new();
-        for (path, entry) in &source.entries {
+        for (path, entry) in source.entries.iter() {
             let target = directory.path().join(path);
             fs::create_dir_all(target.parent().unwrap())?;
             let copied = copy_and_hash_entry(&parent.join(path), &target, entry)?;
             entries.insert(path.clone(), copied);
         }
-        let baseline = Snapshot { entries };
+        let baseline = Snapshot { entries: Arc::new(entries) };
         Ok(Self {
             path: directory.keep(),
             baseline,
@@ -367,7 +381,7 @@ impl ChildWorkspace {
         let baseline = self.baseline.clone();
         let kept = tokio::task::spawn_blocking(move || {
             if Snapshot::capture_including(&path, baseline.entries.keys())
-                .is_ok_and(|after| baseline.changes(&after).is_empty())
+                .is_ok_and(|after| baseline.entries == after.entries)
                 && fs::remove_dir_all(&path).is_ok()
             {
                 None
@@ -393,7 +407,7 @@ impl ChildWorkspace {
     #[cfg(test)]
     pub(crate) fn recover(&mut self) -> String {
         if Snapshot::capture_including(&self.path, self.baseline.entries.keys())
-            .is_ok_and(|after| self.baseline.changes(&after).is_empty())
+            .is_ok_and(|after| self.baseline.entries == after.entries)
             && fs::remove_dir_all(&self.path).is_ok()
         {
             self.retained = true;
@@ -500,6 +514,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn summary_limit_preserves_all_changes_and_their_fingerprint() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| fs::write(root.path().join(name), body).unwrap();
+        write("b", "before");
+        write("d", "removed");
+        write("e", "unchanged");
+        let before = Snapshot::capture(root.path()).unwrap();
+        assert!(Arc::ptr_eq(&before.entries, &before.clone().entries));
+        let encoded = serde_json::to_vec(&before).unwrap();
+        let restored: Snapshot = serde_json::from_slice(&encoded).unwrap();
+        assert!(restored.changes(&before).is_empty());
+        write("a", "added");
+        write("b", "after");
+        write("c", "added");
+        fs::remove_file(root.path().join("d")).unwrap();
+        write("f", "added");
+        let limited = before.evidence(root.path(), 1).unwrap().unwrap();
+        let full = restored.evidence(root.path(), 5).unwrap().unwrap();
+        assert_eq!(limited.paths, "added: a\n… 4 additional changed paths");
+        assert_eq!(full.paths, "added: a\nmodified: b\nadded: c\ndeleted: d\nadded: f");
+        assert_eq!(limited.files.len(), 5);
+        assert_eq!(limited.files, full.files);
+        assert_eq!(limited.fingerprint, full.fingerprint);
+        write("f", "changed outside the visible summary");
+        let updated = before.evidence(root.path(), 1).unwrap().unwrap();
+        assert_eq!(limited.paths, updated.paths);
+        assert_ne!(limited.fingerprint, updated.fingerprint);
+    }
+
+    #[test]
     fn preserved_timestamp_does_not_hide_a_same_size_edit() {
         let parent = tempfile::tempdir().unwrap();
         let target = parent.path().join("input.txt");
@@ -519,7 +563,7 @@ mod tests {
         fs::write(worker.path().join("input.txt"), "CCCC").unwrap();
         write("BBBB");
 
-        let delta = baseline.evidence(parent.path()).unwrap().unwrap();
+        let delta = baseline.evidence(parent.path(), 1).unwrap().unwrap();
         assert_eq!(delta.paths, "modified: input.txt");
         assert!(worker.integrate(parent.path()).is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "BBBB");

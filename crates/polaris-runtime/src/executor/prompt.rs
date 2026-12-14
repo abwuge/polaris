@@ -6,17 +6,17 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Policy {
     pub profile: PromptProfile,
     pub replace_bytes: usize,
+    pub title_chars: usize,
+    pub phase_chars: usize,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Self {
-            profile: PromptProfile::Generic,
-            replace_bytes: RuntimeTuning::default().replace_kib as usize * 1024,
-        }
+        Self::new(PromptProfile::Generic, &RuntimeTuning::default())
     }
 }
 
@@ -57,11 +57,11 @@ impl Executor {
     /// Bind before restoring the checkpoint. A resumed role keeps its original
     /// preset and write limit, even if the settings editor has since changed.
     pub(crate) fn configure_prompt(&mut self, settings: &AppSettings) {
-        self.state.prompt.profile = match settings.prompt_profile(&self.model.id) {
+        let profile = match settings.prompt_profile(&self.model.id) {
             PromptProfile::Auto => automatic(&self.model.id, self.client.provider_protocol()),
             selected => selected,
         };
-        self.state.prompt.replace_bytes = settings.tuning.replace_kib as usize * 1024;
+        self.state.prompt = Policy::new(profile, &settings.tuning);
     }
 
     pub(super) fn instructions(&self) -> String {
@@ -83,6 +83,15 @@ impl Executor {
 }
 
 impl Policy {
+    fn new(profile: PromptProfile, tuning: &RuntimeTuning) -> Self {
+        Self {
+            profile,
+            replace_bytes: tuning.replace_kib as usize * 1024,
+            title_chars: tuning.task_title_chars as usize,
+            phase_chars: tuning.phase_chars as usize,
+        }
+    }
+
     fn render(
         self,
         model: &str,
@@ -106,8 +115,8 @@ impl Policy {
         text.push_str(include_str!("../../../../prompts/common.md"));
         writeln!(
             text,
-            "\nFor replace, old and new together may use at most {} UTF-8 bytes.",
-            self.replace_bytes
+            "\nLimit phase labels to {} characters. For replace, old and new together may use at most {} UTF-8 bytes.",
+            self.phase_chars, self.replace_bytes
         )
         .unwrap();
         if conversations {

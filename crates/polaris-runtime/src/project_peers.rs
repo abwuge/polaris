@@ -32,6 +32,7 @@ pub(crate) struct ProjectPeers {
     // Cache successful and failed lookups only for this execution round.
     git_common_dirs: HashMap<PathBuf, Option<PathBuf>>,
     team: Option<Vec<(String, String)>>,
+    team_title_limit: usize,
 }
 
 impl ProjectPeers {
@@ -53,15 +54,17 @@ impl ProjectPeers {
         .bind(role.to_string())
         .fetch_all(&store.pool)
         .await?;
-        if self.team.as_ref() == Some(&team) {
+        let title_limit = store.tuning().peer_title_chars as usize;
+        if self.team_title_limit == title_limit && self.team.as_ref() == Some(&team) {
             return Ok(None);
         }
         let mut active = Vec::new();
         for (id, title) in &team {
-            let title = abbreviate(&store.redact(title).await, 80);
+            let title = abbreviate(&store.redact(title).await, title_limit);
             active.push(serde_json::json!({"id":id,"title":title}));
         }
         self.team = Some(team);
+        self.team_title_limit = title_limit;
         let snapshot = serde_json::json!({"task_id":task,"you":role,"parent":parent,"other_active_members":active});
         Ok(Some(format!(
             "Current task (coordination data, replaces prior team snapshot). You work in a separate copy. The parent integrates changes.\n{snapshot}"
@@ -93,6 +96,7 @@ impl ProjectPeers {
         let Ok(workspace) = tokio::fs::canonicalize(workspace).await else {
             return Ok(Vec::new());
         };
+        let tuning = store.tuning();
         let mut peers = Vec::new();
         for (id, peer_workspace, status, goal, title) in rows {
             let Ok(id) = Uuid::parse_str(&id) else {
@@ -116,7 +120,7 @@ impl ProjectPeers {
                 }
             }
             let title = if let Some(title) = title {
-                let title = abbreviate(&store.redact(&title).await, 80);
+                let title = abbreviate(&store.redact(&title).await, tuning.peer_title_chars as usize);
                 (!title.is_empty()).then_some(title)
             } else {
                 None
@@ -125,7 +129,7 @@ impl ProjectPeers {
                 task_id: TaskId(id),
                 status,
                 same_workspace,
-                goal: abbreviate(&store.redact(&goal).await, 160),
+                goal: abbreviate(&store.redact(&goal).await, tuning.peer_goal_chars as usize),
                 title,
             });
         }
@@ -172,8 +176,9 @@ async fn git_common_dir(workspace: &Path) -> Option<PathBuf> {
 }
 
 fn abbreviate(text: &str, limit: usize) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = text.chars().filter(|c| !c.is_control());
+    let mut chars = text.split_whitespace().enumerate()
+        .flat_map(|(i, word)| (i > 0).then_some(' ').into_iter().chain(word.chars()))
+        .filter(|c| !c.is_control());
     let mut out: String = chars.by_ref().take(limit).collect();
     if chars.next().is_some() {
         out.pop();
@@ -340,6 +345,15 @@ mod tests {
         assert_eq!(peers[0].task_id, same);
         assert_eq!(peers[0].status, PeerStatus::Pending);
         assert!(peers[0].same_workspace);
+        let mut settings = store.load_app_settings().await.unwrap();
+        settings.tuning.peer_title_chars = 3;
+        settings.tuning.peer_goal_chars = 5;
+        store.save_app_settings(&settings).await.unwrap();
+        sqlx::query("UPDATE tasks SET title = '任务摘要' WHERE id = ?")
+            .bind(same.to_string()).execute(&store.pool).await.unwrap();
+        let peers = discovery.snapshot(&store, current).await.unwrap();
+        assert_eq!(peers[0].title.as_deref(), Some("任务…"));
+        assert_eq!(peers[0].goal, "same…");
         assert_eq!(
             discovery
                 .git_common_dirs

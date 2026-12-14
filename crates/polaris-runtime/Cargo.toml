@@ -11,7 +11,7 @@ polaris-plugin-sdk = { path = "../polaris-plugin-sdk" }
 polaris-core = { path = "../polaris-core" }
 tokio.workspace = true
 tokio-util = "0.7"
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true

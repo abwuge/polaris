@@ -488,11 +488,12 @@ impl Executor {
         } else {
             "Suggest a title for the user's initial task.".to_owned()
         };
+        let limit = self.state.prompt.title_chars;
         if has_functions(self.client.as_ref()) {
-            self.append_context(format!("{request} If you call a function with a task_title parameter, include the title there. Use the user's language and at most 80 characters of one-line plain text. Never add metadata to an ordinary answer."));
+            self.append_context(format!("{request} If you call a function with a task_title parameter, include the title there. Use the user's language and at most {limit} characters of one-line plain text. Never add metadata to an ordinary answer."));
         } else {
             self.append_context(format!(
-                "{request} Include it as the optional top-level JSON string field \"task_title\" alongside your next normal step only. Use the user's language and at most 80 characters of one-line plain text."
+                "{request} Include it as the optional top-level JSON string field \"task_title\" alongside your next normal step only. Use the user's language and at most {limit} characters of one-line plain text."
             ));
         }
         self.state.title_requested = true;
@@ -679,7 +680,9 @@ impl Executor {
 
     pub(crate) async fn workspace_evidence(&self) -> std::io::Result<Option<crate::workspace::Changes>> {
         match &self.baseline {
-            Some(baseline) => baseline.clone().evidence_async(self.state.workspace.clone()).await,
+            Some(baseline) => baseline.clone().evidence_async(
+                self.state.workspace.clone(), self.tuning().workspace_summary_paths as usize,
+            ).await,
             None => Ok(None),
         }
     }
@@ -1043,7 +1046,7 @@ impl Executor {
     }
 
     fn decode(&self, text: &str, waiting: bool) -> std::result::Result<(ModelDecision, Option<String>), String> {
-        let (decision, title) = parse_decision(text,waiting)?;
+        let (decision, title) = parse_decision(text, waiting, &self.state.prompt)?;
         if let ModelDecision::Plan(plan) = &decision { self.validate_plan(plan)?; }
         Ok((decision,title))
     }
@@ -1910,8 +1913,12 @@ pub(crate) fn resolve_workspace_path(workspace: &Path, file: &str) -> io::Result
     Err(io::Error::new(io::ErrorKind::NotFound, "workspace disappeared"))
 }
 
-fn parse_decision(text: &str, waiting: bool) -> std::result::Result<(ModelDecision, Option<String>), String> {
-    fn decode(json: &str, waiting: bool) -> std::result::Result<(ModelDecision, Option<String>), String> {
+fn parse_decision(
+    text: &str,
+    waiting: bool,
+    policy: &prompt::Policy,
+) -> std::result::Result<(ModelDecision, Option<String>), String> {
+    let decode = |json: &str| -> std::result::Result<(ModelDecision, Option<String>), String> {
         let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
         // Serde ignores extra fields in step metadata. Do not silently drop
         // requested attachments when a model chooses the wrong final action.
@@ -1919,8 +1926,8 @@ fn parse_decision(text: &str, waiting: bool) -> std::result::Result<(ModelDecisi
         if misplaced_files(&value) || value["steps"].as_array().is_some_and(|steps| steps.iter().any(misplaced_files)) {
             return Err("Use deliver with summary and files to attach files.".into());
         }
-        let title = value.get("task_title").and_then(|v| normalize_task_title(v.as_str()?));
-        let phase = value.get("phase").and_then(|v| normalize_phase(v.as_str()?));
+        let title = value.get("task_title").and_then(|v| plain_label(v.as_str()?, policy.title_chars));
+        let phase = value.get("phase").and_then(|v| plain_label(v.as_str()?, policy.phase_chars));
         if waiting && value.get("reply").is_some() && value.get("step").is_none() && value.get("steps").is_none() {
             let reply = serde_json::from_value(value).map_err(|e| e.to_string())?;
             return Ok((ModelDecision::Reply(reply), title));
@@ -1939,20 +1946,20 @@ fn parse_decision(text: &str, waiting: bool) -> std::result::Result<(ModelDecisi
             vec![serde_json::from_value(value).map_err(|e| e.to_string())?]
         };
         Ok((ModelDecision::Plan(OperationPlan { steps, review_criteria, review_reasoning_effort, phase, assistant_text: None }), title))
-    }
+    };
 
     let text = text.trim();
     // A complete object has one schema error; nested fields are not actions.
     if text.starts_with('{') && find_json_object_end(text, 0) == Some(text.len() - 1) {
-        return decode(text, waiting).map_err(|error| error.to_string());
+        return decode(text);
     }
     let mut first_error = None;
     let mut cursor = 0;
     while let Some(i) = text[cursor..].find('{').map(|offset| cursor + offset) {
         if let Some(end) = find_json_object_end(text, i) {
-            match decode(&text[i..=end], waiting) {
+            match decode(&text[i..=end]) {
                 Ok(step) => return Ok(step),
-                Err(error) => { first_error.get_or_insert_with(|| error.to_string()); }
+                Err(error) => { first_error.get_or_insert(error); }
             }
             cursor = end + 1;
         } else {
@@ -1964,39 +1971,25 @@ fn parse_decision(text: &str, waiting: bool) -> std::result::Result<(ModelDecisi
 
 #[cfg(test)]
 fn parse_step(text: &str) -> std::result::Result<(ExecutorStep, Option<String>), String> {
-    match parse_decision(text, false)? {
+    match parse_decision(text, false, &prompt::Policy::default())? {
         (ModelDecision::Plan(mut plan), title) if plan.steps.len() == 1 => Ok((plan.steps.remove(0), title)),
         _ => Err("expected one operation".into()),
     }
 }
 
-fn normalize_task_title(title: &str) -> Option<String> {
-    if title.chars().any(|c| {
+fn plain_label(value: &str, limit: usize) -> Option<String> {
+    if value.chars().any(|c| {
         c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '<' | '>' | '`')
     }) {
         return None;
     }
-    let title = title.trim();
-    if title.is_empty() || title.chars().count() > 80 {
+    let label = value.trim();
+    if label.is_empty() || label.chars().count() > limit {
         return None;
     }
-    let redacted = crate::util::scrub(title);
-    (redacted.chars().count() <= 80).then_some(redacted)
-}
-
-fn normalize_phase(phase: &str) -> Option<String> {
-    if phase.chars().any(|c| {
-        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '<' | '>' | '`')
-    }) {
-        return None;
-    }
-    let phase = phase.trim();
-    if phase.is_empty() || phase.chars().count() > 36 {
-        return None;
-    }
-    let redacted = crate::util::scrub(phase);
+    let redacted = crate::util::scrub(label);
     let trimmed = redacted.trim();
-    (!trimmed.is_empty() && trimmed.chars().count() <= 36).then(|| trimmed.to_owned())
+    (!trimmed.is_empty() && trimmed.chars().count() <= limit).then(|| trimmed.to_owned())
 }
 
 fn non_empty_string(text: &str) -> Option<String> {
@@ -2952,6 +2945,7 @@ mod tests {
             "Original request".into(),
             Vec::new(),
         );
+        executor.state.prompt.title_chars = 13;
         executor.request_task_title(false, None);
         executor.step().await.unwrap();
         assert_eq!(executor.take_task_title().as_deref(), Some("Initial title"));
@@ -2964,9 +2958,26 @@ mod tests {
         let prefix = requests[0].response_input();
         let next = requests[1].response_input();
         assert_eq!(requests[0].prompt_cache_key, requests[1].prompt_cache_key);
+        assert!(serde_json::to_string(&prefix).unwrap().contains("at most 13 characters"));
         assert!(!serde_json::to_string(&next).unwrap().contains("## Goal"));
         assert!(prefix.iter().any(|i|i["content"].as_str().is_some_and(|s|s.contains("Original request"))));
         assert!(next.last().unwrap()["content"].as_str().unwrap().contains("Initial title"));
+    }
+
+    #[test]
+    fn localized_title_and_phase_limits_are_independent() {
+        let policy = prompt::Policy { title_chars: 3, phase_chars: 2, ..Default::default() };
+        for (label, expected_title, expected_phase) in [
+            ("验证", Some("验证"), Some("验证")),
+            ("做验证", Some("做验证"), None),
+            ("完成验证", None, None),
+        ] {
+            let json = serde_json::json!({"step":"done", "summary":"ok", "task_title":label, "phase":label});
+            let (decision, title) = parse_decision(&json.to_string(), false, &policy).unwrap();
+            let ModelDecision::Plan(plan) = decision else { panic!() };
+            assert_eq!(title.as_deref(), expected_title);
+            assert_eq!(plan.phase.as_deref(), expected_phase);
+        }
     }
 
     #[test]
@@ -3121,9 +3132,10 @@ mod tests {
 
         ex = ex.with_followup("new follow-up request".into());
         assert!(ex.state.current_phase.is_none());
-        assert!(normalize_phase("`bad`").is_none());
-        assert!(normalize_phase("line1\nline2").is_none());
-        assert!(normalize_phase(&"a".repeat(40)).is_none());
+        let limit = ex.state.prompt.phase_chars;
+        assert!(plain_label("`bad`", limit).is_none());
+        assert!(plain_label("line1\nline2", limit).is_none());
+        assert!(plain_label(&"a".repeat(limit + 1), limit).is_none());
     }
 
     #[tokio::test]

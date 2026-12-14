@@ -105,6 +105,8 @@ fn exact_override_and_limit_are_stable_across_checkpoint_restore() {
     let mut settings = AppSettings::default();
     settings.tuning.prompt_profile = Generic;
     settings.tuning.replace_kib = 2;
+    settings.tuning.task_title_chars = 4;
+    settings.tuning.phase_chars = 3;
     settings
         .prompt_overrides
         .insert("google/gemini-4-neon".into(), Auto);
@@ -113,6 +115,7 @@ fn exact_override_and_limit_are_stable_across_checkpoint_restore() {
     let initial = first.instructions();
     assert!(initial.contains("short unique anchor"));
     assert!(initial.contains("2048 UTF-8 bytes"));
+    assert!(initial.contains("phase labels to 3 characters"));
     first.append_context("follow-up evidence".into());
     assert_eq!(
         initial,
@@ -122,12 +125,16 @@ fn exact_override_and_limit_are_stable_across_checkpoint_restore() {
 
     settings.prompt_overrides.clear();
     settings.tuning.replace_kib = 1;
+    settings.tuning.task_title_chars = 8;
+    settings.tuning.phase_chars = 9;
     let mut restored = build();
     restored.configure_prompt(&settings);
     assert!(!restored.instructions().contains("short unique anchor"));
     assert!(restored.instructions().contains("1024 UTF-8 bytes"));
     restored.restore_state(serde_json::from_str(&saved).unwrap());
     assert_eq!(initial, restored.instructions());
+    assert_eq!(restored.state.prompt.title_chars, 4);
+    assert_eq!(restored.state.prompt.phase_chars, 3);
     assert!(!initial.contains("google/gemini"));
 }
 
