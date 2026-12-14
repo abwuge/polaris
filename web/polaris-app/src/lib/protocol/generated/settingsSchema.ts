@@ -85,6 +85,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "plugin_agent_usage_secs": 30,
     "plugin_agent_poll_secs": 45,
     "plugin_agent_close_secs": 10,
+    "task_title_chars": 80,
+    "phase_chars": 36,
+    "peer_title_chars": 80,
+    "peer_goal_chars": 160,
     "compact_at_pct": 90,
     "tool_result_kib": 0,
     "conversation_page_kib": 16,
@@ -108,6 +112,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "review_receipt_kib": 64,
     "review_tail_bytes": 512,
     "review_operation_bytes": 240,
+    "workspace_summary_paths": 100,
     "query_cache_entries": 128,
     "embedding_timeout_secs": 30,
     "recall_min_pct": 10,
@@ -129,6 +134,19 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "reflection_retries": 2,
     "reflection_retry_secs": 30,
     "reflection_cooldown_secs": 3600,
+    "dream_lexical_pct": 55,
+    "dream_semantic_pct": 86,
+    "dream_shared_pct": 30,
+    "dream_linked_pct": 20,
+    "generalization_confidence_pct": 60,
+    "inference_confidence_pct": 65,
+    "active_confidence_pct": 70,
+    "conflict_confidence_pct": 50,
+    "memory_path_priority": 40,
+    "recent_workspaces_limit": 6,
+    "activity_events_limit": 80,
+    "chat_group_secs": 300,
+    "closed_todos_page": 20,
     "recent_tasks_limit": 8,
     "task_group_rows": 5,
     "temporary_archive_secs": 900,
@@ -396,6 +414,38 @@ export const TUNING_GROUPS = [
     ]
   },
   {
+    "key": "labels",
+    "applies": "session",
+    "fields": [
+      {
+        "key": "task_title_chars",
+        "min": 1,
+        "max": 512,
+        "unit": "chars"
+      },
+      {
+        "key": "phase_chars",
+        "min": 1,
+        "max": 256,
+        "unit": "chars"
+      },
+      {
+        "key": "peer_title_chars",
+        "min": 1,
+        "max": 512,
+        "unit": "chars",
+        "applies": "request"
+      },
+      {
+        "key": "peer_goal_chars",
+        "min": 1,
+        "max": 4096,
+        "unit": "chars",
+        "applies": "request"
+      }
+    ]
+  },
+  {
     "key": "context",
     "applies": "request",
     "fields": [
@@ -561,6 +611,12 @@ export const TUNING_GROUPS = [
         "min": 16,
         "max": 8192,
         "unit": "B"
+      },
+      {
+        "key": "workspace_summary_paths",
+        "min": 1,
+        "max": 4096,
+        "unit": ""
       }
     ]
   },
@@ -717,6 +773,102 @@ export const TUNING_GROUPS = [
         "min": 1,
         "max": 86400,
         "unit": "s"
+      }
+    ]
+  },
+  {
+    "key": "consolidation",
+    "applies": "candidates",
+    "fields": [
+      {
+        "key": "dream_lexical_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "dream_semantic_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "dream_shared_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "dream_linked_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      }
+    ]
+  },
+  {
+    "key": "confidence",
+    "applies": "revision",
+    "fields": [
+      {
+        "key": "generalization_confidence_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "inference_confidence_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "active_confidence_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "conflict_confidence_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "memory_path_priority",
+        "min": 0,
+        "max": 100,
+        "unit": ""
+      }
+    ]
+  },
+  {
+    "key": "display",
+    "applies": "immediate",
+    "fields": [
+      {
+        "key": "recent_workspaces_limit",
+        "min": 1,
+        "max": 100,
+        "unit": ""
+      },
+      {
+        "key": "activity_events_limit",
+        "min": 1,
+        "max": 10000,
+        "unit": ""
+      },
+      {
+        "key": "chat_group_secs",
+        "min": 0,
+        "max": 86400,
+        "unit": "s"
+      },
+      {
+        "key": "closed_todos_page",
+        "min": 1,
+        "max": 500,
+        "unit": ""
       }
     ]
   },

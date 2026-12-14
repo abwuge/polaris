@@ -122,6 +122,12 @@ runtime_tuning! {
         plugin_agent_poll_secs: 45, 1..=86_400, "s";
         plugin_agent_close_secs: 10, 1..=3_600, "s";
     }
+    labels(session) {
+        task_title_chars: 80, 1..=512, "chars";
+        phase_chars: 36, 1..=256, "chars";
+        peer_title_chars: 80, 1..=512, "chars", request;
+        peer_goal_chars: 160, 1..=4_096, "chars", request;
+    }
     context(request) {
         compact_at_pct: 90, 1..=100, "%";
         tool_result_kib: 0, 0..=65_536, "KiB";
@@ -154,6 +160,7 @@ runtime_tuning! {
         review_receipt_kib: 64, 0..=4_096, "KiB";
         review_tail_bytes: 512, 0..=65_536, "B";
         review_operation_bytes: 240, 16..=8_192, "B";
+        workspace_summary_paths: 100, 1..=4_096, "";
     }
     embeddings(lookup) {
         query_cache_entries: 128, 0..=4_096, "";
@@ -185,6 +192,25 @@ runtime_tuning! {
         reflection_retries: 2, 0..=12, "";
         reflection_retry_secs: 30, 1..=3_600, "s";
         reflection_cooldown_secs: 3_600, 1..=86_400, "s";
+    }
+    consolidation(candidates) {
+        dream_lexical_pct: 55, 0..=100, "%";
+        dream_semantic_pct: 86, 0..=100, "%";
+        dream_shared_pct: 30, 0..=100, "%";
+        dream_linked_pct: 20, 0..=100, "%";
+    }
+    confidence(revision) {
+        generalization_confidence_pct: 60, 0..=100, "%";
+        inference_confidence_pct: 65, 0..=100, "%";
+        active_confidence_pct: 70, 0..=100, "%";
+        conflict_confidence_pct: 50, 0..=100, "%";
+        memory_path_priority: 40, 0..=100, "";
+    }
+    display(immediate) {
+        recent_workspaces_limit: 6, 1..=100, "";
+        activity_events_limit: 80, 1..=10_000, "";
+        chat_group_secs: 300, 0..=86_400, "s";
+        closed_todos_page: 20, 1..=500, "";
     }
     sidebar(immediate) {
         recent_tasks_limit: 8, 1..=500, "";
