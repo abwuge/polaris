@@ -3,6 +3,7 @@ import { formatDuration } from "./format";
 import { ClipboardImages } from "./clipboard-images.svelte";
 import { DEFAULT_SETTINGS, type ImageAttachment } from "./protocol/generated";
 import { reconnectDelayMs } from "./runtime-settings";
+import { appendTaskEvent, recentEvents } from "./task-events";
 import { restoreTransportPlugins } from "./protocol/wire";
 import { clearPreviewPlugins, syncPreviewPlugins } from "./preview-plugins.svelte";
 import type { PendingAccountLogin, PluginInfo } from "./protocol/generated";
@@ -165,7 +166,8 @@ export class Session {
   goal = $state("");
   taskTitle = $state<string | null>(null);
   initialImages = $state<ImageAttachment[]>([]);
-  events = $state<Event[]>([]);
+  events = $state.raw<Event[]>([]);
+  #eventLimit = DEFAULT_SETTINGS.tuning.recent_events_limit;
   agents = $state<AgentNode[]>([]);
   readonly generations = new SvelteMap<AgentId, Extract<ServerEvent, { type: "task_generation" }>>();
   taskModels = $state<ModelAssignment[]>([]);
@@ -728,7 +730,8 @@ export class Session {
       case "task_snapshot":
         if (this.selected === event.task_id) {
           this.generations.clear();
-          this.events = event.recent_events;
+          this.#eventLimit = this.#clientTuning.recent_events_limit;
+          this.events = recentEvents(event.recent_events, this.#eventLimit);
           this.agents = event.agents;
           this.taskModels = event.models;
           this.messages = event.messages;
@@ -745,16 +748,9 @@ export class Session {
       case "task_event":
         if (this.selected === event.task_id) {
           const incoming = event.event;
-          const last = this.events.at(-1);
-          const outOfOrder = last && incoming.seq <= last.seq;
-          if (outOfOrder && this.events.some((e) => e.seq === incoming.seq)) break;
-          const next = [...this.events, incoming];
-          if (outOfOrder) next.sort((a, b) => a.seq - b.seq);
-          // Match Store::recent_events: review history survives telemetry churn.
-          this.events = next.length <= 500 ? next : next.filter(({ kind }, i) =>
-            i >= next.length - 500 ||
-            (kind.type === 'role_activity' && kind.role === 'quality_gate'),
-          );
+          const next = appendTaskEvent(this.events, incoming, this.#eventLimit);
+          if (next === this.events) break;
+          this.events = next;
           if (incoming.kind.type === 'task_title_changed') {
             this.taskTitle = incoming.kind.title;
           } else if (incoming.kind.type === 'agent_changed') {

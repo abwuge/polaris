@@ -1,6 +1,7 @@
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import type { AgentNode, ChatMessage, Command, Event, EventKind, ServerEvent } from '../src/lib/protocol/generated';
-import { openFixtureApp, runningTask } from './app-fixture';
+import { appendTaskEvent, recentEvents } from '../src/lib/task-events';
+import { fixtureSettings, openFixtureApp, runningTask } from './app-fixture';
 
 const taskId = 'layout-task-0';
 const gate: AgentNode = {
@@ -23,7 +24,7 @@ function review(seq: number, passed: boolean, subject = 'worker') {
     criteria: ['Reject empty input'], checks: [`npm test (exit ${passed ? 0 : 1})`], evidence: ['Form receipt'] });
 }
 
-async function openGate(page: Page, events: Event[], status: AgentNode['status'] = 'succeeded') {
+async function openGate(page: Page, events: Event[], status: AgentNode['status'] = 'succeeded', limit?: number) {
   const sent: Command[] = [];
   let ws: WebSocketRoute;
   const message = (id: string, seq: number, content: string): ChatMessage => ({
@@ -33,6 +34,11 @@ async function openGate(page: Page, events: Event[], status: AgentNode['status']
   const messages = Array.from({ length: 28 }, (_, i) => message(`old-${i}`, i + 1, `Historical follow-up ${i}`));
   await openFixtureApp(page, {
     command(command, _attempt, socket, seq) {
+      if (command.type === 'get_settings' && limit !== undefined) {
+        const settings = fixtureSettings();
+        settings.tuning.recent_events_limit = limit;
+        return { type: 'settings', settings };
+      }
       if (command.type === 'subscribe_task') {
         ws = socket;
         return {
@@ -129,4 +135,29 @@ test('live rejection waits for re-review, then a new call and verdict update the
   await expect(report.locator('details[open]')).toHaveCount(1);
   await expect(report.locator('details[open]')).toContainText('Validation added');
   await expect(report).not.toContainText(/Reviewing|Waiting for re-review/);
+});
+
+test('a rolling event window preserves review evidence across reordering and duplicates', () => {
+  const title = (seq: number) => event(seq, { type: 'task_title_changed', title: String(seq) });
+  const before = [title(1), review(2, false), activity(3, 'Details'), title(4), title(5)];
+  let events = recentEvents(before, 2);
+  expect(events.map(e => e.seq)).toEqual([2, 3, 4, 5]);
+  events = appendTaskEvent(events, title(7), 2);
+  events = appendTaskEvent(events, title(6), 2);
+  events = appendTaskEvent(events, review(1, true), 2);
+  expect(appendTaskEvent(events, review(2, false), 2)).toBe(events);
+  expect(events.map(e => e.seq)).toEqual([1, 2, 3, 6, 7]);
+  expect(before.map(e => e.seq)).toEqual([1, 2, 3, 4, 5]);
+  const larger = Array.from({ length: 520 }, (_, index) => title(index));
+  expect(appendTaskEvent(larger, title(520), 520).at(0)?.seq).toBe(1);
+});
+
+test('a live review remains visible beyond a one-event history limit', async ({ page }) => {
+  const { report, push } = await openGate(page, [review(1, false)], 'running', 1);
+  push(event(2, { type: 'task_title_changed', title: 'Renamed task' }));
+  push(activity(3, 'Review after rename'));
+  push(review(4, true));
+  await expect(report.locator('strong')).toHaveText(['Passed', 'Rejected']);
+  await report.locator('summary').filter({ hasText: 'Review Activity' }).click();
+  await expect(report.getByText('Review after rename')).toBeVisible();
 });

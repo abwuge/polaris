@@ -1,20 +1,18 @@
-import type { ArtifactRef } from "./protocol/generated";
+import { DEFAULT_SETTINGS, type ArtifactRef } from "./protocol/generated";
+import { fileRange, inRange } from "./runtime-settings";
 import type { Session } from "./session.svelte";
 
 const raster = new Set(["image/png", "image/jpeg", "image/webp"]);
-const defaultMaxFileMib = 16;
-const absoluteMaxFileMib = 64;
 
 export function inlineArtifact(artifact: ArtifactRef): boolean {
   return raster.has(artifact.mime);
 }
 
 function maxArtifactBytes(session: Session): number {
-  const configured = session.settings?.files.max_file_mib;
-  const mib =
-    typeof configured === "number" && Number.isInteger(configured) && configured >= 1 && configured <= absoluteMaxFileMib
-      ? configured
-      : defaultMaxFileMib;
+  const files = session.settings?.files ?? DEFAULT_SETTINGS.files;
+  const mib = inRange(files.max_file_mib, fileRange(files, "max_file_mib"))
+    ? files.max_file_mib
+    : DEFAULT_SETTINGS.files.max_file_mib;
   return mib * 1024 * 1024;
 }
 
