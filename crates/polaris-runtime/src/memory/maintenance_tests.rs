@@ -12,6 +12,7 @@ async fn provider_rejection_pages_one_long_source_without_losing_the_middle_on_r
         ) -> std::result::Result<LlmResponse, LlmError> {
             let payload: Value = serde_json::from_str(&request.messages[1].content).unwrap();
             let page = payload["evidence"][0]["content"].as_str().unwrap();
+            assert!(!request.system.as_deref().unwrap().contains("open_evidence"));
             if page.len() > 10500 {
                 return Err(LlmError::ContextLength);
             }
@@ -278,6 +279,9 @@ async fn reflection_can_open_a_selected_original_and_ground_a_quote_in_the_middl
             let source = &data["evidence"][0];
             let id = &source["id"];
             assert_eq!(source["excerpted"], true);
+            let instructions = request.system.as_deref().unwrap();
+            assert!(instructions.contains(r#"{"open_evidence":["source ID"]}"#));
+            assert!(!instructions.contains("open_evidence tool"));
             assert_eq!(source["step"]["file"], "src/lookup.rs");
             assert!(!source["content"].as_str().unwrap().contains("unique_branch"));
             let answer = if calls.is_empty() {

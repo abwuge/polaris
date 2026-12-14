@@ -60,6 +60,8 @@ async fn reflection_agent_opens_and_grounds_an_original_in_one_assignment() {
     assert_eq!(assignment.model, binding());
     assert_eq!(assignment.tools.len(), 1);
     assert_eq!(assignment.tools[0]["name"], "open_evidence");
+    assert!(assignment.instructions.contains("call the open_evidence tool"));
+    assert!(!assignment.instructions.contains(r#"{"open_evidence":"#));
     assert!(!assignment.goal.contains("unique_branch"));
     let replies = script.replies.lock().unwrap();
     let [AgentInput::ToolResult {
@@ -73,6 +75,26 @@ async fn reflection_agent_opens_and_grounds_an_original_in_one_assignment() {
     assert_eq!(call_id, "read");
     let body: Value = serde_json::from_str(content).unwrap();
     assert_eq!(body["opened_evidence"][0]["content"], source.content);
+}
+
+#[tokio::test]
+async fn complete_sources_need_no_evidence_tool_or_open_request() {
+    let (_dir, service, task) = setup().await;
+    service
+        .store
+        .memory_evidence(task, "user_statement", "One complete observation")
+        .await
+        .unwrap();
+    service.store.memory_enqueue(task).await.unwrap();
+    let script = Script::new(vec![vec![Text(r#"{"changes":[]}"#.into()), finish()]]);
+    assert!(service
+        .process_next_job(Some((script.clone(), binding())))
+        .await
+        .unwrap());
+    let assignments = script.assignments.lock().unwrap();
+    assert_eq!(assignments.len(), 1);
+    assert!(assignments[0].tools.is_empty());
+    assert!(!assignments[0].instructions.contains("open_evidence"));
 }
 
 #[tokio::test]
