@@ -15,12 +15,26 @@ use tokio::sync::{broadcast, Mutex};
 pub(crate) const AGENT_CONTEXT_REVOKED: &str =
     "记忆或来源权限已变更，代理会话已停止。请继续任务以重新获取授权范围内的资料。";
 
+pub(crate) const AGENT_CURSORS_MISSING: &str = "原生会话的授权游标缺失或不一致";
 const CURSOR_STREAM: &str = "agent-cursors";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedCursors {
     session_key: String,
     cursors: BTreeMap<String, Value>,
+}
+
+impl PersistedCursors {
+    /// Guidance and recall are named projections of the same native window.
+    /// Reuse its actual key, or refuse to append to an ambiguous window.
+    fn cache_key(&self, guidance: bool, memory: bool) -> Option<String> {
+        let (_, key) = self.cursors.first_key_value()?.0.split_once(':')?;
+        (key.starts_with("agent:")
+            && self.cursors.len() == usize::from(guidance) + usize::from(memory)
+            && (!guidance || self.cursors.contains_key(&format!("guidance:{key}")))
+            && (!memory || self.cursors.contains_key(&format!("memory:{key}"))))
+            .then(|| key.to_owned())
+    }
 }
 
 struct ContextState {
@@ -54,30 +68,28 @@ fn join(messages: Vec<Message>) -> (String, Vec<ImageAttachment>) {
 }
 
 impl ContextState {
-    async fn persist_cursors(&self) -> Result<()> {
-        if let Some(session_key) = &self.session_key {
-            self.store
-                .put_context_state(
-                    self.task,
-                    self.agent,
-                    CURSOR_STREAM,
-                    &PersistedCursors {
-                        session_key: session_key.clone(),
-                        cursors: self.cursors.clone(),
-                    },
-                )
-                .await?;
+    async fn commit_cursors(&mut self, next: BTreeMap<String, Value>) -> Result<()> {
+        if self.cursors == next {
+            return Ok(());
         }
+        self.cursors = if let Some(session_key) = &self.session_key {
+            let saved = PersistedCursors {
+                session_key: session_key.clone(),
+                cursors: next,
+            };
+            self.store
+                .put_context_state(self.task, self.agent, CURSOR_STREAM, &saved)
+                .await?;
+            saved.cursors
+        } else {
+            next
+        };
         Ok(())
     }
 
     async fn clear_persisted_session(&self) {
-        let _ = self
-            .store
-            .delete_context_state(self.task, self.agent, CURSOR_STREAM)
-            .await;
-        if let (Some(session_key), Some(client)) = (&self.session_key, self.inner.agent()) {
-            let _ = client.forget(session_key).await;
+        if let (Some(key), Some(client)) = (&self.session_key, self.inner.agent()) {
+            let _ = forget_session(&self.store, self.task, self.agent, client, key).await;
         }
     }
 
@@ -140,17 +152,40 @@ impl ContextState {
                 Err(error) => return Err(error.into()),
             };
             self.embeddings = self.embeddings.saturating_add(embeddings);
-            self.cursors = cursors;
-            self.persist_cursors().await?;
+            self.commit_cursors(cursors).await?;
             result
         } else {
             let result = send(request).await?;
-            self.cursors = staged;
-            self.persist_cursors().await?;
+            self.commit_cursors(staged).await?;
             result
         };
         Ok(result)
     }
+}
+
+async fn forget_session(
+    store: &Store,
+    task: TaskId,
+    agent: AgentId,
+    client: &dyn AgentClient,
+    key: &str,
+) -> Result<()> {
+    // A late close must not delete the new session's cursor or another role's
+    // plugin state. The native key is scoped by the same owner as the cursor.
+    let removed = sqlx::query(
+        "DELETE FROM context_state WHERE task_id=? AND agent_id=? AND stream=?
+         AND json_extract(body,'$.session_key')=?",
+    )
+    .bind(task.to_string())
+    .bind(agent.to_string())
+    .bind(CURSOR_STREAM)
+    .bind(key)
+    .execute(&store.pool)
+    .await?;
+    if removed.rows_affected() != 0 {
+        client.forget(key).await?;
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -161,48 +196,46 @@ impl AgentClient for TurnPipeline {
             "代理连接无法保证任务 token 上限"
         );
         let inner = self.transport.inner.agent().context("当前连接未提供代理")?;
+        let task = self.transport.task;
+        let agent = self.transport.agent;
+        let session_key = assignment.session_key;
+        let resume = assignment.resume;
+        let (cache_key, cursors) = if resume {
+            let key = session_key.as_deref().context(AGENT_CURSORS_MISSING)?;
+            let saved = self.transport.store
+                .context_state::<PersistedCursors>(task, agent, CURSOR_STREAM)
+                .await?
+                .filter(|saved| saved.session_key == key)
+                .context(AGENT_CURSORS_MISSING)?;
+            let stream = saved.cache_key(self.guidance, self.memory.is_some())
+                .context(AGENT_CURSORS_MISSING)?;
+            (stream, saved.cursors)
+        } else {
+            let id = session_key.as_deref().map(crate::util::hash)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            (format!("agent:{task}:{agent}:{id}"), BTreeMap::new())
+        };
         let template = LlmRequest {
             tools: assignment.tools,
             replay: None,
             context_items: Vec::new(),
-            prompt_cache_key: Some(format!("agent:{}", uuid::Uuid::new_v4())),
+            prompt_cache_key: Some(cache_key),
             model: assignment.model,
             system: None,
             messages: vec![],
             temperature: None,
             max_tokens: None,
         };
-        let session_key = assignment.session_key.clone();
-        let resume = assignment.resume;
-        let saved_cursors = if resume {
-            if let Some(key) = &session_key {
-                self.transport
-                    .store
-                    .context_state::<PersistedCursors>(
-                        self.transport.task,
-                        self.transport.agent,
-                        CURSOR_STREAM,
-                    )
-                    .await?
-                    .filter(|saved| saved.session_key == *key)
-                    .map(|saved| saved.cursors)
-                    .unwrap_or_default()
-            } else {
-                BTreeMap::new()
-            }
-        } else {
-            BTreeMap::new()
-        };
         let mut state = ContextState {
             store: self.transport.store.clone(),
-            task: self.transport.task,
-            agent: self.transport.agent,
+            task,
+            agent,
             inner: self.transport.inner.clone(),
             session_key: session_key.clone(),
             guidance: self.guidance,
             memory: self.memory.clone(),
             template,
-            cursors: saved_cursors,
+            cursors,
             embeddings: 0,
         };
         let mut request = state.template.clone();
@@ -244,13 +277,14 @@ impl AgentClient for TurnPipeline {
     }
 
     async fn forget(&self, session_key: &str) -> Result<()> {
-        let _ = self
-            .transport
-            .store
-            .delete_context_state(self.transport.task, self.transport.agent, CURSOR_STREAM)
-            .await;
         if let Some(inner) = self.transport.inner.agent() {
-            inner.forget(session_key).await?;
+            forget_session(
+                &self.transport.store,
+                self.transport.task,
+                self.transport.agent,
+                inner,
+                session_key,
+            ).await?;
         }
         Ok(())
     }
@@ -275,8 +309,7 @@ impl ScopedSession {
             self.session
                 .input(AgentInput::Message { text, images })
                 .await?;
-            state.cursors = cursors;
-            state.persist_cursors().await?;
+            state.commit_cursors(cursors).await?;
         }
         Ok(())
     }

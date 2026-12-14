@@ -883,6 +883,24 @@ impl Executor {
                         return Err(error.into());
                     }
                     Err(LlmError::Provider(message))
+                        if message == crate::llm::pipeline::agent::AGENT_CURSORS_MISSING
+                            && self.assignment.is_none() && self.state.agent_session.is_some() =>
+                    {
+                        // No provider call was made. Start an isolated native
+                        // assignment with the current request and frozen input.
+                        self.state.agent_session = None;
+                        let mut initial = self.initial_messages();
+                        let batch = self.state.inflight.as_mut().expect("frozen agent input");
+                        initial.retain(|message| !batch.messages.iter().any(|m| m.content == message.content));
+                        initial.append(&mut batch.messages);
+                        batch.messages = initial;
+                        tracing::warn!(reason=%message, "continuing in a new native session");
+                        if let Some((store, task, agent)) = &self.durable {
+                            store.generation_progress(*task, *agent, "正在以新会话继续执行".into(), String::new(), Some(message));
+                        }
+                        continue;
+                    }
+                    Err(LlmError::Provider(message))
                         if message == crate::llm::pipeline::agent::AGENT_CONTEXT_REVOKED =>
                     {
                         self.assignment = None;
@@ -1326,21 +1344,25 @@ impl Executor {
         self.history.push(entry);
     }
 
-    fn pending_messages(&self) -> Vec<Message> {
-        let mut messages=Vec::new();
-        if !self.state.initialized {
-            let mut goal=format!("## Goal\n{}",self.state.goal_text);
-            if !self.state.dod.is_empty() {
-                goal.push_str("\n\n## Delegated verification\n");
-                for (i, criterion) in self.state.dod.iter().enumerate() {
-                    goal.push_str(&format!("{}. {criterion}\n",i+1));
-                }
-            }
-            messages.push(Message{role:Role::User,content:goal,images:vec![]});
-            if let Some(context)=&self.state.followup {
-                messages.push(Message{role:Role::User,content:context.clone(),images:vec![]});
+    fn initial_messages(&self) -> Vec<Message> {
+        let mut goal = format!("## Goal\n{}", self.state.goal_text);
+        if !self.state.dod.is_empty() {
+            goal.push_str("\n\n## Delegated verification\n");
+            for (i, criterion) in self.state.dod.iter().enumerate() {
+                goal.push_str(&format!("{}. {criterion}\n", i + 1));
             }
         }
+        let mut messages = vec![Message { role: Role::User, content: goal, images: vec![] }];
+        if let Some(context) = self.state.active_assignment.as_ref().map(|(_, text)| text)
+            .or(self.state.followup.as_ref())
+        {
+            messages.push(Message { role: Role::User, content: context.clone(), images: vec![] });
+        }
+        messages
+    }
+
+    fn pending_messages(&self) -> Vec<Message> {
+        let mut messages = if self.state.initialized { vec![] } else { self.initial_messages() };
         messages.extend(self.state.pending_input.iter().map(|item|match item {
             PendingInput::Observation(index)=>self.history_message(*index,&self.history[*index]),
             PendingInput::Message(message)=>message.clone(),

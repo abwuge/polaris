@@ -219,6 +219,51 @@ async fn recovery_resumes_native_session_with_observation_without_synthesizing_h
 }
 
 #[tokio::test]
+async fn missing_agent_cursor_opens_an_isolated_session_with_only_frozen_input() {
+    use crate::llm::pipeline::TurnPipeline;
+
+    let (work, original_client, mut original) = setup(vec![
+        tool("one", "read", json!({"file":"old.txt","intent":"earlier observation"})),
+        tool("two", "read", json!({"file":"pending.txt","intent":"latest observation"})),
+    ]);
+    std::fs::write(work.path().join("old.txt"), "do-not-replay-this").unwrap();
+    std::fs::write(work.path().join("pending.txt"), "未提交读取结果").unwrap();
+    original.step().await.unwrap();
+    original.step().await.unwrap();
+    let checkpoint = original.save_state();
+    drop(original);
+    std::fs::write(work.path().join("pending.txt"), "later file contents").unwrap();
+
+    // A matching plugin key alone cannot prove that the old window is safe.
+    let db = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::Store::open(db.path().join("resume.db")).await.unwrap());
+    let task = store.queue_task("test role".into(), work.path().to_str().unwrap(), false).await.unwrap();
+    let root = store.agents(task).await.unwrap().remove(0);
+    store.send_user_message(
+        task, uuid::Uuid::new_v4(), "authorized correction".into(), vec![root.id], false, None,
+    ).await.unwrap();
+    let script = Script::new(vec![vec![AgentEvent::Text("resumed".into()), finish()]]);
+    let client = TurnPipeline::guidance_only(script.clone(), store, task, root.id);
+    let mut current = Executor::new(
+        client, ModelId::new("agent"), work.path().into(), "test role".into(), vec![],
+    );
+    current.restore_state(checkpoint);
+    current.continue_from_state("current role assignment".to_owned());
+    current.step().await.unwrap();
+    let calls = script.assignments.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].resume);
+    assert_ne!(calls[0].session_key, original_client.assignments.lock().unwrap()[0].session_key);
+    let goal = &calls[0].goal;
+    for text in ["test role", "current role assignment", "authorized correction", "未提交读取结果"] {
+        assert_eq!(goal.matches(text).count(), 1, "missing or repeated {text}");
+    }
+    assert!(!goal.contains("do-not-replay-this"));
+    assert!(!goal.contains("later file contents"));
+    assert!(script.forgotten.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn an_empty_end_turn_or_a_provider_failure_cannot_submit_the_task() {
     for events in [
         vec![finish()],

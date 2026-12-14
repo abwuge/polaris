@@ -82,6 +82,79 @@ async fn agent_recall_is_scoped_and_revocation_stops_the_existing_session() {
         .contains("isotope"));
 }
 
+#[tokio::test]
+async fn native_resume_keeps_the_same_guidance_and_recall_cursors() {
+    use crate::llm::pipeline::{agent::AGENT_CURSORS_MISSING, TurnPipeline};
+
+    let (dir, service, prior_task) = setup().await;
+    let store = &service.store;
+    let workspace = dir.path().to_str().unwrap();
+    let task = store.queue_task("native".into(), workspace, true).await.unwrap();
+    let root = store.agents(task).await.unwrap().remove(0);
+    let source = store.memory_evidence(prior_task, "user_statement", "fixture").await.unwrap();
+    let mut rule = record(workspace, source.id);
+    rule.paths.clear();
+    rule.content = "sapphire isotope correction 34".into();
+    let rule = store.memory_commit(rule, 0, "user", "fixture").await.unwrap().after;
+
+    let script = Script::new(vec![vec![], vec![]]);
+    let client = |id| TurnPipeline::role(
+        script.clone(), store.clone(), task, root.role, id, Some(service.clone()), None, None,
+    );
+    let key = Uuid::new_v4().to_string();
+    let request = |resume| AgentAssignment {
+        session_key: Some(key.clone()),
+        resume,
+        ..assignment()
+    };
+    store.send_user_message(task, Uuid::new_v4(), "prior-note".into(), vec![root.id], false, None).await.unwrap();
+    let first = client(root.id);
+    let session = REQUESTED_MEMORY
+        .scope(None, first.agent().unwrap().start(request(false)))
+        .await
+        .unwrap();
+    let lookup = MemoryLookup::Read { memory_id: rule.id, version: rule.version, offset: 0 };
+    let receipt = AgentInput::ToolResult { call_id: "read".into(), content: "lookup".into(), is_error: false };
+    REQUESTED_MEMORY.scope(Some(lookup), session.input(receipt)).await.unwrap();
+    assert!(matches!(&script.replies.lock().unwrap()[0], AgentInput::ToolResult { content, .. }
+        if content.contains("sapphire isotope")));
+    drop(session);
+    drop(first);
+
+    // A different role or an old close cannot access or erase this window.
+    let other = client(AgentId::new());
+    let denied = other.agent().unwrap().start(request(true)).await.err().unwrap();
+    assert_eq!(denied.to_string(), AGENT_CURSORS_MISSING);
+    other.agent().unwrap().forget(&key).await.unwrap();
+    let restarted = client(root.id);
+    let agent = restarted.agent().unwrap();
+    agent.forget("unrelated").await.unwrap();
+    assert!(script.forgotten.lock().unwrap().is_empty());
+    store.send_user_message(task, Uuid::new_v4(), "latest-note".into(), vec![root.id], false, None).await.unwrap();
+    let session = REQUESTED_MEMORY.scope(None, agent.start(request(true))).await.unwrap();
+    drop(session);
+    {
+        let calls = script.assignments.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].goal.contains("prior-note"));
+        assert!(calls[1].resume);
+        assert_eq!(calls[0].session_key, calls[1].session_key);
+        assert_eq!(calls[1].goal.matches("latest-note").count(), 1);
+        assert!(!calls[1].goal.contains("prior-note"));
+        assert!(!calls[1].goal.contains("sapphire isotope"));
+    }
+    let cursors = store.context_state::<Value>(task, root.id, "agent-cursors").await.unwrap().unwrap();
+    assert_eq!(cursors["cursors"].as_object().unwrap().len(), 2);
+
+    // Authorization must be checked against the original memory cursor.
+    store.set_memory_task_enabled(task, false).await.unwrap();
+    let error = REQUESTED_MEMORY.scope(None, agent.start(request(true))).await.err().unwrap();
+    assert!(error.to_string().contains("权限已变更"));
+    assert_eq!(script.assignments.lock().unwrap().len(), 2);
+    assert_eq!(*script.forgotten.lock().unwrap(), [key]);
+    assert!(!store.has_context_state(task, root.id, "agent-cursors").await.unwrap());
+}
+
 #[derive(Clone, Default)]
 struct Waiting {
     received: Arc<Mutex<Vec<String>>>,
