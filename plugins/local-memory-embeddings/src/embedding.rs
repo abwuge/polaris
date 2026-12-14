@@ -245,7 +245,16 @@ impl Assets {
                         this.changed.send_replace(());
                     }
                 }
-                Err(error) => this.failed(generation,if error.contains("range") {"model range download failed; completed ranges retained"}else if error.contains("checksum") {"model checksum verification failed"}else {"model download failed; partial download retained, keyword recall remains available"}),
+                Err(error) => this.failed(generation,
+                    if !settings.model_dir.is_empty() {
+                        "custom model directory is incomplete or checksum verification failed; keyword recall remains available"
+                    } else if error.contains("range") {
+                        "model range download failed; completed ranges retained"
+                    } else if error.contains("checksum") {
+                        "model checksum verification failed"
+                    } else {
+                        "model download failed; partial download retained, keyword recall remains available"
+                    }),
             }
         });
         let mut state = self.state.lock().unwrap();
