@@ -1,3 +1,5 @@
+use polaris_core::RuntimeTuning;
+use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
@@ -7,16 +9,13 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-const MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
-const LIVE_TAIL_BYTES: usize = 16 * 1024;
-const LIVE_THROTTLE: Duration = Duration::from_millis(80);
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
-
 pub(crate) type ProgressCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 struct LiveOutput {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    stdout: VecDeque<u8>,
+    stderr: VecDeque<u8>,
+    tail_bytes: usize,
+    interval: Duration,
     last_emit: Option<Instant>,
     callback: ProgressCallback,
 }
@@ -24,22 +23,22 @@ struct LiveOutput {
 impl LiveOutput {
     fn push(&mut self, is_stderr: bool, chunk: &[u8]) {
         let buf = if is_stderr { &mut self.stderr } else { &mut self.stdout };
-        if chunk.len() >= LIVE_TAIL_BYTES {
+        if chunk.len() >= self.tail_bytes {
             buf.clear();
-            buf.extend_from_slice(&chunk[chunk.len() - LIVE_TAIL_BYTES..]);
+            buf.extend(&chunk[chunk.len() - self.tail_bytes..]);
         } else {
-            let overflow = buf.len().saturating_add(chunk.len()).saturating_sub(LIVE_TAIL_BYTES);
+            let overflow = buf.len().saturating_add(chunk.len()).saturating_sub(self.tail_bytes);
             if overflow > 0 {
                 buf.drain(..overflow);
             }
-            buf.extend_from_slice(chunk);
+            buf.extend(chunk);
         }
-        if self.last_emit.is_some_and(|t| t.elapsed() < LIVE_THROTTLE) {
+        if self.last_emit.is_some_and(|t| t.elapsed() < self.interval) {
             return;
         }
         self.last_emit = Some(Instant::now());
-        let out = String::from_utf8_lossy(&self.stdout);
-        let err = String::from_utf8_lossy(&self.stderr);
+        let out = String::from_utf8_lossy(self.stdout.make_contiguous());
+        let err = String::from_utf8_lossy(self.stderr.make_contiguous());
         (self.callback)(&out, &err);
     }
 }
@@ -79,23 +78,17 @@ impl Drop for ProcessGroupGuard {
 
 #[cfg(test)]
 pub(crate) async fn run(workspace: &Path, command: &str) -> io::Result<ExecOutput> {
-    run_with_timeout(workspace, command, COMMAND_TIMEOUT, None).await
+    run_with_progress(workspace, command, &RuntimeTuning::default(), None).await
 }
 
 pub(crate) async fn run_with_progress(
     workspace: &Path,
     command: &str,
+    tuning: &RuntimeTuning,
     on_progress: Option<ProgressCallback>,
 ) -> io::Result<ExecOutput> {
-    run_with_timeout(workspace, command, COMMAND_TIMEOUT, on_progress).await
-}
-
-async fn run_with_timeout(
-    workspace: &Path,
-    command: &str,
-    timeout: Duration,
-    on_progress: Option<ProgressCallback>,
-) -> io::Result<ExecOutput> {
+    let timeout = Duration::from_secs(tuning.command_timeout_secs.into());
+    let max_bytes = tuning.command_output_kib as usize * 1024;
     #[cfg(unix)]
     let mut cmd = {
         let mut c = Command::new("sh");
@@ -128,8 +121,10 @@ async fn run_with_timeout(
     let stderr_pipe = child.stderr.take();
     let live = on_progress.map(|callback| {
         Arc::new(Mutex::new(LiveOutput {
-            stdout: Vec::new(),
-            stderr: Vec::new(),
+            stdout: VecDeque::new(),
+            stderr: VecDeque::new(),
+            tail_bytes: tuning.command_preview_kib as usize * 1024,
+            interval: Duration::from_millis(tuning.command_interval_ms.into()),
             last_emit: None,
             callback,
         }))
@@ -139,14 +134,14 @@ async fn run_with_timeout(
         let stdout_live = live.clone();
         let stdout_task = tokio::spawn(async move {
             match stdout_pipe {
-                Some(pipe) => read_bounded(pipe, MAX_OUTPUT_BYTES, stdout_live, false).await,
+                Some(pipe) => read_bounded(pipe, max_bytes, stdout_live, false).await,
                 None => Ok((String::new(), false)),
             }
         });
         let stderr_live = live;
         let stderr_task = tokio::spawn(async move {
             match stderr_pipe {
-                Some(pipe) => read_bounded(pipe, MAX_OUTPUT_BYTES, stderr_live, true).await,
+                Some(pipe) => read_bounded(pipe, max_bytes, stderr_live, true).await,
                 None => Ok((String::new(), false)),
             }
         });
@@ -210,7 +205,8 @@ async fn read_bounded<R: AsyncRead + Unpin>(
             truncated = true;
         }
     }
-    let mut text = String::from_utf8_lossy(&kept).into_owned();
+    let mut text = String::from_utf8(kept)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
     if truncated {
         text.push_str("\n... (output truncated)");
     }
@@ -248,6 +244,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_stream_limits_keep_live_tail_and_bounded_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = format!("{}end", "a".repeat(4093));
+        std::fs::write(dir.path().join("out"), &data).unwrap();
+        let command = if cfg!(windows) { "type out" } else { "cat out" };
+        let tuning = RuntimeTuning {
+            command_output_kib: 2, command_preview_kib: 1, ..RuntimeTuning::default()
+        };
+        let preview = Arc::new(Mutex::new(String::new()));
+        let live = preview.clone();
+        let callback: ProgressCallback = Arc::new(move |out, _| {
+            *live.lock().unwrap() = out.to_owned();
+        });
+        let output = run_with_progress(dir.path(), command, &tuning, Some(callback)).await.unwrap();
+        assert!(output.truncated);
+        assert_eq!(output.stdout, format!("{}\n... (output truncated)", &data[..2048]));
+        let preview = preview.lock().unwrap();
+        assert!(!preview.is_empty() && preview.len() <= 1024);
+    }
+
+    #[tokio::test]
     async fn timeout_terminates_stalled_command() {
         let dir = tempfile::tempdir().unwrap();
         let cmd = if cfg!(windows) {
@@ -255,7 +272,8 @@ mod tests {
         } else {
             "sleep 10"
         };
-        let err = run_with_timeout(dir.path(), cmd, Duration::from_millis(150), None)
+        let tuning = RuntimeTuning { command_timeout_secs: 1, ..RuntimeTuning::default() };
+        let err = run_with_progress(dir.path(), cmd, &tuning, None)
             .await
             .err()
             .expect("should time out");

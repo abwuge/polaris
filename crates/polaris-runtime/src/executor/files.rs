@@ -211,9 +211,6 @@ pub(super) async fn structured_file_io<T: Send + 'static>(
     .map_err(io::Error::other)?
 }
 
-const CONTEXT_LINES: usize = 3;
-const MAX_LCS_CELLS: usize = 250_000;
-
 #[derive(Clone, Copy)]
 enum DiffOp<'a> {
     Equal(&'a str),
@@ -222,29 +219,34 @@ enum DiffOp<'a> {
 }
 
 /// Produce a bounded unified diff and changed-line count for display in tool steps.
-pub(super) fn unified_diff(before: Option<&str>, after: &str, max_bytes: usize) -> (String, u32) {
-    let new_lines: Vec<&str> = after.lines().collect();
+pub(super) fn unified_diff(
+    before: Option<&str>, after: &str, tuning: &polaris_core::RuntimeTuning,
+) -> (String, u32) {
+    let max_bytes = tuning.diff_preview_kib as usize * 1024;
+    let context_lines = tuning.diff_context_lines as usize;
     let Some(before) = before.filter(|text| !text.is_empty()) else {
-        if new_lines.is_empty() {
+        // Counting without collecting keeps a new-file preview bounded even
+        // for a generated file with millions of lines or one very long line.
+        let total = after.lines().count();
+        if total == 0 {
             return ("(空文件)".into(), 0);
         }
-        let mut out = format!("@@ -0,0 +1,{} @@\n", new_lines.len());
-        for (shown, line) in new_lines.iter().enumerate() {
-            if out.len() + line.len() + 2 > max_bytes && shown > 0 {
-                let remaining = new_lines.len() - shown;
+        let mut out = format!("@@ -0,0 +1,{total} @@\n");
+        for (shown, line) in after.lines().enumerate() {
+            if out.len() + line.len() + 2 > max_bytes {
+                let remaining = total - shown;
                 out.push_str(&format!("... (其余 {remaining} 行已省略)"));
-                return (out, new_lines.len() as u32);
+                return (out, total as u32);
             }
             out.push('+');
             out.push_str(line);
             out.push('\n');
         }
-        if out.ends_with('\n') {
-            out.pop();
-        }
-        return (out, new_lines.len() as u32);
+        out.pop();
+        return (out, total as u32);
     };
 
+    let new_lines: Vec<&str> = after.lines().collect();
     let old_lines: Vec<&str> = before.lines().collect();
     let mut prefix = 0usize;
     let common_limit = old_lines.len().min(new_lines.len());
@@ -264,7 +266,7 @@ pub(super) fn unified_diff(before: Option<&str>, after: &str, max_bytes: usize) 
         return ("(仅换行符变更)".into(), 1);
     }
 
-    let mid_ops = if old_mid.len().saturating_mul(new_mid.len()) <= MAX_LCS_CELLS {
+    let mid_ops = if old_mid.len().saturating_mul(new_mid.len()) <= tuning.diff_cells as usize {
         lcs_diff(old_mid, new_mid)
     } else {
         let mut ops = Vec::with_capacity(old_mid.len() + new_mid.len());
@@ -284,16 +286,16 @@ pub(super) fn unified_diff(before: Option<&str>, after: &str, max_bytes: usize) 
     }
     let changed = added.max(removed).max(1);
 
-    let lead_start = prefix.saturating_sub(CONTEXT_LINES);
+    let lead_start = prefix.saturating_sub(context_lines);
     let tail_start = old_lines.len() - suffix;
-    let tail_end = (tail_start + CONTEXT_LINES).min(old_lines.len());
+    let tail_end = (tail_start + context_lines).min(old_lines.len());
 
     let mut ops = Vec::with_capacity((prefix - lead_start) + mid_ops.len() + (tail_end - tail_start));
     ops.extend(old_lines[lead_start..prefix].iter().copied().map(DiffOp::Equal));
     ops.extend(mid_ops);
     ops.extend(old_lines[tail_start..tail_end].iter().copied().map(DiffOp::Equal));
 
-    // Split into hunks separated by more than 2 * CONTEXT_LINES unchanged lines.
+    // Split into hunks separated by more than 2 * context_lines unchanged lines.
     let mut hunks: Vec<(usize, usize)> = Vec::new();
     let mut idx = 0usize;
     while idx < ops.len() {
@@ -301,18 +303,18 @@ pub(super) fn unified_diff(before: Option<&str>, after: &str, max_bytes: usize) 
             idx += 1;
             continue;
         }
-        let hunk_start = idx.saturating_sub(CONTEXT_LINES);
+        let hunk_start = idx.saturating_sub(context_lines);
         let mut last_change = idx;
         idx += 1;
         while idx < ops.len() {
             if !matches!(ops[idx], DiffOp::Equal(_)) {
                 last_change = idx;
-            } else if idx - last_change > CONTEXT_LINES * 2 {
+            } else if idx - last_change > context_lines * 2 {
                 break;
             }
             idx += 1;
         }
-        let hunk_end = (last_change + CONTEXT_LINES + 1).min(ops.len());
+        let hunk_end = (last_change + context_lines + 1).min(ops.len());
         hunks.push((hunk_start, hunk_end));
     }
 
@@ -456,7 +458,10 @@ mod tests {
 
     #[test]
     fn unified_diff_covers_creation_targeted_replace_multiple_hunks_and_truncation() {
-        let (created, count) = unified_diff(None, "alpha\nbeta\n", 4096);
+        let tuning = polaris_core::RuntimeTuning {
+            diff_preview_kib: 1, ..Default::default()
+        };
+        let (created, count) = unified_diff(None, "alpha\nbeta\n", &tuning);
         assert_eq!(count, 2);
         assert!(created.contains("@@ -0,0 +1,2 @@"));
         assert!(created.contains("+alpha\n+beta"));
@@ -465,7 +470,7 @@ mod tests {
         let after = before
             .replace("line-3", "line-3-updated")
             .replace("line-18", "line-18-updated");
-        let (diff, changed) = unified_diff(Some(&before), &after, 4096);
+        let (diff, changed) = unified_diff(Some(&before), &after, &tuning);
         assert_eq!(changed, 2);
         assert_eq!(diff.matches("@@ ").count(), 2);
         assert!(diff.contains("-line-3\n+line-3-updated"));
@@ -473,8 +478,14 @@ mod tests {
         assert!(!diff.contains("line-10"));
 
         let huge = (1..=300).map(|i| format!("row-{i:04}-payload")).collect::<Vec<_>>().join("\n");
-        let (bounded, total) = unified_diff(None, &huge, 512);
+        let (bounded, total) = unified_diff(None, &huge, &tuning);
         assert_eq!(total, 300);
         assert!(bounded.contains("已省略"));
+        let (long_line, lines) = unified_diff(None, &"x".repeat(65_536), &tuning);
+        assert_eq!(lines, 1);
+        assert!(long_line.contains("已省略") && long_line.len() <= 1024);
+        let no_context = polaris_core::RuntimeTuning { diff_context_lines: 0, ..tuning };
+        let (brief, _) = unified_diff(Some(&before), &after, &no_context);
+        assert!(!brief.contains(" line-2\n"));
     }
 }

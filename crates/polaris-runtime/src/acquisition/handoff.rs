@@ -40,6 +40,11 @@ pub(super) async fn append_directory(
     mut room: Room,
     result: &mut Acquired,
 ) -> Result<()> {
+    let tuning = store.tuning();
+    room.bytes = room.bytes.min(tuning.handoff_kib * 1024);
+    if room.ceiling() == 0 {
+        return Ok(());
+    }
     // Only direct observations. A conversation read or a reference to any
     // other origin must go through the explicit ancestor directory.
     let rows = sqlx::query(
@@ -102,7 +107,6 @@ pub(super) async fn append_directory(
     candidates.sort_unstable();
     // Keep the unsolicited directory small. The full paged catalog and all
     // explicit reads remain available independently of this preview.
-    room.bytes = room.bytes.min(2048);
     let mut listed = BTreeSet::new();
     for (_, Reverse(seq), id, path, topic) in candidates {
         if !listed.insert(path) {
@@ -111,7 +115,7 @@ pub(super) async fn append_directory(
         let entry = json!({
             "ancestor_activity_id":id, "mentioned_path":store.redact(path).await,
             "investigated":crate::executor::truncate(&store.redact(topic).await, 160),
-            "task_id":task,"view":"observation","cursor":{"seq":seq,"offset":0,"max_bytes":4096}
+            "task_id":task,"view":"observation","cursor":{"seq":seq,"offset":0,"max_bytes":tuning.conversation_list_kib * 1024}
         });
         let message = evidence_message(entry);
         let wire = serde_json::to_string(&message)?;

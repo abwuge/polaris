@@ -170,7 +170,7 @@ impl ConversationAccess<'_> {
                 // model's potentially enormous context. The caller can choose
                 // a larger page explicitly or open only a located record.
                 if *task_id != self.current && cursor.max_bytes.is_none() {
-                    cursor.max_bytes = Some(16 * 1024);
+                    cursor.max_bytes = Some(self.store.tuning().conversation_page_kib as usize * 1024);
                 }
                 self.store
                     .read_conversation(
@@ -410,6 +410,7 @@ impl Store {
             .bind(i64::from(offset))
             .fetch(&self.pool);
         let mut page = OffsetPage::new("conversations", offset, room)?;
+        let list_limit = self.tuning().conversation_list_kib as usize * 1024;
         let mut pending = rows.try_next().await?;
         while let Some(row) = pending {
             let title = self.redact(row.get("title")).await;
@@ -422,7 +423,7 @@ impl Store {
             // Keep unfiltered discovery small. Always allow one complete row
             // within the caller's room, even for an unusually long title.
             if query.trim().is_empty() {
-                page.room = room.min(4096);
+                page.room = room.min(list_limit);
             }
         }
         Ok(page.finish())
@@ -435,13 +436,13 @@ impl Store {
         if query.trim().is_empty() { return Ok(page.finish()); }
         let sql = format!(
             "SELECT '' AS id,0 AS seq,'original_request' AS kind,'{{\"type\":\"user\"}}' AS sender,
-                substr(g.text,max(1,instr(lower(g.text),lower(?2))-120),400) AS excerpt
+                substr(g.text,max(1,instr(lower(g.text),lower(?2))-?5),?6) AS excerpt
              FROM tasks t JOIN goals g ON g.id=t.goal_id WHERE t.id=?1 AND instr(lower(g.text),lower(?2))>0
              UNION ALL
              SELECT m.id,m.seq,m.kind AS kind,
              json_extract(m.body,'$.sender') AS sender,
              substr(json_extract(m.body,'$.content'),
-               max(1,instr(lower(json_extract(m.body,'$.content')),lower(?2))-120),400) AS excerpt
+               max(1,instr(lower(json_extract(m.body,'$.content')),lower(?2))-?5),?6) AS excerpt
              FROM chat_messages m WHERE m.task_id=?1
                AND instr(lower(json_extract(m.body,'$.content')),lower(?2))>0
                AND (({PUBLIC_TRANSCRIPT}) OR (?3 IS NOT NULL AND (
@@ -449,8 +450,10 @@ impl Store {
                     EXISTS(SELECT 1 FROM chat_recipients r WHERE r.message_id=m.id AND r.role=?3))))
              ORDER BY seq LIMIT -1 OFFSET ?4"
         );
+        let width = self.tuning().match_excerpt_chars;
         let mut rows = sqlx::query(&sql).bind(task.to_string()).bind(query.trim())
-            .bind(owner.map(|r|r.to_string())).bind(i64::from(offset)).fetch(&self.pool);
+            .bind(owner.map(|r|r.to_string())).bind(i64::from(offset))
+            .bind(width * 3 / 10).bind(width).fetch(&self.pool);
         let mut pending = rows.try_next().await?;
         while let Some(row) = pending {
             let seq:i64 = row.get("seq");

@@ -815,6 +815,7 @@ impl Executor {
         if let Some(checkpoint) = reflection {
             self.append_context(checkpoint.instruction());
         }
+        let tuning = self.tuning();
         let mut format_repairs = 0;
         let (step, changes) = loop {
             let tools;
@@ -868,7 +869,7 @@ impl Executor {
                         }
                         response
                     }
-                    Err(LlmError::Repetition) if format_repairs < 2 => {
+                    Err(LlmError::Repetition) if format_repairs < tuning.format_repairs => {
                         // The failed attempt was never committed. The frozen
                         // batch still owns its input and any prior tool output.
                         format_repairs += 1;
@@ -980,9 +981,9 @@ impl Executor {
                 Err(error)
                     if format_repairs
                         < if self.assignment.is_some() && !response.tool_calls.is_empty() {
-                            16
+                            tuning.tool_repairs
                         } else {
-                            2
+                            tuning.format_repairs
                         } =>
                 {
                     format_repairs += 1;
@@ -1083,10 +1084,28 @@ impl Executor {
         self.last_check.take()
     }
 
-    fn tool_room(&self)->usize {
-        let mut limits=self.model_limits;
-        if let Some(left)=self.task_tokens_left {let n=u32::try_from(left).unwrap_or(u32::MAX);let l=limits.get_or_insert_with(Default::default);l.context=Some(l.context.map_or(n,|v|v.min(n)));}
-        crate::llm::capacity::Room::for_request(&self.request(self.pending_messages()),limits,None,self.state.observed_context.as_ref()).bytes as usize
+    fn tuning(&self) -> polaris_core::RuntimeTuning {
+        self.durable.as_ref().map(|(store, ..)| store.tuning()).unwrap_or_default()
+    }
+
+    fn tool_room(&self) -> usize {
+        let mut limits = self.model_limits;
+        if let Some(left) = self.task_tokens_left {
+            let n = u32::try_from(left).unwrap_or(u32::MAX);
+            let limit = limits.get_or_insert_with(Default::default);
+            limit.context = Some(limit.context.map_or(n, |v| v.min(n)));
+        }
+        let cap = match self.tuning().tool_result_kib {
+            0 => u32::MAX,
+            kib => kib * 1024,
+        };
+        // No capacity estimate requires no request, tool catalog or message copies.
+        if limits.is_none() {
+            return cap as usize;
+        }
+        crate::llm::capacity::Room::for_request(
+            &self.request(self.pending_messages()), limits, None, self.state.observed_context.as_ref(),
+        ).bytes.min(cap) as usize
     }
 
     fn functions(&self, waiting: bool) -> Vec<serde_json::Value> {
@@ -1517,6 +1536,7 @@ impl Executor {
                     _ => 0,
                 };
                 let observations = self.file_observations.clone();
+                let tuning = self.tuning();
                 let written = structured_file_io(workspace.clone(), true, move || -> io::Result<_> {
                     let (path, target) = resolve_workspace_path(&workspace, &requested)?;
                     let expected = observations.get(&path, &target);
@@ -1529,7 +1549,7 @@ impl Executor {
                     let (bytes, diff, lines) = match action {
                         ExecutorStep::Edit { contents, .. } => {
                             let before_text = previous.as_ref().ok().and_then(|b| std::str::from_utf8(b).ok());
-                            let (diff, lines) = unified_diff(before_text, &contents, 24 * 1024);
+                            let (diff, lines) = unified_diff(before_text, &contents, &tuning);
                             (contents.into_bytes(), diff, lines)
                         }
                         ExecutorStep::Replace { old, new, .. } => {
@@ -1548,7 +1568,7 @@ impl Executor {
                                 return Ok(Err("Exact replacement requires one unique match in the file. No write was made.".into()));
                             }
                             let replaced = text.replacen(&old, &new, 1);
-                            let (diff, lines) = unified_diff(Some(text), &replaced, 24 * 1024);
+                            let (diff, lines) = unified_diff(Some(text), &replaced, &tuning);
                             (replaced.into_bytes(), diff, lines)
                         }
                         _ => unreachable!(),
@@ -1619,7 +1639,7 @@ impl Executor {
             }
             ExecutorStep::Run { command, intent, required } => {
                 let progress = _live_guard.as_ref().map(|guard| guard.run_progress(command.clone()));
-                let run = run_shell(&self.state.workspace, command, intent, *required, self.tool_room(), progress).await?;
+                let run = run_shell(&self.state.workspace, command, intent, *required, self.tool_room(), self.tuning(), progress).await?;
                 self.last_check = Some(run.result);
                 self.last_run_streams = Some(run.streams);
                 Ok((run.observation, run.event, run.truncated))
@@ -1725,9 +1745,9 @@ struct ShellObservation {
 // explicit decision, never from a list of expected or previous commands.
 async fn run_shell(
     workspace: &Path, command: &str, intent: &str, required: bool, room: usize,
-    progress: Option<command::ProgressCallback>,
+    tuning: polaris_core::RuntimeTuning, progress: Option<command::ProgressCallback>,
 ) -> io::Result<ShellObservation> {
-    let output = command::run_with_progress(workspace, command, progress).await?;
+    let output = command::run_with_progress(workspace, command, &tuning, progress).await?;
     let mut event = StepEvent::tool("run", intent, None, Some(command), None,
         Some(output.exit_code), err_summary(&output));
     if let EventKind::ToolCall(call) = &mut event.kind {
@@ -1767,7 +1787,7 @@ impl Executor {
         let progress = live.as_ref().map(|guard| guard.run_progress(check.command.clone()));
         let started = std::time::Instant::now();
         let run = run_shell(&self.state.workspace, &check.command, &check.intent, required,
-            self.tool_room(), progress).await?;
+            self.tool_room(), self.tuning(), progress).await?;
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut message = store.role_draft(*task, reviewer, vec![*subject], polaris_core::ChatKind::Tool,
             format!("$ {}\n{}\n\n{}", check.command, check.intent, run.observation), None).await;
