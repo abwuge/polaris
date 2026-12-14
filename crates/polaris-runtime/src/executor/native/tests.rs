@@ -158,6 +158,7 @@ fn reject_spoofed_or_invalid_calls_before_dispatch() {
             json!({"intent":"find","action":"stop_task"}),
         ),
         ("done", json!({"summary":"done","steps":[]})),
+        ("done", json!({"summary":"done","files":["note"]})),
         ("run", json!({"command":"false"})),
         (
             "run",
@@ -181,19 +182,4 @@ fn reject_spoofed_or_invalid_calls_before_dispatch() {
     malformed.call_id = "call_2".into();
     malformed.arguments.push('}');
     assert!(decision(&malformed, &available).is_err());
-}
-
-#[test]
-fn role_instructions_use_functions_and_ordinary_assistant_replies() {
-    let controller = instructions(true, true);
-    assert!(controller.contains("plain assistant message"));
-    assert!(controller.contains("conversation_send"));
-    assert!(controller.contains("integration_checks"));
-    let worker = instructions(false, false);
-    assert!(!worker.contains("conversation_send"));
-    assert!(!worker.contains("delegate"));
-    for prompt in [controller, worker] {
-        assert!(prompt.contains("Use the available functions directly"));
-        assert!(!prompt.contains("\"step\""));
-    }
 }

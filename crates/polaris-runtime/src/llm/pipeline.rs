@@ -156,6 +156,7 @@ impl LlmClient for TurnPipeline {
     fn agent(&self) -> Option<&dyn polaris_plugin_sdk::agent::AgentClient> {
         self.transport.inner.agent().map(|_| self as _)
     }
+    fn provider_protocol(&self) -> Option<&str> { self.transport.inner.provider_protocol() }
     fn supports_native_tools(&self) -> bool { self.transport.inner.supports_native_tools() }
     fn uses_remote_compaction(&self, model: &ModelId) -> bool {
         self.transport.inner.uses_remote_compaction(model)

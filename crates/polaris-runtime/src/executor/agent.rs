@@ -205,10 +205,9 @@ impl Executor {
         if resume && text.trim().is_empty() && images.is_empty() {
             text.push_str("Continue from the current state.");
         }
-        let instructions = format!("{}\n\n{}", self.system, include_str!("agent.md"));
         let assignment = AgentAssignment {
             model: self.model.clone(),
-            instructions,
+            instructions: self.instructions(),
             goal: text,
             images,
             // The role can receive addressed instructions while waiting for

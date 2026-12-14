@@ -273,6 +273,10 @@ pub struct GeneratedImage {
 /// the lifetime of one executor without exposing it to the runtime.
 #[async_trait]
 pub trait LlmClient: Send + Sync {
+    /// Protocol hint for opaque model names. Tool and replay support are
+    /// determined separately by their capability methods.
+    fn provider_protocol(&self) -> Option<&str> { None }
+
     /// Whole assignments use this capability exclusively.
     fn agent(&self) -> Option<&dyn crate::agent::AgentClient> { None }
     /// Accepts function definitions and returns native calls with replayable IDs.

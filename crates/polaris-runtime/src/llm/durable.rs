@@ -514,6 +514,7 @@ impl LlmClient for DurableTransport {
     fn agent(&self) -> Option<&dyn polaris_plugin_sdk::agent::AgentClient> {
         self.inner.agent()
     }
+    fn provider_protocol(&self) -> Option<&str> { self.inner.provider_protocol() }
     fn supports_native_tools(&self) -> bool { self.inner.supports_native_tools() }
     fn uses_remote_compaction(&self, model: &super::ModelId) -> bool { self.inner.uses_remote_compaction(model) }
     async fn complete(&self, addition: LlmRequest) -> Result<LlmResponse,LlmError> {

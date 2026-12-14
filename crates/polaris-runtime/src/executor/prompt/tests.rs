@@ -1,0 +1,117 @@
+use super::*;
+use crate::llm::agent_evidence::fixture::Script;
+use polaris_core::PromptProfile::*;
+
+#[test]
+fn selection_uses_family_boundaries_and_vendor_protocols_for_aliases() {
+    for (name, protocol, expected) in [
+        ("openai/GPT-6.3-astra", "openai_cc", Gpt),
+        ("models/gemini-4-neon", "openai", Gemini),
+        ("another/claude-sonnet", "antigravity", Claude),
+        ("deepseek-chat", "openai_cc", Deepseek),
+        ("xai/grok-4", "openai_cc", Grok),
+        ("llama3:latest", "ollama", Local),
+        ("opaque", "anthropic", Claude),
+        ("opaque", "gemini", Gemini),
+        ("opaque", "xai", Grok),
+        ("opaque", "deepseek", Deepseek),
+        ("unknown-gpt-6", "openai_cc", Generic),
+        ("gptish", "openai", Generic),
+        ("opaque", "antigravity", Generic),
+    ] {
+        assert_eq!(
+            automatic(name, Some(protocol)),
+            expected,
+            "{name} via {protocol}"
+        );
+    }
+    assert_ne!(guidance(Gpt, "gpt-6.3-astra"), guidance(Gpt, "gpt-6.2-sol"));
+    assert_ne!(
+        guidance(Gemini, "gemini-4-neon"),
+        guidance(Gemini, "gemini-other")
+    );
+}
+
+#[test]
+fn only_the_transport_selects_syntax_and_only_the_role_selects_actions() {
+    for profile in [Generic, Gpt, Gemini, Claude, Deepseek, Grok, Local] {
+        let policy = Policy {
+            profile,
+            ..Default::default()
+        };
+        for format in [Format::Json, Format::Functions, Format::Agent] {
+            let controller = policy.render("model", format, true, true, true);
+            let worker = policy.render("model", format, false, false, false);
+            assert!(controller.contains("integration_checks"));
+            assert!(controller.contains("memory_reflection"));
+            assert!(!worker.contains("memory_reflection"));
+            assert!(!worker.contains("delegate"));
+            assert!(!worker.contains("handoff"));
+            assert!(!worker.contains("conversation_send"));
+            assert!(!worker.contains("Use deliver"));
+            for prompt in [&controller, &worker] {
+                assert_eq!(prompt.contains("\"step\""), format == Format::Json);
+                assert_eq!(
+                    prompt.contains("functions directly"),
+                    format == Format::Functions
+                );
+                assert_eq!(
+                    prompt.contains("submission acknowledgement"),
+                    format == Format::Agent
+                );
+                assert!(!prompt.contains("call_mcp_tool"));
+                assert_eq!(prompt.matches("4096 UTF-8 bytes").count(), 1);
+            }
+            if format != Format::Json {
+                assert!(controller.contains("plain assistant message"));
+                assert!(controller.contains("conversation_send"));
+            }
+            assert_eq!(
+                controller.contains("conversation_await_task"),
+                format == Format::Agent
+            );
+        }
+    }
+}
+
+#[test]
+fn exact_override_and_limit_are_stable_across_checkpoint_restore() {
+    let build = || {
+        Executor::new(
+            Script::new(vec![]),
+            "google/gemini-4-neon".into(),
+            ".".into(),
+            "task".into(),
+            vec![],
+        )
+        .as_controller()
+        .with_conversations()
+    };
+    let mut settings = AppSettings::default();
+    settings.tuning.prompt_profile = Generic;
+    settings.tuning.replace_kib = 2;
+    settings
+        .prompt_overrides
+        .insert("google/gemini-4-neon".into(), Auto);
+    let mut first = build();
+    first.configure_prompt(&settings);
+    let initial = first.instructions();
+    assert!(initial.contains("short unique anchor"));
+    assert!(initial.contains("2048 UTF-8 bytes"));
+    first.append_context("follow-up evidence".into());
+    assert_eq!(
+        initial,
+        first.request(first.pending_messages()).system.unwrap()
+    );
+    let saved = serde_json::to_string(&first.save_state()).unwrap();
+
+    settings.prompt_overrides.clear();
+    settings.tuning.replace_kib = 1;
+    let mut restored = build();
+    restored.configure_prompt(&settings);
+    assert!(!restored.instructions().contains("short unique anchor"));
+    assert!(restored.instructions().contains("1024 UTF-8 bytes"));
+    restored.restore_state(serde_json::from_str(&saved).unwrap());
+    assert_eq!(initial, restored.instructions());
+    assert!(!initial.contains("google/gemini"));
+}

@@ -391,6 +391,9 @@ impl RunContext {
         .with_agent(node.id)
         .with_durable_context(self.runner.store.clone(), self.task, node.id);
         executor.model_limits = limits;
+        if let Some(roles) = self.runner.config.roles.dynamic_models() {
+            executor.configure_prompt(&roles.settings);
+        }
         if node.parent_id.is_some() {
             let ids = self.runner.store.context_state(self.task,node.id,"inherited-activity").await?.unwrap_or_default();
             executor.inherit_activity(ids);

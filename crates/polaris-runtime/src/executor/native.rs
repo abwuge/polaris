@@ -2,23 +2,6 @@
 use crate::llm::FunctionCall;
 use serde_json::{json, Value};
 
-pub(super) fn instructions(controller: bool, conversations: bool) -> String {
-    let mut text = if controller {
-        include_str!("native/controller.md")
-    } else {
-        "Follow your parent's concrete assignment in this isolated workspace. Keep the assigned scope, criteria and checks. Leave architecture and task decomposition to the parent. If instructions are insufficient, report the specific missing information. Call done with your result and verification once the work is ready.\n"
-    }
-    .to_owned();
-    text.push_str(include_str!("native/common.md"));
-    if conversations {
-        text.push_str(include_str!("native/conversations.md"));
-        if controller {
-            text.push_str("\nPass selected public tool message UUIDs to a child via activity_ids. Prefer delegate for parallel work. Use independent tasks only when a separate conversation is needed. Avoid conflicting workspaces, wait for actual outcomes before delivery and never use user credentials to simulate submissions.");
-        }
-    }
-    text
-}
-
 fn string() -> Value {
     json!({"type":"string"})
 }
@@ -49,17 +32,12 @@ pub(super) fn tools(
     let mut add = |name: &str, description: &str, mut fields: Value, required: &[&str]| {
         let mut required = required.to_vec();
         if !matches!(name, "report" | "done" | "deliver" | "blocked" | "handoff") {
-            fields["intent"] = json!({
-                "type": "string",
-                "description": "One concise phrase in the user's language stating what this step achieves, without repeating the raw command or path."
-            });
+            // Their meaning is shared across tools in the stable role prompt.
+            fields["intent"] = string();
             required.push("intent");
         }
         if !matches!(name, "blocked" | "handoff") {
-            fields["phase"] = json!({
-                "type": "string",
-                "description": "Short stage name in the user's language (at most 24 characters) when starting or switching to a distinct multi-step work stage (e.g. 排查定位, 实现修改, 验证测试). Omit to continue the current stage."
-            });
+            fields["phase"] = string();
             fields["review_criteria"] = strings();
             if controller {
                 fields["task_title"] = string();
@@ -104,7 +82,7 @@ pub(super) fn tools(
         json!({"file":string(),"contents":string()}),
         &["file", "contents"],
     );
-    add("replace", "Replace one unique exact match. Old and new combined may contain at most 4096 UTF-8 bytes.",
+    add("replace", "Replace one unique exact match within the assigned UTF-8 byte limit.",
         json!({"file":string(),"old":string(),"new":string()}), &["file","old","new"]);
     add("run", "Run a shell command in the workspace. Set required for an acceptance check that must pass.",
         json!({"command":string(),"required":boolean()}), &["command"]);

@@ -465,6 +465,7 @@ async fn native_delegation_uses_discovered_models_per_child() {
     store.put_provider(&primary).await.unwrap();
     store.put_provider(&secondary).await.unwrap();
     let settings = AppSettings {
+        prompt_overrides: [("provider/new-model-42".into(), PromptProfile::Gemini)].into(),
         executor: RoleSettings {
             reasoning_effort: None,
             profile_id: primary.id.clone(),
@@ -548,6 +549,9 @@ async fn native_delegation_uses_discovered_models_per_child() {
     primary_models.sort();
     assert_eq!(primary_models, ["gpt-6-luna", "gpt-6.2-sol"]);
     assert_eq!(secondary_workers.calls.lock().unwrap()[0].model.id, "provider/new-model-42");
+    let has_gemini_hint = |call: &LlmRequest| call.system.as_deref().unwrap().contains("transcript cursors");
+    assert!(has_gemini_hint(&secondary_workers.calls.lock().unwrap()[0]));
+    assert!(!primary_workers.calls.lock().unwrap().iter().any(has_gemini_hint));
     assert!(primary_workers.calls.lock().unwrap().iter().all(|call| call.model.effort == plan.reasoning_effort));
     assert_eq!(secondary_workers.calls.lock().unwrap()[0].model.effort.as_str(), "vendor-ultra");
     let saved = store.task_model_plan(task).await.unwrap().unwrap();

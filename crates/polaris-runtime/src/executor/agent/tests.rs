@@ -234,6 +234,35 @@ async fn an_empty_end_turn_or_a_provider_failure_cannot_submit_the_task() {
 }
 
 #[tokio::test]
+async fn agent_receives_and_enforces_the_same_configured_utf8_limit() {
+    let old = "界".repeat(341);
+    let (work, script, mut executor) = setup(vec![
+        tool("a", "replace", json!({"file":"note","old":old,"new":"xx","intent":"over"})),
+        tool("b", "replace", json!({"file":"note","old":old,"new":"x","intent":"at limit"})),
+    ]);
+    let mut settings = polaris_core::AppSettings::default();
+    settings.tuning.replace_kib = 1;
+    settings.tuning.prompt_profile = polaris_core::PromptProfile::Gemini;
+    executor.configure_prompt(&settings);
+    let path = work.path().join("note");
+    std::fs::write(&path, &old).unwrap();
+    executor.step().await.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    executor.step().await.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "x");
+    let assignments = script.assignments.lock().unwrap();
+    let instructions = &assignments[0].instructions;
+    assert!(instructions.contains("1024 UTF-8 bytes"));
+    assert!(instructions.contains("transcript cursors"));
+    assert!(!instructions.contains("delegate"));
+    assert!(!instructions.contains("functions directly"));
+    assert!(!assignments[0].tools.iter().any(|tool| tool.to_string().contains("4096")));
+    let replies = script.replies.lock().unwrap();
+    assert!(matches!(&replies[0], AgentInput::ToolResult { is_error: true, content, .. }
+        if content.contains("1024") && content.contains("1025")));
+}
+
+#[tokio::test]
 async fn oversized_replace_returns_tool_error_instead_of_aborting_task() {
     let huge = "a".repeat(2500);
     let (work, script, mut executor) = setup(vec![

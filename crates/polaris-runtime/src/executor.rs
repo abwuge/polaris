@@ -25,11 +25,10 @@ pub(crate) trait StepExtension: Send + Sync {
 #[path = "executor_acquisition.rs"]
 mod acquisition_support;
 
-const EXECUTOR_SYSTEM: &str = include_str!("../../../prompts/executor.md");
-
 mod agent;
 mod files;
 mod native;
+mod prompt;
 mod stream;
 use files::{read_page, structured_file_io, unified_diff, FileObservation, FileVersion, FileVersions};
 
@@ -272,7 +271,6 @@ pub struct Executor {
     preview_guard: Option<stream::PreviewGuard>,
     conversations: bool,
     memory_enabled: bool,
-    system: String,
     prompt_cache_key: String,
     client: Arc<dyn LlmClient>,
     model: ModelId,
@@ -312,6 +310,8 @@ struct PersistedBaseline {
 /// The checkpoint holds live input and cursors. Past tool output is append-only.
 #[derive(Clone, Serialize, Deserialize)]
 struct ExecutorState {
+    #[serde(default)]
+    prompt: prompt::Policy,
     #[serde(default,skip_serializing_if="Option::is_none")]
     assignment_need:Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,17 +406,18 @@ impl Executor {
         goal_text: String,
         dod: Vec<String>,
     ) -> Self {
+        let profile = prompt::automatic(&model.id, client.provider_protocol());
         Self {
             assignment: None,
             pending_stream: None,
             preview_guard: None,
             conversations: false,
             memory_enabled: false,
-            system: if has_functions(client.as_ref()) { native::instructions(false,false) } else { EXECUTOR_SYSTEM.into() },
             prompt_cache_key: uuid::Uuid::new_v4().to_string(),
             client,
             model,
             state: ExecutorState {
+                prompt: prompt::Policy { profile, ..Default::default() },
                 goal_text, dod, workspace,
                 batches: 0, files_from: 0,
                 assignment_need: None, observed_context: None,
@@ -598,20 +599,15 @@ impl Executor {
 
     pub(crate) fn enable_memory(&mut self) {
         self.memory_enabled = true;
-        self.system.push_str(crate::memory::LIVE_REFLECTION_INSTRUCTIONS);
     }
 
     pub fn as_controller(mut self) -> Self {
-        self.system = if has_functions(self.client.as_ref()) { native::instructions(true,self.conversations) }
-            else { include_str!("../../../prompts/controller.md").into() };
         self.state.can_delegate = true;
         self
     }
 
     pub(crate) fn with_conversations(mut self) -> Self {
         self.conversations = true;
-        if has_functions(self.client.as_ref()) { self.system = native::instructions(self.state.can_delegate,true); }
-        else { self.system.push_str(include_str!("../../../prompts/conversations.md")); }
         self
     }
 
@@ -1119,7 +1115,7 @@ impl Executor {
             context_items: vec![],
             prompt_cache_key: Some(self.prompt_cache_key.clone()),
             model: self.model.clone(),
-            system: Some(self.system.clone()),
+            system: Some(self.instructions()),
             messages,
             temperature: None,
             max_tokens: None,
@@ -1536,6 +1532,7 @@ impl Executor {
                     _ => 0,
                 };
                 let observations = self.file_observations.clone();
+                let replace_limit = self.state.prompt.replace_bytes;
                 let tuning = self.tuning();
                 let written = structured_file_io(workspace.clone(), true, move || -> io::Result<_> {
                     let (path, target) = resolve_workspace_path(&workspace, &requested)?;
@@ -1559,9 +1556,9 @@ impl Executor {
                                 return Ok(Err("Exact replacement requires a nonempty match and a different replacement. No write was made.".into()));
                             }
                             let combined = old.len() + new.len();
-                            if combined > 4096 {
+                            if combined > replace_limit {
                                 return Ok(Err(format!(
-                                    "Exact replacement exceeds the 4096 combined UTF-8 byte limit ({combined} bytes); split into smaller replace calls or use edit. No write was made."
+                                    "Exact replacement exceeds the {replace_limit} combined UTF-8 byte limit ({combined} bytes); split into smaller replace calls or use edit. No write was made."
                                 )));
                             }
                             if text.match_indices(&old).count() != 1 {
@@ -2692,11 +2689,11 @@ mod tests {
         assert_eq!(remote.requests.lock().unwrap().len(), 1);
         assert!(remote.compactions.lock().unwrap().is_empty());
         ex.step().await.unwrap();
-        ex.system.push_str("\nChanged trusted instruction");
+        ex.state.prompt.replace_bytes = 8192;
         ex.step().await.unwrap();
         let requests=remote.requests.lock().unwrap();
         assert!(requests.last().unwrap().response_input().iter().any(|i|
-            i["role"]=="developer" && i["content"].as_str().unwrap().contains("Changed trusted instruction")));
+            i["role"]=="developer" && i["content"].as_str().unwrap().contains("8192 UTF-8 bytes")));
         assert_eq!(remote.compactions.lock().unwrap().len(),1);
     }
 

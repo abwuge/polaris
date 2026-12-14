@@ -125,6 +125,7 @@ pub(crate) fn adapter_for(p: &str) -> Result<AdapterKind, LlmError> {
 
 #[async_trait]
 impl LlmClient for GenaiClient {
+    fn provider_protocol(&self) -> Option<&str> { Some(&self.protocol) }
     fn supports_native_tools(&self) -> bool { self.protocol == "openai" }
     fn supports_image_generation(&self) -> bool { self.protocol == "openai" }
 
@@ -583,6 +584,7 @@ mod tests {
         let model = polaris_plugin_sdk::llm::ModelId::new("gpt-6.2-sol");
         for protocol in ["openai_cc", "anthropic", "gemini", "ollama"] {
             let client = GenaiClient::from_profile_with_key(&profile(protocol), "fixture".into()).unwrap();
+            assert_eq!(client.provider_protocol(), Some(protocol));
             assert!(!client.uses_remote_compaction(&model));
         }
         let client = GenaiClient::from_profile_with_key(&profile("openai"), "fixture".into()).unwrap();

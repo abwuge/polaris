@@ -1,0 +1,186 @@
+//! A role shares one execution contract. Only its transport selects the
+//! response syntax. A model preset cannot add tools or change permissions.
+use super::Executor;
+use polaris_core::{AppSettings, PromptProfile, RuntimeTuning};
+use serde::{Deserialize, Serialize};
+use std::fmt::Write;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Policy {
+    pub profile: PromptProfile,
+    pub replace_bytes: usize,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            profile: PromptProfile::Generic,
+            replace_bytes: RuntimeTuning::default().replace_kib as usize * 1024,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Json,
+    Functions,
+    Agent,
+}
+
+fn model_name(id: &str) -> &str {
+    id.rsplit('/').next().unwrap_or(id)
+}
+
+/// Match a complete family component, including gateway-prefixed model IDs.
+/// OpenAI-compatible endpoints and agent hosts can serve multiple vendors.
+pub(super) fn automatic(id: &str, protocol: Option<&str>) -> PromptProfile {
+    use PromptProfile::*;
+    let name = model_name(id).to_ascii_lowercase();
+    match name.split(['-', ':', '@']).next().unwrap_or_default() {
+        "gpt" | "chatgpt" | "o1" | "o3" | "o4" => Gpt,
+        "gemini" => Gemini,
+        "claude" => Claude,
+        "deepseek" => Deepseek,
+        "grok" => Grok,
+        _ => match protocol {
+            Some("anthropic") => Claude,
+            Some("gemini") => Gemini,
+            Some("deepseek") => Deepseek,
+            Some("xai") => Grok,
+            Some("ollama") => Local,
+            _ => Generic,
+        },
+    }
+}
+
+impl Executor {
+    /// Bind before restoring the checkpoint. A resumed role keeps its original
+    /// preset and write limit, even if the settings editor has since changed.
+    pub(crate) fn configure_prompt(&mut self, settings: &AppSettings) {
+        self.state.prompt.profile = match settings.prompt_profile(&self.model.id) {
+            PromptProfile::Auto => automatic(&self.model.id, self.client.provider_protocol()),
+            selected => selected,
+        };
+        self.state.prompt.replace_bytes = settings.tuning.replace_kib as usize * 1024;
+    }
+
+    pub(super) fn instructions(&self) -> String {
+        let format = if self.client.agent().is_some() {
+            Format::Agent
+        } else if self.client.supports_native_tools() {
+            Format::Functions
+        } else {
+            Format::Json
+        };
+        self.state.prompt.render(
+            &self.model.id,
+            format,
+            self.state.can_delegate,
+            self.conversations,
+            self.memory_enabled,
+        )
+    }
+}
+
+impl Policy {
+    fn render(
+        self,
+        model: &str,
+        format: Format,
+        controller: bool,
+        conversations: bool,
+        memory: bool,
+    ) -> String {
+        let mut text = if controller {
+            include_str!("../../../../prompts/controller.md")
+        } else {
+            include_str!("../../../../prompts/executor.md")
+        }
+        .to_owned();
+        text.push('\n');
+        text.push_str(include_str!("../../../../prompts/common.md"));
+        writeln!(
+            text,
+            "\nFor replace, old and new together may use at most {} UTF-8 bytes.",
+            self.replace_bytes
+        )
+        .unwrap();
+        if conversations {
+            text.push('\n');
+            text.push_str(include_str!("../../../../prompts/conversations.md"));
+            if controller {
+                text.push_str("\nUse delegate for ordinary parallel work. Pass selected public tool message UUIDs via activity_ids. Start an owned task only when an independent conversation is needed. Avoid workspace conflicts and never use user credentials to simulate submissions. Await actual results before delivery. A stop receipt only confirms the request.\n");
+            }
+        }
+        if memory {
+            text.push_str(crate::memory::LIVE_REFLECTION_INSTRUCTIONS);
+        }
+        text.push_str(guidance(self.profile, model_name(model)));
+        text.push('\n');
+        if format == Format::Json {
+            text.push_str(include_str!("../../../../prompts/json/actions.md"));
+            if controller {
+                text.push_str(include_str!("../../../../prompts/json/controller.md"));
+            }
+            if conversations {
+                text.push_str(include_str!("../../../../prompts/json/conversations.md"));
+                if memory {
+                    text.push_str("Use action ancestor_sources to locate earlier evidence.\n");
+                }
+                if controller {
+                    text.push_str(include_str!("../../../../prompts/json/owned_tasks.md"));
+                }
+            }
+        } else {
+            text.push_str("Never print a tool invocation in a message. Wait for the receipt before a dependent action.\n");
+            if controller {
+                text.push_str("Answer ordinary questions with a plain assistant message. Use handoff only for an addressed message or supervision alert during delegation. An empty handoffs list is valid.\n");
+            }
+            if conversations {
+                text.push_str("Use conversation_send for peer coordination.\n");
+            }
+            if format == Format::Agent {
+                text.push_str("After a submission acknowledgement, end the turn without repeating it. Continue on any verification feedback.\n");
+                if controller {
+                    let names = if conversations {
+                        "delegate or conversation_await_task"
+                    } else {
+                        "delegate"
+                    };
+                    writeln!(text, "After {names} is queued, stop and await the host's follow-up. Do not poll or assume success.").unwrap();
+                }
+            } else {
+                text.push_str("Use the available functions directly. Send at most one function call per response.\n");
+            }
+        }
+        text
+    }
+}
+
+/// Short workflow hints only. Exact variants address observed overlong shell
+/// output, guessed file offsets and conflicts on stale replacements.
+fn guidance(profile: PromptProfile, model: &str) -> &'static str {
+    use PromptProfile::*;
+    match profile {
+        Gpt if model.eq_ignore_ascii_case("gpt-6.3-astra") =>
+            "\nUse inspect for literal searches and read with max_bytes for matching regions. When a command is necessary, bound large listings and logs at the source. Avoid resubmitting unchanged claims after review.\n",
+        Gpt =>
+            "\nUse the smallest relevant file ranges and command output. After an interruption, check for the actual effect before repeating a command.\n",
+        Gemini if model.eq_ignore_ascii_case("gemini-4-neon") =>
+            "\nCopy the file's next_offset exactly. Never estimate UTF-8 positions from characters. For replace, choose a short unique anchor. On a conflict, re-read the affected region and revise the match.\n",
+        Gemini =>
+            "\nKeep file, receipt and transcript cursors separate. Continue only from the corresponding returned cursor. Recheck totals against the latest complete results.\n",
+        Claude =>
+            "\nKeep quoted examples separate from live instructions. Use exact field names and argument types. Make the current decision without adding an explanatory wrapper.\n",
+        Deepseek =>
+            "\nPreserve string, number and boolean types. Keep reasoning out of operation arguments and return only the selected action or answer in the required format.\n",
+        Grok =>
+            "\nBase current-state claims on dated evidence or fresh observations. Use only the capabilities supplied for this role and state any remaining uncertainty.\n",
+        Local =>
+            "\nWork in narrow ranges. Prefer a short exact change to regenerating an unchanged file. Keep observations focused on the next decision.\n",
+        Generic | Auto => "",
+    }
+}
+
+#[cfg(test)]
+mod tests;
