@@ -90,16 +90,55 @@ async fn search_forks_by_current_need_and_revision_without_persisting_corpus_sco
     r.content = "amber".into();
     let old = service.store.memory_commit(r, 0, "user", "fixture").await.unwrap().after;
     let settings = EmbeddingSettings::default();
-    let (fork, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&old), &["amber".into(), "indigo".into()], false).await.unwrap();
-    assert_eq!(fork[0][&old.id].lexical, 1.0);
-    assert_eq!(fork[1][&old.id].lexical, 0.0);
+    let queries = ["amber", "indigo"].map(|text| retrieval::Query::new("test", text.into()));
+    let (fork, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&old), &queries, false).await.unwrap();
+    assert_eq!(fork[0][0].lexical, 1.0);
+    assert_eq!(fork[1][0].lexical, 0.0);
     let mut edit = old.clone();
     edit.content = "indigo".into();
     let revised = service.store.memory_commit(edit, old.version, "user", "revision").await.unwrap().after;
-    let (changed, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&revised), &["indigo".into()], false).await.unwrap();
-    assert_eq!(changed[0][&old.id].lexical, 1.0);
+    let (changed, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&revised), &queries[1..], false).await.unwrap();
+    assert_eq!(changed[0][0].lexical, 1.0);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM sqlite_schema WHERE name='memory_searches'")
         .fetch_one(&service.store.pool).await.unwrap(),0);
+}
+
+#[tokio::test]
+async fn recall_matches_overlapping_terms_without_counting_embedded_ascii() {
+    let (_ws, service, _) = setup().await;
+    let mut r = record("test", "source".into());
+    r.title = "Trust".into();
+    r.content = "Start.\n检索设置 and trust".into();
+    let mut other = r.clone();
+    other.id = "second".into();
+    other.content = "Rust Rust Rust".into();
+    let records = [r, other];
+    let queries = [retrieval::Query::new("test", "rust 检索设置".into())];
+    for slice in [&records[..1], &records[..]] {
+        for explicit in [false, true] {
+            let (found, _, _, _) = service
+                .search_queries(&EmbeddingSettings::default(), slice, &queries, explicit)
+                .await
+                .unwrap();
+            let best = &found[0][0];
+            let hits: Vec<_> = queries[0].matched(best).collect();
+            assert_eq!(hits.contains(&"rust"), explicit);
+            assert_eq!(
+                hits.len(),
+                query_words("检索设置").len() + usize::from(explicit)
+            );
+            assert_eq!(
+                retrieval::passage(&records[0].content, best.start, best.end),
+                "检索设置 and trust"
+            );
+            if slice.len() > 1 {
+                assert_eq!(
+                    queries[0].matched(&found[0][1]).collect::<Vec<_>>(),
+                    ["rust"]
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

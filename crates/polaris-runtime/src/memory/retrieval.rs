@@ -5,7 +5,7 @@ use crate::store::Result;
 use polaris_core::{EmbeddingSettings, MemoryPurpose, MemoryRecord};
 use std::collections::{BTreeSet, HashMap};
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct Match {
     pub lexical: f32,
     pub semantic: f32,
@@ -19,98 +19,201 @@ pub(super) struct Match {
     indexed: bool,
 }
 
-type Scores = HashMap<String, Match>;
+type Scores = Vec<Match>;
 pub(super) type Vectors = HashMap<String, Vec<f32>>;
 
-// Match complete Latin tokens in unsolicited results. In particular a short
-// field name in source code must not match the middle of an unrelated word.
-fn contains_term(text: &str, word: &str) -> bool {
-    if !word.is_ascii() {
-        return text.contains(word);
-    }
-    let bytes = text.as_bytes();
-    text.match_indices(word).any(|(start, _)| {
-        (start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
-            && !bytes.get(start + word.len()).is_some_and(u8::is_ascii_alphanumeric)
-    })
+pub(super) struct Query<'a> {
+    pub source: &'a str,
+    pub text: String,
+    words: Vec<String>,
 }
 
-fn search_text(record: &MemoryRecord, words: &[String], explicit: bool) -> Match {
-    let hit = |text: &str, word: &str| if explicit { text.contains(word) } else { contains_term(text, word) };
-    let coverage = |text: &str| {
-        words.iter().filter(|word| hit(text, word)).count() as f32 / words.len().max(1) as f32
-    };
-    let heading = record.title.to_lowercase();
-    let title = coverage(&heading);
-    let entrance = record.paths.iter().filter(|p| !p.disclosure.is_empty() &&
-        coverage(&p.disclosure.to_lowercase()) > 0.2)
-        .map(|p| p.priority.clamp(0, 100) as f32 / 100.0).fold(0.0, f32::max);
-    let mut best = Match { entrance, ..Default::default() };
-    // A reviewed decision/lesson is one knowledge unit with its qualifications.
-    // For imported material choose an actual paragraph or sentence.
-    let intact = matches!(record.purpose, Some(MemoryPurpose::UserPreference |
-        MemoryPurpose::DesignDecision | MemoryPurpose::CausalLesson));
-    let mut offset = 0;
-    let mut prior = None;
-    let mut cuts = Vec::new();
-    if !intact {
-        for (i, c) in record.content.char_indices() {
-            if let Some(p) = prior {
-                let script_boundary = char::is_alphanumeric(p) && c.is_alphanumeric()
-                    && char::is_ascii(&p) != c.is_ascii();
-                let sentence_end = matches!(p,'\n'|'。'|'！'|'？'|'!'|'?') ||
-                    (p == '.' && !c.is_alphanumeric()) || (p == '.' && !c.is_ascii());
-                if script_boundary || sentence_end { cuts.push(i); }
-            }
-            prior=Some(c);
+impl<'a> Query<'a> {
+    pub fn new(source: &'a str, text: String) -> Self {
+        Self {
+            source,
+            words: query_words(&text),
+            text,
         }
     }
-    cuts.push(record.content.len());
-    let mut byte_start = 0;
-    for stop in cuts {
-        let part=&record.content[byte_start..stop];
-        let end=offset + part.chars().count();
-        let score=coverage(&part.to_lowercase());
-        if best.end == 0 || score>best.lexical { best.start=offset;best.end=end;best.lexical=score; }
-        offset=end;byte_start=stop;
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
     }
-    best.title_terms = words.iter().enumerate().filter(|(_, w)| hit(&heading, w)).map(|(i, _)| i).collect();
-    best.global = record.scope == "global";
-    if best.global && !explicit {
-        // A named subject at the start of a title or a distinctive identifier
-        // (including acronyms) is useful even inside a long mixed-language goal.
-        best.named_topic = record.title.split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|s| !s.is_empty()).any(|name| {
-                name.len() >= 3 && (record.title.starts_with(name)
-                    || name.bytes().skip(1).any(|b| b.is_ascii_uppercase()))
-                    && name.bytes().any(|b| b.is_ascii_alphabetic())
-                    && words.binary_search(&name.to_ascii_lowercase()).is_ok()
-            });
+
+    pub fn matched<'b>(&'b self, m: &'b Match) -> impl Iterator<Item = &'b str> {
+        m.matched.iter().map(|&i| self.words[i].as_str())
     }
-    best.lexical = title.max(best.lexical);
-    let evidence = format!("{} {}",record.title,passage(&record.content,best.start,best.end)).to_lowercase();
-    best.matched = words.iter().enumerate().filter(|(_,w)| hit(&evidence, w)).map(|(i,_)| i).collect();
-    best
+}
+
+// Match each passage in one pass, including overlapping CJK n-grams and
+// embedded technical names. The scratch space only grows with the query.
+struct Matcher<'a> {
+    words: &'a [String],
+    explicit: bool,
+    patterns: Option<aho_corasick::AhoCorasick>,
+    seen: Vec<bool>,
+    hits: Vec<usize>,
+}
+
+impl<'a> Matcher<'a> {
+    fn new(words: &'a [String], explicit: bool, records: usize) -> Self {
+        // Only build an automaton when we can reuse it across records and
+        // patterns. A single term or one record is cheaper to scan directly.
+        let patterns = if records > 1 && words.len() > 1 {
+            aho_corasick::AhoCorasick::builder()
+                .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
+                .build(words)
+                .ok()
+        } else {
+            None
+        };
+        Self {
+            words,
+            explicit,
+            patterns,
+            seen: vec![false; words.len()],
+            hits: Vec::new(),
+        }
+    }
+
+    fn matches(&mut self, text: &str) -> &[usize] {
+        for i in self.hits.drain(..) {
+            self.seen[i] = false;
+        }
+        let text = text.to_lowercase();
+        let bytes = text.as_bytes();
+        let accept = |word: &str, start: usize, end: usize| {
+            self.explicit
+                || !word.is_ascii()
+                || ((start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
+                    && !bytes.get(end).is_some_and(u8::is_ascii_alphanumeric))
+        };
+        if let Some(patterns) = &self.patterns {
+            for m in patterns.find_overlapping_iter(bytes) {
+                let i = m.pattern().as_usize();
+                if !self.seen[i] && accept(&self.words[i], m.start(), m.end()) {
+                    self.hits.push(i);
+                    self.seen[i] = true;
+                    if self.hits.len() == self.words.len() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (i, word) in self.words.iter().enumerate() {
+                if text
+                    .match_indices(word)
+                    .any(|(start, _)| accept(word, start, start + word.len()))
+                {
+                    self.hits.push(i);
+                }
+            }
+        }
+        &self.hits
+    }
+
+    fn search(&mut self, record: &MemoryRecord) -> Match {
+        let total = self.words.len().max(1) as f32;
+        let title_terms = self.matches(&record.title).to_vec();
+        let entrance = record
+            .paths
+            .iter()
+            .filter(|p| {
+                !p.disclosure.is_empty() && self.matches(&p.disclosure).len() as f32 / total > 0.2
+            })
+            .map(|p| p.priority.clamp(0, 100) as f32 / 100.0)
+            .fold(0.0, f32::max);
+        let mut best = Match {
+            entrance,
+            title_terms,
+            ..Default::default()
+        };
+        let mut offset = 0;
+        let mut start = 0;
+        let mut consider = |stop: usize| {
+            let text = &record.content[start..stop];
+            let end = offset + text.chars().count();
+            let matched = self.matches(text);
+            if best.end == 0 || matched.len() > best.matched.len() {
+                best.start = offset;
+                best.end = end;
+                best.matched.clear();
+                best.matched.extend_from_slice(matched);
+            }
+            offset = end;
+            start = stop;
+        };
+        // Keep reviewed decisions together. With imported material choose
+        // a real sentence or paragraph, preserving Unicode offsets.
+        let intact = matches!(
+            record.purpose,
+            Some(
+                MemoryPurpose::UserPreference
+                    | MemoryPurpose::DesignDecision
+                    | MemoryPurpose::CausalLesson
+            )
+        );
+        if !intact {
+            let mut prior = None;
+            for (i, c) in record.content.char_indices() {
+                if let Some(p) = prior {
+                    let script_boundary = char::is_alphanumeric(p)
+                        && c.is_alphanumeric()
+                        && char::is_ascii(&p) != c.is_ascii();
+                    let sentence_end = matches!(p, '\n' | '。' | '！' | '？' | '!' | '?')
+                        || (p == '.' && !c.is_ascii_alphanumeric());
+                    if script_boundary || sentence_end {
+                        consider(i);
+                    }
+                }
+                prior = Some(c);
+            }
+        }
+        consider(record.content.len());
+        best.global = record.scope == "global";
+        if best.global && !self.explicit {
+            // A named subject at the start of a title or a distinctive identifier
+            // (including acronyms) is useful even inside a long mixed-language goal.
+            best.named_topic = record
+                .title
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .any(|name| {
+                    name.len() >= 3
+                        && (record.title.starts_with(name)
+                            || name.bytes().skip(1).any(|b| b.is_ascii_uppercase()))
+                        && name.bytes().any(|b| b.is_ascii_alphabetic())
+                        && self.words.binary_search(&name.to_ascii_lowercase()).is_ok()
+                });
+        }
+        best.lexical = best.title_terms.len().max(best.matched.len()) as f32 / total;
+        best.matched.extend_from_slice(&best.title_terms);
+        best.matched.sort_unstable();
+        best.matched.dedup();
+        best
+    }
 }
 
 impl MemoryService {
     /// Score eligible source records for unmet needs. Vector reads are keyed to
     /// this candidate set; a failed plugin yields lexical discovery immediately.
     pub(super) async fn search_queries(
-        &self, settings: &EmbeddingSettings, records: &[MemoryRecord], texts: &[String], explicit: bool,
+        &self, settings: &EmbeddingSettings, records: &[MemoryRecord], queries: &[Query<'_>], explicit: bool,
     ) -> Result<(Vec<Scores>, u32, bool, Vectors)> {
         let mut docs = Vectors::new();
         let mut billed = 0;
         let mut encoded = Vec::new();
         let mut complete = true;
-        if !texts.is_empty() && !records.is_empty() && self.embeddings.available(settings) {
+        if !queries.is_empty() && !records.is_empty() && self.embeddings.available(settings) {
             let space = self.embeddings.key(settings);
             let ids = serde_json::to_string(&records.iter().map(|r| &r.id).collect::<Vec<_>>())?;
             let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
                 "SELECT memory_id,vector FROM memory_vectors WHERE model_key=? AND memory_id IN (SELECT value FROM json_each(?))")
                 .bind(&space).bind(ids).fetch_all(&self.store.pool).await?;
             if !rows.is_empty() {
-                match self.embeddings.embed_billed(settings, texts.to_vec(), true).await {
+                let texts = queries.iter().map(|q| q.text.clone()).collect();
+                match self.embeddings.embed_billed(settings, texts, true).await {
                     Ok((queries, tokens)) if self.embeddings.key(settings) == space => {
                         encoded = queries;
                         billed = tokens;
@@ -127,16 +230,17 @@ impl MemoryService {
                 }
             }
         }
-        let mut results = Vec::with_capacity(texts.len());
-        for (i, query) in texts.iter().enumerate() {
-            let words = query_words(query);
-            let mut found = HashMap::new();
+        let mut results = Vec::with_capacity(queries.len());
+        for (i, query) in queries.iter().enumerate() {
+            let mut matcher = Matcher::new(&query.words, explicit, records.len());
+            let mut found = Vec::with_capacity(records.len());
             for r in records {
-                let mut m = search_text(r, &words, explicit);
+                let mut m = matcher.search(r);
                 if let Some(value) = encoded.get(i).zip(docs.get(&r.id)).and_then(|(q,v)| super::cosine(q,v)) {
-                    m.semantic = value; m.indexed = true;
+                    m.semantic = value;
+                    m.indexed = true;
                 }
-                found.insert(r.id.clone(), m);
+                found.push(m);
             }
             results.push(found);
         }
@@ -164,10 +268,14 @@ pub(super) fn covered_source(record: &MemoryRecord, files: &BTreeSet<String>, so
 pub(super) fn same_claim(a: &MemoryRecord, b: &MemoryRecord, vectors: &Vectors) -> bool {
     if a.purpose != b.purpose || a.status != b.status || a.valid_from != b.valid_from ||
         a.valid_until != b.valid_until || !a.source_ids.iter().any(|s| b.source_ids.contains(s)) { return false; }
-    let words = |s: &str| -> BTreeSet<String> { query_words(s).into_iter().collect() };
-    let aw = words(&a.content);
-    let bw = words(&b.content);
+    // query_words already sorts and deduplicates. Only inspect qualifiers
+    // and vectors for pairs with enough shared words to be the same claim.
+    let aw = query_words(&a.content);
+    let bw = query_words(&b.content);
     if aw.is_empty() || bw.is_empty() { return false; }
+    let common = aw.iter().filter(|w| bw.binary_search(w).is_ok()).count();
+    let overlap = common as f32 / (aw.len() + bw.len() - common) as f32;
+    if overlap < 0.35 { return false; }
     let qualifiers = |s: &str| -> Vec<String> {
         let text=s.to_lowercase();
         let mut keys:Vec<_> = text.split(|c:char| !c.is_alphanumeric()).filter(|w| w.chars().any(char::is_numeric))
@@ -178,9 +286,9 @@ pub(super) fn same_claim(a: &MemoryRecord, b: &MemoryRecord, vectors: &Vectors) 
         keys.sort(); keys.dedup(); keys
     };
     if qualifiers(&a.content) != qualifiers(&b.content) {return false;}
-    let overlap=aw.intersection(&bw).count() as f32 / aw.union(&bw).count() as f32;
-    let semantic=vectors.get(&a.id).zip(vectors.get(&b.id)).and_then(|(x,y)|super::cosine(x,y));
-    overlap >= 0.9 || (overlap >= 0.35 && semantic.is_some_and(|v| v >= 0.97))
+    overlap >= 0.9 || vectors.get(&a.id).zip(vectors.get(&b.id))
+        .and_then(|(x, y)| super::cosine(x, y))
+        .is_some_and(|v| v >= 0.97)
 }
 
 /// Stop a preview at a lexical boundary. Exact reads may address any Unicode
@@ -213,17 +321,17 @@ pub(super) fn covered(text: &str, context: &[&str]) -> bool {
 /// the matching terms are in this project. Keep these adjustments out of the
 /// versioned search index so a changed distribution needs no re-embedding.
 pub(super) fn calibrate(
-    scores: &mut Scores,
-    query: &str,
+    scores: &mut [Match],
+    query: &Query<'_>,
     explicit: bool,
 ) {
-    let words = query_words(query);
+    let words = &query.words;
     if words.is_empty() || scores.is_empty() {
         return;
     }
     let mut df = vec![0usize; words.len()];
     let mut cosines = Vec::new();
-    for found in scores.values() {
+    for found in scores.iter() {
         for &i in &found.matched {
             df[i] += 1;
         }
@@ -248,7 +356,7 @@ pub(super) fn calibrate(
     // through unrelated historical sources. Absent terms cannot identify
     // one source over another, so compare each hit to the attainable mass.
     let attainable: f32 = weights.iter().zip(&df).filter(|(_, n)| **n > 0).map(|(w, _)| w).sum();
-    for found in scores.values_mut() {
+    for found in scores {
         let count = found.matched.len();
         let mass: f32 = found.matched.iter().map(|&i| weights[i]).sum();
         let topic_anchor = found.title_terms.iter().any(|&i| {

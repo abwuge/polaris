@@ -577,21 +577,14 @@ impl MemoryService {
             });
         }
 
-        let mut seen = HashSet::new();
-        let mut texts = Vec::new();
-        let mut sources = Vec::new();
-        for (source, query) in queries
-        {
-            if query.trim().is_empty() {
-                continue;
-            }
-            let query = self.store.redact(query).await;
-            // Punctuation and single-character inputs carry no search terms.
-            // They must never select records via an uncalibrated raw cosine.
-            if !query_words(&query).is_empty() && seen.insert(query.clone()) {
-                sources.push(source);
-                texts.push(query);
-            }
+        let mut searches = Vec::new();
+        for (source, text) in queries {
+            if text.trim().is_empty() { continue; }
+            let text = self.store.redact(text).await;
+            if searches.iter().any(|q: &retrieval::Query| q.text == text) { continue; }
+            let query = retrieval::Query::new(source, text);
+            // Empty lexical queries must never select an uncalibrated cosine.
+            if !query.is_empty() { searches.push(query); }
         }
         let source_ids: BTreeSet<_> = records.iter()
             .filter(|r| read_id.is_none() && r.source_ids.len() > 1)
@@ -616,11 +609,11 @@ impl MemoryService {
             record.source_ids.iter().filter(|id| kinds.insert(source_kinds.get(*id).unwrap_or(id))).cloned().collect::<Vec<_>>()
         };
         let (mut scores, tokens, complete, vectors) = if read_id.is_some() || records.is_empty() {
-            (vec![HashMap::new(); texts.len()], 0, true, HashMap::new())
+            (vec![], 0, true, HashMap::new())
         } else {
-            self.search_queries(&settings.embedding, &records, &texts, lookup.is_some()).await?
+            self.search_queries(&settings.embedding, &records, &searches, lookup.is_some()).await?
         };
-        for (found, query) in scores.iter_mut().zip(&texts) {
+        for (found, query) in scores.iter_mut().zip(&searches) {
             retrieval::calibrate(found, query, lookup.is_some());
         }
         usage.embedding_tokens = usage.embedding_tokens.saturating_add(tokens);
@@ -631,15 +624,15 @@ impl MemoryService {
         let mut retained = HashMap::new();
         let mut candidates = Vec::new();
         let mut ranges = HashMap::new();
-        let mut decision_terms: HashMap<String, HashSet<String>> = HashMap::new();
-        let terms: Vec<_> = texts.iter().map(|q| query_words(q)).collect();
+        let mut decision_terms: HashMap<String, HashSet<&str>> = HashMap::new();
         let mut current_files = match acquired {
             Some(a) if read_id.is_none() => {
                 a.verified_files(records.iter().filter_map(retrieval::navigation_path)).await
             }
             _ => Default::default(),
         };
-        for r in records {
+        let unmatched = retrieval::Match::default();
+        for (index, r) in records.into_iter().enumerate() {
             if read_id.is_none() && acquired.is_some_and(|a|
                 retrieval::covered_source(&r, &current_files, &a.known_source_ids)) {
                 *usage.excluded.entry("已读取该导航指向的权威来源".into()).or_default() += 1;
@@ -662,21 +655,19 @@ impl MemoryService {
             if read_id.is_some_and(|id| id != r.id) {
                 continue;
             }
-            let mut best = retrieval::Match::default();
+            let mut best = &unmatched;
             let mut source = "查询";
             let mut similarity = 0.0f32;
-            for (index, results) in scores.iter().enumerate() {
-                if let Some(found) = results.get(&r.id) {
-                    similarity = similarity.max(found.semantic);
-                    if best.end == 0 || found.lexical > best.lexical {
-                        best = found.clone();
-                        source = sources[index];
-                    }
+            let mut witnessed = HashSet::new();
+            for (query, results) in searches.iter().zip(&scores) {
+                let found = &results[index];
+                if found.lexical > 0.0 { witnessed.extend(query.matched(found)); }
+                similarity = similarity.max(found.semantic);
+                if best.end == 0 || found.lexical > best.lexical {
+                    best = found;
+                    source = query.source;
                 }
             }
-            let witnessed = scores.iter().zip(&terms).filter_map(|(scores, words)| scores.get(&r.id)
-                .filter(|m| m.lexical > 0.).map(|m| m.matched.iter().map(|&i| words[i].clone()).collect::<Vec<_>>()))
-                .flatten().collect();
             decision_terms.insert(r.id.clone(), witnessed);
             let lex = best.lexical;
             let semantic = similarity;
@@ -685,8 +676,8 @@ impl MemoryService {
             let score = (lex + semantic.max(0.0) * 0.3 + fixed)
                 * (0.8 + r.confidence * 0.2);
             let continuing = prior.is_some_and(|h| h.active.iter().any(|p| p.id == r.id)) &&
-                !r.title.trim().is_empty() && texts.iter().any(|q| q.to_lowercase().contains(&r.title.to_lowercase()));
-            let score = if reused && !texts.is_empty() && score > 0.0 { score.max(1.0) }
+                !r.title.trim().is_empty() && searches.iter().any(|q| q.text.to_lowercase().contains(&r.title.to_lowercase()));
+            let score = if reused && !searches.is_empty() && score > 0.0 { score.max(1.0) }
                 else if continuing {score.max(0.1)} else {score};
             let reason = format!("段落={lex:.2}（{source}）, 语义={semantic:.2}, 入口={fixed:.2}");
             let end = if reused && best.end == 0 { r.content.chars().count() } else { best.end };
@@ -719,6 +710,7 @@ impl MemoryService {
         // A cursor locates a ranked result within one scoped query. The id
         // alone can also occur at an unrelated position in another search.
         let query_key = if searching {
+            let texts: Vec<_> = searches.iter().map(|q| &q.text).collect();
             hash(&serde_json::to_string(&(&project, role, &texts))?)[..16].to_owned()
         } else { String::new() };
         let encode_cursor = |id: &str| format!("{query_key}.{id}");
@@ -974,12 +966,12 @@ pub(crate) fn query_words(query: &str) -> Vec<String> {
     if !q.is_ascii() {
         words.extend(q.split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|word| word.len() > 1).map(str::to_owned));
-    }
-    let chars: Vec<_> = q.chars().collect();
-    for size in [2, 3] {
-        for w in chars.windows(size) {
-            if w.iter().all(|c| !c.is_ascii() && c.is_alphanumeric()) {
-                words.push(w.iter().collect());
+        let chars: Vec<_> = q.chars().collect();
+        for size in [2, 3] {
+            for w in chars.windows(size) {
+                if w.iter().all(|c| !c.is_ascii() && c.is_alphanumeric()) {
+                    words.push(w.iter().collect());
+                }
             }
         }
     }
