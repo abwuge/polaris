@@ -13,7 +13,9 @@ use uuid::Uuid;
 // the write statement so a new message or a resumed task wins a timer race.
 const IDLE: &str = "
     WITH RECURSIVE tree(root, id) AS (
-        SELECT task_id, task_id FROM task_archives WHERE temporary=1 AND archived_at IS NULL
+        SELECT a.task_id, a.task_id
+        FROM task_archives a JOIN task_outcomes o ON o.task_id=a.task_id
+        WHERE a.temporary=1 AND a.archived_at IS NULL AND o.read_at IS NOT NULL
         UNION ALL
         SELECT tree.root, t.id FROM tree JOIN tasks t ON t.owner_task_id=tree.id
     ), idle AS (
@@ -22,7 +24,7 @@ const IDLE: &str = "
         LEFT JOIN task_outcomes o ON o.task_id=t.id
         GROUP BY root
         HAVING MIN(t.status IN ('succeeded','failed','aborted'))=1
-           AND MIN(o.read_at IS NOT NULL OR (t.id!=root AND o.task_id IS NULL))=1
+           AND MIN(o.read_at IS NOT NULL OR o.task_id IS NULL)=1
            AND MAX(EXISTS(
                 SELECT 1 FROM chat_messages m JOIN chat_deliveries d ON d.message_id=m.id
                 WHERE m.task_id=t.id AND d.status IN ('pending','processing')

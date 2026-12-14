@@ -237,7 +237,8 @@ test('reading earlier messages keeps the offscreen final result unread', async (
     if (command.type === 'list_tasks') return { type: 'task_list', tasks: [task] };
     if (command.type === 'subscribe_task') {
       const snapshot = respond(command, seq);
-      const payload = { type: 'task_chat', task_id: id, messages: [delivery(31)] };
+      const final = { ...delivery(31), content: 'A longer result with several paragraphs.\n\n'.repeat(12) };
+      const payload = { type: 'task_chat', task_id: id, messages: [final] };
       push = () => socket.send(JSON.stringify({ seq: 901, correlation: null, payload }));
       if (snapshot.type === 'task_snapshot') return {
         ...snapshot, status: task.status, messages: Array.from({ length: 30 }, (_, i) => delivery(i + 1)),
@@ -257,6 +258,14 @@ test('reading earlier messages keeps the offscreen final result unread', async (
   const result = page.locator('#chat-message-result-31');
   await expect(result).toBeAttached();
   await expect(result).not.toBeInViewport();
+  expect(receipts).toEqual([]);
+  await result.locator('.msg-content').evaluate((content) => {
+    const stream = content.closest('.chat-stream')!;
+    stream.scrollTop += content.getBoundingClientRect().top - stream.getBoundingClientRect().bottom + 1;
+  });
+  await expect(result.locator('.msg-content')).toBeInViewport();
+  await page.evaluate(() => new Promise<void>((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   expect(receipts).toEqual([]);
   await result.scrollIntoViewIfNeeded();
   await expect.poll(() => receipts).toEqual(['latest']);

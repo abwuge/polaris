@@ -13,18 +13,22 @@ export function observeRead(target: Element, mark: () => void): () => void {
     const top = Math.max(0, box.top, clip?.top ?? 0);
     const right = Math.min(innerWidth, box.right, clip?.right ?? innerWidth);
     const bottom = Math.min(innerHeight, box.bottom, clip?.bottom ?? innerHeight);
-    if (right <= left || bottom <= top) return;
+    // Crossing the viewport edge by one pixel is not a visible line of text.
+    const style = getComputedStyle(target);
+    const line = parseFloat(style.lineHeight) || parseFloat(style.fontSize);
+    if (right <= left || bottom - top < Math.min(box.height, line)) return;
     const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
     if (target.contains(hit)) mark();
   }
   function schedule(): void {
-    if (!frame) frame = requestAnimationFrame(check);
+    if (!controller.signal.aborted && !frame) frame = requestAnimationFrame(check);
   }
   const observer = new IntersectionObserver(schedule);
   observer.observe(target);
   const controller = new AbortController();
   const options = { signal: controller.signal };
   window.addEventListener("focus", schedule, options);
+  window.addEventListener("resize", schedule, options);
   document.addEventListener("visibilitychange", schedule, options);
   // A drawer or dialog can disappear without changing the target's bounds.
   document.addEventListener("click", schedule, options);

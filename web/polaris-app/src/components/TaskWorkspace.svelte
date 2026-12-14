@@ -216,7 +216,7 @@
       if (!message) return;
       // A failed follow-up keeps its error on the original sent message.
       // The request itself may already be visible before the error arrives.
-      const selector = message.kind === "message" ? ".delivery-chip.failed" : ".msg-body";
+      const selector = message.kind === "message" ? ".delivery-chip.failed" : ".msg-content";
       target = document.getElementById(`chat-message-${message.id}`)?.querySelector(selector) ?? null;
     } else {
       if (activeChannel !== "assistant") return;
