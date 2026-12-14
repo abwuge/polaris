@@ -17,14 +17,12 @@
     AgentId,
     AgentNode,
     ChatMessage,
-    ChatQuote,
     ChatQuoteSource,
     ImageAttachment,
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { buildTimeline, memberLabel, senderLabel } from "../lib/chat";
   import { agentStatusLabel, roleLabel as roleTypeLabel, t, tDynamic } from "../lib/i18n";
-  import { ClipboardImages } from "../lib/clipboard-images.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
   import Markdown from "./Markdown.svelte";
   import ToolStepGroup from "./ToolStepGroup.svelte";
@@ -34,6 +32,8 @@
 
   let {
     session,
+    taskId,
+    channel,
     messages,
     title,
     mode = "assistant",
@@ -53,6 +53,8 @@
     onselectAgent,
   }: {
     session: Session;
+    taskId: string;
+    channel: string;
     messages: ChatMessage[];
     title: string;
     mode?: "assistant" | "group" | "dm";
@@ -72,11 +74,13 @@
     onselectAgent?: (id: AgentId) => void;
   } = $props();
 
+  const draft = $derived(session.chatDraft(taskId, channel));
+
   const agentNode = $derived<AgentNode | null>(
     role ? (session.agents.find((n) => n.id === role) ?? null) : null,
   );
   const taskRoles = $derived(session.agents.map((n) => n.id));
-  const timeline = $derived(buildTimeline(messages));
+  const timeline = $derived(buildTimeline(messages, session.settings?.tuning.chat_group_secs));
   const generation = $derived(
     mode !== "group" && agentNode ? session.generations.get(agentNode.id) : undefined,
   );
@@ -95,22 +99,7 @@
     return null;
   });
 
-  let draft = $state("");
-  const clipboard = new ClipboardImages();
-  let draftQuote = $state<ChatQuote | null>(null);
   let composerRef = $state<ChatComposer>();
-  let recipients = $state<AgentId[]>([]);
-  let broadcast = $state(false);
-  let busy = $state(false);
-  let error = $state("");
-  let failed = $state<{
-    id: string;
-    content: string;
-    recipients: AgentId[];
-    broadcast: boolean;
-    quote: ChatQuote | null;
-    images: ImageAttachment[];
-  } | null>(null);
   let resending = $state("");
   let resendAttempts = $state<Record<string, { id: string; sent: boolean }>>({});
   let resendError = $state<{ key: string; message: string } | null>(null);
@@ -141,10 +130,10 @@
         ? role
           ? [role]
           : []
-        : broadcast
+        : draft.broadcast
           ? taskRoles
-          : recipients.length
-            ? recipients
+          : draft.recipients.length
+            ? draft.recipients
             : session.agents
                 .filter((n) => n.role === "assistant" && n.parent_id === null)
                 .map((n) => n.id),
@@ -217,75 +206,76 @@
   }
 
   async function submit(confirmed = false): Promise<void> {
+    const target = draft;
     if (
       session.updating ||
-      (!draft.trim() && !clipboard.images.length) ||
-      clipboard.reading ||
-      busy ||
+      (!target.text.trim() && !target.clipboard.images.length) ||
+      target.clipboard.reading ||
+      target.busy ||
       resending
     ) {
       return;
     }
-    const trimmed = draft.trim();
+    // Images, quotes and recipient lists are replaced on edit. Keep those
+    // references for the acknowledgement, including across channel switches.
+    const { text, quote, recipients, broadcast, failed } = target;
+    const images = target.clipboard.images;
+    const content = text.trim();
     const isBroadcast = mode === "group" && broadcast;
-    const message =
-      failed &&
-      failed.content === trimmed &&
-      failed.broadcast === isBroadcast &&
-      JSON.stringify(failed.images) === JSON.stringify(clipboard.images) &&
-      JSON.stringify(failed.quote) === JSON.stringify(draftQuote) &&
-      JSON.stringify(failed.recipients) === JSON.stringify(targets)
-        ? failed
-        : {
-            id: crypto.randomUUID(),
-            content: trimmed,
-            recipients: [...targets],
-            broadcast: isBroadcast,
-            quote: draftQuote,
-            images: [...clipboard.images],
-          };
-    busy = true;
-    error = "";
+    const retry = failed &&
+      failed.content === content && failed.broadcast === isBroadcast &&
+      failed.recipients.length === targets.length &&
+      failed.recipients.every((id, i) => id === targets[i]) &&
+      (failed.images?.length ?? 0) === images.length &&
+      images.every(({ mime, data }, i) => {
+        const sent = failed.images?.[i];
+        return sent?.mime === mime && sent.data === data;
+      }) &&
+      ((failed.quote ?? null) === quote || JSON.stringify(failed.quote) === JSON.stringify(quote));
+    const message = {
+      type: "send_message" as const,
+      task_id: taskId,
+      message_id: retry ? failed.message_id : crypto.randomUUID(),
+      content,
+      recipients: targets,
+      broadcast: isBroadcast,
+      confirmation: confirmed ? "YES" : null,
+      ...(mode === "dm" ? { private: true } : {}),
+      ...(quote ? { quote } : {}),
+      ...(images.length ? { images } : {}),
+    };
+    target.busy = true;
+    target.error = "";
     try {
-      const taskId = session.selected!;
-      await session.request({
-        type: "send_message",
-        task_id: taskId,
-        message_id: message.id,
-        content: message.content,
-        recipients: message.recipients,
-        broadcast: message.broadcast,
-        confirmation: confirmed ? "YES" : null,
-        ...(mode === "dm" ? { private: true } : {}),
-        ...(message.quote ? { quote: message.quote } : {}),
-        ...(message.images?.length ? { images: message.images } : {}),
-      });
-      draft = "";
-      clipboard.clear();
-      draftQuote = null;
-      failed = null;
-      recipients = [];
-      broadcast = false;
-      follow = true;
-      if (!session.messages.some((m) => m.id === message.id)) {
-        void session.refreshTaskChat(taskId);
+      await session.request(message);
+      target.failed = null;
+      if (target.text === text && target.broadcast === broadcast &&
+          target.recipients === recipients && target.quote === quote &&
+          target.clipboard.images === images) {
+        target.clear();
+      }
+      if (session.selected === message.task_id) {
+        if (draft === target) follow = true;
+        if (!session.messages.some((m) => m.id === message.message_id)) {
+          void session.refreshTaskChat(message.task_id);
+        }
       }
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
-      failed = message;
+      target.error = e instanceof Error ? e.message : String(e);
+      target.failed = message;
     } finally {
-      busy = false;
+      target.busy = false;
     }
   }
 
   async function resend(message: ChatMessage, recipient: AgentId): Promise<void> {
-    const taskId = session.selected;
+    const targetTaskId = taskId;
     const key = `${message.id}:${recipient}`;
     if (
-      !taskId ||
+      !targetTaskId ||
       !session.connected ||
       session.updating ||
-      busy ||
+      draft.busy ||
       resending ||
       resendAttempts[key]?.sent
     ) {
@@ -299,7 +289,7 @@
     try {
       await session.request({
         type: "send_message",
-        task_id: taskId,
+        task_id: targetTaskId,
         message_id: id,
         content: message.content,
         recipients: [recipient],
@@ -310,9 +300,11 @@
         ...(message.images?.length ? { images: message.images } : {}),
       });
       resendAttempts[key] = { id, sent: true };
-      follow = true;
-      if (!session.messages.some((m) => m.id === id)) {
-        void session.refreshTaskChat(taskId);
+      if (session.selected === targetTaskId) {
+        follow = true;
+        if (!session.messages.some((m) => m.id === id)) {
+          void session.refreshTaskChat(targetTaskId);
+        }
       }
     } catch (e) {
       resendError = { key, message: e instanceof Error ? e.message : String(e) };
@@ -378,7 +370,7 @@
   }
 
   function applyQuote(source: ChatQuoteSource, text: string): void {
-    draftQuote = { source, text };
+    draft.quote = { source, text };
     window.getSelection()?.removeAllRanges();
     closeMessageMenu();
     composerRef?.focus();
@@ -595,7 +587,7 @@
             {mode}
             {role}
             grouped={item.grouped}
-            {busy}
+            busy={draft.busy}
             {resending}
             {resendAttempts}
             {resendError}
@@ -704,22 +696,22 @@
         </div>
       {/if}
 
-      {#if failed}
+      {#if draft.failed}
         <article class="msg static-msg from-user failed-row">
           <div class="msg-gutter">
             <span class="msg-avatar" data-role="user" aria-label={t("common.you")}><User size={14} /></span>
           </div>
           <div class="msg-main">
             <div class="msg-content failed-box">
-              {#if failed.quote}
-                <blockquote class="inline-quote">{failed.quote.text}</blockquote>
+              {#if draft.failed.quote}
+                <blockquote class="inline-quote">{draft.failed.quote.text}</blockquote>
               {/if}
-              {#if failed.content}<p class="msg-text">{failed.content}</p>{/if}
-              <ImagePreviews images={failed.images} />
+              {#if draft.failed.content}<p class="msg-text">{draft.failed.content}</p>{/if}
+              <ImagePreviews images={draft.failed.images ?? []} />
             </div>
             <div class="failed-hint">
               <AlertCircle size={11} />
-              <span>{t("chat.sendFailed", { error: tDynamic(error) })}</span>
+              <span>{t("chat.sendFailed", { error: tDynamic(draft.error) })}</span>
             </div>
           </div>
         </article>
@@ -745,14 +737,14 @@
     {mode}
     {role}
     {failedTask}
-    {busy}
+    busy={draft.busy}
     {resending}
-    bind:draft
-    bind:draftQuote
-    quoteSender={draftQuote ? resolveQuoteSender(draftQuote.source) : ""}
-    bind:recipients
-    bind:broadcast
-    {clipboard}
+    bind:draft={draft.text}
+    bind:draftQuote={draft.quote}
+    quoteSender={draft.quote ? resolveQuoteSender(draft.quote.source) : ""}
+    bind:recipients={draft.recipients}
+    bind:broadcast={draft.broadcast}
+    clipboard={draft.clipboard}
     onsubmit={submit}
   />
 </section>
@@ -797,7 +789,7 @@
     <button
       type="button"
       role="menuitem"
-      disabled={busy}
+      disabled={draft.busy}
       onclick={() =>
         contextMenu &&
         applyQuote(

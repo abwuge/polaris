@@ -482,6 +482,8 @@
         {#key activeChannel}
           <ChatThread
             {session}
+            taskId={session.selected!}
+            channel={activeChannel}
             mode={chatMode}
             role={activeAgentId}
             title={activeTitle}

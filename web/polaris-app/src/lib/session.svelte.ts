@@ -22,6 +22,7 @@ import type {
   AgentNode,
   Command,
   ChatMessage,
+  ChatQuote,
   Decision,
   Event,
   MemorySettings,
@@ -29,6 +30,7 @@ import type {
   ModelAssignment,
   ModelOption,
   ProgressView,
+  ProjectTodo,
   ProviderListItem,
   ServerEvent,
   TaskRow,
@@ -66,6 +68,55 @@ export type SettingsTab =
   | "runtime"
   | "plugins"
   | "connection";
+
+export class ChatDraft {
+  text = $state("");
+  readonly clipboard = new ClipboardImages();
+  quote = $state.raw<ChatQuote | null>(null);
+  recipients = $state.raw<AgentId[]>([]);
+  broadcast = $state(false);
+  busy = $state(false);
+  error = $state("");
+  failed = $state.raw<Extract<Command, { type: "send_message" }> | null>(null);
+
+  clear(): void {
+    this.text = "";
+    this.clipboard.clear();
+    this.quote = null;
+    this.recipients = [];
+    this.broadcast = false;
+    this.error = "";
+    this.failed = null;
+  }
+}
+
+export class TodoDraft {
+  title = $state("");
+  description = $state("");
+  showDescription = $state(false);
+  editing = $state.raw<Pick<ProjectTodo, "id" | "closed"> | null>(null);
+  submission: ProjectTodo | null = null;
+  busy = $state(false);
+  error = $state("");
+
+  reset(): void {
+    this.title = "";
+    this.description = "";
+    this.editing = null;
+    this.showDescription = false;
+    this.submission = null;
+    this.error = "";
+  }
+
+  startEdit(todo: ProjectTodo): void {
+    this.editing = { id: todo.id, closed: todo.closed };
+    this.title = todo.title;
+    this.description = todo.description;
+    this.showDescription = true;
+    this.submission = null;
+    this.error = "";
+  }
+}
 
 // Only presentation choices live here. Messages and tool output stay in the
 // subscribed task stream. An absent choice still allows the live default.
@@ -191,25 +242,55 @@ export class Session {
     subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
   });
   taskMemory = $state<boolean | null>(null);
-  openTodoCount = $state<number>(0);
+  todoList = $state.raw<{ workspace: string; todos: ProjectTodo[]; loading: boolean; error: string } | null>(null);
+  openTodoCount = $derived(this.todoList?.workspace === this.projectWorkspace
+    ? this.todoList.todos.filter((todo) => !todo.closed).length : 0);
   memory = $state<MemorySnapshot | null>(null);
   pendingLogin = $state<PendingAccountLogin | null>(null);
   // Keep the launch draft through a trip to settings, never across servers.
   taskDraft = $state(newTaskDraft());
-  readonly #toolGroups = new Map<string, Map<string, ToolGroupState>>();
+  readonly #taskViews = new Map<string, {
+    tools: Map<string, ToolGroupState>;
+    drafts: Map<string, ChatDraft>;
+  }>();
+  #todoDrafts = $state.raw(new Map<string, TodoDraft>());
+
+  #taskView(taskId: string) {
+    let view = this.#taskViews.get(taskId);
+    if (!view) {
+      view = { tools: new Map(), drafts: new Map() };
+      this.#taskViews.set(taskId, view);
+    }
+    return view;
+  }
 
   toolGroup(first: ChatMessage): ToolGroupState {
-    let groups = this.#toolGroups.get(first.task_id);
-    if (!groups) {
-      groups = new Map();
-      this.#toolGroups.set(first.task_id, groups);
-    }
-    let group = groups.get(first.id);
+    const { tools } = this.#taskView(first.task_id);
+    let group = tools.get(first.id);
     if (!group) {
       group = new ToolGroupState();
-      groups.set(first.id, group);
+      tools.set(first.id, group);
     }
     return group;
+  }
+
+  chatDraft(taskId: string, channel: string): ChatDraft {
+    const { drafts } = this.#taskView(taskId);
+    let draft = drafts.get(channel);
+    if (!draft) {
+      draft = new ChatDraft();
+      drafts.set(channel, draft);
+    }
+    return draft;
+  }
+
+  todoDraft(workspace: string): TodoDraft {
+    let draft = this.#todoDrafts.get(workspace);
+    if (!draft) {
+      draft = new TodoDraft();
+      this.#todoDrafts.set(workspace, draft);
+    }
+    return draft;
   }
 
   client: PolarisClient | null = null;
@@ -326,7 +407,7 @@ export class Session {
     this.pendingLogin = null;
     this.#rows = [];
     this.#ignored.clear();
-    this.openTodoCount = 0;
+    this.todoList = null;
     if (!resume) this.clearTask();
     this.memory = null;
     this.connection = "connecting";
@@ -334,7 +415,8 @@ export class Session {
     this.connectionName = profile.label;
     if (this.connectionProfileId !== profile.id) {
       this.taskDraft = newTaskDraft();
-      this.#toolGroups.clear();
+      this.#taskViews.clear();
+      this.#todoDrafts = new Map();
       this.archiveOpen = false;
     }
     this.connectionProfileId = profile.id;
@@ -620,19 +702,26 @@ export class Session {
       if (this.#chatRefresh === refresh) this.#chatRefresh = null;
     }
   }
-  async refreshOpenTodos(workspace: string): Promise<void> {
+  // Use the pending list itself to reject stale replies, even when the
+  // reader left this workspace and returned before a response arrived.
+  async refreshTodos(workspace: string): Promise<void> {
+    if (workspace !== this.projectWorkspace) return;
     if (!this.client || !workspace) {
-      this.openTodoCount = 0;
+      this.todoList = null;
       return;
     }
-    const generation = this.#generation;
+    const todos = this.todoList?.workspace === workspace ? this.todoList.todos : [];
+    const pending = { workspace, todos, loading: true, error: "" };
+    this.todoList = pending;
     try {
       const result = await this.request({ type: "list_project_todos", workspace });
-      if (generation === this.#generation && workspace === this.projectWorkspace && result.type === "project_todos") {
-        this.openTodoCount = result.todos.filter((todo) => !todo.closed).length;
+      if (this.todoList === pending && result.type === "project_todos") {
+        this.todoList = { workspace, todos: result.todos, loading: false, error: "" };
       }
-    } catch {
-      // Background badge refresh should not surface an error toast.
+    } catch (error) {
+      if (this.todoList === pending) {
+        this.todoList = { workspace, todos, loading: false, error: String(error) };
+      }
     }
   }
   async refreshMemory(more = false): Promise<void> {
@@ -701,8 +790,8 @@ export class Session {
         // Only a complete server list can confirm deletion. A reconnect can
         // temporarily empty #rows, and archived conversations still exist.
         const ids = new Set(event.tasks.map((task) => task.id));
-        for (const id of this.#toolGroups.keys()) {
-          if (!ids.has(id)) this.#toolGroups.delete(id);
+        for (const id of this.#taskViews.keys()) {
+          if (!ids.has(id)) this.#taskViews.delete(id);
         }
         if (this.selected && !ids.has(this.selected)) {
           this.send({ type: "unsubscribe_task", task_id: this.selected });

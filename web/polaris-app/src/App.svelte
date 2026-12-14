@@ -147,10 +147,14 @@
   const activeTodoWorkspace = $derived(session.projectWorkspace);
 
   $effect(() => {
-    const ws = activeTodoWorkspace;
-    if (session.connected) {
-      untrack(() => void session.refreshOpenTodos(ws));
-    }
+    const workspace = activeTodoWorkspace;
+    const visible = todosFocused;
+    if (!session.connected) return;
+    untrack(() => {
+      if (visible || session.todoList?.workspace !== workspace) {
+        void session.refreshTodos(workspace);
+      }
+    });
   });
 
   const archiveFocused = $derived(!todosFocused && session.archiveOpen);

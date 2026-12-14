@@ -10,13 +10,11 @@
     ChevronRight,
     FileText,
   } from "@lucide/svelte";
-  import type { ProjectTodo } from "../lib/protocol/generated";
-  import type { Session } from "../lib/session.svelte";
+  import { DEFAULT_SETTINGS, type ProjectTodo } from "../lib/protocol/generated";
+  import type { Session, TodoDraft } from "../lib/session.svelte";
   import { t, tDynamic } from "../lib/i18n";
   import Markdown from "./Markdown.svelte";
   import WorkspacePicker from "./WorkspacePicker.svelte";
-
-  const CLOSED_PAGE_SIZE = 20;
 
   let {
     session,
@@ -27,22 +25,18 @@
   } = $props();
 
   const workspace = $derived(session.projectWorkspace);
+  const draft = $derived(workspace ? session.todoDraft(workspace) : null);
 
-  let todos = $state<ProjectTodo[]>([]);
+  const list = $derived(session.todoList?.workspace === workspace ? session.todoList : null);
+  const todos = $derived(list?.todos ?? []);
   let tab = $state<"open" | "closed">("open");
   let query = $state("");
-  let closedLimit = $state(CLOSED_PAGE_SIZE);
+  let closedPages = $state(1);
+  const closedLimit = $derived(closedPages * (session.settings ?? DEFAULT_SETTINGS).tuning.closed_todos_page);
   let expandedClosedId = $state<string | null>(null);
 
-  let title = $state("");
-  let description = $state("");
-  let showDescription = $state(false);
-  let editing = $state<ProjectTodo | null>(null);
-  let submission: { id: string; key: string } | null = null;
-  let busy = $state(false);
-  let loading = $state(false);
-  let error = $state("");
-  let loadVersion = 0;
+  const busy = $derived(draft?.busy ?? false);
+  const visibleError = $derived(draft?.error || list?.error || "");
 
   const openTodos = $derived(todos.filter((t) => !t.closed));
   const closedTodos = $derived(todos.filter((t) => t.closed));
@@ -58,131 +52,84 @@
     tab === "closed" ? filteredTodos.slice(0, closedLimit) : filteredTodos,
   );
 
-  async function load(path: string): Promise<void> {
-    const version = ++loadVersion;
-    loading = true;
-    try {
-      const response = await session.request({ type: "list_project_todos", workspace: path });
-      if (version === loadVersion && response.type === "project_todos") {
-        todos = response.todos;
-        session.openTodoCount = response.todos.filter((t) => !t.closed).length;
-      }
-    } catch (cause) {
-      if (version === loadVersion) error = String(cause);
-    } finally {
-      if (version === loadVersion) loading = false;
-    }
-  }
-
   $effect(() => {
-    const path = workspace;
-    const connected = session.connected;
-    todos = [];
-    error = "";
-    closedLimit = CLOSED_PAGE_SIZE;
+    draft;
+    closedPages = 1;
     expandedClosedId = null;
-    if (path && connected) void load(path);
-    else loading = false;
-    return () => {
-      ++loadVersion;
-    };
   });
 
-  function reset(): void {
-    title = "";
-    description = "";
-    editing = null;
-    showDescription = false;
-    submission = null;
-  }
-
-  function startEdit(todo: ProjectTodo): void {
-    editing = todo;
-    title = todo.title;
-    description = todo.description;
-    showDescription = true;
-  }
-
-  async function save(): Promise<void> {
-    if (!title.trim() || !workspace || busy) return;
+  // The draft belongs to the workspace, so an in-flight save can outlive
+  // this panel. Refresh the shared list only for the still-active workspace.
+  async function change(write: (target: TodoDraft) => Promise<void>): Promise<void> {
+    const target = draft;
+    if (!target || target.busy) return;
     const path = workspace;
     const profile = session.connectionProfileId;
-    busy = true;
-    error = "";
+    target.busy = true;
+    target.error = "";
     try {
+      await write(target);
+      if (session.connectionProfileId === profile) await session.refreshTodos(path);
+    } catch (cause) {
+      target.error = String(cause);
+    } finally {
+      target.busy = false;
+    }
+  }
+
+  function save(): Promise<void> {
+    return change(async (target) => {
+      const { title, description, editing } = target;
+      if (!title.trim()) return;
       if (editing) {
-        await session.request({
-          type: "update_project_todo",
-          id: editing.id,
-          title,
-          description,
-          closed: editing.closed,
-        });
+        await session.request({ type: "update_project_todo", ...editing, title, description });
       } else {
-        const key = JSON.stringify([profile, path, title, description]);
-        if (submission?.key !== key) submission = { id: crypto.randomUUID(), key };
-        await session.request({
-          type: "create_project_todo",
-          todo: {
-            id: submission.id,
-            workspace: path,
-            title,
-            description,
-            source: null,
-            closed: false,
-          },
-        });
-        tab = "open";
+        // Identical retries have to keep their original id after a remount.
+        if (target.submission?.title !== title || target.submission.description !== description) {
+          target.submission = { id: crypto.randomUUID(), workspace, title, description, source: null, closed: false };
+        }
+        await session.request({ type: "create_project_todo", todo: target.submission });
+        target.submission = null;
+        if (draft === target) tab = "open";
       }
-      if (workspace === path && session.connectionProfileId === profile) {
-        reset();
-        await load(path);
+      if (target.editing === editing && target.title === title && target.description === description) {
+        target.reset();
       }
-    } catch (cause) {
-      error = String(cause);
-    } finally {
-      busy = false;
-    }
+    });
   }
 
-  async function toggleClosed(todo: ProjectTodo): Promise<void> {
-    const path = workspace;
-    const profile = session.connectionProfileId;
-    busy = true;
-    error = "";
-    try {
-      await session.request({
-        type: "update_project_todo",
-        id: todo.id,
-        title: todo.title,
-        description: todo.description,
-        closed: !todo.closed,
-      });
-      if (workspace === path && session.connectionProfileId === profile) {
-        if (editing?.id === todo.id) reset();
-        await load(path);
-      }
-    } catch (cause) {
-      error = String(cause);
-    } finally {
-      busy = false;
-    }
+  function toggleClosed(todo: ProjectTodo): Promise<void> {
+    return change(async (target) => {
+      const { id, title, description } = todo;
+      const closed = !todo.closed;
+      await session.request({ type: "update_project_todo", id, title, description, closed });
+      if (target.editing?.id !== id) return;
+      if (target.title === title && target.description === description) target.reset();
+      else target.editing = { id, closed };
+    });
   }
 
   async function start(todo: ProjectTodo): Promise<void> {
-    busy = true;
-    error = "";
+    const target = draft;
+    if (!target || target.busy) return;
+    const path = workspace;
+    const profile = session.connectionProfileId;
+    target.busy = true;
+    target.error = "";
     try {
       const response = await session.request({
         type: "start_project_todo",
         id: todo.id,
         request_id: crypto.randomUUID(),
       });
-      if (response.type === "task_started") onOpen(response.task_id, null);
+      if (response.type === "task_started" && session.view === "todos" &&
+          session.projectWorkspace === path && session.connectionProfileId === profile) {
+        onOpen(response.task_id, null);
+      }
     } catch (cause) {
-      error = String(cause);
+      target.error = String(cause);
     } finally {
-      busy = false;
+      target.busy = false;
     }
   }
 </script>
@@ -195,7 +142,6 @@
         {session}
         current={workspace}
         onChoose={(path) => {
-          reset();
           session.chooseProjectWorkspace(path);
         }}
       />
@@ -222,7 +168,7 @@
         aria-selected={tab === "closed"}
         onclick={() => {
           tab = "closed";
-          closedLimit = CLOSED_PAGE_SIZE;
+          closedPages = 1;
         }}
       >
         {t("todos.closed")}
@@ -233,18 +179,18 @@
 
   <div class="todo-scroll">
     <div class="todo-container">
-      {#if error}
-        <div class="todo-error" role="alert">{tDynamic(error)}</div>
+      {#if visibleError}
+        <div class="todo-error" role="alert">{tDynamic(visibleError)}</div>
       {/if}
 
-      {#if !workspace || !session.connected}
+      {#if !workspace || !session.connected || !draft}
         <div class="todo-empty">
           {session.connected ? t("todos.selectDir") : t("todos.connectHint")}
         </div>
       {:else}
         <form
           class="quick-add"
-          class:is-editing={editing !== null}
+          class:is-editing={draft.editing !== null}
           onsubmit={(event) => {
             event.preventDefault();
             void save();
@@ -253,40 +199,40 @@
           <div class="quick-add-row">
             <input
               aria-label={t("todos.titleLabel")}
-              placeholder={editing ? t("todos.editPlaceholder") : t("todos.addPlaceholder")}
-              bind:value={title}
+              placeholder={draft.editing ? t("todos.editPlaceholder") : t("todos.addPlaceholder")}
+              bind:value={draft.title}
               maxlength="120"
               required
             />
             <button
               type="button"
               class="icon-btn desc-toggle-btn"
-              class:active={showDescription}
-              aria-label={showDescription ? t("todos.hideDescription") : t("todos.addDescription")}
-              aria-pressed={showDescription}
-              title={showDescription ? t("todos.hideDescription") : t("todos.addDescription")}
-              onclick={() => (showDescription = !showDescription)}
+              class:active={draft.showDescription}
+              aria-label={draft.showDescription ? t("todos.hideDescription") : t("todos.addDescription")}
+              aria-pressed={draft.showDescription}
+              title={draft.showDescription ? t("todos.hideDescription") : t("todos.addDescription")}
+              onclick={() => (draft.showDescription = !draft.showDescription)}
             >
               <FileText size={14} />
             </button>
-            {#if editing}
-              <button type="button" class="sm ghost" onclick={reset}>{t("todos.cancelEdit")}</button>
+            {#if draft.editing}
+              <button type="button" class="sm ghost" onclick={() => draft.reset()}>{t("todos.cancelEdit")}</button>
             {/if}
             <button
               class="primary sm"
               type="submit"
-              aria-label={editing ? t("todos.saveChanges") : t("todos.recordTodo")}
-              disabled={busy || !title.trim()}
+              aria-label={draft.editing ? t("todos.saveChanges") : t("todos.recordTodo")}
+              disabled={busy || !draft.title.trim()}
             >
               <Plus size={13} />
-              <span>{editing ? t("common.save") : t("common.add")}</span>
+              <span>{draft.editing ? t("common.save") : t("common.add")}</span>
             </button>
           </div>
-          {#if showDescription}
+          {#if draft.showDescription}
             <div class="quick-add-desc">
               <textarea
                 aria-label={t("todos.descriptionLabel")}
-                bind:value={description}
+                bind:value={draft.description}
                 rows="3"
                 placeholder={t("todos.descriptionPlaceholder")}
               ></textarea>
@@ -310,7 +256,7 @@
           </div>
         {/if}
 
-        {#if loading}
+        {#if list?.loading}
           <div class="todo-empty">{t("common.loading")}</div>
         {:else if !visibleTodos.length}
           <div class="todo-empty">
@@ -358,7 +304,7 @@
                           aria-label={t("common.edit")}
                           title={t("common.edit")}
                           disabled={busy}
-                          onclick={() => startEdit(todo)}
+                          onclick={() => draft.startEdit(todo)}
                         >
                           <Pencil size={13} />
                         </button>
@@ -446,7 +392,7 @@
               <button
                 type="button"
                 class="sm"
-                onclick={() => (closedLimit += CLOSED_PAGE_SIZE)}
+                onclick={() => (closedPages++)}
               >
                 {t("todos.loadMore", { remaining: filteredTodos.length - visibleTodos.length })}
               </button>
