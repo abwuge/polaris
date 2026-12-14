@@ -53,3 +53,52 @@ test('runtime activity feed takes newest matching events in reverse order', asyn
   await expect(page.locator('.event-row')).toContainText(['Activity 4', 'Activity 2']);
   await expect(page.locator('.event-row')).toHaveCount(2);
 });
+
+test('runtime chat grouping includes the configured boundary and breaks beyond it', async ({ page }) => {
+  const settings = fixtureSettings();
+  settings.tuning.chat_group_secs = 2;
+  const messages = [0, 2, 5].map((seconds, i) => ({
+    id: 'gap-' + i, task_id: 'layout-task-0', seq: i + 1,
+    timestamp: '2026-12-12T14:00:0' + seconds + 'Z', sender: { type: 'user' as const },
+    kind: 'message' as const, content: 'Gap ' + i, recipients: [], private: false,
+    reply_to: null, quote: null, images: [], deliveries: [],
+  }));
+  await openFixtureApp(page, {
+    command(command, _attempt, _socket, seq) {
+      if (command.type === 'get_settings') return { type: 'settings', settings };
+      if (command.type === 'subscribe_task' || command.type === 'get_task_chat') {
+        const result = respond(command, seq);
+        if (result.type === 'task_snapshot' || result.type === 'task_chat') return { ...result, messages };
+      }
+    },
+  });
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
+  await expect(page.locator('#chat-message-gap-1')).toHaveClass(/\bgrouped\b/);
+  await expect(page.locator('#chat-message-gap-2')).toBeVisible();
+  await expect(page.locator('#chat-message-gap-2')).not.toHaveClass(/\bgrouped\b/);
+});
+
+test('runtime completed todo pages expand by the configured size and stop at the last row', async ({ page }) => {
+  const settings = fixtureSettings();
+  settings.tuning.closed_todos_page = 2;
+  const todos = Array.from({ length: 5 }, (_, i) => ({
+    id: 'done-' + i, workspace: '/workspace/layout', title: 'Finished item ' + i,
+    description: '', closed: true, source: null,
+  }));
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'get_settings') return { type: 'settings', settings };
+      if (command.type === 'list_project_todos') return { type: 'project_todos', todos };
+    },
+  });
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Todos', exact: true }).click();
+  await page.getByRole('tablist', { name: 'Todo status' }).getByRole('tab', { name: /Completed/ }).click();
+  const rows = page.getByRole('heading', { name: /Finished item/ });
+  const more = page.getByRole('button', { name: /Load more/ });
+  await expect(rows).toHaveCount(2);
+  await more.click();
+  await expect(rows).toHaveCount(4);
+  await more.click();
+  await expect(rows).toHaveCount(5);
+  await expect(more).toHaveCount(0);
+});
