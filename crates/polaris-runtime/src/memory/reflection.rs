@@ -14,6 +14,9 @@ use sqlx::Row;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use uuid::Uuid;
 
+const TIMED_OUT: &str = "reflection timed out";
+const SAVE_PAGE: &str = "INSERT INTO memory_reflection_pages VALUES(?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET
+    source_id=excluded.source_id,next_char=excluded.next_char,page_bytes=excluded.page_bytes,capacity_key=excluded.capacity_key";
 pub(super) const CONTEXT_REJECTED: &str = "maintenance model rejected the input context";
 // All three maintenance paths use the same admission contract.
 pub(super) const ADMISSION: &str = "Keep only a user preference, a design decision with its reason, an observed causal lesson, or a source navigation clue that saves substantial rediscovery. Explain in reason which future choice this changes and under what conditions. Current implementation, configuration, task progress, test counts and deployment state already have authoritative sources. Leave them there. Use the user's terminology and language for titles and conditions, preserving technical identifiers. Source navigation requires source_locator, a verbatim file path or symbol from cited evidence that also appears in content. Distinguish reading a historical assertion from observing its underlying cause. Keep conditions, cause, outcome and limits together. Empty output is normal. For a new claim, include evidence_quote: a verbatim observation or user statement that supports the decisive condition or outcome. Separate intended actions from observed results. Keep an observed diagnostic when it distinguishes competing explanations and changes a future choice, even if the root cause remains open. Preserve its limitations. A command, source listing or successful deployment is evidence of that occurrence only. For a reusable diagnosis identify the actual exceptional observation and the test that separates explanations; ordinary verification already visible in build scripts or runbooks belongs there. Compare the proposed future action with existing decisions and archived dispositions. If it is already discoverable from the authoritative source or an existing rule, return no change. Cite actual evidence; an agent's own output or repeated recall cannot establish truth. Never store credentials.";
@@ -70,6 +73,7 @@ struct ReflectionBatch {
     offset: usize,
     next: Option<usize>,
     page_bytes: usize,
+    smaller_page: Option<usize>,
     capacity_key: String,
     more: bool,
     status: TaskStatus,
@@ -310,9 +314,13 @@ impl MemoryService {
                 } else {
                     ("completed", "已自动处理")
                 };
-                sqlx::query("UPDATE memory_jobs SET status=?,message=?,next_run=0 WHERE id=?")
+                // A new page starts its own failure streak. A long successful
+                // job must not exhaust the retries of its last page.
+                sqlx::query("UPDATE memory_jobs SET status=?,message=?,next_run=0,
+                             attempts=CASE WHEN ? THEN 0 ELSE attempts END WHERE id=?")
                 .bind(status)
                 .bind(message)
+                .bind(more)
                 .bind(&id)
                 .execute(&mut *tx)
                 .await?;
@@ -428,14 +436,17 @@ impl MemoryService {
                 }
             }
         };
-        if matches!(&result, Err(StoreError::Invalid(detail)) if detail == CONTEXT_REJECTED) && batch.page_bytes > 1 {
-            // Persist the smaller envelope before retrying; a restart resumes
-            // the same input position. The rejected request consumed no evidence.
-            sqlx::query("INSERT INTO memory_reflection_pages VALUES(?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET
-                         source_id=excluded.source_id,next_char=excluded.next_char,page_bytes=excluded.page_bytes,capacity_key=excluded.capacity_key")
-                .bind(task_id.to_string()).bind(&batch.evidence[0].id).bind(batch.offset as i64)
-                .bind((batch.page_bytes / 2) as i64).bind(&batch.capacity_key).execute(&self.store.pool).await?;
-            return Ok(true);
+        if let (Err(StoreError::Invalid(detail)), Some(bytes)) = (&result, batch.smaller_page) {
+            if detail == CONTEXT_REJECTED || detail == TIMED_OUT {
+                // Only the width changes. Keep the start of the uncommitted
+                // page even when an earlier piece of this source succeeded.
+                sqlx::query(SAVE_PAGE)
+                    .bind(task_id.to_string()).bind(&batch.evidence[0].id).bind(batch.offset as i64)
+                    .bind(bytes as i64).bind(&batch.capacity_key).execute(&self.store.pool).await?;
+                // A timeout may still be billed. Keep its reservation and the
+                // normal retry delay instead of issuing an immediate request.
+                if detail == CONTEXT_REJECTED { return Ok(true); }
+            }
         }
         self.apply_reflection(task_id, &batch, result?).await?;
         Ok(batch.more)
@@ -451,7 +462,7 @@ impl MemoryService {
             self.models.primary(&app).await.map(|p|p.id).unwrap_or_default()
         } else { profile };
         let limits = self.models.limits_for_profile(&profile, model).await;
-        let key = super::hash(&serde_json::to_string(&(profile,model,limits,settings.reflection_max_tokens))?);
+        let key = super::hash(&serde_json::to_string(&(profile,model,limits,settings.reflection_max_tokens,settings.reflection_timeout_secs))?);
         Ok((limits, key))
     }
 
@@ -465,9 +476,9 @@ impl MemoryService {
         // Excerpt availability is known only after packing the batch.
         let header_bytes = ADMISSION.len() + 1 + PROMPT.len() + OPEN_TOOL.len().max(OPEN_JSON.len()) + workspace.len();
         let configured = app.context.trigger_bytes.map(|b| (b as usize).saturating_sub(header_bytes));
-        let bound = match (configured, learned.as_ref().filter(|r|r.3==capacity_key).map(|r| r.2 as usize)) {
-            (Some(a), Some(b)) => Some(a.min(b)), (a,b) => a.or(b),
-        };
+        let page = app.tuning.reflection_page_kib as usize * 1024;
+        let learned_bytes = learned.as_ref().filter(|r| r.3 == capacity_key).map(|r| r.2 as usize);
+        let bound = [configured, learned_bytes, (page > 0).then_some(page)].into_iter().flatten().min();
         // Goal and existing records are context, not fresh evidence. Omit the
         // goal on a tightly constrained retry; its canonical owner is untouched.
         if bound.is_some_and(|n| goal.text.len() >= n) { goal.text.clear(); }
@@ -478,8 +489,8 @@ impl MemoryService {
             "SELECT MAX(q.reserved_tokens) FROM memory_reflection_requests q JOIN memory_jobs j ON j.id=q.job_id
              WHERE j.task_id=? AND q.input_tokens IS NOT NULL")
             .bind(task_id.to_string()).fetch_one(&self.store.pool).await?;
-        let allowance = bound.map(|b| b.saturating_sub(goal.text.len()))
-            .or_else(|| observed.map(|b| b as usize)).unwrap_or(usize::MAX);
+        let allowance = bound.map(|b| b.saturating_sub(goal.text.len())).unwrap_or(usize::MAX)
+            .min(observed.map_or(usize::MAX, |bytes| bytes as usize));
         let mut evidence: Vec<MemoryEvidence> = Vec::new();
         let mut views = Vec::new();
         let mut through = 0;
@@ -528,6 +539,16 @@ impl MemoryService {
             used = evidence::refine(&evidence, &mut views, &goal.text, allowance.saturating_sub(used), &app.tuning);
         }
         let page_bytes = bound.unwrap_or(used.max(overhead)).max(1);
+        // Shrink what was actually packed, not a potentially much larger
+        // configured ceiling. A lone original must split inside its content,
+        // excluding the JSON envelope. Never split an indivisible character.
+        let payload = match evidence.as_slice() {
+            [one] if one.content.chars().nth(1).is_none() => 0,
+            [one] => used.min(one.content.len()),
+            _ => used,
+        };
+        let smaller_page = (page_bytes > 1 && payload > 0)
+            .then(|| (page_bytes.min(payload) / 2).max(1));
         let project = scope(&workspace);
         let mut records: Vec<MemoryRecord> = sqlx::query_scalar::<_, String>(
             "SELECT body FROM memory_records r WHERE scope IN (?,'global')
@@ -554,7 +575,7 @@ impl MemoryService {
         // Existing decisions compete for the remaining request space. When
         // no provider cap is known, amortize at most the fixed request prefix
         // in comparison material, independent of a corpus item count.
-        let mut remaining = bound.map_or(overhead, |_| allowance.saturating_sub(used));
+        let mut remaining = overhead.min(allowance.saturating_sub(used));
         let mut pointers = std::collections::HashSet::new();
         existing.retain(|record| {
             let pointer_bytes = record.id.len() + record.title.len() + record.scope.len();
@@ -590,7 +611,7 @@ impl MemoryService {
             true
         }).collect();
         Ok(Some(ReflectionBatch {
-            through, offset, next, page_bytes, capacity_key, pointers,
+            through, offset, next, page_bytes, smaller_page, capacity_key, pointers,
             more,
             status: task.status,
             project,
@@ -831,8 +852,7 @@ impl MemoryService {
         }
         match progress {
             EvidenceProgress::Page { source, next, bytes, capacity_key } => {
-                sqlx::query("INSERT INTO memory_reflection_pages VALUES(?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET
-                             source_id=excluded.source_id,next_char=excluded.next_char,page_bytes=excluded.page_bytes,capacity_key=excluded.capacity_key")
+                sqlx::query(SAVE_PAGE)
                     .bind(task.to_string()).bind(source).bind(next as i64).bind(bytes as i64).bind(capacity_key).execute(&mut *tx).await?;
             }
             EvidenceProgress::Through(row) => {
@@ -953,9 +973,11 @@ impl MemoryService {
         };
         let (text, usage) = tokio::time::timeout(Duration::from_secs(settings.reflection_timeout_secs), operation)
             .await
-            .map_err(|_| StoreError::Invalid("reflection timed out".into()))?
+            .map_err(|_| StoreError::Invalid(TIMED_OUT.into()))?
             .map_err(|e| match e {
                 LlmError::ContextLength => StoreError::Invalid(CONTEXT_REJECTED.into()),
+                LlmError::Transient { kind: crate::llm::TransientKind::Timeout, .. } =>
+                    StoreError::Invalid(TIMED_OUT.into()),
                 other => StoreError::Invalid(format!("reflection provider failed: {other}")),
             })?;
         let reported = usage.total();

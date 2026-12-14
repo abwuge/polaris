@@ -156,6 +156,73 @@ async fn reflection_defaults_have_no_fabricated_token_limits_or_character_trunca
     );
 }
 #[tokio::test]
+async fn reflection_shrinks_only_the_uncommitted_tail_and_retries_from_its_original_offset() {
+    #[derive(Default)]
+    struct Pages(Mutex<Vec<(u64, String)>>);
+
+    #[async_trait::async_trait]
+    impl LlmClient for Pages {
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            let data: Value = serde_json::from_str(&request.messages[1].content).unwrap();
+            let mut calls = self.0.lock().unwrap();
+            calls.push((
+                data["first_source_offset_chars"].as_u64().unwrap(),
+                data["evidence"][0]["content"].as_str().unwrap().to_owned(),
+            ));
+            match calls.len() {
+                2 => Err(LlmError::transient(crate::llm::TransientKind::Timeout)),
+                3 => Err(LlmError::ContextLength),
+                _ => Ok(LlmResponse {
+                    text: r#"{"changes":[]}"#.into(),
+                    usage: TokenUsage { input_tokens: 23, ..Default::default() },
+                    tool_calls: vec![],
+                    replay: None,
+                }),
+            }
+        }
+    }
+
+    let (_dir, service, task) = setup().await;
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.tuning.reflection_page_kib = 4;
+    settings.tuning.reflection_retries = 1;
+    service.store.save_app_settings(&settings).await.unwrap();
+    // The tail is much smaller than the configured page. Halving the ceiling
+    // alone would send the same text again after both failures.
+    let original = "观察🧭".repeat(470);
+    service.store.memory_evidence(task, "user_statement", &original).await.unwrap();
+    service.store.memory_enqueue(task).await.unwrap();
+    let pages = Arc::new(Pages::default());
+    let client = || Some((pages.clone() as Arc<dyn LlmClient>, ModelId::from("mock")));
+    for _ in 0..2 {
+        assert!(service.process_next_job(client()).await.unwrap());
+    }
+    let job = service.snapshot(None, None).await.unwrap().jobs.remove(0);
+    assert_eq!(job.status, "pending");
+    assert_eq!(job.attempts, 1);
+    assert!(!service.process_next_job(client()).await.unwrap());
+    sqlx::query("UPDATE memory_jobs SET next_run=unixepoch()-1 WHERE id=?")
+        .bind(job.id).execute(&service.store.pool).await.unwrap();
+    while service.process_next_job(client()).await.unwrap() {
+        assert!(pages.0.lock().unwrap().len() < 20);
+    }
+    let calls = pages.0.lock().unwrap();
+    assert!(calls[0].1.len() <= 4096);
+    assert!(calls[1].0 > 0);
+    for pair in calls[1..4].windows(2) {
+        assert_eq!(pair[0].0, pair[1].0);
+        assert!(pair[0].1.starts_with(&pair[1].1));
+        assert!(pair[0].1.len() > pair[1].1.len());
+    }
+    let mut accepted = calls[0].1.clone();
+    for (offset, part) in &calls[3..] {
+        assert_eq!(*offset, accepted.chars().count() as u64);
+        accepted.push_str(part);
+    }
+    assert_eq!(accepted, original);
+}
+
+#[tokio::test]
 async fn reflection_reuses_static_prefix_without_replaying_processed_evidence() {
     let (workspace, m, task) = setup().await;
     #[derive(Clone, Default)]
