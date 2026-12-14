@@ -129,6 +129,11 @@ for line in sys.stdin:
             assert len(tools) == 1 and tools[0]['inputSchema']['required'] == ['file', 'intent']
             tool = tools[0]['name']
             assert 'role-' + tool in role and '"required":["file","intent"]' in role
+            assert role.count('call_mcp_tool') == 1
+            assert 'ServerName `polaris`' in role and 'read_tool_result' in role
+            assert ("file's own next_offset" in role) == (tool == 'read')
+        elif 'role-' in role:
+            assert 'call_mcp_tool' not in role and 'No tools are assigned.' in role
         conv_dir = profile / 'antigravity-cli/conversations'
         conv_dir.mkdir(parents=True, exist_ok=True)
         (conv_dir / f'{sid}.db').write_text('[]')

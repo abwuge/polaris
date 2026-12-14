@@ -202,7 +202,7 @@ fn quota(reply: &Value) -> Result<Value> {
 
 const ROLE: &str = r#"---
 name: polaris-agent
-description: Complete a delegated Polaris assignment using its scoped tools
+description: Follow the assigned Polaris role and output format
 tools:
   - manage_task
 mainAgent: true
@@ -210,7 +210,7 @@ subagent: false
 model: inherit
 commandExecutionPolicy: off
 ---
-Polaris owns the task workspace, permissions and team. The local directory only contains the agent definition. When the assignment offers tools, use the 'polaris' MCP server for workspace operations, memory, delegation and submissions. Use call_mcp_tool with ServerName 'polaris', the exact ToolName, and an Arguments object. A tool request in text does not run. Only report actions confirmed by tool results.
+Polaris owns permissions and the workspace. The agy directory is private.
 
 "#;
 

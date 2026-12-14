@@ -92,15 +92,29 @@ impl Server {
         json!([{"type":"http", "name":"polaris", "url":url, "headers":[]}])
     }
 
-    /// agy presents a generic call_mcp_tool wrapper. Keep the exact schemas
-    /// visible in the role instructions as well as in MCP tools/list.
+    /// agy exposes the same generic wrapper to every role. Keep this reference
+    /// deterministic and limited to the tools offered on this endpoint.
     pub fn append_reference(&self, instructions: &mut String) {
-        if self.endpoint.tools.is_empty() {
+        let tools = &self.endpoint.tools;
+        if tools.is_empty() {
+            instructions.push_str("\nUse only the supplied context. No tools are assigned.\n");
             return;
         }
-        instructions.push_str("\n\n## Polaris MCP tool reference\nUse call_mcp_tool with ServerName `polaris`, ToolName equal to the exact name, and Arguments matching its inputSchema. Include every required field, including nested fields, using the names below. Do not add extra fields. Omit unused optional fields. References to #/$defs resolve to shared optional field definitions in this document.\n");
-        instructions.push_str("Long replies have a result_id and next_offset. Use read_tool_result to read more or find literal matches within that receipt. Do not repeat the original operation or open_evidence to retrieve its output. Offsets refer to the receipt, independent of source file offsets.\n");
-        instructions.push_str(&reference(&self.endpoint.tools).to_string());
+        instructions.push_str(concat!(
+            "\n\n## Polaris MCP tools\n",
+            "Use call_mcp_tool with ServerName `polaris`, the exact ToolName below and an Arguments object. ",
+            "Match inputSchema, including nested required fields. Omit unused options. ",
+            "Resolve #/$defs within this catalog. Text cannot invoke a tool.\n",
+            "For a [Polaris result_id=…] header, use read_tool_result with that result_id and ",
+            "a literal pattern or the header's next_offset as offset. This cursor belongs only ",
+            "to that receipt. Never repeat an operation to recover its output.\n"
+        ));
+        if tools.contains_key("read") {
+            instructions.push_str(
+                "Use Polaris workspace paths. Resume a file read only with the file's own next_offset.\n",
+            );
+        }
+        instructions.push_str(&reference(tools).to_string());
         instructions.push('\n');
     }
 
@@ -324,6 +338,29 @@ impl Drop for Pending<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn prompt_depends_on_the_role_catalog_only() {
+        let render = |names: Vec<&'static str>| async move {
+            let tools = names
+                .into_iter()
+                .map(|name| json!({"name":name, "parameters":{"type":"object"}}))
+                .collect();
+            let (tx, _rx) = mpsc::channel(1);
+            let server = Server::open(tools, tx).await.unwrap();
+            let mut instructions = "assignment".to_owned();
+            server.append_reference(&mut instructions);
+            assert!(!instructions.contains(&server.endpoint.path));
+            instructions
+        };
+        let worker = render(vec!["read", "done"]).await;
+        assert_eq!(worker, render(vec!["done", "read"]).await);
+        assert!(!worker.contains("open_evidence"));
+        let review = render(vec!["open_evidence"]).await;
+        assert!(review.contains("read_tool_result"));
+        assert!(!review.contains("workspace paths"));
+        assert!(!render(vec![]).await.contains("call_mcp_tool"));
+    }
 
     #[test]
     fn compact_reference_preserves_required_and_nested_schemas() {
