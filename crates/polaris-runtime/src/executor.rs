@@ -288,6 +288,7 @@ pub struct Executor {
     evidence: acquisition_support::ObservedSources,
     file_observations: Arc<FileVersions>,
     pending_files: Vec<FileObservation>,
+    pending_checks: Option<String>,
     /// Token usage accumulated since `take_usage` was last called.
     pending_usage: TokenUsage,
     context: polaris_core::ContextSettings,
@@ -439,6 +440,7 @@ impl Executor {
             evidence: Default::default(),
             file_observations: Arc::default(),
             pending_files: Vec::new(),
+            pending_checks: None,
             visual_tool: None,
             model_inventory: None,
             last_write: None,
@@ -505,6 +507,12 @@ impl Executor {
         self
     }
 
+    /// Original check streams change only when a check is recorded or
+    /// invalidated. Keep them staged until the control transaction commits.
+    pub(crate) fn stage_checks(&mut self, checks: &[crate::CheckResult]) {
+        self.pending_checks = Some(serde_json::to_string(checks).expect("serializable check receipts"));
+    }
+
     pub(crate) async fn checkpoint(
         &mut self, control: Option<&impl Serialize>, activity: Option<crate::chat::ExecutionMessage>,
     ) -> crate::store::Result<()> {
@@ -519,12 +527,14 @@ impl Executor {
             Some((seq, body))
         };
         let appended = batch.is_some();
-        if let Err(error) = store.commit_execution(*task, *agent, &self.state, control, batch, activity).await {
+        let projection = control.map(|body| (body, self.pending_checks.as_deref()));
+        if let Err(error) = store.commit_execution(*task, *agent, &self.state, projection, batch, activity).await {
             self.state.batches -= usize::from(appended);
             return Err(error);
         }
         self.persisted_history = self.history.len();
         self.pending_files.clear();
+        if control.is_some() { self.pending_checks = None; }
         Ok(())
     }
 
@@ -2806,15 +2816,29 @@ mod tests {
         }, None).await.unwrap();
         let message = store.role_draft(task, role, vec![], ChatKind::Tool, "receipt".into(), None).await;
         ex.set_latest_activity_id(message.id);
+        let stdout = "exact original body\n".repeat(16_384);
+        ex.stage_checks(&[crate::CheckResult {
+            command: "check".into(), review_intent: None, exit_code: 0, stdout: stdout.clone(),
+            stderr: String::new(), truncated: false,
+        }]);
         let activity = || Some(crate::chat::ExecutionMessage { message: message.clone(), acquisition: None });
         sqlx::query("CREATE TRIGGER fail_chat BEFORE INSERT ON chat_messages BEGIN SELECT RAISE(ABORT, 'failed chat'); END")
             .execute(&store.pool).await.unwrap();
         assert!(ex.checkpoint(Some(&"after"), activity()).await.is_err());
         assert_eq!(store.context_state::<String>(task, role, "execution").await.unwrap().unwrap(), "before");
+        assert!(!store.has_context_state(task, role, crate::store::CHECK_STREAM).await.unwrap());
         assert!(store.context_batches::<ExecutorBatch>(task, role, "executor").await.unwrap().is_empty());
         sqlx::query("DROP TRIGGER fail_chat").execute(&store.pool).await.unwrap();
         ex.checkpoint(Some(&"after"), activity()).await.unwrap();
-        ex.checkpoint(Some(&"after"), None).await.unwrap();
+        let saved = store.context_state::<Vec<crate::CheckResult>>(task, role, crate::store::CHECK_STREAM)
+            .await.unwrap().unwrap();
+        assert_eq!(saved[0].stdout, stdout);
+        // Even a no-op UPSERT would hit this trigger. A small control change
+        // must not resend unchanged command bodies to SQLite.
+        sqlx::query("CREATE TRIGGER repeated_receipt BEFORE INSERT ON context_state
+            WHEN NEW.stream='acceptance-checks' BEGIN SELECT RAISE(ABORT, 'duplicate receipt'); END")
+            .execute(&store.pool).await.unwrap();
+        ex.checkpoint(Some(&"next action"), None).await.unwrap();
         let mut resumed = make();
         assert!(resumed.restore_context().await.unwrap());
         assert_eq!(resumed.state.batches, 1);

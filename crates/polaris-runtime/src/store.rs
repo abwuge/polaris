@@ -145,6 +145,8 @@ pub struct Store {
     memory_work: Arc<Notify>,
 }
 
+pub(crate) const CHECK_STREAM: &str = "acceptance-checks";
+
 const UPSERT_CONTEXT: &str =
     "INSERT INTO context_state(task_id,agent_id,stream,body) VALUES(?,?,?,?)
      ON CONFLICT(task_id,agent_id,stream) DO UPDATE SET body=excluded.body WHERE context_state.body<>excluded.body";
@@ -1180,14 +1182,19 @@ impl Store {
     /// Commit the executor projection and control state atomically. A result
     /// must never clear the in-flight action marker without its observation.
     pub(crate) async fn commit_execution(
-        &self, task: TaskId, agent: AgentId, executor: &impl serde::Serialize, control: Option<&impl serde::Serialize>,
+        &self, task: TaskId, agent: AgentId, executor: &impl serde::Serialize,
+        control: Option<(&impl serde::Serialize, Option<&str>)>,
         batch: Option<(usize, String)>, activity: Option<crate::chat::ExecutionMessage>,
     ) -> Result<()> {
         let executor = serde_json::to_string(executor)?;
-        let control = control.map(serde_json::to_string).transpose()?;
+        let checks = control.and_then(|(_, checks)| checks);
+        let control = control.map(|(body, _)| serde_json::to_string(body)).transpose()?;
         let (owner, role) = (task.to_string(), agent.to_string());
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        for (stream, body) in std::iter::once(("executor", executor)).chain(control.map(|c| ("execution", c))) {
+        for (stream, body) in std::iter::once(("executor", executor.as_str()))
+            .chain(control.as_deref().map(|c| ("execution", c)))
+            .chain(checks.map(|c| (CHECK_STREAM, c)))
+        {
             sqlx::query(UPSERT_CONTEXT).bind(&owner).bind(&role).bind(stream).bind(body)
                 .execute(&mut *tx).await?;
         }

@@ -114,6 +114,8 @@ struct ReviewProgress {
     proposal: Option<(String, u64)>,
     #[serde(default)]
     published_reply: Option<PublishedReply>,
+    // Stored atomically in CHECK_STREAM, never reconstructed from the chat log.
+    #[serde(skip)]
     acceptance_checks: Vec<crate::verification::CheckResult>,
     receipt_revision: Option<(Option<[u8; 32]>, u64)>,
     unresolved_revision: Option<Vec<(String, i64)>>,
@@ -173,18 +175,21 @@ impl ReviewProgress {
         }).to_string())
     }
 
-    fn retain_current_checks(&mut self, fingerprint: Option<[u8;32]>, user_seq: u64) {
-        if !self.acceptance_checks.is_empty() && self.receipt_revision != Some((fingerprint, user_seq)) {
+    fn retain_current_checks(&mut self, executor: &mut Executor, fingerprint: Option<[u8;32]>, user_seq: u64) {
+        if self.receipt_revision.is_some_and(|revision| revision != (fingerprint, user_seq)) {
             self.acceptance_checks.clear();
+            self.receipt_revision = None;
             self.outcome = None;
+            executor.stage_checks(&[]);
         }
     }
 
-    fn record_check(&mut self, result: crate::verification::CheckResult, fingerprint: Option<[u8;32]>, user_seq: u64) {
-        self.retain_current_checks(fingerprint, user_seq);
+    fn record_check(&mut self, executor: &mut Executor, result: crate::CheckResult, fingerprint: Option<[u8;32]>, user_seq: u64) {
+        self.retain_current_checks(executor, fingerprint, user_seq);
         self.acceptance_checks.retain(|check| check.command != result.command);
         self.acceptance_checks.push(result);
         self.receipt_revision = Some((fingerprint, user_seq));
+        executor.stage_checks(&self.acceptance_checks);
     }
 
 }
@@ -365,6 +370,7 @@ impl RunContext {
             self.task, node.id, "execution").await?;
         let artifact_staging = self.runner.store.artifact_staging(self.task, self.round.id);
         let interrupted = stored_control.as_ref().and_then(ExecutionControl::interrupted_effects);
+        let had_checks = stored_control.as_ref().is_some_and(|control| control.review.receipt_revision.is_some());
         let same_assignment = stored_control.as_ref().is_some_and(|control|
             control.round == self.round.id && (is_root || control.assignment == node.instruction));
         let mut control = if same_assignment {
@@ -451,6 +457,21 @@ impl RunContext {
                 limits.max_total_mib,
                 preview_note
             ));
+        }
+        if had_checks {
+            if same_assignment && interrupted.is_none() {
+                control.review.acceptance_checks = self.runner.store
+                    .context_state(self.task, node.id, crate::store::CHECK_STREAM).await?.unwrap_or_default();
+                if control.review.acceptance_checks.is_empty() {
+                    // No saved command is authority to rerun it. Require fresh
+                    // review of the missing receipt before accepting the work.
+                    control.review.receipt_revision = None;
+                    control.review.outcome = None;
+                    control.review.operations.require("check receipt unavailable on recovery");
+                }
+            } else {
+                executor.stage_checks(&[]);
+            }
         }
         if let Some(interrupted) = interrupted {
             let children = self.runner.store.agents(self.task).await?.into_iter()
@@ -701,7 +722,7 @@ impl RunContext {
                         }
                         fingerprint = delivery_fingerprint(fingerprint, &artifacts);
                         let workspace_fingerprint = evidence.as_ref().map(|e| e.fingerprint);
-                        control.review.retain_current_checks(workspace_fingerprint, user_seq);
+                        control.review.retain_current_checks(&mut executor, workspace_fingerprint, user_seq);
                         let signature = ReviewProgress::review_signature(fingerprint, user_seq, &review_verification, &summary);
                         // Recovery can add an obligation even if the file bytes
                         // and proposal still match a local read-back verdict.
@@ -932,7 +953,7 @@ impl RunContext {
                                     self.runner.store.memory_evidence_bounded(self.task, "acceptance_result",
                                         &text, observed.result.truncated).await?;
                                 }
-                                control.review.record_check(observed.result, revision, user_seq);
+                                control.review.record_check(&mut executor, observed.result, revision, user_seq);
                                 control.review.operations.require("independent workspace check");
                                 control.pending_effects.pop();
                                 executor.checkpoint(Some(&control), Some(crate::chat::ExecutionMessage {
@@ -1411,7 +1432,7 @@ impl RunContext {
                 || control.review.requested.checks.contains(&result.command))
         {
             let evidence = executor.workspace_evidence().await?;
-            control.review.record_check(result, evidence.as_ref().map(|e| e.fingerprint), user_seq);
+            control.review.record_check(executor, result, evidence.as_ref().map(|e| e.fingerprint), user_seq);
         }
         Ok(())
     }
@@ -1604,7 +1625,13 @@ impl RunContext {
             )).await?;
             if !integration_checks.is_empty() {
                 // A pre-merge result cannot attest to this integration.
-                control.review.acceptance_checks.retain(|r| !integration_checks.contains(&r.command));
+                let checks = &mut control.review.acceptance_checks;
+                let before = checks.len();
+                checks.retain(|r| !integration_checks.contains(&r.command));
+                if checks.len() != before {
+                    if checks.is_empty() { control.review.receipt_revision = None; }
+                    executor.stage_checks(checks);
+                }
             }
             executor.finish_delegation(step, result);
             control.pending_effects.truncate(depth);

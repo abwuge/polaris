@@ -27,18 +27,26 @@ GROUP BY task_id
 ORDER BY previous_bytes DESC;
 
 -- Count byte-identical copies of current check bodies in the two decision
--- caches. The original executor receipt must remain available for recovery.
+-- caches. Also distinguish original command output embedded in the frequently
+-- changing execution state from the separate, transactionally committed set.
+-- The snapshot measures stored JSON, not cumulative disk write traffic.
 WITH controls AS (
-    SELECT task_id, agent_id,
-           json_extract(body, '$.review.acceptance_checks') AS receipts,
-           json_extract(body, '$.review.outcome.check_results') AS decision_copy
-    FROM context_state WHERE stream = 'execution'
+    SELECT c.task_id, c.agent_id, r.body IS NOT NULL AS separate,
+           coalesce(r.body, json_extract(c.body, '$.review.acceptance_checks')) AS receipts,
+           json_extract(c.body, '$.review.outcome.check_results') AS decision_copy
+    FROM context_state c LEFT JOIN context_state r
+        ON r.task_id = c.task_id AND r.agent_id = c.agent_id AND r.stream = 'acceptance-checks'
+    WHERE c.stream = 'execution'
 ), reviews AS (
     SELECT task_id, substr(stream, 8) AS agent_id,
            json_extract(body, '$.last_verdict[1].check_results') AS cached_copy
     FROM context_state WHERE stream LIKE 'review:%'
 )
 SELECT count(*) AS roles_with_receipts,
+       sum(CASE WHEN NOT separate THEN length(CAST(receipts AS BLOB)) ELSE 0 END)
+           AS inline_receipt_bytes,
+       sum(CASE WHEN separate THEN length(CAST(receipts AS BLOB)) ELSE 0 END)
+           AS separate_receipt_bytes,
        count(*) FILTER (WHERE receipts = decision_copy) AS control_copies,
        count(*) FILTER (WHERE receipts = cached_copy) AS reviewer_copies,
        sum(CASE WHEN receipts = decision_copy THEN length(CAST(receipts AS BLOB)) ELSE 0 END)
