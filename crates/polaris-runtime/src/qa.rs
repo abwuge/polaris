@@ -2,7 +2,11 @@
 
 mod agent;
 
-const PROMPT: &str = include_str!("../../../prompts/qa.md");
+const PROMPT: &str = concat!(
+    include_str!("../../../prompts/qa.md"),
+    r#"
+To request missing originals, return {"open_evidence":["evidence_id"]} with only new IDs from this review. Wait for the receipts before deciding."#
+);
 
 use crate::verification::{CheckResult, FailedCheck, VerificationOutcome};
 use crate::llm::{LlmClient, LlmError, Message, ModelId, Role, TokenUsage};

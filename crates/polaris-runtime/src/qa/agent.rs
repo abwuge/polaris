@@ -64,7 +64,11 @@ pub(super) async fn review(
     let workspace = frame.is_some();
     let assignment = AgentAssignment {
         model: model.clone(),
-        instructions: super::PROMPT.into(),
+        instructions: concat!(
+            include_str!("../../../../prompts/qa.md"),
+            "\nWhen available, call the open_evidence tool for missing originals. Each ID opens once. ",
+            "Only a verdict or run_check may be returned as text."
+        ).into(),
         goal: submission.content,
         images: submission.images,
         tools: vec![],

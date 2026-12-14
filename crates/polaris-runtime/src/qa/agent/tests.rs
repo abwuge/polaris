@@ -100,6 +100,10 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
     for assignment in &*assignments {
         assert_eq!(assignment.tools.len(), 1);
         assert_eq!(assignment.tools[0]["name"], "open_evidence");
+        assert!(assignment.instructions.contains("call the open_evidence tool"));
+        let request = r#"{"open_evidence":["evidence_id"]}"#;
+        assert!(!assignment.instructions.contains(request));
+        assert!(crate::qa::PROMPT.contains(request));
         let payload: Value = serde_json::from_str(&assignment.goal).unwrap();
         assert_eq!(payload["new_review_subject"], true);
         if payload["executor_summary"] != "third" {
