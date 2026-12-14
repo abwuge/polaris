@@ -9,12 +9,11 @@
     Timer,
     Plus,
   } from "@lucide/svelte";
-  import type { TaskRow } from "../lib/protocol/generated";
+  import { DEFAULT_SETTINGS, type TaskRow } from "../lib/protocol/generated";
   import { t, taskStatusLabel } from "../lib/i18n";
   import {
     buildSidebarTaskSections,
     formatRelativeTime,
-    GROUP_DEFAULT_ROWS,
     taskDisplayTitle,
     workspaceShortName,
     type SidebarTaskEntry,
@@ -24,6 +23,8 @@
   let {
     tasks,
     archived = false,
+    recentRows,
+    groupRows = DEFAULT_SETTINGS.tuning.task_group_rows,
     query = "",
     selectedTaskId = null,
     selectedRootId = null,
@@ -35,6 +36,8 @@
   }: {
     tasks: TaskRow[];
     archived?: boolean;
+    recentRows?: number;
+    groupRows?: number;
     query?: string;
     selectedTaskId?: string | null;
     selectedRootId?: string | null;
@@ -45,6 +48,7 @@
     onNewTaskInWorkspace: (workspace: string) => void;
   } = $props();
 
+  const unreadLabel = $props.id();
   let collapsedSections = $state<Record<string, boolean>>({});
   let expandedGroups = $state<Record<string, boolean>>({});
   let expandedSubtasks = $state<Record<string, boolean>>({});
@@ -58,7 +62,7 @@
   });
 
   const isSearching = $derived(query.trim().length > 0);
-  const sections = $derived(buildSidebarTaskSections(tasks, query, archived));
+  const sections = $derived(buildSidebarTaskSections(tasks, query, archived, recentRows));
 
   function toggleSection(key: string): void {
     collapsedSections = { ...collapsedSections, [key]: !collapsedSections[key] };
@@ -110,6 +114,8 @@
         type="button"
         class="task-item"
         class:selected={isExactSelected}
+        class:unread={entry.unread}
+        aria-describedby={entry.unread ? unreadLabel : undefined}
         class:child-selected={isChildSelected}
         title={tooltip}
         onclick={() => onSelectTask(task.id)}
@@ -167,6 +173,8 @@
               type="button"
               class="subtask-item"
               class:selected={childSelected}
+              class:unread={!!child.unread}
+              aria-describedby={child.unread ? unreadLabel : undefined}
               title={`${childTitle}\n${taskStatusLabel(child.status)}`}
               onclick={() => onSelectTask(child.id)}
               oncontextmenu={(event) => onOpenTaskMenu(child, event)}
@@ -209,7 +217,7 @@
   {@const key = `ws:${group.workspace}`}
   {@const collapsed = !isSearching && Boolean(collapsedSections[key])}
   {@const expanded = isSearching || Boolean(expandedGroups[key])}
-  {@const visible = expanded ? group.items : group.items.slice(0, GROUP_DEFAULT_ROWS)}
+  {@const visible = expanded ? group.items : group.items.slice(0, groupRows)}
   {@const hiddenCount = group.items.length - visible.length}
 
   <div class="project-group" data-workspace={group.workspace}>
@@ -252,7 +260,7 @@
         {#each visible as entry (entry.task.id)}
           {@render taskRow(entry, key)}
         {/each}
-        {#if !isSearching && group.items.length > GROUP_DEFAULT_ROWS}
+        {#if !isSearching && group.items.length > groupRows}
           {@render moreButton(key, expanded, hiddenCount)}
         {/if}
       </div>
@@ -260,6 +268,7 @@
   </div>
 {/snippet}
 
+<span hidden id={unreadLabel}>{t("sidebar.unread")}</span>
 <div class="sidebar-tasks" aria-label={t("sidebar.tasksLabel")}>
   {#if sections.matchedRootCount === 0}
     {#if isSearching || archived}
@@ -272,7 +281,6 @@
       {/each}
     </div>
   {:else}
-    <!-- 1. Recent (focus pinned + recent, fixed max(running, 8) rows) -->
     {@const recentCollapsed = !isSearching && Boolean(collapsedSections["sec:recent"])}
     <section class="major-section" data-section="recent" aria-label={t("sidebar.recentLabel")}>
       <button
@@ -304,7 +312,6 @@
       {/if}
     </section>
 
-    <!-- 2. Projects (grouped by workspace, default 5 rows expandable) -->
     {@const projectsCollapsed = !isSearching && Boolean(collapsedSections["sec:projects"])}
     <section class="major-section" data-section="projects" aria-label={t("sidebar.projectsLabel")}>
       <button
@@ -334,12 +341,11 @@
       {/if}
     </section>
 
-    <!-- 3. All (flat reverse chronological order, default 5 rows expandable) -->
     {@const allCollapsed = !isSearching && Boolean(collapsedSections["sec:all"])}
     {@const allExpanded = isSearching || Boolean(expandedGroups["sec:all"])}
     {@const allVisible = allExpanded
       ? sections.all
-      : sections.all.slice(0, GROUP_DEFAULT_ROWS)}
+      : sections.all.slice(0, groupRows)}
     {@const allHidden = sections.all.length - allVisible.length}
     <section class="major-section" data-section="all" aria-label={t("sidebar.allLabel")}>
       <button
@@ -365,7 +371,7 @@
           {#each allVisible as entry (entry.task.id)}
             {@render taskRow(entry, "all")}
           {/each}
-          {#if !isSearching && sections.all.length > GROUP_DEFAULT_ROWS}
+          {#if !isSearching && sections.all.length > groupRows}
             {@render moreButton("sec:all", allExpanded, allHidden)}
           {/if}
         </div>
@@ -711,7 +717,13 @@
     white-space: nowrap;
   }
 
-  /* Inline expand/collapse button for 5-row capped groups */
+  .unread .task-item-title,
+  .unread .subtask-title {
+    color: var(--link-color);
+    font-weight: 650;
+  }
+
+  /* Inline expand/collapse button for capped groups */
   .group-more-btn {
     width: 100%;
     justify-content: center;

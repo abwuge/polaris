@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { fixtureSettings, openFixtureApp, respond } from './app-fixture';
 import { expectNoHorizontalOverflow, expectUnobstructed } from './layout';
-import type { Command, TaskRow } from '../src/lib/protocol/generated';
+import type { ChatMessage, Command, ServerEvent, TaskRow } from '../src/lib/protocol/generated';
 
 test('temporary lifetime is independent of memory and resets after a successful submission', async ({ page }) => {
   const starts: Extract<Command, { type: 'start_task' }>[] = [];
@@ -20,7 +20,7 @@ test('temporary lifetime is independent of memory and resets after a successful 
   const goal = page.getByRole('textbox', { name: 'Task goal' });
   await expect(toggle).toHaveAttribute('aria-pressed', 'false');
   await expect(toggle).toHaveAttribute('title', /73s/);
-  await expect(toggle).toHaveAccessibleDescription(/73s/);
+  await expect(toggle).toHaveAccessibleDescription(/73s after you read the latest result/);
   await toggle.click();
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
   for (const text of ['one temporary check', 'ordinary follow-up project']) {
@@ -152,4 +152,149 @@ test('a direct link to an archived conversation survives a delayed first list', 
   await expect(page.getByRole('button', { name: 'Archive', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('[data-section="archive"] .task-item.selected')).toHaveText(root.title!);
   expect(reads).toBe(1);
+});
+
+function delivery(seq: number): ChatMessage {
+  return {
+    id: 'result-' + seq, seq, task_id: id, timestamp: '2026-12-12T12:00:00Z',
+    sender: { type: 'role', role: 'assistant' }, recipients: [], kind: 'delivery',
+    content: 'Reviewed result ' + seq, reply_to: null, private: false, quote: null, deliveries: [],
+  };
+}
+
+test('a read receipt needs the exact delivery in the foreground and a late acknowledgement cannot clear a newer result', async ({ page }) => {
+  const task = conversation();
+  task.unread = { revision: 'first', message_id: delivery(1).id };
+  const receipts: string[] = [];
+  let push: (payload: ServerEvent) => void;
+  let acknowledgeFirst: () => void;
+  await openFixtureApp(page, { command(command, _, socket, seq) {
+    if (command.type === 'list_tasks') {
+      push = (payload) => socket.send(JSON.stringify({ seq: 900, correlation: null, payload }));
+      return { type: 'task_list', tasks: [task] };
+    }
+    if (command.type === 'subscribe_task') {
+      const snapshot = respond(command, seq);
+      if (snapshot.type === 'task_snapshot') return { ...snapshot, title: task.title, status: task.status };
+    }
+    if (command.type === 'mark_task_read') {
+      expect(command.task_id).toBe(id);
+      receipts.push(command.revision);
+      if (command.revision === 'first') {
+        acknowledgeFirst = () => socket.send(JSON.stringify({ seq, correlation: seq, payload: { type: 'ok', correlation: seq } }));
+        return false;
+      }
+      task.unread = null;
+      return { type: 'ok', correlation: seq };
+    }
+  }});
+  const recent = page.locator('[data-section="recent"] .task-item');
+  await expect(recent).toHaveAccessibleDescription('Unread result');
+  await recent.click();
+  await expect(page.getByRole('heading', { name: task.title! })).toBeVisible();
+  const paint = () => page.evaluate(() => new Promise<void>((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await paint();
+  expect(receipts).toEqual([]);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => false });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+  });
+  push!({ type: 'task_chat', task_id: id, messages: [delivery(1)] });
+  await expect(page.getByText('Reviewed result 1')).toBeVisible();
+  await paint();
+  expect(receipts).toEqual([]);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await paint();
+  expect(receipts).toEqual([]);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => true });
+    window.dispatchEvent(new Event('focus'));
+  });
+  await expect.poll(() => receipts).toEqual(['first']);
+  task.title = 'A second round';
+  task.unread = { revision: 'second', message_id: delivery(2).id };
+  push!({ type: 'tasks_changed' });
+  await expect(recent).toHaveText(task.title);
+  acknowledgeFirst!();
+  await paint();
+  await expect(recent).toHaveAccessibleDescription('Unread result');
+  expect(receipts).toEqual(['first']);
+  push!({ type: 'task_chat', task_id: id, messages: [delivery(2)] });
+  await expect.poll(() => receipts).toEqual(['first', 'second']);
+  await expect(recent).toHaveAccessibleDescription(/Completed/);
+});
+
+test('reading earlier messages keeps the offscreen final result unread', async ({ page }) => {
+  const task = conversation();
+  task.unread = { revision: 'latest', message_id: delivery(31).id };
+  const receipts: string[] = [];
+  let push: () => void;
+  await openFixtureApp(page, { command(command, _, socket, seq) {
+    if (command.type === 'list_tasks') return { type: 'task_list', tasks: [task] };
+    if (command.type === 'subscribe_task') {
+      const snapshot = respond(command, seq);
+      const payload = { type: 'task_chat', task_id: id, messages: [delivery(31)] };
+      push = () => socket.send(JSON.stringify({ seq: 901, correlation: null, payload }));
+      if (snapshot.type === 'task_snapshot') return {
+        ...snapshot, status: task.status, messages: Array.from({ length: 30 }, (_, i) => delivery(i + 1)),
+      };
+    }
+    if (command.type === 'mark_task_read') {
+      receipts.push(command.revision);
+      return { type: 'ok', correlation: seq };
+    }
+  }});
+  await page.locator('[data-section="recent"] .task-item').click();
+  const stream = page.locator('.chat-stream');
+  await expect(page.locator('#chat-message-result-30')).toBeInViewport();
+  await stream.evaluate((el) => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); });
+  await expect(page.locator('#chat-message-result-1')).toBeInViewport();
+  push!();
+  const result = page.locator('#chat-message-result-31');
+  await expect(result).toBeAttached();
+  await expect(result).not.toBeInViewport();
+  expect(receipts).toEqual([]);
+  await result.scrollIntoViewIfNeeded();
+  await expect.poll(() => receipts).toEqual(['latest']);
+});
+
+test('an open mobile drawer prevents reading a failure hidden behind it', async ({ browser }) => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 740 }, hasTouch: true, reducedMotion: 'reduce' });
+  const task = conversation();
+  task.status = 'failed';
+  const receipts: string[] = [];
+  let publish: () => void;
+  await openFixtureApp(page, { command(command, _, socket, seq) {
+    if (command.type === 'list_tasks') {
+      publish = () => socket.send(JSON.stringify({ seq: 999, correlation: null, payload: { type: 'tasks_changed' } }));
+      return { type: 'task_list', tasks: [task] };
+    }
+    if (command.type === 'subscribe_task') {
+      const snapshot = respond(command, seq);
+      if (snapshot.type === 'task_snapshot') return { ...snapshot, title: task.title, status: task.status };
+    }
+    if (command.type === 'mark_task_read') {
+      receipts.push(command.revision);
+      return { type: 'ok', correlation: seq };
+    }
+  }});
+  const open = page.getByRole('button', { name: 'Open sidebar' });
+  await open.tap();
+  const recent = page.locator('[data-section="recent"] .task-item');
+  await recent.tap();
+  await expect(page.locator('.task-failure')).toBeVisible();
+  await open.tap();
+  task.unread = { revision: 'failure', message_id: null };
+  publish!();
+  await expect(recent).toHaveAccessibleDescription('Unread result');
+  await page.evaluate(() => new Promise<void>((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  expect(receipts).toEqual([]);
+  await page.locator('.sidebar-backdrop').tap({ position: { x: 380, y: 400 } });
+  await expect.poll(() => receipts).toEqual(['failure']);
+  await page.close();
 });

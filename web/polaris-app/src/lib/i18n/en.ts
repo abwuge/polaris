@@ -110,7 +110,7 @@ export const enMessages = {
   "app.restoreConversation": "Restore Conversation",
   "app.keepConversation": "Keep Conversation",
   "app.temporaryTask": "Temporary task",
-  "app.temporaryHint": "Automatically archive {delay} after the task ends. History is retained.",
+  "app.temporaryHint": "Automatically archive {delay} after you read the latest result. All history is retained.",
   "app.archivedHint": "Archived. A new message returns the conversation to Tasks.",
   "app.keepHint": "Keep this conversation in Tasks without automatic archiving.",
   "app.nav.todos": "Todos",
@@ -151,6 +151,7 @@ export const enMessages = {
   "sidebar.projectsLabel": "Grouped by project",
   "sidebar.all": "All",
   "sidebar.allLabel": "All tasks",
+  "sidebar.unread": "Unread result",
   "sidebar.defaultDir": "Default directory",
   "sidebar.toggleSubtasksExpand": "Expand {count} subtasks",
   "sidebar.toggleSubtasksCollapse": "Collapse {count} subtasks",
@@ -993,7 +994,7 @@ export const enMessages = {
   "tuning.hint.external_catalog_timeout_secs": "Limits one request to a configured custom catalog URL.",
 
   "tuning.field.temporary_archive_secs": "Temporary chat archive delay",
-  "tuning.hint.temporary_archive_secs": "After a temporary task ends, wait this long before archiving its conversation. The conversation remains available in the archive.",
+  "tuning.hint.temporary_archive_secs": "The countdown starts when you read the latest result of a finished temporary task. A follow-up resets it. All history is retained.",
 
   "tuning.field.client_hello_secs": "Client handshake timeout",
   "tuning.hint.client_hello_secs": "Time allowed for a new connection to send its first Hello frame.",

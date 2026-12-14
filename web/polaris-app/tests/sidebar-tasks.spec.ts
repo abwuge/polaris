@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import type { TaskRow, TaskStatus } from '../src/lib/protocol/generated';
-import { openFixtureApp } from './app-fixture';
+import { fixtureSettings, openFixtureApp } from './app-fixture';
 
 function makeTask(
   id: string,
@@ -133,4 +133,42 @@ test('recent section expands beyond 8 when more than 8 tasks are running', async
   const recent = page.locator('[data-section="recent"]');
   await expect(recent.locator('.task-item')).toHaveCount(10);
   await expect(recent.locator('.group-more-btn')).toHaveCount(0);
+});
+
+test('unread results outrank newer running work and both survive a small recent limit', async ({ page }) => {
+  const task = (name: string, status: TaskStatus, age: number) =>
+    makeTask(name, name, status, '/workspace/alpha', age);
+  const root = task('Older completed', 'succeeded', 60);
+  const child = { ...task('Child reply', 'succeeded', 30), owner: { task_id: 'Parent', agent_id: 'assistant' } };
+  root.unread = { revision: 'v1', message_id: 'one' };
+  child.unread = { revision: 'v2', message_id: 'two' };
+  const tasks = [
+    task('Busy', 'running', 0), task('Pending', 'pending', 2), task('Already read', 'succeeded', 1),
+    task('Parent', 'succeeded', 31), root, child,
+  ];
+  let refresh: () => void;
+  await openFixtureApp(page, { command(command, _, socket) {
+    if (command.type === 'get_settings') {
+      const settings = fixtureSettings();
+      settings.tuning.recent_tasks_limit = 1;
+      settings.tuning.task_group_rows = 2;
+      return { type: 'settings', settings };
+    }
+    if (command.type === 'list_tasks') {
+      refresh = () => socket.send(JSON.stringify({ seq: 900, correlation: null, payload: { type: 'tasks_changed' } }));
+      return { type: 'task_list', tasks };
+    }
+  }});
+  const recent = page.locator('[data-section="recent"]');
+  const rows = recent.locator('.task-item');
+  await expect(rows).toHaveText(['Parent', 'Older completed', 'Busy', 'Pending']);
+  await expect(rows.first()).toHaveAccessibleDescription('Unread result');
+  await recent.getByRole('button', { name: 'Expand 1 subtasks' }).click();
+  await expect(recent.locator('.subtask-item')).toHaveAccessibleDescription('Unread result');
+  await expect(page.locator('[data-section="projects"] .task-item')).toHaveCount(2);
+  await expect(page.locator('[data-section="all"] .task-item')).toHaveText(['Busy', 'Already read']);
+  child.unread = null;
+  root.unread = null;
+  refresh!();
+  await expect(rows).toHaveText(['Busy', 'Pending']);
 });

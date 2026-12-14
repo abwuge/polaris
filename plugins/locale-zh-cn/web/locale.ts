@@ -110,7 +110,7 @@ const messages: Record<string, string> = {
   "app.restoreConversation": "恢复对话",
   "app.keepConversation": "保留为普通对话",
   "app.temporaryTask": "临时任务",
-  "app.temporaryHint": "任务结束 {delay} 后自动归档，保留全部记录。",
+  "app.temporaryHint": "读过最新结果 {delay} 后自动归档，保留全部记录。",
   "app.archivedHint": "已归档。发送新消息后，对话将回到任务列表。",
   "app.keepHint": "转为普通对话，保留在任务列表中，不再自动归档。",
   "app.nav.todos": "待办",
@@ -151,6 +151,7 @@ const messages: Record<string, string> = {
   "sidebar.projectsLabel": "按项目分组",
   "sidebar.all": "全部",
   "sidebar.allLabel": "全部任务",
+  "sidebar.unread": "有未读结果",
   "sidebar.defaultDir": "默认目录",
   "sidebar.toggleSubtasksExpand": "展开 {count} 个子任务",
   "sidebar.toggleSubtasksCollapse": "收起 {count} 个子任务",
@@ -993,7 +994,7 @@ const messages: Record<string, string> = {
   "tuning.hint.external_catalog_timeout_secs": "限制单次自定义目录请求的时间。",
 
   "tuning.field.temporary_archive_secs": "临时对话归档等待时间",
-  "tuning.hint.temporary_archive_secs": "临时任务结束后，等待这段时间再自动归档会话。归档后仍可查看。",
+  "tuning.hint.temporary_archive_secs": "临时任务结束并读过最新结果后开始计时。追问会重置计时，归档后仍可查看全部记录。",
 
   "tuning.field.client_hello_secs": "客户端握手超时",
   "tuning.hint.client_hello_secs": "新连接建立后，等待客户端发出首个 Hello 帧的时间。",

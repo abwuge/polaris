@@ -137,7 +137,10 @@ export class Session {
 
   #updateRow(id: string, status: TaskRow["status"]): void {
     const row = this.#rows.find((item) => item.id === id);
-    if (row) row.status = status;
+    if (row) {
+      row.status = status;
+      if (status === "running" || status === "pending") row.unread = null;
+    }
     if (this.#ignored.get(id) !== status && this.#ignored.delete(id)) {
       try { localStorage.removeItem(this.#ignoreKey(id)); } catch { /* Session only. */ }
     }
@@ -537,6 +540,18 @@ export class Session {
       .catch((error) => {
         if (this.selected === id) this.fail(error);
       });
+  }
+  markTaskRead(taskId: string, revision: string): void {
+    const key = `read:${revision}`;
+    if (this.#inflight.has(key) || !this.connected || this.selected !== taskId) return;
+    void this.#coalesce(key, async () => {
+      const result = await this.request({ type: "mark_task_read", task_id: taskId, revision });
+      const row = this.#rows.find((item) => item.id === taskId);
+      // An old acknowledgement may arrive after a new turn has finished.
+      if (result.type === "ok" && row?.unread?.revision === revision) row.unread = null;
+    }).catch((error) => {
+      if (!(error instanceof ConnectionLost)) this.fail(error);
+    });
   }
   async setTaskMemory(taskId: string, enabled: boolean): Promise<void> {
     const previous = this.taskMemory;

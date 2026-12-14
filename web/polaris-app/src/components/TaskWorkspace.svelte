@@ -13,6 +13,7 @@
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
   import type { AgentId } from "../lib/protocol/generated";
+  import { observeRead } from "../lib/read-receipt";
   import { connectionDetailLabel, t, tDynamic, taskStatusLabel } from "../lib/i18n";
   import { formatDuration, formatTokens } from "../lib/format";
   import {
@@ -201,6 +202,25 @@
     );
   });
 
+  let workspace: HTMLDivElement;
+  $effect(() => {
+    const task = ownTask;
+    const outcome = task?.unread;
+    if (!task || !outcome || !session.connected || session.view !== "tasks" ||
+        session.taskMemory === null || session.status !== task.status ||
+        task.status === "pending" || task.status === "running") return;
+    let target: Element | null;
+    if (outcome.message_id) {
+      // The list and the selected task stream can arrive in either order.
+      if (!activeMessages.some((message) => message.id === outcome.message_id)) return;
+      target = document.getElementById(`chat-message-${outcome.message_id}`)?.querySelector(".msg-body") ?? null;
+    } else {
+      if (activeChannel !== "assistant") return;
+      target = workspace.querySelector(task.status === "failed" ? ".task-failure" : ".ws-header [data-status]");
+    }
+    if (target) return observeRead(target, () => session.markTaskRead(task.id, outcome.revision));
+  });
+
   const activeTitle = $derived.by(() => {
     if (activeChannel === "assistant") return assistant ? roleName(assistant.id) : t("role.assistant");
     if (activeChannel === "all") return t("ws.allMembersChat");
@@ -294,7 +314,7 @@
   }
 </script>
 
-<div class="workspace">
+<div class="workspace" bind:this={workspace}>
   <header class="ws-header">
     <div class="ws-header-main">
       <div class="ws-title-row">

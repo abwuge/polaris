@@ -441,6 +441,8 @@
     <SidebarTaskList
       tasks={session.tasks}
       archived={session.archiveOpen}
+      recentRows={session.settings?.tuning.recent_tasks_limit}
+      groupRows={session.settings?.tuning.task_group_rows}
       query={taskQuery}
       selectedTaskId={session.selected}
       selectedRootId={session.selectedRoot?.id}

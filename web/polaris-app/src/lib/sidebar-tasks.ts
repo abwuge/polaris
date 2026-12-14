@@ -1,13 +1,11 @@
-import type { TaskRow, TaskStatus } from "./protocol/generated";
+import { DEFAULT_SETTINGS, type TaskRow, type TaskStatus } from "./protocol/generated";
 import { t } from "./i18n";
-
-export const RECENT_MIN_ROWS = 8;
-export const GROUP_DEFAULT_ROWS = 5;
 
 export interface SidebarTaskEntry {
   task: TaskRow;
   children: TaskRow[];
   effectiveUpdatedMs: number;
+  unread: boolean;
   hasRunning: boolean;
   hasFocus: boolean;
   focusRank: number;
@@ -128,6 +126,7 @@ export function buildSidebarTaskSections(
   tasks: TaskRow[],
   query: string,
   archived = false,
+  recentRows = DEFAULT_SETTINGS.tuning.recent_tasks_limit,
 ): SidebarTaskSections {
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const roots: TaskRow[] = [];
@@ -153,6 +152,7 @@ export function buildSidebarTaskSections(
 
   const entries: SidebarTaskEntry[] = roots.map((task) => {
     const children = [...(childrenByRoot.get(task.id) ?? [])].sort((a, b) => {
+      if (!!a.unread !== !!b.unread) return a.unread ? -1 : 1;
       const rankDiff = statusFocusRank(a.status) - statusFocusRank(b.status);
       if (rankDiff !== 0) return rankDiff;
       return parseTimestampMs(b.updated_at) - parseTimestampMs(a.updated_at);
@@ -167,12 +167,14 @@ export function buildSidebarTaskSections(
       ...children.map((child) => child.status),
     ];
     const hasRunning = allStatuses.some(isRunningStatus);
-    const hasFocus = allStatuses.some(isFocusStatus);
-    const focusRank = Math.min(...allStatuses.map(statusFocusRank));
+    const unread = Boolean(task.unread || children.some((child) => child.unread));
+    const hasFocus = unread || allStatuses.some(isFocusStatus);
+    const focusRank = unread ? -1 : Math.min(...allStatuses.map(statusFocusRank));
     return {
       task,
       children,
       effectiveUpdatedMs,
+      unread,
       hasRunning,
       hasFocus,
       focusRank,
@@ -192,13 +194,12 @@ export function buildSidebarTaskSections(
     };
   }
 
-  // 1. Recent: focus (running > failed > halted) first, then most recently updated.
-  // Shows max(runningCount, 8) items without an expand button (all matches while searching).
+  // Unread results stay ahead of ongoing work. Neither can be displaced by the limit.
   const recentOrdered = [...filtered].sort(compareFocusThenTime);
-  const runningCount = recentOrdered.filter((entry) => entry.hasRunning).length;
+  const pinned = recentOrdered.filter((entry) => entry.unread || entry.hasRunning).length;
   const recentLimit = normalizedQuery
     ? recentOrdered.length
-    : Math.max(runningCount, RECENT_MIN_ROWS);
+    : Math.max(pinned, recentRows);
   const recent = recentOrdered.slice(0, recentLimit);
   const firstNonFocus = recent.findIndex((entry) => !entry.hasFocus);
   const recentFocusBoundary = firstNonFocus > 0 ? firstNonFocus : -1;
