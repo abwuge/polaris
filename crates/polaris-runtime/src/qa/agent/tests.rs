@@ -196,7 +196,8 @@ async fn only_a_fresh_check_decision_reaches_the_orchestrator() {
     assert_eq!(assignments.len(), 3);
     assert_eq!(assignments[0].model, model);
     assert_eq!(assignments[1].model, model);
-    assert!(assignments.iter().all(|a| a.tools.is_empty()));
+    assert!(assignments[..2].iter().all(|a| a.tools.len() == 1 && a.tools[0]["name"] == "open_evidence"));
+    assert!(assignments[2].tools.is_empty());
 }
 
 #[tokio::test]
@@ -261,6 +262,45 @@ fn check_result(command: &str) -> CheckResult {
         stderr: String::new(),
         truncated: false,
     }
+}
+
+#[tokio::test]
+async fn first_independent_check_can_supply_the_sessions_first_receipt() {
+    let check = check_result("verify");
+    let id = format!("check:{}", crate::util::hash(&serde_json::to_value(&check).unwrap().to_string()));
+    let client = Script::new(vec![vec![
+        Text(r#"{"run_check":{"command":"verify","intent":"verify"}}"#.into()),
+        finish(),
+        open("first-receipt", &[&id]),
+        Text(r#"{"passed":true,"reason":"Checked the first original"}"#.into()),
+        finish(),
+    ]]);
+    let (dir, gate, task) = gate(client.clone()).await;
+    let model = ModelId::new("reviewer");
+    let subject = Some(AgentId::new());
+    let dod = Verification::default();
+    let mut pending = None;
+    let mut results = Vec::new();
+    for pass in 0..2 {
+        let (step, _) = gate.evaluate_at(task, AcceptanceEvidence {
+            subject, goal: "validate existing result", dod: &dod, proposal: "ready",
+            workspace_changes: None, tool_output: &[], events: &[],
+        }, &results, Some(ReviewContext {
+            model: &model, workspace: dir.path(), task_tokens_left: None,
+            information_need: "validate existing result", accepted: None,
+        }), &mut pending).await.unwrap();
+        if pass == 0 {
+            assert!(matches!(step, ReviewStep::Check(_)));
+            results.push(check.clone());
+        } else {
+            assert!(matches!(step, ReviewStep::Verdict(v) if v.passed));
+        }
+    }
+    assert_eq!(client.assignments.lock().unwrap().len(), 1);
+    let replies = client.replies.lock().unwrap();
+    assert!(matches!(&replies[0], AgentInput::Message { text, .. } if text.contains(&id)));
+    assert!(matches!(&replies[1], AgentInput::ToolResult { content, is_error: false, .. }
+        if content.contains("confirmed verify")));
 }
 
 #[tokio::test]

@@ -340,7 +340,7 @@ impl QualityGate {
                         return Err(RoleError { message: "Review check needs a command and purpose".into(),
                             usage: spent, budget_blocked: false });
                     }
-                    if let Some(session) = agent_session.filter(|_| !outputs.is_empty() || !checks.is_empty()) {
+                    if let Some(session) = agent_session {
                         history.record_submission(task_id, &evidence, boundary, &outputs);
                         *pending = Some(Box::new(PendingReview {
                             session, scope, history, command: run_check.command.clone(),

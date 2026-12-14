@@ -83,7 +83,10 @@ pub(super) async fn review(
                 session_key: None,
                 resume: false,
             };
-            session.insert(agent_evidence::Session::start(client, assignment, originals.is_some()).await?)
+            // The first check can produce this review's first original.
+            // Register the read-only tool up front. Each turn authorizes only
+            // the receipts actually present in its current snapshot.
+            session.insert(agent_evidence::Session::start(client, assignment, workspace || originals.is_some()).await?)
         };
         active.receive(originals).await
     };
