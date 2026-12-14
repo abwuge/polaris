@@ -172,19 +172,19 @@ async fn only_a_fresh_check_decision_reaches_the_orchestrator() {
         })
     };
     let err = gate
-        .evaluate_at(task, evidence("candidate"), &[], context(Some(1000)))
+        .evaluate_at(task, evidence("candidate"), &[], context(Some(1000)), &mut None)
         .await
         .unwrap_err();
     assert!(err.budget_blocked);
     assert!(client.assignments.lock().unwrap().is_empty());
     let (step, _) = gate
-        .evaluate_at(task, evidence("candidate"), &[], context(None))
+        .evaluate_at(task, evidence("candidate"), &[], context(None), &mut None)
         .await
         .unwrap();
     assert!(matches!(step, ReviewStep::Check(c) if c.command == "verify-file"));
     // The prior command has no receipt. Re-assess even on an identical snapshot.
     let (step, _) = gate
-        .evaluate_at(task, evidence("candidate"), &[], context(None))
+        .evaluate_at(task, evidence("candidate"), &[], context(None), &mut None)
         .await
         .unwrap();
     assert!(matches!(step, ReviewStep::Verdict(v) if !v.passed));
@@ -197,6 +197,215 @@ async fn only_a_fresh_check_decision_reaches_the_orchestrator() {
     assert_eq!(assignments[0].model, model);
     assert_eq!(assignments[1].model, model);
     assert!(assignments.iter().all(|a| a.tools.is_empty()));
+}
+
+#[tokio::test]
+async fn orchestrator_sends_real_check_back_to_the_same_native_reviewer() {
+    use crate::orchestrator::{Orchestrator, OrchestratorConfig, RoleClient, RoleClients};
+    use polaris_core::TaskStatus;
+    use serde_json::json;
+
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(db.path().join("review.db")).await.unwrap());
+    let assistant = Script::new(vec![vec![
+        Tool(FunctionCall {
+            name: "edit".into(),
+            arguments: json!({
+                "file": "report.txt", "contents": "measurement-log", "intent": "write report"
+            }).to_string(),
+            call_id: "write".into(),
+        }),
+        Text("Report written".into()),
+        finish(),
+    ]]);
+    let command = if cfg!(windows) { "type report.txt" } else { "cat report.txt" };
+    let reviewer = Script::new(vec![vec![
+        Text(json!({"run_check":{"command":command,"intent":"verify report contents"}}).to_string()),
+        finish(),
+        Text(r#"{"passed":true,"reason":"The receipt confirms the expected contents"}"#.into()),
+        finish(),
+    ]]);
+    let role = |client| RoleClient { client, model: ModelId::new("test-agent") };
+    let runner = Orchestrator::new(store, OrchestratorConfig {
+        workspace: work.path().to_owned(),
+        budget: Default::default(),
+        context: Default::default(),
+        files: Default::default(),
+        preview_formats: vec![],
+        max_revisions: None,
+        roles: RoleClients::static_roles(
+            role(assistant), role(Script::new(vec![])),
+            role(Script::new(vec![])), role(reviewer.clone()),
+        ),
+    });
+    let task = runner.prepare("Write report.txt and check it".into()).await.unwrap();
+    let report = runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    let verification = report.verification.unwrap();
+    assert!(verification.independent_reviewed && verification.passed);
+    assert_eq!(verification.check_results.len(), 1);
+    assert_eq!(verification.check_results[0].stdout.trim(), "measurement-log");
+    assert_eq!(reviewer.assignments.lock().unwrap().len(), 1);
+    let replies = reviewer.replies.lock().unwrap();
+    assert!(matches!(&replies[..], [AgentInput::Message { text, .. }]
+        if text.contains("measurement-log") && !text.contains("Report written")));
+}
+
+fn check_result(command: &str) -> CheckResult {
+    CheckResult {
+        command: command.into(),
+        review_intent: Some(format!("verify {command}")),
+        exit_code: 0,
+        stdout: format!("confirmed {command}"),
+        stderr: String::new(),
+        truncated: false,
+    }
+}
+
+#[tokio::test]
+async fn agent_continues_after_each_check_and_opens_each_original_once() {
+    let checks = [check_result("first"), check_result("second")];
+    let original = format!("Original\n{}", "evidence".repeat(10_000));
+    let original_id = format!("output:{}", crate::util::hash(&original));
+    let check_id = format!(
+        "check:{}",
+        crate::util::hash(&serde_json::to_value(&checks[0]).unwrap().to_string())
+    );
+    let client = Script::new(vec![vec![
+        open("initial", &[&original_id]),
+        Text(r#"{"run_check":{"command":"first","intent":"verify first"}}"#.into()),
+        finish(),
+        open("after-check", &[&original_id, &check_id]),
+        Text(r#"{"run_check":{"command":"second","intent":"verify second"}}"#.into()),
+        finish(),
+        Text(r#"{"passed":true,"reason":"Verified both results"}"#.into()),
+        finish(),
+    ]]);
+    let (dir, gate, task) = gate(client.clone()).await;
+    let model = ModelId::new("reviewer");
+    let subject = Some(AgentId::new());
+    let dod = Verification::default();
+    let mut pending = None;
+    let mut outputs = vec![original, "descendant report".to_owned()];
+    for index in 0..=checks.len() {
+        let (step, usage) = gate
+            .evaluate_at(
+                task,
+                AcceptanceEvidence {
+                    subject,
+                    goal: "Review current work",
+                    dod: &dod,
+                    proposal: "candidate answer",
+                    workspace_changes: Some("changed files"),
+                    tool_output: &outputs,
+                    events: &[],
+                },
+                &checks[..index],
+                Some(ReviewContext {
+                    model: &model,
+                    workspace: dir.path(),
+                    task_tokens_left: None,
+                    information_need: "actual request",
+                    accepted: None,
+                }),
+                &mut pending,
+            )
+            .await
+            .unwrap();
+        assert_eq!(usage.total(), 43);
+        if let Some(result) = checks.get(index) {
+            assert!(matches!(step, ReviewStep::Check(c) if c.command == result.command));
+            assert!(pending.is_some());
+            // The query places new QA observations before descendant reports.
+            outputs.insert(index + 1, format!("observation {index}"));
+        } else {
+            assert!(matches!(step, ReviewStep::Verdict(v) if v.passed));
+            assert!(pending.is_none());
+        }
+    }
+    assert_eq!(client.assignments.lock().unwrap().len(), 1);
+    let replies = client.replies.lock().unwrap();
+    assert_eq!(replies.len(), 4);
+    let AgentInput::ToolResult { content, .. } = &replies[2] else {
+        panic!("expected check result");
+    };
+    let opened: Value = serde_json::from_str(content).unwrap();
+    assert_eq!(opened["opened_evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(opened["opened_evidence"][0]["evidence_id"], check_id);
+    for (i, reply) in [&replies[1], &replies[3]].into_iter().enumerate() {
+        let AgentInput::Message { text, .. } = reply else {
+            panic!("expected continuation");
+        };
+        let message: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(message["new_review_subject"], false);
+        assert!(message.get("goal").is_none() && message.get("executor_summary").is_none());
+        assert!(!text.contains("descendant report") && !text.contains(&original_id));
+        let added = message["new_tool_output_excerpts"].as_array().unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0]["excerpt"], format!("observation {i}"));
+        assert_eq!(message["check_results"][i]["stdout_tail"], checks[i].stdout);
+        if i > 0 {
+            assert_eq!(message["check_results"][0]["evidence_id"], check_id);
+            assert!(!text.contains(&checks[0].stdout));
+        }
+    }
+}
+
+#[tokio::test]
+async fn agent_discards_pending_review_when_scope_or_receipts_change() {
+    for change in ["candidate", "subject", "model", "withdrawn", "missing check"] {
+        let client = Script::new(vec![
+            vec![
+                Text(r#"{"run_check":{"command":"probe","intent":"verify probe"}}"#.into()),
+                finish(),
+            ],
+            vec![Text(r#"{"passed":true,"reason":"New assessment"}"#.into()), finish()],
+        ]);
+        let (dir, gate, task) = gate(client.clone()).await;
+        let model = ModelId::new("reviewer");
+        let other = ModelId::new("other");
+        let subject = Some(AgentId::new());
+        let dod = Verification::default();
+        let mut pending = None;
+        let checks = [check_result("probe")];
+        let outputs = ["original".to_owned()];
+        for revised in [false, true] {
+            let changed = |kind| revised && change == kind;
+            gate.evaluate_at(
+                task,
+                AcceptanceEvidence {
+                    subject: if changed("subject") { Some(AgentId::new()) } else { subject },
+                    goal: "Review current work",
+                    dod: &dod,
+                    proposal: if changed("candidate") { "revision" } else { "first" },
+                    workspace_changes: None,
+                    tool_output: if changed("withdrawn") { &[] } else { &outputs },
+                    events: &[],
+                },
+                if revised && !changed("missing check") { &checks } else { &[] },
+                Some(ReviewContext {
+                    model: if changed("model") { &other } else { &model },
+                    workspace: dir.path(),
+                    task_tokens_left: None,
+                    information_need: "request",
+                    accepted: None,
+                }),
+                &mut pending,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(pending.is_none());
+        assert!(client.replies.lock().unwrap().is_empty());
+        let assignments = client.assignments.lock().unwrap();
+        assert_eq!(assignments.len(), 2, "{change}");
+        let next: Value = serde_json::from_str(&assignments[1].goal).unwrap();
+        assert_eq!(next["new_review_subject"], true);
+        if change == "withdrawn" {
+            assert!(!assignments[1].goal.contains("original"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -239,6 +448,7 @@ async fn unfinished_ambiguous_or_unauthorized_review_never_passes() {
                 checks: &[],
             },
             Some(Frame::default()),
+            &mut None,
         )
         .await;
         assert!(result.is_err());

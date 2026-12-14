@@ -484,8 +484,12 @@ impl RunContext {
         executor.checkpoint(Some(&control), None).await?;
         let review_saved_work = is_root && self.review_saved_work;
         let mut project_peers = crate::project_peers::ProjectPeers::default();
+        let mut pending_review = None;
         let result = async {
             loop {
+                // Only the next pass following a committed independent check
+                // may resume this subject's live reviewer.
+                let previous_review = pending_review.take();
                 self.check_budget().await?;
                 self.check_request_admission()?;
                 if node.id == self.root {
@@ -866,6 +870,9 @@ impl RunContext {
                         let tokens_used = self.usage.lock().await.tokens_used;
                         let review_tokens_left = self.runner.config.budget.max_tokens
                             .map(|limit| limit.saturating_sub(tokens_used));
+                        let mut live_review = previous_review.and_then(|(candidate, session)| {
+                            (candidate == signature).then_some(session)
+                        });
                         let outcome = self
                             .call(
                                 &quality,
@@ -886,6 +893,7 @@ impl RunContext {
                                     },
                                     check_results,
                                     Some(crate::qa::ReviewContext{model:&binding.model, workspace:&workspace, task_tokens_left:review_tokens_left, information_need:&information_need, accepted:accepted.as_ref()}),
+                                    &mut live_review,
                                 ).await?;
                                 // The same reason also appears in completed role activity.
                                 if let crate::qa::ReviewStep::Verdict(outcome) = &mut verdict {
@@ -929,6 +937,7 @@ impl RunContext {
                                 })).await?;
                                 self.emit(quality.id, observed.event.kind, observed.event.intent).await?;
                                 self.charge(TokenUsage::default(), 1).await?;
+                                pending_review = live_review.map(|session| (signature, session));
                                 // Keep the proposal. Review the new result and any
                                 // changed workspace or attachment bytes before delivery.
                                 continue;
@@ -940,7 +949,7 @@ impl RunContext {
                         };
                         control.review.reviewed_text_revision |= text_revision;
                         control.review.outcome = Some(outcome.clone());
-                        control.review.reviewed_signature = Some(ReviewProgress::review_signature(fingerprint, user_seq, &review_verification, &summary));
+                        control.review.reviewed_signature = Some(signature);
                         executor.checkpoint(Some(&control), None).await?;
                         Some(outcome)
                         }

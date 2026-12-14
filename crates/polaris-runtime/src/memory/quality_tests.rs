@@ -92,6 +92,7 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
                 },
                 &[],
                 Some(crate::qa::ReviewContext{model:&model, workspace:&workspace, task_tokens_left:Some(40000), information_need:"popover layout", accepted:None}),
+                &mut None,
             )
             .await
             .unwrap();
@@ -354,6 +355,7 @@ async fn review_agent_keeps_guidance_and_memory_out_of_original_receipts() {
                 information_need: "popover layout",
                 accepted: None,
             }),
+            &mut None,
         )
         .await
         .unwrap();
@@ -381,6 +383,63 @@ async fn review_agent_keeps_guidance_and_memory_out_of_original_receipts() {
         };
         assert_eq!(serde_json::from_str::<Value>(content).unwrap(), expected);
     }
+}
+
+#[tokio::test]
+async fn pending_review_revalidates_memory_before_sending_a_check_result() {
+    use crate::llm::agent_evidence::fixture::{finish, Script};
+    use crate::qa::{AcceptanceEvidence, QualityGate, ReviewContext};
+    use polaris_plugin_sdk::agent::AgentEvent::Text;
+
+    let (dir, service, task) = setup().await;
+    let store = &service.store;
+    let source = store.memory_evidence(task, "user_statement", "rust memory recall").await.unwrap();
+    let mut rule = record(dir.path().to_str().unwrap(), source.id);
+    rule.content = "Review the rust memory recall index.".into();
+    rule.purpose = Some(MemoryPurpose::UserPreference);
+    rule.paths.clear();
+    store.memory_commit(rule, 0, "user", "fixture").await.unwrap();
+
+    let script = Script::new(vec![vec![
+        Text(r#"{"run_check":{"command":"probe","intent":"verify the index"}}"#.into()),
+        finish(),
+    ]]);
+    let quality = AgentId::new();
+    let wrapped = service.client(script.clone(), task, AgentRole::QualityGate, quality);
+    let model = ModelId::new("quality-reviewer");
+    let gate = QualityGate::new(wrapped, model.clone(), store.clone(), quality);
+    let subject = Some(AgentId::new());
+    let outputs = ["project evidence".to_owned()];
+    let dod = Verification::default();
+    let evidence = || AcceptanceEvidence {
+        subject,
+        goal: "rust memory recall",
+        dod: &dod,
+        proposal: "candidate",
+        workspace_changes: None,
+        tool_output: &outputs,
+        events: &[],
+    };
+    let context = || Some(ReviewContext {
+        model: &model, workspace: dir.path(), task_tokens_left: None,
+        information_need: "rust memory recall", accepted: None,
+    });
+    let mut pending = None;
+    gate.evaluate_at(task, evidence(), &[], context(), &mut pending).await.unwrap();
+    assert!(script.assignments.lock().unwrap()[0].goal.contains("Review the rust memory recall index."));
+    store.set_memory_task_enabled(task, false).await.unwrap();
+    let checks = [crate::CheckResult {
+        command: "probe".into(),
+        review_intent: Some("verify the index".into()),
+        stdout: "index result".into(),
+        stderr: String::new(),
+        exit_code: 0,
+        truncated: false,
+    }];
+    let error = gate.evaluate_at(task, evidence(), &checks, context(), &mut pending).await.unwrap_err();
+    assert!(error.message.contains("权限已变更"));
+    assert!(pending.is_none());
+    assert!(script.replies.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

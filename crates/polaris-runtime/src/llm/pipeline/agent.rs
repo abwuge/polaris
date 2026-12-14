@@ -285,9 +285,12 @@ impl ScopedSession {
 #[async_trait]
 impl AgentSession for ScopedSession {
     async fn input(&self, input: AgentInput) -> Result<()> {
-        // Only ordinary executor input can request additional evidence. A
-        // terminal acknowledgement or a QA receipt must stay exactly scoped.
-        if crate::executor::REQUESTED_MEMORY.try_with(|_| ()).is_err() {
+        // A new prompt (including a review follow-up) must revalidate access
+        // to the existing session. Send terminal acknowledgements and scoped
+        // evidence tool results verbatim.
+        if !matches!(input, AgentInput::Message { .. })
+            && crate::executor::REQUESTED_MEMORY.try_with(|_| ()).is_err()
+        {
             return self.session.input(input).await;
         }
         let mut state = self.state.lock().await;

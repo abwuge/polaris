@@ -53,6 +53,7 @@ pub(super) async fn review(
     submission: Message,
     receipts: Receipts<'_>,
     frame: Option<Frame>,
+    session: &mut Option<agent_evidence::Session>,
 ) -> RoleResult<ReviewDecision> {
     if frame.as_ref().is_some_and(|f| f.task_tokens_left.is_some()) {
         return Err(RoleError {
@@ -62,22 +63,30 @@ pub(super) async fn review(
         });
     }
     let workspace = frame.is_some();
-    let assignment = AgentAssignment {
-        model: model.clone(),
-        instructions: concat!(
-            include_str!("../../../../prompts/qa.md"),
-            "\nWhen available, call the open_evidence tool for missing originals. Each ID opens once. ",
-            "Only a verdict or run_check may be returned as text."
-        ).into(),
-        goal: submission.content,
-        images: submission.images,
-        tools: vec![],
-        session_key: None,
-        resume: false,
-    };
     let originals = (!receipts.outputs.is_empty() || !receipts.checks.is_empty())
         .then_some(&receipts as &dyn agent_evidence::Evidence);
-    let review = agent_evidence::run(client, assignment, originals);
+    let review = async {
+        let active = if let Some(active) = session {
+            active.follow_up(submission).await?;
+            active
+        } else {
+            let assignment = AgentAssignment {
+                model: model.clone(),
+                instructions: concat!(
+                    include_str!("../../../../prompts/qa.md"),
+                    "\nWhen available, call the open_evidence tool for missing originals. Each ID opens once. ",
+                    "Only a verdict or run_check may be returned as text."
+                ).into(),
+                goal: submission.content,
+                images: submission.images,
+                tools: vec![],
+                session_key: None,
+                resume: false,
+            };
+            session.insert(agent_evidence::Session::start(client, assignment, originals.is_some()).await?)
+        };
+        active.receive(originals).await
+    };
     let (text, usage) = match frame {
         Some(frame) => FRAME.scope(frame, review).await,
         None => review.await,
