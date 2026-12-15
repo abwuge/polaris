@@ -980,6 +980,8 @@ const messages: Record<string, string> = {
   "tuning.hint.embedding_timeout_secs": "限制单次远程向量请求的时长。",
   "tuning.field.reflection_page_kib": "反思单页预算",
   "tuning.hint.reflection_page_kib": "每页证据、任务目标和相关记忆共用该预算，固定提示与外层 JSON 另计。超时或上下文不足时缩小页面，从原位置继续。设为 0 表示不额外限制。",
+  "tuning.field.reflection_recovery_pct": "反思页恢复阈值",
+  "tuning.hint.reflection_recovery_pct": "缩页后，单页成功用时不超过请求超时的此比例，下一页预算翻倍，但不超过配置和已知上下文限制。设为 0 表示本轮不自动增大。",
   "tuning.field.reflection_preview_kib": "证据摘录大小",
   "tuning.hint.reflection_preview_kib": "限制提炼长期记忆时使用的证据摘录。",
   "tuning.field.reflection_diagnostic_kib": "诊断摘录大小",

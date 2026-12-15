@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn provider_rejection_pages_one_long_source_without_losing_the_middle_on_restart() {
     #[derive(Default)]
-    struct Window(Mutex<Vec<(usize, String)>>);
+    struct Window(Mutex<Vec<(usize, String)>>, std::sync::atomic::AtomicUsize);
     #[async_trait::async_trait]
     impl LlmClient for Window {
         async fn complete(
@@ -14,6 +14,7 @@ async fn provider_rejection_pages_one_long_source_without_losing_the_middle_on_r
             let page = payload["evidence"][0]["content"].as_str().unwrap();
             assert!(!request.system.as_deref().unwrap().contains("open_evidence"));
             if page.len() > 10500 {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Err(LlmError::ContextLength);
             }
             let offset = payload["first_source_offset_chars"].as_u64().unwrap() as usize;
@@ -54,6 +55,12 @@ async fn provider_rejection_pages_one_long_source_without_losing_the_middle_on_r
         .await
         .unwrap()
     {}
+    // Only the two initial overflows (32 and 16 KiB) should be rejected;
+    // quick acknowledgements are not permission to exceed a known ceiling.
+    assert_eq!(model.1.load(std::sync::atomic::Ordering::Relaxed), 2);
+    let limits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_reflection_context")
+        .fetch_one(&reopened.store.pool).await.unwrap();
+    assert_eq!(limits, 0);
     let read = model.0.lock().unwrap();
     let mut next = 0;
     let mut recovered = String::new();

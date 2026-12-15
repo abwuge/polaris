@@ -345,3 +345,100 @@ async fn idle_agent_consolidation_is_a_tool_free_witness_comparison() {
         .goal
         .contains("Profiling overhead measured separately in second"));
 }
+
+// Width and provenance must survive restarts independently. A narrow page
+// was once inherited indefinitely, even by later unrelated observations.
+#[tokio::test]
+async fn fast_pages_restore_the_configured_width_across_sources_and_retire_at_the_end() {
+    let (dir, service, task) = setup().await;
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.tuning.reflection_page_kib = 8;
+    settings.tuning.reflection_recovery_pct = 50;
+    service.store.save_app_settings(&settings).await.unwrap();
+    let first = "蓝".repeat(115);
+    let large = "蓝🧭".repeat(6200);
+    let mut sources = Vec::new();
+    for text in [&first, &large] {
+        sources.push(service.store.memory_evidence(task, "user_statement", text).await.unwrap());
+    }
+    service.store.memory_enqueue(task).await.unwrap();
+    let (_, key) = service.maintenance_limits(Some(task), &settings.memory, "reviewer").await.unwrap();
+    sqlx::query("INSERT INTO memory_reflection_pages VALUES(?,?,?,?,?)")
+        .bind(task.to_string()).bind(&sources[0].id).bind(0).bind(286).bind(key)
+        .execute(&service.store.pool).await.unwrap();
+    drop(service);
+    let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+    let service = MemoryService::new(store.clone(), dir.path().into());
+    let mut reconstructed = [String::new(), String::new()];
+    let mut widths = vec![];
+    let mut index = 0;
+    while index < 2 {
+        let script = Script::new(vec![vec![Text(r#"{"changes":[]}"#.into()), finish()]]);
+        assert!(service.process_next_job(Some((script.clone(), binding()))).await.unwrap());
+        let payload = script.assignments.lock().unwrap()[0].goal.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|v| v["evidence"].is_array()).unwrap();
+        assert_eq!(payload["first_source_offset_chars"], reconstructed[index].chars().count());
+        for piece in payload["evidence"].as_array().unwrap() {
+            assert_eq!(piece["id"], sources[index].id);
+            reconstructed[index].push_str(piece["content"].as_str().unwrap());
+            assert!(sources[index].content.starts_with(&reconstructed[index]));
+            if reconstructed[index] == sources[index].content { index += 1; }
+        }
+        let cursor: Option<(String, i64, i64)> = sqlx::query_as(
+            "SELECT source_id,next_char,page_bytes FROM memory_reflection_pages WHERE task_id=?")
+            .bind(task.to_string()).fetch_optional(&store.pool).await.unwrap();
+        if index == 2 {
+            assert!(cursor.is_none());
+        } else {
+            let (id, offset, bytes) = cursor.unwrap();
+            assert_eq!(id, sources[index].id);
+            assert_eq!(offset as usize, reconstructed[index].chars().count());
+            widths.push(bytes);
+            assert!(widths.len() <= 12, "width stayed small: {widths:?}");
+        }
+    }
+    assert_eq!(reconstructed, [first, large]);
+    assert!(widths.starts_with(&[572, 1144, 2288, 4576, 8192]), "{widths:?}");
+    assert!(widths.iter().all(|&n| n<=8192));
+    let later = "x".repeat(7600);
+    service.store.memory_evidence(task, "user_statement", &later).await.unwrap();
+    service.store.memory_enqueue(task).await.unwrap();
+    let script = Script::new(vec![vec![Text(r#"{"changes":[]}"#.into()), finish()]]);
+    assert!(service.process_next_job(Some((script.clone(), binding()))).await.unwrap());
+    assert!(script.assignments.lock().unwrap()[0].goal.contains(&later));
+    assert!(service.store.memory_reflection_evidence(task, 1).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn zero_recovery_holds_the_width_but_a_changed_model_keeps_only_the_offset() {
+    let (_dir, service, task) = setup().await;
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.tuning.reflection_page_kib = 4;
+    settings.tuning.reflection_recovery_pct = 0;
+    service.store.save_app_settings(&settings).await.unwrap();
+    let original = "测🚲".repeat(1100);
+    let source = service.store.memory_evidence(task, "user_statement", &original).await.unwrap();
+    service.store.memory_enqueue(task).await.unwrap();
+    let (_, key) = service.maintenance_limits(Some(task), &settings.memory, "reviewer").await.unwrap();
+    sqlx::query("INSERT INTO memory_reflection_pages VALUES(?,?,?,?,?)")
+        .bind(task.to_string()).bind(&source.id).bind(3).bind(256).bind(key)
+        .execute(&service.store.pool).await.unwrap();
+    let mut accepted: String = original.chars().take(3).collect();
+    for model in [binding(), binding(), ModelId::new("other")] {
+        let script = Script::new(vec![vec![Text(r#"{"changes":[]}"#.into()), finish()]]);
+        assert!(service.process_next_job(Some((script.clone(), model.clone()))).await.unwrap());
+        let payload = script.assignments.lock().unwrap()[0].goal.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|v| v["evidence"].is_array()).unwrap();
+        assert_eq!(payload["first_source_offset_chars"], accepted.chars().count());
+        let chunk = payload["evidence"][0]["content"].as_str().unwrap();
+        if model.id == "reviewer" {
+            assert!(chunk.len() <= 256);
+        } else {
+            assert!(chunk.len() > 3500);
+        }
+        accepted.push_str(chunk);
+        assert!(original.starts_with(&accepted));
+    }
+}

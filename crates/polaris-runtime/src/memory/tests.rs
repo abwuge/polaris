@@ -2046,11 +2046,11 @@ async fn atomic_reflection_rolls_back_the_batch_and_deduplicates_an_alternate_ti
     collision.future_action = "Use the process exit code alone".into();
     let mut alternate = first.clone();
     alternate.title = "avoid a vacuous test pass".into();
-    let result = service.commit_reflection(task, project, vec![first.clone(), collision], &[], EvidenceProgress::Through(row)).await;
+    let result = service.commit_reflection(task, project, vec![first.clone(), collision], &[], EvidenceProgress::Batch { through: Some(row), resume: None }).await;
     assert!(result.is_err());
     assert!(service.store.memory_records(None).await.unwrap().is_empty());
     assert_eq!(service.store.memory_reflection_evidence(task, 32).await.unwrap().len(), 1);
-    service.commit_reflection(task, project, vec![first, alternate], &[], EvidenceProgress::Through(row)).await.unwrap();
+    service.commit_reflection(task, project, vec![first, alternate], &[], EvidenceProgress::Batch { through: Some(row), resume: None }).await.unwrap();
     assert_eq!(service.store.memory_records(None).await.unwrap().len(), 1);
     assert!(service.store.memory_reflection_evidence(task, 32).await.unwrap().is_empty());
 }

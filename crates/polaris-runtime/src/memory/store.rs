@@ -37,6 +37,7 @@ impl Store {
             "CREATE TRIGGER IF NOT EXISTS memory_jobs_update AFTER UPDATE ON memory_jobs BEGIN UPDATE memory_job_revision SET revision=revision+1 WHERE id=1; END",
             "CREATE TRIGGER IF NOT EXISTS memory_jobs_delete AFTER DELETE ON memory_jobs BEGIN UPDATE memory_job_revision SET revision=revision+1 WHERE id=1; END",
             "CREATE TABLE IF NOT EXISTS memory_reflection_pages(task_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, next_char INTEGER NOT NULL, page_bytes INTEGER NOT NULL, capacity_key TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS memory_reflection_context(task_id TEXT PRIMARY KEY REFERENCES memory_reflection_pages(task_id) ON DELETE CASCADE, capacity_key TEXT NOT NULL, page_bytes INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_claim_witnesses(memory_id TEXT NOT NULL,source_id TEXT NOT NULL,start_char INTEGER NOT NULL,end_char INTEGER NOT NULL,PRIMARY KEY(memory_id,source_id,start_char,end_char))",
             "CREATE TABLE IF NOT EXISTS memory_reflection_progress(task_id TEXT PRIMARY KEY, through_row INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_reflection_requests(seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL, reserved_tokens INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER)",

@@ -24,9 +24,17 @@ pub(super) const ADMISSION: &str = "Keep only a user preference, a design decisi
 pub(super) use polaris_core::MemoryPurpose;
 
 pub(super) enum EvidenceProgress<'a> {
-    Through(i64),
-    Page { source: &'a str, next: usize, bytes: usize, capacity_key: &'a str },
+    Batch { through: Option<i64>, resume: Option<Resume<'a>> },
     Consumed(&'a [String]),
+}
+
+/// Commit the next source, its exact character offset, and the working
+/// width together. An offset of zero means a fresh source, not a retry.
+pub(super) struct Resume<'a> {
+    source: &'a str,
+    offset: usize,
+    bytes: usize,
+    capacity_key: &'a str,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -75,11 +83,11 @@ enum ReflectionOutput {
 struct ReflectionBatch {
     through: i64,
     offset: usize,
-    next: Option<usize>,
+    next: Option<(String, usize)>,
     page_bytes: usize,
+    ceiling: usize,
     smaller_page: Option<usize>,
     capacity_key: String,
-    more: bool,
     status: TaskStatus,
     project: String,
     goal: Goal,
@@ -140,6 +148,23 @@ impl agent_evidence::Evidence for ReflectionJob<'_> {
 }
 
 impl ReflectionBatch {
+    fn progress(&self, elapsed: Duration, timeout: Duration, recovery_pct: u32) -> EvidenceProgress<'_> {
+        // A wall-clock timeout is not evidence of a hard context limit. Undo
+        // one halving after a fast accepted page, never after a failed one.
+        let fast = recovery_pct > 0
+            && elapsed.saturating_mul(100) <= timeout.saturating_mul(recovery_pct);
+        let bytes = if fast {
+            self.page_bytes.saturating_mul(2).min(self.ceiling)
+        } else {
+            self.page_bytes
+        };
+        let resume = self.next.as_ref().map(|(source, offset)| Resume {
+            source, offset: *offset, bytes, capacity_key: &self.capacity_key,
+        });
+        let partial = resume.as_ref().is_some_and(|page| page.offset > 0);
+        EvidenceProgress::Batch { through: (!partial).then_some(self.through), resume }
+    }
+
     fn has_excerpts(&self) -> bool {
         self.views.iter().any(|view| view["excerpted"] == true)
     }
@@ -402,11 +427,13 @@ impl MemoryService {
             }
         };
         let (limits, capacity_key) = self.maintenance_limits(Some(task_id), settings, &model.id).await?;
-        let Some(batch) = self.reflection_batch(task_id, capacity_key).await? else { return Ok(false); };
+        let agent = client.agent().is_some();
+        let Some(batch) = self.reflection_batch(task_id, capacity_key, agent).await? else { return Ok(false); };
         let job = ReflectionJob { id: job_id, task: task_id, store: &self.store, batch: &batch };
-        let mut request = batch.request(model, retrying, client.agent().is_some())?;
+        let mut request = batch.request(model, retrying, agent)?;
         request.max_tokens = settings.reflection_max_tokens;
         let mut opened = std::collections::HashSet::new();
+        let started = tokio::time::Instant::now();
         let result = loop {
             let room = crate::llm::capacity::Room::for_request(&request, limits, None, None);
             if limits.is_some() && room.bytes == 0 {
@@ -444,16 +471,30 @@ impl MemoryService {
             if detail == CONTEXT_REJECTED || detail == TIMED_OUT {
                 // Only the width changes. Keep the start of the uncommitted
                 // page even when an earlier piece of this source succeeded.
+                let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
                 sqlx::query(SAVE_PAGE)
                     .bind(task_id.to_string()).bind(&batch.evidence[0].id).bind(batch.offset as i64)
-                    .bind(bytes as i64).bind(&batch.capacity_key).execute(&self.store.pool).await?;
+                    .bind(bytes as i64).bind(&batch.capacity_key).execute(&mut *tx).await?;
+                if detail == CONTEXT_REJECTED {
+                    // Unlike latency, a rejected context is a ceiling for the
+                    // rest of this queue on the same model and configuration.
+                    sqlx::query("INSERT OR REPLACE INTO memory_reflection_context(task_id,capacity_key,page_bytes) VALUES(?,?,?)")
+                        .bind(task_id.to_string()).bind(&batch.capacity_key).bind(bytes as i64)
+                        .execute(&mut *tx).await?;
+                }
+                tx.commit().await?;
                 // A timeout may still be billed. Keep its reservation and the
                 // normal retry delay instead of issuing an immediate request.
                 if detail == CONTEXT_REJECTED { return Ok(true); }
             }
         }
-        self.apply_reflection(task_id, &batch, result?).await?;
-        Ok(batch.more)
+        let progress = batch.progress(
+            started.elapsed(),
+            Duration::from_secs(settings.reflection_timeout_secs),
+            self.store.tuning().reflection_recovery_pct,
+        );
+        self.apply_reflection(task_id, &batch, result?, progress).await?;
+        Ok(batch.next.is_some())
     }
 
     pub(super) async fn maintenance_limits(&self, task: Option<TaskId>, settings: &MemorySettings, model: &str) -> Result<(Option<ModelLimits>, String)> {
@@ -470,63 +511,76 @@ impl MemoryService {
         Ok((limits, key))
     }
 
-    async fn reflection_batch(&self, task_id: TaskId, capacity_key: String) -> Result<Option<ReflectionBatch>> {
+    async fn reflection_batch(&self, task_id: TaskId, capacity_key: String, agent: bool) -> Result<Option<ReflectionBatch>> {
         let (task, workspace) = self.store.get_task(task_id).await?;
         let mut goal = self.store.get_goal(task.goal_id).await?;
         let app = self.store.load_app_settings().await?;
-        let learned: Option<(String, i64, i64, String)> = sqlx::query_as(
-            "SELECT source_id,next_char,page_bytes,capacity_key FROM memory_reflection_pages WHERE task_id=?")
+        let learned = sqlx::query(
+            "SELECT p.source_id,p.next_char,p.page_bytes,p.capacity_key,c.page_bytes AS context_bytes
+             FROM memory_reflection_pages p LEFT JOIN memory_reflection_context c
+             ON c.task_id=p.task_id AND c.capacity_key=p.capacity_key WHERE p.task_id=?")
             .bind(task_id.to_string()).fetch_optional(&self.store.pool).await?;
-        // Excerpt availability is known only after packing the batch.
-        let header_bytes = ADMISSION.len() + 1 + PROMPT.len() + OPEN_TOOL.len().max(OPEN_JSON.len()) + workspace.len();
+        // Reserve enough room for this transport's optional excerpt protocol.
+        // A longer tool hint must not increase the amount of prior memory
+        // sent to a model, or change a different transport's packing.
+        let prefix = ADMISSION.len() + 1 + PROMPT.len() + workspace.len();
+        let header_bytes = prefix + if agent { OPEN_TOOL.len() } else { OPEN_JSON.len() };
         let configured = app.context.trigger_bytes.map(|b| (b as usize).saturating_sub(header_bytes));
         let page = app.tuning.reflection_page_kib as usize * 1024;
-        let learned_bytes = learned.as_ref().filter(|r| r.3 == capacity_key).map(|r| r.2 as usize);
-        let bound = [configured, learned_bytes, (page > 0).then_some(page)].into_iter().flatten().min();
+        // A completed queue must not impose an old, possibly tiny width on
+        // new work. The resume offset, unlike sizing, survives a model change.
+        let active = learned.as_ref().filter(|r| {
+            !r.get::<&str, _>("source_id").is_empty() && r.get::<&str, _>("capacity_key") == capacity_key
+        });
+        let learned_bytes = active.map(|r| r.get::<i64, _>("page_bytes") as usize);
+        let context = active.and_then(|r| r.get::<Option<i64>, _>("context_bytes")).map(|n| n as usize);
+        let ceiling = [configured, context, (page > 0).then_some(page)].into_iter().flatten().min();
+        let bound = ceiling.into_iter().chain(learned_bytes).min();
         // Goal and existing records are context, not fresh evidence. Omit the
         // goal on a tightly constrained retry; its canonical owner is untouched.
         if bound.is_some_and(|n| goal.text.len() >= n) { goal.text.clear(); }
-        let overhead = header_bytes + goal.text.len();
-        // A finished task is the natural evidence interval. Use its measured
-        // successful request size as the next work quantum when available.
-        let observed: Option<i64> = sqlx::query_scalar(
-            "SELECT MAX(q.reserved_tokens) FROM memory_reflection_requests q JOIN memory_jobs j ON j.id=q.job_id
-             WHERE j.task_id=? AND q.input_tokens IS NOT NULL")
-            .bind(task_id.to_string()).fetch_one(&self.store.pool).await?;
-        let allowance = bound.map(|b| b.saturating_sub(goal.text.len())).unwrap_or(usize::MAX)
-            .min(observed.map_or(usize::MAX, |bytes| bytes as usize));
+        let overhead = prefix + goal.text.len();
+        // Reservations include fixed prompt bytes and optional output tokens.
+        // They are accounting entries, not a measured evidence capacity.
+        let allowance = bound.map_or(usize::MAX, |b| b.saturating_sub(goal.text.len()));
         let mut evidence: Vec<MemoryEvidence> = Vec::new();
         let mut views = Vec::new();
         let mut through = 0;
         let mut offset = 0;
         let mut next = None;
-        let mut more = false;
         let mut used = 0usize;
         let mut rows = sqlx::query("SELECT evidence_row,body FROM memory_pending_evidence WHERE task_id=? ORDER BY evidence_row")
             .bind(task_id.to_string()).fetch(&self.store.pool);
         while let Some(row) = rows.try_next().await? {
             let body: &str = row.get("body");
             let mut entry: MemoryEvidence = serde_json::from_str(body)?;
-            let mut view = evidence::view(&entry, &goal.text, &app.tuning);
+            if evidence.is_empty() {
+                offset = learned.as_ref().filter(|r| r.get::<&str, _>("source_id") == entry.id)
+                    .map_or(0, |r| r.get::<i64, _>("next_char") as usize);
+            }
+            // A continuation always sends the byte-exact tail. Do not parse
+            // and rank the whole original just to throw the preview away.
+            let continuing = evidence.is_empty() && offset > 0;
+            let mut view = if continuing { serde_json::Value::Null } else {
+                evidence::view(&entry, &goal.text, &app.tuning)
+            };
             let mut bytes = serde_json::to_string(&view)?.len();
             if !evidence.is_empty() && bytes > allowance.saturating_sub(used) {
-                more = true;
+                next = Some((entry.id, 0));
                 break;
             }
-            if evidence.is_empty() {
-                offset = learned.as_ref().filter(|r|r.0==entry.id).map_or(0, |r|r.1 as usize);
+            if evidence.is_empty() && (continuing || bytes > allowance) {
                 let start = entry.content.char_indices().nth(offset).map_or(entry.content.len(), |(i,_)|i);
                 let rest = &entry.content[start..];
-                if bound.is_some() && (bytes > allowance || offset > 0) {
-                    let mut end = allowance.min(rest.len());
-                    while !rest.is_char_boundary(end) { end -= 1; }
-                    if end == 0 { end = rest.chars().next().map_or(0,char::len_utf8); }
-                    if end < rest.len() { next=Some(offset+rest[..end].chars().count()); more=true; }
+                let mut end = allowance.min(rest.len());
+                while !rest.is_char_boundary(end) { end -= 1; }
+                if end == 0 { end = rest.chars().next().map_or(0, char::len_utf8); }
+                if end < rest.len() {
+                    next = Some((entry.id.clone(), offset + rest[..end].chars().count()));
+                }
+                if continuing || next.is_some() {
                     entry.content = rest[..end].to_owned();
-                    entry.truncated |= next.is_some() || offset>0;
-                } else if offset>0 { entry.content=rest.to_owned(); entry.truncated=true; }
-                if next.is_some() || offset > 0 {
-                    // Continue an already paged original byte-for-byte.
+                    entry.truncated = true;
                     view = serde_json::json!({"id":entry.id, "kind":entry.kind, "content":entry.content, "truncated":true});
                     bytes = serde_json::to_string(&view)?.len();
                 }
@@ -553,14 +607,25 @@ impl MemoryService {
         };
         let smaller_page = (page_bytes > 1 && payload > 0)
             .then(|| (page_bytes.min(payload) / 2).max(1));
-        let project = scope(&workspace);
+        let mut remaining = overhead.min(allowance.saturating_sub(used));
+        let mut batch = ReflectionBatch {
+            through, offset, next, page_bytes, smaller_page, capacity_key,
+            ceiling: ceiling.unwrap_or(i64::MAX as usize).max(1),
+            status: task.status, project: scope(&workspace), goal, evidence, views,
+            existing: Vec::new(), pointers: Default::default(), archived_claims: Vec::new(),
+        };
+        // A full page has no space for previous decisions. Avoid scanning,
+        // deserializing and ranking the whole project for an empty result.
+        if remaining == 0 { return Ok(Some(batch)); }
+        let project = &batch.project;
+        let evidence = &batch.evidence;
         let mut records: Vec<MemoryRecord> = sqlx::query_scalar::<_, String>(
             "SELECT body FROM memory_records r WHERE scope IN (?,'global')
              AND status IN ('active','tentative','conflict')
              AND NOT EXISTS(SELECT 1 FROM memory_sources s
                LEFT JOIN memory_evidence e ON e.id=s.source_id LEFT JOIN tasks t ON t.id=e.task_id
                WHERE s.memory_id=r.id AND (t.id IS NULL OR t.memory_enabled=0))",
-        ).bind(&project).fetch_all(&self.store.pool).await?.into_iter()
+        ).bind(project).fetch_all(&self.store.pool).await?.into_iter()
             .map(|body| serde_json::from_str(&body)).collect::<std::result::Result<_,_>>()?;
         // Older records materialized only the newest source IDs in their JSON.
         // The relation table owns the complete chain, including earlier sources.
@@ -575,17 +640,15 @@ impl MemoryService {
                 for id in ids { if !record.source_ids.contains(&id) { record.source_ids.push(id); } }
             }
         }
-        let mut existing = reflection_candidates(&goal, &evidence, records);
+        let mut existing = reflection_candidates(&batch.goal, evidence, records);
         // Existing decisions compete for the remaining request space. When
         // no provider cap is known, amortize at most the fixed request prefix
         // in comparison material, independent of a corpus item count.
-        let mut remaining = overhead.min(allowance.saturating_sub(used));
-        let mut pointers = std::collections::HashSet::new();
         existing.retain(|record| {
             let pointer_bytes = record.id.len() + record.title.len() + record.scope.len();
             if pointer_bytes > remaining { return false; }
             remaining -= pointer_bytes;
-            if record.content.len() > remaining { pointers.insert(record.id.clone()); }
+            if record.content.len() > remaining { batch.pointers.insert(record.id.clone()); }
             else { remaining -= record.content.len(); }
             true
         });
@@ -605,26 +668,17 @@ impl MemoryService {
              GROUP BY r.id ORDER BY COUNT(*) DESC,r.id",
         )
         .bind(serde_json::to_string(&source_ids)?)
-        .bind(&project)
+        .bind(project)
         .fetch_all(&self.store.pool)
         .await?;
-        let archived_claims = archived_claims.into_iter().filter(|(title, reason)| {
+        batch.archived_claims = archived_claims.into_iter().filter(|(title, reason)| {
             let bytes = title.len() + reason.len();
             if bytes > remaining { return false; }
             remaining -= bytes;
             true
         }).collect();
-        Ok(Some(ReflectionBatch {
-            through, offset, next, page_bytes, smaller_page, capacity_key, pointers,
-            more,
-            status: task.status,
-            project,
-            goal,
-            evidence,
-            views,
-            existing,
-            archived_claims,
-        }))
+        batch.existing = existing;
+        Ok(Some(batch))
     }
 
     async fn apply_reflection(
@@ -632,6 +686,7 @@ impl MemoryService {
         task_id: TaskId,
         batch: &ReflectionBatch,
         changes: Vec<MemoryProposal>,
+        progress: EvidenceProgress<'_>,
     ) -> Result<()> {
         let current = self.store.load_app_settings().await?.memory;
         if !current.enabled
@@ -668,10 +723,6 @@ impl MemoryService {
                 witnessed_text(e).is_some_and(|text|witness_range(&text,&p.consequence_quote).is_some()) ||
                 serde_json::from_str::<serde_json::Value>(&e.content).ok().and_then(|v|v["step"]["command"].as_str().and_then(|c|witness_range(c,&p.consequence_quote))).is_some())
         })).collect();
-        let progress = match batch.next {
-            Some(next) => EvidenceProgress::Page { source: &batch.evidence[0].id, next, bytes: batch.page_bytes, capacity_key: &batch.capacity_key },
-            None => EvidenceProgress::Through(batch.through),
-        };
         self.commit_reflection(task_id, &batch.project, changes, &batch.existing, progress).await
     }
 
@@ -855,20 +906,25 @@ impl MemoryService {
             }
         }
         match progress {
-            EvidenceProgress::Page { source, next, bytes, capacity_key } => {
-                sqlx::query(SAVE_PAGE)
-                    .bind(task.to_string()).bind(source).bind(next as i64).bind(bytes as i64).bind(capacity_key).execute(&mut *tx).await?;
-            }
-            EvidenceProgress::Through(row) => {
-                sqlx::query("UPDATE memory_reflection_pages SET source_id='',next_char=0 WHERE task_id=?")
-                    .bind(task.to_string()).execute(&mut *tx).await?;
-                sqlx::query(
-                    "INSERT INTO memory_reflection_progress VALUES(?,?)
-                     ON CONFLICT(task_id) DO UPDATE SET through_row=MAX(through_row,excluded.through_row)",
-                ).bind(task.to_string()).bind(row).execute(&mut *tx).await?;
-                sqlx::query("DELETE FROM memory_reflection_consumed WHERE task_id=? AND source_id IN
-                             (SELECT id FROM memory_evidence WHERE task_id=? AND rowid<=?)")
-                    .bind(task.to_string()).bind(task.to_string()).bind(row).execute(&mut *tx).await?;
+            EvidenceProgress::Batch { through, resume } => {
+                if let Some(page) = resume {
+                    sqlx::query(SAVE_PAGE)
+                        .bind(task.to_string()).bind(page.source).bind(page.offset as i64)
+                        .bind(page.bytes as i64).bind(page.capacity_key).execute(&mut *tx).await?;
+                } else {
+                    // End of queue also retires its learned context constraint.
+                    sqlx::query("DELETE FROM memory_reflection_pages WHERE task_id=?")
+                        .bind(task.to_string()).execute(&mut *tx).await?;
+                }
+                if let Some(row) = through {
+                    sqlx::query(
+                        "INSERT INTO memory_reflection_progress VALUES(?,?)
+                         ON CONFLICT(task_id) DO UPDATE SET through_row=MAX(through_row,excluded.through_row)",
+                    ).bind(task.to_string()).bind(row).execute(&mut *tx).await?;
+                    sqlx::query("DELETE FROM memory_reflection_consumed WHERE task_id=? AND source_id IN
+                                 (SELECT id FROM memory_evidence WHERE task_id=? AND rowid<=?)")
+                        .bind(task.to_string()).bind(task.to_string()).bind(row).execute(&mut *tx).await?;
+                }
             }
             EvidenceProgress::Consumed(_) => {
                 sqlx::query("INSERT OR IGNORE INTO memory_reflection_consumed(source_id,task_id)

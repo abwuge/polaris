@@ -89,6 +89,14 @@ test('runtime reflection pages and per-request timeout share one validated draft
   await budget.fill('0');
   await expect(save).toBeEnabled();
   await budget.fill('16');
+  await page.getByRole('searchbox').fill('reflection_recovery_pct');
+  const recovery = page.locator('#runtime-reflection_recovery_pct');
+  await expect(recovery).toHaveValue('50');
+  await recovery.fill('101');
+  await expect(save).toBeDisabled();
+  await recovery.fill('0');
+  await expect(save).toBeEnabled();
+  await recovery.fill('60');
   await page.locator('[data-settings-tab="memory"]').click();
   await page.getByText('Recall & Reflection Limits', { exact: true }).click();
   const timeout = page.locator('#mem-timeout');
@@ -105,6 +113,7 @@ test('runtime reflection pages and per-request timeout share one validated draft
   await save.click();
   await expect.poll(() => saved.length).toBe(1);
   expect(saved[0].tuning.reflection_page_kib).toBe(16);
+  expect(saved[0].tuning.reflection_recovery_pct).toBe(60);
   expect(saved[0].memory.reflection_timeout_secs).toBe(45);
 });
 

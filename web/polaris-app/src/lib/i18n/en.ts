@@ -980,6 +980,8 @@ export const enMessages = {
   "tuning.hint.embedding_timeout_secs": "Limits a single request to the remote embedding service.",
   "tuning.field.reflection_page_kib": "Reflection page budget",
   "tuning.hint.reflection_page_kib": "Budgets the goal, evidence and related memories per page, excluding fixed instructions and the outer JSON wrapper. After a timeout or context overflow, a smaller page resumes at the same position. Set 0 to remove this extra cap.",
+  "tuning.field.reflection_recovery_pct": "Reflection page recovery threshold",
+  "tuning.hint.reflection_recovery_pct": "After a reduction, double the next page if a successful page takes at most this percentage of the request timeout. Configured and learned context limits still apply. Set 0 to disable growth for this queue.",
   "tuning.field.reflection_preview_kib": "Evidence excerpt size",
   "tuning.hint.reflection_preview_kib": "Limits excerpts used to extract durable memories.",
   "tuning.field.reflection_diagnostic_kib": "Diagnostic excerpt size",
