@@ -53,7 +53,7 @@ async fn reflection_agent_opens_and_grounds_an_original_in_one_assignment() {
     assert_eq!(job.cached_input_tokens, Some(12));
     assert_eq!(job.unconfirmed_tokens, 0);
     assert_eq!(snapshot.records.len(), 1);
-    assert_eq!(snapshot.records[0].source_ids, [source.id]);
+    assert_eq!(snapshot.records[0].source_ids, [source.id.as_str()]);
     let assignments = script.assignments.lock().unwrap();
     assert_eq!(assignments.len(), 1);
     let assignment = &assignments[0];
@@ -61,6 +61,9 @@ async fn reflection_agent_opens_and_grounds_an_original_in_one_assignment() {
     assert_eq!(assignment.tools.len(), 1);
     assert_eq!(assignment.tools[0]["name"], "open_evidence");
     assert!(assignment.instructions.contains("call the open_evidence tool"));
+    assert!(assignment.instructions.contains(r#""excerpted":true"#));
+    assert!(assignment.instructions.contains(r#""truncated":true fragment without that flag cannot be opened"#));
+    assert!(!assignment.instructions.contains(&source.id));
     assert!(!assignment.instructions.contains(r#"{"open_evidence":"#));
     assert!(!assignment.goal.contains("unique_branch"));
     let replies = script.replies.lock().unwrap();
