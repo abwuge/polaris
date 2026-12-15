@@ -442,3 +442,62 @@ async fn zero_recovery_holds_the_width_but_a_changed_model_keeps_only_the_offset
         assert!(original.starts_with(&accepted));
     }
 }
+
+#[tokio::test]
+async fn reflection_settles_a_terminal_receipt_independently_of_accepting_the_answer() {
+    use polaris_plugin_sdk::agent::AgentEvent::Finished;
+    let partial = TokenUsage { output_tokens: 3, ..Default::default() };
+    for (terminal, billed) in [
+        (finish(), true),
+        (Finished { usage: None }, false),
+        (Finished { usage: Some(partial) }, false),
+    ] {
+        let (_dir, service, task) = setup().await;
+        let source = enqueue(&service, task).await;
+        let script = Script::new(vec![
+            vec![terminal], // No final text: the page is not committed.
+            vec![Text(r#"{"changes":[]}"#.into()), finish()],
+        ]);
+        let job = || Some((script.clone() as Arc<dyn LlmClient>, binding()));
+        assert!(service.process_next_job(job()).await.unwrap());
+        let failed = service.snapshot(None, None).await.unwrap().jobs.remove(0);
+        assert_eq!(failed.status, "pending");
+        assert_eq!(failed.input_tokens, billed.then_some(40));
+        assert_eq!(failed.output_tokens, billed.then_some(3));
+        assert_eq!(failed.cached_input_tokens, billed.then_some(12));
+        assert_eq!(failed.tokens_used, if billed { 43 } else { failed.unconfirmed_tokens });
+        assert_eq!(failed.unconfirmed_tokens == 0, billed);
+        let pending = service.store.memory_reflection_evidence(task, 1).await.unwrap();
+        assert_eq!(pending[0].1.id, source.id);
+        sqlx::query("UPDATE memory_jobs SET next_run=unixepoch()-1 WHERE id=?")
+            .bind(&failed.id).execute(&service.store.pool).await.unwrap();
+        assert!(service.process_next_job(job()).await.unwrap());
+        let done = service.snapshot(None, None).await.unwrap().jobs.remove(0);
+        assert_eq!(done.status, "completed");
+        assert_eq!(done.tokens_used, failed.tokens_used + 43);
+        assert_eq!(done.unconfirmed_tokens, failed.unconfirmed_tokens);
+        assert_eq!(done.cached_input_tokens, Some(if billed { 24 } else { 12 }));
+        let daily: i64 = sqlx::query_scalar("SELECT SUM(tokens) FROM memory_budget")
+            .fetch_one(&service.store.pool).await.unwrap();
+        assert_eq!(daily, i64::from(done.tokens_used));
+    }
+}
+
+#[tokio::test]
+async fn an_output_only_receipt_cannot_release_the_reflection_reservation() {
+    use polaris_plugin_sdk::agent::AgentEvent::Finished;
+    let (_dir, service, task) = setup().await;
+    enqueue(&service, task).await;
+    let script = Script::new(vec![vec![
+        Text(r#"{"changes":[]}"#.into()),
+        Finished { usage: Some(TokenUsage {
+            output_tokens: 3, cached_input_tokens: Some(0), ..Default::default()
+        }) },
+    ]]);
+    assert!(service.process_next_job(Some((script, binding()))).await.unwrap());
+    let job = service.snapshot(None, None).await.unwrap().jobs.remove(0);
+    assert_eq!(job.status, "completed");
+    assert!(job.unconfirmed_tokens > 3);
+    assert_eq!(job.tokens_used, job.unconfirmed_tokens);
+    assert_eq!(job.cached_input_tokens, None);
+}

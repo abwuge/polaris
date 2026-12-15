@@ -1031,22 +1031,28 @@ impl MemoryService {
                 client.complete(request).await.map(|response| (response.text, response.usage))
             }
         };
-        let (text, usage) = tokio::time::timeout(Duration::from_secs(settings.reflection_timeout_secs), operation)
+        let result = tokio::time::timeout(Duration::from_secs(settings.reflection_timeout_secs), operation)
             .await
-            .map_err(|_| StoreError::Invalid(TIMED_OUT.into()))?
-            .map_err(|e| match e {
-                LlmError::ContextLength => StoreError::Invalid(CONTEXT_REJECTED.into()),
-                LlmError::Transient { kind: crate::llm::TransientKind::Timeout, .. } =>
-                    StoreError::Invalid(TIMED_OUT.into()),
-                other => StoreError::Invalid(format!("reflection provider failed: {other}")),
-            })?;
-        let reported = usage.total();
-        let tokens = if reported == 0 {
-            usage_estimate
-        } else {
-            reported
+            .map_err(|_| StoreError::Invalid(TIMED_OUT.into()))?;
+        // A terminal receipt can be authoritative even when the answer is
+        // unusable. Settle it once, without accepting or advancing the page.
+        let usage = match &result {
+            Ok((_, usage)) => Some(*usage),
+            Err(LlmError::Incomplete { usage }) => *usage,
+            Err(_) => None,
         };
-        // Reconcile successful responses with reported usage; failures retain the reserve.
+        let answer = result.map(|(text, _)| text).map_err(|e| match e {
+            LlmError::ContextLength => StoreError::Invalid(CONTEXT_REJECTED.into()),
+            LlmError::Transient { kind: crate::llm::TransientKind::Timeout, .. } =>
+                StoreError::Invalid(TIMED_OUT.into()),
+            other => StoreError::Invalid(format!("reflection provider failed: {other}")),
+        });
+        // Match the task ledger: a missing or output-only receipt does
+        // not release the input reservation or imply a cache miss.
+        let Some(usage) = usage.filter(|u| u.input_tokens > 0) else {
+            return answer.map(|text| (text, usage_estimate));
+        };
+        let tokens = usage.total();
         let delta = tokens as i64 - usage_estimate as i64;
         let mut budget_tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("UPDATE memory_budget SET tokens=tokens+? WHERE day=?")
@@ -1056,8 +1062,8 @@ impl MemoryService {
             .await?;
         if let Some((id, seq)) = job_id.zip(request_seq) {
             sqlx::query("UPDATE memory_reflection_requests SET input_tokens=?,output_tokens=?,cached_tokens=? WHERE seq=?")
-                .bind((reported > 0).then_some(usage.input_tokens))
-                .bind((reported > 0).then_some(usage.output_tokens))
+                .bind(usage.input_tokens)
+                .bind(usage.output_tokens)
                 .bind(usage.cached_input_tokens)
                 .bind(seq)
                 .execute(&mut *budget_tx)
@@ -1074,7 +1080,7 @@ impl MemoryService {
                 .await?;
         }
         budget_tx.commit().await?;
-        Ok((text, tokens))
+        answer.map(|text| (text, tokens))
     }
     pub(super) async fn prepare_proposal(
         &self,
