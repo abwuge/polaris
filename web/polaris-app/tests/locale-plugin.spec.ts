@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -132,4 +133,46 @@ test('built Chinese locale plugin translates UI, persists language switching, an
   await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
   await expect(page.getByRole('navigation', { name: '设置分类' })).toBeVisible();
   await expect(page.getByRole('switch', { name: /简体中文/ })).toBeChecked();
+});
+
+test('same-ID locale updates replace stale translations without refetching unchanged bundles', async ({ page }) => {
+  const { manifest, source } = loadBuiltChinesePlugin();
+  const current = '反思页恢复阈值';
+  const previous = '旧版反思页阈值';
+  let active = source.replace(current, previous);
+  expect(active).not.toBe(source);
+  let downloads = 0;
+  let lists = 0;
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'list_plugins') {
+        lists++;
+        const web_sha256 = createHash('sha256').update(active).digest('hex');
+        const info = { manifest, enabled: true, config: {}, error: null, web_sha256 };
+        return { type: 'plugin_list', plugins: [info] };
+      }
+      if (command.type === 'get_plugin_web' && command.id === manifest.id) {
+        downloads++;
+        return { type: 'plugin_web', source: active };
+      }
+    },
+  });
+  async function checkLabel(label: string) {
+    await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
+    await page.locator('.footer-settings-btn').click();
+    await page.locator('[data-settings-tab="runtime"]').click();
+    await page.getByRole('searchbox').fill('reflection_recovery_pct');
+    await expect(page.getByRole('spinbutton', { name: label, exact: true })).toHaveValue('50');
+  }
+  await checkLabel(previous);
+  expect(downloads).toBe(1);
+  active = source;
+  await page.reload();
+  await checkLabel(current);
+  expect(downloads).toBe(2);
+  const before = lists;
+  await page.reload();
+  await expect.poll(() => lists).toBeGreaterThan(before);
+  await checkLabel(current);
+  expect(downloads).toBe(2);
 });

@@ -13,21 +13,20 @@ interface CompiledTemplate {
   translation: string;
 }
 
-interface StoredEntry {
-  id: string;
-  plugin: LocalePlugin;
-  source: string;
-  serverManaged: boolean;
-  compiledTemplates: CompiledTemplate[];
-}
-
 interface PersistedLocalePlugin {
   id: string;
   source: string;
-  serverManaged?: boolean;
+  serverManaged: boolean;
+  web_sha256?: string;
+}
+
+interface StoredEntry extends PersistedLocalePlugin {
+  plugin: LocalePlugin;
+  compiledTemplates: CompiledTemplate[];
 }
 
 export interface ServerPluginLike {
+  web_sha256?: string;
   manifest: {
     id: string;
     kind: string;
@@ -191,6 +190,7 @@ class I18nStore {
       id: entry.id,
       source: entry.source,
       serverManaged: entry.serverManaged,
+      web_sha256: entry.web_sha256,
     }));
     localStorage.setItem(STORAGE_PLUGINS, JSON.stringify(data));
   }
@@ -235,6 +235,7 @@ class I18nStore {
           plugin,
           source: item.source,
           serverManaged: Boolean(item.serverManaged),
+          web_sha256: item.web_sha256,
           compiledTemplates: compileDynamicTemplates(plugin.dynamicTemplates),
         });
       } catch (error) {
@@ -302,10 +303,10 @@ class I18nStore {
     fetchSource: (id: string) => Promise<string>,
   ): Promise<void> {
     const generation = ++this.#syncGeneration;
-    const enabledIds = new Set(
+    const enabled = new Map(
       serverPlugins
         .filter((p) => p.manifest.kind === "locale" && p.manifest.browser_extension && p.enabled)
-        .map((p) => p.manifest.id),
+        .map((p) => [p.manifest.id, p.web_sha256] as const),
     );
     const knownServerIds = new Set(
       serverPlugins
@@ -315,24 +316,23 @@ class I18nStore {
 
     let changed = false;
     for (const [id, entry] of [...this.#entries.entries()]) {
-      if ((entry.serverManaged && !enabledIds.has(id)) || (knownServerIds.has(id) && !enabledIds.has(id))) {
+      if ((entry.serverManaged || knownServerIds.has(id)) && !enabled.has(id)) {
         this.#entries.delete(id);
         changed = true;
       }
     }
 
-    for (const id of enabledIds) {
+    for (const [id, web_sha256] of enabled) {
       const existing = this.#entries.get(id);
-      if (existing) {
-        if (!existing.serverManaged) {
-          this.#entries.set(id, { ...existing, serverManaged: true });
-          changed = true;
-        }
-        continue;
-      }
+      if (web_sha256 && existing?.serverManaged && existing.web_sha256 === web_sha256) continue;
       try {
         const source = await fetchSource(id);
         if (generation !== this.#syncGeneration) return;
+        if (existing?.source === source) {
+          this.#entries.set(id, { ...existing, serverManaged: true, web_sha256 });
+          changed = true;
+          continue;
+        }
         const plugin = await loadLocaleModule(source);
         if (generation !== this.#syncGeneration) return;
         if (plugin.id !== id) continue;
@@ -341,6 +341,7 @@ class I18nStore {
           plugin,
           source,
           serverManaged: true,
+          web_sha256,
           compiledTemplates: compileDynamicTemplates(plugin.dynamicTemplates),
         });
         changed = true;
@@ -364,8 +365,8 @@ class I18nStore {
     } else if (storedLocale && storedLocale !== "en" && this.#findByLocale(storedLocale)) {
       this.#locale = storedLocale;
       setDocumentLang(storedLocale);
-    } else if (storedLocale === null && this.#locale === "en" && enabledIds.size === 1) {
-      const [onlyId] = enabledIds;
+    } else if (storedLocale === null && this.#locale === "en" && enabled.size === 1) {
+      const [onlyId] = enabled.keys();
       const only = this.#entries.get(onlyId);
       if (only) {
         this.#locale = only.plugin.locale;

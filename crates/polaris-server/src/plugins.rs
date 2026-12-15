@@ -92,6 +92,7 @@ impl PackageUpload {
 #[derive(Clone)]
 struct Entry {
     manifest: PluginManifest,
+    web_sha256: Option<String>,
     settings: Settings,
     worker: Option<Arc<Worker>>,
     error: Option<String>,
@@ -180,7 +181,14 @@ impl Plugins {
         anyhow::ensure!(manifest.id == name, "Plugin directory does not match manifest ID");
         let settings: Settings = serde_json::from_slice(&fs::read(self.data_path(name).join(SETTINGS))?)?;
         validate_config(&manifest, &settings.config)?;
-        let mut entry = Entry { manifest, settings, worker: None, error: None };
+        // Same package ID and schema version can carry new translations.
+        // Compute once on activation, never on each list or reconnect.
+        let web_sha256 = if manifest.browser_extension {
+            Some(polaris_runtime::util::hash(&read_web_source(path)?))
+        } else {
+            None
+        };
+        let mut entry = Entry { manifest, web_sha256, settings, worker: None, error: None };
         if entry.settings.enabled && entry.manifest.kind.has_worker() {
             match self.start(path, &entry.manifest, &entry.settings.config).await {
                 Ok(worker) => entry.worker = Some(worker),
@@ -204,6 +212,7 @@ impl Plugins {
             });
             PluginInfo {
                 manifest: entry.manifest.clone(),
+                web_sha256: entry.web_sha256.clone(),
                 enabled,
                 config: entry.settings.config.clone(),
                 error,
@@ -245,6 +254,7 @@ impl Plugins {
         let staged = tempfile::Builder::new().prefix(".install-").tempdir_in(&self.root)?;
         let path = staged.path().to_owned();
         let (manifest, source) = tokio::task::spawn_blocking(move || unpack_package(file, &path)).await??;
+        let web_sha256 = source.as_deref().map(polaris_runtime::util::hash);
         let id = &manifest.id;
         let _operation = self.operation(id).await;
         let data = self.data_path(id);
@@ -269,7 +279,7 @@ impl Plugins {
             // Reserve identity and capability, then release the shared map before any RPC.
             fs::rename(staged.path(), &installed)?;
             entries.insert(id.clone(), Entry {
-                manifest: manifest.clone(), settings: settings.clone(), worker: None,
+                manifest: manifest.clone(), web_sha256: web_sha256.clone(), settings: settings.clone(), worker: None,
                 error: Some("安装中".into()),
             });
         }
@@ -288,7 +298,7 @@ impl Plugins {
         let mut entries = self.entries.lock().await;
         match result {
             Ok(worker) => {
-                entries.insert(id.clone(), Entry { manifest: manifest.clone(), settings, worker, error: None });
+                entries.insert(id.clone(), Entry { manifest: manifest.clone(), web_sha256, settings, worker, error: None });
                 self.publish(&entries);
                 Ok((manifest, source))
             }
@@ -320,7 +330,7 @@ impl Plugins {
         }
         {
             let mut entries = self.entries.lock().await;
-            entries.insert(id.to_owned(), Entry { manifest: entry.manifest, settings, worker, error: None });
+            entries.insert(id.to_owned(), Entry { manifest: entry.manifest, web_sha256: entry.web_sha256, settings, worker, error: None });
             self.publish(&entries);
         }
         if let Some(previous) = entry.worker { previous.stop(); }
@@ -370,9 +380,7 @@ impl Plugins {
         let entries = self.entries.lock().await;
         let entry = entries.get(id).context("找不到此插件")?;
         anyhow::ensure!(entry.manifest.browser_extension, "此插件没有浏览器组件");
-        let file = self.root.join(id).join(WEB);
-        anyhow::ensure!(fs::metadata(&file)?.len() <= MAX_WEB_BYTES as u64, "浏览器组件过大");
-        Ok(fs::read_to_string(file)?)
+        read_web_source(&self.root.join(id))
     }
 
     pub async fn agent_usage(&self, profile: &polaris_core::ProviderProfile) -> Result<Vec<AgentUsageGroup>> {
@@ -561,6 +569,12 @@ fn valid_locale_tag(tag: &str) -> bool {
     parts.all(|part| {
         (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
     })
+}
+
+fn read_web_source(path: &Path) -> Result<String> {
+    let file = path.join(WEB);
+    anyhow::ensure!(fs::metadata(&file)?.len() <= MAX_WEB_BYTES as u64, "浏览器组件过大");
+    Ok(fs::read_to_string(file)?)
 }
 
 fn read_manifest(path: &Path) -> Result<PluginManifest> {
@@ -931,14 +945,21 @@ mod tests {
         assert!(source.as_deref().unwrap().contains("locale-zh-cn"));
         assert!(plugins.web_source("locale-zh-cn").await.unwrap().contains("messages"));
 
+        let original = source.unwrap();
+        let digest = polaris_runtime::util::hash(&original);
+        assert_eq!(plugins.list().await[0].web_sha256.as_ref(), Some(&digest));
         plugins.set_enabled("locale-zh-cn", false).await.unwrap();
         assert!(!plugins.list().await.iter().find(|p| p.manifest.id == "locale-zh-cn").unwrap().enabled);
 
         plugins.set_enabled("locale-zh-cn", true).await.unwrap();
+        assert_eq!(plugins.list().await[0].web_sha256.as_ref(), Some(&digest));
+        let updated = format!("{original}\n// revised translations");
+        fs::write(plugins.root.join("locale-zh-cn").join(WEB), &updated).unwrap();
         let (reopened, _, _) = setup(tmp.path()).await;
         let info = reopened.list().await.into_iter().find(|p| p.manifest.id == "locale-zh-cn").unwrap();
         assert!(info.enabled);
         assert_eq!(info.manifest.kind, PluginKind::Locale);
+        assert_eq!(info.web_sha256, Some(polaris_runtime::util::hash(&updated)));
         reopened.remove("locale-zh-cn").await.unwrap();
         assert!(reopened.list().await.is_empty());
     }

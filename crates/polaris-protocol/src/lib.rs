@@ -313,6 +313,10 @@ pub struct PluginManifest {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct PluginInfo {
     pub manifest: PluginManifest,
+    /// Cache identity of the installed browser module, not the manifest schema version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub web_sha256: Option<String>,
     pub enabled: bool,
     pub config: BTreeMap<String, String>,
     pub error: Option<String>,
