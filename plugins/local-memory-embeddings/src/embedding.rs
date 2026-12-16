@@ -1,7 +1,7 @@
 //! Pinned model assets and one priority encoder owned by a disposable process.
 fn hash(text: &str) -> String { format!("{:x}", Sha256::digest(text.as_bytes())) }
 use fastembed::{
-    InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel,
+    EmbeddingModel, InitOptionsUserDefined, Pooling, TextEmbedding, TextInitOptions, TokenizerFiles, UserDefinedEmbeddingModel,
 };
 use futures_util::StreamExt;
 use polaris_plugin_sdk::plugin_io::PluginConfiguration;
@@ -564,6 +564,26 @@ fn verify_file(path: &Path, expected: &str) -> bool {
     }
     format!("{:x}", digest.finalize()) == expected
 }
+// FastEmbed's pinned text model has a file-backed loader for cached assets.
+// Build only temporary hard links to the already verified files; don't copy
+// the ONNX weights or replace the download/verification path.
+fn fastembed_snapshot(dir: &Path) -> std::io::Result<tempfile::TempDir> {
+    use std::fs;
+    let manifest: Manifest = serde_json::from_str(include_str!("model-manifest.json"))?;
+    let cache = tempfile::Builder::new().prefix(".encoder-").tempdir_in(dir)?;
+    let repo = cache.path().join(format!("models--{}", manifest.repo.replace('/', "--")));
+    let snapshot = repo.join("snapshots").join(&manifest.revision);
+    for name in manifest.files.keys() {
+        let entry = snapshot.join(name);
+        fs::create_dir_all(entry.parent().expect("model assets have a parent"))?;
+        fs::hard_link(dir.join(name).canonicalize()?, entry)?;
+    }
+    let refs = repo.join("refs");
+    fs::create_dir_all(&refs)?;
+    fs::write(refs.join("main"), manifest.revision)?;
+    Ok(cache)
+}
+
 fn load_model(dir: &Path, settings: &LocalConfig) -> Result<TextEmbedding, String> {
     let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| e.to_string());
     let config = read("config.json")?;
@@ -571,6 +591,19 @@ fn load_model(dir: &Path, settings: &LocalConfig) -> Result<TextEmbedding, Strin
     let model_window = metadata["max_position_embeddings"].as_u64()
         .and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0)
         .ok_or("invalid model position window")?;
+    if let Ok(cache) = fastembed_snapshot(dir) {
+        // The disposable encoder pins Hub access to the local cache. All five
+        // files are verified by Assets before initializing this subprocess.
+        let local = TextInitOptions::new(EmbeddingModel::MultilingualE5Small)
+            .with_cache_dir(cache.path().to_owned())
+            .with_show_download_progress(false)
+            .with_max_length(model_window)
+            .with_intra_threads(settings.cpu_threads);
+        if let Ok(model) = TextEmbedding::try_new(local) {
+            return Ok(model);
+        }
+    }
+    // Custom directories may be read-only or on a filesystem without links.
     let model = UserDefinedEmbeddingModel::new(
         read("onnx/model.onnx")?,
         TokenizerFiles {
