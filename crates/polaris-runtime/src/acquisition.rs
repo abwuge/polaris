@@ -52,7 +52,6 @@ pub(crate) struct Frame {
     pub task_tokens_left: Option<u64>,
     pub seen: Arc<BTreeSet<String>>,
     pub follows_delivery: bool,
-    pub edit_receipt: Option<uuid::Uuid>,
     pub files: Arc<BTreeMap<String, FileRead>>,
     pub accepted_files: std::sync::Arc<std::sync::Mutex<Vec<FileRead>>>,
     pub opening_delegation: bool,

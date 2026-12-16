@@ -1,6 +1,5 @@
 //! Autonomous, reversible memory. No human approval states exist here.
 use crate::llm::capacity::{Room,ObservedContext};
-mod delivery;
 mod dreaming;
 pub mod embedding;
 mod live_reflection;
@@ -48,13 +47,11 @@ struct HistoryValidation {
     search_cursor: Option<Option<String>>,
     unavailable_read: bool,
     source_indices: Vec<usize>,
-    reference: Option<delivery::Selected>,
 }
 
 #[derive(Default)]
 struct RecallInput<'a> {
     prior: Option<&'a RecallHistory>,
-    reference: Option<&'a delivery::Selected>,
     visible_context: &'a [&'a str],
     lookup: Option<&'a crate::executor::MemoryLookup>,
     projection: Option<RecallProjection>,
@@ -68,18 +65,6 @@ struct RecallInput<'a> {
 enum RecallProjection {
     Packet,
     Updates,
-}
-
-fn project_item(
-    record: &MemoryRecord, role: AgentRole, content: String, range: std::ops::Range<usize>,
-    source_ids: Vec<String>, reason: String,
-) -> ContextItem {
-    ContextItem {
-        memory_id: record.id.clone(), version: record.version, title: record.title.clone(), content,
-        content_start: range.start as u32, content_total: range.end as u32,
-        confidence: record.confidence, status: record.status.clone(),
-        source_ids, purpose: format!("{role:?}: {:?}", record.purpose), reason,
-    }
 }
 
 fn packet_message(packet: &ContextPacket) -> serde_json::Result<String> {
@@ -128,11 +113,11 @@ impl RecallProjection {
     /// Limit the material actually placed on the wire before saving its receipt.
     /// Most packets fit unchanged. An overflowing final excerpt can be shortened
     /// while a standing rule must remain complete or become a versioned pointer.
-    fn fit(&self, packet: &mut ContextPacket, room: Room, reference: Option<&delivery::Selected>) -> serde_json::Result<()> {
+    fn fit(&self, packet: &mut ContextPacket, room: Room) -> serde_json::Result<()> {
         while !packet.items.is_empty() {
             let projection = match self {
                 Self::Packet => packet_message(packet)?,
-                Self::Updates => RecallHistory { reference: reference.cloned(), ..Default::default() }
+                Self::Updates => RecallHistory::default()
                     .delta(&packet.items, &None, false, false)
                     .unwrap_or_default(),
             };
@@ -490,7 +475,6 @@ impl MemoryService {
     ) -> crate::store::Result<(MemoryUsage, HistoryValidation, chrono::DateTime<Utc>, Room)> {
         let RecallInput {
             prior,
-            reference,
             visible_context,
             lookup,
             projection,
@@ -549,7 +533,7 @@ impl MemoryService {
                 reset: !previous_ids.is_empty(),
                 search_cursor: matches!(lookup, Some(crate::executor::MemoryLookup::Search { .. })).then_some(None),
                 unavailable_read: matches!(lookup, Some(crate::executor::MemoryLookup::Read { .. })),
-                ..Default::default()
+                source_indices: Vec::new(),
             };
             self.store.memory_save_usage(&usage).await?;
             return Ok((usage, validation, chrono::DateTime::<Utc>::MAX_UTC, room));
@@ -709,18 +693,7 @@ impl MemoryService {
                 !r.title.trim().is_empty() && searches.iter().any(|q| q.text.to_lowercase().contains(&r.title.to_lowercase()));
             let score = if reused && !searches.is_empty() && score > 0.0 { score.max(1.0) }
                 else if continuing {score.max(policy.minimum)} else {score};
-            // An explicitly selected version can answer a question that lacks
-            // the original wording. It still competes within the same budget,
-            // never skips eligibility checks and confers no permission.
-            let (score, reason) = if let Some(selected) = reference.filter(|s| {
-                lookup.is_none() && s.id == r.id && s.version == r.version
-                    && corrections.contains(&r.id)
-            }) {
-                validation.reference = Some(selected.clone());
-                (score.max(policy.minimum), delivery::REASON.to_owned())
-            } else {
-                (score, format!("段落={lex:.2}（{source}）, 语义={semantic:.2}, 入口={fixed:.2}"))
-            };
+            let reason = format!("段落={lex:.2}（{source}）, 语义={semantic:.2}, 入口={fixed:.2}");
             let end = if reused && best.end == 0 { r.content.chars().count() } else { best.end };
             ranges.insert(r.id.clone(), (best.start, end));
             candidates.push((r, score, reason));
@@ -739,10 +712,8 @@ impl MemoryService {
                 } else { ", 间接关联" });
             }
         }
-        let selected = |r: &MemoryRecord| validation.reference.as_ref().is_some_and(|s| s.id == r.id);
         candidates.sort_by(|a, b| {
-            selected(&b.0).cmp(&selected(&a.0))
-                .then_with(|| b.1.total_cmp(&a.1))
+            b.1.total_cmp(&a.1)
                 .then_with(|| corrections.contains(&b.0.id).cmp(&corrections.contains(&a.0.id)))
                 .then_with(|| a.0.id.cmp(&b.0.id))
         });
@@ -847,7 +818,13 @@ impl MemoryService {
                 *usage.excluded.entry("现有证据已覆盖此项需求".into()).or_default() += 1;
                 continue;
             }
-            let mut item = project_item(r, role, projection, start..total, source_refs(r), reason.clone());
+            let mut item = ContextItem {
+                memory_id: r.id.clone(), version: r.version, title: r.title.clone(), content: projection,
+                content_start: start as u32, content_total: total as u32,
+                confidence: r.confidence, status: r.status.clone(),
+                source_ids: source_refs(r),
+                purpose: format!("{role:?}: {:?}",r.purpose), reason: reason.clone(),
+            };
             let mut encoded = serde_json::to_string(&item)?;
             let whole_rule = direct.is_none() && corrections.contains(&item.memory_id);
             if whole_rule && !selection_room.covers(&encoded) {
@@ -923,7 +900,7 @@ impl MemoryService {
         }
         if lookup.is_none() {
             if let Some(projection) = projection {
-                projection.fit(&mut usage.packet, room, validation.reference.as_ref())?;
+                projection.fit(&mut usage.packet, room)?;
             }
         }
         self.store.memory_save_usage(&usage).await?;
@@ -1062,31 +1039,6 @@ struct RecallHistory {
     active: Vec<ReadRange>,
     stamp: Option<RecallStamp>,
     optional_limit: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reference: Option<delivery::Selected>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    checked_edit: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    checked_request: Option<i64>,
-}
-
-impl Store {
-    /// A transport retry or compaction can occur after the original memory
-    /// pass. Revalidate the scoped selection, never reconstruct its content.
-    pub(crate) async fn check_delivery_cursor(
-        &self, task: TaskId, agent: AgentId, cursor: Option<&Value>,
-    ) -> Result<(), LlmError> {
-        let Some(raw) = cursor.and_then(|c| c.get("reference")) else { return Ok(()) };
-        let reference: delivery::Selected = serde::Deserialize::deserialize(raw)
-            .map_err(|error| LlmError::Parse(error.to_string()))?;
-        // Keep the infrequent, query-heavy validation future off every transport stack.
-        let current = Box::pin(self.selected_delivery(task, agent, reference.seq)).await
-            .map_err(|error| LlmError::Provider(error.to_string()))?;
-        if current != Some(reference) {
-            return Err(LlmError::Provider("交付参考已失效，未重发旧上下文，请继续本条消息。".into()));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -1117,12 +1069,6 @@ impl MemoryEnricher {
         self.authorized_history(&history, enabled, &scope(&workspace), &settings).await
     }
 
-    async fn reference_current(&self, history: &RecallHistory) -> crate::store::Result<bool> {
-        let Some(reference) = &history.reference else { return Ok(true) };
-        let current = self.service.store.selected_delivery(self.task_id, self.agent, reference.seq).await?;
-        Ok(current.as_ref() == Some(reference))
-    }
-
     async fn authorized_history(
         &self, history: &RecallHistory, enabled: bool, project: &str, settings: &MemorySettings,
     ) -> crate::store::Result<bool> {
@@ -1132,8 +1078,6 @@ impl MemoryEnricher {
         if history.known.is_empty() { return Ok(true); }
         if !enabled { return Ok(false); }
         let store = &self.service.store;
-        // An append-only remove cannot retract disclosed text from a window.
-        if !self.reference_current(history).await? { return Ok(false); }
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT r.id,json_extract(r.body,'$.roles')
              FROM json_each(?) known CROSS JOIN memory_records r ON r.id=known.value
@@ -1185,11 +1129,6 @@ impl RecallHistory {
         lookup: Option<&crate::executor::MemoryLookup>, room: impl Into<Room>) {
         // Metadata is staged only if the new delta actually enters this turn.
         let mut next = self.clone();
-        if let Some(reference) = validation.reference {
-            if items.as_ref().iter().any(|item| item.memory_id == reference.id && item.version == reference.version) {
-                next.reference = Some(reference);
-            }
-        }
         if let Some(text) = next.delta(items.as_ref(), &validation.search_cursor, lookup.is_some(), validation.unavailable_read) {
             if room.into().covers(&text) {
                 request.messages.push(Message { role: Role::User, content: text, images: vec![] });
@@ -1214,10 +1153,6 @@ impl RecallHistory {
             ]
             .into_iter()
             .collect();
-            if self.reference.as_ref().is_some_and(|s| s.id == id && s.version == item.version) {
-                fields.insert("standing_user_rule".into(), json!(false));
-                fields.insert("user_reference".into(), json!(delivery::REFERENCE));
-            }
             fields.insert("version".into(), json!(item.version));
             fields.insert("content_start".into(), json!(item.content_start));
             fields.insert("content_total".into(), json!(item.content_total));
@@ -1410,21 +1345,12 @@ impl MemoryEnricher {
             .map_err(|e| LlmError::Provider(e.to_string()))?;
         let explicit_revocation = revoked.then_some("memory/source authorization revoked");
         if revoked || crate::llm::durable::is_revoked() {
-            let restored = if let Some(reference) = &history.reference {
-                crate::chat::reference_guidance(&self.service.store, self.task_id, self.agent, reference.seq).await?
-            } else { vec![] };
             history = RecallHistory::default();
             let goal = self.service.store.get_goal(task_state.goal_id).await
                 .map_err(|e| LlmError::Provider(e.to_string()))?;
-            if restored.is_empty() {
-                let current = crate::acquisition::FRAME.try_with(|f| f.need.clone()).unwrap_or_else(|_|goal.text.clone());
-                request.messages.push(Message {role:Role::User, images:vec![], content:format!(
-                    "Authorization changed; this is a fresh model window. Task goal: {}\nCurrent request: {current}",goal.text)});
-            } else {
-                let notice = Message { role:Role::User, images:vec![], content:format!(
-                    "The reference expired. Original task goal: {}\nThe addressed user requests below retain their limits. Later user guidance takes precedence. Do not repeat actions or infer permission from the original goal.", goal.text) };
-                request.messages.splice(..0, std::iter::once(notice).chain(restored));
-            }
+            let current = crate::acquisition::FRAME.try_with(|f| f.need.clone()).unwrap_or_else(|_|goal.text.clone());
+            request.messages.push(Message {role:Role::User, images:vec![], content:format!(
+                "Authorization changed; this is a fresh model window. Task goal: {}\nCurrent request: {current}",goal.text)});
         }
         let measured = if revoked { None } else {
             crate::llm::durable::observed(&self.service.store,self.task_id,self.agent,request.prompt_cache_key.as_deref()).await?
@@ -1474,24 +1400,12 @@ impl MemoryEnricher {
         }
         let visible: Vec<_> = request.messages.iter().map(|m| m.content.as_str())
             .chain(request.context_items.iter().filter_map(|item| item["output"].as_str())).collect();
-        let eligible = execution && enabled && room.ceiling() > 0 && lookup.is_none();
-        let review = eligible && self.role == AgentRole::Assistant;
-        let reference = if review {
-            let seq = request.prompt_cache_key.as_deref()
-                .and_then(|key| crate::chat::guidance_reference(key, base_staged));
-            match seq {
-                Some(seq) if history.reference.as_ref().is_some_and(|s| s.seq == seq) => history.reference.clone(),
-                Some(seq) => self.service.store.selected_delivery(self.task_id, self.agent, seq).await
-                    .map_err(|e| LlmError::Provider(e.to_string()))?,
-                None => None,
-            }
-        } else { None };
-        let revision = if eligible && acquired.sources.is_empty() {
+        let revision = if execution && enabled && room.ceiling() > 0 && lookup.is_none() && acquired.sources.is_empty() {
             self.recall_revision(&request.model.id, &app, &project, room, &need).await.ok()
         } else {
             None
         };
-        let reuse = request.messages.is_empty() && reference == history.reference && revision.as_ref().is_some_and(|revision| {
+        let reuse = request.messages.is_empty() && revision.as_ref().is_some_and(|revision| {
             history.stamp.as_ref().is_some_and(|stamp| &stamp.revision == revision && Utc::now() < stamp.refresh_at)
         });
         let memory_usage = if reuse {
@@ -1501,7 +1415,6 @@ impl MemoryEnricher {
             let projection = if execution { RecallProjection::Updates } else { RecallProjection::Packet };
             let input = RecallInput {
                 prior,
-                reference: reference.as_ref(),
                 visible_context: &visible,
                 lookup: lookup.as_ref(),
                 projection: Some(projection),
@@ -1549,33 +1462,6 @@ impl MemoryEnricher {
             }
             Some(Ok(_)) => {}
             Some(Err(error)) => tracing::warn!(%error,"memory recall unavailable"),
-        }
-        if review && reference.is_none() {
-            if let Some(edit) = crate::acquisition::FRAME.try_with(|frame| frame.edit_receipt)
-                .ok().flatten().filter(|id| Some(*id) != history.checked_edit)
-            {
-                history.checked_edit = Some(edit);
-                if let Some((revision, id)) = self.service.store
-                    .review_for_edit(self.task_id, self.agent, history.checked_request).await
-                    .unwrap_or_else(|error| { tracing::warn!(%error, "delivery check unavailable"); None }) {
-                    if !history.known.contains_key(&id) {
-                        let mut available = room;
-                        for message in &request.messages[acquired_base..] {
-                            available.charge(&serde_json::to_string(message).unwrap_or_default());
-                        }
-                        let check = Message { role: Role::User, content: delivery::CHECK.into(), images: vec![] };
-                        if available.covers(&serde_json::to_string(&check).unwrap_or_default()) {
-                            request.messages.push(check);
-                            history.checked_request = Some(revision);
-                        }
-                    }
-                }
-            }
-        }
-        // Search or embedding may have waited on I/O. Do not forward a
-        // selected record if its source or the user's request changed meanwhile.
-        if !self.reference_current(&history).await.map_err(|e| LlmError::Provider(e.to_string()))? {
-            return Err(LlmError::Provider("记忆授权在请求期间发生变化，请重试；未发送旧上下文。".into()).into());
         }
         let total=ObservedContext::base_bytes(&request);
         let new_optional=total.saturating_sub(base_bytes);

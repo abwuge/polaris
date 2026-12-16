@@ -288,7 +288,6 @@ fn native_summary_source(input: &[Value], keep: usize) -> Result<(usize, String)
 struct CompactTarget<'a> {
     model: &'a super::ModelId,
     prompt_cache_key: Option<&'a str>,
-    memory_cursor: Option<&'a Value>,
 }
 
 impl DurableTransport {
@@ -303,7 +302,6 @@ impl DurableTransport {
         let CompactTarget {
             model,
             prompt_cache_key,
-            memory_cursor,
         } = target;
         if !turn.settings.enabled || !state.has_history() || *turn.compacted.lock().unwrap() {
             return Err(LlmError::ContextLength);
@@ -312,7 +310,6 @@ impl DurableTransport {
         if self.allowance.is_some() || remaining.is_some() {
             return Err(LlmError::Provider("有限任务额度无法事前限制压缩输出 token；原始窗口未改变。".into()));
         }
-        self.store.check_delivery_cursor(self.task, self.agent, memory_cursor).await?;
         // The reply to this call is in the next input batch. Keep the entire
         // last response (including encrypted reasoning) outside compaction
         // until both halves of the exchange have been committed.
@@ -379,7 +376,6 @@ impl DurableTransport {
         state: &Timeline,
         added: &[Value],
         remaining: Option<u64>,
-        memory_cursor: Option<&Value>,
     ) -> Result<LlmResponse, LlmError> {
         let mut reservation = None;
         if self.allowance.is_some() || remaining.is_some() {
@@ -400,7 +396,6 @@ impl DurableTransport {
             let account = self.allowance.clone().unwrap_or_else(|| super::allowance::TaskAllowance::new(remaining.unwrap()));
             let media = super::needs_media_count(&full,request.replay.as_ref());
             if media || account.has_delegated_work() || input.saturating_add(u64::from(expected.max(1))) > account.available(remaining) {
-                self.store.check_delivery_cursor(self.task, self.agent, memory_cursor).await?;
                 let bound = self.inner.input_token_bound(&request).await;
                 if media {
                     input = bound.ok_or_else(|| LlmError::Provider("当前连接无法事前核算媒体 token；请求未发送".into()))?;
@@ -410,9 +405,6 @@ impl DurableTransport {
             if ceiling.is_none_or(|declared|grant.output_limit < declared) { request.max_tokens = Some(grant.output_limit); }
             reservation = Some(grant);
         }
-        // Retries reuse the frozen request, not its prior authorization.
-        // Check after any quota wait, before marking a transmission as sent.
-        self.store.check_delivery_cursor(self.task, self.agent, memory_cursor).await?;
         if let Some(grant) = &mut reservation { grant.mark_sending().await?; }
         // A retry (including one after remote compaction) is another live stream.
         TURN.with(|turn| turn.settling.store(false, Ordering::Relaxed));
@@ -437,7 +429,7 @@ impl DurableTransport {
         let turn = TURN.with(Clone::clone);
         let Some(key) = addition.prompt_cache_key.as_ref() else {
             let items = addition.response_input();
-            let response = self.dispatch(addition, &Timeline::default(), &items, task_tokens_left, None).await?;
+            let response = self.dispatch(addition, &Timeline::default(), &items, task_tokens_left).await?;
             return Ok((response, false));
         };
         let stream = format!("model:{key}");
@@ -453,7 +445,6 @@ impl DurableTransport {
             || state.replay.as_ref().is_some_and(|r|r.parameters["model"].as_str().is_some_and(|m|m != addition.model.id)) {
             return Err(LlmError::Provider("模型已改变；需要显式开启新的模型窗口，原窗口未改写".into()));
         }
-        let memory_cursor = extra_updates.get(&format!("memory:{key}"));
         let model = addition.model.clone();
         let instruction_hash = addition.system.as_deref().map(crate::util::hash);
         let prompt_cache_key = addition.prompt_cache_key.clone();
@@ -463,7 +454,6 @@ impl DurableTransport {
                 CompactTarget {
                     model: &model,
                     prompt_cache_key: prompt_cache_key.as_deref(),
-                    memory_cursor,
                 },
                 &mut state,
                 &turn,
@@ -480,14 +470,13 @@ impl DurableTransport {
                 &json!({"turn":turn.id,"input":{"prefix_items":state.count,"items":added},
                     "native_prefix_items":native_prefix,"model":model.id,"reasoning_effort":model.effort,"revocation":revoked}))
                 .await.map_err(storage)?;
-            match self.dispatch(sent, &state, &added, task_tokens_left, memory_cursor).await {
+            match self.dispatch(sent, &state, &added, task_tokens_left).await {
                 Err(LlmError::ContextLength) if state.has_history() && turn.settings.enabled && !*turn.compacted.lock().unwrap() => {
                     self.compact(
                         &stream,
                         CompactTarget {
                             model: &model,
                             prompt_cache_key: prompt_cache_key.as_deref(),
-                            memory_cursor,
                         },
                         &mut state,
                         &turn,

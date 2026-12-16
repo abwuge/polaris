@@ -209,17 +209,16 @@
     flashElement(el);
   }
 
-  async function submit(confirmed = false, reference?: string): Promise<boolean> {
+  async function submit(confirmed = false): Promise<void> {
     const target = draft;
     if (
       session.updating ||
-      (reference && (mode !== "assistant" || !role || !target.text.trim())) ||
       (!target.text.trim() && !target.clipboard.images.length) ||
       target.clipboard.reading ||
       target.busy ||
       resending
     ) {
-      return false;
+      return;
     }
     // Images, quotes and recipient lists are replaced on edit. Keep those
     // references for the acknowledgement, including across channel switches.
@@ -229,7 +228,6 @@
     const isBroadcast = mode === "group" && broadcast;
     const retry = failed &&
       failed.content === content && failed.broadcast === isBroadcast &&
-      failed.delivery_reference === reference &&
       failed.recipients.length === targets.length &&
       failed.recipients.every((id, i) => id === targets[i]) &&
       (failed.images?.length ?? 0) === images.length &&
@@ -248,7 +246,6 @@
       confirmation: confirmed ? "YES" : null,
       ...(mode === "dm" ? { private: true } : {}),
       ...(quote ? { quote } : {}),
-      ...(reference ? { delivery_reference: reference } : {}),
       ...(images.length ? { images } : {}),
     };
     target.busy = true;
@@ -267,11 +264,9 @@
           void session.refreshTaskChat(message.task_id);
         }
       }
-      return true;
     } catch (e) {
       target.error = e instanceof Error ? e.message : String(e);
       target.failed = message;
-      return false;
     } finally {
       target.busy = false;
     }

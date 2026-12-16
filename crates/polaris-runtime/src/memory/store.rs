@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 #[path = "corrections.rs"]
 mod corrections;
-pub(super) use corrections::{standing_chat_body, CHAT_CORRECTION_PREFIX, PROJECT_KIND};
-use corrections::PRIVATE_KIND;
+pub(super) use corrections::CHAT_CORRECTION_PREFIX;
+use corrections::{PRIVATE_KIND, PROJECT_KIND};
 
 impl Store {
     pub(crate) async fn initialize_memory_schema(&self) -> Result<()> {

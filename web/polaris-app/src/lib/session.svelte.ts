@@ -1,6 +1,5 @@
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { formatDuration } from "./format";
-import { rootAssistant } from "./chat";
 import { ClipboardImages } from "./clipboard-images.svelte";
 import { DEFAULT_SETTINGS, type ImageAttachment } from "./protocol/generated";
 import { reconnectDelayMs } from "./runtime-settings";
@@ -278,31 +277,6 @@ export class Session {
     subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
   });
   taskMemory = $state<boolean | null>(null);
-  memoryRevision = $state(0);
-  // The receipt only triggers discovery. The server decides whether there is a
-  // relevant note and checks its scope again on disclosure and submission.
-  reviewBoundary = $state.raw<{ seq: number; root: AgentId | null } | null>(null);
-  #observeReviewBoundary(messages: ChatMessage[]): void {
-    // Process only incoming rows, not the entire history on every progress event.
-    const root = rootAssistant(this.agents)?.id;
-    if (!root) return;
-    let boundary = this.reviewBoundary;
-    for (const { seq, kind, sender, tool, recipients, private: hidden } of messages) {
-      if (boundary && seq <= boundary.seq) continue;
-      // Match the runtime's current-request boundary, including peer guidance.
-      const addressed = recipients.includes(root);
-      if (((sender.type === "user" || sender.type === "conversation") &&
-          (!hidden || !recipients.length || addressed)) || (kind === "handoff" && addressed)) {
-        boundary = { seq, root: null };
-      } else if (kind === "tool" && sender.type === "role" && !hidden && !recipients.length &&
-          (tool?.kind === "edit" || tool?.kind === "replace") &&
-          tool.target && tool.error == null && (tool.lines_changed ?? 0) > 0 &&
-          sender.role === root) {
-        boundary = { seq, root };
-      }
-    }
-    this.reviewBoundary = boundary;
-  }
   todoList = $state.raw<{ workspace: string; todos: ProjectTodo[]; loading: boolean; error: string } | null>(null);
   openTodoCount = $derived(this.todoList?.workspace === this.projectWorkspace
     ? this.todoList.todos.filter((todo) => !todo.closed).length : 0);
@@ -684,7 +658,6 @@ export class Session {
   clearTask(): void {
     this.selected = null;
     this.taskMemory = null;
-    this.reviewBoundary = null;
     this.#chatRefresh = null;
     this.#status = "";
     this.goal = "";
@@ -940,8 +913,6 @@ export class Session {
           this.agents = event.agents;
           this.taskModels = event.models;
           this.messages = event.messages;
-          this.reviewBoundary = null;
-          this.#observeReviewBoundary(event.messages);
           this.decisions = event.decisions;
           this.#updateRow(event.task_id, event.status);
           this.#status = event.status;
@@ -1012,7 +983,6 @@ export class Session {
         break;
       case "task_chat":
         if (this.selected === event.task_id && event.messages.length) {
-          this.#observeReviewBoundary(event.messages);
           let lastSeq = this.messages.at(-1)?.seq ?? -1;
           let appendOnly = true;
           for (const message of event.messages) {
@@ -1035,7 +1005,6 @@ export class Session {
         this.memory = event.snapshot;
         break;
       case "memory_saved": {
-        this.memoryRevision++;
         const records = this.memory?.records;
         if (!records) break;
         const index = records.findIndex((item) => item.id === event.record.id);
@@ -1044,7 +1013,6 @@ export class Session {
         break;
       }
       case "memory_changed":
-        this.memoryRevision++;
         if (this.view === "memory")
           void this.refreshMemory().catch((e) =>
             this.fail(e),

@@ -21,7 +21,6 @@
   import { agentStatusLabel, t } from "../lib/i18n";
   import { ClipboardImages } from "../lib/clipboard-images.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
-  import DeliveryReference from "./DeliveryReference.svelte";
 
   type MentionOption = {
     id: AgentId | "__all__";
@@ -58,20 +57,10 @@
     recipients: AgentId[];
     broadcast: boolean;
     clipboard: ClipboardImages;
-    onsubmit: (confirmed?: boolean, reference?: string) => Promise<boolean>;
+    onsubmit: (confirmed?: boolean) => Promise<void>;
   } = $props();
 
   let composer = $state<HTMLTextAreaElement>();
-  let review = $state<DeliveryReference>();
-  const reviewTask = $derived(
-    mode === "assistant" && role && session.selectedRoot?.id === session.selected &&
-    !session.selectedRoot?.archived_at ? session.selected : null,
-  );
-  const receipt = $derived(
-    role && session.reviewBoundary?.root === role && session.connected && !session.updating &&
-    session.taskMemory && session.settings?.memory.enabled ? session.reviewBoundary.seq : undefined,
-  );
-  const reference = $derived(reviewTask ? review?.selection() : undefined);
   let dialog: HTMLDialogElement;
   let confirmInput = $state<HTMLInputElement>();
   let confirmation = $state("");
@@ -217,10 +206,7 @@
       confirmInput?.focus();
       return;
     }
-    const selected = reference;
-    const owner = review;
-    const accepted = await onsubmit(false, selected);
-    if (selected && owner === review) owner?.finishSubmission(accepted);
+    await onsubmit(false);
   }
 
   function handleKeyDown(e: KeyboardEvent): void {
@@ -268,8 +254,7 @@
   const canSend = $derived(
     session.connected &&
       !session.updating &&
-      !(reviewTask && review?.requiresChoice()) &&
-      Boolean(draft.trim() || (!reference && clipboard.images.length)) &&
+      Boolean(draft.trim() || clipboard.images.length) &&
       !clipboard.reading &&
       !busy &&
       !resending,
@@ -283,11 +268,6 @@
     void requestSubmit();
   }}
 >
-  {#if reviewTask}
-    {#key reviewTask}
-      <DeliveryReference bind:this={review} {session} taskId={reviewTask} {receipt} {busy} onselect={focus} />
-    {/key}
-  {/if}
   {#if draftQuote}
     <div class="draft-quote" aria-label={t("composer.draftQuoteLabel")}>
       <div class="draft-quote-body">

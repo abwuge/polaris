@@ -24,7 +24,6 @@ export * from "./ContextPacket";
 export * from "./ContextSettings";
 export * from "./Decision";
 export * from "./DecisionId";
-export * from "./DeliveryReview";
 export * from "./DeliveryStatus";
 export * from "./DeviationLevel";
 export * from "./EmbeddingSettings";
