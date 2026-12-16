@@ -150,26 +150,48 @@ def sample(data):
     return {"time": time.time(), "server_pid": server, "processes": records, "files": files, "cpu_timebase": TIMEBASE if sys.platform == "darwin" else 1, **extra}
 
 
+def normalized(sample, identities):
+    """Keep process continuity within this run without saving native identity."""
+    fields=('scope','cpu_s','footprint_bytes','read_bytes','write_bytes','logical_write_bytes')
+    processes=[]
+    for p in sample['processes']:
+        if p['scope'] not in {'polaris','polaris_webkit'} or 'started' not in p:
+            continue
+        identity=(p['pid'],p['started'])
+        row={k:p[k] for k in fields if k in p}
+        # Preserve the input shape for the same reducer; pid is now a local
+        # ordinal and started is never the native process-start counter.
+        row.update(pid=identities.setdefault(identity,len(identities)+1),started=0)
+        processes.append(row)
+    files={k:sample['files'][k] for k in ('polaris.db','polaris.db-wal','polaris.db-shm') if k in sample['files']}
+    return {'time':sample['time'],'processes':processes,'files':files}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=Path.home() / ".polaris")
     parser.add_argument("--seconds", type=float, default=120)
     parser.add_argument("--interval", type=float, default=5)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--normalized", action="store_true", help="write counters without native PIDs, paths or start timestamps")
     args = parser.parse_args()
     if args.seconds < 0 or args.interval <= 0:
         parser.error("seconds must be nonnegative; interval must be positive")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     until = time.monotonic() + args.seconds
-    with args.out.open("w") as output:
+    identities = {}
+    if args.normalized:
+        os.umask(0o077)
+    with args.out.open("x" if args.normalized else "w") as output:
         while True:
-            output.write(json.dumps(sample(args.data_dir)) + "\n")
+            row = sample(args.data_dir)
+            output.write(json.dumps(normalized(row, identities) if args.normalized else row) + "\n")
             output.flush()
             remaining = until - time.monotonic()
             if remaining <= 0:
                 break
             time.sleep(min(args.interval, remaining))
-    print(args.out)
+    print("Wrote normalized resource samples." if args.normalized else args.out)
 
 
 if sys.platform == "darwin":
