@@ -1302,7 +1302,11 @@ impl RunContext {
                 WaitingAction::Plan(plan) => {
                     match plan.steps.as_slice() {
                         [ExecutorStep::Done { summary } | ExecutorStep::Reply { summary }] => {
-                            control.review.apply_review_preferences(plan.review_criteria, plan.review_reasoning_effort);
+                            // Closing a watchdog event is not a submission for the
+                            // parent. Real operations keep their own obligations.
+                            if request == WaitingRequest::Addressed {
+                                control.review.apply_review_preferences(plan.review_criteria, plan.review_reasoning_effort);
+                            }
                             Some(crate::chat::ChatReply::completed(summary.clone()))
                         }
                         [ExecutorStep::Deliver { .. }] => {

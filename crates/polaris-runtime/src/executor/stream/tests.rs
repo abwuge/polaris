@@ -383,7 +383,7 @@ fn partial_json_extractor_and_tool_preview_expose_streaming_fields() {
     let fields = preview_fields(raw);
     assert_eq!(fields["file"], "web/src/App.svelte");
     assert_eq!(fields["new"], "new\nli");
-    let (status, text, detail) = render_tool_preview("replace", raw, false, &tuning);
+    let (status, text, detail) = render_tool_preview("replace", raw, false, &tuning, true);
     assert!(status.contains("正在准备修改文件 App.svelte"));
     assert!(status.contains("更新状态"));
     assert!(text.is_none());
@@ -396,6 +396,7 @@ fn partial_json_extractor_and_tool_preview_expose_streaming_fields() {
         r#"{"command":"cargo test --lib","intent":"验证单测"}"#,
         false,
         &tuning,
+        true,
     );
     assert!(run_status.contains("正在准备运行命令"));
     assert!(run_text.is_none());
@@ -406,6 +407,7 @@ fn partial_json_extractor_and_tool_preview_expose_streaming_fields() {
         r###"{"summary":"## 修复完成\n- 支持 **Markdown** 流式渲染"###,
         false,
         &tuning,
+        true,
     );
     assert!(done_status.contains("正在准备整理结果"));
     assert_eq!(
@@ -457,6 +459,63 @@ async fn supervision_hides_text_and_tool_previews_but_not_the_next_addressed_rep
         assert!(statuses > 0);
         assert_eq!(observed.contains("summary_marker"), addressed);
         assert_eq!(observed.contains("commentary_marker"), addressed);
+    }
+}
+
+#[tokio::test]
+async fn supervision_hides_pending_conversation_send_but_preserves_its_directed_receipt() {
+    struct PeerModel(polaris_core::TaskId, polaris_core::AgentId);
+    #[async_trait::async_trait]
+    impl LlmClient for PeerModel {
+        fn supports_native_tools(&self) -> bool { true }
+        async fn complete(&self, req: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+            assert!(req.tools.iter().any(|tool| tool["name"] == "conversation_send"));
+            let call = FunctionCall {
+                call_id: "peer".into(), name: "conversation_send".into(),
+                arguments: json!({"task_id":self.0,"recipient":self.1,"intent":"Coordinate with peer",
+                    "content":"directed_message_marker"}).to_string(),
+            };
+            stream_event(StreamEvent::Text("commentary_marker".into()));
+            stream_event(StreamEvent::ToolStarted(call.name.clone()));
+            stream_event(StreamEvent::ToolDelta(call.arguments.clone()));
+            stream_event(StreamEvent::ToolDone(call.clone()));
+            Ok(LlmResponse { tool_calls: vec![call], text: "commentary_marker".into(),
+                usage: TokenUsage::default(), replay: None })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::Store::open(dir.path().join("preview.db")).await.unwrap());
+    let workspace = dir.path().to_str().unwrap();
+    let source = store.queue_task("source".into(), workspace, false).await.unwrap();
+    let agent = store.agents(source).await.unwrap()[0].id;
+    for addressed in [false, true] {
+        let target = store.queue_task("target".into(), workspace, false).await.unwrap();
+        store.set_task_status(target, polaris_core::TaskStatus::Running).await.unwrap();
+        let peer = store.agents(target).await.unwrap()[0].id;
+        let mut ex = executor(Arc::new(PeerModel(target, peer)), dir.path()).with_agent(agent).with_conversations()
+            .with_durable_context(store.clone(), source, agent);
+        let mut updates = store.subscribe_updates();
+        let request = if addressed { WaitingRequest::Addressed } else { WaitingRequest::Supervision };
+        let (action, _) = ex.decide_during_delegation(request).await.unwrap();
+        let WaitingAction::Plan(plan) = action else { panic!("expected a directed tool call") };
+        assert_eq!(plan.assistant_text.is_some(), addressed);
+        let mut previews = String::new();
+        while let Ok(update) = updates.try_recv() {
+            if let crate::store::TaskUpdate::Generation { text, detail, status, .. } = update {
+                previews.push_str(&format!("{text}{status}{detail:?}"));
+            }
+        }
+        assert!(previews.contains("Coordinate with peer"));
+        assert_eq!(previews.contains("directed_message_marker"), addressed);
+        assert!(store.pending_chat(target, peer).await.unwrap().is_none());
+        let access = ConversationAccess { store: &store, current: source, agent, dispatch: Some(&|_, _| {}) };
+        let event = ex.execute_step(plan.steps.into_iter().next().unwrap(), Some(&access)).await.unwrap();
+        assert!(matches!(event.kind, EventKind::ToolCall(ToolCall { ref tool, error: None, .. }) if tool == "conversation"));
+        let incoming = store.pending_chat(target, peer).await.unwrap().unwrap();
+        assert!(incoming.private);
+        assert_eq!(incoming.recipients, [peer]);
+        assert_eq!(incoming.content, "directed_message_marker");
+        assert!(!ex.latest_chat().unwrap().1.contains("directed_message_marker"));
     }
 }
 

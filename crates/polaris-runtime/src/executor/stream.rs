@@ -458,7 +458,7 @@ fn skip_json_value(raw: &str, i: &mut usize) -> Option<()> {
 }
 
 fn render_tool_preview(
-    name: &str, args: &str, done: bool, tuning: &RuntimeTuning,
+    name: &str, args: &str, done: bool, tuning: &RuntimeTuning, show_draft: bool,
 ) -> (String, Option<String>, Option<String>) {
     let mut fields = preview_fields(args);
     let prefix = if done { "正在处理" } else { "正在准备" };
@@ -512,6 +512,8 @@ fn render_tool_preview(
             }
         }
         "done" | "deliver" | "blocked" | "handoff" => None,
+        // A draft peer message is prose, not evidence that the tool ran.
+        "conversation_send" if !show_draft => None,
         _ => fields.remove("query")
             .or_else(|| fields.remove("content"))
             .or_else(|| fields.remove("prompt"))
@@ -629,7 +631,7 @@ impl Preview {
                 // that can actually be sent. ToolDone below is never throttled.
                 if !self.partial_ready() { return; }
                 let (status, text, detail) =
-                    render_tool_preview(name, &self.tool_args, false, &self.tuning);
+                    render_tool_preview(name, &self.tool_args, false, &self.tuning, self.show_draft);
                 if self.args_full { self.tool_name = None; }
                 self.tool_text = text;
                 self.send(status, detail, true);
@@ -639,7 +641,7 @@ impl Preview {
                 self.tool_name = None;
                 self.tool_args.clear();
                 let (status, text, detail) =
-                    render_tool_preview(&call.name, &call.arguments, true, &self.tuning);
+                    render_tool_preview(&call.name, &call.arguments, true, &self.tuning, self.show_draft);
                 self.tool_text = text;
                 self.send(status, detail, false);
             }

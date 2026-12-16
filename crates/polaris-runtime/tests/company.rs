@@ -2511,16 +2511,21 @@ async fn concrete_external_blocker_pauses_instead_of_repeating_and_can_continue(
 async fn silent_child_wakes_parent_once_without_periodic_model_polling() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
+    let mut assignment = delegate(vec![subtask("slow child", "executor", "write output.txt", &check_file("output.txt"))]);
+    assignment["review_criteria"] = json!(["Verify the final file"]);
+    assignment["review_reasoning_effort"] = json!("high");
     let root = Script::new(vec![
-        delegate(vec![subtask("slow child", "executor", "write output.txt", &check_file("output.txt"))]),
-        json!({"step":"done","summary":"UNREVIEWED_WATCHDOG_RESULT"}),
+        assignment,
+        json!({"step":"done","summary":"UNREVIEWED_WATCHDOG_RESULT",
+            "review_criteria":["Unrelated watchdog preference"],"review_reasoning_effort":"low"}),
         done(),
     ]);
     let worker = Arc::new(RepairingWorker {
         script: Script::new(vec![edit("output.txt","done"),done()]),
         entered: Notify::new(), resume: Notify::new(),
     });
-    let (runner,store)=setup(&work,&db,root.clone(),worker.clone(),Script::new(vec![]),Arc::new(Quality)).await;
+    let quality = Script::new(vec![json!({"passed":true,"reason":"File verified"}); 2]);
+    let (runner,store)=setup(&work,&db,root.clone(),worker.clone(),Script::new(vec![]),quality.clone()).await;
     let task=runner.prepare("Write output.txt".into()).await.unwrap();
     let run=tokio::spawn(async move { runner.run_prepared(task).await });
     tokio::time::timeout(Duration::from_secs(5),worker.entered.notified()).await.unwrap();
@@ -2543,6 +2548,11 @@ async fn silent_child_wakes_parent_once_without_periodic_model_polling() {
     let calls=root.calls.lock().unwrap();
     assert_eq!(calls.len(),3);
     assert!(calls[1].messages.iter().any(|m|m.content.contains("quiet_children")&&m.content.contains("quiet_seconds")));
+    let reviews = quality.calls.lock().unwrap();
+    let assignment = reviews.last().unwrap();
+    let evidence: Value = serde_json::from_str(&assignment.messages.last().unwrap().content).unwrap();
+    assert_eq!(evidence["dod"]["criteria"], json!(["Verify the final file"]));
+    assert_eq!(assignment.model.effort.as_str(), "high");
 }
 
 #[derive(Default)]
