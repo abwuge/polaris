@@ -1631,7 +1631,8 @@ impl ChatReply {
             } else {
                 "无法停止"
             };
-            self.reply.push_str(&format!("\n{status}子角色 {id}。"));
+            if !self.reply.is_empty() { self.reply.push('\n'); }
+            self.reply.push_str(&format!("{status}子角色 {id}。"));
         }
     }
 }
@@ -1998,9 +1999,16 @@ pub(crate) async fn publish_supervision_reply(
     if !reply.valid_for(node, nodes) {
         return Err(StoreError::Invalid("监督回复或转交对象无效".into()));
     }
+    // No user request owns this turn. Preserve directed coordination,
+    // actionable blockers and runtime stop receipts, not a root draft.
+    if node.parent_id.is_none() {
+        reply.reply = reply.blocked_reason.take().unwrap_or_default();
+    }
     reply.apply_stops(stop);
-    store.role_message(node.task_id, node.id, node.parent_id.into_iter().collect(),
-        ChatKind::Reply, reply.reply, None).await?;
+    if !reply.reply.is_empty() {
+        store.role_message(node.task_id, node.id, node.parent_id.into_iter().collect(),
+            ChatKind::Reply, reply.reply, None).await?;
+    }
     for handoff in reply.handoffs {
         let message = store.action_handoff(node.task_id, node.id, handoff.recipients,
             handoff.content, None).await;
@@ -2195,6 +2203,34 @@ mod tests {
         assert_eq!(store.descendant_review_output(task, root.id, 0, &store.review_roles(task, root.id).await.unwrap()).await.unwrap().len(), 2);
         assert_eq!(store.review_roles(task, owner.id).await.unwrap(),
             [owner.id, leaf.id].into_iter().collect());
+    }
+
+    #[tokio::test]
+    async fn automatic_supervision_preserves_blockers_stops_and_direct_handoffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("supervise.sqlite")).await.unwrap();
+        let task = store.queue_task("supervise".into(), "/work", false).await.unwrap();
+        let root = store.agents(task).await.unwrap().remove(0);
+        let child = AgentNode {
+            id: AgentId::new(), parent_id: Some(root.id), role: AgentRole::Executor,
+            status: AgentStatus::Running, ..root.clone()
+        };
+        store.put_agent(&child).await.unwrap();
+        let mut reply = ChatReply::text("Unreviewed outcome".into());
+        reply.stop_children = vec![child.id, child.id];
+        reply.handoffs.push(Handoff { recipients: vec![child.id], content: "Inspect the receipt".into() });
+        let mut stopped = vec![];
+        publish_supervision_reply(&store, &root, std::slice::from_ref(&child), reply,
+            |id| { stopped.push(id); true }).await.unwrap();
+        assert_eq!(stopped, vec![child.id]);
+        let blocked = ChatReply::blocked("Please confirm the target".into());
+        publish_supervision_reply(&store, &root, &[], blocked, |_| false).await.unwrap();
+        let messages = store.chat_messages(task).await.unwrap();
+        assert!(messages.iter().any(|m| m.content.contains("已请求停止子角色")));
+        assert!(messages.iter().any(|m| m.kind == ChatKind::Handoff && m.recipients == [child.id]
+            && m.content == "Inspect the receipt"));
+        assert!(messages.iter().any(|m| m.content == "Please confirm the target"));
+        assert!(!messages.iter().any(|m| m.content.contains("Unreviewed outcome")));
     }
 
     #[tokio::test]

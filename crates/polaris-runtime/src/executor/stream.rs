@@ -54,6 +54,7 @@ pub(super) fn retains_preview(tool_calls: &[FunctionCall]) -> bool {
 
 pub(super) struct Preview {
     tuning: RuntimeTuning,
+    show_draft: bool,
     args_full: bool,
     target: Option<Target>,
     secrets: Option<Arc<[String]>>,
@@ -542,6 +543,7 @@ impl Preview {
         };
         let text_limit = self.tuning.preview_text_kib as usize * 1024;
         let combined = match (self.text.trim().is_empty(), self.tool_text.as_deref()) {
+            _ if !self.show_draft => None,
             (true, None) => None,
             (false, None) => Some(std::borrow::Cow::Borrowed(self.text.as_str())),
             (true, Some(t)) => Some(std::borrow::Cow::Borrowed(t)),
@@ -659,7 +661,7 @@ impl Drop for Preview {
 }
 
 impl Executor {
-    pub(super) async fn start_preview(&mut self) -> Preview {
+    pub(super) async fn start_preview(&mut self, request: Option<WaitingRequest>) -> Preview {
         self.disarm_preview();
         let secrets = match &self.durable {
             Some((store, ..)) => store.cached_secrets().await,
@@ -667,6 +669,7 @@ impl Executor {
         };
         let mut preview = Preview {
             tuning: self.tuning(),
+            show_draft: self.show_draft(request),
             args_full: false,
             target: self.durable.clone(),
             secrets,
@@ -688,8 +691,9 @@ impl Executor {
         id: uuid::Uuid,
         request: LlmRequest,
         tools: &[serde_json::Value],
-        waiting: bool,
+        waiting_request: Option<WaitingRequest>,
     ) -> std::result::Result<LlmResponse, LlmError> {
+        let waiting = waiting_request.is_some();
         let context = crate::llm::capacity::ObservedContext {
             model: self.model.id.clone(),
             system_hash: crate::util::hash(request.system.as_deref().unwrap_or_default()),
@@ -719,7 +723,7 @@ impl Executor {
             return self.finish_inference(infer.await, context);
         }
 
-        let preview = self.start_preview().await;
+        let preview = self.start_preview(waiting_request).await;
         let preview = Arc::new(Mutex::new(preview));
         let sink_preview = preview.clone();
         let (tx, mut rx) = mpsc::channel(1);

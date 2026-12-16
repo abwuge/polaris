@@ -279,6 +279,51 @@ fn partial_json_extractor_and_tool_preview_expose_streaming_fields() {
 }
 
 #[tokio::test]
+async fn supervision_hides_text_and_tool_previews_but_not_the_next_addressed_reply() {
+    struct Supervisor;
+    #[async_trait::async_trait]
+    impl LlmClient for Supervisor {
+        fn supports_native_tools(&self) -> bool { true }
+        async fn complete(&self, _: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+            let call = FunctionCall {
+                call_id: "notice".into(), name: "handoff".into(),
+                arguments: json!({"reply":"summary_marker","handoffs":[]}).to_string(),
+            };
+            stream_event(StreamEvent::Text("commentary_marker".into()));
+            stream_event(StreamEvent::ToolStarted(call.name.clone()));
+            stream_event(StreamEvent::ToolDelta(call.arguments.clone()));
+            stream_event(StreamEvent::ToolDone(call.clone()));
+            Ok(LlmResponse { tool_calls: vec![call], text: "commentary_marker".into(),
+                usage: TokenUsage::default(), replay: None })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::Store::open(dir.path().join("preview.db")).await.unwrap());
+    let task = store.queue_task("test".into(), dir.path().to_str().unwrap(), false).await.unwrap();
+    let agent = store.agents(task).await.unwrap()[0].id;
+    let mut ex = executor(Arc::new(Supervisor), dir.path()).with_agent(agent)
+        .with_durable_context(store.clone(), task, agent);
+    for addressed in [false, true] {
+        let mut updates = store.subscribe_updates();
+        ex.begin_waiting_request(json!({"addressed":addressed}), addressed.then_some("progress?"));
+        let request = if addressed { WaitingRequest::Addressed } else { WaitingRequest::Supervision };
+        let (action, _) = ex.decide_during_delegation(request).await.unwrap();
+        assert!(matches!(action, WaitingAction::Reply(_)));
+        let mut observed = String::new();
+        let mut statuses = 0;
+        while let Ok(update) = updates.try_recv() {
+            if let crate::store::TaskUpdate::Generation { text, detail, status, .. } = update {
+                statuses += usize::from(!status.is_empty());
+                observed.push_str(&format!("{text}{status}{detail:?}"));
+            }
+        }
+        assert!(statuses > 0);
+        assert_eq!(observed.contains("summary_marker"), addressed);
+        assert_eq!(observed.contains("commentary_marker"), addressed);
+    }
+}
+
+#[tokio::test]
 async fn streaming_preserves_assistant_commentary_and_emits_live_tool_details() {
     struct CommentaryModel;
     #[async_trait::async_trait]
@@ -381,7 +426,7 @@ async fn preview_limit_never_splices_across_a_split_utf8_character() {
     let mut ex = executor(model, dir.path()).with_durable_context(
         store, polaris_core::TaskId::new(), polaris_core::AgentId::new(),
     );
-    let mut preview = ex.start_preview().await;
+    let mut preview = ex.start_preview(None).await;
     preview.event(StreamEvent::ToolStarted("edit".into()));
     preview.event(StreamEvent::ToolDelta(format!("{}文", "x".repeat(1023))));
     preview.event(StreamEvent::ToolDelta("y".into()));
@@ -398,7 +443,7 @@ async fn burst_of_tool_deltas_keeps_final_preview_authoritative() {
     let model = Model::new(dir.path(), vec![]);
     let mut ex = executor(model, dir.path()).with_durable_context(store.clone(), task, agent);
     let mut updates = store.subscribe_updates();
-    let mut preview = ex.start_preview().await;
+    let mut preview = ex.start_preview(None).await;
     let args = format!(r#"{{"file":"page","contents":"{}end","intent":"write"}}"#, "a".repeat(65_536));
     let started = Instant::now();
     preview.event(StreamEvent::ToolStarted("edit".into()));

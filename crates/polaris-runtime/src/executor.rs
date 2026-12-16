@@ -250,6 +250,14 @@ enum ModelDecision {
     Reply(crate::chat::ChatReply),
 }
 
+/// The scheduler, not the model or a memory query, sets the audience of
+/// each delegated turn. A watchdog decision is not an addressed reply.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitingRequest {
+    Addressed,
+    Supervision,
+}
+
 pub(crate) enum WaitingAction {
     Plan(OperationPlan),
     Reply(crate::chat::ChatReply),
@@ -790,18 +798,23 @@ impl Executor {
         &mut self,
         reflection: Option<&dyn StepExtension>,
     ) -> Result<(OperationPlan, Option<serde_json::Value>)> {
-        let (decision, changes) = self.decide(reflection, false).await?;
+        let (decision, changes) = self.decide(reflection, None).await?;
         match decision {
             ModelDecision::Plan(plan) => Ok((plan, changes)),
             ModelDecision::Reply(_) => unreachable!("linked replies are only valid while waiting"),
         }
     }
 
+    fn show_draft(&self, request: Option<WaitingRequest>) -> bool {
+        self.role != AgentRole::Assistant || request != Some(WaitingRequest::Supervision)
+    }
+
     async fn decide(
         &mut self,
         reflection: Option<&dyn StepExtension>,
-        waiting: bool,
+        waiting_request: Option<WaitingRequest>,
     ) -> Result<(ModelDecision, Option<serde_json::Value>)> {
+        let waiting = waiting_request.is_some();
         if let Some(remaining)=self.task_tokens_left {
             // An optional role can use an agent even with an API lead. Refuse
             // before freezing its input so a later resume sees the original turn.
@@ -856,13 +869,13 @@ impl Executor {
                 let accepted=frame.accepted_files.clone();
                 let input = if self.client.agent().is_some() {
                     tools = self.functions(waiting);
-                    self.next_agent_event(frame, lookup, batch).await
+                    self.next_agent_event(frame, lookup, batch, waiting_request).await
                 } else {
                     let mut request = self.request(batch.messages);
                     if waiting { request.tools = self.functions(true); }
                     tools = request.tools.clone();
                     request.context_items.extend(batch.output);
-                    self.infer(frame, lookup, batch.id, request, &tools, waiting).await
+                    self.infer(frame, lookup, batch.id, request, &tools, waiting_request).await
                         .map(|response| DecisionInput {
                             text: response.text, tool_calls: response.tool_calls, usage: response.usage,
                         })
@@ -948,7 +961,7 @@ impl Executor {
                             self.decode(&metadata,waiting)
                         }).map(|(mut decision, title)| {
                             let commentary = response.text.trim();
-                            if !commentary.is_empty() {
+                            if !commentary.is_empty() && self.show_draft(waiting_request) {
                                 if let ModelDecision::Plan(plan) = &mut decision {
                                     if plan.steps.iter().any(|step| {
                                         !matches!(
@@ -1177,8 +1190,9 @@ impl Executor {
     /// A linked chat reply closes only the addressed message, not the task.
     pub(crate) async fn decide_during_delegation(
         &mut self,
+        request: WaitingRequest,
     ) -> crate::roles::RoleResult<WaitingAction> {
-        let result = self.decide(None, true).await;
+        let result = self.decide(None, Some(request)).await;
         let usage = self.take_usage();
         match result {
             Ok((ModelDecision::Plan(plan), _)) => Ok((WaitingAction::Plan(plan), usage)),

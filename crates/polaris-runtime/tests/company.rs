@@ -2197,6 +2197,19 @@ async fn finished_child_can_be_reassigned_with_same_identity_and_previous_work()
     assert!(calls[3].messages.iter().any(|m| m.content.contains("first completed")));
 }
 
+// Wait on the actual supervisor turn, not on an unsolicited chat reply.
+async fn wait_for_supervision(store: &Store, task: TaskId) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !store.events_after(task, EventSeq(0)).await.unwrap().iter().any(|event| matches!(
+            &event.kind, EventKind::RoleActivity {
+                role: AgentRole::Assistant, status: RoleStatus::Completed, summary, ..
+            } if summary == "委派期间执行步骤"
+        )) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the supervisor must react before the sibling returns");
+}
+
 #[tokio::test]
 async fn terminal_child_failure_wakes_parent_while_unaffected_sibling_runs() {
     let work = tempfile::tempdir().unwrap();
@@ -2220,13 +2233,7 @@ async fn terminal_child_failure_wakes_parent_while_unaffected_sibling_runs() {
     let task = runner.prepare("Write both required files".into()).await.unwrap();
     let run = tokio::spawn(async move { runner.run_prepared(task).await });
     tokio::time::timeout(Duration::from_secs(5), sibling.entered.notified()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let messages = store.chat_messages(task).await.unwrap();
-            if messages.iter().any(|m| m.content.contains("Recovered the missing work")) { break; }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.expect("parent must react without a user message or waiting for the sibling");
+    wait_for_supervision(&store, task).await;
     assert!(!run.is_finished());
     assert_eq!(std::fs::read_to_string(work.path().join("repaired.txt")).unwrap(), "repaired by parent");
     assert!(!work.path().join("sibling.txt").exists());
@@ -2240,7 +2247,9 @@ async fn terminal_child_failure_wakes_parent_while_unaffected_sibling_runs() {
             && m.content.contains("failed child") && m.content.contains("缺少可核实的结果")));
     }
     assert_eq!(sibling.script.calls.lock().unwrap().len(), 2);
-    assert!(store.chat_messages(task).await.unwrap().iter().all(|m| m.sender != ChatSender::User));
+    let transcript = store.chat_messages(task).await.unwrap();
+    assert!(transcript.iter().all(|m| m.sender != ChatSender::User));
+    assert!(!transcript.iter().any(|m| m.content.contains("Recovered the missing work")));
 }
 
 fn interruptible_shell(workspace: &std::path::Path) -> &'static str {
@@ -2445,7 +2454,7 @@ async fn silent_child_wakes_parent_once_without_periodic_model_polling() {
     let db = tempfile::tempdir().unwrap();
     let root = Script::new(vec![
         delegate(vec![subtask("slow child", "executor", "write output.txt", &check_file("output.txt"))]),
-        json!({"reply":"The child is quiet; let it finish the current request.","handoffs":[]}),
+        json!({"step":"done","summary":"UNREVIEWED_WATCHDOG_RESULT"}),
         done(),
     ]);
     let worker = Arc::new(RepairingWorker {
@@ -2460,12 +2469,7 @@ async fn silent_child_wakes_parent_once_without_periodic_model_polling() {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(110)).await;
     tokio::time::resume();
-    tokio::time::timeout(Duration::from_secs(5),async {
-        loop {
-            if store.chat_messages(task).await.unwrap().iter().any(|m|m.content.contains("The child is quiet")) {break;}
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.expect("watchdog did not wake the parent");
+    wait_for_supervision(&store, task).await;
     assert_eq!(root.calls.lock().unwrap().len(),2);
     assert!(!run.is_finished());
     tokio::time::pause();
@@ -2475,6 +2479,8 @@ async fn silent_child_wakes_parent_once_without_periodic_model_polling() {
     assert_eq!(root.calls.lock().unwrap().len(),2,"same quiet period must not repeat");
     worker.resume.notify_one();
     assert_eq!(tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap().status,TaskStatus::Succeeded);
+    assert!(!store.chat_messages(task).await.unwrap().iter()
+        .any(|m| m.content.contains("UNREVIEWED_WATCHDOG_RESULT")));
     let calls=root.calls.lock().unwrap();
     assert_eq!(calls.len(),3);
     assert!(calls[1].messages.iter().any(|m|m.content.contains("quiet_children")&&m.content.contains("quiet_seconds")));
@@ -2518,8 +2524,11 @@ async fn child_in_review_is_not_stalled_and_does_not_hide_sibling_or_user() {
         resume: Notify::new(),
     });
     let quality = Arc::new(BlockingQuality::default());
+    let supervising = Arc::new(RepairingWorker {
+        script: root.clone(), entered: Notify::new(), resume: Notify::new(),
+    });
     let (runner, store) = setup(
-        &work, &db, root.clone(), worker, working.clone(), quality.clone(),
+        &work, &db, supervising.clone(), worker, working.clone(), quality.clone(),
     ).await;
     let mut settings = store.load_app_settings().await.unwrap();
     settings.tuning.child_idle_secs = 5;
@@ -2539,16 +2548,25 @@ async fn child_in_review_is_not_stalled_and_does_not_hide_sibling_or_user() {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(7)).await;
     tokio::time::resume();
+    tokio::time::timeout(timeout, supervising.entered.notified()).await
+        .expect("the active sibling should reach the configured deadline");
+    // A real request arriving during a watchdog decision must get its own
+    // linked reply, without being consumed by the unrelated observation.
+    let message = store.send_user_message(task, uuid::Uuid::new_v4(),
+        "What is the progress?".into(), vec![assistant], false, None).await.unwrap();
+    supervising.resume.notify_one();
     tokio::time::timeout(timeout, async {
         while !store.chat_messages(task).await.unwrap().iter()
-            .any(|m| m.content.contains("Quiet warning handled"))
+            .any(|m| m.reply_to == Some(message.id) && m.content.contains("second file"))
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("the active sibling should reach the configured deadline");
+    }).await.expect("the user must get a reply before review finishes");
+    assert!(!store.chat_messages(task).await.unwrap().iter()
+        .any(|m| m.content.contains("Quiet warning handled")));
     {
         let calls = root.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
         let warning = calls[1].messages.iter()
             .filter_map(|m| serde_json::from_str::<Value>(&m.content).ok())
             .find(|m| m["type"] == "supervise_during_delegation").unwrap();
@@ -2557,15 +2575,6 @@ async fn child_in_review_is_not_stalled_and_does_not_hide_sibling_or_user() {
         assert_eq!(quiet[0]["id"], json!(busy));
         assert!(quiet[0]["quiet_seconds"].as_u64().unwrap() >= 5);
     }
-    let message = store.send_user_message(task, uuid::Uuid::new_v4(),
-        "What is the progress?".into(), vec![assistant], false, None).await.unwrap();
-    tokio::time::timeout(timeout, async {
-        while !store.chat_messages(task).await.unwrap().iter()
-            .any(|m| m.reply_to == Some(message.id) && m.content.contains("second file"))
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.expect("the user must get a reply before review finishes");
     assert!(!run.is_finished());
     quality.release.notify_one();
     working.resume.notify_one();

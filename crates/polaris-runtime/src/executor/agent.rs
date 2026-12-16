@@ -123,8 +123,9 @@ impl Executor {
         frame: crate::acquisition::Frame,
         lookup: Option<MemoryLookup>,
         batch: InputBatch,
+        waiting_request: Option<WaitingRequest>,
     ) -> AgentResult<DecisionInput> {
-        let mut preview = self.start_preview().await;
+        let mut preview = self.start_preview(waiting_request).await;
         let result = REQUESTED_MEMORY
             .scope(lookup, async {
                 crate::acquisition::FRAME

@@ -1232,7 +1232,7 @@ impl RunContext {
         trigger: &WaitingTrigger,
         control: &mut ExecutionControl,
     ) -> Result<()> {
-        use crate::executor::{ExecutorStep, WaitingAction};
+        use crate::executor::{ExecutorStep, WaitingAction, WaitingRequest};
         let stop = self.runner.active_roles.token(parent.id).expect("waiting parent is active");
         let model = executor.model().clone();
         let nodes = self.runner.store.agents(self.task).await?;
@@ -1259,14 +1259,18 @@ impl RunContext {
                 "type": "supervise_during_delegation",
                 "failed_child": {"id":id,"title":title,"result":result},
                 "children": statuses,
-                "instruction": "A direct child failed while siblings are still working. Inspect evidence, repair or reassign only if useful, and preserve independent work. Reply with the supervision decision when done. This event is not a new user request."
+                "instruction": "A direct child failed while siblings are still working. Inspect evidence, repair or reassign only if useful, and preserve independent work. Record only the supervision decision, not a delivery. Use blocked_reason for a blocker needing user action."
             }), "委派期间处理子任务失败", None),
             WaitingTrigger::ChildQuiet(quiet) => (serde_json::json!({
                 "type":"supervise_during_delegation",
                 "quiet_children":quiet.iter().map(|(id, seconds)| serde_json::json!({"id":id,"quiet_seconds":seconds})).collect::<Vec<_>>(),
                 "children":statuses,
-                "instruction":"Each listed child has had no execution activity for quiet_seconds. Check whether a handoff or intervention is useful. A quiet period alone does not establish failure. Otherwise reply briefly and let work continue without polling."
+                "instruction":"Each listed child has had no execution activity for quiet_seconds. Check whether a handoff or intervention is useful. A quiet period alone does not establish failure. Record only the supervision decision, not a delivery. Use blocked_reason for a blocker needing user action. Let work continue without polling."
             }), "委派期间检查静默子任务", None),
+        };
+        let request = match trigger {
+            WaitingTrigger::Addressed(_) => WaitingRequest::Addressed,
+            WaitingTrigger::ChildFailed { .. } | WaitingTrigger::ChildQuiet(_) => WaitingRequest::Supervision,
         };
         executor.begin_waiting_request(context, need);
         let conversations = crate::conversations::ConversationAccess {
@@ -1282,7 +1286,7 @@ impl RunContext {
             let decision = self.wait(Some(&stop), async {
                 executor.task_tokens_left=self.runner.config.budget.max_tokens;
                 if let Some(left)=&mut executor.task_tokens_left { *left=left.saturating_sub(self.usage.lock().await.tokens_used); }
-                executor.decide_during_delegation().await.map_err(OrchestratorError::Role)
+                executor.decide_during_delegation(request).await.map_err(OrchestratorError::Role)
             }).await;
             let usage = match &decision {
                 Ok((_, usage)) => *usage,
