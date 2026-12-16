@@ -197,6 +197,9 @@ runtime_tuning! {
         reflection_page_kib: 32, 0..=65_536, "KiB";
         reflection_recovery_pct: 50, 0..=100, "%";
         reflection_preview_kib: 1, 1..=256, "KiB";
+        reflection_repeat_min_bytes: 24, 1..=131_072, "B";
+        reflection_literal_min_bytes: 5, 1..=131_072, "B";
+        reflection_edge_pct: 25, 1..=50, "%";
         reflection_diagnostic_kib: 4, 1..=256, "KiB";
         reflection_retries: 2, 0..=12, "";
         reflection_retry_secs: 30, 1..=3_600, "s";

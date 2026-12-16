@@ -139,6 +139,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "reflection_page_kib": 32,
     "reflection_recovery_pct": 50,
     "reflection_preview_kib": 1,
+    "reflection_repeat_min_bytes": 24,
+    "reflection_literal_min_bytes": 5,
+    "reflection_edge_pct": 25,
     "reflection_diagnostic_kib": 4,
     "reflection_retries": 2,
     "reflection_retry_secs": 30,
@@ -812,6 +815,24 @@ export const TUNING_GROUPS = [
         "min": 1,
         "max": 256,
         "unit": "KiB"
+      },
+      {
+        "key": "reflection_repeat_min_bytes",
+        "min": 1,
+        "max": 131072,
+        "unit": "B"
+      },
+      {
+        "key": "reflection_literal_min_bytes",
+        "min": 1,
+        "max": 131072,
+        "unit": "B"
+      },
+      {
+        "key": "reflection_edge_pct",
+        "min": 1,
+        "max": 50,
+        "unit": "%"
       },
       {
         "key": "reflection_diagnostic_kib",
