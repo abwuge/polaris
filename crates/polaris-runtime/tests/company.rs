@@ -3653,3 +3653,45 @@ async fn rejected_reply_remains_in_chat_and_revised_delivery_is_published_after_
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].content, revised_reply);
 }
+
+#[tokio::test]
+async fn exact_rewrite_and_newline_only_change_have_distinct_receipts() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let file = work.path().join("sensor.txt");
+    std::fs::write(&file, "初始\r\n").unwrap();
+    let root = Script::new(vec![
+        edit("sensor.txt", "初始\r\n"),
+        edit("sensor.txt", "初始\n"),
+        done(),
+    ]);
+    let (runner, store) = setup(
+        &work,
+        &db,
+        root,
+        Script::new(vec![]),
+        Script::new(vec![]),
+        Arc::new(Quality),
+    )
+    .await;
+    let task = runner.prepare("Normalize the line ending of sensor.txt".into()).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "初始\n");
+
+    let events = store.events_after(task, EventSeq(0)).await.unwrap();
+    let edits: Vec<_> = events.iter().filter_map(|event| match &event.kind {
+        EventKind::ToolCall(call) if call.tool == "edit" => {
+            assert!(call.error.is_none());
+            call.lines_changed
+        }
+        _ => None,
+    }).collect();
+    let messages = store.chat_messages(task).await.unwrap();
+    let steps: Vec<_> = messages.iter()
+        .filter_map(|message| message.tool.as_deref())
+        .filter(|tool| tool.kind == ToolStepKind::Edit)
+        .map(|tool| (tool.lines_changed, tool.diff.as_deref()))
+        .collect();
+    assert_eq!(edits, [0, 1]);
+    assert_eq!(steps, [(Some(0), None), (Some(1), Some("(仅换行符变更)"))]);
+}

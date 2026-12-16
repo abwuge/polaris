@@ -1649,6 +1649,12 @@ impl Executor {
                     }
                     let (bytes, diff, lines) = match action {
                         ExecutorStep::Edit { contents, .. } => {
+                            if let Ok(before) = &previous {
+                                if before == contents.as_bytes() {
+                                    let version = FileVersion::Present(Sha256::digest(before).into());
+                                    return Ok(Ok((path, target, version, None, before.len(), 0, String::new())));
+                                }
+                            }
                             let before_text = previous.as_ref().ok().and_then(|b| std::str::from_utf8(b).ok());
                             let (diff, lines) = unified_diff(before_text, &contents, &tuning);
                             (contents.into_bytes(), diff, lines)
@@ -1687,7 +1693,7 @@ impl Executor {
                     let receipt = crate::verification::WriteReceipt {
                         path: relative, digest, exact_replacement, replacement_bytes,
                     };
-                    Ok(Ok((path, target, FileVersion::Present(digest), receipt, bytes.len(), lines, diff)))
+                    Ok(Ok((path, target, FileVersion::Present(digest), Some(receipt), bytes.len(), lines, diff)))
                 }).await??;
                 let tool = if exact_replacement { "replace" } else { "edit" };
                 let (path, target, version, receipt, bytes, lines_changed, diff) = match written {
@@ -1700,10 +1706,15 @@ impl Executor {
                 };
                 tracing::trace!(target: "polaris::executor::dispatch", action = "edit", "dispatching executor action");
                 self.observe_file(path, target, version);
-                self.last_write = Some(receipt);
+                let observation = if receipt.is_some() {
+                    format!("wrote {bytes} bytes to {file}; exact byte read-back verified")
+                } else {
+                    format!("{file} already matches the requested {bytes} bytes; no write made")
+                };
+                self.last_write = receipt;
                 self.last_edit_diff = Some(diff);
                 let line = StepEvent::tool(tool, intent, Some(file), None, Some(lines_changed), None, None);
-                Ok((format!("wrote {bytes} bytes to {file}; exact byte read-back verified"), line, false))
+                Ok((observation, line, false))
             }
             ExecutorStep::ListModels { intent } => {
                 let inventory = self.model_inventory.take().unwrap_or_else(|| "[]".into());
@@ -3186,6 +3197,44 @@ mod tests {
         assert!(plain_label("`bad`", limit).is_none());
         assert!(plain_label("line1\nline2", limit).is_none());
         assert!(plain_label(&"a".repeat(limit + 1), limit).is_none());
+    }
+
+    #[tokio::test]
+    async fn unchanged_edit_observes_bytes_without_claiming_a_mutation() {
+        let ws = tempfile::tempdir().unwrap();
+        let path = ws.path().join("same.txt");
+        std::fs::write(&path, "初始\r\n").unwrap();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut ex = Executor::new(
+            Scripted::new(vec![]),
+            ModelId::from("test"),
+            ws.path().to_owned(),
+            "goal".into(),
+            vec![],
+        );
+        let edit = |file: &str, contents: &str| ExecutorStep::Edit {
+            file: file.into(),
+            contents: contents.into(),
+            intent: "test exact bytes".into(),
+        };
+        ex.execute_step(edit("same.txt", "初始\r\n"), None).await.unwrap();
+        let unchanged = ex.latest_chat_tool().unwrap();
+        assert_eq!(unchanged.lines_changed, Some(0));
+        assert!(unchanged.diff.is_none());
+        assert!(unchanged.output.as_deref().is_some_and(|s| s.contains("no write made")));
+        assert!(ex.take_write_receipt().is_none());
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before);
+        ex.execute_step(edit("same.txt", "初始\n"), None).await.unwrap();
+        let changed = ex.latest_chat_tool().unwrap();
+        assert_eq!(changed.lines_changed, Some(1));
+        assert_eq!(changed.diff.as_deref(), Some("(仅换行符变更)"));
+        assert!(ex.take_write_receipt().is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), "初始\n".as_bytes());
+        ex.execute_step(edit("new.txt", ""), None).await.unwrap();
+        let created = ex.latest_chat_tool().unwrap();
+        assert_eq!(created.diff.as_deref(), Some("(空文件)"));
+        assert!(ex.take_write_receipt().is_some());
+        assert!(ws.path().join("new.txt").is_file());
     }
 
     #[tokio::test]
