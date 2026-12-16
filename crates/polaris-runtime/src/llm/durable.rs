@@ -466,7 +466,7 @@ impl DurableTransport {
                 result => break result?,
             }
         };
-        let offset = revoked.is_none().then(|| state.offset());
+        let offset = revoked.is_none().then(|| state.offset(response.replay.as_ref()));
         let actual = if let Some(replay) = &response.replay {
             if replay.sent_len > replay.input.len() { return Err(LlmError::Parse("invalid native replay length".into())); }
             let prefix = state.replay.as_ref().map_or(&[][..], |r| r.input.as_slice());

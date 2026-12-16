@@ -5,7 +5,14 @@ use super::*;
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Batch {
+    // A fresh window, compaction, revocation, or changed provider envelope
+    // carries its own exact scope and parameters. Never read the audit log.
     Native(ReplayHistory),
+    NativeAppend {
+        start: usize,
+        sent_len: usize,
+        input: Vec<Value>,
+    },
     Messages {
         system: Option<String>,
         messages: Vec<Message>,
@@ -16,13 +23,38 @@ enum Batch {
 #[derive(Default)]
 pub(super) struct Offset {
     native: usize,
+    inherit_envelope: bool,
     messages: usize,
     items: usize,
 }
 
+// Compare the exact JSON envelope without serializing the entire schema twice.
+// Plain Value equality can ignore key order and treats -0.0 and 0.0 as equal.
+fn same_parameters(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((k, v), (l, w))| k == l && same_parameters(v, w))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(v, w)| same_parameters(v, w))
+        }
+        (Value::Number(a), Value::Number(b)) => {
+            a == b && a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
+        }
+        _ => a == b,
+    }
+}
+
 impl Timeline {
-    pub(super) fn offset(&self) -> Offset {
+    pub(super) fn offset(&self, next: Option<&ReplayHistory>) -> Offset {
+        let inherit_envelope = self.replay.as_ref().zip(next).is_some_and(|(old, new)| {
+            old.scope == new.scope && same_parameters(&old.parameters, &new.parameters)
+        });
         Offset {
+            inherit_envelope,
             native: self.replay.as_ref().map_or(0, |r| r.input.len()),
             messages: self.messages.len(),
             items: self.items.len(),
@@ -31,6 +63,11 @@ impl Timeline {
 
     fn delta(&self, start: Offset) -> Batch {
         match &self.replay {
+            Some(native) if start.inherit_envelope => Batch::NativeAppend {
+                start: start.native,
+                sent_len: native.sent_len,
+                input: native.input[start.native..].to_vec(),
+            },
             Some(native) => Batch::Native(ReplayHistory {
                 scope: native.scope.clone(),
                 parameters: native.parameters.clone(),
@@ -64,6 +101,22 @@ impl Timeline {
                         return Err(LlmError::Parse("模型上下文长度不一致".into()));
                     }
                     self.replay = Some(native);
+                }
+                Batch::NativeAppend {
+                    start,
+                    sent_len,
+                    input,
+                } => {
+                    let history = self
+                        .replay
+                        .as_mut()
+                        .filter(|r| r.input.len() == start)
+                        .ok_or_else(|| LlmError::Parse("模型上下文缺少匹配的原生前缀".into()))?;
+                    if sent_len < start || sent_len - start > input.len() {
+                        return Err(LlmError::Parse("模型上下文长度不一致".into()));
+                    }
+                    history.input.extend(input);
+                    history.sent_len = sent_len;
                 }
                 Batch::Messages {
                     system,
@@ -161,6 +214,60 @@ mod tests {
     use super::*;
     use crate::llm::native_fixture::NativeFixture;
 
+    #[test]
+    fn only_exact_native_envelopes_are_shared_and_appends_require_their_prefix() {
+        let mut state = Timeline::default();
+        let mut restored = Timeline::default();
+        let mut rows = vec![];
+        for (scope, tool, temperature, append) in [
+            ("one", "read", 0.0, false),
+            ("one", "read", 0.0, true),
+            ("one", "edit", 0.0, false),
+            ("one", "edit", -0.0, false),
+            ("two", "edit", -0.0, false),
+            ("two", "edit", -0.0, true),
+        ] {
+            let mut input = state
+                .replay
+                .as_ref()
+                .map(|r| r.input.clone())
+                .unwrap_or_default();
+            input.push(json!({"role":"user","content":"请求"}));
+            let sent_len = input.len();
+            input.push(json!({"type":"reasoning","encrypted_content":"opaque"}));
+            let next = ReplayHistory {
+                scope: scope.into(),
+                parameters: json!({"tools":[{"name":tool}],"temperature":temperature}),
+                input,
+                sent_len,
+            };
+            let start = state.offset(Some(&next));
+            state.replay = Some(next);
+            let batch = state.delta(start);
+            assert_eq!(matches!(batch, Batch::NativeAppend { .. }), append);
+            let row = serde_json::to_vec(&batch).unwrap();
+            restored
+                .restore(vec![serde_json::from_slice(&row).unwrap()])
+                .unwrap();
+            assert_eq!(
+                serde_json::to_vec(&restored.replay).unwrap(),
+                serde_json::to_vec(&state.replay).unwrap()
+            );
+            rows.push(row);
+        }
+        let read = |i: usize| serde_json::from_slice(&rows[i]).unwrap();
+        assert!(Timeline::default().restore(vec![read(1)]).is_err());
+        assert!(Timeline::default().restore(vec![read(0), read(5)]).is_err());
+        for sent_len in [1, 5] {
+            let mut invalid = read(1);
+            let Batch::NativeAppend { sent_len: n, .. } = &mut invalid else {
+                unreachable!()
+            };
+            *n = sent_len;
+            assert!(Timeline::default().restore(vec![read(0), invalid]).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn long_window_appends_only_new_items_and_replaces_revoked_batches_atomically() {
         let dir = tempfile::tempdir().unwrap();
@@ -171,7 +278,8 @@ mod tests {
         let transport =
             || DurableTransport::new(provider.clone(), store.clone(), task, agent, None, None);
         let client = transport();
-        let request = |content| LlmRequest { tools: vec![],
+        let request = |content| LlmRequest {
+            tools: vec![],
             replay: None,
             context_items: vec![],
             prompt_cache_key: Some("test".into()),
@@ -204,6 +312,7 @@ mod tests {
                 .unwrap();
         assert_eq!(batches.len(), 16);
         for (i, row) in batches.iter().enumerate() {
+            assert_eq!(row.contains("\"parameters\""), i == 0);
             assert_eq!(row.matches("observation").count(), 1);
             assert!(row.contains(&format!("observation {i:02}")));
         }
@@ -231,6 +340,61 @@ mod tests {
         .0
         .unwrap();
         assert_eq!(provider.requests.lock().unwrap().len(), 16);
+
+        // A failed last insert must roll back the receipt and all earlier
+        // writes in this transaction, even when replacing the whole window.
+        sqlx::query(
+            "CREATE TRIGGER fail_batch BEFORE INSERT ON context_batches
+                     BEGIN SELECT RAISE(ABORT, 'simulated interruption'); END",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        for revoked in [None, Some("revoked")] {
+            let attempt = in_turn(client.execute(
+                request("not committed".into()),
+                &BTreeMap::new(),
+                revoked,
+                None,
+            ))
+            .await;
+            assert!(
+                matches!(attempt, Err(LlmError::Provider(e)) if e.contains("simulated interruption"))
+            );
+            let current = transport().window(stream, false).await.unwrap();
+            assert_eq!(current.version, stale.version);
+            assert_eq!(current.replay, stale.replay);
+            assert_eq!(current.receipt.unwrap().id, last);
+        }
+        sqlx::query("DROP TRIGGER fail_batch")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let journal: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM context_events WHERE stream=? AND kind='response'
+             AND json_extract(body,'$.provider.parameters.prompt_cache_key')='test'",
+        )
+        .bind(stream)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(journal, 16);
+        let other = DurableTransport::new(
+            provider.clone(),
+            store.clone(),
+            task,
+            AgentId::new(),
+            None,
+            None,
+        );
+        assert!(other.window(stream, false).await.unwrap().replay.is_none());
+        assert!(client
+            .window("model:other", false)
+            .await
+            .unwrap()
+            .replay
+            .is_none());
+
         in_turn(client.execute(
             request("new epoch".into()),
             &BTreeMap::new(),
@@ -265,5 +429,29 @@ mod tests {
             .unwrap();
         assert_eq!(restored.input[0]["content"], "new epoch");
         assert_eq!(restored.input.len(), 3);
+
+        let compact = ContextSettings {
+            enabled: true,
+            trigger_bytes: Some(1),
+            keep_recent_steps: 1,
+        };
+        let (result, _, compacted) = complete_window(
+            &compact,
+            None,
+            Uuid::new_v4(),
+            client.complete(request("after compact".into())),
+        )
+        .await;
+        result.unwrap();
+        assert!(compacted);
+        let reopened = transport()
+            .window(stream, false)
+            .await
+            .unwrap()
+            .replay
+            .unwrap();
+        assert_eq!(reopened.input[0]["type"], "compaction");
+        assert_eq!(reopened.input[1]["content"], "after compact");
+        assert_eq!(Some(&reopened), provider.windows.lock().unwrap().last());
     }
 }
