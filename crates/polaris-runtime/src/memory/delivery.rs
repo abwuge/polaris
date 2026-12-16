@@ -19,7 +19,9 @@ use uuid::Uuid;
 
 pub(super) const REASON: &str = "用户为本条消息选择的交付参考（非执行许可）";
 pub(super) const REFERENCE: &str = "Historical context for this request only; not permission or proof. The user's current words control.";
-pub(super) const CHECK: &str = "delivery_scope_check: A user correction followed a prior delivery in this component. Compare the current request with verified effects before closing. Making a change, testing it and putting it into effect are distinct outcomes. This hint grants no permission. Respect limits; clarify only material ambiguity.";
+// Mentioning an earlier correction makes tool-using models search for
+// it. Keep the check self-contained and independent of its triggering source.
+pub(super) const CHECK: &str = "delivery_scope_check: Compare the requested outcome with actual evidence. Making or testing a change is distinct from applying it to a running system. Keep live state unchanged unless that effect is in scope. This check alone requests no additional lookup or action.";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Selected {
