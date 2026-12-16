@@ -318,11 +318,10 @@ async fn addressed_messages_steer_the_live_session_once_and_in_order() {
     assert!(!received[1].contains("not-for-root"));
 }
 
-#[tokio::test]
-async fn agent_delivery_reference_is_bound_to_the_addressed_request() {
-    use crate::{acquisition::{Frame, FRAME}, chat::UserMessage, llm::pipeline::TurnPipeline};
-    const SOURCE: &str = "Refresh zephyradapter. Refresh zephyradapter.";
-    const LIMIT: &str = "Package only. Keep the running service unchanged.";
+const SOURCE: &str = "Refresh zephyradapter. Refresh zephyradapter.";
+const LIMIT: &str = "Package only. Keep the running service unchanged.";
+
+async fn delivery_fixture() -> (tempfile::TempDir, Arc<MemoryService>, TaskId, AgentNode, ChatMessage) {
     let (dir, service, _) = setup().await;
     let store = &service.store;
     let ws = dir.path().to_str().unwrap();
@@ -345,6 +344,19 @@ async fn agent_delivery_reference_is_bound_to_the_addressed_request() {
 
     let task = store.queue_task("Compare oscillator timestamps".into(), ws, true).await.unwrap();
     let root = store.agents(task).await.unwrap().remove(0);
+    let mut message = store.role_draft(task, root.id, vec![], ChatKind::Tool, "updated".into(), None).await;
+    store.attach_tool_step(&mut message, serde_json::from_value(json!({
+        "kind":"edit", "intent":"write", "target":"src/new.rs", "lines_changed":1
+    })).unwrap()).await;
+    let edit = store.append_chat(message).await.unwrap();
+    (dir, service, task, root, edit)
+}
+
+#[tokio::test]
+async fn agent_delivery_reference_is_bound_to_the_addressed_request() {
+    use crate::{acquisition::{Frame, FRAME}, chat::UserMessage, llm::pipeline::TurnPipeline};
+    let (dir, service, task, root, edit) = delivery_fixture().await;
+    let store = &service.store;
     let waiting = Arc::new(Waiting::default());
     let client = TurnPipeline::role(
         waiting.clone(), store.clone(), task, root.role, root.id, Some(service.clone()), None, None,
@@ -352,11 +364,6 @@ async fn agent_delivery_reference_is_bound_to_the_addressed_request() {
     let agent = client.agent().unwrap();
     let start = || AgentAssignment { session_key: Some(Uuid::new_v4().to_string()), ..assignment() };
     let session = REQUESTED_MEMORY.scope(None, agent.start(start())).await.unwrap();
-    let mut message = store.role_draft(task, root.id, vec![], ChatKind::Tool, "updated".into(), None).await;
-    store.attach_tool_step(&mut message, serde_json::from_value(json!({
-        "kind":"edit", "intent":"write", "target":"src/new.rs", "lines_changed":1
-    })).unwrap()).await;
-    let edit = store.append_chat(message).await.unwrap();
     let frame = Frame {
         workspace: dir.path().into(), need: assignment().goal, edit_receipt: Some(edit.id),
         ..Default::default()
@@ -395,4 +402,59 @@ async fn agent_delivery_reference_is_bound_to_the_addressed_request() {
     assert!(calls[4].find(LIMIT).unwrap() < calls[4].find("How is it going?").unwrap());
     assert!(!calls[4].contains(SOURCE));
     assert!(!calls.iter().any(|c| c.contains(&review.token)));
+}
+
+#[tokio::test]
+async fn frozen_retry_requires_the_reference_to_still_be_authorized() {
+    struct Timeout {
+        store: Arc<Store>,
+        revoke: Option<TaskId>,
+        calls: Mutex<Vec<Value>>,
+    }
+    #[async_trait::async_trait]
+    impl LlmClient for Timeout {
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            let first = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(json!(request.response_input()));
+                calls.len() == 1
+            };
+            if first {
+                if let Some(task) = self.revoke {
+                    self.store.set_memory_task_enabled(task, false).await.unwrap();
+                }
+                return Err(LlmError::Transient {
+                    kind: crate::llm::TransientKind::Timeout, retry_after: Some(Duration::ZERO),
+                });
+            }
+            Ok(LlmResponse { text: "checked".into(), replay: None, tool_calls: vec![], usage: Default::default() })
+        }
+    }
+    for revoke in [false, true] {
+        let (_dir, service, task, root, _) = delivery_fixture().await;
+        let store = &service.store;
+        let review = store.delivery_review(task, None).await.unwrap().unwrap();
+        store.submit_referenced_message(crate::chat::UserMessage {
+            task, id: Uuid::new_v4(), content: LIMIT.into(), recipients: vec![root.id],
+            broadcast: false, confirmation: None, private: false, quote: None, images: vec![],
+        }, &review.token).await.unwrap();
+        let probe = Arc::new(Timeout { store: store.clone(), revoke: revoke.then_some(task), calls: Mutex::default() });
+        let client = crate::llm::pipeline::TurnPipeline::role(
+            probe.clone(), store.clone(), task, root.role, root.id, Some(service.clone()), None, None,
+        );
+        let mut input = request();
+        input.prompt_cache_key = Some("retry".into());
+        input.messages[0].content = "Check the package.".into();
+        let result = client.complete(input).await;
+        let calls = probe.calls.lock().unwrap();
+        assert!(calls[0].to_string().contains(SOURCE));
+        if revoke {
+            assert!(result.unwrap_err().to_string().contains("交付参考已失效"));
+            assert_eq!(calls.len(), 1);
+        } else {
+            assert!(result.is_ok());
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0], calls[1]);
+        }
+    }
 }

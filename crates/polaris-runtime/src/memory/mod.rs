@@ -1070,6 +1070,24 @@ struct RecallHistory {
     checked_request: Option<i64>,
 }
 
+impl Store {
+    /// A transport retry or compaction can occur after the original memory
+    /// pass. Revalidate the scoped selection, never reconstruct its content.
+    pub(crate) async fn check_delivery_cursor(
+        &self, task: TaskId, agent: AgentId, cursor: Option<&Value>,
+    ) -> Result<(), LlmError> {
+        let Some(raw) = cursor.and_then(|c| c.get("reference")) else { return Ok(()) };
+        let reference: delivery::Selected = serde::Deserialize::deserialize(raw)
+            .map_err(|error| LlmError::Parse(error.to_string()))?;
+        let current = self.selected_delivery(task, agent, reference.seq).await
+            .map_err(|error| LlmError::Provider(error.to_string()))?;
+        if current != Some(reference) {
+            return Err(LlmError::Provider("交付参考已失效，未重发旧上下文，请继续本条消息。".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct ReadRange {
     id: String,
