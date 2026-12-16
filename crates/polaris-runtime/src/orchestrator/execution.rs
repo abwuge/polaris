@@ -801,30 +801,26 @@ impl RunContext {
                         let execution_events = self.runner.store.review_events(
                             self.task, self.event_start, node.id, &review_roles,
                         ).await?;
-                        let quality = self.quality_node().await?;
-                        let mut binding = self.binding(quality.role).await?;
+                        let mut binding = self.binding(AgentRole::QualityGate).await?;
+                        let selection = self.runner.config.roles.dynamic_models();
+                        let mut review_assignment = if selection.is_some() {
+                            let plan = self.runner.store.task_model_plan(self.task).await?
+                                .ok_or_else(|| RoleError::new("任务缺少质检模型配置"))?;
+                            Some(if self.all_roles { plan.assistant } else { plan.quality_gate })
+                        } else { None };
                         if let Some(effort) = control.review.reasoning_effort.as_ref().filter(|_| !self.all_roles) {
-                            // The reviewer shares a connection across subjects. Resolve this
-                            // delivery's choice without changing another subject's binding.
-                            if let Some(selection) = self.runner.config.roles.dynamic_models() {
-                                let mut role = self.runner.store.task_model_plan(self.task).await?
-                                    .ok_or_else(|| RoleError::new("任务缺少质检模型配置"))?.quality_gate;
+                            if let (Some(selection), Some(role)) = (selection, review_assignment.as_mut()) {
                                 role.reasoning_effort = Some(effort.clone());
-                                binding.model = selection.models.assigned_model(&role, &binding.model.effort).await
+                                binding.model = selection.models.assigned_model(role, &binding.model.effort).await
                                     .map_err(|e| RoleError::new(e.to_string()))?;
                             } else {
                                 binding.model.effort = effort.clone();
                             }
                         }
-                        let qa = self.reviewer.get_or_init(|| async {
-                            let client = binding.client.execution_session()
-                                .unwrap_or_else(|| binding.client.clone());
-                            let limits = self.model_limits(&quality, &binding.model).await;
-                            QualityGate::new(
-                                self.runner.scoped_client(self.task, &quality, client, self.allowance.clone(), limits.and_then(|l| l.output)),
-                                binding.model.clone(),self.runner.store.clone(),quality.id,
-                            ).with_context(self.runner.config.context.clone()).with_limits(limits)
-                        }).await;
+                        if let Some(assignment) = review_assignment.as_mut() {
+                            assignment.model_override.clone_from(&binding.model.id);
+                            assignment.reasoning_effort = Some(binding.model.effort.clone());
+                        }
                         let current_turn = is_root && (self.previous_status == Some(TaskStatus::Succeeded) || answer_status.is_some());
                         let guidance = self.runner.store.review_guidance(
                             self.task, node.id, user_seq,
@@ -886,7 +882,22 @@ impl RunContext {
                         );
                         // Serialize the shared role's running/completed pair and verdict,
                         // not just the model calls inside QualityGate.
-                        let _review = self.qa_node.lock().await;
+                        let mut review_role = self.qa_node.lock().await;
+                        let mut quality = self.quality_node(&mut review_role).await?;
+                        // Use the selected assignment for this call's limits,
+                        // but keep the last successful assignment on disk until it responds.
+                        if review_assignment.is_some() {
+                            quality.model_binding.clone_from(&review_assignment);
+                        }
+                        let qa = self.reviewer.get_or_init(|| async {
+                            let client = binding.client.execution_session()
+                                .unwrap_or_else(|| binding.client.clone());
+                            let limits = self.model_limits(&quality, &binding.model).await;
+                            QualityGate::new(
+                                self.runner.scoped_client(self.task, &quality, client, self.allowance.clone(), limits.and_then(|l| l.output)),
+                                binding.model.clone(),self.runner.store.clone(),quality.id,
+                            ).with_context(self.runner.config.context.clone()).with_limits(limits)
+                        }).await;
                         let tokens_used = self.usage.lock().await.tokens_used;
                         let review_tokens_left = self.runner.config.budget.max_tokens
                             .map(|limit| limit.saturating_sub(tokens_used));
@@ -927,6 +938,12 @@ impl RunContext {
                                 },
                             )
                             .await?;
+                        if let (Some(assignment), Some(reviewer)) = (review_assignment, review_role.as_mut()) {
+                            if reviewer.model_binding.as_ref() != Some(&assignment) {
+                                reviewer.model_binding = Some(assignment);
+                                self.save_node(reviewer).await?;
+                            }
+                        }
                         let outcome = match outcome {
                             crate::qa::ReviewStep::Verdict(outcome) => outcome,
                             crate::qa::ReviewStep::Check(check) => {

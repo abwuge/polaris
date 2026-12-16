@@ -142,3 +142,113 @@ async fn standalone_agent_handoffs_use_existing_role_edges_and_delivery_guards()
     assert_eq!(delivery.status, DeliveryStatus::Failed);
     assert!(delivery.error.as_deref().unwrap().contains("token"));
 }
+
+#[tokio::test]
+async fn qa_chat_reads_only_its_latest_recorded_verdict_in_a_new_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("chat.db")).await.unwrap());
+    let task = store
+        .queue_task(
+            "Synthetic delivery".into(),
+            dir.path().to_str().unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    let root = store.agents(task).await.unwrap().remove(0);
+    let own = AgentId::new();
+    let peer = AgentId::new();
+    for id in [own, peer] {
+        store
+            .put_agent(&AgentNode {
+                id,
+                parent_id: None,
+                title: "QA".into(),
+                instruction: "Review actual delivery".into(),
+                role: AgentRole::QualityGate,
+                status: AgentStatus::Succeeded,
+                ..root.clone()
+            })
+            .await
+            .unwrap();
+    }
+    for (seq, reviewer, passed, reason) in [
+        (1, own, false, "old own verdict"),
+        (2, own, true, "latest own verdict"),
+        (3, peer, false, "unrelated peer verdict"),
+    ] {
+        store
+            .append_event(&Event {
+                seq: EventSeq(seq),
+                task_id: task,
+                agent_id: Some(reviewer),
+                timestamp: chrono::Utc::now(),
+                kind: EventKind::QualityReview {
+                    subject: root.id,
+                    passed,
+                    reason: reason.into(),
+                    criteria: vec![],
+                    checks: vec!["existing check details intentionally not replayed".into()],
+                    evidence: vec![],
+                },
+                executor_intent: None,
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .set_task_status(task, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    let script = Script::new(vec![
+        vec![
+            Text(r#"{"reply":"I found the recorded verdict.","handoffs":[]}"#.into()),
+            finish(),
+        ];
+        2
+    ]);
+    let client: Arc<dyn LlmClient> = script.clone();
+    for role in [own, root.id] {
+        store
+            .submit_user_message(crate::chat::UserMessage {
+                task,
+                id: Uuid::new_v4(),
+                content: "Why?".into(),
+                recipients: vec![role],
+                broadcast: false,
+                confirmation: None,
+                private: true,
+                quote: None,
+                images: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(
+            respond_pending(&store, task, role, &client, &"agent".into())
+                .await
+                .unwrap()
+                .0
+        );
+    }
+    let calls = script.assignments.lock().unwrap();
+    assert!(calls
+        .iter()
+        .all(|a| a.session_key.is_none() && !a.resume && a.tools.is_empty()));
+    let evidence = calls[0]
+        .goal
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|row| row.get("latest_recorded_quality_review").cloned())
+        .unwrap();
+    assert_eq!(evidence["event_seq"], 2);
+    assert_eq!(evidence["subject"], root.id.to_string());
+    assert_eq!(evidence["reason"], "latest own verdict");
+    assert_eq!(evidence["passed"], true);
+    assert!(evidence["scope"]
+        .as_str()
+        .is_some_and(|s| s.contains("Historical verdict")));
+    assert!(!calls[0].goal.contains("old own verdict"));
+    assert!(!calls[0].goal.contains("unrelated peer verdict"));
+    assert!(!calls[0].goal.contains("existing check details"));
+    assert!(!calls[1].goal.contains("latest_recorded_quality_review"));
+}

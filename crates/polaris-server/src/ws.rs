@@ -1442,11 +1442,35 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
         if state.store.pending_chat(task, role).await?.is_none() {
             continue;
         }
-        let binding = node
-            .model_binding
-            .as_ref()
-            .unwrap_or_else(|| plan.role(node.role));
-        let assignment = if binding.profile_id.is_empty() { &plan.assistant } else { binding };
+        let planned = plan.role(node.role);
+        let configured;
+        let assignment = if node.role != polaris_core::AgentRole::QualityGate {
+            let binding = node.model_binding.as_ref().unwrap_or(planned);
+            if binding.profile_id.is_empty() { &plan.assistant } else { binding }
+        } else if plan.all_roles == Some(true) {
+            &plan.assistant
+        } else if let Some(binding) = node.model_binding.as_ref()
+            .filter(|binding| !binding.profile_id.is_empty())
+            .or_else(|| (!planned.profile_id.is_empty()).then_some(planned))
+        {
+            binding
+        } else {
+            // Legacy QA nodes may not have a recorded binding. Resolve only
+            // that empty slot without treating it as a message for the assistant.
+            let mut role = settings.quality_gate.clone();
+            if role.profile_id.is_empty() {
+                role.profile_id = if plan.assistant.profile_id.is_empty() {
+                    models.primary(&settings).await?.id
+                } else {
+                    plan.assistant.profile_id.clone()
+                };
+                if settings.quality_gate == RoleSettings::default() {
+                    role.model_override.clone_from(&plan.assistant.model_override);
+                }
+            }
+            configured = role;
+            &configured
+        };
         let selected = models.binding_with_effort(assignment, &plan.reasoning_effort).await?;
         let client = polaris_runtime::chat::persistent_reply_client(&state.store, task, role, selected.client.clone());
         while let Some(message) = state.store.pending_chat(task, role).await? {
@@ -2751,14 +2775,19 @@ mod memory_protocol_tests {
             async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
                 let system = request.system.as_deref().unwrap_or_default();
                 let review = system.contains("independent acceptance review");
-                let current = if review { None } else { current_followup(&request) };
+                let chat = system.contains("task role writing a chat reply");
+                let current = if review || chat { None } else { current_followup(&request) };
                 let selected = current.as_ref().and_then(|(_, entry)| entry["content"].as_str());
                 let text = if review {
+                    assert_eq!(request.model.id, "qa-review");
                     r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#.into()
-                } else if system.contains("task role speaking directly with the user") {
-                    panic!("assistant follow-ups must use the execution model");
+                } else if chat {
+                    assert_eq!(request.model.id, "qa-review", "QA chat reused the assistant binding");
+                    r#"{"reply":"I independently verified the delivery.","handoffs":[]}"#.into()
                 } else if selected == Some("What was written?") {
                     r#"{"step":"done","summary":"The file contains third."}"#.into()
+                } else if selected == Some("Read-only routing control") {
+                    r#"{"step":"reply","summary":"No further change."}"#.into()
                 } else {
                     let contents = match selected {
                         None => "first",
@@ -2810,6 +2839,16 @@ mod memory_protocol_tests {
             })
             .await
             .unwrap();
+        store.put_provider(&ProviderProfile {
+            id: "test-qa".into(), name: "Test QA".into(), protocol: "test".into(),
+            model_catalog_url: None, endpoint: String::new(), default_model: "qa-review".into(),
+        }).await.unwrap();
+        let mut settings = store.load_app_settings().await.unwrap();
+        settings.primary_provider = "test".into();
+        settings.quality_gate = RoleSettings {
+            profile_id: "test-qa".into(), model_override: "qa-review".into(), reasoning_effort: None,
+        };
+        store.save_app_settings(&settings).await.unwrap();
         let (global_tx, _) = broadcast::channel(16);
         let requests = Requests::default();
         let state = AppState {
@@ -2975,7 +3014,7 @@ mod memory_protocol_tests {
                 ServerEvent::TaskSnapshot { title, goal_text, .. }
                     if title.as_deref() == Some(expected_title) && goal_text == "Write out.txt"));
             let plan = store.task_model_plan(task_id).await.unwrap().unwrap();
-            assert_eq!(plan.quality_gate.model_override, "main");
+            assert_eq!(plan.quality_gate.model_override, "qa-review");
             if index == 0 {
                 assert!(matches!(
                     roundtrip(
@@ -3072,61 +3111,106 @@ mod memory_protocol_tests {
         assert_eq!(messages.iter().filter(|message| message.id == question_id).count(), 1);
         assert_eq!(question.deliveries[0].status, DeliveryStatus::Delivered);
         assert_eq!(store.list_tasks().await.unwrap().len(), 1);
-        drop(tx);
-        handle.await.unwrap();
+        {
+            let requests = requests.lock().unwrap();
+            let execution: Vec<_> = requests
+                .iter()
+                .filter(|request| {
+                    request
+                        .prompt_cache_key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("polaris:execution:"))
+                })
+                .collect();
+            assert_eq!(execution.len(), 7);
+            assert!(execution[0].response_input().iter().any(|item| item["content"][1]["type"] == "input_image"));
+            assert!(execution.last().unwrap().messages.iter().any(|message| {
+                message.content.contains("What was written?") && message.images == [image.clone()]
+            }));
+            assert!(requests.iter().filter(|request| request.system.as_deref().unwrap_or_default()
+                .contains("independent acceptance review")).all(|request| !request.has_images()));
 
-        let requests = requests.lock().unwrap();
-        let execution: Vec<_> = requests
-            .iter()
-            .filter(|request| {
+            let original = execution[0].response_input();
+            let prefix = &original[..2];
+            for request in &execution {
+                assert_eq!(request.prompt_cache_key, execution[0].prompt_cache_key);
+                assert!(request.response_input().starts_with(prefix));
+            }
+            assert!(execution[0].messages.iter().any(|message| message.content.contains("Suggest a title for the user's initial task")));
+            assert!(execution[2].messages.iter().any(|message| message.content.contains("Current title (JSON string or null): \"Write an output file\"")));
+            assert_eq!(current_followup(execution[2]).unwrap().1["content"], "Write second");
+            assert_eq!(current_followup(execution[4]).unwrap().1["content"], "Write third");
+            let (_, latest) = current_followup(execution[6]).unwrap();
+            assert_eq!(latest["id"], question_id.to_string());
+            assert_eq!(latest["content"], "What was written?");
+            assert_eq!(std::fs::read_to_string(workspace.join("out.txt")).unwrap(), "third");
+
+            let addressed_quote = serde_json::to_value(&quote).unwrap();
+            assert!(execution.last().unwrap().messages.iter().any(|message| {
+                message
+                    .content
+                    .split_once("Messages addressed to your role:\n")
+                    .and_then(|(_, record)| serde_json::from_str::<Vec<serde_json::Value>>(record).ok())
+                    .is_some_and(|entries| {
+                        entries.iter().any(|entry| {
+                            entry["id"] == question_id.to_string() && entry["quote"] == addressed_quote
+                        })
+                    })
+            }));
+
+            assert!(!requests.iter().any(|request| {
                 request
                     .prompt_cache_key
                     .as_deref()
-                    .is_some_and(|key| key.starts_with("polaris:execution:"))
-            })
-            .collect();
-        assert_eq!(execution.len(), 7);
-        assert!(execution[0].response_input().iter().any(|item| item["content"][1]["type"] == "input_image"));
-        assert!(execution.last().unwrap().messages.iter().any(|message| {
-            message.content.contains("What was written?") && message.images == [image.clone()]
-        }));
-        assert!(requests.iter().filter(|request| request.system.as_deref().unwrap_or_default()
-            .contains("independent acceptance review")).all(|request| !request.has_images()));
-
-        let original = execution[0].response_input();
-        let prefix = &original[..2];
-        for request in &execution {
-            assert_eq!(request.prompt_cache_key, execution[0].prompt_cache_key);
-            assert!(request.response_input().starts_with(prefix));
+                    .is_some_and(|key| key.starts_with("polaris:chat:"))
+            }));
         }
-        assert!(execution[0].messages.iter().any(|message| message.content.contains("Suggest a title for the user's initial task")));
-        assert!(execution[2].messages.iter().any(|message| message.content.contains("Current title (JSON string or null): \"Write an output file\"")));
-        assert_eq!(current_followup(execution[2]).unwrap().1["content"], "Write second");
-        assert_eq!(current_followup(execution[4]).unwrap().1["content"], "Write third");
-        let (_, latest) = current_followup(execution[6]).unwrap();
-        assert_eq!(latest["id"], question_id.to_string());
-        assert_eq!(latest["content"], "What was written?");
-        assert_eq!(std::fs::read_to_string(workspace.join("out.txt")).unwrap(), "third");
 
-        let addressed_quote = serde_json::to_value(&quote).unwrap();
-        assert!(execution.last().unwrap().messages.iter().any(|message| {
-            message
-                .content
-                .split_once("Messages addressed to your role:\n")
-                .and_then(|(_, record)| serde_json::from_str::<Vec<serde_json::Value>>(record).ok())
-                .is_some_and(|entries| {
-                    entries.iter().any(|entry| {
-                        entry["id"] == question_id.to_string() && entry["quote"] == addressed_quote
-                    })
-                })
-        }));
-
-        assert!(!requests.iter().any(|request| {
-            request
-                .prompt_cache_key
-                .as_deref()
-                .is_some_and(|key| key.starts_with("polaris:chat:"))
-        }));
+        // A truly reply-only follow-up does not run acceptance again and
+        // leaves a lazy QA plan. Keep the historical QA node's own binding.
+        let root_dm = Uuid::new_v4();
+        assert!(matches!(roundtrip(&tx, &mut rx, 33, Command::SendMessage {
+            task_id, message_id: root_dm, content: "Read-only routing control".into(),
+            recipients: vec![], broadcast: false, confirmation: None,
+            private: None, quote: None, images: None, delivery_reference: None,
+        }).await, ServerEvent::Ok { .. }));
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let rows = store.chat_messages(task_id).await.unwrap();
+                if rows.iter().any(|m| m.id == root_dm && m.deliveries[0].status == DeliveryStatus::Delivered) {
+                    assert!(rows.iter().any(|m| m.content == "No further change."));
+                    break;
+                }
+                sleep(Duration::from_millis(15)).await;
+            }
+        }).await.unwrap();
+        let plan = store.task_model_plan(task_id).await.unwrap().unwrap();
+        assert!(plan.quality_gate.profile_id.is_empty());
+        let reviewer = store.agents(task_id).await.unwrap().into_iter()
+            .find(|node| node.role == AgentRole::QualityGate).unwrap();
+        let binding = reviewer.model_binding.as_ref().unwrap();
+        assert_eq!(binding.profile_id, "test-qa");
+        assert_eq!(binding.model_override, "qa-review");
+        let qa_dm = Uuid::new_v4();
+        assert!(matches!(roundtrip(&tx, &mut rx, 34, Command::SendMessage {
+            task_id, message_id: qa_dm, content: "Why did the check pass?".into(),
+            recipients: vec![reviewer.id], broadcast: false, confirmation: None,
+            private: Some(true), quote: None, images: None, delivery_reference: None,
+        }).await, ServerEvent::Ok { .. }));
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let rows = store.chat_messages(task_id).await.unwrap();
+                if let Some(reply) = rows.iter().find(|m| m.reply_to == Some(qa_dm)) {
+                    assert_eq!(reply.sender, ChatSender::Role(reviewer.id));
+                    assert_eq!(reply.content, "I independently verified the delivery.");
+                    break;
+                }
+                sleep(Duration::from_millis(15)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Succeeded);
+        drop(tx);
+        handle.await.unwrap();
     }
 
     use polaris_runtime::llm::{

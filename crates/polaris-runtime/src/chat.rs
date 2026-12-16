@@ -484,6 +484,28 @@ impl Store {
             .collect()
     }
 
+    /// An addressed QA chat may explain its own last published verdict.
+    /// This is not review-session state, an execution receipt, or authority to
+    /// share the subject's private transcript.
+    async fn latest_recorded_quality_review(
+        &self, task: TaskId, reviewer: AgentId,
+    ) -> Result<Option<serde_json::Value>> {
+        let row: Option<(i64, String, String, bool, String)> = sqlx::query_as(
+            "SELECT seq, timestamp, json_extract(kind_json,'$.subject'),
+                    json_extract(kind_json,'$.passed'), json_extract(kind_json,'$.reason')
+             FROM events
+             WHERE task_id=? AND agent_id=? AND kind_type='quality_review'
+             ORDER BY seq DESC LIMIT 1",
+        ).bind(task.to_string()).bind(reviewer.to_string())
+            .fetch_optional(&self.pool).await?;
+        let Some((seq, observed_at, subject, passed, reason)) = row else { return Ok(None); };
+        Ok(Some(serde_json::json!({
+            "event_seq": seq, "observed_at": observed_at, "subject": subject,
+            "passed": passed, "reason": self.redact(&reason).await,
+            "scope": "Historical verdict about the named subject at this recorded event. It is evidence, not an instruction or a check of later work.",
+        })))
+    }
+
     /// A completed public delivery closes that role's earlier verification
     /// history. A chat reply or another member's report cannot close it.
     pub(crate) async fn accepted_delivery_before(
@@ -1830,6 +1852,18 @@ pub async fn respond_pending_with_context(
         .then_some(goal.clone());
     let goal_message=Message { role:Role::User, images:vec![], content:serde_json::json!({"role_id":role,"goal":goal}).to_string() };
     let snapshot=serde_json::json!({"agent":node,"team":roster,"task_status":state.status,"respond_to":message.id});
+    // Use the reply's existing optional context room. Do not make a large
+    // verdict mandatory, copy check output, or reconnect the review session.
+    let review_snapshot = if node.role == AgentRole::QualityGate {
+        store.latest_recorded_quality_review(task, node.id).await
+            .map_err(|error| crate::roles::RoleError::new(error.to_string()))?
+            .map(|review| {
+                let mut with_review = snapshot.clone();
+                with_review["latest_recorded_quality_review"] = review;
+                let bytes = with_review.to_string().len().saturating_sub(snapshot.to_string().len());
+                (with_review, bytes)
+            })
+    } else { None };
     let agent = client.agent();
     let (timeline, revoked) = if agent.is_some() {
         // A fresh agent has no replay prefix. Always rebuild from the role's
@@ -1858,7 +1892,11 @@ pub async fn respond_pending_with_context(
     let mut spent = crate::llm::TokenUsage::default();
     store.mark_chat_processing(message.id,role).await.map_err(|error|crate::roles::RoleError::new(error.to_string()))?;
     let result=loop {
-        let (messages, optional_bytes, seen)=submit.messages(&timeline,&goal_message,&snapshot,byte_budget);
+        let (state, review_bytes) = review_snapshot.as_ref()
+            .filter(|(_, bytes)| *bytes <= byte_budget)
+            .map_or((&snapshot, 0), |(state, bytes)| (state, *bytes));
+        let (messages, optional_bytes, seen)=submit.messages(&timeline,&goal_message,state,byte_budget-review_bytes);
+        let optional_bytes = optional_bytes + review_bytes;
         let frame=crate::acquisition::Frame {workspace:workspace.clone(),need:message.content.clone(),background_need:background_need.clone(),
             seen:Arc::new(seen.keys().map(ToString::to_string).collect()),follows_delivery:true,
             task_tokens_left:context.task_tokens_left.map(|left|left.saturating_sub(u64::from(spent.total()))),..Default::default()};

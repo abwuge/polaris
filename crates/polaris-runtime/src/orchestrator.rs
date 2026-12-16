@@ -1033,28 +1033,18 @@ impl RunContext {
             Ok(())
         })
     }
-    async fn quality_node(&self) -> Result<AgentNode> {
-        let mut slot = self.qa_node.lock().await;
-        if let Some(node) = &*slot {
+    async fn quality_node(&self, slot: &mut Option<AgentNode>) -> Result<AgentNode> {
+        if let Some(node) = slot {
             return Ok(node.clone());
         }
         let stream = "quality-node";
-        if let Some(id) = self.runner.store.context_state::<AgentId>(self.task, self.root, stream).await? {
-            let mut node = self.runner.store.agent(self.task, id).await?;
-            node.status = AgentStatus::Running;
-            self.save_node(&node).await?;
-            *slot = Some(node.clone());
-            return Ok(node);
-        }
-        if let Some(mut node) = self.runner.store.agents(self.task).await?.into_iter()
-            .rev().find(|node| node.role == AgentRole::QualityGate) {
-            node.status = AgentStatus::Running;
-            self.save_node(&node).await?;
-            self.runner.store.put_context_state(self.task, self.root, stream, &node.id).await?;
-            *slot = Some(node.clone());
-            return Ok(node);
-        }
-        let node = AgentNode {
+        let known_id = self.runner.store.context_state::<AgentId>(self.task, self.root, stream).await?;
+        let prior = match known_id {
+            Some(id) => Some(self.runner.store.agent(self.task, id).await?),
+            None => self.runner.store.agents(self.task).await?.into_iter()
+                .rev().find(|node| node.role == AgentRole::QualityGate),
+        };
+        let mut node = prior.unwrap_or_else(|| AgentNode {
             id: AgentId::new(),
             task_id: self.task,
             parent_id: None,
@@ -1065,9 +1055,12 @@ impl RunContext {
             verification: None,
             status: AgentStatus::Running,
             result: String::new(),
-        };
+        });
+        node.status = AgentStatus::Running;
         self.save_node(&node).await?;
-        self.runner.store.put_context_state(self.task, self.root, stream, &node.id).await?;
+        if known_id.is_none() {
+            self.runner.store.put_context_state(self.task, self.root, stream, &node.id).await?;
+        }
         *slot = Some(node.clone());
         Ok(node)
     }

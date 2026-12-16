@@ -181,7 +181,11 @@ impl QualityGate {
         ));
         if let Some((signature, verdict)) = &history.last_verdict {
             if signature == &evidence_signature {
-                return Ok((ReviewStep::Verdict(verdict.clone()), TokenUsage::default()));
+                if require_review_reason(&verdict.reason, TokenUsage::default()).is_ok() {
+                    return Ok((ReviewStep::Verdict(verdict.clone()), TokenUsage::default()));
+                }
+                history.last_verdict = None;
+                history.last_turn = None;
             }
         }
         let reviewer = self.client.agent();
@@ -306,7 +310,10 @@ impl QualityGate {
             };
             spent.add(usage);
             match decision {
-                ReviewDecision::Verdict(verdict)=>break verdict,
+                ReviewDecision::Verdict(verdict) => {
+                    require_review_reason(&verdict.reason, spent)?;
+                    break verdict;
+                }
                 ReviewDecision::Check { run_check } => {
                     // A stored model response is not authorization for a second
                     // dispatch. Consume the decision before releasing the lock.
@@ -555,6 +562,17 @@ struct ParsedOutcome {
     criteria: Vec<String>,
     passed: bool,
     reason: String,
+}
+
+fn require_review_reason(reason: &str, usage: TokenUsage) -> Result<(), RoleError> {
+    if reason.trim().is_empty() {
+        return Err(RoleError {
+            message: "独立质检未说明验收依据".into(),
+            usage,
+            budget_blocked: false,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -892,4 +910,78 @@ mod tests {
         assert_eq!(revision["new_tool_output_excerpts"][0]["excerpt"], "next result");
         assert!(!revision.to_string().contains("ORIGINAL_BODY"));
     }
+
+    #[tokio::test]
+    async fn verdict_without_supporting_reason_is_rejected() {
+        struct EmptyReason;
+        #[async_trait::async_trait]
+        impl LlmClient for EmptyReason {
+            async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
+                Ok(LlmResponse {
+                    tool_calls: vec![],
+                    replay: None,
+                    text: r#"{"passed":true,"reason":"   "}"#.into(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+        let (_dir, gate, task) = gate(Arc::new(EmptyReason), "review").await;
+        let dod = Verification::default();
+        let err = gate
+            .evaluate(
+                task,
+                AcceptanceEvidence {
+                    subject: Some(AgentId::new()),
+                    goal: "Verify both criteria",
+                    dod: &dod,
+                    proposal: "Both criteria are done",
+                    workspace_changes: Some("added: alpha.env"),
+                    tool_output: &[],
+                    events: &[],
+                },
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("依据") || err.message.contains("evidence"), "{}", err.message);
+    }
+    #[tokio::test]
+    async fn invalid_cached_verdict_is_not_reused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct Evidence(AtomicUsize);
+        #[async_trait::async_trait]
+        impl LlmClient for Evidence {
+            async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(LlmResponse {
+                    tool_calls: vec![],
+                    replay: None,
+                    text: r#"{"passed":true,"reason":"Checked both expected values"}"#.into(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+        let client = Arc::new(Evidence::default());
+        let (_dir, gate, task) = gate(client.clone(), "review").await;
+        let subject = AgentId::new();
+        let dod = Verification::default();
+        let evidence = || AcceptanceEvidence {
+            subject: Some(subject), goal: "Verify two readiness flags", dod: &dod,
+            proposal: "Both flags are set", workspace_changes: None,
+            tool_output: &[], events: &[],
+        };
+        assert!(gate.evaluate(task, evidence(), &[]).await.unwrap().0.passed);
+        let stream = format!("review:{subject}");
+        let mut state: ReviewHistory = gate.store.context_state(task, gate.quality, &stream)
+            .await.unwrap().unwrap();
+        state.last_verdict.as_mut().unwrap().1.reason = " ".into();
+        gate.store.put_context_state(task, gate.quality, &stream, &state).await.unwrap();
+        let (updated, _) = gate.evaluate(task, evidence(), &[]).await.unwrap();
+        assert!(updated.passed);
+        assert_eq!(updated.reason, "Checked both expected values");
+        assert!(gate.evaluate(task, evidence(), &[]).await.unwrap().0.passed);
+        assert_eq!(client.0.load(Ordering::Relaxed), 2);
+    }
+
 }

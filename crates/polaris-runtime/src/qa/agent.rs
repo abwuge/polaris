@@ -106,9 +106,7 @@ pub(super) async fn review(
             criteria,
             reason,
         } => {
-            if reason.trim().is_empty() {
-                return Err(invalid("质检代理未说明验收依据".into()));
-            }
+            super::require_review_reason(&reason, usage)?;
             ReviewDecision::Verdict(ParsedOutcome {
                 criteria,
                 passed,
