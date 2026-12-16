@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 from urllib.parse import urlparse
 import uuid
@@ -233,6 +234,32 @@ for line in sys.stdin:
             else:
                 assert text == 'answer-' + tool
             assert answer['isError'] == (tool == 'inspect')
+        if goal == 'tool-timeout':
+            conv_file = profile / 'antigravity-cli/conversations' / f'{sid}.db'
+            prior = json.loads(conv_file.read_text()) if conv_file.is_file() else []
+            prior.append(goal)
+            conv_file.write_text(json.dumps(prior))
+            permission('call_mcp_tool', tool, True)
+            conn = http.client.HTTPConnection(server.hostname, server.port, timeout=0.2)
+            payload = json.dumps({
+                'jsonrpc': '2.0',
+                'method': 'tools/call',
+                'id': 2,
+                'params': {
+                    'name': tool,
+                    'arguments': {'file': 'project.txt', 'intent': 'long-build'},
+                    '_meta': {'antigravity.google/conversation_id': sid},
+                },
+            })
+            conn.request('POST', server.path, payload, {'Content-Type': 'application/json'})
+            try:
+                conn.getresponse()
+            except (TimeoutError, socket.timeout):
+                pass
+            finally:
+                conn.close()
+            pending = frame['id']
+            continue
         if goal == 'warning':
             update('agent_message_chunk', '\n⚠ agent executor error: Error 429, Status: RESOURCE_EXHAUSTED, Details: private-diagnostic\n')
             send(id=frame['id'], result={'stopReason': 'end_turn'})

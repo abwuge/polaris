@@ -7,6 +7,12 @@ use polaris_core::ImageAttachment;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Returned by `AgentSession::input(AgentInput::ToolResult { .. })` when the
+/// agent runtime dropped or timed out the in-flight tool callback before the
+/// host finished executing the tool. The host may close the stale session and
+/// resume the persisted native session with the saved tool observation.
+pub const TOOL_CALLBACK_EXPIRED: &str = "工具回调已超时或被代理取消，需要恢复会话以继续";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentAssignment {
     pub model: ModelId,

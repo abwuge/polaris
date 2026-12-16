@@ -95,6 +95,11 @@ pub async fn run(
         tokio::select! {
             biased;
             _ = stop => Ok(()),
+            // If agy cancels or times out an in-flight MCP tool call while the
+            // host is still executing it, cancel the tainted turn immediately
+            // and seal the profile so Polaris can resume cleanly with the real
+            // tool observation once execution finishes.
+            _ = server.callback_expired() => Ok(()),
             result = &mut serving => result,
             result = client.drive(assignment, server, events, &mut messages) => result,
         }

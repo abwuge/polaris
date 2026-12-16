@@ -1,12 +1,15 @@
 //! A disposable, role-scoped Streamable HTTP endpoint. ACP tool notifications
 //! and permission requests are never interpreted as host tool invocations.
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     convert::Infallible,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     body::{Bytes, Incoming},
@@ -16,11 +19,14 @@ use hyper::{
     Method, Request, Response, StatusCode,
 };
 use hyper_util::rt::TokioIo;
-use polaris_plugin_sdk::{agent::AgentEvent, llm::FunctionCall};
+use polaris_plugin_sdk::{
+    agent::{AgentEvent, TOOL_CALLBACK_EXPIRED},
+    llm::FunctionCall,
+};
 use serde_json::{json, Value};
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Notify},
     task::JoinSet,
     time::timeout,
 };
@@ -43,6 +49,10 @@ struct Endpoint {
     session: OnceLock<String>,
     events: mpsc::Sender<AgentEvent>,
     pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    expired: Arc<Mutex<HashSet<String>>>,
+    closing: AtomicBool,
+    expired_flag: AtomicBool,
+    callback_expired: Notify,
     results: results::Pages,
 }
 
@@ -84,10 +94,28 @@ impl Server {
             session: OnceLock::new(),
             events,
             pending: Mutex::default(),
+            expired: Arc::default(),
+            closing: AtomicBool::new(false),
+            expired_flag: AtomicBool::new(false),
+            callback_expired: Notify::new(),
             results: results::Pages::new(config.page),
             config,
         });
         Ok(Self { listener, endpoint })
+    }
+
+    pub fn expired(&self) -> Arc<Mutex<HashSet<String>>> {
+        self.endpoint.expired.clone()
+    }
+
+    pub async fn callback_expired(&self) {
+        loop {
+            let notified = self.endpoint.callback_expired.notified();
+            if self.endpoint.expired_flag.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -151,24 +179,33 @@ impl Server {
     }
 
     pub fn reply(&self, id: &str, content: String, is_error: bool) -> Result<()> {
-        let answer = self
-            .endpoint
-            .pending
-            .lock()
-            .unwrap()
-            .remove(id)
-            .context("工具请求不存在或已结束")?;
+        let answer = match self.endpoint.pending.lock().unwrap().remove(id) {
+            Some(answer) => answer,
+            None => {
+                if self.endpoint.take_expired(id) {
+                    bail!(TOOL_CALLBACK_EXPIRED);
+                }
+                bail!("工具请求不存在或已结束");
+            }
+        };
         let content = self.endpoint.results.first(id, content)?;
         answer
             .send(results::response(content, is_error))
             .map_err(|_| {
                 self.endpoint.results.forget(id);
+                if !self.endpoint.closing.load(Ordering::Acquire) {
+                    self.endpoint.notify_expired();
+                    return anyhow::anyhow!(TOOL_CALLBACK_EXPIRED);
+                }
                 anyhow::anyhow!("Antigravity 已取消工具请求")
             })
     }
 
     pub async fn serve(&self) -> Result<()> {
         let mut clients = JoinSet::new();
+        // Declared after `clients` so dropping `serve()` marks the endpoint
+        // closing before aborting in-flight HTTP tasks.
+        let _closing = Closing(&self.endpoint);
         loop {
             tokio::select! {
                 Some(_) = clients.join_next(), if !clients.is_empty() => {}
@@ -301,6 +338,20 @@ impl Endpoint {
         })
     }
 
+    fn notify_expired(&self) {
+        self.expired_flag.store(true, Ordering::Release);
+        self.callback_expired.notify_waiters();
+    }
+
+    fn mark_expired(&self, id: &str) {
+        self.expired.lock().unwrap().insert(id.to_owned());
+        self.notify_expired();
+    }
+
+    fn take_expired(&self, id: &str) -> bool {
+        self.expired.lock().unwrap().remove(id)
+    }
+
     async fn call(&self, params: &Value) -> Result<Value, (i32, &'static str)> {
         if !self.matches(&params["_meta"]["antigravity.google/conversation_id"])
             || !self.has_tool(&params["name"])
@@ -315,9 +366,10 @@ impl Endpoint {
         let (tx, rx) = oneshot::channel();
         let closed = (-32000, "Assignment closed");
         self.pending.lock().unwrap().insert(call_id.clone(), tx);
-        let _pending = Pending {
+        let mut pending = Pending {
             endpoint: self,
             id: &call_id,
+            dispatched: false,
         };
         let call = FunctionCall {
             call_id: call_id.clone(),
@@ -330,7 +382,16 @@ impl Endpoint {
             .send(AgentEvent::Tool(call))
             .await
             .map_err(|_| closed)?;
+        pending.dispatched = true;
         rx.await.map_err(|_| closed)
+    }
+}
+
+struct Closing<'a>(&'a Endpoint);
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        self.0.closing.store(true, Ordering::Release);
     }
 }
 
@@ -338,11 +399,15 @@ impl Endpoint {
 struct Pending<'a> {
     endpoint: &'a Endpoint,
     id: &'a str,
+    dispatched: bool,
 }
 
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        self.endpoint.pending.lock().unwrap().remove(self.id);
+        let unanswered = self.endpoint.pending.lock().unwrap().remove(self.id).is_some();
+        if self.dispatched && unanswered && !self.endpoint.closing.load(Ordering::Acquire) {
+            self.endpoint.mark_expired(self.id);
+        }
     }
 }
 
@@ -412,6 +477,7 @@ mod tests {
         .await
         .unwrap();
         server.bind("owner").unwrap();
+        let expired = server.expired();
         let endpoint = server.endpoint.clone();
         let handler = tokio::spawn(async move {
             endpoint
@@ -427,6 +493,83 @@ mod tests {
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
         assert!(!server.awaiting_host());
-        assert!(server.reply(&call.call_id, String::new(), false).is_err());
+        timeout(std::time::Duration::from_secs(1), server.callback_expired())
+            .await
+            .expect("callback_expired should wake immediately");
+        assert!(expired.lock().unwrap().contains(&call.call_id));
+        let err = server
+            .reply(&call.call_id, String::new(), false)
+            .unwrap_err();
+        assert_eq!(err.to_string(), TOOL_CALLBACK_EXPIRED);
+        // Consumed or unknown call IDs still fail as missing rather than expired.
+        let second = server
+            .reply(&call.call_id, String::new(), false)
+            .unwrap_err();
+        assert_eq!(second.to_string(), "工具请求不存在或已结束");
+        let unknown = server.reply("unknown", String::new(), false).unwrap_err();
+        assert_eq!(unknown.to_string(), "工具请求不存在或已结束");
+    }
+
+    #[tokio::test]
+    async fn server_shutdown_does_not_mark_in_flight_calls_expired() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let server = Server::open(
+            vec![json!({"name":"open","parameters":{"type":"object"}})],
+            tx,
+            Arc::new(Config::defaults().unwrap()),
+        )
+        .await
+        .unwrap();
+        server.bind("owner").unwrap();
+        let expired = server.expired();
+        let endpoint = server.endpoint.clone();
+        let handler = tokio::spawn(async move {
+            endpoint
+                .call(
+                    &json!({"name":"open","_meta":{"antigravity.google/conversation_id":"owner"}}),
+                )
+                .await
+        });
+        let Some(AgentEvent::Tool(call)) = rx.recv().await else {
+            panic!()
+        };
+        drop(Closing(&server.endpoint));
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        assert!(!expired.lock().unwrap().contains(&call.call_id));
+        assert!(!server.endpoint.expired_flag.load(Ordering::Acquire));
+        let err = server
+            .reply(&call.call_id, String::new(), false)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "工具请求不存在或已结束");
+    }
+
+    #[tokio::test]
+    async fn expired_call_ids_remain_visible_after_server_drops() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let server = Server::open(
+            vec![json!({"name":"open","parameters":{"type":"object"}})],
+            tx,
+            Arc::new(Config::defaults().unwrap()),
+        )
+        .await
+        .unwrap();
+        server.bind("owner").unwrap();
+        let expired = server.expired();
+        let endpoint = server.endpoint.clone();
+        let handler = tokio::spawn(async move {
+            endpoint
+                .call(
+                    &json!({"name":"open","_meta":{"antigravity.google/conversation_id":"owner"}}),
+                )
+                .await
+        });
+        let Some(AgentEvent::Tool(call)) = rx.recv().await else {
+            panic!()
+        };
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(server);
+        assert!(expired.lock().unwrap().remove(&call.call_id));
     }
 }

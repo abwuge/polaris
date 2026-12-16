@@ -1,10 +1,11 @@
 use std::{
+    collections::HashSet,
     path::PathBuf,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex as StdMutex, Weak},
 };
 
-use anyhow::{ensure, Context, Result};
-use polaris_plugin_sdk::agent::{AgentAssignment, AgentEvent, AgentInput};
+use anyhow::{bail, ensure, Context, Result};
+use polaris_plugin_sdk::agent::{AgentAssignment, AgentEvent, AgentInput, TOOL_CALLBACK_EXPIRED};
 use tokio::{
     sync::{mpsc, oneshot, Mutex, OwnedMutexGuard},
     task::JoinHandle,
@@ -19,6 +20,7 @@ pub struct Session {
     events: Arc<Events>,
     messages: mpsc::Sender<acp::Message>,
     server: Weak<Server>,
+    expired: Arc<StdMutex<HashSet<String>>>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -45,6 +47,7 @@ impl Session {
         );
         endpoint.append_reference(&mut assignment.instructions);
         let server = Arc::downgrade(&endpoint);
+        let expired = endpoint.expired();
         let task = tokio::spawn(async move {
             let _guard = key_guard;
             let result = acp::run(
@@ -69,6 +72,7 @@ impl Session {
                 config,
             }),
             server,
+            expired,
             stop,
             task,
             messages,
@@ -85,11 +89,15 @@ impl Session {
                 call_id,
                 content,
                 is_error,
-            } => self
-                .server
-                .upgrade()
-                .context(CLOSED)?
-                .reply(&call_id, content, is_error),
+            } => {
+                if self.expired.lock().unwrap().remove(&call_id) {
+                    bail!(TOOL_CALLBACK_EXPIRED);
+                }
+                self.server
+                    .upgrade()
+                    .context(CLOSED)?
+                    .reply(&call_id, content, is_error)
+            }
             AgentInput::Message { text, images } => {
                 self.messages.try_send((text, images)).map_err(|e| match e {
                     mpsc::error::TrySendError::Closed(_) => anyhow::anyhow!(CLOSED),

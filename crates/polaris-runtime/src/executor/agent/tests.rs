@@ -397,3 +397,203 @@ async fn queued_parallel_invalid_agent_tools_do_not_exhaust_format_repairs() {
         ));
     }
 }
+
+struct ExpiringClient {
+    assignments: std::sync::Mutex<Vec<AgentAssignment>>,
+    replies: Arc<std::sync::Mutex<Vec<AgentInput>>>,
+    sessions: std::sync::Mutex<VecDeque<(Vec<AgentEvent>, HashSet<String>)>>,
+}
+
+impl ExpiringClient {
+    fn new(sessions: Vec<(Vec<AgentEvent>, HashSet<String>)>) -> Arc<Self> {
+        Arc::new(Self {
+            assignments: std::sync::Mutex::new(Vec::new()),
+            replies: Arc::new(std::sync::Mutex::new(Vec::new())),
+            sessions: std::sync::Mutex::new(sessions.into()),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::LlmClient for ExpiringClient {
+    fn agent(&self) -> Option<&dyn polaris_plugin_sdk::agent::AgentClient> {
+        Some(self)
+    }
+
+    async fn complete(
+        &self,
+        _: crate::llm::LlmRequest,
+    ) -> std::result::Result<crate::llm::LlmResponse, LlmError> {
+        panic!("an agent cannot supply raw inference")
+    }
+}
+
+#[async_trait::async_trait]
+impl polaris_plugin_sdk::agent::AgentClient for ExpiringClient {
+    async fn start(&self, assignment: AgentAssignment) -> anyhow::Result<Box<dyn AgentSession>> {
+        self.assignments.lock().unwrap().push(assignment);
+        let (events, expire_ids) = self
+            .sessions
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected assignment");
+        Ok(Box::new(ExpiringSession {
+            events: std::sync::Mutex::new(events.into()),
+            expire_ids: std::sync::Mutex::new(expire_ids),
+            replies: self.replies.clone(),
+        }))
+    }
+}
+
+struct ExpiringSession {
+    events: std::sync::Mutex<VecDeque<AgentEvent>>,
+    expire_ids: std::sync::Mutex<HashSet<String>>,
+    replies: Arc<std::sync::Mutex<Vec<AgentInput>>>,
+}
+
+#[async_trait::async_trait]
+impl AgentSession for ExpiringSession {
+    async fn input(&self, input: AgentInput) -> anyhow::Result<()> {
+        if let AgentInput::ToolResult { ref call_id, .. } = input {
+            if self.expire_ids.lock().unwrap().remove(call_id) {
+                anyhow::bail!(polaris_plugin_sdk::agent::TOOL_CALLBACK_EXPIRED);
+            }
+        }
+        self.replies.lock().unwrap().push(input);
+        Ok(())
+    }
+
+    async fn poll(&self) -> anyhow::Result<Vec<AgentEvent>> {
+        let event = self
+            .events
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected poll");
+        Ok(vec![event])
+    }
+}
+
+#[tokio::test]
+async fn expired_tool_callback_resumes_native_session_with_saved_observation() {
+    use crate::llm::pipeline::TurnPipeline;
+
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::Store::open(db.path().join("expire.db")).await.unwrap());
+    let task = store
+        .queue_task("test role".into(), work.path().to_str().unwrap(), false)
+        .await
+        .unwrap();
+    let root = store.agents(task).await.unwrap().remove(0);
+
+    let client = ExpiringClient::new(vec![
+        (
+            vec![tool(
+                "long-run",
+                "edit",
+                json!({"file":"note","contents":"built","intent":"long step"}),
+            )],
+            HashSet::from(["long-run".to_owned()]),
+        ),
+        (
+            vec![AgentEvent::Text("completed after resume".into()), finish()],
+            HashSet::new(),
+        ),
+    ]);
+    let pipeline = TurnPipeline::guidance_only(client.clone(), store.clone(), task, root.id);
+    let mut executor = Executor::new(
+        pipeline,
+        ModelId::new("agent"),
+        work.path().into(),
+        "test role".into(),
+        vec![],
+    );
+
+    let first = executor.step().await.unwrap();
+    assert!(matches!(first.kind, EventKind::ToolCall(ref call) if call.tool == "edit" && call.error.is_none()));
+    assert_eq!(std::fs::read_to_string(work.path().join("note")).unwrap(), "built");
+
+    // User guidance sent while the long tool was running must also survive recovery.
+    store
+        .send_user_message(
+            task,
+            uuid::Uuid::new_v4(),
+            "also confirm output".into(),
+            vec![root.id],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let second = executor.step().await.unwrap();
+    assert!(matches!(second.kind, EventKind::ExecutorExited { .. }));
+    assert_eq!(
+        executor.terminal_summary().as_deref(),
+        Some("completed after resume")
+    );
+
+    let assignments = client.assignments.lock().unwrap();
+    assert_eq!(assignments.len(), 2);
+    assert!(!assignments[0].resume);
+    assert!(assignments[1].resume);
+    assert_eq!(assignments[1].session_key, assignments[0].session_key);
+    assert!(assignments[1].goal.contains("Last tool observation from the previous session:"));
+    assert!(assignments[1].goal.contains("note"));
+    assert!(assignments[1].goal.contains("also confirm output"));
+    assert!(client.replies.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn expired_tool_callback_recovery_is_bounded() {
+    let work = tempfile::tempdir().unwrap();
+    let client = ExpiringClient::new(vec![(
+        vec![tool(
+            "long-run",
+            "edit",
+            json!({"file":"note","contents":"once","intent":"long step"}),
+        )],
+        HashSet::from(["long-run".to_owned()]),
+    )]);
+    // Second session fails immediately on start because no second session script is queued?
+    // Provide a failing second session via a wrapper that rejects resume start cleanly.
+    struct FailingResume(Arc<ExpiringClient>);
+    #[async_trait::async_trait]
+    impl crate::llm::LlmClient for FailingResume {
+        fn agent(&self) -> Option<&dyn polaris_plugin_sdk::agent::AgentClient> {
+            Some(self)
+        }
+        async fn complete(
+            &self,
+            _: crate::llm::LlmRequest,
+        ) -> std::result::Result<crate::llm::LlmResponse, LlmError> {
+            panic!()
+        }
+    }
+    #[async_trait::async_trait]
+    impl polaris_plugin_sdk::agent::AgentClient for FailingResume {
+        async fn start(&self, assignment: AgentAssignment) -> anyhow::Result<Box<dyn AgentSession>> {
+            if assignment.resume {
+                anyhow::bail!(polaris_plugin_sdk::agent::TOOL_CALLBACK_EXPIRED);
+            }
+            self.0.start(assignment).await
+        }
+    }
+
+    let mut executor = Executor::new(
+        Arc::new(FailingResume(client.clone())),
+        ModelId::new("agent"),
+        work.path().into(),
+        "test role".into(),
+        vec![],
+    );
+    executor.step().await.unwrap();
+    let err = executor.step().await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        polaris_plugin_sdk::agent::TOOL_CALLBACK_EXPIRED
+    );
+    assert_eq!(client.assignments.lock().unwrap().len(), 1);
+}

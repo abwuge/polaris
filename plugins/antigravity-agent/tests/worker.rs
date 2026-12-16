@@ -432,3 +432,83 @@ async fn persisted_session_resumes_verbatim_and_rejects_hash_mismatch() {
     worker.call("agent_forget", json!(key)).await;
     assert!(!session_dir.exists());
 }
+
+#[tokio::test]
+async fn expired_tool_callback_seals_session_and_signals_recovery() {
+    let mut worker = Worker::connect().await;
+    let key = "role-session-timeout";
+    let tools = json!([{
+        "type":"function",
+        "name":"run",
+        "description":"role-specific",
+        "parameters":{
+            "type":"object",
+            "properties":{"file":{"type":"string"},"intent":{"type":"string"}},
+            "required":["file","intent"],
+            "additionalProperties":false
+        }
+    }]);
+
+    let id1 = json!(Uuid::new_v4());
+    let first = json!({
+        "model":{"model":"active","reasoning_effort":"deep"},
+        "instructions":"role-run",
+        "goal":"tool-timeout",
+        "tools":tools,
+        "images":[],
+        "session_key":key,
+        "resume":false
+    });
+    worker
+        .call("agent_start", json!([id1, worker.profile, first]))
+        .await;
+    let calls = worker.until(&id1, "tool").await;
+    let call_id = calls[0]["tool"]["call_id"].as_str().unwrap().to_owned();
+
+    // Simulate a host tool still running after agy times out and drops its MCP HTTP request.
+    let session_dir = worker.home.path().join("plugin/sessions").join(key);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let sealed = fs::read(session_dir.join("meta.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .is_some_and(|meta| meta["clean"] == true);
+        if worker.home.path().join("cancelled").exists() && sealed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for cancelled={} meta={:?}",
+            worker.home.path().join("cancelled").exists(),
+            fs::read_to_string(session_dir.join("meta.json"))
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Replying after the host tool completes must report the recoverable expiry error.
+    let reply = json!({"tool_result":{"call_id":call_id, "content":"build ok", "is_error":false}});
+    let err = worker
+        .request("agent_input", json!([id1, reply]))
+        .await
+        .unwrap_err();
+    assert_eq!(err, polaris_plugin_sdk::agent::TOOL_CALLBACK_EXPIRED);
+
+    // Resuming the same session_key loads the cleanly sealed native session verbatim.
+    let id2 = json!(Uuid::new_v4());
+    let second = json!({
+        "model":{"model":"active","reasoning_effort":"deep"},
+        "instructions":"role-run",
+        "goal":"echo-history",
+        "tools":tools,
+        "images":[],
+        "session_key":key,
+        "resume":true
+    });
+    worker
+        .call("agent_start", json!([id2, worker.profile, second]))
+        .await;
+    let events2 = worker.until(&id2, "finished").await;
+    assert_eq!(events2[0]["text"], "history:tool-timeout|echo-history");
+    worker.close(id2).await;
+    worker.close(id1).await;
+}

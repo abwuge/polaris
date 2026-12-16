@@ -849,6 +849,7 @@ impl Executor {
         self.close_interrupted_waiting_turn().await?;
         let tuning = self.tuning();
         let mut format_repairs = 0;
+        let mut recovered_callback = false;
         let (step, changes) = loop {
             let tools;
             let response = {
@@ -917,6 +918,41 @@ impl Executor {
                     Err(error @ LlmError::Incomplete { usage: Some(billed) }) => {
                         self.pending_usage.add(billed);
                         return Err(error.into());
+                    }
+                    Err(LlmError::Provider(message))
+                        if message == polaris_plugin_sdk::agent::TOOL_CALLBACK_EXPIRED
+                            && self.assignment.is_some()
+                            && self.state.inflight.as_ref().is_some_and(|b| b.output.is_some())
+                            && !recovered_callback =>
+                    {
+                        recovered_callback = true;
+                        // The tool already ran and its observation is durably
+                        // preserved in `self.state.inflight`. Drop the stale
+                        // live session so the next iteration resumes the
+                        // persisted native session with that observation.
+                        let session_key = self
+                            .assignment
+                            .take()
+                            .expect("active assignment")
+                            .session_key;
+                        if self.state.agent_session.as_deref() != Some(session_key.as_str()) {
+                            self.state.agent_session = Some(session_key);
+                            self.checkpoint(None::<&()>, None).await?;
+                        }
+                        tracing::warn!(
+                            reason = %message,
+                            "reopening native agent session after expired tool callback"
+                        );
+                        if let Some((store, task, agent)) = &self.durable {
+                            store.generation_progress(
+                                *task,
+                                *agent,
+                                "工具耗时较长，正在恢复会话并继续".into(),
+                                String::new(),
+                                None,
+                            );
+                        }
+                        continue;
                     }
                     Err(LlmError::Provider(message))
                         if message == crate::llm::pipeline::agent::AGENT_CURSORS_MISSING
