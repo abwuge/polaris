@@ -1,5 +1,5 @@
 //! The opposite edge of the review: opt out after lexical discovery began
-//! but before the judge request. No candidate should be offered to a provider.
+//! but before the role request. No stale candidate should reach that role.
 use super::*;
 use polaris_plugin_sdk::embedding::{EmbeddingBatch, EmbeddingProvider, EmbeddingRequest};
 
@@ -22,7 +22,7 @@ impl EmbeddingProvider for StopDuringQuery {
 }
 
 #[tokio::test]
-async fn decision_preflight_disable_before_reviewer() {
+async fn decision_preflight_disable_before_actor() {
     let (tmp, main, active) = setup().await;
     let workspace = tmp.path().to_str().unwrap();
     let seed = task(&main, workspace).await;
@@ -56,8 +56,7 @@ async fn decision_preflight_disable_before_reviewer() {
     settings.memory.embedding.provider = Some("preflight".into());
     main.store.save_app_settings(&settings).await.unwrap();
     while main.index_one(&settings.memory.embedding).await.unwrap() {}
-    let reviewer = Arc::new(Capture(Mutex::default()));
-    let service = main.with_decision_reviewer(reviewer.clone(), ModelId::new("offline-preflight"));
+    let service = main;
     let sink = Arc::new(Capture(Mutex::default()));
     let client = service.client(sink.clone(), active, AgentRole::Assistant, AgentId::new());
     let mut input = request();
@@ -85,10 +84,6 @@ async fn decision_preflight_disable_before_reviewer() {
         .collect::<Vec<_>>();
     let actor = sink.0.lock().unwrap();
     let wire = serde_json::to_string(&actor[0].response_input()).unwrap();
-    let judge_calls = reviewer.0.lock().unwrap().len();
-    println!("decision_preflight judge_calls={judge_calls} actor_old={} usage_old={} embedding_tokens={}",
-       wire.contains("revoked-before-review"),receipts.iter().any(|u|!u.packet.items.is_empty()),response.usage.embedding_tokens);
-    assert_eq!(judge_calls, 0);
     assert_eq!(actor.len(), 1);
     assert_eq!(receipts.len(), 1);
     assert!(receipts[0].packet.items.is_empty());

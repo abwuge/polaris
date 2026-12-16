@@ -245,3 +245,27 @@ async fn alternating_eligible_sets_do_not_reencode_or_disclose_each_others_sourc
 
 #[path = "situation_proof.rs"]
 mod situation_proof;
+
+#[tokio::test]
+async fn an_open_decision_page_revokes_its_old_public_antecedent_without_an_epoch_change() {
+    use crate::llm::capacity::Room;
+    let s=Scene::new().await;
+    let row=s.pair("The receipt had not yet been checked.", "Verify the actual sample before reporting.").await;
+    s.m.store.set_task_status(s.task,polaris_core::TaskStatus::Succeeded).await.unwrap();
+    let project=s._temp.path().to_str().unwrap();
+    let task=s.m.store.queue_task("verify sample".into(),project,true).await.unwrap();
+    let agent=s.m.store.agents(task).await.unwrap()[0].id;
+    let refs=[&row];
+    let initial=SourceViews::recheck_disclosures(&s.m.store,task,agent,&refs).await.unwrap();
+    assert_eq!(initial.len(),1);
+    let current=crate::memory::decision::Current {need:"verify sample",decision:"select acceptance",facts:"new sample",agent};
+    let page=current.prepare(&refs,&initial,Room::default()).unwrap();
+    assert!(page.message.content.contains("The receipt had not yet been checked."));
+    let mut cursor=crate::memory::decision::History::default();
+    cursor.append(&mut crate::memory::tests::request(),Some(page));
+    assert!(cursor.antecedents_authorized(&s.m.store,task,agent).await.unwrap());
+    let epoch=s.m.recall_epoch(project).await.unwrap();
+    s.exec("UPDATE chat_messages SET private=1 WHERE kind='delivery'").await;
+    assert_eq!(s.m.recall_epoch(project).await.unwrap(),epoch);
+    assert!(!cursor.antecedents_authorized(&s.m.store,task,agent).await.unwrap());
+}

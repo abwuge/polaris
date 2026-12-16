@@ -113,6 +113,12 @@ pub(super) struct SourceViews {
     antecedents: HashMap<String, Antecedent>,
 }
 
+impl Situation {
+    pub(super) fn disclosure_fingerprint(&self) -> String {
+        hash(&format!("{}:{}",self.source_id,serde_json::to_string(self).unwrap()))
+    }
+}
+
 struct Cue {
     revision: String,
     text: String,
@@ -292,6 +298,14 @@ impl MemoryService {
 }
 
 impl SourceViews {
+    pub(super) async fn recheck_disclosures(
+        store: &crate::Store, task: polaris_core::TaskId, agent: polaris_core::AgentId, records: &[&MemoryRecord],
+    ) -> Result<HashMap<String,Situation>> {
+        let antecedents=store.source_cues(records.iter().copied()).await?.into_iter()
+            .filter_map(|(id,c)|c.antecedent.map(|link|(id,link))).collect();
+        Self {antecedents,..Default::default()}.public_situations(store,task,agent,records).await
+    }
+
     pub(super) async fn public_situations(
         &self, store: &crate::Store, task: polaris_core::TaskId, agent: polaris_core::AgentId,
         candidates: &[&MemoryRecord],

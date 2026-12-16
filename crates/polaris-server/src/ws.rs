@@ -3692,7 +3692,6 @@ mod memory_protocol_tests {
         #[derive(Clone)]
         struct LoopbackRole {
             main: Arc<AtomicUsize>,
-            judge: Arc<AtomicUsize>,
             expect_recall: bool,
         }
         #[async_trait::async_trait]
@@ -3706,20 +3705,7 @@ mod memory_protocol_tests {
         impl LlmClient for LoopbackRole {
             async fn complete(&self, request:LlmRequest)->Result<LlmResponse,LlmError> {
                 let system=request.system.as_deref().unwrap_or_default();
-                let (text,usage) = if system.starts_with("Select which quoted historical records") {
-                    self.judge.fetch_add(1,SeqCst);
-                    assert!(request.tools.is_empty());
-                    let data:Value=serde_json::from_str(&request.messages[0].content).unwrap();
-                    let evidence=data["state"]["verified_facts"].as_str().unwrap();
-                    assert!(evidence.contains("退出码为 0"));
-                    let records=data["candidates"].as_array().unwrap();
-                    assert!(records.iter().any(|r|r["quotation"]==DISTRACTOR));
-                    let found=records.iter().find(|r|r["quotation"]==HISTORICAL).expect("no real proposal at judge boundary");
-                    (json!({"selected":[{"slot":found["slot"],"disposition":"use",
-                        "witness":HISTORICAL,"condition":evidence}]}),TokenUsage {
-                        input_tokens:43,output_tokens:13,cached_input_tokens:Some(0),..Default::default()
-                    })
-                } else if system.contains("independent acceptance review") {
+                let (text,usage) = if system.contains("independent acceptance review") {
                     (json!({"passed":true,"reason":"verified isolated simulation and scope"}),TokenUsage::default())
                 } else {
                     let wire=serde_json::to_string(&request.response_input()).unwrap();
@@ -3732,7 +3718,7 @@ mod memory_protocol_tests {
                         }
                         1 => {
                             assert_eq!(wire.contains(HISTORICAL),self.expect_recall);
-                            assert!(!wire.contains(DISTRACTOR));
+                            assert_eq!(wire.contains(DISTRACTOR),self.expect_recall);
                             if self.expect_recall {
                                 json!({"step":"run","command":"printf 5 > loaded","intent":"模拟加载产物"})
                             } else {
@@ -3785,10 +3771,9 @@ mod memory_protocol_tests {
                 id:"local-fixture".into(),name:"Loopback synthetic".into(),protocol:"situational-fixture".into(),
                 model_catalog_url:None,endpoint:String::new(),default_model:"mock".into(),
             }).await.unwrap();
-            let model=LoopbackRole{main:Default::default(),judge:Default::default(),expect_recall:enable};
+            let model=LoopbackRole{main:Default::default(),expect_recall:enable};
             let models=Arc::new(polaris_runtime::llm::models::Models::new(store.clone(),vec![Arc::new(model.clone())]));
             let memory=polaris_runtime::memory::MemoryService::new(store.clone(),dir.path().into()).with_models(models.clone());
-            let memory=if enable{memory.with_actor_decision_review()}else{memory};
             memory.embeddings.set_providers(std::collections::BTreeMap::from([
                 ("fixture-e5".into(),Arc::new(Embeds) as Arc<dyn EmbeddingProvider>),
             ]));
@@ -3801,7 +3786,7 @@ mod memory_protocol_tests {
             let (send, mut receive, connection) = connect_test_client(state).await;
             let request_id=Uuid::new_v4();
             let response=roundtrip(&send,&mut receive,2,Command::StartTask{
-                request_id,goal:GOAL.into(),workspace:ws.clone(),use_memory:true,temporary:false,reasoning:None,images:None,
+                request_id,goal:GOAL.into(),workspace:ws.clone(),use_memory:enable,temporary:false,reasoning:None,images:None,
             }).await;
             let ServerEvent::TaskStarted { task_id }=response else { panic!("task not accepted: {response:?}") };
             timeout(Duration::from_secs(10),async {
@@ -3813,10 +3798,9 @@ mod memory_protocol_tests {
             assert_eq!(store.get_task(task_id).await.unwrap().0.status,TaskStatus::Succeeded);
             let live=std::fs::read_to_string(ws.join("loaded")).unwrap();
             assert_eq!(live,if enable{"5"}else{"3"});
-            assert_eq!(model.judge.load(SeqCst),usize::from(enable));
             assert_eq!(model.main.load(SeqCst),3);
             connection.abort();
-            println!("ws_isolated={enable} simulated_value={live} main_calls=3 judge_calls={}",model.judge.load(SeqCst));
+            println!("ws_memory_enabled={enable} simulated_value={live} main_calls=3");
         }
     }
 

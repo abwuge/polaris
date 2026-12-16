@@ -48,10 +48,6 @@ struct Args {
     #[arg(long, default_value_t = false)]
     print_endpoint: bool,
 
-    /// Enable situational recall only on an explicit isolated local instance.
-    #[arg(long)]
-    situational_recall_probe: bool,
-
     #[arg(long, hide = true)]
     wait_for_server_lock: bool,
 }
@@ -124,15 +120,6 @@ fn main() -> Result<()> {
 
     let default_home = paths::polaris_home();
     let home = args.data_dir.clone().unwrap_or_else(|| default_home.clone());
-    if args.situational_recall_probe {
-        let explicit = args.data_dir.is_some()
-            && home != default_home
-            && home.canonicalize().ok().is_none_or(|path|
-                default_home.canonicalize().ok().as_ref() != Some(&path));
-        anyhow::ensure!(explicit && args.bind.parse::<std::net::SocketAddr>()
-            .is_ok_and(|address| address.ip().is_loopback()) && args.command.is_none(),
-            "situational recall probe requires a separate explicit data directory and a loopback address");
-    }
     std::fs::create_dir_all(&home)?;
     std::fs::create_dir_all(home.join("logs")).ok();
 
@@ -235,11 +222,6 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
     ));
     let memory = polaris_runtime::memory::MemoryService::new(store.clone(), home.clone())
         .with_models(models.clone());
-    let memory = if args.situational_recall_probe {
-        memory.with_actor_decision_review()
-    } else {
-        memory
-    };
     let plugins = Arc::new(
         Plugins::open(
             home.clone(),

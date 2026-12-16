@@ -8,12 +8,14 @@ use polaris_core::{AgentId, AgentRole, TaskId};
 use serde_json::Value;
 
 use super::allowance::TaskAllowance;
-use super::durable::DurableTransport;
+use super::durable::{DurableTransport,SendAuthorization};
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, ModelId};
 use crate::memory::{MemoryEnricher, MemoryService};
 use crate::Store;
 
 pub(crate) mod agent;
+#[cfg(test)]
+mod decision_authorization_tests;
 
 pub(crate) struct TurnPipeline {
     transport: DurableTransport,
@@ -34,7 +36,7 @@ impl TurnPipeline {
         allowance: Option<Arc<TaskAllowance>>,
         output_ceiling: Option<u32>,
     ) -> Arc<dyn LlmClient> {
-        let memory = memory.map(|service| Arc::new(MemoryEnricher::new(service, task, role, agent).with_actor(inner.clone())));
+        let memory = memory.map(|service| Arc::new(MemoryEnricher::new(service, task, role, agent)));
         Arc::new(Self {
             transport: DurableTransport::new(inner, store, task, agent, allowance, output_ceiling),
             guidance: true,
@@ -65,7 +67,7 @@ impl TurnPipeline {
         agent: AgentId,
     ) -> Arc<dyn LlmClient> {
         let store = service.store.clone();
-        let memory = MemoryEnricher::new(service, task, role, agent).with_actor(inner.clone());
+        let memory = MemoryEnricher::new(service, task, role, agent);
         Arc::new(Self {
             transport: DurableTransport::new(inner, store, task, agent, None, None),
             guidance: false,
@@ -81,6 +83,11 @@ impl TurnPipeline {
         revoked: Option<&'static str>,
         task_tokens_left: Option<u64>,
     ) -> Result<(LlmResponse, bool), LlmError> {
+        let authorization = self.memory.as_deref().zip(request.prompt_cache_key.as_ref())
+            .and_then(|(memory,key)| {
+                let cursor=staged.get(&format!("memory:{key}"))?;
+                MemoryEnricher::has_decision_disclosure(cursor).then_some(SendAuthorization{memory,cursor})
+            });
         if self.retry {
             // Each retransmission crosses the same durable pre-dispatch boundary.
             super::retry::retry(
@@ -92,13 +99,14 @@ impl TurnPipeline {
                         staged,
                         revoked,
                         task_tokens_left,
+                        authorization,
                     )
                 },
             )
             .await
         } else {
             self.transport
-                .execute(request, staged, revoked, task_tokens_left)
+                .execute(request, staged, revoked, task_tokens_left, authorization)
                 .await
         }
     }
