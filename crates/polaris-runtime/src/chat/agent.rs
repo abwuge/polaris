@@ -52,6 +52,7 @@ pub(super) async fn reply(
         goal,
         images,
         tools: vec![],
+        fork_from: None,
         session_key: None,
         resume: false,
     };

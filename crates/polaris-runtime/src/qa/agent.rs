@@ -74,6 +74,7 @@ pub(super) async fn review(
                 goal: submission.content,
                 images: submission.images,
                 tools: vec![],
+                fork_from: None,
                 session_key: None,
                 resume: false,
             };

@@ -1021,6 +1021,7 @@ impl MemoryService {
                     goal,
                     images: vec![],
                     tools: vec![],
+                    fork_from: None,
                     session_key: None,
                     resume: false,
                 };

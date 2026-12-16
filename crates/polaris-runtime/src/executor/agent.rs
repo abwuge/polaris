@@ -216,6 +216,7 @@ impl Executor {
             tools: self.functions(true),
             session_key: Some(session_key.clone()),
             resume,
+            fork_from: None,
         };
         let client = self.client.agent().expect("agent binding");
         let session = client.start(assignment).await.map_err(provider)?;

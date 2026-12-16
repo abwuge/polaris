@@ -29,6 +29,10 @@ pub struct AgentAssignment {
     /// instead of starting a fresh session.
     #[serde(default)]
     pub resume: bool,
+    /// A live, host-issued common session handle, never a model argument.
+    /// Only used to create an independent first turn; resume uses its own key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,9 +68,21 @@ pub trait AgentSession: Send + Sync {
     async fn poll(&self) -> Result<Vec<AgentEvent>>;
 }
 
+/// Keeping this handle alive pins the sealed, read-only native checkpoint.
+pub struct SharedSession {
+    pub id: String,
+    pub session: Box<dyn AgentSession>,
+}
+
 #[async_trait]
 pub trait AgentClient: Send + Sync {
     async fn start(&self, assignment: AgentAssignment) -> Result<Box<dyn AgentSession>>;
+
+    /// Optional native support. This runs a single read-only turn without
+    /// branch goals, private guidance, or the parent model's history.
+    async fn start_shared(&self, _assignment: AgentAssignment) -> Result<Option<SharedSession>> {
+        Ok(None)
+    }
 
     /// Delete any plugin-managed persisted native session state for `session_key`.
     async fn forget(&self, _session_key: &str) -> Result<()> {

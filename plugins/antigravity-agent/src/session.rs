@@ -12,11 +12,18 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{acp, mcp::Server, Config};
+use crate::{acp, mcp::Server, store::SharedProfile, Config};
+
+pub enum Origin {
+    Independent,
+    Collect(Arc<SharedProfile>),
+    Branch(Arc<SharedProfile>),
+}
 
 pub const CLOSED: &str = "Antigravity 会话已关闭";
 
 pub struct Session {
+    pub shared: Option<Arc<SharedProfile>>,
     events: Arc<Events>,
     messages: mpsc::Sender<acp::Message>,
     server: Weak<Server>,
@@ -28,6 +35,7 @@ pub struct Session {
 impl Session {
     pub async fn start(
         mut assignment: AgentAssignment,
+        origin: Origin,
         email: String,
         data_dir: PathBuf,
         profile_id: String,
@@ -48,10 +56,15 @@ impl Session {
         endpoint.append_reference(&mut assignment.instructions);
         let server = Arc::downgrade(&endpoint);
         let expired = endpoint.expired();
+        let shared = match &origin {
+            Origin::Collect(source) => Some(source.clone()),
+            _ => None,
+        };
         let task = tokio::spawn(async move {
             let _guard = key_guard;
             let result = acp::run(
                 assignment,
+                origin,
                 &endpoint,
                 &tx,
                 rx,
@@ -67,6 +80,7 @@ impl Session {
             }
         });
         Ok(Self {
+            shared,
             events: Arc::new(Events {
                 queue: Mutex::new(events),
                 config,

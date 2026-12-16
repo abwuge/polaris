@@ -512,3 +512,63 @@ async fn expired_tool_callback_seals_session_and_signals_recovery() {
     worker.close(id2).await;
     worker.close(id1).await;
 }
+
+#[tokio::test]
+async fn native_forks_diverge_and_resume_independently_after_seed_is_gone() {
+    let mut worker = Worker::connect().await;
+    let source = json!(Uuid::new_v4());
+    let base = json!({
+        "model":{"model":"active","reasoning_effort":"deep"},
+        "instructions":"role-persist", "goal":"shared", "tools":[], "images":[]
+    });
+    worker.call("agent_start_shared", json!([source, worker.profile, base])).await;
+    worker.until(&source, "finished").await;
+    let mut ids = vec![];
+    for name in ["alice", "bob"] {
+        let id = json!(Uuid::new_v4());
+        let mut branch = base.clone();
+        branch["fork_from"] = source.clone();
+        branch["goal"] = json!(name);
+        branch["session_key"] = json!(name);
+        worker.call("agent_start", json!([id, worker.profile, branch])).await;
+        worker.until(&id, "finished").await;
+        worker.close(id).await;
+        let meta = worker.home.path().join(format!("plugin/sessions/{name}/meta.json"));
+        let meta: Value = serde_json::from_slice(&fs::read(meta).unwrap()).unwrap();
+        ids.push(meta["session_id"].clone());
+    }
+    assert_ne!(ids[0],ids[1]);
+    worker.close(source.clone()).await;
+    let mut expired = base.clone();
+    expired["fork_from"] = source;
+    expired["session_key"] = json!("expired");
+    assert!(worker.request("agent_start", json!([Uuid::new_v4(), worker.profile, expired])).await.is_err());
+    for name in ["alice", "bob"] {
+        let id = json!(Uuid::new_v4());
+        let mut resume = base.clone();
+        resume["goal"] = json!("echo-history");
+        resume["session_key"] = json!(name);
+        resume["resume"] = json!(true);
+        worker.call("agent_start", json!([id, worker.profile, resume])).await;
+        let reply = worker.until(&id,"finished").await;
+        assert_eq!(reply[0]["text"],format!("history:shared|{name}|echo-history"));
+        worker.close(id).await;
+    }
+}
+
+#[tokio::test]
+async fn discovery_requires_provider_support_and_read_only_tools_before_prompt() {
+    let mut worker = Worker::connect().await;
+    let id = json!(Uuid::new_v4());
+    let mut start = json!({
+        "model":{"model":"active","reasoning_effort":"deep"},
+        "instructions":"role-no-fork", "goal":"hidden", "tools":[{"name":"edit"}], "images":[]
+    });
+    assert!(worker.request("agent_start_shared", json!([id, worker.profile, start])).await.is_err());
+    start["tools"] = json!([]);
+    worker.call("agent_start_shared", json!([id, worker.profile, start])).await;
+    let failed = worker.until(&id, "failed").await;
+    assert!(failed[0]["failed"].as_str().unwrap().contains("ACP"));
+    assert!(!worker.home.path().join("prompts").exists());
+    worker.close(id).await;
+}

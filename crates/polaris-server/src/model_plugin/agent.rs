@@ -2,7 +2,7 @@
 //! Even if the start acknowledgement is lost, the host can revoke the session.
 use super::*;
 use polaris_plugin_sdk::agent::{
-    AgentAssignment, AgentClient, AgentEvent, AgentInput, AgentSession,
+    AgentAssignment, AgentClient, AgentEvent, AgentInput, AgentSession, SharedSession,
 };
 
 mod privacy;
@@ -29,9 +29,8 @@ impl LlmClient for Binding {
     }
 }
 
-#[async_trait]
-impl AgentClient for Binding {
-    async fn start(&self, mut assignment: AgentAssignment) -> Result<Box<dyn AgentSession>> {
+impl Binding {
+    async fn open(&self, method: &'static str, mut assignment: AgentAssignment) -> Result<Box<Session>> {
         let secrets = self.privacy.load().await?;
         secrets.clean(&mut assignment.instructions);
         secrets.clean(&mut assignment.goal);
@@ -41,9 +40,21 @@ impl AgentClient for Binding {
             privacy: self.privacy.clone(),
         });
         self.worker
-            .call::<()>("agent_start", (session.id, &self.profile, assignment))
+            .call::<()>(method, (session.id, &self.profile, assignment))
             .await?;
         Ok(session)
+    }
+}
+
+#[async_trait]
+impl AgentClient for Binding {
+    async fn start(&self, assignment: AgentAssignment) -> Result<Box<dyn AgentSession>> {
+        Ok(self.open("agent_start", assignment).await?)
+    }
+
+    async fn start_shared(&self, assignment: AgentAssignment) -> Result<Option<SharedSession>> {
+        let session = self.open("agent_start_shared", assignment).await?;
+        Ok(Some(SharedSession { id: session.id.to_string(), session }))
     }
 
     async fn forget(&self, session_key: &str) -> Result<()> {

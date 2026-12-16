@@ -18,7 +18,14 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 
-use crate::{cli, mcp::Server, store::SessionDir, Config};
+use crate::{cli, mcp::Server, session::Origin, store::SessionDir, Config};
+
+enum Launch {
+    Fresh,
+    Gather,
+    Resume(String),
+    Fork(String),
+}
 
 const LOST: &str = "Antigravity 会话中断，请检查 agy 登录和网络连接";
 const MODE: &str = "Antigravity 会话未保持默认权限模式，已停止任务";
@@ -27,7 +34,7 @@ pub type Message = (String, Vec<ImageAttachment>);
 
 pub async fn models(config: &Config) -> Result<Vec<ModelOption>> {
     timeout(config.open, async {
-        let (mut client, options) = Client::open(config, "", None, None, None).await?;
+        let (mut client, options) = Client::open(config, "", None, None, Launch::Fresh).await?;
         let catalog = client.catalog(&options).await;
         client.close(false).await;
         catalog
@@ -39,6 +46,7 @@ pub async fn models(config: &Config) -> Result<Vec<ModelOption>> {
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     assignment: AgentAssignment,
+    origin: Origin,
     server: &Server,
     events: &mpsc::Sender<AgentEvent>,
     mut messages: mpsc::Receiver<Message>,
@@ -47,17 +55,23 @@ pub async fn run(
     data_dir: &Path,
     profile_id: &str,
 ) -> Result<()> {
-    let (session_dir, resume_sid) = match assignment.session_key.as_deref() {
-        Some(key) if assignment.resume => {
-            let (dir, sid) = SessionDir::open_resume(data_dir, key, profile_id, email)?;
-            (Some(dir), Some(sid))
+    let (session_dir, launch) = match &origin {
+        Origin::Collect(source) => (Some(source.create(profile_id, email)?), Launch::Gather),
+        Origin::Branch(source) => {
+            let key = assignment.session_key.as_deref().context(PROTOCOL)?;
+            let (dir, parent) = source.fork(data_dir, key, profile_id, email, &assignment.model)?;
+            (Some(dir), Launch::Fork(parent))
         }
-        Some(key) => (
-            Some(SessionDir::open_new(data_dir, key, profile_id, email)?),
-            None,
-        ),
-        None => (None, None),
+        Origin::Independent => match assignment.session_key.as_deref() {
+            Some(key) if assignment.resume => {
+                let (dir, sid) = SessionDir::open_resume(data_dir, key, profile_id, email)?;
+                (Some(dir), Launch::Resume(sid))
+            }
+            Some(key) => (Some(SessionDir::open_new(data_dir, key, profile_id, email)?), Launch::Fresh),
+            None => (None, Launch::Fresh),
+        },
     };
+    let gather = matches!(launch, Launch::Gather);
     let profile_path = session_dir.as_ref().map(SessionDir::profile_path);
     let config = server.config();
     let opening = timeout(config.open, async {
@@ -67,10 +81,10 @@ pub async fn run(
             &assignment.instructions,
             Some(server),
             profile_path,
-            resume_sid.as_deref(),
+            launch,
         )
         .await?;
-        if resume_sid.is_none() {
+        if !assignment.resume {
             if let Some(dir) = &session_dir {
                 dir.record_opened(&client.session)?;
             }
@@ -94,25 +108,36 @@ pub async fn run(
         };
         tokio::select! {
             biased;
-            _ = stop => Ok(()),
+            _ = stop => Ok(None),
             // If agy cancels or times out an in-flight MCP tool call while the
             // host is still executing it, cancel the tainted turn immediately
             // and seal the profile so Polaris can resume cleanly with the real
             // tool observation once execution finishes.
-            _ = server.callback_expired() => Ok(()),
-            result = &mut serving => result,
-            result = client.drive(assignment, server, events, &mut messages) => result,
+            _ = server.callback_expired() => Ok(None),
+            result = &mut serving => result.map(|_| None),
+            result = client.drive(assignment, server, events, &mut messages, gather) => result,
         }
     };
     let session_id = client.session.clone();
-    client.close(true).await;
+    let closed = client.close(!gather).await;
+    if gather {
+        ensure!(closed, "公共会话未正常关闭");
+    }
     if let Some(dir) = &session_dir {
         let sealed = dir.seal(&session_id);
         if result.is_ok() {
-            sealed?;
+            let meta = sealed?;
+            if let Origin::Collect(source) = &origin {
+                source.publish(meta)?;
+            }
         }
     }
-    result
+    // Publish readiness only after the native process has exited and the
+    // read-only checkpoint has a complete, verifiable manifest.
+    if let Some(finished) = result? {
+        events.send(finished).await?;
+    }
+    Ok(())
 }
 
 struct Client<'a> {
@@ -132,7 +157,7 @@ impl<'a> Client<'a> {
         instructions: &str,
         server: Option<&Server>,
         profile_dir: Option<&Path>,
-        resume_session_id: Option<&str>,
+        launch: Launch,
     ) -> Result<(Self, Value)> {
         let (mut command, dir) = cli::acp(instructions, profile_dir)?;
         let cwd = command
@@ -171,34 +196,39 @@ impl<'a> Client<'a> {
             servers == json!([]) || capabilities["mcpCapabilities"]["http"] == true,
             PROTOCOL
         );
-        let opened = if let Some(sid) = resume_session_id {
-            let supports_resume = capabilities
-                .pointer("/sessionCapabilities/resume")
-                .is_some_and(|v| !v.is_null())
-                || capabilities
-                    .pointer("/session_capabilities/resume")
-                    .is_some_and(|v| !v.is_null());
-            ensure!(supports_resume, PROTOCOL);
-            let resumed = client
-                .call(
-                    "session/resume",
-                    json!({"sessionId":sid, "cwd":cwd, "mcpServers":servers}),
-                )
-                .await?;
-            let returned = resumed["sessionId"].as_str().unwrap_or(sid);
-            ensure!(returned == sid, PROTOCOL);
-            client.session = sid.to_owned();
-            resumed
-        } else {
-            let opened = client
-                .call("session/new", json!({"cwd":cwd, "mcpServers":servers}))
-                .await?;
-            client.session = opened["sessionId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .context(PROTOCOL)?
-                .to_owned();
-            opened
+        let supports = |name: &str| {
+            ["sessionCapabilities", "session_capabilities"].iter()
+                .any(|key| capabilities[*key][name].is_object())
+        };
+        if matches!(launch, Launch::Fork(_) | Launch::Gather) {
+            ensure!(supports("fork"), PROTOCOL);
+        }
+        let mut params = json!({"cwd":cwd, "mcpServers":servers});
+        let method = match &launch {
+            Launch::Fresh | Launch::Gather => "session/new",
+            Launch::Resume(sid) => {
+                ensure!(supports("resume"), PROTOCOL);
+                params["sessionId"] = json!(sid);
+                "session/resume"
+            }
+            Launch::Fork(sid) => {
+                params["sessionId"] = json!(sid);
+                "session/fork"
+            }
+        };
+        let opened = client.call(method, params).await?;
+        let returned = opened["sessionId"].as_str().filter(|s| !s.is_empty());
+        client.session = match launch {
+            Launch::Resume(sid) => {
+                ensure!(returned.is_none_or(|r| r == sid), PROTOCOL);
+                sid
+            }
+            Launch::Fork(source) => {
+                let id = returned.context(PROTOCOL)?;
+                ensure!(id != source, "分叉会话必须具有独立标识");
+                id.to_owned()
+            }
+            _ => returned.context(PROTOCOL)?.to_owned(),
         };
         Ok((client, opened))
     }
@@ -334,7 +364,8 @@ impl<'a> Client<'a> {
         server: &Server,
         events: &mpsc::Sender<AgentEvent>,
         messages: &mut mpsc::Receiver<Message>,
-    ) -> Result<()> {
+        gather: bool,
+    ) -> Result<Option<AgentEvent>> {
         let first = self.prompt(assignment.goal, assignment.images).await?;
         let mut prompts = HashSet::from([first]);
         let mut usage: Option<TokenUsage> = None;
@@ -344,7 +375,7 @@ impl<'a> Client<'a> {
             let frame = tokio::select! {
                 biased;
                 message = messages.recv() => {
-                    let Some((text, images)) = message else { return Ok(()) };
+                    let Some((text, images)) = message else { return Ok(None) };
                     let id = self.prompt(text, images).await?;
                     prompts.insert(id);
                     progress = Instant::now();
@@ -422,26 +453,27 @@ impl<'a> Client<'a> {
                         .send(AgentEvent::Text(std::mem::take(&mut warning)))
                         .await?;
                 }
-                events
-                    .send(AgentEvent::Finished {
-                        usage: usage.take(),
-                    })
-                    .await?;
+                let finished = AgentEvent::Finished { usage: usage.take() };
+                if gather {
+                    return Ok(Some(finished));
+                }
+                events.send(finished).await?;
             }
         }
     }
 
-    async fn close(mut self, cancel: bool) {
-        let _ = timeout(self.config.acp_close, async move {
+    async fn close(mut self, cancel: bool) -> bool {
+        let result = timeout(self.config.acp_close, async move {
             if cancel {
                 self.write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}})).await?;
             }
             self.call("session/close", json!({"sessionId":self.session})).await?;
             drop(self.stdin);
-            self.child.wait().await?;
+            ensure!(self.child.wait().await?.success(), LOST);
             Ok::<(), anyhow::Error>(())
         }).await;
         // kill_on_drop covers a stalled close or a cancelled handshake.
+        matches!(result, Ok(Ok(())))
     }
 }
 

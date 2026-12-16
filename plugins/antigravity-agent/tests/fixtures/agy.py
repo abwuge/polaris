@@ -116,7 +116,7 @@ for line in sys.stdin:
         result = {'protocolVersion': 1, 'agentCapabilities': {
             'mcpCapabilities': {'http': True},
             'promptCapabilities': {'image': True},
-            'sessionCapabilities': {'resume': {}, 'close': {}},
+            'sessionCapabilities': {'resume': {}, 'close': {}, **({} if 'no-fork' in role else {'fork': {}})},
         }}
     elif method == 'session/new':
         assert params['cwd'] == os.getcwd()
@@ -139,11 +139,15 @@ for line in sys.stdin:
         conv_dir.mkdir(parents=True, exist_ok=True)
         (conv_dir / f'{sid}.db').write_text('[]')
         result = dict(config(), sessionId=sid)
-    elif method == 'session/resume':
+    elif method in ('session/resume', 'session/fork'):
         assert params['cwd'] == os.getcwd()
         sid = params['sessionId']
         conv_file = profile / 'antigravity-cli/conversations' / f'{sid}.db'
         assert conv_file.is_file(), f'missing native conversation file {conv_file}'
+        if method == 'session/fork':
+            assert 'no-fork' not in role
+            sid = str(uuid.uuid4())
+            (conv_file.parent / f'{sid}.db').write_bytes(conv_file.read_bytes())
         # Match real agy behavior: session/resume resets model/effort to defaults
         # until the host explicitly rebinds them with session/set_config_option.
         model = 'other'

@@ -10,12 +10,73 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use anyhow::{bail, ensure, Context, Result};
+use polaris_plugin_sdk::llm::ModelId;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+
+/// A discovery role alone owns this disposable directory. Branches receive
+/// a verified copy of its native files, never another role's writable tree.
+pub struct SharedProfile {
+    dir: tempfile::TempDir,
+    model: ModelId,
+    sealed: OnceLock<SessionMeta>,
+}
+
+impl SharedProfile {
+    pub fn new(model: ModelId) -> Result<Self> {
+        Ok(Self { dir: tempfile::tempdir()?, model, sealed: OnceLock::new() })
+    }
+
+    pub fn create(&self, profile: &str, email: &str) -> Result<SessionDir> {
+        SessionDir::open_new(self.dir.path(), "shared", profile, email)
+    }
+
+    pub fn publish(&self, meta: SessionMeta) -> Result<()> {
+        ensure!(meta.clean && !meta.session_id.is_empty(), "公共会话尚未封存");
+        self.sealed.set(meta).map_err(|_| anyhow::anyhow!("公共会话已经封存"))
+    }
+
+    pub fn fork(
+        &self,
+        data_dir: &Path,
+        key: &str,
+        profile_id: &str,
+        email: &str,
+        model: &ModelId,
+    ) -> Result<(SessionDir, String)> {
+        let meta = self.sealed.get().context("公共会话尚未封存")?;
+        ensure!(&self.model == model, "分叉模型或思考强度已变更");
+        ensure!(meta.profile_id == profile_id && meta.email == email, "分叉会话账号或连接不匹配");
+        ensure!(!session_root(data_dir, key)?.try_exists()?, "分叉需要新的会话标识");
+        let source = session_root(self.dir.path(), "shared")?.join(PROFILE_DIR).canonicalize()?;
+        let target = SessionDir::open_new(data_dir, key, profile_id, email)?;
+        if let Err(error) = Self::copy(&source, &target, meta) {
+            let _ = forget(data_dir, key);
+            return Err(error);
+        }
+        Ok((target, meta.session_id.clone()))
+    }
+
+    fn copy(source: &Path, target: &SessionDir, meta: &SessionMeta) -> Result<()> {
+        // The immutable in-process manifest was produced once at the split.
+        // Copy only native state (no logs or MCP endpoints), then verify the
+        // copy instead of rereading the entire source for every new branch.
+        for path in meta.files.keys() {
+            let src = source.join(path);
+            ensure!(src.canonicalize()? == src && src.is_file(), "公共会话文件路径已变更");
+            let dest = target.profile.join(path);
+            fs::create_dir_all(dest.parent().context("缺少目录")?)?;
+            fs::copy(src, &dest)?;
+        }
+        ensure!(hash_profile(target.profile_path())?.1 == meta.tree_sha256, "分叉副本校验失败");
+        Ok(())
+    }
+}
 
 const SESSIONS_DIR: &str = "sessions";
 const META_FILE: &str = "meta.json";
@@ -135,7 +196,7 @@ impl SessionDir {
 
     /// Seal the persisted agy profile after the child process has exited by
     /// recording per-file SHA-256 digests and an overall canonical tree hash.
-    pub fn seal(&self, session_id: &str) -> Result<String> {
+    pub fn seal(&self, session_id: &str) -> Result<SessionMeta> {
         write_strict_settings(&self.profile)?;
         let (files, tree_sha256) = hash_profile(&self.profile)?;
         let meta = SessionMeta {
@@ -144,10 +205,10 @@ impl SessionDir {
             email: self.email.clone(),
             clean: true,
             files,
-            tree_sha256: tree_sha256.clone(),
+            tree_sha256,
         };
         write_meta_atomic(&self.root.join(META_FILE), &meta)?;
-        Ok(tree_sha256)
+        Ok(meta)
     }
 }
 
@@ -312,7 +373,7 @@ mod tests {
         fs::write(logs.join("acp.log"), b"transient log").unwrap();
 
         dir.record_opened("sid-1").unwrap();
-        let hash1 = dir.seal("sid-1").unwrap();
+        let hash1 = dir.seal("sid-1").unwrap().tree_sha256;
         assert!(!hash1.is_empty());
 
         // Modifying transient log does not break exact context verification.
@@ -320,7 +381,7 @@ mod tests {
         let (resumed, sid) =
             SessionDir::open_resume(tmp.path(), "sess-1", "prof-a", "user@example.com").unwrap();
         assert_eq!(sid, "sid-1");
-        let hash2 = resumed.seal("sid-1").unwrap();
+        let hash2 = resumed.seal("sid-1").unwrap().tree_sha256;
         assert_eq!(hash1, hash2);
 
         // Tampering with a single byte of agy's conversation DB fails verification.
@@ -338,6 +399,30 @@ mod tests {
 
         forget(tmp.path(), "sess-1").unwrap();
         assert!(!tmp.path().join("sessions/sess-1").exists());
+    }
+
+    #[test]
+    fn only_a_sealed_matching_profile_can_seed_a_new_verified_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model = ModelId::new("native");
+        let shared = SharedProfile::new(model.clone()).unwrap();
+        let dir = shared.create("conn", "alice").unwrap();
+        let file = dir.profile_path().join("state.db");
+        fs::write(&file, b"original").unwrap();
+        let branch = |key: &str| shared.fork(tmp.path(), key, "conn", "alice", &model);
+        assert!(branch("early").is_err());
+        shared.publish(dir.seal("base").unwrap()).unwrap();
+        assert!(shared.fork(tmp.path(), "bad", "other", "alice", &model).is_err());
+        assert!(shared.fork(tmp.path(), "bad", "conn", "bob", &model).is_err());
+        assert!(shared.fork(tmp.path(), "bad", "conn", "alice", &ModelId::new("other")).is_err());
+        let (fork, sid) = branch("first").unwrap();
+        assert_eq!(sid, "base");
+        assert_eq!(fs::read(fork.profile_path().join("state.db")).unwrap(), b"original");
+        assert!(branch("first").is_err());
+        fs::write(&file, b"tampered").unwrap();
+        assert!(branch("second").is_err());
+        assert!(!tmp.path().join("sessions/second").exists());
+        assert_eq!(fs::read(fork.profile_path().join("state.db")).unwrap(), b"original");
     }
 
     #[test]

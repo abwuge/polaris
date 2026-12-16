@@ -251,6 +251,7 @@ impl AgentClient for TurnPipeline {
         let session = state
             .deliver(request, |request| {
                 let session_key = session_key.clone();
+                let fork_from = assignment.fork_from.clone();
                 async move {
                     let (goal, images) = join(request.messages);
                     inner
@@ -262,6 +263,7 @@ impl AgentClient for TurnPipeline {
                             tools: request.tools,
                             session_key,
                             resume,
+                            fork_from,
                         })
                         .await
                 }

@@ -10,6 +10,7 @@ fn assignment() -> AgentAssignment {
         images: vec![],
         model: ModelId::new("test"),
         tools: vec![json!({"type": "function", "name": "recall"})],
+        fork_from: None,
         session_key: None,
         resume: false,
     }

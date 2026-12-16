@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use account::Registration;
 use config::Config;
-use session::Session;
+use session::{Origin, Session};
 
 struct State {
     config: Arc<Config>,
@@ -152,17 +152,35 @@ async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
                 json!(false)
             }
         }
-        "agent_start" => {
+        "agent_start" | "agent_start_shared" => {
             let (id, profile, assignment): (Uuid, ProviderProfile, AgentAssignment) =
                 from_value(data)?;
             ensure!(
                 profile.protocol == "antigravity",
                 "Antigravity 连接类型不匹配"
             );
+            let origin = if method == "agent_start_shared" {
+                ensure!(assignment.fork_from.is_none() && !assignment.resume && assignment.session_key.is_none(),
+                    "公共会话须独立创建");
+                ensure!(assignment.tools.iter().all(|t|
+                    matches!(t["name"].as_str(), Some("read" | "inspect"))), "公共会话仅允许读取工作区");
+                Origin::Collect(Arc::new(store::SharedProfile::new(assignment.model.clone())?))
+            } else if let Some(source) = &assignment.fork_from {
+                ensure!(!assignment.resume && assignment.session_key.is_some(), "分叉需要新的持久化角色");
+                let source = Uuid::parse_str(source)?;
+                let state = state.lock().await;
+                Origin::Branch(state.sessions.get(&source)
+                    .and_then(|s| s.shared.clone()).context("公共会话已失效")?)
+            } else {
+                Origin::Independent
+            };
             let session_key = assignment.session_key.clone();
             let key_guard = if let Some(key) = &session_key {
                 let (existing, lock) = {
                     let mut state = state.lock().await;
+                    if matches!(origin, Origin::Branch(_)) {
+                        ensure!(!state.active_keys.contains_key(key), "分叉会话标识已在使用");
+                    }
                     (state.take_by_key(key), state.key_lock(key))
                 };
                 if let Some(old) = existing {
@@ -178,6 +196,7 @@ async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
             let data_dir = state.data_dir.clone();
             let session = Session::start(
                 assignment,
+                origin,
                 email,
                 data_dir,
                 profile.id,
