@@ -109,7 +109,7 @@ test('project todos strip duplicate chrome, reveal icon actions on hover, and ed
   const card = page.locator('.todo-card.hover-host').first();
   await expect(card.getByRole('button', { name: 'Close todo', exact: true })).toHaveCount(1);
   await expect(card.locator('.start-btn')).toHaveText('Run');
-  await expect(card.locator('.start-btn')).toHaveAttribute('title', 'Start as task');
+  await expect(card.locator('.start-btn')).toHaveAttribute('title', 'Fill task input');
 
   const hoverActions = card.locator('.hover-actions');
   const editBtn = hoverActions.getByRole('button', { name: 'Edit', exact: true });
@@ -132,4 +132,64 @@ test('project todos strip duplicate chrome, reveal icon actions on hover, and ed
   await expect(closedRow.locator('.hover-actions').getByRole('button', { name: 'View source conversation', exact: true })).toHaveText('');
   await closedRow.getByRole('button', { name: 'Reopen', exact: true }).click();
   await expect.poll(() => seen.some((c) => c.type === 'update_project_todo' && c.id === todos[1].id && c.closed === false)).toBe(true);
+});
+
+test('clicking Run on a todo fills and focuses the task composer without starting a task', async ({ page }) => {
+  const seen: Command[] = [];
+  const todos: ProjectTodo[] = [
+    {
+      id: '00000000-0000-4000-8000-000000000021', workspace: '/workspace/layout',
+      title: 'Fix OAuth callback', description: 'Verify state nonce and redirect path', closed: false,
+      source: null,
+    },
+    {
+      id: '00000000-0000-4000-8000-000000000022', workspace: '/workspace/layout',
+      title: 'Clean up stale flags', description: '', closed: false,
+      source: null,
+    },
+  ];
+  await openFixtureApp(page, { command(command) {
+    seen.push(command);
+    if (command.type === 'list_project_todos') return { type: 'project_todos', todos };
+    if (command.type === 'subscribe_task') return {
+      type: 'task_snapshot', task_id: command.task_id, title: 'Existing task', can_resume: false,
+      recent_events: [], models: [], agents: [], messages: [], use_memory: true,
+      decisions: [], status: 'succeeded', goal_text: 'Existing task', initial_images: [],
+      progress: { steps: 1, tokens_used: 0, wall_clock_secs: 1, pct_used: 0, recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 }, subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 } },
+    };
+    if (command.type === 'start_task') return { type: 'task_started', task_id: 'started-from-composer' };
+  } });
+
+  // Open an existing task first to ensure Run switches back to the new-task composer.
+  await page.locator('.sidebar .task-item').first().click();
+  await expect(page.getByRole('textbox', { name: 'Task goal' })).toHaveCount(0);
+
+  const nav = page.getByRole('navigation', { name: 'Main navigation' });
+  await nav.getByRole('button', { name: 'Todos', exact: true }).click();
+  await page.locator('.todo-card').filter({ hasText: 'Fix OAuth callback' }).locator('.start-btn').click();
+
+  const goalInput = page.getByRole('textbox', { name: 'Task goal' });
+  const expected = 'Fix OAuth callback\n\nVerify state nonce and redirect path';
+  await expect(goalInput).toBeVisible();
+  await expect(goalInput).toHaveValue(expected);
+  await expect(goalInput).toBeFocused();
+  expect(await goalInput.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd])).toEqual([expected.length, expected.length]);
+  expect(seen.some((c) => c.type === 'start_task' || c.type === 'start_project_todo')).toBe(false);
+
+  // Title-only todo writes just the title with no trailing blank lines.
+  await nav.getByRole('button', { name: 'Todos', exact: true }).click();
+  await page.locator('.todo-card').filter({ hasText: 'Clean up stale flags' }).locator('.start-btn').click();
+  await expect(goalInput).toHaveValue('Clean up stale flags');
+  await expect(goalInput).toBeFocused();
+  expect(seen.some((c) => c.type === 'start_task' || c.type === 'start_project_todo')).toBe(false);
+
+  // User can refine the filled text and explicitly submit as a normal task.
+  await goalInput.fill('Clean up stale flags after release');
+  await page.getByRole('button', { name: 'Start Task' }).click();
+  await expect.poll(() => seen.find((c) => c.type === 'start_task')).toMatchObject({
+    type: 'start_task',
+    goal: 'Clean up stale flags after release',
+    workspace: '/workspace/layout',
+  });
+  expect(seen.some((c) => c.type === 'start_project_todo')).toBe(false);
 });

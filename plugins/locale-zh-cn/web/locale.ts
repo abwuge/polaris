@@ -492,7 +492,7 @@ const messages: Record<string, string> = {
   "todos.markDone": "标记完成",
   "todos.viewSourceMessage": "查看来源消息",
   "todos.viewSourceConversation": "查看来源会话",
-  "todos.runAsTask": "转为执行任务",
+  "todos.runAsTask": "写入任务输入框",
   "todos.run": "执行",
   "todos.reopen": "重新打开",
   "todos.loadMore": "加载更多（剩余 {remaining} 条）",

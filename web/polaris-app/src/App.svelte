@@ -24,7 +24,7 @@
   } from "@lucide/svelte";
   import { type SettingsTab, Session } from "./lib/session.svelte";
   import { t, tDynamic } from "./lib/i18n";
-  import type { TaskRow } from "./lib/protocol/generated";
+  import type { ProjectTodo, TaskRow } from "./lib/protocol/generated";
   import { Theme } from "./lib/theme.svelte";
   import ProjectTodos from "./components/ProjectTodos.svelte";
   import SidebarTaskList from "./components/SidebarTaskList.svelte";
@@ -304,6 +304,15 @@
     openNewTask();
   }
 
+  function draftTodo(todo: ProjectTodo): void {
+    if (session.taskDraft.busy) return;
+    const title = todo.title.trim();
+    const description = todo.description.trim();
+    session.taskDraft.goal = description ? `${title}\n\n${description}` : title;
+    session.focusTaskGoal = true;
+    openNewTaskInWorkspace(todo.workspace);
+  }
+
   function selectTask(id: string, message: string | null = null): void {
     recordConversationRoute(id);
     if (session.connected) {
@@ -545,7 +554,7 @@
     {#if session.view === "settings"}
       <SettingsView {session} {theme} onBack={closeFullStage} />
     {:else if session.view === "todos"}
-      <ProjectTodos {session} onOpen={selectTask} />
+      <ProjectTodos {session} onOpen={selectTask} onRun={draftTodo} />
     {:else if session.view === "memory"}
       <MemoryPanel
         snapshot={session.memory}

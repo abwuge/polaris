@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import polarisIcon from "../../../../assets/branding/polaris-icon.svg";
   import {
     ArrowUp,
@@ -23,7 +24,21 @@
   const temporaryHintId = $props.id();
   const draft = $derived(session.taskDraft);
   const clipboard = $derived(draft.clipboard);
+  let goalInput = $state<HTMLTextAreaElement>();
   let changingModel = $state(false);
+
+  $effect(() => {
+    if (!session.focusTaskGoal || session.selected || !goalInput) return;
+    const input = goalInput;
+    session.focusTaskGoal = false;
+    void tick().then(() => {
+      if (goalInput !== input) return;
+      input.focus();
+      const end = input.value.length;
+      input.setSelectionRange(end, end);
+      input.scrollTop = input.scrollHeight;
+    });
+  });
   const reasoningStorageKey = "polaris.task-reasoning";
   let preferences = $state(readReasoningPreferences());
   const primary = $derived(session.primaryProvider?.profile);
@@ -234,6 +249,7 @@
       >
         <div class="composer-editor">
           <textarea
+            bind:this={goalInput}
             class="goal-textarea"
             aria-label={t("launch.goalLabel")}
             rows="4"

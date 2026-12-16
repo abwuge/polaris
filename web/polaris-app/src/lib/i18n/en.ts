@@ -492,7 +492,7 @@ export const enMessages = {
   "todos.markDone": "Mark complete",
   "todos.viewSourceMessage": "View source message",
   "todos.viewSourceConversation": "View source conversation",
-  "todos.runAsTask": "Start as task",
+  "todos.runAsTask": "Fill task input",
   "todos.run": "Run",
   "todos.reopen": "Reopen",
   "todos.loadMore": "Load more ({remaining} remaining)",

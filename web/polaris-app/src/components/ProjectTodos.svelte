@@ -19,9 +19,11 @@
   let {
     session,
     onOpen,
+    onRun,
   }: {
     session: Session;
     onOpen: (task: string, message: string | null) => void;
+    onRun: (todo: ProjectTodo) => void;
   } = $props();
 
   const workspace = $derived(session.projectWorkspace);
@@ -107,30 +109,6 @@
       if (target.title === title && target.description === description) target.reset();
       else target.editing = { id, closed };
     });
-  }
-
-  async function start(todo: ProjectTodo): Promise<void> {
-    const target = draft;
-    if (!target || target.busy) return;
-    const path = workspace;
-    const profile = session.connectionProfileId;
-    target.busy = true;
-    target.error = "";
-    try {
-      const response = await session.request({
-        type: "start_project_todo",
-        id: todo.id,
-        request_id: crypto.randomUUID(),
-      });
-      if (response.type === "task_started" && session.view === "todos" &&
-          session.projectWorkspace === path && session.connectionProfileId === profile) {
-        onOpen(response.task_id, null);
-      }
-    } catch (cause) {
-      target.error = String(cause);
-    } finally {
-      target.busy = false;
-    }
   }
 </script>
 
@@ -313,8 +291,8 @@
                         type="button"
                         class="sm primary start-btn"
                         title={t("todos.runAsTask")}
-                        disabled={busy || session.updating}
-                        onclick={() => void start(todo)}
+                        disabled={busy || session.taskDraft.busy}
+                        onclick={() => onRun(todo)}
                       >
                         <Play size={12} />
                         <span>{t("todos.run")}</span>

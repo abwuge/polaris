@@ -185,6 +185,7 @@ export class Session {
   selected = $state<string | null>(null);
   archiveOpen = $state(false);
   sourceMessage = $state<string | null>(null);
+  focusTaskGoal = $state(false);
   updating = $state(false);
 
   // Only project the current outcome as completed; never change execution history.
@@ -493,6 +494,7 @@ export class Session {
     this.connectionName = profile.label;
     if (this.connectionProfileId !== profile.id) {
       this.taskDraft = newTaskDraft();
+      this.focusTaskGoal = false;
       this.#taskViews.clear();
       this.#todoDrafts = new Map();
       this.archiveOpen = false;
@@ -718,6 +720,7 @@ export class Session {
   openTask(id: string, message: string | null = null): void {
     this.view = "tasks";
     this.sourceMessage = message;
+    this.focusTaskGoal = false;
     if (this.selected === id) return;
     if (this.selected)
       this.send({ type: "unsubscribe_task", task_id: this.selected });
