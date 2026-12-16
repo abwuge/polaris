@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import App from "../App.svelte";
-  import { PREVIEW_SCENES, type PreviewSceneId } from "./scenes";
+  import { PREVIEW_MAIN_TASK_TITLE, PREVIEW_SCENES, type PreviewSceneId } from "./scenes";
 
   let {
     initialScene = "workspace",
@@ -51,7 +51,7 @@
       await clickWhenReady(".new-task-cta");
     } else if (next === "workspace") {
       await clickWhenReady(".nav-tabs button", 0);
-      await clickWhenReady(".task-item", 0);
+      await clickWhenReady(`.task-item[title^="${CSS.escape(PREVIEW_MAIN_TASK_TITLE)}"]`);
     } else if (next === "archive") {
       await clickWhenReady(".sidebar:has(.task-item) .nav-tabs button", 2);
       await clickWhenReady('[data-section="archive"] .task-item');

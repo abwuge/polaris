@@ -32,7 +32,8 @@ Keep the Polaris frontend (`web/polaris-app/src/`) visually quiet and avoid intr
 
 When modifying `web/polaris-app/` and delivering visual previews, reuse the real Svelte components via the built-in preview scaffold instead of hand-writing mock HTML prototypes or throwaway screenshot scripts:
 
-- Interactive dev preview (HMR, no server needed): `npm run --prefix web/polaris-app preview:dev` (supports `?scene=launchpad|workspace|memory|todos|settings&theme=dark|light&tab=execution`).
-- Self-contained interactive HTML preview bundle (for `deliver` with the `artifact-preview` plugin): `POLARIS_PREVIEW_OUT=<output-dir> npm run --prefix web/polaris-app preview:bundle` produces a single zero-external-link `polaris-preview.html` without touching `crates/polaris-web/web/`.
-- Multi-scene static PNG screenshots: `npm run --prefix web/polaris-app preview:snap -- --scenes workspace,settings --themes dark,light --viewports desktop,mobile --out <output-dir>`.
+- Interactive dev preview (HMR, no server needed): `npm run --prefix web/polaris-app preview:dev` (supports `?scene=launchpad|workspace|archive|memory|todos|settings&theme=dark|light&tab=execution&bar=0`).
+- Self-contained interactive HTML preview bundle (for `deliver` with the `artifact-preview` plugin): `POLARIS_PREVIEW_OUT=<output-dir> npm run --prefix web/polaris-app preview:bundle` produces only a single zero-external-link `polaris-preview.html` (transpiling `plugins/artifact-preview/web/client.ts` directly without touching `crates/polaris-web/web/`; relative paths resolve from the caller's working directory).
+  Open the HTML directly in a browser to exercise nested attachment previews. When delivered inside Polaris, the host's stricter attachment sandbox still supports the interactive UI, but does not load a second preview plug-in inside that attachment.
+- Multi-scene static PNG screenshots: `npm run --prefix web/polaris-app preview:snap -- --scenes workspace,settings --themes dark,light --viewports desktop,mobile --out <output-dir>` (optionally `--bundle <path/to/polaris-preview.html>` to skip rebuilding; relative paths resolve from the caller's working directory).
 - Extend `web/polaris-app/src/preview/scenes.ts` when adding new core UI views so preview and tests share one source of mock state.

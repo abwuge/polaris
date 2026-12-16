@@ -21,6 +21,8 @@ const VIEWPORTS = {
   mobile: { width: 390, height: 844 },
 };
 
+const callerCwd = process.env.INIT_CWD || process.cwd();
+
 function parseArgs(argv) {
   const opts = {
     scenes: ["launchpad", "workspace", "memory", "todos", "settings"],
@@ -46,10 +48,10 @@ function parseArgs(argv) {
       opts.tab = next.trim();
       i++;
     } else if (arg === "--out" && next) {
-      opts.out = resolve(next);
+      opts.out = resolve(callerCwd, next);
       i++;
     } else if (arg === "--bundle" && next) {
-      opts.bundle = resolve(next);
+      opts.bundle = resolve(callerCwd, next);
       i++;
     }
   }
