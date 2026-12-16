@@ -1,5 +1,6 @@
 //! Compact first look at tool observations. Selection changes transport only.
 //! IDs, quote validation and provenance always refer to the original evidence.
+use super::super::retrieval::line_scorer;
 use super::query_words;
 use crate::executor::truncate;
 use polaris_core::{MemoryEvidence, RuntimeTuning};
@@ -172,21 +173,18 @@ fn project(
     if let Some(fields) = step.as_object_mut() {
         for value in fields.values_mut() {
             if let Some(text) = value.as_str().filter(|s| s.len() > references.preview / 2) {
-                *value = Value::String(excerpt(
-                    text,
-                    references.preview / 2,
-                    &HashSet::new(),
-                    references,
-                ));
+                *value = Value::String(excerpt(text, references.preview / 2, &[], references));
             }
         }
     }
-    let mut terms: HashSet<_> = query_words(goal).into_iter().collect();
+    let mut terms = query_words(goal);
     for key in ["intent", "pattern", "command", "file", "path"] {
         if let Some(text) = step[key].as_str() {
             terms.extend(query_words(text));
         }
     }
+    terms.sort_unstable();
+    terms.dedup();
     let content = excerpt(&observation, budget, &terms, references);
     let preview = json!({
         "id":item.id, "kind":item.kind, "truncated":item.truncated, "step":step,
@@ -206,7 +204,7 @@ fn parts(text: &str, edge: usize) -> (&str, &str, &str) {
 
 /// Retain boundaries and relevant complete lines from the middle, preserving
 /// their order. Never concatenate disjoint passages into a synthetic quote.
-fn excerpt(text: &str, room: usize, terms: &HashSet<String>, references: &References) -> String {
+fn excerpt(text: &str, room: usize, terms: &[String], references: &References) -> String {
     if text.len() <= room {
         return text.to_owned();
     }
@@ -219,16 +217,16 @@ fn excerpt(text: &str, room: usize, terms: &HashSet<String>, references: &Refere
     let mut remaining = room.saturating_sub(start.len() + end.len());
     let mut candidates = Vec::new();
     if !terms.is_empty() {
-        for (index, line) in middle.lines().enumerate() {
-            if line.len() > remaining || line.trim().is_empty() {
-                continue;
-            }
-            let lower = line.to_lowercase();
-            let mut score: usize = terms
-                .iter()
-                .filter(|word| lower.contains(word.as_str()))
-                .map(|word| word.len())
-                .sum();
+        let eligible = middle
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.len() <= remaining && !line.trim().is_empty());
+        // Only index words if later eligible lines can amortize building
+        // the index. Large goals with a few short matches stay on direct search.
+        let reuse_bytes: usize = eligible.clone().skip(1).map(|(_, line)| line.len()).sum();
+        let mut score_line = line_scorer(terms, reuse_bytes);
+        for (index, line) in eligible {
+            let mut score = score_line(line);
             if references.lines.contains(line.trim()) {
                 score += line.trim().len();
                 if literals(line, &references.literal_bytes)
@@ -303,6 +301,17 @@ mod tests {
         assert_eq!(views[0]["original_bytes"], sources[0].content.len());
         assert_eq!(views[0]["excerpted"], true);
         views[0]["content"].as_str().unwrap().into()
+    }
+
+    #[test]
+    fn direct_and_indexed_scoring_count_each_overlapping_substring_once_per_line() {
+        let terms = query_words("AB AB bc ABC 南极星");
+        for reuse in [0, usize::MAX] {
+            let mut score = line_scorer(&terms, reuse);
+            assert_eq!(score("xABCabc南极星南极星"), 2 + 2 + 3 + 6 + 6 + 9);
+            assert_eq!(score("unrelated"), 0);
+            assert_eq!(score("prefixAbSuffix"), 2);
+        }
     }
 
     #[test]

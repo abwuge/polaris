@@ -108,6 +108,14 @@ impl<'a> Query<'a> {
     }
 }
 
+// Reflection scores each distinct substring once, including embedded names
+// and overlapping CJK n-grams. It does not use discovery's word boundaries.
+pub(super) fn line_scorer(words: &[String], reuse_bytes: usize) -> impl FnMut(&str) -> usize + '_ {
+    let reuse = words.iter().map(String::len).sum::<usize>() <= reuse_bytes;
+    let mut matcher = Matcher::new(words, true, reuse);
+    move |line| matcher.matches(line).iter().map(|&i| words[i].len()).sum()
+}
+
 // Match each passage in one pass, including overlapping CJK n-grams and
 // embedded technical names. The scratch space only grows with the query.
 struct Matcher<'a> {
@@ -119,10 +127,10 @@ struct Matcher<'a> {
 }
 
 impl<'a> Matcher<'a> {
-    fn new(words: &'a [String], explicit: bool, records: usize) -> Self {
+    fn new(words: &'a [String], explicit: bool, reuse: bool) -> Self {
         // Only build an automaton when we can reuse it across records and
         // patterns. A single term or one record is cheaper to scan directly.
-        let patterns = if records > 1 && words.len() > 1 {
+        let patterns = if reuse && words.len() > 1 {
             aho_corasick::AhoCorasick::builder()
                 .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
                 .build(words)
@@ -164,9 +172,10 @@ impl<'a> Matcher<'a> {
             }
         } else {
             for (i, word) in self.words.iter().enumerate() {
-                if text
-                    .match_indices(word)
-                    .any(|(start, _)| accept(word, start, start + word.len()))
+                if word.len() <= text.len()
+                    && text
+                        .match_indices(word)
+                        .any(|(start, _)| accept(word, start, start + word.len()))
                 {
                     self.hits.push(i);
                 }
@@ -296,7 +305,7 @@ impl MemoryService {
         }
         let mut results = Vec::with_capacity(queries.len());
         for (i, query) in queries.iter().enumerate() {
-            let mut matcher = Matcher::new(&query.words, explicit, records.len());
+            let mut matcher = Matcher::new(&query.words, explicit, records.len() > 1);
             let mut found = Vec::with_capacity(records.len());
             for r in records {
                 let mut m = matcher.search(r, policy);
