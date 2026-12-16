@@ -216,7 +216,7 @@ impl Executor {
             tools: self.functions(true),
             session_key: Some(session_key.clone()),
             resume,
-            fork_from: None,
+            fork_from: if resume { None } else { self.pending_fork.as_ref().map(|f| f.seed.id.clone()) },
         };
         let client = self.client.agent().expect("agent binding");
         let session = client.start(assignment).await.map_err(provider)?;

@@ -293,6 +293,7 @@ async fn measured_read_and_delegation_do_not_need_a_check() {
     ex.execute_step(
         ExecutorStep::Delegate {
             tasks: vec![],
+            shared_context: None,
             integration_checks: vec![],
             intent: "比较两份答卷".into(),
         },

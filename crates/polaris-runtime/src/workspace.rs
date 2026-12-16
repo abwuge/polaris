@@ -322,6 +322,11 @@ impl ChildWorkspace {
         })
     }
 
+    /// Copies may have diverged if the source changed during fan-out.
+    pub(crate) fn matches_source(&self, source: &Snapshot) -> bool {
+        self.baseline.entries == source.entries
+    }
+
     pub(crate) fn state(&self) -> ChildWorkspaceState {
         ChildWorkspaceState {
             path: self.path.clone(),
@@ -512,6 +517,19 @@ fn copy_entry(source: &Path, target: &Path, entry: &Entry) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_rejects_a_checkout_copied_after_a_source_change() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("shared-config");
+        fs::write(&path, "initial").unwrap();
+        let snapshot = Snapshot::capture(root.path()).unwrap();
+        let sibling = ChildWorkspace::create(root.path(), &snapshot).unwrap();
+        assert!(sibling.matches_source(&snapshot));
+        fs::write(&path, "changed").unwrap();
+        let changed = ChildWorkspace::create(root.path(), &snapshot).unwrap();
+        assert!(!changed.matches_source(&snapshot));
+    }
 
     #[test]
     fn summary_limit_preserves_all_changes_and_their_fingerprint() {

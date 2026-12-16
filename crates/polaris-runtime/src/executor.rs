@@ -26,6 +26,8 @@ pub(crate) trait StepExtension: Send + Sync {
 mod acquisition_support;
 
 mod agent;
+mod discovery;
+pub(crate) use discovery::SharedReads;
 mod files;
 mod frontier;
 mod native;
@@ -87,6 +89,8 @@ fn zero_offset(n:&usize)->bool{*n==0}
 pub enum ExecutorStep {
     Delegate {
         tasks: Vec<DelegatedTask>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared_context: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         integration_checks: Vec<String>,
         intent: String,
@@ -205,6 +209,11 @@ impl StepEvent {
     }
 }
 
+pub(crate) struct Delegation {
+    pub tasks: Vec<DelegatedTask>,
+    pub shared_context: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelegatedTask {
     /// Reassign an existing finished direct child instead of creating a duplicate.
@@ -221,7 +230,7 @@ pub struct DelegatedTask {
     pub reasoning_effort: Option<polaris_core::ReasoningEffort>,
     pub dod: polaris_core::Verification,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DelegatedRole {
     Executor,
@@ -282,6 +291,7 @@ pub struct Executor {
     // Authority comes from the live node, never from a saved model checkpoint.
     role: AgentRole,
     assignment: Option<agent::Assignment>,
+    pending_fork: Option<discovery::PendingFork>,
     pending_stream: Option<stream::Pending>,
     preview_guard: Option<stream::PreviewGuard>,
     conversations: bool,
@@ -433,6 +443,7 @@ impl Executor {
         Self {
             role: AgentRole::Executor,
             assignment: None,
+            pending_fork: None,
             pending_stream: None,
             preview_guard: None,
             conversations: false,
@@ -727,9 +738,12 @@ impl Executor {
         }
     }
 
-    pub(crate) fn delegation(&self) -> Option<(&[DelegatedTask], &[String])> {
+    pub(crate) fn delegation(&self) -> Option<(Delegation, Vec<String>)> {
         match &self.history.last()?.step {
-            ExecutorStep::Delegate { tasks, integration_checks, .. } => Some((tasks, integration_checks)),
+            ExecutorStep::Delegate { tasks, shared_context, integration_checks, .. } => Some((
+                Delegation { tasks: tasks.clone(), shared_context: shared_context.clone() },
+                integration_checks.clone(),
+            )),
             _ => None,
         }
     }
@@ -922,6 +936,7 @@ impl Executor {
                         if let Some(active) = &self.assignment {
                             if self.state.agent_session.as_deref() != Some(active.session_key.as_str()) {
                                 self.state.agent_session = Some(active.session_key.clone());
+                                self.accept_fork();
                                 self.checkpoint(None::<&()>, None).await?;
                             }
                         }

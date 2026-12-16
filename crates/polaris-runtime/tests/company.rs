@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Barrier, Notify};
 
+#[path = "company/shared_context.rs"]
+mod shared_context;
+
 fn response(value: Value) -> LlmResponse {
     LlmResponse { tool_calls: vec![], replay: None,
         text: value.to_string(),
@@ -319,6 +322,7 @@ impl LlmClient for Quality {
 struct MeteredFixture(Arc<dyn LlmClient>);
 #[async_trait]
 impl LlmClient for MeteredFixture {
+    fn agent(&self) -> Option<&dyn polaris_plugin_sdk::agent::AgentClient> { self.0.agent() }
     // Every text response constructed by this suite bills seven input tokens
     // independent of its text. The test provider can state that contract.
     async fn input_token_bound(&self, _: &LlmRequest) -> Option<u64> { Some(7) }

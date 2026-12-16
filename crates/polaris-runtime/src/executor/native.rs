@@ -151,7 +151,8 @@ pub(super) fn tools(
         add(
             "delegate",
             "Assign isolated work to direct children. Reserve integration_checks for merged work.",
-            json!({"tasks":{"type":"array","items":assignment},"integration_checks":strings()}),
+            json!({"tasks":{"type":"array","items":assignment},"integration_checks":strings(),
+                "shared_context":optional_string()}),
             &["tasks"],
         );
         if root {

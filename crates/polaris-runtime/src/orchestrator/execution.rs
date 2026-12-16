@@ -271,6 +271,7 @@ impl RunContext {
         self: &'a Arc<Self>,
         mut node: AgentNode,
         workspace: PathBuf,
+        discovery: Option<Arc<Discovery>>,
     ) -> BoxFuture<'a, Result<ReviewedCompletion>> {
         Box::pin(async move {
             let role = self.runner.active_roles.register(&node, &self.runner.cancel);
@@ -281,7 +282,7 @@ impl RunContext {
             self.save_node(&node).await?;
             let recovery_path = workspace.display().to_string();
             // Keep the large role execution state off the worker stack.
-            let result = Box::pin(self.node_inner(&mut node, workspace, &role.stop)).await;
+            let result = Box::pin(self.node_inner(&mut node, workspace, &role.stop, discovery)).await;
             let cancelled = {
                 let mut roles = role.roles.0.lock().unwrap();
                 roles.remove(&node.id);
@@ -358,6 +359,7 @@ impl RunContext {
         node: &mut AgentNode,
         workspace: PathBuf,
         stop: &CancellationToken,
+        discovery: Option<Arc<Discovery>>,
     ) -> Result<ReviewedCompletion> {
         let binding = self.wait(Some(stop), self.node_binding(node)).await?;
         let is_root = node.id == self.root;
@@ -409,6 +411,9 @@ impl RunContext {
         if self.memory_enabled().await { executor.enable_memory(); }
         let request_title = is_root && !self.review_saved_work;
         let has_saved = executor.restore_context().await?;
+        if let Some(shared) = discovery.filter(|_| !has_saved && self.allowance.is_none()) {
+            self.wait(Some(stop), Box::pin(shared.join(self, node, &binding, &mut executor))).await?;
+        }
         if has_saved {
             if !same_assignment {
                 executor.start_assignment().await?;
@@ -1084,7 +1089,7 @@ impl RunContext {
         self: &Arc<Self>,
         parent: &AgentNode,
         workspace: &std::path::Path,
-        tasks: Vec<DelegatedTask>,
+        tasks: Delegation,
         executor: &mut Executor,
         started_at_user_seq: u64,
         control: &mut ExecutionControl,
@@ -1627,7 +1632,7 @@ impl RunContext {
                 control.review.outcome = None;
             }
         }
-        let delegation = executor.delegation().map(|(tasks, checks)| (tasks.to_vec(), checks.to_vec()));
+        let delegation = executor.delegation();
         let delegation_step = if let Some((_, checks)) = &delegation {
             for check in checks {
                 if !control.review.requested.checks.contains(check) { control.review.requested.checks.push(check.clone()); }
@@ -1641,15 +1646,12 @@ impl RunContext {
         // Exactly one result checkpoint. A delegate keeps its in-flight
         // marker until the children have returned and integration is recorded.
         let store = &self.runner.store;
-        let activity = if let Some((kind, text)) = executor.latest_chat().filter(|_| waiting || node.id != self.root || completion.is_none()) {
-            let mut message = store.role_draft(self.task, node.id, node.parent_id.into_iter().collect(), kind, text, None).await;
-            if kind == ChatKind::Tool {
-                if let Some(step) = executor.latest_chat_tool() {
-                    store.attach_tool_step(&mut message, step).await;
-                }
-            }
+        let draft = if waiting || node.id != self.root || completion.is_none() {
+            self.activity_draft(node, executor).await
+        } else { None };
+        let activity = if let Some(message) = draft {
             let mut acquisition = None;
-            if kind == ChatKind::Tool {
+            if message.kind == ChatKind::Tool {
                 executor.set_latest_activity_id(message.id);
                 if self.runner.memory.is_some() {
                     acquisition = executor.tool_acquisition();
@@ -1700,11 +1702,13 @@ impl RunContext {
         parent: &AgentNode,
         parent_effort: polaris_core::ReasoningEffort,
         workspace: &std::path::Path,
-        tasks: Vec<DelegatedTask>,
+        delegation: Delegation,
         notices: Option<tokio::sync::mpsc::UnboundedSender<WaitingTrigger>>,
     ) -> Result<(String, usize)> {
         let stop = self.runner.active_roles.token(parent.id).expect("delegating role is active");
         let source = Snapshot::capture_async(workspace.to_owned()).await?;
+        let discovery = Discovery::plan(&delegation);
+        let tasks = delegation.tasks;
         let mut children = tokio::task::JoinSet::new();
         let mut observations = Vec::new();
         let mut reservations = DelegationReservations { active: &self.delegated_in_flight, ids: Vec::new() };
@@ -1829,11 +1833,15 @@ impl RunContext {
                 .await?;
             // Schedule descendants separately rather than polling the full tree on one stack.
             let context = Arc::clone(self);
+            let common = discovery.as_ref().filter(|_| checkout.matches_source(&source)).cloned();
             children.spawn(async move {
-                let result = context.node(node.clone(), checkout.path().to_owned()).await;
+                let result = context.node(node.clone(), checkout.path().to_owned(), common).await;
                 (node, checkout, result)
             });
         }
+        // Only unstarted forks still need the sealed provider profile. Drop it
+        // after the last first response instead of holding it through review.
+        drop(discovery);
         // Keep each checkout until all workers are quiescent, then integrate serially.
         let mut finished = Vec::new();
         while let Some(child) = children.join_next().await {

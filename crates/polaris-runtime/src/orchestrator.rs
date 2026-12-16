@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch, Mutex, OnceCell};
 use tokio_util::sync::CancellationToken;
 
-use crate::executor::{DelegatedTask, Executor};
+use crate::executor::{Delegation, Executor};
+
+mod discovery;
+use discovery::Discovery;
 
 mod execution;
 use crate::llm::models::{ModelPlan, Models};
@@ -505,7 +508,7 @@ impl Orchestrator {
             }
             let mut chat_ready = self.store.chat_ready.subscribe();
             let result = tokio::select! {
-                result = run.node(root, self.config.workspace.clone()) => result,
+                result = run.node(root, self.config.workspace.clone(), None) => result,
                 error = run.listen_for_chat(&mut chat_ready) => Err(error),
             };
             let replied_only = result.as_ref().is_ok_and(|completion| completion.preserved_status.is_some());
@@ -853,6 +856,20 @@ impl RunContext {
         self.runner.store.append_event(&event).await?;
         Ok(event.seq)
     }
+    async fn activity_draft(&self, node: &AgentNode, executor: &Executor) -> Option<ChatMessage> {
+        let (kind, text) = executor.latest_chat()?;
+        let store = &self.runner.store;
+        let mut message = store.role_draft(
+            self.task, node.id, node.parent_id.into_iter().collect(), kind, text, None,
+        ).await;
+        if kind == ChatKind::Tool {
+            if let Some(step) = executor.latest_chat_tool() {
+                store.attach_tool_step(&mut message, step).await;
+            }
+        }
+        Some(message)
+    }
+
     async fn save_node(&self, node: &AgentNode) -> Result<()> {
         self.runner.store.put_agent(node).await?;
         self.runner.active_roles.touch(node.id, node.status);
