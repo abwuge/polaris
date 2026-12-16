@@ -8,17 +8,18 @@ use crate::{
 };
 use polaris_plugin_sdk::agent::{AgentAssignment, AgentClient};
 use serde::Deserialize;
-use serde_json::Value;
 
 #[async_trait::async_trait]
 impl agent_evidence::Evidence for Receipts<'_> {
-    async fn open(&self, ids: &[String]) -> Result<Vec<Value>, LlmError> {
-        ids.iter()
-            .map(|id| {
-                self.original(id)
-                    .ok_or_else(|| LlmError::Provider("质检只能打开本次交付提供的证据".into()))
-            })
-            .collect()
+    async fn open(&self, ids: &[String]) -> Result<agent_evidence::EvidenceOpen, LlmError> {
+        Ok(ids
+            .iter()
+            .map(|id| self.original(id))
+            .collect::<Option<Vec<_>>>()
+            .map_or(
+                agent_evidence::EvidenceOpen::NotInScope,
+                agent_evidence::EvidenceOpen::Opened,
+            ))
     }
 }
 
@@ -54,7 +55,7 @@ pub(super) async fn review(
         });
     }
     let workspace = frame.is_some();
-    let originals = (!receipts.outputs.is_empty() || !receipts.checks.is_empty())
+    let originals = (workspace || !receipts.outputs.is_empty() || !receipts.checks.is_empty())
         .then_some(&receipts as &dyn agent_evidence::Evidence);
     let review = async {
         let active = if let Some(active) = session {
@@ -65,7 +66,9 @@ pub(super) async fn review(
                 model: model.clone(),
                 instructions: concat!(
                     include_str!("../../../../prompts/qa.md"),
-                    "\nWhen available, call the open_evidence tool for missing originals. Each ID opens once. ",
+                    "\nFor open_evidence, copy the exact evidence_id value listed for this delivery in ",
+                    "new_tool_output_excerpts or check_results. Never use event or message IDs, paths, or attachment hashes. ",
+                    "If evidence_not_in_scope is returned, correct the lookup with a listed ID or use available evidence. ",
                     "Only a verdict or run_check may be returned as text."
                 ).into(),
                 goal: submission.content,
@@ -77,7 +80,9 @@ pub(super) async fn review(
             // The first check can produce this review's first original.
             // Register the read-only tool up front. Each turn authorizes only
             // the receipts actually present in its current snapshot.
-            session.insert(agent_evidence::Session::start(client, assignment, workspace || originals.is_some()).await?)
+            session.insert(
+                agent_evidence::Session::start(client, assignment, originals.is_some()).await?,
+            )
         };
         active.receive(originals).await
     };

@@ -139,11 +139,11 @@ fn check_agent_budget(settings: &MemorySettings) -> Result<()> {
 
 #[async_trait::async_trait]
 impl agent_evidence::Evidence for ReflectionJob<'_> {
-    async fn open(&self, ids: &[String]) -> std::result::Result<Vec<serde_json::Value>, LlmError> {
+    async fn open(&self, ids: &[String]) -> std::result::Result<agent_evidence::EvidenceOpen, LlmError> {
         let provider = |error: StoreError| LlmError::Provider(error.to_string());
         let settings = self.authorized_settings().await.map_err(provider)?;
         check_agent_budget(&settings).map_err(provider)?;
-        self.originals(ids).map_err(provider)
+        self.originals(ids).map(agent_evidence::EvidenceOpen::Opened).map_err(provider)
     }
 }
 

@@ -1,16 +1,25 @@
 //! Whole assignments with optional read-only access to a fixed set of originals.
 //! No tool is authorized by a progress message, a final answer or a saved receipt.
 use super::{LlmError, TokenUsage};
-use polaris_plugin_sdk::agent::{AgentAssignment, AgentClient, AgentEvent, AgentInput, AgentSession};
+use polaris_plugin_sdk::agent::{
+    AgentAssignment, AgentClient, AgentEvent, AgentInput, AgentSession,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+
+pub(crate) enum EvidenceOpen {
+    Opened(Vec<Value>),
+    // Only a typed, local scope denial can be reported as a recoverable
+    // tool result. Store errors and changes to permissions remain fatal.
+    NotInScope,
+}
 
 #[async_trait::async_trait]
 pub(crate) trait Evidence: Sync {
     /// Resolve IDs only against the current assignment. Never query a global
     /// store by a provider-supplied ID.
-    async fn open(&self, ids: &[String]) -> Result<Vec<Value>, LlmError>;
+    async fn open(&self, ids: &[String]) -> Result<EvidenceOpen, LlmError>;
 }
 
 #[derive(Deserialize)]
@@ -106,20 +115,41 @@ impl Session {
                         // A fresh call can refer to earlier receipts in the same review.
                         // Reply to it without reopening originals or ending the session.
                         let repeated = ids.iter().all(|id| self.opened.contains(id));
-                        let content = if repeated {
-                            json!({
-                                "already_opened": ids,
-                                "message": "Use the originals already returned in this session."
-                            })
+                        let (content, is_error) = if repeated {
+                            (
+                                json!({
+                                    "already_opened": ids,
+                                    "message": "Use the originals already returned in this session."
+                                }),
+                                true,
+                            )
                         } else {
                             ids.retain(|id| self.opened.insert(id.clone()));
-                            json!({"opened_evidence": scope.open(&ids).await?})
+                            match scope.open(&ids).await? {
+                                EvidenceOpen::Opened(originals) => {
+                                    (json!({"opened_evidence": originals}), false)
+                                }
+                                EvidenceOpen::NotInScope => {
+                                    // The whole batch was denied; no new ID
+                                    // counts as opened, even if some were valid.
+                                    for id in &ids {
+                                        self.opened.remove(id);
+                                    }
+                                    (
+                                        json!({
+                                            "error": "evidence_not_in_scope",
+                                            "message": "Use an exact evidence_id listed for the current delivery. This lookup returned no originals."
+                                        }),
+                                        true,
+                                    )
+                                }
+                            }
                         };
                         self.inner
                             .input(AgentInput::ToolResult {
                                 call_id: call.call_id,
                                 content: content.to_string(),
-                                is_error: repeated,
+                                is_error,
                             })
                             .await
                             .map_err(provider)?;

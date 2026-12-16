@@ -12,6 +12,7 @@ use polaris_plugin_sdk::agent::{
     AgentEvent::{Failed, Text, Tool},
     AgentInput,
 };
+use serde_json::Value;
 use std::sync::Arc;
 
 async fn gate(client: Arc<Script>) -> (tempfile::TempDir, QualityGate, TaskId) {
@@ -55,7 +56,7 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
             ),
             finish(),
         ],
-        vec![open("stale", &[&check_id])],
+        vec![open("stale", &[&check_id]), finish()],
     ]);
     let (_dir, gate, task) = gate(client.clone()).await;
     let subject = Some(AgentId::new());
@@ -100,7 +101,7 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
     for assignment in &*assignments {
         assert_eq!(assignment.tools.len(), 1);
         assert_eq!(assignment.tools[0]["name"], "open_evidence");
-        assert!(assignment.instructions.contains("call the open_evidence tool"));
+        assert!(assignment.instructions.contains("copy the exact evidence_id value"));
         let request = r#"{"open_evidence":["evidence_id"]}"#;
         assert!(!assignment.instructions.contains(request));
         assert!(crate::qa::PROMPT.contains(request));
@@ -119,14 +120,15 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
         assert!(!assignment.goal.contains("ORIGINAL BODY"));
     }
     let replies = client.replies.lock().unwrap();
-    let [AgentInput::ToolResult {
-        call_id,
-        content,
-        is_error: false,
-    }] = replies.as_slice()
+    let [
+        AgentInput::ToolResult { call_id, content, is_error: false },
+        AgentInput::ToolResult { call_id: rejected, content: denial, is_error: true },
+    ] = replies.as_slice()
     else {
-        panic!("expected a single authorized response");
+        panic!("expected the authorized response and a later scope denial");
     };
+    assert_eq!(rejected, "stale");
+    assert!(denial.contains("evidence_not_in_scope") && !denial.contains(&check_id));
     assert_eq!(call_id, "read");
     let body: Value = serde_json::from_str(content).unwrap();
     assert_eq!(body["opened_evidence"].as_array().unwrap().len(), 2);
@@ -498,7 +500,7 @@ async fn unfinished_ambiguous_or_unauthorized_review_never_passes() {
             call_id: "x".into(),
         })],
         vec![open("first", &["id"]), open("first", &["id"])],
-        vec![open("first", &["id"]), open("new", &["id", "unknown"])],
+        vec![open("first", &["id"]), open("new", &["id", "unknown"]), finish()],
     ];
     let count = scripts.len();
     let client = Script::new(scripts);
@@ -522,5 +524,178 @@ async fn unfinished_ambiguous_or_unauthorized_review_never_passes() {
         .await;
         assert!(result.is_err());
     }
-    assert_eq!(client.replies.lock().unwrap().len(), 2);
+    assert_eq!(client.replies.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn mixed_native_evidence_denial_recovers_in_one_session_without_consuming_valid_id() {
+    let client = Script::new(vec![vec![
+        open("first", &["listed-first"]),
+        open(
+            "mixed",
+            &["listed-first", "listed-next", "foreign-id-sentinel"],
+        ),
+        open("corrected", &["listed-next", "listed-next"]),
+        open("repeated", &["listed-first", "listed-next"]),
+        Text(r#"{"passed":true,"reason":"Both supplied originals verified."}"#.into()),
+        finish(),
+    ]]);
+    let outputs = [
+        ("listed-first".into(), "ORIGINAL-A"),
+        ("listed-next".into(), "ORIGINAL-B"),
+    ];
+    let (result, usage) = review(
+        &*client,
+        &ModelId::new("synthetic-reviewer"),
+        Message {
+            role: crate::llm::Role::User,
+            content: "Synthetic assignment lists evidence_id values listed-first and listed-next."
+                .into(),
+            images: vec![],
+        },
+        Receipts {
+            outputs: &outputs,
+            checks: &[],
+        },
+        Some(Frame::default()),
+        &mut None,
+    )
+    .await
+    .expect("an out-of-snapshot ID must not abort an otherwise valid review");
+    assert!(matches!(result, ReviewDecision::Verdict(v) if v.passed));
+    assert_eq!(usage.total(), 43);
+    assert_eq!(usage.cached_input_tokens, Some(12));
+    assert_eq!(
+        client.assignments.lock().unwrap().len(),
+        1,
+        "recovery stays in the same assignment"
+    );
+    let replies = client.replies.lock().unwrap();
+    assert_eq!(replies.len(), 4);
+    let tool_result = |item: &AgentInput| {
+        let AgentInput::ToolResult {
+            call_id,
+            content,
+            is_error,
+        } = item
+        else {
+            panic!("expected a scoped tool result");
+        };
+        (
+            call_id.clone(),
+            serde_json::from_str::<Value>(content).unwrap(),
+            *is_error,
+        )
+    };
+    let (id, body, error) = tool_result(&replies[0]);
+    assert_eq!(id, "first");
+    assert!(!error);
+    assert_eq!(body["opened_evidence"][0]["excerpt"], "ORIGINAL-A");
+    let (id, body, error) = tool_result(&replies[1]);
+    assert_eq!(id, "mixed");
+    assert!(error);
+    assert_eq!(body["error"], "evidence_not_in_scope");
+    assert!(!body.to_string().contains("foreign-id-sentinel"));
+    assert!(!body.to_string().contains("listed-"));
+    assert!(
+        body.get("opened_evidence").is_none(),
+        "mixed denial is atomic"
+    );
+    let (id, body, error) = tool_result(&replies[2]);
+    assert_eq!(id, "corrected");
+    assert!(!error);
+    assert_eq!(body["opened_evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(body["opened_evidence"][0]["excerpt"], "ORIGINAL-B");
+    let (id, body, error) = tool_result(&replies[3]);
+    assert_eq!(id, "repeated");
+    assert!(error);
+    assert_eq!(body["already_opened"].as_array().unwrap().len(), 2);
+    assert!(
+        body.get("opened_evidence").is_none(),
+        "already opened IDs do not reopen"
+    );
+}
+
+#[tokio::test]
+async fn native_empty_evidence_denial_does_not_carry_forward_a_pre_tool_verdict() {
+    let client = Script::new(vec![vec![
+        Text(r#"{"passed":true,"reason":"This progress text is not the final decision."}"#.into()),
+        open("invalid", &["wrong-type:attachment-sha"]),
+        finish(),
+    ]]);
+    let failure = review(
+        &*client,
+        &ModelId::new("synthetic-reviewer"),
+        Message {
+            role: crate::llm::Role::User,
+            content: "No independently opened receipts yet.".into(),
+            images: vec![],
+        },
+        Receipts {
+            outputs: &[],
+            checks: &[],
+        },
+        Some(Frame::default()),
+        &mut None,
+    )
+    .await
+    .err()
+    .expect("pre-tool text is not a final verdict");
+    assert_eq!(
+        failure.usage.total(),
+        43,
+        "the independently observed Finished usage must not be lost"
+    );
+    let replies = client.replies.lock().unwrap();
+    assert!(matches!(&replies[..],
+        [AgentInput::ToolResult {call_id, content,is_error:true}]
+        if call_id=="invalid" && !content.contains("wrong-type:attachment-sha")
+            && content.contains("evidence_not_in_scope") && !content.contains("opened_evidence")));
+}
+
+#[tokio::test]
+async fn native_repeated_out_of_scope_lookups_can_be_corrected() {
+    let client = Script::new(vec![vec![
+        open("wrong-first", &["not-listed"]),
+        open("wrong-again", &["not-listed", "also-not-listed"]),
+        open("corrected", &["listed"]),
+        Text(r#"{"passed":true,"reason":"The listed original supports the verdict."}"#.into()),
+        finish(),
+    ]]);
+    let outputs = [("listed".into(), "AUTHORIZED_ORIGINAL")];
+    let (result, usage) = review(
+        &*client,
+        &ModelId::new("synthetic-reviewer"),
+        Message {
+            role: crate::llm::Role::User,
+            content: "Only one receipt is listed.".into(),
+            images: vec![],
+        },
+        Receipts {
+            outputs: &outputs,
+            checks: &[],
+        },
+        Some(Frame::default()),
+        &mut None,
+    )
+    .await
+    .expect("scope denials must not abort the native assignment before it corrects the lookup");
+    assert!(matches!(result, ReviewDecision::Verdict(v) if v.passed));
+    assert_eq!(usage.input_tokens, 40);
+    assert_eq!(usage.output_tokens, 3);
+    assert_eq!(usage.cached_input_tokens, Some(12));
+    assert_eq!(client.assignments.lock().unwrap().len(), 1);
+
+    let replies = client.replies.lock().unwrap();
+    assert_eq!(replies.len(), 3);
+    for (reply, id) in replies.iter().zip(["wrong-first", "wrong-again"]) {
+        assert!(matches!(reply,
+            AgentInput::ToolResult { call_id, content, is_error: true }
+            if call_id==id && content.contains("evidence_not_in_scope")
+                && !content.contains("not-listed") && !content.contains("AUTHORIZED_ORIGINAL")
+                && !content.contains("already_opened")));
+    }
+    assert!(matches!(&replies[2],
+        AgentInput::ToolResult { call_id, content, is_error: false }
+        if call_id=="corrected" && content.contains("AUTHORIZED_ORIGINAL")));
 }
