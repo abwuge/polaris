@@ -523,7 +523,11 @@ async fn native_forks_diverge_and_resume_independently_after_seed_is_gone() {
     });
     worker.call("agent_start_shared", json!([source, worker.profile, base])).await;
     worker.until(&source, "finished").await;
-    let mut ids = vec![];
+    let checkpoint = fs::read_dir(worker.home.path()).unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|dir| dir.join("sessions/shared/meta.json").is_file())
+        .expect("sealed shared profile");
+    let mut branches = vec![];
     for name in ["alice", "bob"] {
         let id = json!(Uuid::new_v4());
         let mut branch = base.clone();
@@ -532,13 +536,18 @@ async fn native_forks_diverge_and_resume_independently_after_seed_is_gone() {
         branch["session_key"] = json!(name);
         worker.call("agent_start", json!([id, worker.profile, branch])).await;
         worker.until(&id, "finished").await;
+        branches.push((name, id));
+    }
+    worker.close(source.clone()).await;
+    assert!(!checkpoint.exists(), "active branches retained the disposable checkpoint");
+    let mut ids = vec![];
+    for (name, id) in branches {
         worker.close(id).await;
         let meta = worker.home.path().join(format!("plugin/sessions/{name}/meta.json"));
         let meta: Value = serde_json::from_slice(&fs::read(meta).unwrap()).unwrap();
         ids.push(meta["session_id"].clone());
     }
-    assert_ne!(ids[0],ids[1]);
-    worker.close(source.clone()).await;
+    assert_ne!(ids[0], ids[1]);
     let mut expired = base.clone();
     expired["fork_from"] = source;
     expired["session_key"] = json!("expired");

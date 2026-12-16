@@ -55,23 +55,29 @@ pub async fn run(
     data_dir: &Path,
     profile_id: &str,
 ) -> Result<()> {
-    let (session_dir, launch) = match &origin {
-        Origin::Collect(source) => (Some(source.create(profile_id, email)?), Launch::Gather),
+    // A branch needs the common profile only while making its local copy.
+    // Only the collector retains a handle for publishing the sealed manifest.
+    let (session_dir, launch, publisher) = match origin {
+        Origin::Collect(source) => (Some(source.create(profile_id, email)?), Launch::Gather, Some(source)),
         Origin::Branch(source) => {
             let key = assignment.session_key.as_deref().context(PROTOCOL)?;
             let (dir, parent) = source.fork(data_dir, key, profile_id, email, &assignment.model)?;
-            (Some(dir), Launch::Fork(parent))
+            (Some(dir), Launch::Fork(parent), None)
         }
         Origin::Independent => match assignment.session_key.as_deref() {
             Some(key) if assignment.resume => {
                 let (dir, sid) = SessionDir::open_resume(data_dir, key, profile_id, email)?;
-                (Some(dir), Launch::Resume(sid))
+                (Some(dir), Launch::Resume(sid), None)
             }
-            Some(key) => (Some(SessionDir::open_new(data_dir, key, profile_id, email)?), Launch::Fresh),
-            None => (None, Launch::Fresh),
+            Some(key) => (
+                Some(SessionDir::open_new(data_dir, key, profile_id, email)?),
+                Launch::Fresh,
+                None,
+            ),
+            None => (None, Launch::Fresh, None),
         },
     };
-    let gather = matches!(launch, Launch::Gather);
+    let gather = publisher.is_some();
     let profile_path = session_dir.as_ref().map(SessionDir::profile_path);
     let config = server.config();
     let opening = timeout(config.open, async {
@@ -127,7 +133,7 @@ pub async fn run(
         let sealed = dir.seal(&session_id);
         if result.is_ok() {
             let meta = sealed?;
-            if let Origin::Collect(source) = &origin {
+            if let Some(source) = publisher {
                 source.publish(meta)?;
             }
         }
