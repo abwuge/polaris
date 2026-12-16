@@ -34,10 +34,11 @@ impl TurnPipeline {
         allowance: Option<Arc<TaskAllowance>>,
         output_ceiling: Option<u32>,
     ) -> Arc<dyn LlmClient> {
+        let memory = memory.map(|service| Arc::new(MemoryEnricher::new(service, task, role, agent).with_actor(inner.clone())));
         Arc::new(Self {
             transport: DurableTransport::new(inner, store, task, agent, allowance, output_ceiling),
             guidance: true,
-            memory: memory.map(|service| Arc::new(MemoryEnricher::new(service, task, role, agent))),
+            memory,
             retry: true,
         })
     }
@@ -64,10 +65,11 @@ impl TurnPipeline {
         agent: AgentId,
     ) -> Arc<dyn LlmClient> {
         let store = service.store.clone();
+        let memory = MemoryEnricher::new(service, task, role, agent).with_actor(inner.clone());
         Arc::new(Self {
             transport: DurableTransport::new(inner, store, task, agent, None, None),
             guidance: false,
-            memory: Some(Arc::new(MemoryEnricher::new(service, task, role, agent))),
+            memory: Some(Arc::new(memory)),
             retry: false,
         })
     }

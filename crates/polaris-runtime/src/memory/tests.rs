@@ -1,3 +1,9 @@
+#[path = "decision_batch_tests.rs"]
+mod decision_batch_tests;
+#[path = "decision_gate_tests.rs"]
+mod decision_gate_tests;
+#[path = "decision_preflight_tests.rs"]
+mod decision_preflight_tests;
 #[path = "agent_context_tests.rs"]
 mod agent_context_tests;
 #[path = "agent_maintenance_tests.rs"]
@@ -2129,3 +2135,6 @@ mod maintenance_tests;
 
 #[path = "quality_tests.rs"]
 mod quality_tests;
+
+#[path = "decision_snapshot_tests.rs"]
+mod decision_snapshot_tests;

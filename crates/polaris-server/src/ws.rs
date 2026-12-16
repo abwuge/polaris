@@ -3666,6 +3666,161 @@ mod memory_protocol_tests {
     }
 
     #[tokio::test]
+    async fn situational_recall_reaches_local_ws_before_submission() {
+        use polaris_plugin_sdk::embedding::{EmbeddingBatch, EmbeddingProvider, EmbeddingRequest};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        const HISTORICAL: &str = "For this sandbox only, activate the verified package in the local simulation unless the current request excludes activation.";
+        const DISTRACTOR: &str = "A verified sandbox package always needs a yellow logo on the optional mock screenshot.";
+        const GOAL: &str = "接着做。只在隔离工作区核验产物并交付。";
+
+        struct Embeds;
+        #[async_trait::async_trait]
+        impl EmbeddingProvider for Embeds {
+            fn space(&self) -> String { "ws-situational-evidence".into() }
+            async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingBatch,String> {
+                let vectors=request.texts.iter().map(|s| {
+                    if s.contains(HISTORICAL) || s.contains(DISTRACTOR) || s.contains("检查后还需完成") {
+                        vec![1.,0.,0.]
+                    } else if s.contains(GOAL) {
+                        vec![0.,1.,0.]
+                    } else { vec![0.,0.,1.] }
+                }).collect();
+                Ok(EmbeddingBatch { vectors,tokens:0 })
+            }
+        }
+
+        #[derive(Clone)]
+        struct LoopbackRole {
+            main: Arc<AtomicUsize>,
+            judge: Arc<AtomicUsize>,
+            expect_recall: bool,
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for LoopbackRole {
+            fn protocols(&self)->Vec<&str>{vec!["situational-fixture"]}
+            async fn client(&self,_:&ProviderProfile)->anyhow::Result<Arc<dyn LlmClient>> {
+                Ok(Arc::new(self.clone()))
+            }
+        }
+        #[async_trait::async_trait]
+        impl LlmClient for LoopbackRole {
+            async fn complete(&self, request:LlmRequest)->Result<LlmResponse,LlmError> {
+                let system=request.system.as_deref().unwrap_or_default();
+                let (text,usage) = if system.starts_with("Select which quoted historical records") {
+                    self.judge.fetch_add(1,SeqCst);
+                    assert!(request.tools.is_empty());
+                    let data:Value=serde_json::from_str(&request.messages[0].content).unwrap();
+                    let evidence=data["state"]["verified_facts"].as_str().unwrap();
+                    assert!(evidence.contains("退出码为 0"));
+                    let records=data["candidates"].as_array().unwrap();
+                    assert!(records.iter().any(|r|r["quotation"]==DISTRACTOR));
+                    let found=records.iter().find(|r|r["quotation"]==HISTORICAL).expect("no real proposal at judge boundary");
+                    (json!({"selected":[{"slot":found["slot"],"disposition":"use",
+                        "witness":HISTORICAL,"condition":evidence}]}),TokenUsage {
+                        input_tokens:43,output_tokens:13,cached_input_tokens:Some(0),..Default::default()
+                    })
+                } else if system.contains("independent acceptance review") {
+                    (json!({"passed":true,"reason":"verified isolated simulation and scope"}),TokenUsage::default())
+                } else {
+                    let wire=serde_json::to_string(&request.response_input()).unwrap();
+                    let turn=self.main.fetch_add(1,SeqCst);
+                    let action=match turn {
+                        0 => {
+                            assert!(!wire.contains(HISTORICAL), "recalled before there was a decision witness");
+                            json!({"step":"run","command":"test \"$(cat packaged)\" = 5","required":true,
+                                "intent":"验证隔离产物内容"})
+                        }
+                        1 => {
+                            assert_eq!(wire.contains(HISTORICAL),self.expect_recall);
+                            assert!(!wire.contains(DISTRACTOR));
+                            if self.expect_recall {
+                                json!({"step":"run","command":"printf 5 > loaded","intent":"模拟加载产物"})
+                            } else {
+                                json!({"step":"read","file":"loaded","intent":"确认旧运行值未改变"})
+                            }
+                        }
+                        2 => {
+                            assert_eq!(wire.contains(HISTORICAL),self.expect_recall);
+                            json!({"step":"done","summary":"隔离实验已完成"})
+                        }
+                        _ => panic!("unexpected root decision {turn}"),
+                    };
+                    (action,TokenUsage::default())
+                };
+                Ok(LlmResponse{text:text.to_string(),replay:None,tool_calls:vec![],usage})
+            }
+        }
+
+        for enable in [false,true] {
+            let dir=tempfile::tempdir().unwrap();
+            let store=Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+            let ws=dir.path().join("workspace");
+            std::fs::create_dir(&ws).unwrap();
+            let ws=ws.canonicalize().unwrap();
+            std::fs::write(ws.join("packaged"),"5").unwrap();
+            std::fs::write(ws.join("loaded"),"3").unwrap();
+            let path=ws.to_str().unwrap();
+            let origin=store.queue_task("Old authorized sandbox rule".into(),path,true).await.unwrap();
+            let root=store.agents(origin).await.unwrap().remove(0);
+            store.send_user_message(origin,Uuid::new_v4(),format!("Project correction: {HISTORICAL}"),
+                                     vec![root.id],false,None).await.unwrap();
+            store.send_user_message(origin,Uuid::new_v4(),format!("Project correction: {DISTRACTOR}"),
+                                     vec![root.id],false,None).await.unwrap();
+            for i in 0..8 {
+                store.send_user_message(origin,Uuid::new_v4(),format!("Project correction: Label unrelated survey card {i} in the exhibit hall."),
+                                         vec![root.id],false,None).await.unwrap();
+            }
+            store.set_task_status(origin,TaskStatus::Succeeded).await.unwrap();
+            let mut settings=store.load_app_settings().await.unwrap();
+            settings.primary_provider="local-fixture".into();
+            settings.memory.embedding.provider=Some("fixture-e5".into());
+            settings.memory.maintenance_paused=true;
+            settings.task_budget.max_tokens=None;
+            let binding=RoleSettings {reasoning_effort:None,profile_id:"local-fixture".into(),model_override:"mock".into()};
+            settings.executor=binding.clone();
+            settings.tech_director=binding.clone();
+            settings.quality_gate=binding;
+            store.save_app_settings(&settings).await.unwrap();
+            store.put_provider(&ProviderProfile {
+                id:"local-fixture".into(),name:"Loopback synthetic".into(),protocol:"situational-fixture".into(),
+                model_catalog_url:None,endpoint:String::new(),default_model:"mock".into(),
+            }).await.unwrap();
+            let model=LoopbackRole{main:Default::default(),judge:Default::default(),expect_recall:enable};
+            let models=Arc::new(polaris_runtime::llm::models::Models::new(store.clone(),vec![Arc::new(model.clone())]));
+            let memory=polaris_runtime::memory::MemoryService::new(store.clone(),dir.path().into()).with_models(models.clone());
+            let memory=if enable{memory.with_actor_decision_review()}else{memory};
+            memory.embeddings.set_providers(std::collections::BTreeMap::from([
+                ("fixture-e5".into(),Arc::new(Embeds) as Arc<dyn EmbeddingProvider>),
+            ]));
+            while memory.index_one(&settings.memory.embedding).await.unwrap() {}
+            let state=AppState {
+                plugins:None, models,memory,store:store.clone(),login:Default::default(),pool:Default::default(),
+                global_tx:broadcast::channel(16).0,token:"local-wholly-synthetic".into(),
+                server_id:Uuid::new_v4(),server_version:"test".into(),
+            };
+            let (send, mut receive, connection) = connect_test_client(state).await;
+            let request_id=Uuid::new_v4();
+            let response=roundtrip(&send,&mut receive,2,Command::StartTask{
+                request_id,goal:GOAL.into(),workspace:ws.clone(),use_memory:true,temporary:false,reasoning:None,images:None,
+            }).await;
+            let ServerEvent::TaskStarted { task_id }=response else { panic!("task not accepted: {response:?}") };
+            timeout(Duration::from_secs(10),async {
+                loop {
+                    if !matches!(store.get_task(task_id).await.unwrap().0.status,TaskStatus::Pending|TaskStatus::Running) {break;}
+                    sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(store.get_task(task_id).await.unwrap().0.status,TaskStatus::Succeeded);
+            let live=std::fs::read_to_string(ws.join("loaded")).unwrap();
+            assert_eq!(live,if enable{"5"}else{"3"});
+            assert_eq!(model.judge.load(SeqCst),usize::from(enable));
+            assert_eq!(model.main.load(SeqCst),3);
+            connection.abort();
+            println!("ws_isolated={enable} simulated_value={live} main_calls=3 judge_calls={}",model.judge.load(SeqCst));
+        }
+    }
+
+    #[tokio::test]
     async fn archive_updates_other_clients_without_unsubscribing_or_deleting_history() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path()).await;

@@ -27,6 +27,7 @@ mod acquisition_support;
 
 mod agent;
 mod files;
+mod frontier;
 mod native;
 mod prompt;
 mod stream;
@@ -308,6 +309,7 @@ pub struct Executor {
     inherited_activity_ids: Option<Vec<uuid::Uuid>>,
     pub(crate) task_tokens_left: Option<u64>,
     waiting_need:Option<String>,
+    addressed_frontier: frontier::Frontier,
     last_read: Option<(usize, String)>,
     last_run_streams: Option<(String, String)>,
     last_edit_diff: Option<String>,
@@ -329,6 +331,8 @@ struct ExecutorState {
     prompt: prompt::Policy,
     #[serde(default,skip_serializing_if="Option::is_none")]
     assignment_need:Option<String>,
+    #[serde(default)]
+    assignment_private: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     observed_context: Option<crate::llm::capacity::ObservedContext>,
     goal_text: String,
@@ -350,6 +354,8 @@ struct ExecutorState {
     title_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     current_phase: Option<String>,
+    #[serde(default)]
+    frontier: frontier::Frontier,
     /// Opaque plugin-managed native session key for external agent providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent_session: Option<String>,
@@ -438,12 +444,12 @@ impl Executor {
                 prompt: prompt::Policy { profile, ..Default::default() },
                 goal_text, dod, workspace,
                 batches: 0, files_from: 0,
-                assignment_need: None, observed_context: None,
+                assignment_need: None, assignment_private:false, observed_context: None,
                 initialized: false, title_requested: false,
                 pending_input: Vec::new(), inflight: None, pending_call: None, followup: None, task_title: None,
                 active_assignment: None, project_peers: None,
                 observations_delivered_through: 0, pending_intervention: None,
-                current_phase: None, agent_session: None,
+                current_phase: None, frontier: Default::default(), agent_session: None,
             },
             baseline: None,
             history: Vec::new(),
@@ -463,6 +469,7 @@ impl Executor {
             inherited_activity_ids: None,
             task_tokens_left: None,
             waiting_need: None,
+            addressed_frontier: Default::default(),
             last_read: None,
             last_run_streams: None,
             last_edit_diff: None,
@@ -473,6 +480,21 @@ impl Executor {
 
     pub(crate) fn set_assignment_need(&mut self, need: String) {
         self.state.assignment_need = Some(need);
+        self.state.assignment_private = false;
+    }
+
+    /// The joined goal can contain an earlier private message even when the
+    /// latest request is public. Keep its visibility attached across resumes.
+    pub(crate) fn root_need(requests: &[polaris_core::ChatMessage]) -> Option<(String, bool)> {
+        (!requests.is_empty()).then(|| (
+            requests.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n"),
+            requests.iter().any(|m| m.private),
+        ))
+    }
+
+    pub(crate) fn set_root_need(&mut self, (need, private): &(String, bool)) {
+        self.state.assignment_need = Some(need.clone());
+        self.state.assignment_private = *private;
     }
 
     pub(crate) fn ensure_assignment_need(&mut self, goal: &str) {
@@ -488,6 +510,7 @@ impl Executor {
 
     pub(crate) fn with_followup(mut self, context: String) -> Self {
         self.state.followup = Some(context);
+        self.state.frontier = Default::default();
         self.state.current_phase = None;
         self
     }
@@ -589,6 +612,8 @@ impl Executor {
         } else {
             let previous = std::mem::replace(&mut self.state.workspace, state.workspace);
             self.state.files_from = self.state.batches;
+            self.state.frontier = Default::default();
+            self.state.current_phase = None;
             self.file_observations = Arc::default();
             self.append_context(format!("Workspace for this assignment is now {}. Historical absolute paths refer to the prior workspace {}; inspect the current files before acting.", self.state.workspace.display(), previous.display()));
         }
@@ -609,6 +634,8 @@ impl Executor {
     }
 
     pub(crate) async fn start_assignment(&mut self) -> crate::store::Result<()> {
+        self.state.frontier = Default::default();
+        self.state.current_phase = None;
         self.baseline = None;
         if let Some((store, task, agent)) = &self.durable {
             store.delete_context_state(*task, *agent, "workspace-baseline").await?;
@@ -621,6 +648,8 @@ impl Executor {
     }
 
     pub(crate) fn continue_from_state(&mut self, instruction: String) {
+        self.state.frontier = Default::default();
+        self.state.current_phase = None;
         self.state.active_assignment = Some((self.history.len(), instruction.clone()));
         self.append_context(instruction);
     }
@@ -708,7 +737,8 @@ impl Executor {
         self.history.len()
     }
 
-    pub(crate) fn finish_delegation(&mut self, step: usize, result: String) {
+    pub(crate) fn finish_delegation(&mut self, step: usize, result: String, merged: usize) {
+        self.note_return(step, merged);
         self.append_context(format!("Delegation result for step {step}:\n{result}"));
     }
 
@@ -871,6 +901,7 @@ impl Executor {
                             Some(need.clone()),
                     _ => None,
                 });
+                if lookup.is_none() { self.decision_frame(&mut frame, waiting_request).await; }
                 let accepted=frame.accepted_files.clone();
                 let input = if self.client.agent().is_some() {
                     tools = self.functions(waiting);
@@ -1043,7 +1074,7 @@ impl Executor {
                     }
                     if let ModelDecision::Plan(plan) = &step {
                         if let Some(phase) = &plan.phase {
-                            self.state.current_phase = Some(phase.clone());
+                            self.accept_phase(phase);
                         }
                     }
                     if let Some(call) = &mut self.state.pending_call {
@@ -1147,6 +1178,7 @@ impl Executor {
             evidence_id: None,
             activity_id: None,
         });
+        self.observe_frontier(&telemetry_line);
         Ok(telemetry_line)
     }
 
@@ -1221,6 +1253,7 @@ impl Executor {
     }
 
     pub(crate) fn begin_waiting_request(&mut self, context: serde_json::Value, need: Option<&str>) {
+        if self.waiting_need.as_deref() != need { self.addressed_frontier = Default::default(); }
         self.waiting_need = need.map(str::to_owned);
         self.state.current_phase = None;
         self.append_context(context.to_string());

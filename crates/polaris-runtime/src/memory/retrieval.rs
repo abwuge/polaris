@@ -71,6 +71,7 @@ impl Policy {
 pub(super) struct Match {
     pub lexical: f32,
     pub semantic: f32,
+    pub decision_candidate: f32,
     pub start: usize,
     pub end: usize,
     pub matched: Vec<usize>,
@@ -272,7 +273,7 @@ impl MemoryService {
     /// this candidate set; a failed plugin yields lexical discovery immediately.
     pub(super) async fn search_queries(
         &self, settings: &EmbeddingSettings, records: &[MemoryRecord], queries: &[Query<'_>],
-        explicit: bool, policy: &Policy,
+        explicit: bool, policy: &Policy, source_cues: &Vectors,
     ) -> Result<(Vec<Scores>, u32, bool, Vectors)> {
         let mut docs = Vectors::new();
         let mut billed = 0;
@@ -307,13 +308,34 @@ impl MemoryService {
         for (i, query) in queries.iter().enumerate() {
             let mut matcher = Matcher::new(&query.words, explicit, records.len() > 1);
             let mut found = Vec::with_capacity(records.len());
-            for r in records {
+            let mut cohorts = [Vec::new(), Vec::new()];
+            let decision = query.source == super::DECISION_QUERY && !query.is_empty();
+            for (index, r) in records.iter().enumerate() {
                 let mut m = matcher.search(r, policy);
-                if let Some(value) = encoded.get(i).zip(docs.get(&r.id)).and_then(|(q,v)| super::cosine(q,v)) {
-                    m.semantic = value;
-                    m.indexed = true;
+                if let Some(q) = encoded.get(i) {
+                    let scored = |v: &Vec<f32>| super::cosine(q, v);
+                    let record = docs.get(&r.id).and_then(|v| scored(v).map(|s| (s, v)));
+                    if let Some((value, _)) = record {
+                        m.semantic = value;
+                        m.indexed = true;
+                    }
+                    if decision {
+                        let cue = source_cues.get(&r.id).and_then(|v| scored(v).map(|s| (s, v)));
+                        // The strongest view of a record competes once, using
+                        // the same vector for query and neighbour comparisons.
+                        if let Some((cosine, vector)) = record.into_iter().chain(cue)
+                            .max_by(|a, b| a.0.total_cmp(&b.0))
+                        {
+                            cohorts[usize::from(m.global)].push(DecisionHit {
+                                index, id: &r.id, cosine, vector,
+                            });
+                        }
+                    }
                 }
                 found.push(m);
+            }
+            for cohort in &mut cohorts {
+                decision_band(&mut found, cohort, policy);
             }
             results.push(found);
         }
@@ -386,6 +408,54 @@ pub(super) fn covered(text: &str, context: &[&str], policy: &Policy) -> bool {
     let text = text.trim();
     // A bare identifier may be the query itself, without conveying the fact.
     text.chars().nth(policy.literal_chars - 1).is_some() && context.iter().any(|part| part.contains(text))
+}
+
+struct DecisionHit<'a> {
+    index: usize,
+    id: &'a str,
+    cosine: f32,
+    vector: &'a [f32],
+}
+
+/// Rank eligible records within their own scope. A result is only a proposal
+/// for the reviewer; neither cosine nor density can directly activate memory.
+fn decision_band(scores: &mut [Match], hits: &mut [DecisionHit<'_>], policy: &Policy) {
+    hits.sort_by(|a, b| b.cosine.total_cmp(&a.cosine).then_with(|| a.id.cmp(b.id)));
+    let Some(head) = hits.first() else { return };
+    if hits.len() == 1 {
+        // A singleton has no peers against which to calibrate.
+        if head.cosine > 0.0 {
+            scores[head.index].decision_candidate = 1.0;
+        }
+        return;
+    }
+    let median = hits[hits.len() / 2].cosine;
+    let upper = hits[(hits.len() - 1).div_ceil(4)].cosine;
+    let span = head.cosine - median;
+    let mut crowded = true;
+    let mut alternative = None;
+    for hit in hits.iter() {
+        let above = hit.cosine - median;
+        if above <= 0.0 { break; }
+        if hit.cosine >= upper {
+            // Keep every original hit, including similar but opposing conditions.
+            scores[hit.index].decision_candidate = above / span;
+        } else if !crowded || above * policy.semantic < span * policy.minimum {
+            break;
+        }
+        if !crowded || hit.index == head.index { continue; }
+        if super::cosine(head.vector, hit.vector).is_some_and(|s| s > head.cosine) {
+            continue;
+        }
+        // Widen only if every original hit is closer to the leading record
+        // than the decision is. Scale the alternative by its own peak so a
+        // full review window is not spent solely on one repeated incident.
+        if hit.cosine >= upper {
+            crowded = false;
+        } else {
+            scores[hit.index].decision_candidate = above / *alternative.get_or_insert(above);
+        }
+    }
 }
 
 /// Calibrate against this role's eligible corpus. Raw cosine from different
@@ -505,6 +575,33 @@ mod calibration_tests {
         ];
         calibrate(&mut scores, &query, false, &Policy::from(t));
         scores[0].lexical
+    }
+
+    #[test]
+    fn crowded_frontier_keeps_conditions_and_surfaces_distinct_evidence() {
+        let policy = Policy::from(&RuntimeTuning::default());
+        // Four variants of one incident outrank a distinct relevant fact.
+        let raw = [0.95_f32, 0.94, 0.93, 0.92, 0.90, 0.30, 0.28, 0.24, 0.20, 0.10];
+        let mut docs: Vec<_> = raw.iter().enumerate().map(|(i, x)| {
+            let y = (1.0 - x * x).sqrt();
+            if i < 4 { [*x, y, 0.0] } else { [*x, 0.0, y] }
+        }).collect();
+        let run = |docs: &[[f32; 3]]| {
+            let mut scores = raw.map(|_| Match::default());
+            let mut hits: Vec<_> = raw.iter().enumerate().map(|(index, &cosine)| DecisionHit {
+                index, cosine, id: "test", vector: &docs[index],
+            }).collect();
+            decision_band(&mut scores, &mut hits, &policy);
+            scores.map(|m| m.decision_candidate)
+        };
+        let widened = run(&docs);
+        assert!(widened[..5].iter().all(|s| *s > 0.0));
+        assert_eq!(widened[4], widened[0]);
+        assert!(widened[5..].iter().all(|s| *s == 0.0));
+        docs[1].swap(1, 2); // a second family is already represented
+        let normal = run(&docs);
+        assert_eq!(normal[..4], widened[..4]);
+        assert_eq!(normal[4], 0.0);
     }
 
     #[test]

@@ -425,7 +425,7 @@ impl RunContext {
             executor = executor.with_followup(context.clone());
         }
         if is_root {
-            if let Some(need)=&self.root_need{executor.set_assignment_need(need.clone());}
+            if let Some(need)=&self.root_need{executor.set_root_need(need);}
             else if followup.is_some() { executor.ensure_assignment_need(goal); }
         }else{executor.set_assignment_need(node.instruction.clone());}
         if self.all_roles {
@@ -523,6 +523,7 @@ impl RunContext {
                     (Some(summary), user_seq)
                 } else {
                     let user_seq = self.request_revision(node).await?;
+                    executor.observe_request(user_seq).await;
                     self.role_event(
                         node,
                         &binding.model,
@@ -1087,7 +1088,7 @@ impl RunContext {
         executor: &mut Executor,
         started_at_user_seq: u64,
         control: &mut ExecutionControl,
-    ) -> Result<String> {
+    ) -> Result<(String, usize)> {
         let (notice_tx, notices) = tokio::sync::mpsc::unbounded_channel();
         let delegation = self.delegate(parent, executor.model().effort.clone(), workspace, tasks, Some(notice_tx));
         self.wait_with_chat(parent, executor, started_at_user_seq, control, delegation, notices).await
@@ -1290,6 +1291,14 @@ impl RunContext {
             WaitingTrigger::ChildFailed { .. } | WaitingTrigger::ChildQuiet(_) => WaitingRequest::Supervision,
         };
         executor.begin_waiting_request(context, need);
+        if let WaitingTrigger::Addressed(message) = trigger {
+            if matches!(message.sender, polaris_core::ChatSender::User) {
+                executor.observe_request(message.seq).await;
+            }
+            if message.private || !matches!(message.sender, polaris_core::ChatSender::User) {
+                executor.restrict_addressed_review();
+            }
+        }
         let conversations = crate::conversations::ConversationAccess {
             store: &self.runner.store, current: self.task, agent: parent.id,
             dispatch: self.runner.chat_dispatch.as_deref(),
@@ -1457,6 +1466,7 @@ impl RunContext {
                 || control.review.requested.checks.contains(&result.command))
         {
             let evidence = executor.workspace_evidence().await?;
+            executor.note_accepted_check(result.exit_code);
             control.review.record_check(executor, result, evidence.as_ref().map(|e| e.fingerprint), user_seq);
         }
         Ok(())
@@ -1645,7 +1655,7 @@ impl RunContext {
             let mut parent = node.clone();
             if !waiting { parent.status = AgentStatus::Waiting; self.save_node(&parent).await?; }
             let step = delegation_step.expect("delegation was announced");
-            let result = Box::pin(self.delegate_with_chat(
+            let (result, merged) = Box::pin(self.delegate_with_chat(
                 &parent, &workspace, tasks, executor, user_seq, control,
             )).await?;
             if !integration_checks.is_empty() {
@@ -1658,7 +1668,7 @@ impl RunContext {
                     executor.stage_checks(checks);
                 }
             }
-            executor.finish_delegation(step, result);
+            executor.finish_delegation(step, result, merged);
             control.pending_effects.truncate(depth);
             executor.checkpoint(Some(control), None).await?;
             if !waiting { parent.status = AgentStatus::Running; self.save_node(&parent).await?; }
@@ -1672,7 +1682,7 @@ impl RunContext {
         workspace: &std::path::Path,
         tasks: Vec<DelegatedTask>,
         notices: Option<tokio::sync::mpsc::UnboundedSender<WaitingTrigger>>,
-    ) -> Result<String> {
+    ) -> Result<(String, usize)> {
         let stop = self.runner.active_roles.token(parent.id).expect("delegating role is active");
         let source = Snapshot::capture_async(workspace.to_owned()).await?;
         let mut children = tokio::task::JoinSet::new();
@@ -1832,6 +1842,7 @@ impl RunContext {
                 finished.push((node, checkout, result));
             }
         }
+        let mut merged_count = 0;
         for (mut node, mut checkout, result) in finished {
             let mut merged = false;
             let mut merge_failed = false;
@@ -1842,6 +1853,7 @@ impl RunContext {
                         Ok(()) => {
                             self.runner.store.complete_role_deliveries(self.task, node.id, revision).await?;
                             merged = true;
+                            merged_count += 1;
                             format!("{summary}\n子任务已合并")
                         },
                         Err(error) => {
@@ -1873,6 +1885,6 @@ impl RunContext {
         if stop.is_cancelled() {
             return Err(OrchestratorError::Cancelled);
         }
-        Ok(observations.join("\n"))
+        Ok((observations.join("\n"), merged_count))
     }
 }

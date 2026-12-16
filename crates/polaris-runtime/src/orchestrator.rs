@@ -402,9 +402,7 @@ impl Orchestrator {
             } else {
                 Default::default()
             };
-            let root_need = (!requests.is_empty()).then(|| {
-                requests.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n")
-            });
+            let root_need = Executor::root_need(&requests);
             // The guidance stream carries the original text, quotes and images
             // once. Identify this turn's work without copying those messages.
             let request_ids = || requests.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ");
@@ -582,7 +580,7 @@ struct RunContext {
     root: AgentId,
     goal: Goal,
     root_followup: Option<(String, String)>,
-    root_need:Option<String>,
+    root_need:Option<(String, bool)>,
     round: crate::store::TaskRoundState,
     previous_status: Option<TaskStatus>,
     review_saved_work: bool,

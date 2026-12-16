@@ -161,7 +161,7 @@ async fn delegation_yields_to_an_addressed_message_and_receives_the_report_in_on
     let (action, usage) = executor.decide_during_delegation(WaitingRequest::Addressed).await.unwrap();
     assert!(matches!(action, WaitingAction::Reply(_)));
     assert_eq!(usage.total(), 43);
-    executor.finish_delegation(step, "child report".into());
+    executor.finish_delegation(step, "child report".into(), 1);
     executor.step().await.unwrap();
     assert_eq!(executor.terminal_summary().as_deref(), Some("verified"));
     assert_eq!(script.assignments.lock().unwrap().len(), 1);

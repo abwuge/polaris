@@ -47,7 +47,7 @@ struct ContextState {
     memory: Option<Arc<MemoryEnricher>>,
     template: LlmRequest,
     cursors: BTreeMap<String, Value>,
-    embeddings: u32,
+    memory_usage: crate::llm::TokenUsage,
 }
 
 fn provider(error: anyhow::Error) -> LlmError {
@@ -143,7 +143,7 @@ impl ContextState {
                 Some(frame) => crate::acquisition::FRAME.scope(frame, enrich).await,
                 None => enrich.await,
             };
-            let ((result, cursors), _, embeddings) = match outcome {
+            let ((result, cursors), _, memory_usage) = match outcome {
                 Ok(value) => value,
                 Err(LlmError::Provider(message)) if message == AGENT_CONTEXT_REVOKED => {
                     self.clear_persisted_session().await;
@@ -151,7 +151,7 @@ impl ContextState {
                 }
                 Err(error) => return Err(error.into()),
             };
-            self.embeddings = self.embeddings.saturating_add(embeddings);
+            self.memory_usage.add(memory_usage);
             self.commit_cursors(cursors).await?;
             result
         } else {
@@ -236,7 +236,7 @@ impl AgentClient for TurnPipeline {
             memory: self.memory.clone(),
             template,
             cursors,
-            embeddings: 0,
+            memory_usage: Default::default(),
         };
         let mut request = state.template.clone();
         request.system = Some(assignment.instructions);
@@ -401,10 +401,9 @@ impl AgentSession for ScopedSession {
         };
         for event in &mut events {
             if let AgentEvent::Finished { usage } = event {
-                let cost = std::mem::take(&mut self.state.lock().await.embeddings);
-                if cost > 0 {
-                    let usage = usage.get_or_insert_default();
-                    usage.embedding_tokens = usage.embedding_tokens.saturating_add(cost);
+                let cost = std::mem::take(&mut self.state.lock().await.memory_usage);
+                if cost.total() > 0 {
+                    usage.get_or_insert_default().add(cost);
                 }
             }
         }

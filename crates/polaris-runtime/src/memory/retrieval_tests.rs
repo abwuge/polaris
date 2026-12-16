@@ -92,13 +92,13 @@ async fn search_forks_by_current_need_and_revision_without_persisting_corpus_sco
     let settings = EmbeddingSettings::default();
     let policy = retrieval::Policy::from(&service.store.tuning());
     let queries = ["amber", "indigo"].map(|text| retrieval::Query::new("test", text.into()));
-    let (fork, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&old), &queries, false, &policy).await.unwrap();
+    let (fork, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&old), &queries, false, &policy, &HashMap::new()).await.unwrap();
     assert_eq!(fork[0][0].lexical, 1.0);
     assert_eq!(fork[1][0].lexical, 0.0);
     let mut edit = old.clone();
     edit.content = "indigo".into();
     let revised = service.store.memory_commit(edit, old.version, "user", "revision").await.unwrap().after;
-    let (changed, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&revised), &queries[1..], false, &policy).await.unwrap();
+    let (changed, _, _, _) = service.search_queries(&settings, std::slice::from_ref(&revised), &queries[1..], false, &policy, &HashMap::new()).await.unwrap();
     assert_eq!(changed[0][0].lexical, 1.0);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM sqlite_schema WHERE name='memory_searches'")
         .fetch_one(&service.store.pool).await.unwrap(),0);
@@ -119,7 +119,7 @@ async fn recall_matches_overlapping_terms_without_counting_embedded_ascii() {
     for slice in [&records[..1], &records[..]] {
         for explicit in [false, true] {
             let (found, _, _, _) = service
-                .search_queries(&EmbeddingSettings::default(), slice, &queries, explicit, &policy)
+                .search_queries(&EmbeddingSettings::default(), slice, &queries, explicit, &policy, &HashMap::new())
                 .await
                 .unwrap();
             let best = &found[0][0];
@@ -972,13 +972,13 @@ async fn recall_revision_tracks_changes_to_global_and_project_evidence() {
     let project = scope(workspace.path().to_str().unwrap());
     let enricher = MemoryEnricher::new(service.clone(), task, AgentRole::Executor, AgentId::new());
     let settings = service.store.load_app_settings().await.unwrap();
-    let stamp = || enricher.recall_revision("model", &settings, &project, Room::default(), "need");
+    let stamp = || enricher.recall_revision("model", &settings, &project, Room::default(), "need", None);
     let initial = stamp().await.unwrap();
     let mut changed = settings.clone();
     changed.tuning.client_write_secs += 1;
-    assert_eq!(initial, enricher.recall_revision("model", &changed, &project, Room::default(), "need").await.unwrap());
+    assert_eq!(initial, enricher.recall_revision("model", &changed, &project, Room::default(), "need", None).await.unwrap());
     changed.tuning.recall_min_pct += 1;
-    assert_ne!(initial, enricher.recall_revision("model", &changed, &project, Room::default(), "need").await.unwrap());
+    assert_ne!(initial, enricher.recall_revision("model", &changed, &project, Room::default(), "need", None).await.unwrap());
     let source = service.store.memory_evidence(task, "user_statement", "fixture").await.unwrap();
     let stored = service.store.memory_commit(record("global", source.id), 0, "user", "fixture").await.unwrap().after;
     let created = stamp().await.unwrap();

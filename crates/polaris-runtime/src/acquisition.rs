@@ -49,6 +49,10 @@ pub(crate) struct Frame {
     pub workspace: PathBuf,
     pub need: String,
     pub background_need: Option<String>,
+    /// The last accepted decision cue is a question, not a new instruction.
+    pub decision_topic: Option<String>,
+    /// Host receipts and labeled, in-scope user additions, separate from the role's intent.
+    pub decision_facts: Option<String>,
     pub task_tokens_left: Option<u64>,
     pub seen: Arc<BTreeSet<String>>,
     pub follows_delivery: bool,
