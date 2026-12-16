@@ -2316,6 +2316,65 @@ async fn continuation_restores_executor_input_after_interrupted_shell() {
 }
 
 #[tokio::test]
+async fn interrupted_waiting_request_is_answered_once_across_the_linked_reply_commit() {
+    for linked in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let root = Script::new(vec![
+            delegate(vec![subtask("optional", "executor", "inspect trace", SUCCESS_COMMAND)]),
+            json!({"step":"done","summary":"PREVIOUS_STATUS_ANSWER"}),
+        ]);
+        let worker = Arc::new(RepairingWorker {
+            script: Script::new(vec![verify(SUCCESS_COMMAND), done()]),
+            entered: Notify::new(), resume: Notify::new(),
+        });
+        let (runner, store) = setup(&work, &db, root, worker.clone(), Script::new(vec![]), Arc::new(Quality)).await;
+        let task = runner.prepare("Check progress; report if the optional trace stops.".into()).await.unwrap();
+        let assistant = store.agents(task).await.unwrap()[0].id;
+        let running = tokio::spawn(async move { runner.run_prepared(task).await });
+        tokio::time::timeout(Duration::from_secs(5), worker.entered.notified()).await.unwrap();
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(db.path().join("test.db")),
+        ).await.unwrap();
+        let interrupt = if linked {
+            "CREATE TRIGGER interrupted BEFORE UPDATE OF body ON context_state
+             WHEN NEW.stream='executor' AND EXISTS (SELECT 1 FROM chat_messages
+                WHERE kind='reply' AND reply_to IS NOT NULL AND sender_role=NEW.agent_id)
+             BEGIN SELECT RAISE(ABORT, 'interrupt waiting reply'); END"
+        } else {
+            "CREATE TRIGGER interrupted BEFORE INSERT ON events
+             WHEN NEW.kind_type='role_activity' AND json_extract(NEW.kind_json,'$.summary')='委派期间执行步骤'
+             BEGIN SELECT RAISE(ABORT, 'interrupt waiting reply'); END"
+        };
+        sqlx::query(interrupt).execute(&pool).await.unwrap();
+        let question = store.send_user_message(task, uuid::Uuid::new_v4(), "Where is the trace?".into(),
+            vec![assistant], false, None).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), running).await.unwrap().unwrap().unwrap_err();
+        assert!(error.to_string().contains("interrupt waiting reply"), "{error}");
+        sqlx::query("DROP TRIGGER interrupted").execute(&pool).await.unwrap();
+        let previous = store.chat_messages(task).await.unwrap();
+        assert_eq!(previous.iter().filter(|m| m.reply_to == Some(question.id)).count(), usize::from(linked));
+        let answer = if linked { "Trace stopped." } else { "Trace stopped. CURRENT_STATUS_ANSWER" };
+        let after = Script::new(vec![json!({"step":"reply","summary":answer})]);
+        let (runner, store) = setup(&work, &db, after.clone(), Script::new(vec![]), Script::new(vec![]), Arc::new(Quality)).await;
+        assert!(store.resume_submitted_task(TaskId::new(), "resume", task).await.unwrap());
+        assert_eq!(runner.run_continued(task).await.unwrap().status, TaskStatus::Succeeded);
+        let messages = store.chat_messages(task).await.unwrap();
+        let question = messages.iter().find(|m| m.id == question.id).unwrap();
+        assert_eq!(question.deliveries[0].status, DeliveryStatus::Delivered);
+        assert_eq!(messages.iter().filter(|m| m.content.contains("_STATUS_ANSWER")).count(), 1);
+        assert_eq!(messages.iter().filter(|m| m.kind == ChatKind::Delivery && m.content == answer).count(), 1);
+        let calls = after.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let input = &calls[0].messages;
+        assert!(input.iter().any(|m| m.content.contains("Where is the trace?")));
+        let replied = input.iter().any(|m| m.content.contains("PREVIOUS_STATUS_ANSWER")
+            && m.content.contains(&question.id.to_string()));
+        assert_eq!(replied, linked, "the current delivery state must reach the new decision");
+    }
+}
+
+#[tokio::test]
 async fn continuation_restores_waiting_shell_and_active_delegation() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();

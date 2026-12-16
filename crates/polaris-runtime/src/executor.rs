@@ -252,7 +252,7 @@ enum ModelDecision {
 
 /// The scheduler, not the model or a memory query, sets the audience of
 /// each delegated turn. A watchdog decision is not an addressed reply.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum WaitingRequest {
     Addressed,
     Supervision,
@@ -368,6 +368,9 @@ enum PendingInput {
 #[derive(Clone, Serialize, Deserialize)]
 struct InputBatch {
     id: uuid::Uuid,
+    // This is local control metadata, never part of the provider's prefix.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting_request: Option<WaitingRequest>,
     messages: Vec<Message>,
     #[serde(skip_serializing_if="Option::is_none")]
     output: Option<serde_json::Value>,
@@ -843,12 +846,13 @@ impl Executor {
         if let Some(checkpoint) = reflection {
             self.append_context(checkpoint.instruction());
         }
+        self.close_interrupted_waiting_turn().await?;
         let tuning = self.tuning();
         let mut format_repairs = 0;
         let (step, changes) = loop {
             let tools;
             let response = {
-                let batch=self.freeze_input().await?;
+                let batch=self.freeze_input(waiting_request).await?;
                 self.checkpoint(None::<&()>, None).await?;
                 let mut frame=self.acquisition_frame();
                 // Repairs and user-triggered compaction can consume tokens inside one decision.
@@ -1413,7 +1417,36 @@ impl Executor {
         messages
     }
 
-    async fn freeze_input(&mut self) -> Result<InputBatch> {
+    /// A fresh decision has no authority to consume a waiting turn's
+    /// proposal, even if the provider committed it just before a restart.
+    /// Keep provider history intact; close a pending call by ID, not by
+    /// dispatching it. Only an execution checkpoint proves an effect.
+    async fn close_interrupted_waiting_turn(&mut self) -> Result<()> {
+        let Some(batch) = self.state.inflight.as_ref().filter(|b| b.waiting_request.is_some()) else {
+            return Ok(());
+        };
+        let receipt = match &self.durable {
+            Some((store, task, agent)) =>
+                crate::llm::durable::receipt(store, *task, *agent, &self.prompt_cache_key, batch.id).await?,
+            None => None,
+        };
+        const NOTICE: &str = "The preceding delegation turn was interrupted. It cannot complete the parent assignment. Check actual receipts and linked replies before handling any outstanding requests; do not repeat side effects.";
+        if let Some(receipt) = receipt {
+            self.state.inflight = None;
+            if let Some(call) = receipt.tool_calls.into_iter().next() {
+                self.state.pending_call = Some(PendingCall {
+                    id: call.call_id, observation: self.history.len(), feedback: Some(NOTICE.into()),
+                });
+                return Ok(());
+            }
+        }
+        // Without a committed receipt retain the entire unsent batch,
+        // including any output of a previously executed operation.
+        self.append_context(NOTICE.into());
+        Ok(())
+    }
+
+    async fn freeze_input(&mut self, waiting_request: Option<WaitingRequest>) -> Result<InputBatch> {
         if let Some(batch) = &self.state.inflight {
             if self.state.pending_input.is_empty() { return Ok(batch.clone()); }
             if let Some((store,task,agent)) = &self.durable {
@@ -1424,7 +1457,10 @@ impl Executor {
                 }
             }
         }
-        let mut batch=self.state.inflight.take().unwrap_or_else(||InputBatch{id:uuid::Uuid::new_v4(),messages:vec![],output:None});
+        let mut batch = match self.state.inflight.take() {
+            Some(unsent) => InputBatch { waiting_request, ..unsent },
+            None => InputBatch { id: uuid::Uuid::new_v4(), messages: vec![], output: None, waiting_request },
+        };
         if let Some(call) = self.state.pending_call.take() {
             let output = if let Some(text) = call.feedback { text }
             else if let Some(entry) = self.history.get(call.observation) {
@@ -2672,7 +2708,7 @@ mod tests {
         let summary = "original delivery".repeat(1024);
         ex.execute_step(ExecutorStep::Done { summary: summary.clone() }, None).await.unwrap();
         ex.append_context("new evidence".into());
-        let batch = ex.freeze_input().await.unwrap();
+        let batch = ex.freeze_input(None).await.unwrap();
         let output = batch.output.unwrap();
         assert_eq!(output["call_id"], "submit");
         assert!(!output["output"].as_str().unwrap().contains(&summary));

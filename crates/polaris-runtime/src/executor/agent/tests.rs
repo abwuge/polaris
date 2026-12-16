@@ -175,6 +175,31 @@ async fn delegation_yields_to_an_addressed_message_and_receives_the_report_in_on
 }
 
 #[tokio::test]
+async fn interrupted_plugin_supervision_resumes_without_a_fabricated_tool_id() {
+    let (work, first, mut original) = setup(vec![tool(
+        "previous-process-call", "edit", json!({"file":"note","contents":"once","intent":"write"}),
+    )]);
+    original.step().await.unwrap();
+    let key = first.assignments.lock().unwrap()[0].session_key.clone();
+    original.begin_waiting_request(json!({"type":"supervision_fixture"}), None);
+    original.freeze_input(Some(WaitingRequest::Supervision)).await.unwrap();
+    let checkpoint = original.save_state();
+    drop(original);
+    let script = Script::new(vec![vec![AgentEvent::Text("fresh".into()), finish()]]);
+    let mut restored = Executor::new(script.clone(), ModelId::new("agent"), work.path().into(),
+        "test role".into(), vec![]);
+    restored.restore_state(checkpoint);
+    restored.step().await.unwrap();
+    assert_eq!(restored.terminal_summary().as_deref(), Some("fresh"));
+    let resumed = script.assignments.lock().unwrap();
+    assert!(resumed[0].resume);
+    assert_eq!(resumed[0].session_key, key);
+    assert!(resumed[0].goal.contains("interrupted"));
+    assert!(resumed[0].goal.contains("note"));
+    assert!(script.replies.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn recovery_resumes_native_session_with_observation_without_synthesizing_history() {
     let (work, original_script, mut original) = setup(vec![tool(
         "previous-process-call",

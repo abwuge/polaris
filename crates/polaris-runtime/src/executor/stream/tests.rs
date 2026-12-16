@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 
 enum Answer {
     Run(&'static str),
+    Tool(&'static str, &'static str),
     Text(&'static str),
     Repeat,
 }
@@ -94,6 +95,11 @@ impl LlmClient for Model {
                 input.push(json!({"type":"function_call","name":call.name,"arguments":call.arguments,"call_id":call.call_id}));
                 response.tool_calls.push(call);
             }
+            Answer::Tool(name, arguments) => {
+                let call = FunctionCall { call_id: "saved-call".into(), name: name.into(), arguments: arguments.into() };
+                input.push(json!({"type":"function_call","name":name,"arguments":arguments,"call_id":call.call_id}));
+                response.tool_calls.push(call);
+            }
             Answer::Text(text) => {
                 response.text = text.to_string();
                 input.push(json!({"type":"message","role":"assistant","content":text}));
@@ -180,6 +186,137 @@ async fn dispatch_before_completion_preserves_one_output_through_restart_compact
             .contains("proof"));
         assert!(!request.messages.iter().any(|m| m.content.contains("proof")));
     }
+}
+
+// Crash after the provider turn is durable but before the scheduler settles
+// its audience. Restart as the main assignment, not a waiting parent.
+async fn resume_waiting(answer: Answer, trigger: WaitingRequest) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::Store::open(dir.path().join("resume.db")).await.unwrap());
+    let task = store.queue_task("verify".into(), dir.path().to_str().unwrap(), false).await.unwrap();
+    let agent = store.agents(task).await.unwrap()[0].id;
+    let has_call = matches!(answer, Answer::Tool(..));
+    let model = Model::new(dir.path(), vec![answer, Answer::Text("fresh assignment result")]);
+    let make = || {
+        let client = crate::llm::durable::scoped(model.clone(), store.clone(), task, agent);
+        executor(client, dir.path()).with_agent(agent).with_durable_context(store.clone(), task, agent)
+    };
+    let mut original = make();
+    original.begin_waiting_request(json!({"type":"waiting_fixture"}), None);
+    original.decide_during_delegation(trigger).await.unwrap();
+    drop(original);
+    let mut restored = make();
+    assert!(restored.restore_context().await.unwrap());
+    restored.append_context("Reconcile the original task after an interruption.".into());
+    restored.step().await.unwrap();
+    assert!(!model.marker.exists(), "a stale tool call must not run on restart");
+    assert_eq!(restored.terminal_summary().as_deref(), Some("fresh assignment result"));
+    drop(restored);
+    // The information closing the old turn was already in the committed
+    // input of the new decision. Losing its local acknowledgement again
+    // must not append the neutral output or fetch another model response.
+    let mut second = make();
+    assert!(second.restore_context().await.unwrap());
+    second.step().await.unwrap();
+    assert_eq!(second.terminal_summary().as_deref(), Some("fresh assignment result"));
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "one new decision, not a replay of the supervisor");
+    let retained = &requests[1].replay.as_ref().unwrap().input;
+    assert!(retained.starts_with(&requests[0].response_input()));
+    assert!(requests[1].messages.iter().any(|m| m.content.contains("Reconcile the original")));
+    assert_eq!(requests[1].context_items.len(), usize::from(has_call));
+    if has_call {
+        assert_eq!(requests[1].context_items[0]["call_id"], "saved-call");
+        assert_eq!(requests[1].context_items[0]["type"], "function_call_output");
+        assert!(requests[1].context_items[0]["output"].as_str().unwrap().contains("interrupted"));
+    }
+}
+
+#[tokio::test]
+async fn interrupted_unsent_waiting_input_preserves_the_previous_tool_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::Store::open(dir.path().join("resume.db")).await.unwrap());
+    let task = store.queue_task("verify".into(), dir.path().to_str().unwrap(), false).await.unwrap();
+    let agent = store.agents(task).await.unwrap()[0].id;
+    std::fs::write(dir.path().join("observation"), "receipt_marker").unwrap();
+    let model = Model::new(dir.path(), vec![
+        Answer::Tool("read", r#"{"file":"observation","intent":"read result"}"#),
+        Answer::Text("fresh"),
+    ]);
+    let make = || {
+        let client = crate::llm::durable::scoped(model.clone(), store.clone(), task, agent);
+        executor(client, dir.path()).with_agent(agent).with_durable_context(store.clone(), task, agent)
+    };
+    let mut original = make();
+    original.step().await.unwrap();
+    original.begin_waiting_request(json!({"type":"waiting_fixture"}), None);
+    let batch = original.freeze_input(Some(WaitingRequest::Supervision)).await.unwrap();
+    original.checkpoint(None::<&()>, None).await.unwrap();
+    drop(original);
+    let mut restored = make();
+    assert!(restored.restore_context().await.unwrap());
+    restored.step().await.unwrap();
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let second = &requests[1];
+    assert_eq!(second.context_items, [batch.output.unwrap()]);
+    assert!(second.context_items[0]["output"].as_str().unwrap().contains("receipt_marker"));
+    assert_eq!(second.messages.iter().filter(|m| m.content.contains("waiting_fixture")).count(), 1);
+    assert!(second.messages.iter().any(|m| m.content.contains("interrupted")));
+}
+
+#[tokio::test]
+async fn interrupted_main_tool_keeps_its_dispatch_and_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::Store::open(dir.path().join("resume.db")).await.unwrap());
+    let task = store.queue_task("verify".into(), dir.path().to_str().unwrap(), false).await.unwrap();
+    let agent = store.agents(task).await.unwrap()[0].id;
+    let model = Model::new(dir.path(), vec![
+        Answer::Tool("run", r#"{"command":"echo once>>marker","intent":"record one dispatch"}"#),
+        Answer::Text("recorded"),
+    ]);
+    let make = || {
+        let client = crate::llm::durable::scoped(model.clone(), store.clone(), task, agent);
+        executor(client, dir.path()).with_agent(agent).with_durable_context(store.clone(), task, agent)
+    };
+    make().decide_step(None).await.unwrap();
+    assert!(!model.marker.exists());
+    let mut restored = make();
+    assert!(restored.restore_context().await.unwrap());
+    restored.step().await.unwrap();
+    restored.checkpoint(None::<&()>, None).await.unwrap();
+    drop(restored);
+    let mut second = make();
+    assert!(second.restore_context().await.unwrap());
+    second.step().await.unwrap();
+    assert_eq!(std::fs::read_to_string(&model.marker).unwrap().lines().count(), 1);
+    assert_eq!(second.terminal_summary().as_deref(), Some("recorded"));
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let output = &requests[1].context_items[0];
+    assert_eq!(output["call_id"], "saved-call");
+    assert!(!output["output"].as_str().unwrap().contains("interrupted"));
+}
+
+#[tokio::test]
+async fn interrupted_supervision_text_cannot_become_a_work_result() {
+    resume_waiting(Answer::Text("watchdog draft"), WaitingRequest::Supervision).await;
+}
+
+#[tokio::test]
+async fn interrupted_supervision_submission_cannot_become_a_work_result() {
+    resume_waiting(Answer::Tool("done", r#"{"summary":"watchdog draft"}"#), WaitingRequest::Supervision).await;
+}
+
+#[tokio::test]
+async fn interrupted_waiting_tool_is_not_dispatched_as_new_work() {
+    resume_waiting(Answer::Tool("run", r#"{"command":"echo stale>marker","intent":"exercise stale call"}"#),
+        WaitingRequest::Supervision).await;
+}
+
+#[tokio::test]
+async fn interrupted_addressed_answer_cannot_become_a_work_result() {
+    resume_waiting(Answer::Text("addressed answer"), WaitingRequest::Addressed).await;
 }
 
 #[tokio::test]
