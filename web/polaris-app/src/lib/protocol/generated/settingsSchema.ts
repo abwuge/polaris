@@ -125,6 +125,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "recall_specificity_pct": 50,
     "recall_coverage_pct": 50,
     "recall_outlier_pct": 150,
+    "recall_words_per_hit": 3,
+    "recall_term_chars": 3,
+    "recall_ascii_title_chars": 4,
+    "recall_supporting_terms": 2,
+    "recall_semantic_samples": 4,
+    "history_coverage_pct": 50,
+    "history_outlier_pct": 150,
     "recall_literal_chars": 16,
     "recall_duplicate_pct": 90,
     "recall_shared_pct": 35,
@@ -706,6 +713,48 @@ export const TUNING_GROUPS = [
       },
       {
         "key": "recall_outlier_pct",
+        "min": 0,
+        "max": 1000,
+        "unit": "%"
+      },
+      {
+        "key": "recall_words_per_hit",
+        "min": 1,
+        "max": 64,
+        "unit": ""
+      },
+      {
+        "key": "recall_term_chars",
+        "min": 1,
+        "max": 256,
+        "unit": "chars"
+      },
+      {
+        "key": "recall_ascii_title_chars",
+        "min": 1,
+        "max": 256,
+        "unit": "chars"
+      },
+      {
+        "key": "recall_supporting_terms",
+        "min": 2,
+        "max": 256,
+        "unit": ""
+      },
+      {
+        "key": "recall_semantic_samples",
+        "min": 4,
+        "max": 65536,
+        "unit": ""
+      },
+      {
+        "key": "history_coverage_pct",
+        "min": 1,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "history_outlier_pct",
         "min": 0,
         "max": 1000,
         "unit": "%"

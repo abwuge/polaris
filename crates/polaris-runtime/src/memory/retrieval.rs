@@ -23,6 +23,11 @@ pub(super) struct Policy {
     specificity: f32,
     coverage: f32,
     outlier: f32,
+    words_per_hit: usize,
+    term_chars: usize,
+    ascii_title_chars: usize,
+    supporting_terms: usize,
+    semantic_samples: usize,
 }
 
 impl From<&polaris_core::RuntimeTuning> for Policy {
@@ -43,6 +48,21 @@ impl From<&polaris_core::RuntimeTuning> for Policy {
             specificity: pct(t.recall_specificity_pct),
             coverage: pct(t.recall_coverage_pct),
             outlier: pct(t.recall_outlier_pct),
+            words_per_hit: t.recall_words_per_hit as usize,
+            term_chars: t.recall_term_chars as usize,
+            ascii_title_chars: t.recall_ascii_title_chars as usize,
+            supporting_terms: t.recall_supporting_terms as usize,
+            semantic_samples: t.recall_semantic_samples as usize,
+        }
+    }
+}
+
+impl Policy {
+    fn identifiable(&self, term: &str) -> bool {
+        if term.is_ascii() {
+            term.len() >= self.ascii_title_chars
+        } else {
+            term.chars().count() >= self.term_chars
         }
     }
 }
@@ -401,38 +421,37 @@ pub(super) fn calibrate(
     // through unrelated historical sources. Absent terms cannot identify
     // one source over another, so compare each hit to the attainable mass.
     let attainable: f32 = weights.iter().zip(&df).filter(|(_, n)| **n > 0).map(|(w, _)| w).sum();
+    let short_hits = words.len().div_ceil(policy.words_per_hit);
     for found in scores {
         let count = found.matched.len();
         let mass: f32 = found.matched.iter().map(|&i| weights[i]).sum();
         let topic_anchor = found.title_terms.iter().any(|&i| {
-            let word = &words[i];
-            let identifiable = if word.is_ascii() { word.len() >= 4 } else { word.chars().count() >= 3 };
-            identifiable && weights[i] > information * policy.specificity
+            policy.identifiable(&words[i]) && weights[i] > information * policy.specificity
         });
         let full_match = count == words.len();
-        let salient_short_query = count * 3 >= words.len()
+        let salient_short_query = count >= short_hits
             && found
                 .matched
                 .iter()
-                .any(|i| words[*i].chars().count() >= 3);
+                .any(|i| words[*i].chars().count() >= policy.term_chars);
         // A lone incidental word in a long request is common. A complete
         // short query or several terms identifying a small part of this corpus
         // can justify unsolicited memory. Explicit search can be broader.
-        let unusual = found.semantic > q3 + policy.outlier * (q3 - q1) && cosines.len() >= 4;
+        let unusual = found.semantic > q3 + policy.outlier * (q3 - q1) && cosines.len() >= policy.semantic_samples;
         // Across workspaces require evidence of the decision's topic. Sparse
         // coincidence in a long body cannot establish that its conditions apply.
         let shared_topic = found.title_terms.iter().filter(|&&i| {
             let word = &words[i];
-            if word.is_ascii() { word.len() >= 4 && word.bytes().any(|b| b.is_ascii_alphabetic()) }
-            else { word.chars().count() >= 3 }
-        }).take(2).count() == 2;
+            policy.identifiable(word)
+                && (!word.is_ascii() || word.bytes().any(|b| b.is_ascii_alphabetic()))
+        }).take(policy.supporting_terms).count() == policy.supporting_terms;
         let named = found.global && found.named_topic;
         let relevant = !found.global || explicit || named || shared_topic || unusual
             || (full_match && topic_anchor);
         let grounded = relevant && count > 0
             && (named || full_match
                 || salient_short_query
-                || (count >= 2 && mass >= information * policy.specificity
+                || (count >= policy.supporting_terms && mass >= information * policy.specificity
                     && (explicit || topic_anchor || mass >= attainable * policy.coverage))
                 || (explicit && mass >= information * policy.specificity));
         found.lexical = if grounded {
@@ -449,5 +468,70 @@ pub(super) fn calibrate(
         if !grounded {
             found.entrance = 0.0;
         }
+    }
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::*;
+    use polaris_core::RuntimeTuning;
+
+    // Supply the token indices directly to isolate ranking from tokenization.
+    fn lexical(t: &RuntimeTuning, words: &[&str], hits: usize, global: bool) -> f32 {
+        let query = Query {
+            source: "test",
+            text: words.join(" "),
+            words: words.iter().map(|w| (*w).to_owned()).collect(),
+        };
+        let mut scores = [
+            Match {
+                global,
+                matched: (0..hits).collect(),
+                title_terms: (0..hits).collect(),
+                ..Default::default()
+            },
+            Match::default(),
+            Match::default(),
+            Match::default(),
+        ];
+        calibrate(&mut scores, &query, false, &Policy::from(t));
+        scores[0].lexical
+    }
+
+    #[test]
+    fn calibration_changes_only_the_intended_evidence_paths() {
+        let mut t = RuntimeTuning::default();
+        let short = &["ion", "time", "gate"];
+        assert!(lexical(&t, short, 1, false) > 0.0);
+        t.recall_words_per_hit = 2;
+        assert_eq!(lexical(&t, short, 1, false), 0.0);
+        t.recall_words_per_hit = 3;
+        t.recall_term_chars = 4;
+        assert_eq!(lexical(&t, short, 1, false), 0.0);
+        // Local exact matches need no title anchor. Global ones still do.
+        assert!(lexical(&t, &["离子束"], 1, false) > 0.0);
+        assert_eq!(lexical(&t, &["离子束"], 1, true), 0.0);
+        t.recall_term_chars = 3;
+        assert!(lexical(&t, &["离子束"], 1, true) > 0.0);
+        assert!(lexical(&t, &["gate"], 1, true) > 0.0);
+        t.recall_ascii_title_chars = 5;
+        assert_eq!(lexical(&t, &["gate"], 1, true), 0.0);
+        t.recall_ascii_title_chars = 4;
+        let long = &["sensor", "clock", "dome", "range", "pulse", "zero", "delay"];
+        assert!(lexical(&t, long, 2, true) > 0.0);
+        t.recall_supporting_terms = 3;
+        assert_eq!(lexical(&t, long, 2, true), 0.0);
+        assert!(lexical(&t, long, 3, true) > 0.0);
+
+        let score = |t: &RuntimeTuning| {
+            let mut scores = [0.1, 0.2, 0.3, 0.9].map(|semantic| Match {
+                semantic, indexed: true, ..Default::default()
+            });
+            calibrate(&mut scores, &Query::new("test", "clock".into()), true, &Policy::from(t));
+            scores[3].semantic
+        };
+        assert!(score(&t) > 0.0);
+        t.recall_semantic_samples = 5;
+        assert_eq!(score(&t), 0.0);
     }
 }

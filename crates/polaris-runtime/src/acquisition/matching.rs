@@ -83,13 +83,36 @@ pub(super) enum SearchScope {
     NamedTask,
 }
 
+// A requested observation search is not automatic memory recall. Cache
+// its selected IDs only while the settings that rank those observations agree.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Policy {
+    scope: SearchScope,
+    coverage_pct: u32,
+    outlier_pct: u32,
+}
+
+impl Policy {
+    pub(super) fn new(t: &polaris_core::RuntimeTuning, scope: SearchScope) -> Self {
+        Self { scope, coverage_pct: t.history_coverage_pct, outlier_pct: t.history_outlier_pct }
+    }
+
+    fn covers(&self, hits: usize, terms: usize) -> bool {
+        hits * 100 >= terms * self.coverage_pct as usize
+    }
+
+    fn boundary(&self, lower: f32, upper: f32) -> f32 {
+        upper + self.outlier_pct as f32 / 100.0 * (upper - lower)
+    }
+}
+
 pub(super) async fn select(
     service: &MemoryService,
     settings: &EmbeddingSettings,
     need: &str,
     nodes: &[Node],
     inherited: &BTreeSet<String>,
-    scope: SearchScope,
+    policy: Policy,
     background: Option<&str>,
 ) -> (Vec<usize>, u32, bool) {
     let terms = words(need);
@@ -187,8 +210,8 @@ pub(super) async fn select(
                 && (hits.len() == bag.len()
                     || hits.len() == terms.len()
                     || information > ((unique.len() + 1) as f32).ln()
-                        && (2 * hits.len() >= bag.len()
-                            || 2 * hits.len() >= terms.len()
+                        && (policy.covers(hits.len(), bag.len())
+                            || policy.covers(hits.len(), terms.len())
                             || shared_id));
             if !cv.is_empty() {
                 raw_distribution.push(raw);
@@ -211,7 +234,7 @@ pub(super) async fn select(
             .get(3 * raw_distribution.len() / 4)
             .copied();
         let lower = raw_distribution.get(raw_distribution.len() / 4).copied();
-        let boundary = upper.zip(lower).map(|(q3, q1)| q3 + 1.5 * (q3 - q1));
+        let boundary = upper.zip(lower).map(|(q3, q1)| policy.boundary(q1, q3));
         for (label, lex, lexical_only, raw, local, informative, specific) in evidence {
             // In a dense domain, require agreement of raw semantic similarity
             // with either distinctive wording or the corpus-centered direction.
@@ -249,7 +272,7 @@ pub(super) async fn select(
                     || semantic
                     || contextual
                     || witnessed
-                    || scope == SearchScope::NamedTask && informative && Some(raw) == strongest_raw
+                    || policy.scope == SearchScope::NamedTask && informative && Some(raw) == strongest_raw
                 {
                     found.push(Hit {
                         index: *i,
@@ -280,4 +303,15 @@ pub(super) async fn select(
         tokens,
         !use_vectors || !query.is_empty(),
     )
+}
+
+#[test]
+fn history_semantic_margin_is_independent_of_memory_outliers() {
+    let mut tuning = polaris_core::RuntimeTuning::default();
+    let boundary = |t: &polaris_core::RuntimeTuning| Policy::new(t, SearchScope::Explicit).boundary(0.25, 0.50);
+    assert_eq!(boundary(&tuning), 0.875);
+    tuning.recall_outlier_pct = 0;
+    assert_eq!(boundary(&tuning), 0.875);
+    tuning.history_outlier_pct = 100;
+    assert_eq!(boundary(&tuning), 0.75);
 }

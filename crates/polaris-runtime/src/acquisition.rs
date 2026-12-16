@@ -357,6 +357,7 @@ pub(crate) async fn remember_tool(
 /// discover one another through the semantic index; this only avoids repeating
 /// a completed comparison between successive steps of the same assignment.
 struct ActiveDemand {
+    policy: matching::Policy,
     need: String,
     requested_history: bool,
     background: Option<String>,
@@ -473,10 +474,19 @@ pub(crate) async fn prepare(
     .bind(workspace)
     .fetch_one(&service.store.pool)
     .await?;
+    let policy = matching::Policy::new(
+        &service.store.tuning(),
+        if owners.is_empty() {
+            matching::SearchScope::Explicit
+        } else {
+            matching::SearchScope::NamedTask
+        },
+    );
     let cached = cache.0.lock().ok().and_then(|g| {
         g.as_ref()
             .filter(|r| {
-                r.need == need
+                r.policy == policy
+                    && r.need == need
                     && r.background == background
                     && r.requested_history == lookup.is_some()
                     && r.epoch == epoch
@@ -515,11 +525,7 @@ pub(crate) async fn prepare(
             &need,
             &nodes,
             &inherited,
-            if !owners.is_empty() {
-                matching::SearchScope::NamedTask
-            } else {
-                matching::SearchScope::Explicit
-            },
+            policy,
             background.as_deref(),
         )
         .await;
@@ -528,6 +534,7 @@ pub(crate) async fn prepare(
         if complete {
             if let Ok(mut saved) = cache.0.lock() {
                 *saved = Some(ActiveDemand {
+                    policy,
                     need: need.clone(),
                     requested_history: lookup.is_some(),
                     background,

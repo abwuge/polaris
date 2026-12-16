@@ -179,6 +179,13 @@ runtime_tuning! {
         recall_specificity_pct: 50, 0..=100, "%";
         recall_coverage_pct: 50, 0..=100, "%";
         recall_outlier_pct: 150, 0..=1_000, "%";
+        recall_words_per_hit: 3, 1..=64, "";
+        recall_term_chars: 3, 1..=256, "chars";
+        recall_ascii_title_chars: 4, 1..=256, "chars";
+        recall_supporting_terms: 2, 2..=256, "";
+        recall_semantic_samples: 4, 4..=65_536, "";
+        history_coverage_pct: 50, 1..=100, "%";
+        history_outlier_pct: 150, 0..=1_000, "%";
     }
     duplicates(lookup) {
         recall_literal_chars: 16, 1..=4_096, "chars";

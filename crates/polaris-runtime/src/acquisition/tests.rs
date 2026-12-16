@@ -557,3 +557,51 @@ async fn delivered_shared_evidence_survives_query_change_restart_and_native_comp
     assert!(requests[3].replay.is_none());
     assert!(!serde_json::to_string(&requests[3].response_input()).unwrap().contains("UNIQUE_WIRE_MARKER"));
 }
+
+#[tokio::test]
+async fn history_policy_invalidates_only_requested_topic_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+    let workspace = dir.path().to_str().unwrap();
+    let service = MemoryService::new(store.clone(), dir.path().into());
+    let mut settings = store.load_app_settings().await.unwrap();
+    settings.memory.embedding.provider = None;
+    store.save_app_settings(&settings).await.unwrap();
+    let owner = store.queue_task("review".into(), workspace, true).await.unwrap();
+    let task = store.queue_task("investigate".into(), workspace, true).await.unwrap();
+    let agent = AgentId::new();
+    for (id, label) in [
+        ("first", "clock sensor drift recovery chart"),
+        ("second", "photodiode bias reset"),
+        ("third", "voltage limit"),
+    ] {
+        let refs = [Source::Memory { id: id.to_owned(), version: 1 }];
+        sqlx::query("INSERT INTO acquisitions(id,task_id,agent_id,topic,sources) VALUES(?,?,?,?,?)")
+            .bind(id).bind(owner.to_string()).bind(agent.to_string()).bind(label)
+            .bind(serde_json::to_string(&refs).unwrap()).execute(&store.pool).await.unwrap();
+    }
+    let cache = DemandCache::default();
+    let req = crate::roles::message_request(&ModelId::from("test"), "fixed system", None, vec![]);
+    let lookup = MemoryLookup::Search {
+        query: "clock sensor dataset sample order".into(), after: None,
+    };
+    let search = || prepare(&service, PrepareContext {
+        task, agent, workspace, goal_id: Default::default(), settings: &settings.memory,
+        enabled: true, cache: &cache, previous: &[],
+    }, &req, Some(&lookup), Default::default());
+    assert!(search().await.unwrap().memory_versions.is_empty());
+    assert!(cache.0.lock().unwrap().is_some());
+    // A 2/5 match changes at exactly 40%. An unrelated memory threshold
+    // must not broaden a historical observation search or replace its cache.
+    settings.tuning.recall_coverage_pct = 1;
+    store.save_app_settings(&settings).await.unwrap();
+    assert!(search().await.unwrap().memory_versions.is_empty());
+    settings.tuning.history_coverage_pct = 40;
+    store.save_app_settings(&settings).await.unwrap();
+    let hits = search().await.unwrap().memory_versions;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits.get("first"), Some(&1));
+    settings.tuning.history_coverage_pct = 41;
+    store.save_app_settings(&settings).await.unwrap();
+    assert!(search().await.unwrap().memory_versions.is_empty());
+}
