@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.55";
+pub const PROTOCOL_VERSION: &str = "0.56";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -90,6 +90,9 @@ pub enum Command {
         private: Option<bool>,
         #[ts(optional)]
         quote: Option<polaris_core::ChatQuote>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        delivery_reference: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         images: Option<Vec<polaris_core::ImageAttachment>>,
@@ -156,6 +159,12 @@ pub enum Command {
     },
 
     // ---- Memory (autonomous by default, always editable) ----
+    GetDeliveryReview {
+        task_id: TaskId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        token: Option<String>,
+    },
     GetMemories {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -489,6 +498,10 @@ pub enum ServerEvent {
         payload: serde_json::Value,
     },
 
+    DeliveryReview {
+        task_id: TaskId,
+        review: Option<polaris_core::DeliveryReview>,
+    },
     MemorySnapshot {
         snapshot: polaris_core::MemorySnapshot,
     },

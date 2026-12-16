@@ -1065,6 +1065,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        self.notify_memory_changed();
         let staging = self.credentials_dir.parent().unwrap_or_else(|| Path::new("."))
             .join("artifact-staging").join(&id);
         if let Err(error) = tokio::fs::remove_dir_all(staging).await {

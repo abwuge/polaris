@@ -7,12 +7,12 @@ use crate::{secrets::redact_with_secrets, store::Result, Store};
 use polaris_core::*;
 
 pub(in crate::memory) const CHAT_CORRECTION_PREFIX: &str = "chat-correction:";
-pub(super) const PROJECT_KIND: &str = "project_chat_correction";
+pub(in crate::memory) const PROJECT_KIND: &str = "project_chat_correction";
 pub(super) const PRIVATE_KIND: &str = "assistant_private_chat_correction";
 const PROJECT_HEADER: &str = "Project correction:";
 const PRIVATE_HEADER: &str = "Remember privately for this project:";
 
-fn standing_chat_body(content: &str, private: bool) -> Option<&str> {
+pub(in crate::memory) fn standing_chat_body(content: &str, private: bool) -> Option<&str> {
     let content = content.trim();
     let marked = if private {
         content.strip_prefix(PRIVATE_HEADER).or_else(|| content.strip_prefix("请私下记住本项目规则："))

@@ -4,6 +4,7 @@ use crate::acquisition::{FileRead, Frame, ToolAcquisition};
 #[derive(Default)]
 pub(super) struct ObservedSources {
     through: usize,
+    edit_receipt: Option<uuid::Uuid>,
     seen: Arc<std::collections::BTreeSet<String>>,
     files: Arc<std::collections::BTreeMap<String, FileRead>>,
 }
@@ -25,6 +26,11 @@ impl Executor {
             }
             if let Some(id) = entry.activity_id {
                 Arc::make_mut(&mut self.evidence.seen).insert(id.to_string());
+                if matches!(entry.step, ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. }) {
+                    // This is a cheap signal to check the persisted host receipt,
+                    // not evidence that a write succeeded or changed any bytes.
+                    self.evidence.edit_receipt = Some(id);
+                }
             }
             if let Some(id) = &entry.evidence_id {
                 Arc::make_mut(&mut self.evidence.seen).insert(id.clone());
@@ -59,6 +65,7 @@ impl Executor {
                 && self.state.active_assignment.as_ref().map_or(0, |(after, _)| *after) == self.history.len(),
             nominated: self.inherited_activity_ids.clone().unwrap_or_default(),
             seen: self.evidence.seen.clone(),
+            edit_receipt: self.evidence.edit_receipt,
             files: self.evidence.files.clone(),
             ..Frame::default()
         }

@@ -185,8 +185,12 @@ impl polaris_plugin_sdk::agent::AgentClient for Waiting {
 #[async_trait::async_trait]
 impl polaris_plugin_sdk::agent::AgentSession for Waiting {
     async fn input(&self, input: AgentInput) -> anyhow::Result<()> {
-        let AgentInput::Message { text, .. } = input else {
-            panic!("unexpected call")
+        let text = match input {
+            AgentInput::Message { text, .. } => text,
+            AgentInput::ToolResult { content, .. } => {
+                self.received.lock().unwrap().push(content);
+                return Ok(());
+            }
         };
         self.received.lock().unwrap().push(text);
         self.wake.notify_one();
@@ -312,4 +316,83 @@ async fn addressed_messages_steer_the_live_session_once_and_in_order() {
     assert!(received[1].contains("active-instruction"));
     assert!(!received[1].contains("prior-note"));
     assert!(!received[1].contains("not-for-root"));
+}
+
+#[tokio::test]
+async fn agent_delivery_reference_is_bound_to_the_addressed_request() {
+    use crate::{acquisition::{Frame, FRAME}, chat::UserMessage, llm::pipeline::TurnPipeline};
+    const SOURCE: &str = "Refresh zephyradapter. Refresh zephyradapter.";
+    const LIMIT: &str = "Package only. Keep the running service unchanged.";
+    let (dir, service, _) = setup().await;
+    let store = &service.store;
+    let ws = dir.path().to_str().unwrap();
+    let prior = store.queue_task("Prior change".into(), ws, true).await.unwrap();
+    let author = store.agents(prior).await.unwrap().remove(0).id;
+    store.append_event(&Event {
+        seq: store.last_event_seq(prior).await.unwrap().next(),
+        task_id: prior, agent_id: Some(author), timestamp: Utc::now(),
+        kind: EventKind::ToolCall(ToolCall {
+            tool: "replace".into(), file: Some("src/old.rs".into()), lines_changed: Some(1),
+            error: None, command: None, exit_code: None, required: None,
+        }),
+        executor_intent: None,
+    }).await.unwrap();
+    store.role_message(prior, author, vec![], ChatKind::Delivery,
+        "Manual refresh remains outstanding.".into(), None).await.unwrap();
+    store.send_user_message(prior, Uuid::new_v4(), format!("Project correction: {SOURCE}"),
+        vec![author], false, None).await.unwrap();
+    store.set_task_status(prior, TaskStatus::Succeeded).await.unwrap();
+
+    let task = store.queue_task("Compare oscillator timestamps".into(), ws, true).await.unwrap();
+    let root = store.agents(task).await.unwrap().remove(0);
+    let waiting = Arc::new(Waiting::default());
+    let client = TurnPipeline::role(
+        waiting.clone(), store.clone(), task, root.role, root.id, Some(service.clone()), None, None,
+    );
+    let agent = client.agent().unwrap();
+    let start = || AgentAssignment { session_key: Some(Uuid::new_v4().to_string()), ..assignment() };
+    let session = REQUESTED_MEMORY.scope(None, agent.start(start())).await.unwrap();
+    let mut message = store.role_draft(task, root.id, vec![], ChatKind::Tool, "updated".into(), None).await;
+    store.attach_tool_step(&mut message, serde_json::from_value(json!({
+        "kind":"edit", "intent":"write", "target":"src/new.rs", "lines_changed":1
+    })).unwrap()).await;
+    let edit = store.append_chat(message).await.unwrap();
+    let frame = Frame {
+        workspace: dir.path().into(), need: assignment().goal, edit_receipt: Some(edit.id),
+        ..Default::default()
+    };
+    let receipt = AgentInput::ToolResult {
+        call_id: "edit".into(), content: "updated".into(), is_error: false,
+    };
+    FRAME.scope(frame, REQUESTED_MEMORY.scope(None, session.input(receipt.clone()))).await.unwrap();
+    let review = store.delivery_review(task, None).await.unwrap().unwrap();
+    // Repeated qualifying changes cannot expire an in-progress draft or
+    // silently switch to a different reference.
+    let mut next = edit;
+    next.id = Uuid::new_v4();
+    next.tool.as_mut().unwrap().target = Some("src/second.rs".into());
+    store.append_chat(next).await.unwrap();
+    assert_eq!(store.delivery_review(task, None).await.unwrap().unwrap().token, review.token);
+    let request = UserMessage {
+        task, id: Uuid::new_v4(), content: LIMIT.into(), recipients: vec![root.id],
+        broadcast: false, confirmation: None, private: false, quote: None, images: vec![],
+    };
+    store.submit_referenced_message(request, &review.token).await.unwrap();
+    let poll = || tokio::time::timeout(Duration::from_secs(3), REQUESTED_MEMORY.scope(None, session.poll()));
+    poll().await.unwrap().unwrap();
+    REQUESTED_MEMORY.scope(None, session.input(receipt)).await.unwrap();
+    store.send_user_message(task, Uuid::new_v4(), "How is it going?".into(), vec![root.id], false, None).await.unwrap();
+    assert!(poll().await.unwrap().unwrap_err().to_string().contains("权限已变更"));
+    assert!(!store.has_context_state(task, root.id, "agent-cursors").await.unwrap());
+    let _fresh = REQUESTED_MEMORY.scope(None, agent.start(start())).await.unwrap();
+    let calls = waiting.received.lock().unwrap();
+    assert_eq!(calls.len(), 5);
+    assert!(calls[1].contains("delivery_scope_check") && !calls[1].contains(SOURCE));
+    assert!(calls[2].contains("user_reference") && calls[2].contains(LIMIT));
+    assert_eq!(calls[2].matches(SOURCE).count(), 1);
+    assert!(!calls[3].contains(SOURCE));
+    assert_eq!(calls[4].matches(LIMIT).count(), 1);
+    assert!(calls[4].find(LIMIT).unwrap() < calls[4].find("How is it going?").unwrap());
+    assert!(!calls[4].contains(SOURCE));
+    assert!(!calls.iter().any(|c| c.contains(&review.token)));
 }

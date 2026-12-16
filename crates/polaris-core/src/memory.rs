@@ -3,6 +3,17 @@ use crate::{AgentRole, RoleSettings, TaskId};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// A reference to an earlier, public correction. The text is disclosed
+/// only on an authenticated, explicit request for this exact candidate.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct DeliveryReview {
+    pub token: String,
+    pub component: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub text: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteEmbeddingSettings {

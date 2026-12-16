@@ -128,6 +128,17 @@ impl ContextState {
         let mut staged = self.cursors.clone();
         self.guide(&mut request, &mut staged, frame.as_mut())
             .await?;
+        self.deliver_guided(request, staged, frame, send).await
+    }
+
+    async fn deliver_guided<T, F, Fut>(
+        &mut self, request: LlmRequest, staged: BTreeMap<String, Value>,
+        frame: Option<crate::acquisition::Frame>, send: F,
+    ) -> Result<T>
+    where
+        F: Fn(LlmRequest) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
         let result = if let Some(memory) = &self.memory {
             let enrich = memory.with_context(request, &staged, |request, cursors, revoked, _| {
                 let send = &send;
@@ -307,6 +318,17 @@ impl ScopedSession {
         if !request.messages.is_empty() {
             if let Some(memory) = &state.memory {
                 let key = request.prompt_cache_key.as_deref().context(AGENT_CURSORS_MISSING)?;
+                // Live steering normally forwards guidance only. An explicit
+                // reference needs the same authorized, budgeted read as an
+                // assignment, not a second prompt or a copy in chat history.
+                let selected = crate::chat::guidance_reference(key, &cursors);
+                if selected.is_some() && selected != crate::chat::guidance_reference(key, &state.cursors) {
+                    let deliver = state.deliver_guided(request, cursors, None, |request| async move {
+                        let (text, images) = join(request.messages);
+                        self.session.input(AgentInput::Message { text, images }).await
+                    });
+                    return crate::executor::REQUESTED_MEMORY.scope(None, deliver).await;
+                }
                 let cursor = cursors.get(&format!("memory:{key}")).context(AGENT_CURSORS_MISSING)?;
                 if !memory.authorized_cursor(cursor).await? {
                     state.clear_persisted_session().await;

@@ -710,13 +710,14 @@ pub async fn handle_text_connection(
                 private,
                 quote,
                 images,
+                delivery_reference,
             } => {
                 let admission = state.pool.maintenance.admission().await;
                 if *admission != Phase::Open {
                     reply.error("Polaris 正在更新，请在更新完成后发送消息");
                     continue;
                 }
-                let result = state.store.submit_user_message(polaris_runtime::chat::UserMessage {
+                let message = polaris_runtime::chat::UserMessage {
                     task: task_id,
                     id: message_id,
                     content,
@@ -726,13 +727,23 @@ pub async fn handle_text_connection(
                     private: private.unwrap_or(false),
                     quote,
                     images: images.unwrap_or_default(),
-                }).await;
+                };
+                let result = match delivery_reference {
+                    Some(token) => state.store.submit_referenced_message(message, &token).await,
+                    None => state.store.submit_user_message(message).await,
+                };
                 match result {
                     Ok(_) => {
                         reply.ok();
                         dispatch_chat(state.clone(), task_id);
                     }
                     Err(error) => reply.error(error),
+                }
+            }
+            Command::GetDeliveryReview { task_id, token } => {
+                match state.store.delivery_review(task_id, token.as_deref()).await {
+                    Ok(review) => reply.send(ServerEvent::DeliveryReview { task_id, review }),
+                    Err(e) => reply.error(e),
                 }
             }
             Command::GetMemories { history_limit, workspace } => {
@@ -1717,6 +1728,7 @@ mod memory_protocol_tests {
         }).await, ServerEvent::HelloAccepted { .. }));
         let message_id = Uuid::new_v4();
         assert!(matches!(roundtrip(&tx, &mut rx, 2, Command::SendMessage {
+            delivery_reference: None,
             images: None,
             task_id: original, message_id, content: "deferred question".into(),
             recipients: vec![], broadcast: false, confirmation: None, private: None, quote: None,
@@ -2887,6 +2899,7 @@ mod memory_protocol_tests {
                         &mut rx,
                         index as u64 + 3,
                         Command::SendMessage {
+                            delivery_reference: None,
                             images: None,
                             task_id,
                             message_id: Uuid::new_v4(),
@@ -2991,6 +3004,7 @@ mod memory_protocol_tests {
             text: "third".into(),
         };
         let question = |quote, images| Command::SendMessage {
+            delivery_reference: None,
             images,
             task_id,
             message_id: question_id,
