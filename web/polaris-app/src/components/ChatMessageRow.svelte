@@ -25,7 +25,6 @@
   import { memberLabel, senderLabel } from "../lib/chat";
   import { agentStatusLabel, t, tDynamic } from "../lib/i18n";
   import { formatShortTime } from "../lib/format";
-  import { conversationTextParts, followConversationLink } from "../lib/conversation-link";
   import Markdown from "./Markdown.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
   import ArtifactAttachment from "./ArtifactAttachment.svelte";
@@ -294,29 +293,15 @@
           {#if message.quote}
             {@render quoteBlock(message.quote)}
           {/if}
-          <div class="msg-content" data-quote-content>
+          <div class="msg-content" data-quote-content={isUser ? undefined : ""}>
             {#if isUser}
               {#if message.content}
-                <p class="msg-text">
-                  {#each conversationTextParts(message.content, window.location) as part}
-                    {#if part.href}
-                      <a
-                        href={part.href}
-                        onclick={(event) => followConversationLink(event, part.href!)}
-                      >
-                        {part.text}
-                      </a>
-                    {:else}
-                      {part.text}
-                    {/if}
-                  {/each}
-                </p>
+                <Markdown text={message.content} mode="user" />
               {/if}
-              <ImagePreviews images={message.images ?? []} />
             {:else}
               <Markdown text={message.content} />
-              <ImagePreviews images={message.images ?? []} />
             {/if}
+            <ImagePreviews images={message.images ?? []} />
             {#each message.artifacts ?? [] as artifact (artifact.id)}
               <ArtifactAttachment {session} taskId={message.task_id} {artifact} />
             {/each}
@@ -581,19 +566,6 @@
     font-size: 14px;
     line-height: 1.62;
     color: var(--text-primary);
-  }
-
-  .msg-text {
-    white-space: pre-wrap;
-    font-size: 14px;
-    line-height: 1.62;
-    color: var(--text-primary);
-  }
-
-  .msg-text a {
-    color: var(--link-color);
-    text-decoration: underline;
-    text-underline-offset: 2px;
   }
 
   .msg-mentions {

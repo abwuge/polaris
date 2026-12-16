@@ -22,6 +22,7 @@
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { buildTimeline, memberLabel, senderLabel } from "../lib/chat";
+  import { userMarkdownQuote } from "../lib/user-markdown";
   import { agentStatusLabel, roleLabel as roleTypeLabel, t, tDynamic } from "../lib/i18n";
   import ImagePreviews from "./ImagePreviews.svelte";
   import Markdown from "./Markdown.svelte";
@@ -118,6 +119,7 @@
     id: string;
     fullText: string;
     selectedText: string;
+    selectedQuote: string;
     source: ChatQuoteSource;
     targetAgent?: AgentId;
   } | null>(null);
@@ -325,21 +327,20 @@
     event.preventDefault();
     event.stopPropagation();
     let selectedText = "";
+    let selectedQuote = "";
     const selection = window.getSelection();
     if (selection && !selection.isCollapsed && selection.rangeCount === 1) {
       const range = selection.getRangeAt(0);
       const article = (event.currentTarget as HTMLElement | null)?.closest("article");
       const contentNodes = article?.querySelectorAll("[data-quote-content]");
       const raw = selection.toString().trim();
-      if (
-        raw &&
-        Array.from(contentNodes ?? []).some(
-          (element) =>
-            element.contains(range.startContainer) &&
-            element.contains(range.endContainer),
-        )
-      ) {
+      const content = Array.from(contentNodes ?? []).find((element) =>
+        element.contains(range.startContainer) && element.contains(range.endContainer));
+      if (raw && content) {
         selectedText = raw;
+        selectedQuote = content.hasAttribute("data-user-markdown")
+          ? userMarkdownQuote(content, range, opts.text)
+          : raw;
       }
     }
     const anchorRect = (event.currentTarget as HTMLElement | null)?.getBoundingClientRect();
@@ -359,6 +360,7 @@
       id: opts.id,
       fullText: opts.text,
       selectedText,
+      selectedQuote,
       source: opts.source,
       targetAgent: opts.targetAgent,
     };
@@ -557,7 +559,7 @@
           <div class="msg-main">
             <div class="msg-content">
               {#if initialMessage}
-                <p class="msg-text" data-quote-content>{initialMessage}</p>
+                <Markdown text={initialMessage} mode="user" />
               {/if}
               <ImagePreviews images={initialImages} />
             </div>
@@ -794,11 +796,11 @@
         contextMenu &&
         applyQuote(
           contextMenu.source,
-          contextMenu.selectedText || contextMenu.fullText,
+          contextMenu.selectedQuote || contextMenu.fullText,
         )}
     >
       <Reply size={13} />
-      <span>{contextMenu.selectedText ? t("chat.quoteSelection") : t("chat.quoteReply")}</span>
+      <span>{contextMenu.selectedQuote ? t("chat.quoteSelection") : t("chat.quoteReply")}</span>
     </button>
     {#if contextMenu.targetAgent && onselectAgent}
       <button

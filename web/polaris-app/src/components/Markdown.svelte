@@ -3,10 +3,12 @@
   import { marked } from "marked";
   import { conversationTextParts, desktopConversationId, followConversationLink } from "../lib/conversation-link";
   import { openExternal } from "../lib/session.svelte";
+  import { userMarkdownParts } from "../lib/user-markdown";
 
-  let { text }: { text: string } = $props();
+  let { text, mode = "document" }: { text: string; mode?: "document" | "user" } = $props();
 
-  const html = $derived(renderMarkdown(text));
+  const html = $derived(mode === "document" ? renderMarkdown(text) : "");
+  const parts = $derived(mode === "user" ? userMarkdownParts(text, window.location) : []);
 
   function renderMarkdown(text: string): string {
     const content = DOMPurify.sanitize(marked.parse(text, { async: false }), {
@@ -68,12 +70,42 @@
   }
 </script>
 
-<div class="markdown" use:interceptLinks>{@html html}</div>
+{#if mode === "user"}
+  <p class="markdown user-markdown" data-quote-content data-user-markdown>
+    {#each parts as part (part.start)}
+      {#if part.code}<code
+          data-source-start={part.start}
+          data-syntax-start={part.syntax?.start}
+          data-syntax-end={part.syntax?.end}
+        >{part.text}</code>
+      {:else if part.href}<a
+          data-source-start={part.start}
+          href={part.href}
+          onclick={(event) => followConversationLink(event, part.href!)}
+        >{part.text}</a>
+      {:else}<span
+          data-source-start={part.start}
+          data-syntax-start={part.syntax?.start}
+          data-syntax-end={part.syntax?.end}
+        >{part.text}</span>
+      {/if}
+    {/each}
+  </p>
+{:else}
+  <div class="markdown" use:interceptLinks>{@html html}</div>
+{/if}
 
 <style>
   .markdown {
     line-height: 1.65;
     overflow-wrap: anywhere;
+  }
+
+  .user-markdown {
+    white-space: pre-wrap;
+    font-size: 14px;
+    line-height: 1.62;
+    color: var(--text-primary);
   }
 
   .markdown > :global(:first-child) { margin-top: 0; }
