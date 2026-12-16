@@ -27,7 +27,7 @@ pub use store::Store;
 pub use telemetry::Telemetry;
 mod context;
 mod secrets;
-pub use secrets::redact_with_secrets;
+pub use secrets::{redact_json_fields, redact_with_secrets};
 
 pub mod chat;
 mod conversations;

@@ -1,7 +1,7 @@
 //! Final outbound check for every agent role, including recovery transcripts,
 //! tool results and evidence opened separately by reviewers and reflection.
 use anyhow::{Context, Result};
-use polaris_runtime::redact_with_secrets;
+use polaris_runtime::{redact_json_fields, redact_with_secrets};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -42,41 +42,12 @@ impl Secrets {
     pub(super) fn clean(&self, text: &mut String) {
         if text.trim_start().starts_with(['{', '[']) {
             if let Ok(mut value) = serde_json::from_str::<Value>(text) {
-                self.fields(&mut value);
+                redact_json_fields(&mut value, &self.0);
                 *text = value.to_string();
                 return;
             }
         }
         *text = redact_with_secrets(text, Some(&self.0));
-    }
-
-    fn fields(&self, value: &mut Value) {
-        match value {
-            Value::String(text) => *text = redact_with_secrets(text, Some(&self.0)),
-            Value::Array(items) => items.iter_mut().for_each(|item| self.fields(item)),
-            Value::Object(fields) => {
-                for (key, mut item) in std::mem::take(fields) {
-                    if matches!(
-                        key.to_ascii_lowercase().as_str(),
-                        "token"
-                            | "password"
-                            | "secret"
-                            | "apikey"
-                            | "api_key"
-                            | "access_token"
-                            | "accesstoken"
-                            | "refreshtoken"
-                            | "refresh_token"
-                    ) {
-                        item = Value::String("[REDACTED]".into());
-                    } else {
-                        self.fields(&mut item);
-                    }
-                    fields.insert(redact_with_secrets(&key, Some(&self.0)), item);
-                }
-            }
-            _ => {}
-        }
     }
 }
 

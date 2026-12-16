@@ -543,7 +543,7 @@ impl Store {
                 "chat correction evidence is reserved".into(),
             ));
         }
-        let clean = self.redact(content).await;
+        let clean = self.redact_evidence(content).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let evidence = Self::insert_evidence(&mut tx, task, kind, &clean, previously_truncated).await?;
         tx.commit().await?;

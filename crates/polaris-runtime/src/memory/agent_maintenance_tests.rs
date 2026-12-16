@@ -501,3 +501,53 @@ async fn an_output_only_receipt_cannot_release_the_reflection_reservation() {
     assert_eq!(job.tokens_used, job.unconfirmed_tokens);
     assert_eq!(job.cached_input_tokens, None);
 }
+
+#[tokio::test]
+async fn redacted_tool_and_review_evidence_remain_openable_and_witnessed() {
+    let (_dir, service, task) = setup().await;
+    let detail = format!(
+        "exit=0\n{}\nopaque token=\"fake-value\"\nWitness β\n{}",
+        "head\n".repeat(2000),
+        "tail\n".repeat(2000)
+    );
+    let mut ids = Vec::new();
+    for (kind, body) in [
+        ("tool_observation", json!({"step":{"command":"inspect"},"observation":detail})),
+        ("acceptance_result", json!({"command":"check","exit_code":0,"stdout":detail,"stderr":""})),
+    ] {
+        let source = service.store.memory_evidence_bounded(task, kind, &body.to_string(), true).await.unwrap();
+        assert!(!source.content.contains("fake-value"));
+        let witness = super::super::reflection::witnessed_text(&source).expect("valid observation");
+        assert!(witness.contains("Witness β"));
+        assert!(!witness.contains("inspect") && !witness.contains("check"));
+        ids.push(source.id);
+    }
+    service.store.memory_enqueue(task).await.unwrap();
+    let script = Script::new(vec![vec![
+        open("read", &[&ids[0], &ids[1]]),
+        Text(r#"{"changes":[]}"#.into()),
+        finish(),
+    ]]);
+    assert!(service.process_next_job(Some((script.clone(), binding()))).await.unwrap());
+    assert!(!service.process_next_job(Some((script.clone(), binding()))).await.unwrap());
+    let assignments = script.assignments.lock().unwrap();
+    assert_eq!(assignments.len(), 1);
+    let assignment = &assignments[0];
+    assert!(!assignment.goal.contains("fake-value"));
+    assert!(!assignment.goal.contains("Witness β"));
+    assert_eq!(assignment.tools[0]["name"], "open_evidence");
+    let replies = script.replies.lock().unwrap();
+    let [AgentInput::ToolResult { content, is_error: false, .. }] = replies.as_slice() else {
+        panic!("expected a single authorized response");
+    };
+    let body: Value = serde_json::from_str(content).unwrap();
+    let opened = body["opened_evidence"].as_array().unwrap();
+    assert_eq!(opened.len(), 2);
+    for (item, id) in opened.iter().zip(ids) {
+        assert_eq!(item["id"], id);
+        assert_eq!(item["truncated"], true);
+        let text = item["content"].as_str().unwrap();
+        assert!(text.contains("Witness β"));
+        assert!(!text.contains("fake-value"));
+    }
+}
