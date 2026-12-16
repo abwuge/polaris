@@ -116,6 +116,8 @@
   let contextMenu = $state<{
     x: number;
     y: number;
+    scrollTop: number;
+    scrollLeft: number;
     id: string;
     fullText: string;
     selectedText: string;
@@ -357,6 +359,8 @@
     contextMenu = {
       x,
       y,
+      scrollTop: viewport?.scrollTop ?? 0,
+      scrollLeft: viewport?.scrollLeft ?? 0,
       id: opts.id,
       fullText: opts.text,
       selectedText,
@@ -364,7 +368,7 @@
       source: opts.source,
       targetAgent: opts.targetAgent,
     };
-    void tick().then(() => menuFirstItem?.focus());
+    void tick().then(() => menuFirstItem?.focus({ preventScroll: true }));
   }
 
   function closeMessageMenu(): void {
@@ -528,8 +532,10 @@
       class="chat-stream"
       bind:this={viewport}
       onscroll={() => {
-        if (contextMenu) closeMessageMenu();
         if (!viewport) return;
+        // The browser may deliver a scroll event already queued before the menu opened.
+        if (contextMenu && (viewport.scrollTop !== contextMenu.scrollTop ||
+          viewport.scrollLeft !== contextMenu.scrollLeft)) closeMessageMenu();
         follow =
           viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 90;
       }}

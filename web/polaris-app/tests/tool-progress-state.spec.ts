@@ -291,9 +291,28 @@ test('opened tool progress never auto-closes on generation, snapshot refresh, ne
   await expect(thirdChapter.locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'true');
   await expect(firstStep.locator('.stream-out')).toContainText('src/');
 
+  const msgMenu = page.getByRole('menu', { name: 'Message actions' });
+  // A native scroll event can arrive after opening the menu, describing the
+  // same position at which the user opened it (e.g. scrolling a step into view).
+  await firstStep.evaluate(async (step) => {
+    const stream = step.closest('.chat-stream')!;
+    const scrolled = new Promise<void>(resolve => stream.addEventListener('scroll', () => resolve(), { once: true }));
+    stream.scrollTop += stream.scrollTop > 1 ? -1 : 1;
+    step.dispatchEvent(new MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, button: 2, clientX: 150, clientY: 200,
+    }));
+    await scrolled;
+  });
+  await expect(msgMenu).toBeVisible();
+  // A real subsequent move closes it as before.
+  await firstStep.evaluate((step) => {
+    const stream = step.closest('.chat-stream')!;
+    stream.scrollTop += stream.scrollTop > 1 ? -1 : 1;
+  });
+  await expect(msgMenu).toHaveCount(0);
+
   // Right-click quote on an expanded tool step remains functional.
   await firstStep.click({ button: 'right' });
-  const msgMenu = page.getByRole('menu', { name: 'Message actions' });
   await expect(msgMenu).toBeVisible();
   await msgMenu.getByRole('menuitem', { name: 'Quote reply' }).click();
   await expect(page.locator('[aria-label="Pending quote"] blockquote')).toHaveText('tool output');
