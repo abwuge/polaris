@@ -144,7 +144,7 @@ impl Store {
         token: Option<&str>,
     ) -> Result<Option<DeliveryReview>> {
         let mut tx = self.pool.begin().await?;
-        let Some(c) = self.delivery_candidate(&mut tx, task, i64::MAX).await? else {
+        let Some(c) = self.delivery_candidate(&mut tx, task, i64::MAX, None).await? else {
             return Ok(None);
         };
         if token.is_some_and(|t| t != c.token) {
@@ -164,7 +164,7 @@ impl Store {
         token: &str,
     ) -> Result<()> {
         let candidate = self
-            .delivery_candidate(conn, message.task_id, i64::MAX)
+            .delivery_candidate(conn, message.task_id, i64::MAX, None)
             .await?
             .filter(|c| message.recipients == [c.root] && token == c.token)
             .ok_or_else(|| {
@@ -184,10 +184,11 @@ impl Store {
         &self,
         task: TaskId,
         agent: AgentId,
+        checked_request: Option<i64>,
     ) -> Result<Option<(i64, String)>> {
         let mut tx = self.pool.begin().await?;
         Ok(self
-            .delivery_candidate(&mut tx, task, i64::MAX)
+            .delivery_candidate(&mut tx, task, i64::MAX, checked_request)
             .await?
             .filter(|c| c.root == agent)
             .map(|c| (c.request, c.record.id)))
@@ -214,7 +215,7 @@ impl Store {
         ).bind(agent.to_string()).bind(task.to_string()).bind(seq).fetch_optional(&mut *tx).await?;
         let Some(token) = token else { return Ok(None) };
         Ok(self
-            .delivery_candidate(&mut tx, task, seq)
+            .delivery_candidate(&mut tx, task, seq, None)
             .await?
             .filter(|c| c.root == agent && token == c.token)
             .map(|c| c.selection(seq)))
@@ -225,6 +226,7 @@ impl Store {
         conn: &mut SqliteConnection,
         task: TaskId,
         before: i64,
+        checked_request: Option<i64>,
     ) -> Result<Option<Candidate>> {
         let current = task.to_string();
         let Some(state) = sqlx::query(
@@ -241,6 +243,11 @@ impl Store {
         let root = AgentId(root);
         let project = scope(state.try_get("workspace")?);
         let request = Self::root_request_before(conn, task, root, before).await?;
+        // The neutral check has already reached this exact request. New
+        // edits need not rescan its evidence. UI and disclosure never skip.
+        if checked_request == Some(request) {
+            return Ok(None);
+        }
         let need: String = if request == 0 {
             state.try_get("text")?
         } else {

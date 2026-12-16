@@ -1536,9 +1536,10 @@ impl MemoryEnricher {
                 .ok().flatten().filter(|id| Some(*id) != history.checked_edit)
             {
                 history.checked_edit = Some(edit);
-                if let Some((revision, id)) = self.service.store.review_for_edit(self.task_id, self.agent).await
+                if let Some((revision, id)) = self.service.store
+                    .review_for_edit(self.task_id, self.agent, history.checked_request).await
                     .unwrap_or_else(|error| { tracing::warn!(%error, "delivery check unavailable"); None }) {
-                    if history.checked_request != Some(revision) && !history.known.contains_key(&id) {
+                    if !history.known.contains_key(&id) {
                         let mut available = room;
                         for message in &request.messages[acquired_base..] {
                             available.charge(&serde_json::to_string(message).unwrap_or_default());
