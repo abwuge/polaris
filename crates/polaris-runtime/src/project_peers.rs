@@ -175,7 +175,7 @@ async fn git_common_dir(workspace: &Path) -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-fn abbreviate(text: &str, limit: usize) -> String {
+pub(crate) fn abbreviate(text: &str, limit: usize) -> String {
     let mut chars = text.split_whitespace().enumerate()
         .flat_map(|(i, word)| (i > 0).then_some(' ').into_iter().chain(word.chars()))
         .filter(|c| !c.is_control());

@@ -112,23 +112,29 @@ pub(super) async fn append_directory(
         if !listed.insert(path) {
             continue;
         }
-        let entry = json!({
-            "ancestor_activity_id":id, "mentioned_path":store.redact(path).await,
-            "investigated":crate::executor::truncate(&store.redact(topic).await, 160),
-            "task_id":task,"view":"observation","cursor":{"seq":seq,"offset":0,"max_bytes":tuning.conversation_list_kib * 1024}
-        });
-        let message = evidence_message(entry);
-        let wire = serde_json::to_string(&message)?;
-        if room.covers(&wire) {
-            room.charge(&wire);
-            result.sources.push(AcquiredSource {
-                node_id: id.to_owned(),
-                directory_entry: true,
-                message,
-                file_read: None,
-                files: BTreeSet::new(),
-                source_ids: BTreeSet::new(),
-            });
+        let path = store.redact(path).await;
+        let topic = crate::project_peers::abbreviate(
+            &store.redact(topic).await, tuning.peer_goal_chars as usize,
+        );
+        // Keep the locator if the remaining window fits it but not its topic.
+        for investigated in [topic.as_str(), "…"] {
+            let message = evidence_message(json!({
+                "ancestor_activity_id":id, "mentioned_path":path, "investigated":investigated,
+                "task_id":task,"view":"observation","cursor":{"seq":seq,"offset":0,"max_bytes":tuning.conversation_list_kib * 1024}
+            }));
+            let wire = serde_json::to_string(&message)?;
+            if room.covers(&wire) {
+                room.charge(&wire);
+                result.sources.push(AcquiredSource {
+                    node_id: id.to_owned(),
+                    directory_entry: true,
+                    message,
+                    file_read: None,
+                    files: BTreeSet::new(),
+                    source_ids: BTreeSet::new(),
+                });
+                break;
+            }
         }
     }
     Ok(())
@@ -185,6 +191,7 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let topic = format!("{}检查最终交付", "查证".repeat(30));
         for (actor, recipients, file) in [
             (parent, vec![], "visible.rs"),
             (sibling, vec![], "sibling.rs"),
@@ -207,7 +214,7 @@ mod tests {
                         complete: true,
                     }),
                     history: vec![],
-                    intent: "investigate".into(),
+                    intent: topic.clone(),
                 },
             )
             .await
@@ -227,6 +234,36 @@ mod tests {
         let item = &found.sources[0];
         assert!(item.message.content.contains("visible.rs"));
         assert!(item.file_read.is_none() && item.source_ids.is_empty() && item.files.is_empty());
+        let payload = |entry: &AcquiredSource| {
+            let (_, body) = entry.message.content.split_once('\n').unwrap();
+            serde_json::from_str::<serde_json::Value>(body).unwrap()
+        };
+        let first = payload(item);
+        assert_eq!(first["investigated"], topic);
+        let mut settings = store.load_app_settings().await.unwrap();
+        settings.tuning.peer_goal_chars = 5;
+        store.save_app_settings(&settings).await.unwrap();
+        let mut short = Acquired::default();
+        append_directory(&store, task, child, assignment, Room::default(), &mut short)
+            .await.unwrap();
+        let shortened = payload(&short.sources[0]);
+        assert_eq!(shortened["investigated"], "查证查证…");
+        assert_eq!(shortened["cursor"], first["cursor"]);
+        assert_eq!(shortened["ancestor_activity_id"], first["ancestor_activity_id"]);
+        // A short remaining window should still fit a locator, not part of a JSON field.
+        let bound = serde_json::to_string(&short.sources[0].message).unwrap().len() - 1;
+        let mut tight = Acquired::default();
+        append_directory(&store, task, child, assignment, Room { bytes: bound as u32, ..Room::default() }, &mut tight)
+            .await.unwrap();
+        assert_eq!(payload(&tight.sources[0])["investigated"], "…");
+        assert!(serde_json::to_string(&tight.sources[0].message).unwrap().len() <= bound);
+        settings.tuning.handoff_kib = 0;
+        store.save_app_settings(&settings).await.unwrap();
+        let mut disabled = Acquired::default();
+        append_directory(&store, task, child, assignment, Room::default(), &mut disabled)
+            .await.unwrap();
+        assert!(disabled.sources.is_empty());
+        assert_eq!(payload(item), first);
         let service = MemoryService::new(store.clone(), dir.path().into());
         let settings = store.load_app_settings().await.unwrap().memory;
         assert!(sources_authorized(&service, task, &found.sources, &settings).await.unwrap());
