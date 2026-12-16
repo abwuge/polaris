@@ -10,7 +10,7 @@ use sqlx::Row;
 use std::{collections::{BTreeMap, HashMap, HashSet}, sync::Arc};
 use tokio::sync::{Mutex, OnceCell};
 
-const LOCAL: &str = "local-memory-embeddings";
+pub(super) const LOCAL: &str = "local-memory-embeddings";
 
 // Existing evidence is either exact per-claim witness spans, or a user chat
 // message. For the latter use only the immediately preceding public root

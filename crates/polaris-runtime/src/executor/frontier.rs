@@ -2,6 +2,11 @@
 //! A hint names a question; only the typed host result describes what happened.
 use super::*;
 use crate::acquisition::Frame;
+use crate::llm::capacity::Room;
+use polaris_core::{AgentId, TaskId};
+
+/// An unexecuted suffix may reconsider a read; retain only the transcript anchor.
+pub(crate) struct BatchReadFocus(Focus);
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Frontier {
@@ -36,6 +41,7 @@ enum Witness {
         last_check: Option<i32>,
     },
     Image,
+    OrdinaryRead,
 }
 
 impl Executor {
@@ -148,6 +154,17 @@ impl Executor {
         let Some((index, entry)) = self.history.iter().enumerate().next_back() else {
             return;
         };
+        let ordinary_digest = match &entry.step {
+            ExecutorStep::Read { offset: 0, .. }
+                if self.state.current_phase.is_none()
+                    && self.waiting_need.is_none()
+                    && !self.state.assignment_private
+                    && call.error.is_none()
+                    && !entry.truncated
+                    && !entry.observation.trim().is_empty()
+                    && entry.read_total == Some(entry.observation.len()) => entry.content_digest.clone(),
+            _ => None,
+        };
         let witness = match &entry.step {
             ExecutorStep::Run { required: true, .. } => call.exit_code.map(Witness::Check),
             ExecutorStep::Read { .. }
@@ -163,6 +180,16 @@ impl Executor {
         if self.last_write.is_some() {
             // Neither trigger nor mutate an existing decision on a file edit.
             self.frontier().verified_write = true;
+        } else if let Some(digest) = ordinary_digest {
+            let frontier = self.frontier();
+            let previous = frontier.active.as_ref().filter(|f| matches!(f.witness, Witness::OrdinaryRead))
+                .map(|f| f.index);
+            if !frontier.restricted && previous
+                .and_then(|i| self.history.get(i))
+                .and_then(|old| old.content_digest.as_ref()) != Some(&digest)
+            {
+                self.focus_on(index, Witness::OrdinaryRead);
+            }
         } else if let Some(witness) = witness {
             self.focus_on(index, witness);
         }
@@ -186,6 +213,33 @@ impl Executor {
         }
     }
 
+    pub(crate) async fn preview_batch_read(
+        &mut self,
+        service: &crate::memory::MemoryService,
+        task: TaskId,
+        actor: AgentId,
+    ) -> Option<BatchReadFocus> {
+        let focus = self.state.frontier.active.as_ref()?.clone();
+        if !matches!(focus.witness, Witness::OrdinaryRead) || focus.index + 1 != self.history.len() {
+            return None;
+        }
+        let mut frame = self.acquisition_frame();
+        self.decision_frame(&mut frame, None).await?;
+        let request = self.request(self.pending_messages());
+        let room = Room::for_request(
+            &request, self.model_limits, None, self.state.observed_context.as_ref(),
+        );
+        service.preview_batch_read(task, self.role, actor, &self.prompt_cache_key, frame, room)
+            .await.then_some(BatchReadFocus(focus))
+    }
+
+    pub(crate) fn reconsider_batch_suffix(&mut self, focus: BatchReadFocus) {
+        self.state.frontier.active = Some(focus.0);
+        self.inject_intervention(
+            "A completed read surfaced potentially relevant historical evidence. The unexecuted operation and following batch suffix were discarded. Use current receipts and any available memory to choose the next action; do not assume the discarded operations ran.".into(),
+        );
+    }
+
     pub(super) async fn decision_frame(
         &mut self,
         frame: &mut Frame,
@@ -203,10 +257,18 @@ impl Executor {
             return None;
         }
         let focus = self.frontier().active.clone()?;
-        let step = &self.history.get(focus.index)?.step;
+        let entry = self.history.get(focus.index)?;
+        let step = &entry.step;
         let phase = focus.phase.as_deref();
         let witness = focus.witness;
+        if matches!(witness, Witness::OrdinaryRead) && waiting.is_some() {
+            return None;
+        }
         let (topic, mut facts) = match (witness, step) {
+            (Witness::OrdinaryRead, ExecutorStep::Read { intent, .. }) => (
+                intent.clone(),
+                entry.observation.clone(),
+            ),
             (Witness::Check(code), ExecutorStep::Run { intent, .. }) => {
                 let question = if code == 0 {
                     "检查后还需完成或核验什么，交付范围是什么？"
@@ -267,6 +329,7 @@ impl Executor {
                 facts = store.redact(&facts).await;
             }
         }
+        frame.local_read_decision = matches!(witness, Witness::OrdinaryRead);
         frame.decision_topic = Some(topic);
         frame.decision_facts = Some(facts);
         Some(())

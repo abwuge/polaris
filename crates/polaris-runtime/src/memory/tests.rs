@@ -2133,3 +2133,6 @@ mod maintenance_tests;
 
 #[path = "quality_tests.rs"]
 mod quality_tests;
+
+#[path = "ordinary_read_tests.rs"]
+mod ordinary_read_tests;

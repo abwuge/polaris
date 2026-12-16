@@ -59,7 +59,7 @@ struct HistoryValidation {
 #[derive(Default)]
 struct RecallInput<'a> {
     prior: Option<&'a RecallHistory>,
-    decision: Option<decision::Current<'a>>,
+    decision: Option<decision::Current>,
     visible_context: &'a [&'a str],
     lookup: Option<&'a crate::executor::MemoryLookup>,
     projection: Option<RecallProjection>,
@@ -68,6 +68,7 @@ struct RecallInput<'a> {
     settings: Option<&'a AppSettings>,
     task_enabled: Option<bool>,
     project: Option<&'a str>,
+    preview: bool,
 }
 
 enum RecallProjection {
@@ -476,6 +477,55 @@ impl MemoryService {
         .map(|(usage, _, _, _)| usage)
     }
 
+    fn local_read_enabled(&self, settings: &EmbeddingSettings) -> bool {
+        settings.provider.as_deref() == Some(source_context::LOCAL)
+            && self.embeddings.available(settings)
+    }
+
+    /// Preview the same candidate calibration without publishing a usage or
+    /// asking another model. The normal primary request revalidates provenance,
+    /// relevance and available room before exposing anything.
+    pub(crate) async fn preview_batch_read(
+        &self,
+        task: TaskId,
+        role: AgentRole,
+        agent: AgentId,
+        cache_key: &str,
+        frame: crate::acquisition::Frame,
+        mut room: Room,
+    ) -> bool {
+        let result = async {
+            let settings = self.store.load_app_settings().await?;
+            if !self.local_read_enabled(&settings.memory.embedding) {
+                return Ok::<_, crate::store::StoreError>(false);
+            }
+            let prior: RecallHistory = self.store
+                .context_state(task, agent, &format!("memory:{cache_key}"))
+                .await?.unwrap_or_default();
+            if let Some(limit) = prior.optional_limit { room.bytes = room.bytes.min(limit); }
+            let (Some(question), Some(facts)) = (&frame.decision_topic, &frame.decision_facts) else {
+                return Ok(false);
+            };
+            let need = self.store.redact(&frame.need).await;
+            let question = self.store.redact(question).await;
+            let facts = self.store.redact(facts).await;
+            let detail = format!("{question}\n{facts}");
+            let decision = decision::Current { agent };
+            let future = self.compose_queries(
+                task, role, vec![("角色任务", &need), (DECISION_QUERY, &detail)],
+                RecallInput {
+                    prior: Some(&prior), decision: Some(decision),
+                    projection: Some(RecallProjection::Updates),
+                    settings: Some(&settings), room, preview: true, ..Default::default()
+                }
+            );
+            let (_, validation, _, _) = crate::acquisition::FRAME.scope(frame, future).await?;
+            Ok(!validation.retry_snapshot && validation.decision_page.as_ref()
+                .is_some_and(|page| !prior.decision.active(page)))
+        }.await;
+        result.unwrap_or(false)
+    }
+
     async fn recall_epoch(&self, project: &str) -> crate::store::Result<i64> {
         Ok(sqlx::query_scalar(
             "SELECT COALESCE(SUM(revision),0) FROM memory_recall_epochs WHERE scope IN (?, 'global')"
@@ -519,6 +569,7 @@ impl MemoryService {
             settings,
             task_enabled,
             project,
+            preview,
         } = input;
         let owned_settings;
         let settings = match settings {
@@ -558,7 +609,7 @@ impl MemoryService {
         let enabled = settings.enabled && task_enabled;
         if !enabled || room.ceiling() == 0 {
             let validation = HistoryValidation { reset: !enabled, ..Default::default() };
-            self.store.memory_save_usage(&usage).await?;
+            if !preview { self.store.memory_save_usage(&usage).await?; }
             return Ok((usage, validation, chrono::DateTime::<Utc>::MAX_UTC, room));
         }
         let read_id = lookup.and_then(|need| need.id());
@@ -574,7 +625,7 @@ impl MemoryService {
                 source_indices: Vec::new(),
                 decision_page: None,
             };
-            self.store.memory_save_usage(&usage).await?;
+            if !preview { self.store.memory_save_usage(&usage).await?; }
             return Ok((usage, validation, chrono::DateTime::<Utc>::MAX_UTC, room));
         }
         let corrections = self.store.allowed_chat_corrections(
@@ -1004,7 +1055,7 @@ impl MemoryService {
         }
         let pending_decision = validation.decision_page.as_ref().is_some_and(|page|
             prior.is_none_or(|history|!history.decision.active(page)));
-        if !pending_decision {
+        if !pending_decision && !preview {
             self.store.memory_save_usage(&usage).await?;
         }
         Ok((usage, validation, if complete { refresh_at } else { now }, room))
@@ -1506,23 +1557,24 @@ impl MemoryEnricher {
             Some(crate::executor::MemoryLookup::Search {query, ..}) => query.clone(),
             _ => framed_need.clone().or_else(|| acquired.need.clone()).unwrap_or_else(|| fallback.clone()),
         };
-        let decision_topic = if lookup.is_none() {
+        let local_read_decision = crate::acquisition::FRAME.try_with(|f| f.local_read_decision)
+            .unwrap_or(false);
+        let permit_observation = !local_read_decision ||
+            self.service.local_read_enabled(&app.memory.embedding);
+        let decision_topic = if lookup.is_none() && permit_observation {
             crate::acquisition::FRAME.try_with(|frame| frame.decision_topic.clone()).ok().flatten()
-                .filter(|topic| !topic.trim().is_empty() && topic.trim() != need.trim())
+                .filter(|topic| local_read_decision || (!topic.trim().is_empty() && topic.trim() != need.trim()))
         } else { None };
         let decision_facts = crate::acquisition::FRAME.try_with(|f|f.decision_facts.clone())
             .ok().flatten().filter(|s|!s.trim().is_empty());
         let option=decision_topic.zip(decision_facts)
             .filter(|_| enabled && execution && lookup.is_none() && !probe.without_decision);
         let decision_state=match option {
-            Some((question,facts))=>Some((self.service.store.redact(&need).await,
-                self.service.store.redact(&question).await,self.service.store.redact(&facts).await)),
+            Some((question,facts))=>Some((self.service.store.redact(&question).await,self.service.store.redact(&facts).await)),
             None=>None,
         };
-        let decision = decision_state.as_ref().map(|(need,decision,facts)|decision::Current {
-            need,decision,facts,agent:self.agent,
-        });
-        let decision_view = decision.as_ref().map(|c|format!("{}\n{}",c.decision,c.facts));
+        let decision = decision_state.as_ref().map(|_|decision::Current {agent:self.agent});
+        let decision_view = decision_state.as_ref().map(|(question,facts)|format!("{}\n{}",question,facts));
         let acquired_base = request.messages.len();
         let mut selected_sources = Vec::new();
         let mut proofs = Vec::new();
@@ -1565,6 +1617,7 @@ impl MemoryEnricher {
                 settings: Some(&app),
                 task_enabled: Some(task_enabled),
                 project: Some(&project),
+                preview: false,
             };
             Some(self.service.compose_queries(self.task_id, self.role, queries, input).await)
         };

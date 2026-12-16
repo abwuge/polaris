@@ -3695,3 +3695,113 @@ async fn exact_rewrite_and_newline_only_change_have_distinct_receipts() {
     assert_eq!(edits, [0, 1]);
     assert_eq!(steps, [(Some(0), None), (Some(1), Some("(仅换行符变更)"))]);
 }
+
+#[tokio::test]
+async fn ordinary_read_reconsiders_planned_batch_effect_before_it_runs() {
+    use polaris_plugin_sdk::embedding::{EmbeddingBatch, EmbeddingProvider, EmbeddingRequest};
+    struct LocalFixture;
+    #[async_trait]
+    impl EmbeddingProvider for LocalFixture {
+        fn space(&self) -> String { "test-pending-batch".into() }
+        async fn guarantees_zero_tokens(&self) -> bool { true }
+        async fn embed(&self, req: EmbeddingRequest) -> Result<EmbeddingBatch, String> {
+            let vectors = req.texts.iter().map(|t| {
+                if t.contains("M17") { vec![1.,0.,0.] }
+                else if t.contains("Unrelated") { vec![0.,1.,0.] }
+                else { vec![0.,0.,1.] }
+            }).collect();
+            Ok(EmbeddingBatch { vectors, tokens: 0 })
+        }
+    }
+    struct Primary {
+        work: std::path::PathBuf,
+        positive: bool,
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl LlmClient for Primary {
+        async fn complete(&self, input: LlmRequest) -> Result<LlmResponse, LlmError> {
+            let wire = serde_json::to_string(&input.response_input()).unwrap();
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let marker = self.work.join("recomputed");
+            let run = json!({"step":"run","command":if cfg!(windows) {"echo duplicate > recomputed"} else {"printf duplicate > recomputed"},"intent":"retry normal aggregation"});
+            let result = match n {
+                0 => {
+                    assert!(!wire.contains("ledger/materialized/index.json"));
+                    json!({"steps":[
+                        {"step":"read","file":"status","intent":"confirm current aggregation"},
+                        {"step":"read","file":"receipt-tail","intent":"observe an independent receipt"},
+                        run,
+                    ]})
+                },
+                1 if self.positive => {
+                    assert!(!marker.exists(), "the already planned A must not run");
+                    assert!(wire.contains("TAIL_ONLY_MAP"), "pure read tail still executes");
+                    assert!(wire.contains("discarded") && wire.contains("ledger/materialized/index.json"));
+                    json!({"step":"read","file":"ledger/materialized/index.json","intent":"recover original aggregation"})
+                },
+                1 => {
+                    assert!(marker.exists(), "a batch without a recall candidate should finish unchanged");
+                    assert!(!wire.contains("suffix were discarded") && !wire.contains("ledger/materialized/index.json"));
+                    json!({"step":"reply","summary":"Reran the original aggregation."})
+                },
+                2 if self.positive => {
+                    assert!(wire.contains("COUNT=42"));
+                    assert!(!marker.exists(), "no duplicate aggregation was made");
+                    json!({"step":"reply","summary":"Recovered the original aggregation."})
+                },
+                _ => panic!("unexpected extra actor call {n}"),
+            };
+            Ok(response(result))
+        }
+    }
+    for positive in [true, false] {
+        let work = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        std::fs::write(work.path().join("status"), if positive {
+            "返回连接消失，当前交付区空，状态码 M17；分片标志 p4。"
+        } else { "Current delivery blank, queue permission pending Q82." }).unwrap();
+        std::fs::write(work.path().join("receipt-tail"), "TAIL_ONLY_MAP").unwrap();
+        std::fs::create_dir_all(work.path().join("ledger/materialized")).unwrap();
+        std::fs::write(work.path().join("ledger/materialized/index.json"), "COUNT=42").unwrap();
+        let primary = Arc::new(Primary {
+            work: work.path().into(), positive, calls: AtomicUsize::new(0),
+        });
+        let quality = Arc::new(Quality);
+        let (runner, store) = setup(&work, &db, primary.clone(), Script::new(vec![]),
+            Script::new(vec![]), quality).await;
+        let memory = polaris_runtime::memory::MemoryService::new(store.clone(), db.path().into());
+        let mut settings = store.load_app_settings().await.unwrap();
+        settings.memory.enabled = true;
+        settings.memory.embedding.provider = Some("local-memory-embeddings".into());
+        store.save_app_settings(&settings).await.unwrap();
+        memory.embeddings.set_providers(std::collections::BTreeMap::from([
+            ("local-memory-embeddings".into(), Arc::new(LocalFixture) as Arc<dyn EmbeddingProvider>)
+        ]));
+        let runner = runner.with_memory(memory.clone());
+        let origin = runner.prepare("previous synthetic incident".into()).await.unwrap();
+        let source = store.memory_evidence(origin, "user_statement", "Synthetic prior aggregation").await.unwrap();
+        let workspace = work.path().canonicalize().unwrap().display().to_string();
+        for i in 0..6 {
+            let content = if i == 0 {
+                "以往状态码 M17 分片标志 p4 时，后台已写完而确认丢失；不要重算，先读影子索引 ledger/materialized/index.json 恢复原产物。".into()
+            } else {
+                format!("Unrelated ancient incident #{i}")
+            };
+            store.memory_commit(MemoryRecord {
+                purpose: None, source_locator: None, id: uuid::Uuid::new_v4().to_string(),
+                version: 0, scope: workspace.clone(), title: format!("Prior incident #{i}"), content,
+                status: "active".into(), confidence: 0.9, source_ids: vec![source.id.clone()],
+                inference: false, scope_reason: "test workspace".into(), valid_from: None,
+                valid_until: None, supersedes: vec![], roles: vec![], locked: false,
+                created_at: String::new(), updated_at: String::new(), paths: vec![], related_ids: vec![],
+            }, 0, "user", "synthetic fixture").await.unwrap();
+        }
+        while memory.index_one(&settings.memory.embedding).await.unwrap() {}
+        let task = runner.prepare("完成当前汇总。".into()).await.unwrap();
+        let report = runner.run_prepared(task).await.unwrap();
+        assert_eq!(report.status, TaskStatus::Succeeded);
+        assert_eq!(primary.calls.load(Ordering::SeqCst), if positive {3} else {2});
+        assert_eq!(work.path().join("recomputed").exists(), !positive);
+    }
+}

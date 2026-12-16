@@ -499,3 +499,71 @@ async fn root_return_distinguishes_integrated_children_from_success_of_the_paren
         assert!(!facts.contains("NOT_A_RECEIPT"));
     }
 }
+
+#[tokio::test]
+async fn ordinary_read_focus_needs_complete_in_scope_host_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("new-state"),
+        "the first current observation",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("duplicate"),
+        "the first current observation",
+    )
+    .unwrap();
+    let mut ex = Probe::default().executor(dir.path());
+    let limited = ExecutorStep::Read {
+        file: "new-state".into(),
+        intent: "partial".into(),
+        offset: 0,
+        max_bytes: Some(5),
+    };
+    for step in [limited, read("missing"), read("../unapproved")] {
+        ex.execute_step(step, None).await.unwrap();
+        assert!(
+            ex.decision_frame(&mut Frame::default(), None)
+                .await
+                .is_none()
+        );
+    }
+    ex.state.assignment_private = true;
+    ex.execute_step(read("new-state"), None).await.unwrap();
+    assert!(
+        ex.decision_frame(&mut Frame::default(), None)
+            .await
+            .is_none()
+    );
+    ex.state.assignment_private = false;
+
+    ex.execute_step(read("new-state"), None).await.unwrap();
+    let mut frame = Frame::default();
+    ex.decision_frame(&mut frame, None).await.unwrap();
+    assert!(frame.local_read_decision);
+    assert_eq!(frame.decision_topic.as_deref(), Some("read"));
+    assert_eq!(
+        frame.decision_facts.as_deref(),
+        Some("the first current observation")
+    );
+    assert_eq!(ex.state.frontier.active.as_ref().unwrap().index, 4);
+    ex.execute_step(read("duplicate"), None).await.unwrap();
+    assert_eq!(ex.state.frontier.active.as_ref().unwrap().index, 4);
+    assert!(
+        ex.decision_frame(&mut Frame::default(), Some(WaitingRequest::Addressed))
+            .await
+            .is_none()
+    );
+
+    std::fs::write(
+        dir.path().join("new-state"),
+        "a changed current observation",
+    )
+    .unwrap();
+    ex.execute_step(read("new-state"), None).await.unwrap();
+    ex.decision_frame(&mut frame, None).await.unwrap();
+    assert_eq!(
+        frame.decision_facts.as_deref(),
+        Some("a changed current observation")
+    );
+}

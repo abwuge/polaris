@@ -185,6 +185,22 @@ async fn decision_page_uses_one_role_input_and_retires_even_without_optional_roo
         page(&repeat).is_none() && revoked.is_none(),
         "one unchanged page per window"
     );
+    let (new_decision, cursor, revoked) = send(
+        &role,
+        input.clone(),
+        &cursor,
+        crate::acquisition::Frame {
+            decision_topic: Some("review the orchid receipt before another operation".into()),
+            decision_facts: Some("A different observation, but still the orchid receipt.".into()),
+            ..signal.clone()
+        },
+    )
+    .await;
+    assert!(
+        page(&new_decision).is_none() && revoked.is_none()
+            && !new_decision.messages.iter().any(|m| m.content.contains("candidate page is no longer active")),
+        "a new query with the same eligible evidence must neither duplicate nor retire the page"
+    );
 
     let (mut narrowed, snapshot, revoked) = send(
         &role,
@@ -225,12 +241,7 @@ async fn decision_page_uses_one_role_input_and_retires_even_without_optional_roo
 fn decision_page_counts_quoted_utf8_against_both_wire_limits() {
     let mut sample = record("/work", "source".into());
     sample.content = "引用 \"带引号\" \\\\ 和换行\n".repeat(3);
-    let holder = decision::Current {
-        need: "same task",
-        decision: "check",
-        facts: "receipt",
-        agent: AgentId::new(),
-    };
+    let holder = decision::Current { agent: AgentId::new() };
     let page = holder
         .prepare(&[&sample], &HashMap::new(), Room::default())
         .unwrap();
@@ -260,4 +271,19 @@ fn decision_page_counts_quoted_utf8_against_both_wire_limits() {
             }
         )
         .is_none());
+}
+
+#[test]
+fn candidate_identity_ignores_ranking_but_not_revisions() {
+    let first = record("/work", "first".into());
+    let second = record("/work", "second".into());
+    let holder = decision::Current { agent: AgentId::new() };
+    let make = |rows: &[&MemoryRecord]| holder.prepare(rows, &HashMap::new(), Room::default()).unwrap();
+    let mut history = decision::History::default();
+    history.append(&mut request(), Some(make(&[&first, &second])));
+    assert!(history.active(&make(&[&second, &first])));
+    let mut revised = first.clone();
+    revised.version += 1;
+    assert!(!history.active(&make(&[&revised, &second])));
+    assert!(!history.active(&make(&[&second])));
 }

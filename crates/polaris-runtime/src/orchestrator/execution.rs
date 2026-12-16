@@ -581,10 +581,10 @@ impl RunContext {
                             return Err(error);
                         }
                     };
-                    let completion = self.execute_plan(
+                    let completion = Box::pin(self.execute_plan(
                         node, &mut executor, plan, &mut control, &conversations,
                         stop, user_seq, TokenUsage::default(), false,
-                    ).await?;
+                    )).await?;
                     if let Some(candidate) = executor.take_task_title() {
                         if title.as_ref() != Some(&candidate) {
                             match self.emit(node.id, EventKind::TaskTitleChanged { title: candidate.clone() }, None).await {
@@ -1355,8 +1355,8 @@ impl RunContext {
                                         ConversationAction::LocateMessages { .. } | ConversationAction::Search { .. } |
                                         ConversationAction::OwnedTasks | ConversationAction::FindActivity { .. }, .. }));
                             let user_seq = self.request_revision(parent).await?;
-                            self.execute_plan(parent, executor, plan, control, &conversations,
-                                &stop, user_seq, usage, true).await?;
+                            Box::pin(self.execute_plan(parent, executor, plan, control, &conversations,
+                                &stop, user_seq, usage, true)).await?;
                             if native {
                                 let verified = executor.verified_native_mutation();
                                 verified_native |= verified;
@@ -1499,7 +1499,12 @@ impl RunContext {
                 .role_message(self.task, node.id, recipients, ChatKind::Reply, commentary, None)
                 .await?;
         }
+        use crate::executor::ExecutorStep;
         let count = plan.steps.len();
+        let can_mutate = |step: &ExecutorStep| matches!(step,
+            ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. });
+        let last_effect = plan.steps.iter().rposition(can_mutate);
+        let mut read_recall = None;
         for (index, step) in plan.steps.into_iter().enumerate() {
             if index > 0 {
                 self.check_budget().await?;
@@ -1510,6 +1515,14 @@ impl RunContext {
                     return Ok(None);
                 }
             }
+            if can_mutate(&step) {
+                if let Some(focus) = read_recall.take() {
+                    executor.reconsider_batch_suffix(focus);
+                    executor.checkpoint(Some(control), None).await?;
+                    return Ok(None);
+                }
+            }
+            let is_read = matches!(&step, ExecutorStep::Read { .. });
             let (completion, failed) = self.execute_operation(
                 node, executor, step, control, conversations, stop, user_seq,
                 std::mem::take(&mut usage), waiting,
@@ -1521,6 +1534,13 @@ impl RunContext {
                     executor.checkpoint(Some(control), None).await?;
                 }
                 return Ok(None);
+            }
+            if !waiting && is_read && last_effect.is_some_and(|last| last > index) {
+                if let Some(memory) = &self.runner.memory {
+                    if let Some(focus) = executor.preview_batch_read(memory, self.task, node.id).await {
+                        read_recall = Some(focus);
+                    }
+                }
             }
         }
         Ok(None)

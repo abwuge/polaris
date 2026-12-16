@@ -7,10 +7,7 @@ pub(super) const PREFIX: &str = "Current historical candidate page (unreviewed d
 const RETIRED: &str =
     "The earlier historical candidate page is no longer active for this decision.";
 
-pub(super) struct Current<'a> {
-    pub need: &'a str,
-    pub decision: &'a str,
-    pub facts: &'a str,
+pub(super) struct Current {
     pub agent: AgentId,
 }
 
@@ -40,7 +37,7 @@ fn wire_message(payload: &str) -> String {
     serde_json::to_string(&evidence(format!("{PREFIX}{payload}"))).expect("plain evidence message")
 }
 
-impl Current<'_> {
+impl Current {
     pub(super) fn prepare(
         &self,
         candidates: &[&MemoryRecord],
@@ -58,6 +55,7 @@ impl Current<'_> {
         let mut offered = BTreeSet::new();
         let mut proofs = BTreeMap::new();
         let mut rows = Vec::new();
+        let mut identities = BTreeMap::new();
         let mut presented = Vec::new();
         for r in candidates {
             let mut item = json!({"slot":offered.len(),"version":r.version,"title":r.title,
@@ -103,14 +101,19 @@ impl Current<'_> {
                 purpose: "当前决定".into(),
                 reason: "已呈现供判断，是否采纳由当前角色决定".into(),
             });
+            // Relevance is reevaluated against the new situation. Neither
+            // changed query facts nor a different rank alone warrant replaying
+            // an unchanged set of historical quotations.
+            let slot = item.as_object_mut()?.remove("slot")?;
+            identities.insert(r.id.as_str(), hash(&item.to_string()));
+            item["slot"] = slot;
             rows.push(item);
         }
         if offered.is_empty() {
             return None;
         }
         let payload = json!({"candidates":rows}).to_string();
-        let digest =
-            hash(&serde_json::to_string(&(self.need, self.decision, self.facts, &payload)).ok()?);
+        let digest = hash(&serde_json::to_string(&identities).ok()?);
         Some(Page {
             message: evidence(format!("{PREFIX}{payload}")),
             ids: offered,

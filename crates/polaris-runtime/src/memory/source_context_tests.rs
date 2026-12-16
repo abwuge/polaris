@@ -258,7 +258,7 @@ async fn an_open_decision_page_revokes_its_old_public_antecedent_without_an_epoc
     let refs=[&row];
     let initial=SourceViews::recheck_disclosures(&s.m.store,task,agent,&refs).await.unwrap();
     assert_eq!(initial.len(),1);
-    let current=crate::memory::decision::Current {need:"verify sample",decision:"select acceptance",facts:"new sample",agent};
+    let current=crate::memory::decision::Current {agent};
     let page=current.prepare(&refs,&initial,Room::default()).unwrap();
     assert!(page.message.content.contains("The receipt had not yet been checked."));
     let mut cursor=crate::memory::decision::History::default();
