@@ -702,22 +702,14 @@ impl Executor {
             base_bytes: crate::llm::capacity::ObservedContext::base_bytes(&request),
             ..Default::default()
         };
-        let settings = self.context.clone();
-        let limits = self.model_limits;
+        let turn = crate::llm::durable::Turn::new(id, self.context.clone(), self.model_limits);
+        let generation = turn.clone();
         let client = self.client.clone();
         let infer = async move {
             crate::acquisition::FRAME
                 .scope(
                     frame,
-                    REQUESTED_MEMORY.scope(
-                        lookup,
-                        crate::llm::durable::complete_window(
-                            &settings,
-                            limits,
-                            id,
-                            client.complete(request),
-                        ),
-                    ),
+                    REQUESTED_MEMORY.scope(lookup, generation.complete(client.complete(request))),
                 )
                 .await
         };
@@ -746,7 +738,9 @@ impl Executor {
                 // Invalid arguments also need the final receipt before repair.
                 let linked = matches!(call.name.as_str(), "handoff" | "conversation_await_task")
                     || (waiting && matches!(call.name.as_str(), "done" | "deliver" | "blocked"));
-                let dispatch = !linked && native::decision(&call, tools)
+                // ToolDone and the provider's final result may arrive in the
+                // same poll. In that case drain the local commit first.
+                let dispatch = !linked && !turn.settling() && native::decision(&call, tools)
                         .and_then(|value| self.decode(&value.to_string(), waiting)).is_ok();
                 if dispatch {
                     let retain = retains_preview(std::slice::from_ref(&call));

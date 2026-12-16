@@ -7,6 +7,7 @@ use crate::Store;
 use polaris_core::{AgentId, ContextSettings, ModelLimits, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, sync::{Arc, Mutex}};
 use uuid::Uuid;
 
@@ -44,7 +45,7 @@ pub(crate) fn scoped_with_budget(
 /// A generation transaction. Contributors may stage cursors or other domain
 /// metadata; the successful provider response commits them with the window.
 /// No contributor has a write handle to the active prefix.
-struct Turn {
+pub(crate) struct Turn {
     id: Uuid,
     settings: ContextSettings,
     limits: Option<ModelLimits>,
@@ -53,12 +54,30 @@ struct Turn {
     compaction: Mutex<TokenUsage>,
     compacted: Mutex<bool>,
     reused: Mutex<bool>,
+    settling: AtomicBool,
 }
 
 impl Turn {
-    fn new(id: Uuid, settings: ContextSettings, limits: Option<ModelLimits>) -> Arc<Self> {
+    pub(crate) fn new(id: Uuid, settings: ContextSettings, limits: Option<ModelLimits>) -> Arc<Self> {
         Arc::new(Self { id, settings, limits, updates: Default::default(), revocation: Default::default(),
-            compaction: Default::default(), compacted: Default::default(), reused:Default::default() })
+            compaction: Default::default(), compacted: Default::default(), reused:Default::default(),
+            settling: AtomicBool::new(false) })
+    }
+
+    pub(crate) fn settling(&self) -> bool {
+        self.settling.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn complete<F>(
+        self: Arc<Self>, call: F,
+    ) -> (Result<LlmResponse, LlmError>, TokenUsage, bool)
+    where
+        F: std::future::Future<Output = Result<LlmResponse, LlmError>>,
+    {
+        let result = TURN.scope(self.clone(), call).await;
+        let usage = *self.compaction.lock().unwrap();
+        let compacted = *self.compacted.lock().unwrap();
+        (result, usage, compacted)
     }
 }
 
@@ -92,11 +111,7 @@ pub(crate) async fn complete_window<F>(
     settings: &ContextSettings, limits: Option<ModelLimits>, id: Uuid, call: F,
 ) -> (Result<LlmResponse,LlmError>,TokenUsage,bool)
 where F: std::future::Future<Output=Result<LlmResponse,LlmError>> {
-    let turn=Turn::new(id,settings.clone(),limits);
-    let result=TURN.scope(turn.clone(),call).await;
-    let usage=*turn.compaction.lock().unwrap();
-    let compacted=*turn.compacted.lock().unwrap();
-    (result,usage,compacted)
+    Turn::new(id, settings.clone(), limits).complete(call).await
 }
 
 /// Only one physical representation is active: native provider items, or
@@ -391,9 +406,15 @@ impl DurableTransport {
             reservation = Some(grant);
         }
         if let Some(grant) = &mut reservation { grant.mark_sending().await?; }
+        // A retry (including one after remote compaction) is another live stream.
+        TURN.with(|turn| turn.settling.store(false, Ordering::Relaxed));
         let result = if reservation.is_some() {
             polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.scope((),self.inner.complete(request)).await
         } else { self.inner.complete(request).await };
+        // After the provider returns, settlement can take SQLite's writer
+        // lock for usage or the model receipt. Never park that future behind
+        // the executor's own write. No await may precede this transition.
+        TURN.with(|turn| turn.settling.store(true, Ordering::Relaxed));
         if let Some(grant) = reservation { grant.finish(&result).await?; }
         result
     }

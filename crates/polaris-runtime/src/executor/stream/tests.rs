@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 enum Answer {
     Run(&'static str),
     Tool(&'static str, &'static str),
+    StreamedTool(&'static str, &'static str),
     Text(&'static str),
     Repeat,
 }
@@ -70,6 +71,7 @@ impl LlmClient for Model {
                 ..Default::default()
             },
         };
+        let streamed = matches!(answer, Answer::StreamedTool(..));
         match answer {
             Answer::Repeat => return Err(LlmError::Repetition),
             Answer::Run(arguments) => {
@@ -95,8 +97,11 @@ impl LlmClient for Model {
                 input.push(json!({"type":"function_call","name":call.name,"arguments":call.arguments,"call_id":call.call_id}));
                 response.tool_calls.push(call);
             }
-            Answer::Tool(name, arguments) => {
+            Answer::Tool(name, arguments) | Answer::StreamedTool(name, arguments) => {
                 let call = FunctionCall { call_id: "saved-call".into(), name: name.into(), arguments: arguments.into() };
+                if streamed {
+                    stream_event(StreamEvent::ToolDone(call.clone()));
+                }
                 input.push(json!({"type":"function_call","name":name,"arguments":arguments,"call_id":call.call_id}));
                 response.tool_calls.push(call);
             }
@@ -267,19 +272,34 @@ async fn interrupted_unsent_waiting_input_preserves_the_previous_tool_receipt() 
 
 #[tokio::test]
 async fn interrupted_main_tool_keeps_its_dispatch_and_receipt() {
+    interrupted_tool(Answer::Tool).await;
+}
+
+#[tokio::test]
+async fn completed_stream_is_durable_before_tool_dispatch() {
+    // ToolDone and the final response arrive in one poll. Pausing the
+    // latter can park the SQLite writer ahead of the action checkpoint.
+    interrupted_tool(Answer::StreamedTool).await;
+}
+
+async fn interrupted_tool(answer: fn(&'static str, &'static str) -> Answer) {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(crate::Store::open(dir.path().join("resume.db")).await.unwrap());
     let task = store.queue_task("verify".into(), dir.path().to_str().unwrap(), false).await.unwrap();
     let agent = store.agents(task).await.unwrap()[0].id;
     let model = Model::new(dir.path(), vec![
-        Answer::Tool("run", r#"{"command":"echo once>>marker","intent":"record one dispatch"}"#),
+        answer("run", r#"{"command":"echo once>>marker","intent":"record one dispatch"}"#),
         Answer::Text("recorded"),
     ]);
     let make = || {
         let client = crate::llm::durable::scoped(model.clone(), store.clone(), task, agent);
         executor(client, dir.path()).with_agent(agent).with_durable_context(store.clone(), task, agent)
     };
-    make().decide_step(None).await.unwrap();
+    let mut original = make();
+    original.decide_step(None).await.unwrap();
+    assert!(!original.streaming());
+    assert_eq!(original.take_usage().total(), 91_005);
+    drop(original);
     assert!(!model.marker.exists());
     let mut restored = make();
     assert!(restored.restore_context().await.unwrap());
