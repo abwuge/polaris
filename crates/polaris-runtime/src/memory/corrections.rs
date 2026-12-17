@@ -12,6 +12,10 @@ pub(super) const PRIVATE_KIND: &str = "assistant_private_chat_correction";
 const PROJECT_HEADER: &str = "Project correction:";
 const PRIVATE_HEADER: &str = "Remember privately for this project:";
 
+pub(in crate::memory) fn quoted_rule(quote: &str, description: &str) -> String {
+    format!("Original user wording: {quote}\nRetrieval description: {description}")
+}
+
 fn standing_chat_body(content: &str, private: bool) -> Option<&str> {
     let content = content.trim();
     let marked = if private {
@@ -125,7 +129,7 @@ impl Store {
         parts.sort();
         parts.dedup_by(|a,b|a.1==b.1);
         if parts.is_empty() { return Ok(false); }
-        let content = parts.iter().map(|(_,quote,rule)|format!("Original user wording: {quote}\nRetrieval description: {rule}")).collect::<Vec<_>>().join("\n\n");
+        let content = parts.iter().map(|(_,quote,rule)|quoted_rule(quote,rule)).collect::<Vec<_>>().join("\n\n");
         self.ingest_chat_correction_body(&mut tx, &message, &content).await?;
         let saved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE id=? AND kind=?)")
             .bind(source.to_string()).bind(PROJECT_KIND).fetch_one(&mut *tx).await?;

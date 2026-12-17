@@ -185,6 +185,7 @@ impl ReflectionBatch {
                 "id":record.id,"version":record.version,"scope":record.scope,"title":record.title,
                 "truncated":pointer,"content":if pointer { "" } else { &record.content },"status":record.status,
                 "roles":record.roles,"purpose":record.purpose,
+                "valid_from":record.valid_from,"valid_until":record.valid_until,
             })
         }).collect();
         let mut messages = vec![
@@ -653,6 +654,13 @@ impl MemoryService {
             records.iter().map(|r| r.id.as_str())).await?;
         records.retain(|r| !r.id.starts_with(super::store::CHAT_CORRECTION_PREFIX)
             || (r.scope == *project && allowed.contains(&r.id)));
+        // Compare against the same current claims that recall would expose,
+        // not an older statement hidden by a later correction.
+        let now = Utc::now();
+        records.retain(|r| r.roles.is_empty() && super::valid(r, now).is_none());
+        let superseded: std::collections::HashSet<_> = records.iter()
+            .flat_map(|r| r.supersedes.iter().cloned()).collect();
+        records.retain(|r| !superseded.contains(&r.id));
         let mut existing = reflection_candidates(&batch.goal, evidence, records);
         // Existing decisions compete for the remaining request space. When
         // no provider cap is known, amortize at most the fixed request prefix
@@ -775,6 +783,18 @@ impl MemoryService {
                     }
                 }
                 if witnesses.is_empty() { return Ok(None); }
+                if proposal.revision == RevisionIntent::Correction
+                    && proposal.purpose == Some(MemoryPurpose::UserPreference)
+                    && proposal.action != "archive"
+                {
+                    // The exact user wording remains visibly distinct from the
+                    // model's summary, as it does in direct chat capture.
+                    if let Some((_, _, wording)) = &cause {
+                        if proposal.content.trim() != wording.trim() {
+                            proposal.content = super::store::quoted_rule(wording, proposal.content.trim());
+                        }
+                    }
+                }
                 if causal {
                     let (Some((_,_,observed)), Some((kind, effect))) = (cause,consequence) else { return Ok(None); };
                     if proposal.future_action.trim().is_empty() || observed.trim()==effect.trim() { return Ok(None); }

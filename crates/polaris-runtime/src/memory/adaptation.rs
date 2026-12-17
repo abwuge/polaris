@@ -8,6 +8,7 @@ use crate::{
     Store,
 };
 use chrono::{DateTime, Utc};
+use futures_util::TryStreamExt;
 use polaris_core::{MemoryPurpose, MemoryRecord, MemoryRevision, MemoryStability};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, Sqlite, Transaction};
@@ -85,18 +86,17 @@ pub(super) async fn stability(
 ) -> Result<MemoryStability> {
     // Sources intentionally survive every edit for provenance. Only count
     // ones introduced for this assertion, not evidence for its opposite.
-    let history: Vec<String> = sqlx::query_scalar(
+    let mut history = sqlx::query_scalar::<_, String>(
         "SELECT body FROM memory_revisions WHERE memory_id=? AND version<=? ORDER BY version DESC",
     )
     .bind(&record.id)
     .bind(record.version)
-    .fetch_all(&mut **tx)
-    .await?;
+    .fetch(&mut **tx);
     let mut basis = record.version;
     let mut manual = false;
     let mut at = date(&record.updated_at)?;
     let mut previous = Vec::new();
-    for body in history {
+    while let Some(body) = history.try_next().await? {
         let revision: MemoryRevision = serde_json::from_str(&body)?;
         if !same_claim(record, &revision.record) {
             previous = revision.record.source_ids;
@@ -106,6 +106,7 @@ pub(super) async fn stability(
         manual = revision.actor == "user";
         at = date(&revision.created_at)?;
     }
+    drop(history);
     let support: Vec<(String, String)> = sqlx::query_as(
         "SELECT e.task_id,json_extract(e.body,'$.created_at')
          FROM memory_sources s JOIN memory_evidence e ON e.id=s.source_id
@@ -119,11 +120,17 @@ pub(super) async fn stability(
          WHERE c.memory_id=? AND c.version BETWEEN ? AND ?",
     ).bind(&record.id).bind(serde_json::to_string(&previous)?).bind(&record.id)
         .bind(basis).bind(record.version).fetch_all(&mut **tx).await?;
+    // A delayed maintenance job must not make its source newer than a
+    // correction that arrived while it was queued. A direct manual edit,
+    // on the other hand, is itself fresh evidence at the time of the edit.
+    let captured = basis == 1 && record.id.starts_with(super::store::CHAT_CORRECTION_PREFIX);
+    let mut latest = (manual && !captured).then_some(at);
     let mut tasks = HashSet::new();
     for (id, time) in support {
         tasks.insert(id);
-        at = at.max(date(&time)?);
+        latest = latest.max(Some(date(&time)?));
     }
+    at = latest.unwrap_or(at);
     if let Some(start) = &record.valid_from {
         at = at.max(date(start)?);
     }
@@ -306,7 +313,9 @@ pub(super) async fn decide(
         }
         let id: String = row.get("id");
         if prior {
-            supporting.push(id);
+            if kind != "project_chat_correction" {
+                supporting.push(id);
+            }
         } else {
             fresh.push(id);
         }
@@ -359,10 +368,13 @@ impl MemoryService {
             return Ok(false);
         }
         let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM memory_records
+            "WITH earliest(cutoff) AS (SELECT julianday(?) - ?)
+             SELECT id FROM memory_records r, earliest
              WHERE status IN ('active','tentative','conflict')
-               AND julianday(json_extract(body,'$.created_at')) < julianday(?) - ?
-             ORDER BY rowid",
+               AND (julianday(json_extract(body,'$.created_at')) < cutoff OR EXISTS(
+                   SELECT 1 FROM memory_sources s JOIN memory_evidence e ON e.id=s.source_id
+                   WHERE s.memory_id=r.id AND julianday(json_extract(e.body,'$.created_at')) < cutoff))
+             ORDER BY r.rowid",
         )
         .bind(now.to_rfc3339())
         .bind(MIN_HALF_LIFE_DAYS)
@@ -370,7 +382,10 @@ impl MemoryService {
         .await?;
         tx.commit().await?;
         for id in ids {
-            let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+            // A deferred transaction does not take the writer lock just to
+            // inspect a retained claim. A racing write invalidates the snapshot,
+            // so a later maintenance pass retries rather than overwriting it.
+            let mut tx = self.store.pool.begin().await?;
             if !dreaming::idle(&mut tx).await? {
                 return Ok(false);
             }

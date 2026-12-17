@@ -635,3 +635,108 @@ async fn consolidation_preserves_frozen_project_and_private_disclosure_after_met
             .unwrap());
     }
 }
+
+#[tokio::test]
+async fn queued_reflection_uses_observation_order_not_the_time_the_queue_drains() {
+    let (tmp, m, t) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let first = m
+        .store
+        .memory_evidence(t, "user_statement", "交付时平滑重启")
+        .await
+        .unwrap();
+    let next_task = task(&m, project).await;
+    let reversal = m
+        .store
+        .memory_evidence(next_task, "user_statement", "以后仅给我安装包")
+        .await
+        .unwrap();
+    // Both statements arrived before reflection started.
+    let mut item = record(project, first.id.clone());
+    item.content = first.content.clone();
+    item.purpose = Some(MemoryPurpose::UserPreference);
+    let item = m
+        .store
+        .memory_commit(item, 0, "agent", "delayed job")
+        .await
+        .unwrap()
+        .after;
+    assert_eq!(
+        profile(&m, &item.id).await.last_supported_at,
+        first.created_at
+    );
+    let proposed = revision(&item, &reversal, RevisionIntent::Correction);
+    submit(&m, next_task, project, proposed, &[]).await;
+    let changed = m.store.memory_record(&item.id).await.unwrap();
+    assert_eq!(changed.version, 2);
+    assert!(changed.content.contains(&reversal.content));
+    assert!(changed.content.contains("Retrieval description:"));
+    assert_eq!(
+        profile(&m, &item.id).await.last_supported_at,
+        reversal.created_at
+    );
+    // A later manual change is itself a new observation; a stale proposal
+    // must not beat it even if maintenance retries the task.
+    let mut manual = changed.clone();
+    manual.content = "以后交付压缩包".into();
+    let manual = m
+        .store
+        .memory_commit(manual, 2, "user", "edit")
+        .await
+        .unwrap()
+        .after;
+    submit(
+        &m,
+        next_task,
+        project,
+        revision(&manual, &reversal, RevisionIntent::Correction),
+        &[],
+    )
+    .await;
+    assert_eq!(m.store.memory_record(&item.id).await.unwrap().version, 3);
+}
+
+#[tokio::test]
+async fn different_challenges_and_withdrawn_evidence_do_not_vote_together() {
+    let (tmp, m, first) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let item = preference(&m, project).await;
+    for i in 0..4 {
+        let t = if i == 0 {
+            first
+        } else {
+            task(&m, project).await
+        };
+        let source = m
+            .store
+            .memory_evidence(t, "user_statement", &format!("项目交付惯例 {i}"))
+            .await
+            .unwrap();
+        let mut p = revision(&item, &source, RevisionIntent::Ongoing);
+        if i == 1 {
+            p.content = "交付时只提交源码。".into();
+        }
+        submit(&m, t, project, p, &[]).await;
+        if i == 0 {
+            m.store.set_memory_task_enabled(t, false).await.unwrap();
+        }
+    }
+    assert_eq!(m.store.memory_record(&item.id).await.unwrap().version, 1);
+    let t = task(&m, project).await;
+    let source = m
+        .store
+        .memory_evidence(t, "user_statement", "维持原来的重启方式")
+        .await
+        .unwrap();
+    let mut p = revision(&item, &source, RevisionIntent::Confirmation);
+    p.content = "A confirmation must never replace the text.".into();
+    submit(&m, t, project, p, &[]).await;
+    let confirmed = m.store.memory_record(&item.id).await.unwrap();
+    assert_eq!(confirmed.content, item.content);
+    assert_eq!(confirmed.source_ids, [source.id]);
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_challenges")
+        .fetch_one(&m.store.pool)
+        .await
+        .unwrap();
+    assert_eq!(pending, 0);
+}

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 #[path = "corrections.rs"]
 mod corrections;
-pub(super) use corrections::CHAT_CORRECTION_PREFIX;
+pub(super) use corrections::{quoted_rule, CHAT_CORRECTION_PREFIX};
 use corrections::{PRIVATE_KIND, PROJECT_KIND};
 
 impl Store {
