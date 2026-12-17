@@ -37,6 +37,8 @@ impl OperationVerification {
             ExecutorStep::Conversation { action: ConversationAction::Send { .. }
                 | ConversationAction::RecordTodo { .. }
                 | ConversationAction::UpdateTodo { .. }
+                | ConversationAction::AutonomousPublishItem { .. }
+                | ConversationAction::AutonomousUpdateSettings { .. }
                 | ConversationAction::StartTask { .. }
                 | ConversationAction::StopTask { .. }, .. } => self.require("external state change"),
             _ => {}

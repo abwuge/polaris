@@ -4,6 +4,7 @@
 //! server for Polaris clients.
 
 pub mod app;
+pub mod autonomous;
 pub mod maintenance;
 pub mod paths;
 pub mod runtime_pool;

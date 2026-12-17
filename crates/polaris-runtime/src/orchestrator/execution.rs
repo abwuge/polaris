@@ -42,6 +42,8 @@ fn pending_effect(step: &crate::executor::ExecutorStep) -> Option<String> {
             action: crate::conversations::ConversationAction::Send { .. }
                 | crate::conversations::ConversationAction::RecordTodo { .. }
                 | crate::conversations::ConversationAction::UpdateTodo { .. }
+                | crate::conversations::ConversationAction::AutonomousPublishItem { .. }
+                | crate::conversations::ConversationAction::AutonomousUpdateSettings { .. }
                 | crate::conversations::ConversationAction::StartTask { .. }
                 | crate::conversations::ConversationAction::StopTask { .. },
             intent,
@@ -1374,7 +1376,10 @@ impl RunContext {
                         _ => {
                             use crate::conversations::ConversationAction;
                             let native = matches!(plan.steps.as_slice(), [ExecutorStep::Conversation {
-                                action: ConversationAction::UpdateTodo { .. } | ConversationAction::RecordTodo { .. }, .. }]);
+                                action: ConversationAction::UpdateTodo { .. }
+                                    | ConversationAction::RecordTodo { .. }
+                                    | ConversationAction::AutonomousPublishItem { .. }
+                                    | ConversationAction::AutonomousUpdateSettings { .. }, .. }]);
                             let read_only = plan.steps.iter().all(|step| matches!(step,
                                 ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } |
                                 ExecutorStep::Recall { .. } | ExecutorStep::Report { .. } |

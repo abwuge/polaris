@@ -390,12 +390,26 @@ pub async fn handle_text_connection(
             Command::BeginAccountLogin {
                 protocol,
                 provider_id,
+                mode,
             } => {
                 let mut login = state.login.lock().await;
                 if let Some(prev) = login.take() {
+                    if let Some(aid) = &prev.attempt_id {
+                        if let Ok(provider) = state.models.provider(&prev.connection.protocol) {
+                            let _ = provider.cancel_login(aid).await;
+                        }
+                    }
                     prev.task.abort();
                     let _ = prev.task.await;
                 }
+                let sdk_mode = mode.map(|m| match m {
+                    polaris_protocol::AccountLoginMode::Browser => {
+                        polaris_plugin_sdk::llm::models::AccountLoginMode::Browser
+                    }
+                    polaris_protocol::AccountLoginMode::Code => {
+                        polaris_plugin_sdk::llm::models::AccountLoginMode::Code
+                    }
+                });
                 let begin = async {
                     if let Some(id) = &provider_id {
                         anyhow::ensure!(
@@ -403,14 +417,25 @@ pub async fn handle_text_connection(
                             "账号连接方式不匹配"
                         );
                     }
-                    state.models.provider(&protocol)?.begin(provider_id).await
+                    state
+                        .models
+                        .provider(&protocol)?
+                        .begin_with_mode(provider_id, sdk_mode)
+                        .await
                 }
                 .await;
                 match begin {
                     Ok(attempt) => {
                         let attempt_id = uuid::Uuid::new_v4();
                         let url = (!attempt.url.is_empty()).then_some(attempt.url);
-                        reply.send(ServerEvent::AccountLoginStarted { url: url.clone() });
+                        let needs_code = attempt.needs_code.then_some(true);
+                        let detected_email = attempt.detected_email;
+                        let worker_attempt_id = attempt.attempt_id;
+                        reply.send(ServerEvent::AccountLoginStarted {
+                            url: url.clone(),
+                            needs_code,
+                            detected_email: detected_email.clone(),
+                        });
                         let app = state.clone();
                         let task = tokio::spawn(async move {
                             let result = async {
@@ -449,15 +474,54 @@ pub async fn handle_text_connection(
                         });
                         *login = Some(PendingLogin {
                             id: attempt_id,
-                            connection: PendingAccountLogin { protocol, url },
+                            attempt_id: worker_attempt_id,
+                            connection: PendingAccountLogin {
+                                protocol,
+                                url,
+                                needs_code,
+                                detected_email,
+                            },
                             task,
                         });
                     }
                     Err(e) => reply.error(e),
                 }
             }
+            Command::SubmitAccountLoginCode { code } => {
+                let target = {
+                    let login = state.login.lock().await;
+                    login.as_ref().map(|pending| {
+                        (
+                            pending.connection.protocol.clone(),
+                            pending.connection.needs_code,
+                            pending.attempt_id.clone(),
+                        )
+                    })
+                };
+                let result = async {
+                    let (protocol, needs_code, aid) =
+                        target.ok_or_else(|| anyhow::anyhow!("当前没有进行中的登录请求"))?;
+                    anyhow::ensure!(needs_code == Some(true), "当前登录方式不需要输入授权码");
+                    let aid = aid.ok_or_else(|| anyhow::anyhow!("当前登录尝试不支持授权码"))?;
+                    state
+                        .models
+                        .provider(&protocol)?
+                        .submit_login_code(&aid, &code)
+                        .await
+                }
+                .await;
+                match result {
+                    Ok(()) => reply.ok(),
+                    Err(e) => reply.error(e),
+                }
+            }
             Command::CancelAccountLogin => {
                 if let Some(login) = state.login.lock().await.take() {
+                    if let Some(aid) = &login.attempt_id {
+                        if let Ok(provider) = state.models.provider(&login.connection.protocol) {
+                            let _ = provider.cancel_login(aid).await;
+                        }
+                    }
                     login.task.abort();
                     let _ = login.task.await;
                     state.broadcast_global(ServerEvent::ProvidersChanged);
@@ -805,6 +869,112 @@ pub async fn handle_text_connection(
                 }
                 Err(e) => reply.error(e),
             },
+            Command::GetAutonomousSnapshot => {
+                match crate::autonomous::build_autonomous_snapshot(&state).await {
+                    Ok(snapshot) => {
+                        reply.send(ServerEvent::AutonomousSnapshot {
+                            snapshot: Box::new(snapshot),
+                        });
+                    }
+                    Err(e) => reply.error(e),
+                }
+            }
+            Command::StartAutonomousOnboarding {
+                request_id,
+                workspace,
+                initial_message,
+            } => {
+                match crate::autonomous::start_autonomous_onboarding(
+                    &state,
+                    request_id,
+                    workspace,
+                    initial_message,
+                )
+                .await
+                {
+                    Ok(task_id) => {
+                        reply.send(ServerEvent::TaskStarted { task_id });
+                        state.broadcast_global(ServerEvent::TasksChanged);
+                        state.broadcast_global(ServerEvent::AutonomousChanged);
+                    }
+                    Err(error) if error.is::<Cutover>() => break,
+                    Err(error) => reply.error(error),
+                }
+            }
+            Command::DismissAutonomousOnboarding => {
+                match state
+                    .store
+                    .update_autonomous_settings(polaris_runtime::autonomous::AutonomousSettingsPatch {
+                        onboarding_dismissed: Some(true),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(_) => {
+                        reply.ok();
+                        state.broadcast_global(ServerEvent::SettingsChanged);
+                        state.broadcast_global(ServerEvent::AutonomousChanged);
+                    }
+                    Err(e) => reply.error(e),
+                }
+            }
+            Command::SetAutonomousLaunchpadStyle { style } => {
+                match state
+                    .store
+                    .update_autonomous_settings(polaris_runtime::autonomous::AutonomousSettingsPatch {
+                        launchpad_style: Some(style),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(_) => {
+                        reply.ok();
+                        state.broadcast_global(ServerEvent::SettingsChanged);
+                        state.broadcast_global(ServerEvent::AutonomousChanged);
+                    }
+                    Err(e) => reply.error(e),
+                }
+            }
+            Command::ActOnAutonomousItem {
+                id,
+                action,
+                note,
+                request_id,
+            } => {
+                match crate::autonomous::act_on_autonomous_item(
+                    &state, id, action, note, request_id,
+                )
+                .await
+                {
+                    Ok((item, started_task)) => {
+                        if let Some(task_id) = started_task {
+                            reply.send(ServerEvent::TaskStarted { task_id });
+                            state.broadcast_global(ServerEvent::AutonomousItemUpdated {
+                                item: Box::new(item),
+                            });
+                            state.broadcast_global(ServerEvent::TasksChanged);
+                            state.broadcast_global(ServerEvent::AutonomousChanged);
+                        } else {
+                            reply.send(ServerEvent::AutonomousItemUpdated {
+                                item: Box::new(item),
+                            });
+                            state.broadcast_global(ServerEvent::AutonomousChanged);
+                        }
+                    }
+                    Err(error) if error.is::<Cutover>() => break,
+                    Err(error) => reply.error(error),
+                }
+            }
+            Command::TriggerAutonomousCycle => {
+                let service = crate::autonomous::AutonomousService::new(state.clone());
+                match service.run_cycle().await {
+                    Ok(_) => {
+                        reply.ok();
+                        state.broadcast_global(ServerEvent::AutonomousChanged);
+                    }
+                    Err(e) => reply.error(e),
+                }
+            }
             Command::UpsertProvider(profile) => match async {
                 if let Some(url) = &profile.model_catalog_url {
                     polaris_api_models::catalog::validate_url(&profile.endpoint, url)?;
@@ -855,6 +1025,7 @@ pub async fn handle_text_connection(
                     Ok(()) => {
                         reply.ok();
                         state.broadcast_global(ServerEvent::SettingsChanged);
+                        state.broadcast_global(ServerEvent::AutonomousChanged);
                     }
                     Err(e) => reply.error(e),
                 }
@@ -918,6 +1089,7 @@ async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
         .map(|row| TaskRow {
             id: row.id,
             temporary: row.temporary,
+            autonomous: row.autonomous,
             archived_at: row.archived_at,
             unread: row.unread,
             owner: row.owner,
@@ -947,6 +1119,10 @@ async fn build_provider_list(state: &AppState) -> anyhow::Result<Vec<ProviderLis
         });
     }
     Ok(result)
+}
+
+pub(crate) async fn has_ready_provider(state: &AppState) -> anyhow::Result<bool> {
+    Ok(build_provider_list(state).await?.iter().any(|p| p.ready))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -979,6 +1155,54 @@ async fn start_task(
     temporary: bool,
     images: InitialImages<'_>,
     reasoning: Option<TaskReasoning>,
+) -> anyhow::Result<TaskId> {
+    start_task_with_autonomous(
+        state,
+        (request_id, signature),
+        goal_text,
+        workspace,
+        use_memory,
+        temporary,
+        images,
+        reasoning,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn start_autonomous_task(
+    state: &AppState,
+    request: (TaskId, &str),
+    goal_text: String,
+    workspace: std::path::PathBuf,
+    use_memory: bool,
+    temporary: bool,
+) -> anyhow::Result<TaskId> {
+    start_task_with_autonomous(
+        state,
+        request,
+        goal_text,
+        workspace,
+        use_memory,
+        temporary,
+        InitialImages::Pasted(&[]),
+        None,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_task_with_autonomous(
+    state: &AppState,
+    (request_id, signature): (TaskId, &str),
+    goal_text: String,
+    workspace: std::path::PathBuf,
+    use_memory: bool,
+    temporary: bool,
+    images: InitialImages<'_>,
+    reasoning: Option<TaskReasoning>,
+    autonomous: bool,
 ) -> anyhow::Result<TaskId> {
     let digest = images.digest(signature);
     let mut admission = state.pool.maintenance.admission().await;
@@ -1013,9 +1237,15 @@ async fn start_task(
     let workspace = std::fs::canonicalize(workspace)?;
     let workspace_text = workspace.display().to_string();
     let (orchestrator, initial) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
-    let task_id = state.store.create_submitted_task_with_digest(
-        request_id, &digest, goal_text, &workspace_text, use_memory, temporary, TaskStatus::Running, images, Some(&initial),
-    ).await?;
+    let task_id = if autonomous {
+        state.store.create_submitted_autonomous_task_with_digest(
+            request_id, &digest, goal_text, &workspace_text, use_memory, temporary, TaskStatus::Running, images, Some(&initial),
+        ).await?
+    } else {
+        state.store.create_submitted_task_with_digest(
+            request_id, &digest, goal_text, &workspace_text, use_memory, temporary, TaskStatus::Running, images, Some(&initial),
+        ).await?
+    };
     state.pool.set_cancel(task_id, orchestrator.cancel_handle()).await;
     let activity = state.pool.maintenance.activity();
     drop(admission);
@@ -4111,5 +4341,371 @@ mod memory_protocol_tests {
         );
         drop(tx);
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn autonomous_ws_commands_onboarding_items_watcher_and_cycle_end_to_end() {
+        use polaris_core::{
+            AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind, AutonomousItemStatus,
+            AutonomousLaunchpadStyle, BillingKind, ProjectTodo,
+        };
+        use polaris_runtime::llm::{
+            models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse,
+        };
+
+        #[derive(Clone, Default)]
+        struct QuickModel {
+            seen_goals: Arc<tokio::sync::Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for QuickModel {
+            fn protocols(&self) -> Vec<&str> {
+                vec!["test"]
+            }
+            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+                Ok(Arc::new(self.clone()))
+            }
+        }
+        #[async_trait::async_trait]
+        impl LlmClient for QuickModel {
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                let joined: String = request
+                    .messages
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.seen_goals.lock().await.push(joined);
+                Ok(LlmResponse {
+                    text: r#"{"step":"done","summary":"Autonomous turn completed."}"#.into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    replay: None,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        let profile = ProviderProfile {
+            id: "local-test".into(),
+            name: "Local Test".into(),
+            protocol: "test".into(),
+            endpoint: "http://127.0.0.1:11434/v1".into(),
+            model_catalog_url: None,
+            default_model: "mock-model".into(),
+        };
+        store.put_provider(&profile).await.unwrap();
+        let mut settings = AppSettings::default();
+        settings.primary_provider = profile.id.clone();
+        store.save_app_settings(&settings).await.unwrap();
+
+        let model = QuickModel::default();
+        let models = Arc::new(polaris_runtime::llm::models::Models::new(
+            store.clone(),
+            vec![Arc::new(model.clone())],
+        ));
+        let memory = polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into())
+            .with_models(models.clone());
+        let (global_tx, mut global_rx) = broadcast::channel(64);
+        let state = AppState {
+            plugins: None,
+            models,
+            store: store.clone(),
+            login: Arc::new(tokio::sync::Mutex::new(None)),
+            memory,
+            pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            global_tx,
+            token: "test-token".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+
+        let watcher = crate::autonomous::spawn_autonomous_watcher(state.clone());
+        let auto_service = crate::autonomous::AutonomousService::new(state.clone());
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let auto_job = auto_service.start_until(stop_rx);
+
+        let (tx, mut rx, connection) = connect_test_client(state.clone()).await;
+
+        // 1. Initial snapshot: needs_onboarding = true, host = None (telemetry OFF), Local provider detected.
+        let ServerEvent::AutonomousSnapshot { snapshot } =
+            roundtrip(&tx, &mut rx, 2, Command::GetAutonomousSnapshot).await
+        else {
+            panic!("expected AutonomousSnapshot");
+        };
+        assert!(!snapshot.settings.enabled);
+        assert!(!snapshot.settings.host_telemetry_enabled);
+        assert!(snapshot.needs_onboarding);
+        assert!(snapshot.host.is_none());
+        assert_eq!(snapshot.providers.len(), 1);
+        assert_eq!(snapshot.providers[0].billing, BillingKind::Local);
+
+        // 2. Launchpad style update.
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                3,
+                Command::SetAutonomousLaunchpadStyle {
+                    style: AutonomousLaunchpadStyle::Dock
+                }
+            )
+            .await,
+            ServerEvent::Ok { .. }
+        ));
+        assert_eq!(
+            store.load_app_settings().await.unwrap().autonomous.launchpad_style,
+            AutonomousLaunchpadStyle::Dock
+        );
+
+        // 3. Dismiss onboarding leaves enabled & host_telemetry_enabled OFF.
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 4, Command::DismissAutonomousOnboarding).await,
+            ServerEvent::Ok { .. }
+        ));
+        let ServerEvent::AutonomousSnapshot { snapshot } =
+            roundtrip(&tx, &mut rx, 5, Command::GetAutonomousSnapshot).await
+        else {
+            panic!("expected AutonomousSnapshot");
+        };
+        assert!(!snapshot.needs_onboarding);
+        assert!(!snapshot.settings.enabled);
+        assert!(!snapshot.settings.host_telemetry_enabled);
+        assert!(snapshot.settings.onboarding_dismissed);
+
+        // 4. StartAutonomousOnboarding creates a real first-class task marked autonomous = true.
+        let onboard_req = Uuid::new_v4();
+        let ServerEvent::TaskStarted { task_id: onboard_id } = roundtrip(
+            &tx,
+            &mut rx,
+            6,
+            Command::StartAutonomousOnboarding {
+                request_id: onboard_req,
+                workspace: Some(workspace.clone()),
+                initial_message: Some("Please only preview changes first.".into()),
+            },
+        )
+        .await
+        else {
+            panic!("expected TaskStarted");
+        };
+        // Replay with same request_id returns same task_id.
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                7,
+                Command::StartAutonomousOnboarding {
+                    request_id: onboard_req,
+                    workspace: Some(workspace.clone()),
+                    initial_message: Some("Please only preview changes first.".into()),
+                }
+            )
+            .await,
+            ServerEvent::TaskStarted { task_id } if task_id == onboard_id
+        ));
+
+        let ServerEvent::TaskList { tasks } =
+            roundtrip(&tx, &mut rx, 8, Command::ListTasks).await
+        else {
+            panic!("expected TaskList");
+        };
+        let row = tasks.iter().find(|t| t.id == onboard_id).unwrap();
+        assert!(row.autonomous);
+
+        // Wait for onboarding task to finish.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (task, _) = store.get_task(onboard_id).await.unwrap();
+                if task.status != TaskStatus::Running {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let goals = model.seen_goals.lock().await.clone();
+        assert!(goals.iter().any(|g| g.contains("Local Test") && g.contains("Please only preview changes first.")));
+
+        // 5. Publishing an unread AutonomousItem triggers AlertKind::AutonomousItemReady via watcher.
+        let now = chrono::Utc::now();
+        let preview_item = AutonomousItem {
+            id: Uuid::new_v4(),
+            kind: AutonomousItemKind::Preview,
+            status: AutonomousItemStatus::Active,
+            workspace: Some(workspace.canonicalize().unwrap().to_string_lossy().into_owned()),
+            task_id: Some(onboard_id),
+            title: "Improve docs".into(),
+            summary: "Draft diff preview".into(),
+            cost_summary: Some("100 tokens".into()),
+            preview_artifact_id: None,
+            preview_html: Some("<p>Preview</p>".into()),
+            quick_replies: vec!["Accept".into(), "Dismiss".into()],
+            commit_sha: None,
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        store.put_autonomous_item(&preview_item).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(ServerEvent::Alert {
+                    kind: AlertKind::AutonomousItemReady,
+                    payload,
+                    ..
+                }) = global_rx.recv().await
+                {
+                    if payload["item_id"] == preview_item.id.to_string() {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("AutonomousItemReady alert should be emitted");
+
+        // 6. ActOnAutonomousItem: Open clears unread; Accept on Preview resumes backing task & emits TaskStarted.
+        let ServerEvent::AutonomousItemUpdated { item: opened } = roundtrip(
+            &tx,
+            &mut rx,
+            9,
+            Command::ActOnAutonomousItem {
+                id: preview_item.id,
+                action: AutonomousFeedbackKind::Open,
+                note: None,
+                request_id: None,
+            },
+        )
+        .await
+        else {
+            panic!("expected AutonomousItemUpdated for Open");
+        };
+        assert!(!opened.unread);
+
+        let ServerEvent::TaskStarted { task_id: resumed_id } = roundtrip(
+            &tx,
+            &mut rx,
+            10,
+            Command::ActOnAutonomousItem {
+                id: preview_item.id,
+                action: AutonomousFeedbackKind::Accept,
+                note: Some("Ship it".into()),
+                request_id: Some(Uuid::new_v4()),
+            },
+        )
+        .await
+        else {
+            panic!("expected TaskStarted for Accept on Preview");
+        };
+        assert_eq!(resumed_id, onboard_id);
+        assert_eq!(
+            store.get_autonomous_item(preview_item.id).await.unwrap().unwrap().status,
+            AutonomousItemStatus::Accepted
+        );
+        // Wait for follow-up turn (dispatched via pending chat) to actually run and settle.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let pending = store.tasks_with_pending_chat().await.unwrap();
+                let active = store.count_active_autonomous_tasks().await.unwrap();
+                if pending.is_empty() && active == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 7. ActOnAutonomousItem: Dismiss records feedback & marks Dismissed.
+        let topic_item = AutonomousItem {
+            id: Uuid::new_v4(),
+            kind: AutonomousItemKind::Topic,
+            status: AutonomousItemStatus::Active,
+            workspace: Some(workspace.canonicalize().unwrap().to_string_lossy().into_owned()),
+            task_id: None,
+            title: "Old topic".into(),
+            summary: "Consider revisiting".into(),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: None,
+            quick_replies: vec![],
+            commit_sha: None,
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        store.put_autonomous_item(&topic_item).await.unwrap();
+        let ServerEvent::AutonomousItemUpdated { item: dismissed } = roundtrip(
+            &tx,
+            &mut rx,
+            11,
+            Command::ActOnAutonomousItem {
+                id: topic_item.id,
+                action: AutonomousFeedbackKind::Dismiss,
+                note: None,
+                request_id: None,
+            },
+        )
+        .await
+        else {
+            panic!("expected AutonomousItemUpdated for Dismiss");
+        };
+        assert_eq!(dismissed.status, AutonomousItemStatus::Dismissed);
+        assert!(store.list_recent_autonomous_feedback(0, 20).await.unwrap().len() >= 3);
+
+        // 8. Enable autonomous assistance + add open ProjectTodo, then TriggerAutonomousCycle.
+        store
+            .update_autonomous_settings(polaris_runtime::autonomous::AutonomousSettingsPatch {
+                enabled: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ws_canon = workspace.canonicalize().unwrap().to_string_lossy().into_owned();
+        store
+            .create_project_todo(ProjectTodo {
+                id: Uuid::new_v4(),
+                workspace: ws_canon.clone(),
+                title: "Audit test coverage".into(),
+                description: "Add missing edge case checks".into(),
+                source: None,
+                closed: false,
+            })
+            .await
+            .unwrap();
+        let tasks_before = store.list_tasks().await.unwrap().len();
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 12, Command::TriggerAutonomousCycle).await,
+            ServerEvent::Ok { .. }
+        ));
+        let tasks_after = store.list_tasks().await.unwrap().len();
+        assert_eq!(tasks_after, tasks_before + 1);
+
+        // Wait for the spawned autonomous task to settle so cleanup is clean.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if store.count_active_autonomous_tasks().await.unwrap() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 9. Cooperative stop of AutonomousService joins cleanly.
+        stop_tx.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), auto_job)
+            .await
+            .unwrap()
+            .unwrap();
+        watcher.abort();
+        drop(tx);
+        connection.await.unwrap();
     }
 }

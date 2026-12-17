@@ -85,6 +85,35 @@ pub enum ConversationAction {
     },
     GetTodo { id: uuid::Uuid },
     UpdateTodo { id: uuid::Uuid, title: String, description: String, closed: bool },
+    AutonomousPublishItem {
+        kind: polaris_core::AutonomousItemKind,
+        title: String,
+        summary: String,
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        cost_summary: Option<String>,
+        #[serde(default)]
+        preview_artifact_id: Option<uuid::Uuid>,
+        #[serde(default)]
+        preview_html: Option<String>,
+        #[serde(default)]
+        quick_replies: Vec<String>,
+        #[serde(default)]
+        commit_sha: Option<String>,
+    },
+    AutonomousUpdateSettings {
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        host_telemetry_enabled: Option<bool>,
+        #[serde(default)]
+        onboarding_dismissed: Option<bool>,
+        #[serde(default)]
+        launchpad_style: Option<polaris_core::AutonomousLaunchpadStyle>,
+        #[serde(default, deserialize_with = "deserialize_optional_nullable_u64")]
+        daily_token_budget: Option<Option<u64>>,
+    },
     StartTask {
         request_id: TaskId,
         goal: String,
@@ -103,6 +132,15 @@ pub enum ConversationAction {
 }
 
 fn use_memory_default() -> bool { true }
+
+fn deserialize_optional_nullable_u64<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<u64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer).map(Some)
+}
 
 /// Internal dispatcher, not the public user-submission endpoint.
 #[derive(Clone, Copy, Debug)]
@@ -223,6 +261,104 @@ impl ConversationAccess<'_> {
                 let readback = self.store.project_todo(*id).await?;
                 if readback != saved { return Err(StoreError::Invalid("待办更新回读不一致".into())); }
                 Ok(json!({"status":"updated","todo":readback,"verified":true}))
+            }
+            ConversationAction::AutonomousPublishItem {
+                kind,
+                title,
+                summary,
+                workspace,
+                cost_summary,
+                preview_artifact_id,
+                preview_html,
+                quick_replies,
+                commit_sha,
+            } => {
+                let title = self.store.redact(title).await.trim().to_owned();
+                let summary = self.store.redact(summary).await.trim().to_owned();
+                if title.is_empty() || title.chars().count() > 200 || title.chars().any(char::is_control) {
+                    return Err(StoreError::Invalid("卡片标题须为 1–200 字的单行文字".into()));
+                }
+                if summary.is_empty() || summary.len() > 32 * 1024 {
+                    return Err(StoreError::Invalid("卡片摘要不能为空且不超过 32 KB".into()));
+                }
+                let resolved_workspace = match workspace.as_deref().map(str::trim) {
+                    Some(ws) if !ws.is_empty() => Some(ws.to_owned()),
+                    _ => self.store.get_task(self.current).await.ok().map(|(_, ws)| ws),
+                };
+                let cost_summary = match cost_summary {
+                    Some(text) if !text.trim().is_empty() => {
+                        Some(self.store.redact(text).await.trim().to_owned())
+                    }
+                    _ => None,
+                };
+                let preview_html = match preview_html {
+                    Some(html) if !html.trim().is_empty() => {
+                        if html.len() > 256 * 1024 {
+                            return Err(StoreError::Invalid("预览 HTML 不能超过 256 KB".into()));
+                        }
+                        Some(self.store.redact(html).await)
+                    }
+                    _ => None,
+                };
+                let mut clean_replies = Vec::with_capacity(quick_replies.len().min(6));
+                for reply in quick_replies.iter().take(6) {
+                    let trimmed = self.store.redact(reply).await.trim().to_owned();
+                    if !trimmed.is_empty() {
+                        clean_replies.push(trimmed);
+                    }
+                }
+                let commit_sha = commit_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let now = chrono::Utc::now();
+                let item = polaris_core::AutonomousItem {
+                    id: uuid::Uuid::new_v4(),
+                    kind: *kind,
+                    status: polaris_core::AutonomousItemStatus::Active,
+                    workspace: resolved_workspace,
+                    task_id: Some(self.current),
+                    title,
+                    summary,
+                    cost_summary,
+                    preview_artifact_id: *preview_artifact_id,
+                    preview_html,
+                    quick_replies: clean_replies,
+                    commit_sha,
+                    unread: true,
+                    created_at: now,
+                    updated_at: now,
+                };
+                self.store.put_autonomous_item(&item).await?;
+                let readback = self
+                    .store
+                    .get_autonomous_item(item.id)
+                    .await?
+                    .ok_or_else(|| StoreError::Invalid("自主协作卡片回读失败".into()))?;
+                if readback != item {
+                    return Err(StoreError::Invalid("自主协作卡片回读不一致".into()));
+                }
+                Ok(json!({"status": "published", "item": readback, "verified": true}))
+            }
+            ConversationAction::AutonomousUpdateSettings {
+                enabled,
+                host_telemetry_enabled,
+                onboarding_dismissed,
+                launchpad_style,
+                daily_token_budget,
+            } => {
+                let verified = self
+                    .store
+                    .update_autonomous_settings(crate::autonomous::AutonomousSettingsPatch {
+                        enabled: *enabled,
+                        host_telemetry_enabled: *host_telemetry_enabled,
+                        onboarding_dismissed: *onboarding_dismissed,
+                        launchpad_style: *launchpad_style,
+                        daily_token_budget: *daily_token_budget,
+                    })
+                    .await?;
+                Ok(json!({"status": "updated", "settings": verified, "verified": true}))
             }
             ConversationAction::StartTask { request_id, goal, workspace, use_memory } => {
                 let dispatch = self.dispatch.ok_or_else(|| StoreError::Invalid("当前环境无法启动独立子任务".into()))?;
@@ -796,5 +932,82 @@ mod offset_wire_tests {
         assert!(final_page.push(item,Some(raw),false).unwrap());
         assert_eq!(final_page.finish()["next_offset"],Value::Null);
         assert!(OffsetPage::new("matches",0,1).is_err());
+    }
+
+    #[tokio::test]
+    async fn autonomous_native_tools_persist_and_verify_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().to_str().unwrap().to_owned();
+        let store = Store::open(dir.path().join("test.db")).await.unwrap();
+        let task_id = store
+            .queue_task("Onboarding".into(), &workspace, true)
+            .await
+            .unwrap();
+        let root_agent = store.agents(task_id).await.unwrap()[0].id;
+        let access = ConversationAccess {
+            store: &store,
+            current: task_id,
+            agent: root_agent,
+            dispatch: None,
+        };
+
+        let mut rx = store.subscribe_autonomous_changed();
+
+        // Update settings via native tool.
+        let res = access
+            .execute(&ConversationAction::AutonomousUpdateSettings {
+                enabled: Some(true),
+                host_telemetry_enabled: Some(false),
+                onboarding_dismissed: Some(true),
+                launchpad_style: Some(polaris_core::AutonomousLaunchpadStyle::Tray),
+                daily_token_budget: Some(Some(25_000)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(res["verified"], true);
+        assert_eq!(res["settings"]["enabled"], true);
+        assert_eq!(res["settings"]["launchpad_style"], "tray");
+        assert_eq!(res["settings"]["daily_token_budget"], 25_000);
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+
+        // Clear daily_token_budget via explicit None.
+        let cleared = access
+            .execute(&ConversationAction::AutonomousUpdateSettings {
+                enabled: None,
+                host_telemetry_enabled: None,
+                onboarding_dismissed: None,
+                launchpad_style: None,
+                daily_token_budget: Some(None),
+            })
+            .await
+            .unwrap();
+        assert_eq!(cleared["verified"], true);
+        assert!(cleared["settings"]["daily_token_budget"].is_null());
+
+        // Publish item via native tool.
+        let published = access
+            .execute(&ConversationAction::AutonomousPublishItem {
+                kind: polaris_core::AutonomousItemKind::Preview,
+                title: "Cleaner CI pipeline".into(),
+                summary: "Ready for review".into(),
+                workspace: None,
+                cost_summary: Some("900 tokens".into()),
+                preview_artifact_id: None,
+                preview_html: Some("<section>Diff preview</section>".into()),
+                quick_replies: vec!["Accept".into(), "Dismiss".into()],
+                commit_sha: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(published["verified"], true);
+        assert_eq!(published["item"]["task_id"], task_id.to_string());
+        assert_eq!(published["item"]["workspace"], workspace);
+        assert_eq!(published["item"]["unread"], true);
+        assert!(rx.has_changed().unwrap());
+
+        let active = store.list_active_autonomous_items().await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].title, "Cleaner CI pipeline");
     }
 }

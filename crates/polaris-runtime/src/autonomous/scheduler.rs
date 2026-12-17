@@ -1,0 +1,635 @@
+//! Generalized adaptive opportunity pool and scheduler.
+//!
+//! Directly reuses `crate::adaptive::{Signal, independent_support, Opportunity}`.
+//! Never hardcodes personal restrictions (no banning commits/pushes, no requiring
+//! AC power, no pausing whenever an unrelated foreground task runs, no filtering
+//! out dormant/months-old projects).
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use polaris_core::{
+    AutonomousFeedbackKind, AutonomousSettings, BillingKind, HostTelemetrySample,
+    ProviderUsageFact, TaskId,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::adaptive::{independent_support, Opportunity, Signal};
+use crate::autonomous::sensors::is_critical_battery;
+use crate::autonomous::store::AutonomousFeedbackRecord;
+use crate::store::Result;
+use crate::Store;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OpportunityKind {
+    OpenTodo {
+        todo_id: Uuid,
+        title: String,
+        description: String,
+    },
+    FailedTask {
+        task_id: TaskId,
+        title: String,
+    },
+    UncertainMemory {
+        memory_id: String,
+        title: String,
+        status: String,
+    },
+    DormantProjectScout {
+        last_activity_days: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateOpportunity {
+    pub kind: OpportunityKind,
+    pub category: String,
+    pub workspace: String,
+    pub observed_at: i64,
+    pub summary: String,
+    pub is_dormant: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SchedulerInput {
+    pub now: i64,
+    pub settings: AutonomousSettings,
+    pub host: Option<HostTelemetrySample>,
+    pub providers: Vec<ProviderUsageFact>,
+    pub today_autonomous_tokens: u64,
+    pub active_workspaces: HashSet<String>,
+    pub active_autonomous_tasks: u32,
+    pub recent_feedback: Vec<AutonomousFeedbackRecord>,
+    pub candidates: Vec<CandidateOpportunity>,
+    pub recent_autonomous_runs_24h: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutonomousDecision {
+    pub should_act: bool,
+    pub intensity: f64,
+    pub gain: f64,
+    pub cost: f64,
+    pub reason: String,
+    pub selected: Option<CandidateOpportunity>,
+    pub ranked_candidates: Vec<(CandidateOpportunity, f64)>,
+}
+
+impl AutonomousDecision {
+    fn skip(reason: impl Into<String>) -> Self {
+        Self {
+            should_act: false,
+            intensity: 0.0,
+            gain: 0.0,
+            cost: 0.0,
+            reason: reason.into(),
+            selected: None,
+            ranked_candidates: Vec::new(),
+        }
+    }
+}
+
+/// Evaluate all candidate opportunities using `crate::adaptive::{Signal, independent_support, Opportunity}`.
+pub fn evaluate(input: &SchedulerInput) -> AutonomousDecision {
+    if !input.settings.enabled {
+        return AutonomousDecision::skip("autonomous_disabled");
+    }
+    if input.host.as_ref().is_some_and(is_critical_battery) {
+        return AutonomousDecision::skip("critical_battery_guard");
+    }
+    if input
+        .settings
+        .daily_token_budget
+        .is_some_and(|cap| input.today_autonomous_tokens >= cap)
+    {
+        return AutonomousDecision::skip("daily_token_budget_reached");
+    }
+    if input.active_autonomous_tasks > 0 {
+        return AutonomousDecision::skip("autonomous_task_already_running");
+    }
+    if input.candidates.is_empty() {
+        return AutonomousDecision::skip("no_candidates");
+    }
+
+    let mut scored: Vec<(CandidateOpportunity, f64, f64, f64)> = input
+        .candidates
+        .iter()
+        .map(|candidate| {
+            let (gain, cost) = score_candidate(input, candidate);
+            let intensity = Opportunity { gain, cost }.intensity();
+            (candidate.clone(), intensity, gain, cost)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| a.0.workspace.cmp(&b.0.workspace))
+            .then_with(|| a.0.category.cmp(&b.0.category))
+            .then_with(|| a.0.summary.cmp(&b.0.summary))
+    });
+
+    let ranked_candidates: Vec<(CandidateOpportunity, f64)> = scored
+        .iter()
+        .map(|(candidate, intensity, _, _)| (candidate.clone(), *intensity))
+        .collect();
+
+    let (best, intensity, gain, cost) = scored.into_iter().next().expect("non-empty candidates");
+    if intensity > 0.0 {
+        AutonomousDecision {
+            should_act: true,
+            intensity,
+            gain,
+            cost,
+            reason: format!(
+                "selected {} in {} (intensity={:.3}, gain={:.2}, cost={:.2})",
+                best.category, best.workspace, intensity, gain, cost
+            ),
+            selected: Some(best),
+            ranked_candidates,
+        }
+    } else {
+        AutonomousDecision {
+            should_act: false,
+            intensity: 0.0,
+            gain,
+            cost,
+            reason: format!(
+                "cost_exceeds_gain (top {} in {}: gain={:.2}, cost={:.2})",
+                best.category, best.workspace, gain, cost
+            ),
+            selected: None,
+            ranked_candidates,
+        }
+    }
+}
+
+fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> (f64, f64) {
+    let mut gain_signals: Vec<(String, Signal)> = Vec::new();
+    let mut cost_signals: Vec<(String, Signal)> = Vec::new();
+
+    // 1. Primary objective evidence signal for this candidate.
+    let (evidence_weight, evidence_half_life, evidence_time) = match &candidate.kind {
+        OpportunityKind::OpenTodo { .. } => (1.55, Duration::from_secs(30 * 86_400), candidate.observed_at),
+        OpportunityKind::FailedTask { .. } => (1.40, Duration::from_secs(3 * 86_400), candidate.observed_at),
+        OpportunityKind::UncertainMemory { status, .. } => {
+            let weight = if status == "conflict" { 1.30 } else { 1.05 };
+            (weight, Duration::from_secs(14 * 86_400), candidate.observed_at)
+        }
+        OpportunityKind::DormantProjectScout { last_activity_days } => {
+            // Dormant / months-old projects stay eligible for periodic scout work;
+            // longer dormancy gently raises fresh-eyes exploration value up to a cap.
+            let dormancy_bonus = ((*last_activity_days as f64) / 90.0).clamp(0.0, 0.35);
+            (0.95 + dormancy_bonus, Duration::from_secs(7 * 86_400), input.now)
+        }
+    };
+    gain_signals.push((
+        format!("evidence:{}:{}", candidate.workspace, candidate.category),
+        Signal {
+            weight: evidence_weight,
+            observed_at: evidence_time,
+            half_life: evidence_half_life,
+        },
+    ));
+
+    // 2. Subscription / local quota surplus awareness (objective provider facts).
+    if let Some(surplus_weight) = provider_surplus_weight(&input.providers) {
+        gain_signals.push((
+            "provider_surplus".into(),
+            Signal {
+                weight: surplus_weight,
+                observed_at: input.now,
+                half_life: Duration::from_secs(86_400),
+            },
+        ));
+    }
+
+    // 3. Feedback calibration: positive boosts gain; negative adds decaying resistance (never permanent ban).
+    for fb in &input.recent_feedback {
+        let ws_match = fb.workspace.as_deref() == Some(candidate.workspace.as_str());
+        let cat_match = fb.category == candidate.category;
+        let relevance = match (ws_match, cat_match) {
+            (true, true) => 1.0,
+            (true, false) | (false, true) => 0.55,
+            (false, false) => 0.20,
+        };
+        let group_id = fb
+            .item_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| format!("fb:{}", fb.id));
+
+        match fb.kind {
+            AutonomousFeedbackKind::Accept => {
+                gain_signals.push((
+                    format!("pos:accept:{group_id}"),
+                    Signal {
+                        weight: 0.65 * relevance,
+                        observed_at: fb.created_at,
+                        half_life: Duration::from_secs(14 * 86_400),
+                    },
+                ));
+            }
+            AutonomousFeedbackKind::Reply => {
+                gain_signals.push((
+                    format!("pos:reply:{group_id}"),
+                    Signal {
+                        weight: 0.45 * relevance,
+                        observed_at: fb.created_at,
+                        half_life: Duration::from_secs(14 * 86_400),
+                    },
+                ));
+            }
+            AutonomousFeedbackKind::Open => {
+                gain_signals.push((
+                    format!("pos:open:{group_id}"),
+                    Signal {
+                        weight: 0.20 * relevance,
+                        observed_at: fb.created_at,
+                        half_life: Duration::from_secs(7 * 86_400),
+                    },
+                ));
+            }
+            AutonomousFeedbackKind::Dismiss => {
+                cost_signals.push((
+                    format!("neg:dismiss:{group_id}"),
+                    Signal {
+                        weight: 1.35 * relevance,
+                        observed_at: fb.created_at,
+                        half_life: Duration::from_secs(3 * 86_400),
+                    },
+                ));
+            }
+            AutonomousFeedbackKind::Revert => {
+                cost_signals.push((
+                    format!("neg:revert:{group_id}"),
+                    Signal {
+                        weight: 2.40 * relevance,
+                        observed_at: fb.created_at,
+                        half_life: Duration::from_secs(7 * 86_400),
+                    },
+                ));
+            }
+        }
+    }
+
+    // 4. Mechanical & objective cost components.
+    let mut cost = 0.65_f64;
+
+    // Same-workspace active task conflict cost (unrelated foreground tasks on OTHER workspaces do NOT block!).
+    if input.active_workspaces.contains(&candidate.workspace) {
+        cost += 2.50;
+    }
+
+    // Pay-as-you-go caution (gentle cost nudge when no subscription/local provider is available; never a ban).
+    if !input.providers.is_empty()
+        && !input
+            .providers
+            .iter()
+            .any(|p| matches!(p.billing, BillingKind::Subscription | BillingKind::Local))
+    {
+        cost += 0.35;
+    }
+
+    // Rate-limit backoff from recent 24h failures.
+    let rate_limits: u32 = input
+        .providers
+        .iter()
+        .map(|p| p.recent_rate_limits_24h)
+        .sum();
+    if rate_limits > 0 {
+        cost += (f64::from(rate_limits).min(5.0)) * 0.40;
+    }
+
+    // Smooth optional daily token budget pressure.
+    if let Some(cap) = input.settings.daily_token_budget {
+        if cap > 0 {
+            let ratio = (input.today_autonomous_tokens as f64 / cap as f64).clamp(0.0, 1.0);
+            cost += 1.20 * ratio * ratio;
+        }
+    }
+
+    // Cadence pacing to prevent runaway autonomous loops.
+    if input.recent_autonomous_runs_24h > 0 {
+        cost += (f64::from(input.recent_autonomous_runs_24h).min(12.0)) * 0.16;
+    }
+
+    // Mild objective host resource pressure (only if telemetry is enabled & present; never requires AC power!).
+    if let Some(host) = &input.host {
+        if let Some(load) = host.cpu_load_1m {
+            if load > 8.0 {
+                cost += ((f64::from(load) - 8.0) / 8.0).min(0.60);
+            }
+        }
+        if let Some(mem) = host.memory_used_pct {
+            if mem > 90 {
+                cost += 0.40;
+            }
+        }
+    }
+
+    let gain = independent_support(input.now, gain_signals);
+    let total_cost = cost + independent_support(input.now, cost_signals);
+    (gain, total_cost)
+}
+
+fn provider_surplus_weight(providers: &[ProviderUsageFact]) -> Option<f64> {
+    let mut best: f64 = 0.0;
+    for provider in providers {
+        let w = match provider.billing {
+            BillingKind::Subscription => match provider.remaining_fraction {
+                Some(rem) if rem.is_finite() => (rem.clamp(0.0, 1.0)) * 0.85,
+                _ => {
+                    if provider.recent_rate_limits_24h == 0 && provider.recent_tokens_24h < 500_000
+                    {
+                        0.50
+                    } else {
+                        0.15
+                    }
+                }
+            },
+            BillingKind::Local => 0.70,
+            BillingKind::PayAsYouGo | BillingKind::Unknown => 0.0,
+        };
+        best = best.max(w);
+    }
+    (best > 0.0).then_some(best)
+}
+
+impl Store {
+    /// Discover candidate opportunities across ALL known workspaces (both recent and dormant/months-old).
+    pub async fn discover_autonomous_candidates(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<CandidateOpportunity>> {
+        let mut candidates = Vec::new();
+        let now_ts = now.timestamp();
+
+        // 1. Open ProjectTodos across ALL workspaces (never restricted to recently active projects).
+        for todo in self.list_open_project_todos_all_workspaces().await? {
+            if !Path::new(&todo.workspace).is_dir() {
+                continue;
+            }
+            candidates.push(CandidateOpportunity {
+                kind: OpportunityKind::OpenTodo {
+                    todo_id: todo.id,
+                    title: todo.title.clone(),
+                    description: todo.description.clone(),
+                },
+                category: "open_todo".into(),
+                workspace: todo.workspace,
+                observed_at: now_ts,
+                summary: format!("Open todo: {}", todo.title),
+                is_dormant: false,
+            });
+        }
+
+        // 2. Recent failed/aborted tasks (last 7 days).
+        let since_7d = (now - chrono::Duration::days(7)).to_rfc3339();
+        for (task_id, workspace, label, updated_at) in
+            self.list_recent_failed_tasks(&since_7d, 16).await?
+        {
+            if !Path::new(&workspace).is_dir() {
+                continue;
+            }
+            candidates.push(CandidateOpportunity {
+                kind: OpportunityKind::FailedTask {
+                    task_id,
+                    title: label.clone(),
+                },
+                category: "failed_task".into(),
+                workspace,
+                observed_at: updated_at.timestamp(),
+                summary: format!("Recent interrupted/failed task: {label}"),
+                is_dormant: false,
+            });
+        }
+
+        // 3. Conflicting or tentative memories across ALL known workspaces.
+        for mem in self.list_uncertain_memories(24).await? {
+            if !Path::new(&mem.workspace).is_dir() {
+                continue;
+            }
+            candidates.push(CandidateOpportunity {
+                kind: OpportunityKind::UncertainMemory {
+                    memory_id: mem.memory_id,
+                    title: mem.title.clone(),
+                    status: mem.status.clone(),
+                },
+                category: "uncertain_memory".into(),
+                workspace: mem.workspace,
+                observed_at: mem.observed_at,
+                summary: format!("Uncertain ({}) memory: {}", mem.status, mem.title),
+                is_dormant: false,
+            });
+        }
+
+        // 4. Periodic open-ended Scout exploration across ALL known workspaces (including months-old dormant ones!).
+        for ws in self.list_known_workspaces().await? {
+            if !Path::new(&ws.workspace).is_dir() {
+                continue;
+            }
+            let days_since = ws
+                .last_activity_at
+                .map(|at| (now - at).num_days().max(0) as u64)
+                .unwrap_or(30);
+            let is_dormant = days_since >= 14;
+            candidates.push(CandidateOpportunity {
+                kind: OpportunityKind::DormantProjectScout {
+                    last_activity_days: days_since,
+                },
+                category: if is_dormant {
+                    "dormant_scout".into()
+                } else {
+                    "project_scout".into()
+                },
+                workspace: ws.workspace.clone(),
+                observed_at: now_ts,
+                summary: if is_dormant {
+                    format!(
+                        "Periodic scout of dormant project (last active {} days ago)",
+                        days_since
+                    )
+                } else {
+                    format!(
+                        "Periodic open-ended scout of workspace (last active {} days ago)",
+                        days_since
+                    )
+                },
+                is_dormant,
+            });
+        }
+
+        Ok(candidates)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_input(now: i64) -> SchedulerInput {
+        SchedulerInput {
+            now,
+            settings: AutonomousSettings {
+                enabled: true,
+                host_telemetry_enabled: true,
+                onboarding_dismissed: true,
+                launchpad_style: Default::default(),
+                daily_token_budget: None,
+            },
+            host: Some(HostTelemetrySample {
+                sampled_at: Utc::now(),
+                weekday: 3,
+                hour: 21,
+                battery_pct: Some(35),
+                on_ac_power: Some(false), // Unplugged battery MUST NOT be banned!
+                cpu_load_1m: Some(1.5),
+                memory_used_pct: Some(55),
+                user_idle_secs: Some(10),
+                active_tasks: 1,
+            }),
+            providers: vec![ProviderUsageFact {
+                provider_id: "sub-1".into(),
+                provider_name: "Subscription".into(),
+                billing: BillingKind::Subscription,
+                recent_tokens_24h: 10_000,
+                recent_tokens_7d: 50_000,
+                recent_rate_limits_24h: 0,
+                remaining_fraction: Some(0.85),
+                reset_time: None,
+                cost_description: Some("Included in subscription".into()),
+            }],
+            today_autonomous_tokens: 0,
+            active_workspaces: HashSet::new(),
+            active_autonomous_tasks: 0,
+            recent_feedback: Vec::new(),
+            candidates: vec![CandidateOpportunity {
+                kind: OpportunityKind::OpenTodo {
+                    todo_id: Uuid::new_v4(),
+                    title: "Fix flaky test".into(),
+                    description: "Stabilize timing".into(),
+                },
+                category: "open_todo".into(),
+                workspace: "/repo/a".into(),
+                observed_at: now - 3600,
+                summary: "Open todo: Fix flaky test".into(),
+                is_dormant: false,
+            }],
+            recent_autonomous_runs_24h: 0,
+        }
+    }
+
+    #[test]
+    fn disabled_or_critical_battery_or_budget_exhausted_blocks_mechanically() {
+        let now = 1_700_000_000;
+
+        let mut disabled = base_input(now);
+        disabled.settings.enabled = false;
+        assert!(!evaluate(&disabled).should_act);
+        assert_eq!(evaluate(&disabled).reason, "autonomous_disabled");
+
+        let mut crit = base_input(now);
+        crit.host.as_mut().unwrap().battery_pct = Some(3);
+        crit.host.as_mut().unwrap().on_ac_power = Some(false);
+        assert!(!evaluate(&crit).should_act);
+        assert_eq!(evaluate(&crit).reason, "critical_battery_guard");
+
+        // 3% while plugged in is NOT critical.
+        crit.host.as_mut().unwrap().on_ac_power = Some(true);
+        assert!(evaluate(&crit).should_act);
+
+        let mut budgeted = base_input(now);
+        budgeted.settings.daily_token_budget = Some(10_000);
+        budgeted.today_autonomous_tokens = 10_000;
+        assert!(!evaluate(&budgeted).should_act);
+        assert_eq!(evaluate(&budgeted).reason, "daily_token_budget_reached");
+    }
+
+    #[test]
+    fn unplugged_battery_and_other_workspace_foreground_tasks_do_not_blindly_block() {
+        let now = 1_700_000_000;
+        let mut input = base_input(now);
+        // Active foreground task on a DIFFERENT workspace (/repo/other) must not block /repo/a!
+        input.active_workspaces.insert("/repo/other".into());
+        let decision = evaluate(&input);
+        assert!(decision.should_act);
+        assert!(decision.intensity > 0.0);
+
+        // Same-workspace active task DOES raise conflict cost high enough to avoid colliding.
+        input.active_workspaces.insert("/repo/a".into());
+        let collision = evaluate(&input);
+        assert!(!collision.should_act);
+    }
+
+    #[test]
+    fn dormant_months_old_projects_remain_eligible_and_scored() {
+        let now = 1_700_000_000;
+        let mut input = base_input(now);
+        input.candidates = vec![CandidateOpportunity {
+            kind: OpportunityKind::DormantProjectScout {
+                last_activity_days: 150,
+            },
+            category: "dormant_scout".into(),
+            workspace: "/repo/dormant".into(),
+            observed_at: now - 150 * 86_400,
+            summary: "Periodic scout of dormant project (last active 150 days ago)".into(),
+            is_dormant: true,
+        }];
+        let decision = evaluate(&input);
+        assert!(decision.should_act);
+        assert_eq!(decision.selected.unwrap().workspace, "/repo/dormant");
+    }
+
+    #[test]
+    fn negative_feedback_cools_down_over_time_and_never_permanently_bans() {
+        let now = 1_700_000_000;
+        let mut input = base_input(now);
+        input.providers.clear(); // neutral surplus so revert clearly suppresses immediately
+        input.recent_feedback.push(AutonomousFeedbackRecord {
+            id: 1,
+            item_id: Some(Uuid::new_v4()),
+            kind: AutonomousFeedbackKind::Revert,
+            category: "open_todo".into(),
+            workspace: Some("/repo/a".into()),
+            created_at: now - 60,
+        });
+        let right_after = evaluate(&input);
+        assert!(!right_after.should_act);
+
+        // After 28 days (4 half-lives of 7 days), the penalty has decayed and the category is eligible again.
+        input.now = now + 28 * 86_400;
+        input.candidates[0].observed_at = input.now - 3600;
+        let after_cooldown = evaluate(&input);
+        assert!(after_cooldown.should_act);
+        assert!(after_cooldown.intensity > 0.0);
+    }
+
+    #[test]
+    fn subscription_surplus_increases_intensity_compared_to_pay_as_you_go() {
+        let now = 1_700_000_000;
+        let sub_input = base_input(now);
+        let sub_decision = evaluate(&sub_input);
+
+        let mut payg_input = base_input(now);
+        payg_input.providers = vec![ProviderUsageFact {
+            provider_id: "api-1".into(),
+            provider_name: "API".into(),
+            billing: BillingKind::PayAsYouGo,
+            recent_tokens_24h: 10_000,
+            recent_tokens_7d: 50_000,
+            recent_rate_limits_24h: 0,
+            remaining_fraction: None,
+            reset_time: None,
+            cost_description: Some("Pay per token".into()),
+        }];
+        let payg_decision = evaluate(&payg_input);
+
+        assert!(sub_decision.intensity > payg_decision.intensity);
+        // Pay-as-you-go is disciplined, not banned when evidence is strong.
+        assert!(payg_decision.should_act);
+    }
+}

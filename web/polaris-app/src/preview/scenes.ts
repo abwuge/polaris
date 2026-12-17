@@ -134,6 +134,7 @@ export function createMockState(previewPluginSource?: string): MockState {
       id: "task-preview-main",
       owner: null,
       temporary: false,
+      autonomous: false,
       archived_at: null,
       unread: null,
       title: PREVIEW_MAIN_TASK_TITLE,
@@ -146,6 +147,7 @@ export function createMockState(previewPluginSource?: string): MockState {
       id: "task-settings-polish",
       owner: null,
       temporary: true,
+      autonomous: false,
       archived_at: null,
       unread: { revision: "preview-settings-outcome", message_id: null },
       title: "Settings layout refinement",
@@ -158,6 +160,7 @@ export function createMockState(previewPluginSource?: string): MockState {
       id: "task-blocked-check",
       owner: null,
       temporary: false,
+      autonomous: false,
       archived_at: null,
       unread: null,
       title: "Cloudflare staging deploy check",
@@ -170,6 +173,7 @@ export function createMockState(previewPluginSource?: string): MockState {
       id: "task-design-tokens",
       owner: null,
       temporary: false,
+      autonomous: true,
       archived_at: null,
       unread: null,
       title: "Token contrast audit",
@@ -182,6 +186,7 @@ export function createMockState(previewPluginSource?: string): MockState {
       id: "task-preview-archive",
       owner: null,
       temporary: false,
+      autonomous: false,
       archived_at: iso(20),
       unread: null,
       title: "Workspace indexing check",
@@ -528,6 +533,17 @@ export function createMockResponder(state: MockState) {
       }
       case "get_memories":
         return { type: "memory_snapshot", snapshot: state.memory };
+      case "get_autonomous_snapshot":
+        return {
+          type: "autonomous_snapshot",
+          snapshot: {
+            settings: state.settings.autonomous,
+            items: [],
+            needs_onboarding: false,
+            providers: [],
+            today_autonomous_tokens: 0,
+          },
+        };
       case "subscribe_task": {
         const task = state.tasks.find((t) => t.id === command.task_id) ?? state.tasks[0];
         const isMain = task.id === "task-preview-main";

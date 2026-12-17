@@ -193,6 +193,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "dream_interval_secs": 15
   },
   "prompt_overrides": {},
+  "autonomous": {
+    "enabled": false,
+    "host_telemetry_enabled": false,
+    "onboarding_dismissed": false,
+    "launchpad_style": "orbit",
+    "daily_token_budget": null
+  },
   "default_max_revisions": null
 };
 export const FILE_LIMITS = {"max_file_mib":64,"max_files":24,"max_total_mib":256} as const;

@@ -2,10 +2,12 @@ use std::fs;
 use std::path::PathBuf;
 
 use polaris_core::{
-    AgentRole, AppSettings, Budget, BudgetUsage, Decision, DecisionId, DeviationLevel, Event,
-    EventKind, EventSeq, FileSettings, Goal, GoalId, InterventionLevel, ProviderProfile,
-    RoleSettings, RoleStatus, TaskId, TaskState, TaskStatus, ToolCall, ToolStep, ToolStepKind,
-    Verification,
+    AgentRole, AppSettings, AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind,
+    AutonomousItemStatus, AutonomousLaunchpadStyle, AutonomousSettings, AutonomousSnapshot,
+    BillingKind, Budget, BudgetUsage, Decision, DecisionId, DeviationLevel, Event, EventKind,
+    EventSeq, FileSettings, Goal, GoalId, HostTelemetrySample, InterventionLevel, ProviderProfile,
+    ProviderUsageFact, RoleSettings, RoleStatus, TaskId, TaskState, TaskStatus, ToolCall, ToolStep,
+    ToolStepKind, Verification,
 };
 use polaris_protocol::{
     AlertKind, ClientKind, Command, Frame, PendingAccountLogin, ProgressView, ProviderListItem,
@@ -25,6 +27,16 @@ fn main() -> anyhow::Result<()> {
         .with_large_int("number");
 
     export::<AppSettings>(&cfg)?;
+    export::<AutonomousSettings>(&cfg)?;
+    export::<AutonomousLaunchpadStyle>(&cfg)?;
+    export::<AutonomousItem>(&cfg)?;
+    export::<AutonomousItemKind>(&cfg)?;
+    export::<AutonomousItemStatus>(&cfg)?;
+    export::<AutonomousFeedbackKind>(&cfg)?;
+    export::<AutonomousSnapshot>(&cfg)?;
+    export::<BillingKind>(&cfg)?;
+    export::<ProviderUsageFact>(&cfg)?;
+    export::<HostTelemetrySample>(&cfg)?;
     export::<FileSettings>(&cfg)?;
     export::<AgentRole>(&cfg)?;
     export::<RoleStatus>(&cfg)?;
@@ -56,6 +68,7 @@ fn main() -> anyhow::Result<()> {
     export::<Frame<ServerEvent>>(&cfg)?;
     export::<ProgressView>(&cfg)?;
     export::<PendingAccountLogin>(&cfg)?;
+    export::<polaris_protocol::AccountLoginMode>(&cfg)?;
     export::<polaris_protocol::AccountPluginUi>(&cfg)?;
     export::<polaris_protocol::PluginInfo>(&cfg)?;
     export::<polaris_protocol::PluginKind>(&cfg)?;

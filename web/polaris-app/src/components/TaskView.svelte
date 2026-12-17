@@ -1,6 +1,5 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import polarisIcon from "../../../../assets/branding/polaris-icon.svg";
   import {
     ArrowUp,
     ArrowUpRight,
@@ -13,6 +12,7 @@
   import type { ModelOption, TaskReasoning } from "../lib/protocol/generated";
   import { t } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
+  import AutonomousLaunchpad from "./AutonomousLaunchpad.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
   import TaskMemoryToggle from "./TaskMemoryToggle.svelte";
   import TaskModelMenu from "./TaskModelMenu.svelte";
@@ -142,12 +142,7 @@
     <TaskWorkspace {session} {onOpen} />
   {/key}
 {:else}
-  <div class="launchpad">
-
-    <div class="launchpad-inner">
-      <header class="launchpad-hero">
-        <img class="hero-emblem" src={polarisIcon} alt="Polaris" />
-      </header>
+  <AutonomousLaunchpad {session} {onOpen}>
       {#if !session.connected && session.connection !== "connecting"}
         <section class="setup-callout">
           <div class="setup-callout-icon">
@@ -313,48 +308,10 @@
           </div>
         </div>
       </form>
-
-
-    </div>
-  </div>
+  </AutonomousLaunchpad>
 {/if}
 
 <style>
-  .launchpad {
-    position: relative;
-    flex: 1;
-    height: 100%;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    padding: 48px 24px 64px;
-  }
-
-  .launchpad-inner {
-    width: 100%;
-    max-width: 740px;
-    margin: auto 0;
-    display: flex;
-    flex-direction: column;
-    gap: 20px;
-  }
-
-
-
-
-
-  .launchpad-hero {
-    display: grid;
-    justify-items: center;
-    gap: 12px;
-  }
-
-  .hero-emblem {
-    width: 48px;
-    height: 48px;
-  }
-
   /* Setup Callout */
   .setup-callout {
     display: flex;
@@ -510,9 +467,6 @@
   }
 
   @media (max-width: 600px) {
-    .launchpad {
-      padding: 24px 14px 40px;
-    }
     .setup-callout {
       flex-wrap: wrap;
     }

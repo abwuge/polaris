@@ -1,0 +1,1015 @@
+//! Server-side autonomous assistance orchestration, objective provider billing facts,
+//! onboarding launch, launchpad item actions, and cooperative background scheduling.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{DateTime, Utc};
+use polaris_core::{
+    AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind, AutonomousItemStatus,
+    AutonomousSettings, AutonomousSnapshot, BillingKind, HostTelemetrySample, ProviderProfile,
+    ProviderUsageFact, TaskId,
+};
+use polaris_protocol::{AlertKind, PluginKind, ServerEvent};
+use polaris_runtime::autonomous::{
+    evaluate, sample_host_telemetry_if_enabled,
+    store::format_host_telemetry_patterns, AutonomousDecision, CandidateOpportunity, SchedulerInput,
+};
+use polaris_runtime::chat::UserMessage;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+use url::Url;
+use uuid::Uuid;
+
+use crate::app::AppState;
+use crate::maintenance::Phase;
+
+const AGENT_USAGE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(300);
+const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(300);
+
+fn is_loopback_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = Url::parse(endpoint) else {
+        let lower = endpoint.to_ascii_lowercase();
+        return lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("::1");
+    };
+    match url.host_str() {
+        Some(host) => {
+            let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+            matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+                || h.ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
+fn classify_billing(profile: &ProviderProfile, plugin_kind: Option<PluginKind>) -> BillingKind {
+    if matches!(plugin_kind, Some(PluginKind::Account | PluginKind::Agent)) {
+        return BillingKind::Subscription;
+    }
+    if is_loopback_endpoint(&profile.endpoint) {
+        return BillingKind::Local;
+    }
+    if !profile.endpoint.trim().is_empty() || !profile.protocol.trim().is_empty() {
+        return BillingKind::PayAsYouGo;
+    }
+    BillingKind::Unknown
+}
+
+fn item_category(item: &AutonomousItem) -> &'static str {
+    match item.kind {
+        AutonomousItemKind::Ask => "ask",
+        AutonomousItemKind::Preview => "preview",
+        AutonomousItemKind::Topic => "topic",
+        AutonomousItemKind::Done => "done",
+    }
+}
+
+/// Build objective `ProviderUsageFact` entries from configured providers, plugin metadata,
+/// live agent quota (with short timeout/graceful fallback), and Store 24h/7d stats.
+pub async fn collect_provider_usage_facts(state: &AppState) -> Result<Vec<ProviderUsageFact>> {
+    let profiles = state.store.list_providers().await?;
+    let mut plugin_by_protocol: HashMap<String, (PluginKind, Option<String>)> = HashMap::new();
+    if let Some(plugins) = &state.plugins {
+        for info in plugins.list().await {
+            if let Some(account) = info.manifest.account {
+                let desc = (!account.cost_description.trim().is_empty())
+                    .then_some(account.cost_description);
+                plugin_by_protocol.insert(account.protocol, (info.manifest.kind, desc));
+            }
+        }
+    }
+
+    let mut facts = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        let plugin_meta = plugin_by_protocol.get(&profile.protocol);
+        let plugin_kind = plugin_meta.map(|(kind, _)| *kind);
+        let billing = classify_billing(&profile, plugin_kind);
+
+        let cost_description = plugin_meta
+            .and_then(|(_, desc)| desc.clone())
+            .or_else(|| {
+                state
+                    .models
+                    .provider(&profile.protocol)
+                    .ok()
+                    .map(|p| p.cost_description(&profile))
+                    .filter(|s| !s.trim().is_empty())
+            });
+
+        let stats = state
+            .store
+            .provider_usage_stats(&profile.id)
+            .await
+            .unwrap_or_default();
+
+        let (remaining_fraction, reset_time) = if plugin_kind == Some(PluginKind::Agent) {
+            if let Some(plugins) = &state.plugins {
+                match tokio::time::timeout(AGENT_USAGE_TIMEOUT, plugins.agent_usage(&profile)).await
+                {
+                    Ok(Ok(groups)) => summarize_usage_groups(&groups),
+                    Ok(Err(err)) => {
+                        debug!(provider = %profile.id, %err, "agent_usage unavailable; using fallback");
+                        (None, None)
+                    }
+                    Err(_) => {
+                        debug!(provider = %profile.id, "agent_usage timed out; using fallback");
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        facts.push(ProviderUsageFact {
+            provider_id: profile.id,
+            provider_name: profile.name,
+            billing,
+            recent_tokens_24h: stats.tokens_24h,
+            recent_tokens_7d: stats.tokens_7d,
+            recent_rate_limits_24h: stats.rate_limits_24h,
+            remaining_fraction,
+            reset_time,
+            cost_description,
+        });
+    }
+
+    Ok(facts)
+}
+
+fn summarize_usage_groups(
+    groups: &[polaris_protocol::AgentUsageGroup],
+) -> (Option<f64>, Option<DateTime<Utc>>) {
+    let mut min_remaining: Option<f64> = None;
+    let mut earliest_reset: Option<DateTime<Utc>> = None;
+    for bucket in groups.iter().flat_map(|g| &g.buckets) {
+        if let Some(rem) = bucket.remaining_fraction {
+            if rem.is_finite() {
+                min_remaining = Some(min_remaining.map_or(rem, |cur| cur.min(rem)));
+            }
+        }
+        if let Some(reset) = bucket.reset_time {
+            earliest_reset = Some(earliest_reset.map_or(reset, |cur| cur.min(reset)));
+        }
+    }
+    (min_remaining, earliest_reset)
+}
+
+pub async fn build_autonomous_snapshot(state: &AppState) -> Result<AutonomousSnapshot> {
+    let app_settings = state.store.load_app_settings().await?;
+    let settings = app_settings.autonomous;
+    let items = state.store.list_active_autonomous_items().await?;
+    let has_ready = crate::ws::has_ready_provider(state).await.unwrap_or(false);
+    let needs_onboarding = !settings.enabled && !settings.onboarding_dismissed && has_ready;
+    let onboarding_task_id = state.store.latest_onboarding_task_id().await?;
+
+    // Strictly respect host_telemetry_enabled: never collect or expose host telemetry when OFF.
+    let host = if settings.host_telemetry_enabled {
+        match state.store.latest_host_telemetry_sample().await? {
+            Some(sample) => Some(sample),
+            None => {
+                let active_tasks = state.store.count_active_tasks().await.unwrap_or(0);
+                if let Some(sample) = sample_host_telemetry_if_enabled(true, active_tasks).await {
+                    let _ = state.store.save_host_telemetry_sample(&sample).await;
+                    Some(sample)
+                } else {
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    let providers = collect_provider_usage_facts(state).await?;
+    let today_autonomous_tokens = state.store.today_autonomous_tokens().await?;
+
+    Ok(AutonomousSnapshot {
+        settings,
+        items,
+        needs_onboarding,
+        onboarding_task_id,
+        host,
+        providers,
+        today_autonomous_tokens,
+    })
+}
+
+async fn resolve_workspace(state: &AppState, requested: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = requested {
+        if path.is_dir() {
+            return Ok(path);
+        }
+    }
+    let settings = state.store.load_app_settings().await?;
+    if !settings.default_workspace.trim().is_empty() {
+        let p = PathBuf::from(settings.default_workspace.trim());
+        if p.is_dir() {
+            return Ok(p);
+        }
+    }
+    if let Some(ws) = state.store.latest_existing_workspace().await? {
+        return Ok(PathBuf::from(ws));
+    }
+    if let Some(home) = dirs::home_dir() {
+        if home.is_dir() {
+            return Ok(home);
+        }
+    }
+    Ok(std::env::current_dir()?)
+}
+
+fn format_provider_facts(providers: &[ProviderUsageFact]) -> String {
+    if providers.is_empty() {
+        return "No model providers configured yet.".into();
+    }
+    providers
+        .iter()
+        .map(|p| {
+            let mut parts = vec![
+                format!("{} ({})", p.provider_name, p.provider_id),
+                format!("billing={:?}", p.billing),
+                format!("24h_tokens={}", p.recent_tokens_24h),
+                format!("7d_tokens={}", p.recent_tokens_7d),
+            ];
+            if p.recent_rate_limits_24h > 0 {
+                parts.push(format!("rate_limits_24h={}", p.recent_rate_limits_24h));
+            }
+            if let Some(rem) = p.remaining_fraction {
+                parts.push(format!("remaining_quota={:.0}%", rem * 100.0));
+            }
+            if let Some(reset) = p.reset_time {
+                parts.push(format!("resets_at={}", reset.to_rfc3339()));
+            }
+            if let Some(desc) = &p.cost_description {
+                parts.push(format!("cost_note={desc}"));
+            }
+            format!("- {}", parts.join(" | "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Start (or reuse via `request_id`) a first-class autonomous onboarding conversation.
+pub async fn start_autonomous_onboarding(
+    state: &AppState,
+    request_id: Uuid,
+    workspace: Option<PathBuf>,
+    initial_message: Option<String>,
+) -> Result<TaskId> {
+    let resolved_workspace = resolve_workspace(state, workspace).await?;
+    let settings = state.store.load_app_settings().await?.autonomous;
+    let providers = collect_provider_usage_facts(state).await?;
+    let provider_facts = format_provider_facts(&providers);
+    let settings_json = serde_json::to_string_pretty(&settings)?;
+
+    let user_note = initial_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let opening_instruction = match user_note {
+        Some(msg) => format!(
+            "The user started this alignment conversation with:\n> {msg}\n\n\
+             Respond directly and naturally to their message, confirm any concrete preferences by calling \
+             `autonomous_update_settings`, and briefly ask only what still needs clarification."
+        ),
+        None => "Open with a concise, friendly first message tailored to the user's real provider setup above. \
+             Ask naturally (never a wall of checkboxes!) how they'd like Polaris to collaborate proactively: \
+             (1) autonomy comfort & whether to preview vs land verified work directly, \
+             (2) billing comfort / optional daily token budget based on their actual providers, \
+             (3) whether they want to opt into local host telemetry (`host_telemetry_enabled`, currently OFF) so scheduling can learn their device patterns, and \
+             (4) Launchpad bubble style (`orbit`, `dock`, or `tray`). \
+             As the user clarifies any preference, call `autonomous_update_settings` to persist it immediately."
+            .to_owned(),
+    };
+
+    let goal = format!(
+        "[AUTONOMOUS_ONBOARDING]\n\
+         You are conducting a natural alignment conversation to set up Polaris autonomous assistance.\n\n\
+         Objective provider billing & usage facts:\n\
+         {provider_facts}\n\n\
+         Current autonomous settings:\n\
+         {settings_json}\n\n\
+         Available native tools:\n\
+         - `autonomous_update_settings`: persist any confirmed subset of (`enabled`, `host_telemetry_enabled`, `onboarding_dismissed`, `launchpad_style`, `daily_token_budget`).\n\
+         - `autonomous_publish_item`: optionally publish a Launchpad card (`ask`, `preview`, `topic`, `done`).\n\n\
+         Principles:\n\
+         - Respect privacy and pay-as-you-go safety: never enable `enabled` or `host_telemetry_enabled` without the user's clear agreement.\n\
+         - Do NOT impose arbitrary hardcoded restrictions; adapt to what THIS user actually wants.\n\n\
+         {opening_instruction}"
+    );
+
+    let signature = serde_json::to_string(&(
+        "start_autonomous_onboarding",
+        request_id,
+        &resolved_workspace,
+        &initial_message,
+    ))?;
+
+    crate::ws::start_autonomous_task(
+        state,
+        (TaskId(request_id), &signature),
+        goal,
+        resolved_workspace,
+        true,
+        false,
+    )
+    .await
+}
+
+fn validate_commit_sha(sha: &str) -> Result<&str> {
+    let trimmed = sha.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= 64
+            && !trimmed.starts_with('-')
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-')),
+        "无效的提交哈希"
+    );
+    Ok(trimmed)
+}
+
+async fn run_safe_git_revert(workspace: &str, commit_sha: &str) -> Result<()> {
+    let sha = validate_commit_sha(commit_sha)?;
+    let dir = Path::new(workspace);
+    ensure!(dir.is_dir(), "项目目录不存在，无法撤销提交");
+
+    // Mechanical safety guardrail: never clobber uncommitted dirty work.
+    let status = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain"])
+        .output()
+        .await
+        .context("检查 Git 工作区状态失败")?;
+    ensure!(
+        status.status.success(),
+        "无法读取 Git 状态: {}",
+        String::from_utf8_lossy(&status.stderr).trim()
+    );
+    let dirty = String::from_utf8_lossy(&status.stdout);
+    ensure!(
+        dirty.trim().is_empty(),
+        "工作区存在未提交改动，已阻止自动 git revert 以免覆盖当前工作"
+    );
+
+    let revert = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["revert", "--no-edit", sha])
+        .output()
+        .await
+        .context("执行 git revert 失败")?;
+    if !revert.status.success() {
+        let stderr = String::from_utf8_lossy(&revert.stderr);
+        let stdout = String::from_utf8_lossy(&revert.stdout);
+        bail!(
+            "git revert 失败: {} {}",
+            stderr.trim(),
+            stdout.trim()
+        );
+    }
+    Ok(())
+}
+
+/// Record feedback calibration and execute the user's action on an `AutonomousItem`.
+/// Returns `(updated_item, optional_started_or_resumed_task_id)`.
+pub async fn act_on_autonomous_item(
+    state: &AppState,
+    id: Uuid,
+    action: AutonomousFeedbackKind,
+    note: Option<String>,
+    request_id: Option<Uuid>,
+) -> Result<(AutonomousItem, Option<TaskId>)> {
+    let item = state
+        .store
+        .get_autonomous_item(id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("找不到该自主协作卡片"))?;
+
+    state
+        .store
+        .record_autonomous_feedback(
+            Some(item.id),
+            action,
+            item_category(&item),
+            item.workspace.as_deref(),
+        )
+        .await?;
+
+    let clean_note = note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    let mut started_task: Option<TaskId> = None;
+    let updated = match action {
+        AutonomousFeedbackKind::Open => state.store.mark_autonomous_item_read(item.id).await?,
+        AutonomousFeedbackKind::Dismiss => {
+            state
+                .store
+                .update_autonomous_item_status(item.id, AutonomousItemStatus::Dismissed, Some(false))
+                .await?
+        }
+        AutonomousFeedbackKind::Accept => {
+            let updated = state
+                .store
+                .update_autonomous_item_status(item.id, AutonomousItemStatus::Accepted, Some(false))
+                .await?;
+
+            if item.kind == AutonomousItemKind::Preview {
+                let instruction = match clean_note {
+                    Some(n) => format!(
+                        "用户已接受预览方案「{}」，附言：{n}\n请按该方案继续落地实现并验证。",
+                        item.title
+                    ),
+                    None => format!(
+                        "用户已接受预览方案「{}」。请按该方案继续落地实现并验证。",
+                        item.title
+                    ),
+                };
+                if let Some(tid) = item.task_id {
+                    if state.store.get_task(tid).await.is_ok() {
+                        let admission = state.pool.maintenance.admission().await;
+                        ensure!(
+                            *admission == Phase::Open,
+                            "Polaris 正在更新，请在更新完成后继续任务"
+                        );
+                        drop(admission);
+                        state
+                            .store
+                            .submit_user_message(UserMessage {
+                                task: tid,
+                                id: request_id.unwrap_or_else(Uuid::new_v4),
+                                content: instruction.clone(),
+                                recipients: Vec::new(),
+                                broadcast: false,
+                                confirmation: None,
+                                private: false,
+                                quote: None,
+                                images: Vec::new(),
+                            })
+                            .await?;
+                        crate::ws::dispatch_chat(state.clone(), tid);
+                        started_task = Some(tid);
+                    }
+                }
+                if started_task.is_none() {
+                    if let Some(ws) = item.workspace.as_deref().filter(|w| Path::new(w).is_dir()) {
+                        let req = request_id.unwrap_or_else(Uuid::new_v4);
+                        let sig = serde_json::to_string(&("accept_preview", item.id, req))?;
+                        let goal = format!(
+                            "{instruction}\n\n预览摘要：\n{}",
+                            item.summary
+                        );
+                        let tid = crate::ws::start_autonomous_task(
+                            state,
+                            (TaskId(req), &sig),
+                            goal,
+                            PathBuf::from(ws),
+                            true,
+                            false,
+                        )
+                        .await?;
+                        started_task = Some(tid);
+                    }
+                }
+            } else if let (Some(n), Some(tid)) = (clean_note, item.task_id) {
+                if state.store.get_task(tid).await.is_ok() {
+                    let admission = state.pool.maintenance.admission().await;
+                    if *admission == Phase::Open {
+                        drop(admission);
+                        state
+                            .store
+                            .submit_user_message(UserMessage {
+                                task: tid,
+                                id: request_id.unwrap_or_else(Uuid::new_v4),
+                                content: n.to_owned(),
+                                recipients: Vec::new(),
+                                broadcast: false,
+                                confirmation: None,
+                                private: false,
+                                quote: None,
+                                images: Vec::new(),
+                            })
+                            .await?;
+                        crate::ws::dispatch_chat(state.clone(), tid);
+                        started_task = Some(tid);
+                    }
+                }
+            }
+            updated
+        }
+        AutonomousFeedbackKind::Reply => {
+            if let Some(tid) = item.task_id {
+                if state.store.get_task(tid).await.is_ok() {
+                    let reply_text = clean_note.ok_or_else(|| anyhow::anyhow!("回复内容不能为空"))?;
+                    let admission = state.pool.maintenance.admission().await;
+                    ensure!(
+                        *admission == Phase::Open,
+                        "Polaris 正在更新，请在更新完成后发送消息"
+                    );
+                    drop(admission);
+                    state
+                        .store
+                        .submit_user_message(UserMessage {
+                            task: tid,
+                            id: request_id.unwrap_or_else(Uuid::new_v4),
+                            content: reply_text.to_owned(),
+                            recipients: Vec::new(),
+                            broadcast: false,
+                            confirmation: None,
+                            private: false,
+                            quote: None,
+                            images: Vec::new(),
+                        })
+                        .await?;
+                    crate::ws::dispatch_chat(state.clone(), tid);
+                    state.store.mark_autonomous_item_read(item.id).await?
+                } else {
+                    state
+                        .store
+                        .update_autonomous_item_status(
+                            item.id,
+                            AutonomousItemStatus::Accepted,
+                            Some(false),
+                        )
+                        .await?
+                }
+            } else {
+                state
+                    .store
+                    .update_autonomous_item_status(
+                        item.id,
+                        AutonomousItemStatus::Accepted,
+                        Some(false),
+                    )
+                    .await?
+            }
+        }
+        AutonomousFeedbackKind::Revert => {
+            let sha = item
+                .commit_sha
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("该卡片没有可撤销的提交哈希"))?;
+            let ws = item
+                .workspace
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("该卡片缺少工作区路径，无法撤销"))?;
+            run_safe_git_revert(ws, sha).await?;
+            state
+                .store
+                .update_autonomous_item_status(item.id, AutonomousItemStatus::Reverted, Some(false))
+                .await?
+        }
+    };
+
+    Ok((updated, started_task))
+}
+
+fn build_autonomous_dossier(
+    selected: &CandidateOpportunity,
+    decision: &AutonomousDecision,
+    providers: &[ProviderUsageFact],
+    host: Option<&HostTelemetrySample>,
+    host_patterns: &str,
+    recent_feedback: &[polaris_runtime::autonomous::AutonomousFeedbackRecord],
+) -> String {
+    let provider_block = format_provider_facts(providers);
+    let host_block = match host {
+        Some(sample) => format!(
+            "Current host snapshot (user opted in): {}\n\nHistorical weekday×hour patterns:\n{}",
+            serde_json::to_string(sample).unwrap_or_default(),
+            host_patterns
+        ),
+        None => "Host telemetry is disabled by user setting (not collected).".into(),
+    };
+    let candidate_block = decision
+        .ranked_candidates
+        .iter()
+        .take(5)
+        .map(|(c, score)| {
+            format!(
+                "- [intensity={score:.2}] ({}) {} — {}",
+                c.category, c.workspace, c.summary
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let feedback_block = if recent_feedback.is_empty() {
+        "No recent user feedback recorded yet.".into()
+    } else {
+        recent_feedback
+            .iter()
+            .take(10)
+            .map(|f| {
+                format!(
+                    "- {:?} category={} workspace={}",
+                    f.kind,
+                    f.category,
+                    f.workspace.as_deref().unwrap_or("-")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    format!(
+        "[AUTONOMOUS_CYCLE]\n\
+         You are running an autonomous assistance cycle selected by the adaptive scheduler.\n\
+         Adaptive intensity hint: {:.2} (gain={:.2}, cost={:.2}; scale effort smoothly to this signal).\n\n\
+         Primary selected opportunity:\n\
+         - Category: {}\n\
+         - Workspace: {}\n\
+         - Summary: {}\n\
+         - Dormant project: {}\n\n\
+         Top ranked candidate pool (active & dormant workspaces):\n\
+         {candidate_block}\n\n\
+         Objective provider billing & usage facts:\n\
+         {provider_block}\n\n\
+         Host context:\n\
+         {host_block}\n\n\
+         Recent user feedback:\n\
+         {feedback_block}\n\n\
+         Execution guidance:\n\
+         - Follow user memory and preferences; never clobber uncommitted dirty files in the working tree.\n\
+         - Use `autonomous_publish_item` to surface valuable outcomes on Launchpad (`preview` with interactive `preview_html` when a choice is helpful, `done` with `commit_sha` if verified work was safely landed, `topic` for thoughtful suggestions on active or dormant projects, or `ask` if a boundary needs clarification).\n\
+         - If inspecting the workspace shows nothing worthwhile right now, finish concisely without noisy interruptions.",
+        decision.intensity,
+        decision.gain,
+        decision.cost,
+        selected.category,
+        selected.workspace,
+        selected.summary,
+        selected.is_dormant,
+    )
+}
+
+/// Cooperative background service for host telemetry sampling and adaptive autonomous cycles.
+pub struct AutonomousService {
+    state: AppState,
+    tick_interval: Duration,
+    telemetry_interval: Duration,
+}
+
+impl AutonomousService {
+    pub fn new(state: AppState) -> Arc<Self> {
+        Arc::new(Self {
+            state,
+            tick_interval: DEFAULT_TICK_INTERVAL,
+            telemetry_interval: DEFAULT_TELEMETRY_INTERVAL,
+        })
+    }
+
+    pub fn with_intervals(
+        self: Arc<Self>,
+        tick_interval: Duration,
+        telemetry_interval: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: self.state.clone(),
+            tick_interval,
+            telemetry_interval,
+        })
+    }
+
+    /// Sample and persist host telemetry if and only if `host_telemetry_enabled == true`.
+    pub async fn sample_telemetry_once(&self) -> Result<Option<HostTelemetrySample>> {
+        let settings = self.state.store.load_app_settings().await?.autonomous;
+        if !settings.host_telemetry_enabled {
+            return Ok(None);
+        }
+        let active_tasks = self.state.store.count_active_tasks().await?;
+        let Some(sample) = sample_host_telemetry_if_enabled(true, active_tasks).await else {
+            return Ok(None);
+        };
+        self.state.store.save_host_telemetry_sample(&sample).await?;
+        Ok(Some(sample))
+    }
+
+    /// Run one adaptive autonomous evaluation cycle immediately.
+    pub async fn run_cycle(&self) -> Result<AutonomousDecision> {
+        let phase = self.state.pool.maintenance.admission().await;
+        if *phase != Phase::Open {
+            return Ok(AutonomousDecision {
+                should_act: false,
+                intensity: 0.0,
+                gain: 0.0,
+                cost: 0.0,
+                reason: "server_updating".into(),
+                selected: None,
+                ranked_candidates: Vec::new(),
+            });
+        }
+        drop(phase);
+
+        let settings = self.state.store.load_app_settings().await?.autonomous;
+        let host = if settings.host_telemetry_enabled {
+            self.sample_telemetry_once().await.ok().flatten()
+        } else {
+            None
+        };
+
+        if !settings.enabled {
+            return Ok(AutonomousDecision {
+                should_act: false,
+                intensity: 0.0,
+                gain: 0.0,
+                cost: 0.0,
+                reason: "autonomous_disabled".into(),
+                selected: None,
+                ranked_candidates: Vec::new(),
+            });
+        }
+
+        if !crate::ws::has_ready_provider(&self.state).await.unwrap_or(false) {
+            return Ok(AutonomousDecision {
+                should_act: false,
+                intensity: 0.0,
+                gain: 0.0,
+                cost: 0.0,
+                reason: "no_ready_provider".into(),
+                selected: None,
+                ranked_candidates: Vec::new(),
+            });
+        }
+
+        let now = Utc::now();
+        let providers = collect_provider_usage_facts(&self.state).await?;
+        let today_autonomous_tokens = self.state.store.today_autonomous_tokens().await?;
+        let active_workspaces = self.state.store.active_task_workspaces().await?;
+        let active_autonomous_tasks = self.state.store.count_active_autonomous_tasks().await?;
+        let recent_autonomous_runs_24h = self.state.store.count_recent_autonomous_runs_24h().await?;
+        let since_30d = (now - chrono::Duration::days(30)).timestamp();
+        let recent_feedback = self
+            .state
+            .store
+            .list_recent_autonomous_feedback(since_30d, 100)
+            .await?;
+        let candidates = self.state.store.discover_autonomous_candidates(now).await?;
+
+        let input = SchedulerInput {
+            now: now.timestamp(),
+            settings: settings.clone(),
+            host: host.clone(),
+            providers: providers.clone(),
+            today_autonomous_tokens,
+            active_workspaces,
+            active_autonomous_tasks,
+            recent_feedback: recent_feedback.clone(),
+            candidates,
+            recent_autonomous_runs_24h,
+        };
+
+        let decision = evaluate(&input);
+        if decision.should_act {
+            if let Some(selected) = &decision.selected {
+                let host_patterns = if settings.host_telemetry_enabled {
+                    let patterns = self.state.store.host_telemetry_patterns().await?;
+                    format_host_telemetry_patterns(&patterns)
+                } else {
+                    String::new()
+                };
+                let dossier = build_autonomous_dossier(
+                    selected,
+                    &decision,
+                    &providers,
+                    host.as_ref(),
+                    &host_patterns,
+                    &recent_feedback,
+                );
+                let request_id = Uuid::new_v4();
+                let signature = serde_json::to_string(&(
+                    "autonomous_cycle",
+                    request_id,
+                    &selected.workspace,
+                    &selected.category,
+                ))?;
+                match crate::ws::start_autonomous_task(
+                    &self.state,
+                    (TaskId(request_id), &signature),
+                    dossier,
+                    PathBuf::from(&selected.workspace),
+                    true,
+                    false,
+                )
+                .await
+                {
+                    Ok(task_id) => {
+                        info!(
+                            %task_id,
+                            workspace = %selected.workspace,
+                            category = %selected.category,
+                            intensity = decision.intensity,
+                            "spawned autonomous assistance task"
+                        );
+                        self.state.broadcast_global(ServerEvent::TasksChanged);
+                        self.state.broadcast_global(ServerEvent::AutonomousChanged);
+                    }
+                    Err(error) => {
+                        warn!(%error, workspace = %selected.workspace, "failed to start autonomous task");
+                    }
+                }
+            }
+        }
+        Ok(decision)
+    }
+
+    /// Cooperative background loop that stops cleanly when `stop` becomes `true`.
+    pub fn start_until(self: &Arc<Self>, mut stop: watch::Receiver<bool>) -> JoinHandle<()> {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let mut next_telemetry = tokio::time::Instant::now() + Duration::from_secs(15);
+            let mut next_cycle = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                if *stop.borrow() {
+                    break;
+                }
+                let next_wake = next_telemetry.min(next_cycle);
+                tokio::select! {
+                    biased;
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(next_wake) => {}
+                }
+                if *stop.borrow() {
+                    break;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= next_telemetry {
+                    if let Err(error) = service.sample_telemetry_once().await {
+                        warn!(%error, "autonomous host telemetry sampling failed");
+                    }
+                    next_telemetry = tokio::time::Instant::now() + service.telemetry_interval;
+                }
+                if *stop.borrow() {
+                    break;
+                }
+                if now >= next_cycle {
+                    if let Err(error) = service.run_cycle().await {
+                        warn!(%error, "autonomous scheduler cycle failed");
+                    }
+                    next_cycle = tokio::time::Instant::now() + service.tick_interval;
+                }
+            }
+        })
+    }
+}
+
+/// Forward `Store::subscribe_autonomous_changed()` to global WS events and emit
+/// `AlertKind::AutonomousItemReady` whenever a newly published unread item appears.
+pub fn spawn_autonomous_watcher(state: AppState) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut rx = state.store.subscribe_autonomous_changed();
+        let mut alerted_ids: HashSet<Uuid> = state
+            .store
+            .list_unread_autonomous_items()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| item.id)
+            .collect();
+        let mut last_settings: Option<AutonomousSettings> = state
+            .store
+            .load_app_settings()
+            .await
+            .ok()
+            .map(|s| s.autonomous);
+
+        loop {
+            if rx.changed().await.is_err() {
+                break;
+            }
+            rx.borrow_and_update();
+            state.broadcast_global(ServerEvent::AutonomousChanged);
+
+            if let Ok(app) = state.store.load_app_settings().await {
+                if last_settings.as_ref() != Some(&app.autonomous) {
+                    last_settings = Some(app.autonomous);
+                    state.broadcast_global(ServerEvent::SettingsChanged);
+                }
+            }
+
+            if let Ok(unread_items) = state.store.list_unread_autonomous_items().await {
+                let current_ids: HashSet<Uuid> = unread_items.iter().map(|i| i.id).collect();
+                for item in unread_items {
+                    if alerted_ids.insert(item.id) {
+                        state.broadcast_global(ServerEvent::Alert {
+                            alert_id: Uuid::new_v4(),
+                            kind: AlertKind::AutonomousItemReady,
+                            payload: serde_json::json!({
+                                "item_id": item.id,
+                                "kind": item.kind,
+                                "title": item.title,
+                                "summary": item.summary,
+                                "workspace": item.workspace,
+                                "task_id": item.task_id,
+                            }),
+                        });
+                    }
+                }
+                alerted_ids.retain(|id| current_ids.contains(id));
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn billing_classification_is_objective() {
+        let sub = ProviderProfile {
+            id: "codex".into(),
+            name: "Codex".into(),
+            protocol: "codex".into(),
+            endpoint: "".into(),
+            model_catalog_url: None,
+            default_model: "gpt-5".into(),
+        };
+        assert_eq!(
+            classify_billing(&sub, Some(PluginKind::Agent)),
+            BillingKind::Subscription
+        );
+        assert_eq!(
+            classify_billing(&sub, Some(PluginKind::Account)),
+            BillingKind::Subscription
+        );
+
+        let local = ProviderProfile {
+            id: "ollama".into(),
+            name: "Ollama".into(),
+            protocol: "openai".into(),
+            endpoint: "http://127.0.0.1:11434/v1".into(),
+            model_catalog_url: None,
+            default_model: "qwen".into(),
+        };
+        assert_eq!(classify_billing(&local, None), BillingKind::Local);
+
+        let payg = ProviderProfile {
+            id: "openai".into(),
+            name: "OpenAI".into(),
+            protocol: "openai".into(),
+            endpoint: "https://api.openai.com/v1".into(),
+            model_catalog_url: None,
+            default_model: "gpt-5".into(),
+        };
+        assert_eq!(classify_billing(&payg, None), BillingKind::PayAsYouGo);
+    }
+
+    #[tokio::test]
+    async fn safe_git_revert_refuses_dirty_tree_and_reverts_clean_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_str().unwrap();
+
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join("a.txt"), "v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "initial"]);
+
+        std::fs::write(dir.path().join("a.txt"), "v2\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "second"]);
+        let sha = run(&["rev-parse", "HEAD"]).trim().to_owned();
+
+        // Dirty tree must be refused without clobbering uncommitted work!
+        std::fs::write(dir.path().join("dirty.txt"), "uncommitted").unwrap();
+        let err = run_safe_git_revert(ws, &sha).await.unwrap_err();
+        assert!(err.to_string().contains("未提交改动"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("dirty.txt")).unwrap(), "uncommitted");
+
+        // Clean tree reverts cleanly.
+        std::fs::remove_file(dir.path().join("dirty.txt")).unwrap();
+        run_safe_git_revert(ws, &sha).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "v1\n");
+    }
+}

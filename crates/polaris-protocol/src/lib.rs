@@ -10,7 +10,14 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.59";
+pub const PROTOCOL_VERSION: &str = "0.60";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountLoginMode {
+    Browser,
+    Code,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -128,6 +135,12 @@ pub enum Command {
     BeginAccountLogin {
         protocol: String,
         provider_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        mode: Option<AccountLoginMode>,
+    },
+    SubmitAccountLoginCode {
+        code: String,
     },
     CancelAccountLogin,
     SignOutAccount {
@@ -194,6 +207,33 @@ pub enum Command {
         job_id: String,
     },
 
+    // ---- Autonomous assistance ----
+    GetAutonomousSnapshot,
+    StartAutonomousOnboarding {
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        workspace: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        initial_message: Option<String>,
+    },
+    DismissAutonomousOnboarding,
+    SetAutonomousLaunchpadStyle {
+        style: polaris_core::AutonomousLaunchpadStyle,
+    },
+    ActOnAutonomousItem {
+        id: Uuid,
+        action: polaris_core::AutonomousFeedbackKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        request_id: Option<Uuid>,
+    },
+    TriggerAutonomousCycle,
+
     // ---- Writes ----
     UpsertProvider(ProviderProfile),
     DeleteProvider {
@@ -213,6 +253,8 @@ pub enum Command {
 pub struct TaskRow {
     pub id: TaskId,
     pub temporary: bool,
+    #[serde(default)]
+    pub autonomous: bool,
     pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
     pub unread: Option<polaris_core::UnreadOutcome>,
     pub owner: Option<polaris_core::TaskOwner>,
@@ -226,13 +268,24 @@ pub struct TaskRow {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct PendingAccountLogin {
     pub protocol: String,
-    /// None when the plugin handles sign-in on the server machine.
+    /// Authorization URL to open or copy in a browser.
     pub url: Option<String>,
+    /// True when the login flow expects an authorization code or callback URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub needs_code: Option<bool>,
+    /// Local account identity already detected on the server, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub detected_email: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct AgentUsageGroup {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub models: Option<Vec<String>>,
     pub buckets: Vec<AgentUsageBucket>,
 }
 
@@ -354,6 +407,7 @@ pub struct ProgressView {
 #[serde(rename_all = "snake_case")]
 pub enum AlertKind {
     TaskCompleted,
+    AutonomousItemReady,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -402,6 +456,12 @@ pub enum ServerEvent {
     },
     AccountLoginStarted {
         url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        needs_code: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        detected_email: Option<String>,
     },
     AccountLoginFinished {
         provider_id: Option<String>,
@@ -501,6 +561,15 @@ pub enum ServerEvent {
         record: Box<polaris_core::MemoryRecord>,
     },
     MemoryChanged,
+
+    // ---- Autonomous assistance ----
+    AutonomousSnapshot {
+        snapshot: Box<polaris_core::AutonomousSnapshot>,
+    },
+    AutonomousItemUpdated {
+        item: Box<polaris_core::AutonomousItem>,
+    },
+    AutonomousChanged,
 
     // ---- Config broadcasts ----
     ProvidersChanged,

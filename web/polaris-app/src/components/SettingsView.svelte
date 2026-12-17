@@ -14,6 +14,7 @@
     Monitor,
     Sun,
     Moon,
+    Orbit,
     RotateCcw,
     X,
   } from "@lucide/svelte";
@@ -21,9 +22,11 @@
   import type { Session, SettingsTab } from "../lib/session.svelte";
   import type { AppSettings } from "../lib/protocol/generated";
   import { i18n, t } from "../lib/i18n";
+  import { compactPercent, formatResetCountdown, primaryBucket, quotaTone } from "../lib/agent-usage";
   import { protocolLabel, providerPlugins, providerPluginFor } from "../lib/provider-plugin";
   import InfoHint from "./InfoHint.svelte";
   import { invalidSection } from "../lib/runtime-settings";
+  import AutonomousSettings from "./AutonomousSettings.svelte";
   import RuntimeSettings from "./RuntimeSettings.svelte";
   import PluginSettings from "./PluginSettings.svelte";
   import PrimaryModel from "./PrimaryModel.svelte";
@@ -108,6 +111,30 @@
     );
   });
 
+  function providerStatus(
+    p: (typeof session.providers)[number],
+    agent: boolean,
+  ): { text: string; dot: string } {
+    if (p.account) {
+      if (agent) {
+        return p.ready
+          ? { text: t("settings.provider.connected"), dot: "online" }
+          : { text: t("settings.provider.disconnected"), dot: "" };
+      }
+      if (p.account.authorized) {
+        return { text: t("settings.provider.authorized"), dot: "online" };
+      }
+      if (p.account.signed_in) {
+        return { text: t("settings.provider.unauthorized"), dot: "waiting" };
+      }
+      return { text: t("settings.provider.signedOut"), dot: "" };
+    }
+    if (p.has_key) {
+      return { text: t("settings.provider.keyConfigured"), dot: "online" };
+    }
+    return { text: "", dot: "" };
+  }
+
   function setTab(next: SettingsTab): void {
     session.settingsTab = next;
   }
@@ -178,13 +205,15 @@
       (effectiveTab === "models" ||
         effectiveTab === "execution" ||
         effectiveTab === "runtime" ||
-        effectiveTab === "memory"),
+        effectiveTab === "memory" ||
+        effectiveTab === "autonomous"),
   );
 
   const navItems = $derived<Array<{ id: SettingsTab; label: string }>>([
     { id: "models", label: t("settings.tab.models") },
     { id: "execution", label: t("settings.tab.execution") },
     { id: "memory", label: t("settings.tab.memory") },
+    { id: "autonomous", label: t("settings.tab.autonomous") },
     { id: "runtime", label: t("settings.tab.runtime") },
     { id: "plugins", label: t("settings.tab.plugins") },
     { id: "connection", label: t("settings.tab.connection") },
@@ -221,6 +250,8 @@
               <Cpu size={15} />
             {:else if nav.id === "memory"}
               <BrainCircuit size={15} />
+            {:else if nav.id === "autonomous"}
+              <Orbit size={15} />
             {:else if nav.id === "runtime"}
               <SlidersHorizontal size={15} />
             {:else if nav.id === "plugins"}
@@ -391,55 +422,91 @@
                   {@const agent = session.isAgent(p.profile.protocol)}
                   {@const protocol = protocolLabel(p.profile.protocol, availablePlugins)}
                   {@const model = session.modelCatalogs[p.profile.id]?.models.find((m) => m.id === p.profile.default_model)}
+                  {@const status = providerStatus(p, agent)}
+                  {@const usage = agent && p.ready ? session.agentUsage[p.profile.id] : undefined}
                   <div
                     class="provider-card"
                     class:selected={selected === p.profile.id}
                   >
-                    <button
-                      type="button"
-                      class="provider-main"
-                      onclick={() => choose(p.profile.id)}
-                    >
-                      <div class="provider-title-row">
-                        <strong>{p.profile.name}</strong>
-                        {#if protocol !== p.profile.name}
-                          <span class="pill sm-pill">{protocol}</span>
-                        {/if}
-                        {#if p.account}
-                          <span
-                            class="pill sm-pill"
-                            class:success={agent ? p.ready : p.account.authorized}
-                            class:warn={p.account.signed_in && !p.account.authorized}
-                          >
-                            {agent
-                              ? (p.ready ? t("settings.provider.connected") : t("settings.provider.disconnected"))
-                              : p.account.authorized
-                                ? t("settings.provider.authorized")
-                                : p.account.signed_in
-                                  ? t("settings.provider.unauthorized")
-                                  : t("settings.provider.signedOut")}
-                          </span>
-                        {:else if p.has_key}
-                          <span class="pill sm-pill success">{t("settings.provider.keyConfigured")}</span>
-                        {/if}
-                      </div>
-                      <span class="provider-sub" title={p.profile.default_model}>
-                        {model?.name || p.profile.default_model || t("settings.provider.noDefaultModel")}
-                        {#if p.account?.email}
-                          · {p.account.email}
-                        {/if}
-                      </span>
-                    </button>
+                    <div class="provider-card-top">
+                      <button
+                        type="button"
+                        class="provider-main"
+                        aria-label={status.text ? `${p.profile.name} · ${status.text}` : p.profile.name}
+                        onclick={() => choose(p.profile.id)}
+                      >
+                        <div class="provider-title-row">
+                          {#if status.text}
+                            <span
+                              class="status-dot {status.dot}"
+                              aria-hidden="true"
+                              title={status.text}
+                            ></span>
+                          {/if}
+                          <strong>{p.profile.name}</strong>
+                          {#if protocol !== p.profile.name}
+                            <span class="provider-protocol">{protocol}</span>
+                          {/if}
+                        </div>
+                        <span class="provider-sub" title={p.profile.default_model}>
+                          {model?.name || p.profile.default_model || t("settings.provider.noDefaultModel")}
+                          {#if p.account?.email}
+                            · {p.account.email}
+                          {/if}
+                        </span>
+                      </button>
 
-                    <button
-                      type="button"
-                      class="sm ghost danger-hover"
-                      aria-label={t("settings.provider.removeLabel", { name: p.profile.name })}
-                      disabled={busy}
-                      onclick={() => remove(p.profile.id, agent)}
-                    >
-                      <Trash2 size={14} />
-                    </button>
+                      <button
+                        type="button"
+                        class="sm ghost danger-hover"
+                        aria-label={t("settings.provider.removeLabel", { name: p.profile.name })}
+                        disabled={busy}
+                        onclick={() => remove(p.profile.id, agent)}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+
+                    {#if usage?.status === "failed"}
+                      <div class="provider-quota-inline is-error" role="status">
+                        <span class="quota-inline-err">{t("usage.inlineError")}</span>
+                        <button
+                          type="button"
+                          class="sm ghost quota-inline-retry"
+                          onclick={() => void session.refreshAgentUsage(p.profile.id)}
+                        >
+                          {t("common.retry")}
+                        </button>
+                      </div>
+                    {:else if usage && usage.groups.length > 0}
+                      <div class="provider-quota-inline" aria-label={t("usage.title")}>
+                        {#each usage.groups as group (group.name)}
+                          {@const bucket = primaryBucket(group)}
+                          {#if bucket}
+                            {@const remaining = bucket.remaining_fraction}
+                            {@const tone = quotaTone(remaining)}
+                            {@const countdown = formatResetCountdown(bucket.reset_time)}
+                            <div
+                              class="quota-inline-item"
+                              title={countdown
+                                ? `${group.name} · ${bucket.name} · ${t("usage.resetsIn", { duration: countdown })}`
+                                : `${group.name} · ${bucket.name}`}
+                            >
+                              <span class="quota-inline-name">{group.name}</span>
+                              <span class="quota-mini-track" aria-hidden="true">
+                                <span
+                                  class="quota-mini-fill tone-{tone}"
+                                  style:width={`${remaining === null ? 0 : Math.max(0, Math.min(100, remaining * 100))}%`}
+                                ></span>
+                              </span>
+                              <span class="quota-inline-pct tabular tone-{tone}">
+                                {compactPercent(remaining)}
+                              </span>
+                            </div>
+                          {/if}
+                        {/each}
+                      </div>
+                    {/if}
                   </div>
                 {:else}
                   <div class="empty-providers">{t("settings.provider.empty")}</div>
@@ -575,6 +642,8 @@
                   </div>
                 </div>
               </details>
+            {:else if effectiveTab === "autonomous"}
+              <AutonomousSettings bind:config={draft.autonomous} snapshot={session.autonomous} />
             {:else if effectiveTab === "runtime"}
               <RuntimeSettings {session} bind:settings={draft} />
             {:else}
@@ -906,12 +975,19 @@
 
   .provider-card {
     display: flex;
-    align-items: center;
+    flex-direction: column;
     border-radius: var(--radius-md);
     background: var(--bg-surface-2);
     border: 1px solid var(--border-subtle);
-    padding-right: 10px;
     transition: border-color 0.15s ease;
+    min-width: 0;
+  }
+
+  .provider-card-top {
+    display: flex;
+    align-items: center;
+    padding-right: 10px;
+    min-width: 0;
   }
 
   .provider-card:hover {
@@ -946,6 +1022,7 @@
     align-items: center;
     gap: 7px;
     flex-wrap: wrap;
+    min-width: 0;
   }
 
   .provider-title-row strong {
@@ -953,9 +1030,101 @@
     font-weight: 600;
   }
 
-  .sm-pill {
-    font-size: 10.5px;
-    padding: 1px 7px;
+  .provider-protocol {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  .provider-quota-inline {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    padding: 7px 13px 9px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    min-width: 0;
+  }
+
+  .provider-quota-inline.is-error {
+    justify-content: space-between;
+    padding-top: 5px;
+    padding-bottom: 5px;
+  }
+
+  .quota-inline-err {
+    color: var(--status-danger);
+    font-size: 11.5px;
+  }
+
+  .quota-inline-retry {
+    padding: 2px 7px;
+    font-size: 11px;
+  }
+
+  .quota-inline-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .quota-inline-name {
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 120px;
+  }
+
+  .quota-mini-track {
+    width: 44px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--border);
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .quota-mini-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--text-muted);
+  }
+
+  .quota-mini-fill.tone-ok {
+    background: var(--status-success);
+  }
+
+  .quota-mini-fill.tone-warn {
+    background: var(--status-warn);
+  }
+
+  .quota-mini-fill.tone-danger {
+    background: var(--status-danger);
+  }
+
+  .quota-inline-pct {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .quota-inline-pct.tone-ok {
+    color: var(--status-success);
+  }
+
+  .quota-inline-pct.tone-warn {
+    color: var(--status-warn);
+  }
+
+  .quota-inline-pct.tone-danger {
+    color: var(--status-danger);
   }
 
   .provider-sub {

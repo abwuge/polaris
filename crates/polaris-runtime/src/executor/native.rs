@@ -268,6 +268,36 @@ pub(super) fn tools(
                 &["task_id"],
             );
         }
+        if root {
+            add(
+                "autonomous_publish_item",
+                "Publish an autonomous assistance launchpad card (ask, preview, topic, or done) linked to the current task.",
+                json!({
+                    "kind":{"type":"string","enum":["ask","preview","topic","done"]},
+                    "title":string(),
+                    "summary":string(),
+                    "workspace":optional_string(),
+                    "cost_summary":optional_string(),
+                    "preview_artifact_id":optional_string(),
+                    "preview_html":optional_string(),
+                    "quick_replies":strings(),
+                    "commit_sha":optional_string()
+                }),
+                &["kind", "title", "summary"],
+            );
+            add(
+                "autonomous_update_settings",
+                "Update any supplied subset of autonomous assistance settings transactionally and return the verified settings.",
+                json!({
+                    "enabled":boolean(),
+                    "host_telemetry_enabled":boolean(),
+                    "onboarding_dismissed":boolean(),
+                    "launchpad_style":{"type":"string","enum":["orbit","dock","tray"]},
+                    "daily_token_budget":{"type":["integer","null"],"minimum":0}
+                }),
+                &[],
+            );
+        }
     }
     definitions
 }
@@ -307,7 +337,15 @@ fn accepts(schema: &Value, value: &Value) -> bool {
         Some("integer") => value.is_u64(),
         Some("boolean") => value.is_boolean(),
         Some("string") => value.is_string(),
-        None if schema["type"].is_array() => value.is_string() || value.is_null(),
+        None => schema["type"].as_array().is_some_and(|types| {
+            types.iter().any(|kind| match kind.as_str() {
+                Some("string") => value.is_string(),
+                Some("integer") => value.is_u64(),
+                Some("boolean") => value.is_boolean(),
+                Some("null") => value.is_null(),
+                _ => false,
+            })
+        }),
         _ => false,
     }
 }
@@ -333,6 +371,9 @@ pub(super) fn decision(call: &FunctionCall, tools: &[Value]) -> Result<Value, St
     if let Some(action) = call.name.strip_prefix("conversation_") {
         args["step"] = "conversation".into();
         args["action"] = action.into();
+    } else if call.name.starts_with("autonomous_") {
+        args["step"] = "conversation".into();
+        args["action"] = call.name.as_str().into();
     } else if call.name != "handoff" {
         args["step"] = call.name.as_str().into();
     }

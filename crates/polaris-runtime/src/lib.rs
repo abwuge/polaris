@@ -2,6 +2,7 @@
 
 pub mod adaptive;
 mod artifacts;
+pub mod autonomous;
 mod command;
 pub mod executor;
 pub mod llm;

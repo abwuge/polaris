@@ -249,6 +249,11 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
         server_version: server_version.clone(),
     };
 
+    let autonomous = polaris_server::autonomous::AutonomousService::new(state.clone());
+    let (mut autonomous_stop, autonomous_rx) = watch::channel(false);
+    let mut autonomous_job = autonomous.start_until(autonomous_rx);
+    polaris_server::autonomous::spawn_autonomous_watcher(state.clone());
+
     if let Some(plugins) = state.plugins.clone() {
         let events = state.global_tx.clone();
         let changed = plugins.changed();
@@ -354,16 +359,20 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
             let update_shutdown = async {
                 while let Some(PendingUpdate { binary, admitted_at }) = requested.recv().await {
                     info!(binary = %binary.display(), "draining for server update");
-                    let memory_stop_at = Instant::now();
+                    let background_stop_at = Instant::now();
                     memory_stop.send_replace(true);
+                    autonomous_stop.send_replace(true);
                     let drained = gate.wait_for_update(
-                        &mut memory_job, admitted_at, memory_stop_at,
+                        &mut memory_job,
+                        &mut autonomous_job,
+                        admitted_at,
+                        background_stop_at,
                         Duration::from_secs(store.tuning().update_drain_secs.into()),
                     ).await;
                     if !drained.ready() {
-                        // Keep the old stop signal asserted. A maintenance iteration may
-                        // still own durable writes. Chain the replacement loop AFTER that
-                        // worker joins rather than running two maintenance workers.
+                        // Keep the old stop signal asserted. A maintenance or autonomous iteration
+                        // may still own durable writes. Chain replacement loops AFTER those workers
+                        // join rather than running duplicate background workers.
                         let (next_stop, next_rx) = watch::channel(false);
                         memory_stop = next_stop;
                         if drained.memory_joined {
@@ -375,6 +384,20 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
                                 let _ = previous.await;
                                 if !*next_rx.borrow() {
                                     let _ = service.start_until(next_rx).await;
+                                }
+                            });
+                        }
+                        let (next_auto_stop, next_auto_rx) = watch::channel(false);
+                        autonomous_stop = next_auto_stop;
+                        if drained.autonomous_joined {
+                            autonomous_job = autonomous.start_until(next_auto_rx);
+                        } else {
+                            let service = autonomous.clone();
+                            let previous = autonomous_job;
+                            autonomous_job = tokio::spawn(async move {
+                                let _ = previous.await;
+                                if !*next_auto_rx.borrow() {
+                                    let _ = service.start_until(next_auto_rx).await;
                                 }
                             });
                         }
@@ -421,6 +444,8 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
                             );
                             memory_stop.send_replace(false);
                             memory_job = memory.start_until(memory_stop.subscribe());
+                            autonomous_stop.send_replace(false);
+                            autonomous_job = autonomous.start_until(autonomous_stop.subscribe());
                             gate.set_draining(&mut admission, false);
                             let _ = state.global_tx.send(polaris_protocol::ServerEvent::UpdateStatus { updating: false });
                             drop(admission);

@@ -1,0 +1,1236 @@
+//! SQLite persistence for autonomous items, feedback calibration, host telemetry
+//! routines, usage metrics, and cross-workspace candidate discovery.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+use chrono::{DateTime, Duration, Utc};
+use polaris_core::{
+    AppSettings, AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind, AutonomousItemStatus,
+    AutonomousLaunchpadStyle, AutonomousSettings, HostTelemetrySample, ProjectTodo, TaskId,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::store::{Result, StoreError};
+use crate::Store;
+
+const TELEMETRY_RETENTION_DAYS: i64 = 60;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutonomousSettingsPatch {
+    pub enabled: Option<bool>,
+    pub host_telemetry_enabled: Option<bool>,
+    pub onboarding_dismissed: Option<bool>,
+    pub launchpad_style: Option<AutonomousLaunchpadStyle>,
+    /// `None` = leave unchanged; `Some(None)` = clear to unlimited; `Some(Some(n))` = set cap.
+    pub daily_token_budget: Option<Option<u64>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutonomousFeedbackRecord {
+    pub id: i64,
+    pub item_id: Option<Uuid>,
+    pub kind: AutonomousFeedbackKind,
+    pub category: String,
+    pub workspace: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderUsageWindowStats {
+    pub tokens_24h: u64,
+    pub tokens_7d: u64,
+    pub rate_limits_24h: u32,
+}
+
+/// Aggregated historical host telemetry for one local `(weekday, hour)` slot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostTelemetrySlotPattern {
+    /// Local weekday: 0 = Monday .. 6 = Sunday.
+    pub weekday: u8,
+    /// Local hour: 0..=23.
+    pub hour: u8,
+    pub sample_count: u32,
+    pub ac_power_ratio: Option<f32>,
+    pub avg_battery_pct: Option<f32>,
+    pub avg_cpu_load_1m: Option<f32>,
+    pub avg_memory_used_pct: Option<f32>,
+    pub avg_user_idle_secs: Option<u64>,
+    pub avg_active_tasks: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownWorkspace {
+    pub workspace: String,
+    pub last_activity_at: Option<DateTime<Utc>>,
+    pub total_tasks: u32,
+    pub open_todos: u32,
+    pub uncertain_memories: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncertainMemoryCandidate {
+    pub memory_id: String,
+    pub workspace: String,
+    pub title: String,
+    pub status: String,
+    pub observed_at: i64,
+}
+
+fn kind_str(kind: AutonomousItemKind) -> &'static str {
+    match kind {
+        AutonomousItemKind::Ask => "ask",
+        AutonomousItemKind::Preview => "preview",
+        AutonomousItemKind::Topic => "topic",
+        AutonomousItemKind::Done => "done",
+    }
+}
+
+fn status_str(status: AutonomousItemStatus) -> &'static str {
+    match status {
+        AutonomousItemStatus::Active => "active",
+        AutonomousItemStatus::Accepted => "accepted",
+        AutonomousItemStatus::Dismissed => "dismissed",
+        AutonomousItemStatus::Reverted => "reverted",
+        AutonomousItemStatus::Expired => "expired",
+    }
+}
+
+fn feedback_str(kind: AutonomousFeedbackKind) -> &'static str {
+    match kind {
+        AutonomousFeedbackKind::Accept => "accept",
+        AutonomousFeedbackKind::Dismiss => "dismiss",
+        AutonomousFeedbackKind::Revert => "revert",
+        AutonomousFeedbackKind::Reply => "reply",
+        AutonomousFeedbackKind::Open => "open",
+    }
+}
+
+fn parse_feedback_kind(raw: &str) -> Result<AutonomousFeedbackKind> {
+    match raw {
+        "accept" => Ok(AutonomousFeedbackKind::Accept),
+        "dismiss" => Ok(AutonomousFeedbackKind::Dismiss),
+        "revert" => Ok(AutonomousFeedbackKind::Revert),
+        "reply" => Ok(AutonomousFeedbackKind::Reply),
+        "open" => Ok(AutonomousFeedbackKind::Open),
+        other => Err(StoreError::Invalid(format!(
+            "unknown autonomous feedback kind: {other}"
+        ))),
+    }
+}
+
+fn looks_like_rate_limit(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("quota")
+        || lower.contains("throttl")
+        || summary.contains("限流")
+        || summary.contains("频率限制")
+        || summary.contains("额度不足")
+}
+
+fn weekday_short(weekday: u8) -> &'static str {
+    match weekday {
+        0 => "Mon",
+        1 => "Tue",
+        2 => "Wed",
+        3 => "Thu",
+        4 => "Fri",
+        5 => "Sat",
+        6 => "Sun",
+        _ => "?",
+    }
+}
+
+/// Format compact weekday×hour patterns so the AI can learn host routines
+/// (e.g. unplugged Thursday evenings -> plugged in Friday mornings).
+pub fn format_host_telemetry_patterns(patterns: &[HostTelemetrySlotPattern]) -> String {
+    if patterns.is_empty() {
+        return "No historical host telemetry patterns collected yet.".to_owned();
+    }
+    let mut lines = Vec::with_capacity(patterns.len().min(48));
+    for slot in patterns.iter().take(48) {
+        let mut parts = vec![format!(
+            "{} {:02}:00 (n={})",
+            weekday_short(slot.weekday),
+            slot.hour,
+            slot.sample_count
+        )];
+        if let Some(ac) = slot.ac_power_ratio {
+            parts.push(format!("AC={:.0}%", ac * 100.0));
+        }
+        if let Some(batt) = slot.avg_battery_pct {
+            parts.push(format!("batt={:.0}%", batt));
+        }
+        if let Some(load) = slot.avg_cpu_load_1m {
+            parts.push(format!("load={:.2}", load));
+        }
+        if let Some(mem) = slot.avg_memory_used_pct {
+            parts.push(format!("mem={:.0}%", mem));
+        }
+        if let Some(idle) = slot.avg_user_idle_secs {
+            parts.push(format!("idle={}s", idle));
+        }
+        parts.push(format!("tasks={:.1}", slot.avg_active_tasks));
+        lines.push(parts.join(", "));
+    }
+    lines.join("\n")
+}
+
+impl Store {
+    pub(crate) async fn initialize_autonomous_schema(&self) -> Result<()> {
+        // Safe migration for existing databases: add tasks.autonomous if missing.
+        let columns = sqlx::query("PRAGMA table_info(tasks)")
+            .fetch_all(&self.pool)
+            .await?;
+        let has_autonomous = columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "autonomous")
+        });
+        if !has_autonomous {
+            sqlx::query("ALTER TABLE tasks ADD COLUMN autonomous INTEGER NOT NULL DEFAULT 0")
+                .execute(&self.pool)
+                .await?;
+        }
+
+        let stmts = [
+            "CREATE INDEX IF NOT EXISTS idx_tasks_autonomous ON tasks(autonomous, updated_at)",
+            "CREATE TABLE IF NOT EXISTS autonomous_items (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                workspace TEXT,
+                task_id TEXT,
+                unread INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                body TEXT NOT NULL
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_autonomous_items_status_updated
+             ON autonomous_items(status, updated_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_autonomous_items_task
+             ON autonomous_items(task_id)",
+            "CREATE TABLE IF NOT EXISTS autonomous_feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id TEXT,
+                kind TEXT NOT NULL,
+                category TEXT NOT NULL,
+                workspace TEXT,
+                created_at INTEGER NOT NULL
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_autonomous_feedback_created
+             ON autonomous_feedback(created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_autonomous_feedback_ws_cat
+             ON autonomous_feedback(workspace, category, created_at DESC)",
+            "CREATE TABLE IF NOT EXISTS host_telemetry_samples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sampled_at INTEGER NOT NULL,
+                weekday INTEGER NOT NULL,
+                hour INTEGER NOT NULL,
+                body TEXT NOT NULL
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_host_telemetry_sampled
+             ON host_telemetry_samples(sampled_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_host_telemetry_slot
+             ON host_telemetry_samples(weekday, hour, sampled_at DESC)",
+        ];
+        for stmt in stmts {
+            sqlx::query(stmt).execute(&self.pool).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn set_task_autonomous(&self, task_id: TaskId, autonomous: bool) -> Result<()> {
+        let result = sqlx::query("UPDATE tasks SET autonomous = ? WHERE id = ?")
+            .bind(i32::from(autonomous))
+            .bind(task_id.to_string())
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("task {task_id}")));
+        }
+        self.notify_autonomous_changed();
+        Ok(())
+    }
+
+    pub async fn is_task_autonomous(&self, task_id: TaskId) -> Result<bool> {
+        let flag: Option<i64> = sqlx::query_scalar("SELECT autonomous FROM tasks WHERE id = ?")
+            .bind(task_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(flag.unwrap_or(0) != 0)
+    }
+
+    /// Transactionally update a partial subset of `AppSettings.autonomous` and return verified values.
+    pub async fn update_autonomous_settings(
+        &self,
+        patch: AutonomousSettingsPatch,
+    ) -> Result<AutonomousSettings> {
+        if let Some(Some(0)) = patch.daily_token_budget {
+            return Err(StoreError::Invalid(
+                "每日自主 token 上限必须大于 0；留空表示不设限".into(),
+            ));
+        }
+        let _guard = self.settings_writer.lock().await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let saved: Option<String> =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'app'")
+                .fetch_optional(&mut *tx)
+                .await?;
+        let mut settings: AppSettings = match saved {
+            Some(raw) => serde_json::from_str(&raw)?,
+            None => AppSettings::default(),
+        };
+        if let Some(enabled) = patch.enabled {
+            settings.autonomous.enabled = enabled;
+        }
+        if let Some(host_telemetry_enabled) = patch.host_telemetry_enabled {
+            settings.autonomous.host_telemetry_enabled = host_telemetry_enabled;
+        }
+        if let Some(onboarding_dismissed) = patch.onboarding_dismissed {
+            settings.autonomous.onboarding_dismissed = onboarding_dismissed;
+        }
+        if let Some(launchpad_style) = patch.launchpad_style {
+            settings.autonomous.launchpad_style = launchpad_style;
+        }
+        if let Some(daily_token_budget) = patch.daily_token_budget {
+            settings.autonomous.daily_token_budget = daily_token_budget;
+        }
+        let encoded = serde_json::to_string(&settings)?;
+        sqlx::query(
+            "INSERT INTO app_settings(key, value) VALUES('app', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(&encoded)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.notify_autonomous_changed();
+
+        let verified = self.load_app_settings().await?.autonomous;
+        if verified != settings.autonomous {
+            return Err(StoreError::Invalid("自主协作设置回读不一致".into()));
+        }
+        Ok(verified)
+    }
+
+    pub async fn put_autonomous_item(&self, item: &AutonomousItem) -> Result<()> {
+        let body = serde_json::to_string(item)?;
+        sqlx::query(
+            "INSERT INTO autonomous_items(
+                id, kind, status, workspace, task_id, unread, created_at, updated_at, body
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                kind = excluded.kind,
+                status = excluded.status,
+                workspace = excluded.workspace,
+                task_id = excluded.task_id,
+                unread = excluded.unread,
+                updated_at = excluded.updated_at,
+                body = excluded.body",
+        )
+        .bind(item.id.to_string())
+        .bind(kind_str(item.kind))
+        .bind(status_str(item.status))
+        .bind(item.workspace.as_deref())
+        .bind(item.task_id.map(|t| t.to_string()))
+        .bind(i32::from(item.unread))
+        .bind(item.created_at.to_rfc3339())
+        .bind(item.updated_at.to_rfc3339())
+        .bind(&body)
+        .execute(&self.pool)
+        .await?;
+        self.notify_autonomous_changed();
+        Ok(())
+    }
+
+    pub async fn get_autonomous_item(&self, id: Uuid) -> Result<Option<AutonomousItem>> {
+        let body: Option<String> =
+            sqlx::query_scalar("SELECT body FROM autonomous_items WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        body.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+            .transpose()
+    }
+
+    pub async fn list_active_autonomous_items(&self) -> Result<Vec<AutonomousItem>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM autonomous_items
+             WHERE status = 'active'
+             ORDER BY updated_at DESC, created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+            .collect()
+    }
+
+    pub async fn list_unread_autonomous_items(&self) -> Result<Vec<AutonomousItem>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM autonomous_items
+             WHERE status = 'active' AND unread = 1
+             ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+            .collect()
+    }
+
+    pub async fn update_autonomous_item_status(
+        &self,
+        id: Uuid,
+        status: AutonomousItemStatus,
+        unread: Option<bool>,
+    ) -> Result<AutonomousItem> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT body FROM autonomous_items WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(raw) = raw else {
+            return Err(StoreError::NotFound(format!("autonomous item {id}")));
+        };
+        let mut item: AutonomousItem = serde_json::from_str(&raw)?;
+        item.status = status;
+        if let Some(u) = unread {
+            item.unread = u;
+        }
+        item.updated_at = Utc::now();
+        let body = serde_json::to_string(&item)?;
+        sqlx::query(
+            "UPDATE autonomous_items
+             SET status = ?, unread = ?, updated_at = ?, body = ?
+             WHERE id = ?",
+        )
+        .bind(status_str(item.status))
+        .bind(i32::from(item.unread))
+        .bind(item.updated_at.to_rfc3339())
+        .bind(&body)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.notify_autonomous_changed();
+        Ok(item)
+    }
+
+    pub async fn mark_autonomous_item_read(&self, id: Uuid) -> Result<AutonomousItem> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT body FROM autonomous_items WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(raw) = raw else {
+            return Err(StoreError::NotFound(format!("autonomous item {id}")));
+        };
+        let mut item: AutonomousItem = serde_json::from_str(&raw)?;
+        item.unread = false;
+        item.updated_at = Utc::now();
+        let body = serde_json::to_string(&item)?;
+        sqlx::query("UPDATE autonomous_items SET unread = 0, updated_at = ?, body = ? WHERE id = ?")
+            .bind(item.updated_at.to_rfc3339())
+            .bind(&body)
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.notify_autonomous_changed();
+        Ok(item)
+    }
+
+    pub async fn record_autonomous_feedback(
+        &self,
+        item_id: Option<Uuid>,
+        kind: AutonomousFeedbackKind,
+        category: &str,
+        workspace: Option<&str>,
+    ) -> Result<()> {
+        self.record_autonomous_feedback_at(
+            item_id,
+            kind,
+            category,
+            workspace,
+            Utc::now().timestamp(),
+        )
+        .await
+    }
+
+    pub async fn record_autonomous_feedback_at(
+        &self,
+        item_id: Option<Uuid>,
+        kind: AutonomousFeedbackKind,
+        category: &str,
+        workspace: Option<&str>,
+        created_at: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO autonomous_feedback(item_id, kind, category, workspace, created_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(item_id.map(|u| u.to_string()))
+        .bind(feedback_str(kind))
+        .bind(category)
+        .bind(workspace)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_recent_autonomous_feedback(
+        &self,
+        since_epoch: i64,
+        limit: usize,
+    ) -> Result<Vec<AutonomousFeedbackRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, item_id, kind, category, workspace, created_at
+             FROM autonomous_feedback
+             WHERE created_at >= ?
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?",
+        )
+        .bind(since_epoch)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let item_id = row
+                .try_get::<Option<String>, _>("item_id")?
+                .map(|s| Uuid::parse_str(&s))
+                .transpose()
+                .map_err(|e| StoreError::Invalid(format!("invalid feedback item_id: {e}")))?;
+            let kind_raw: String = row.try_get("kind")?;
+            out.push(AutonomousFeedbackRecord {
+                id: row.try_get("id")?,
+                item_id,
+                kind: parse_feedback_kind(&kind_raw)?,
+                category: row.try_get("category")?,
+                workspace: row.try_get("workspace")?,
+                created_at: row.try_get("created_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Sum autonomous task tokens recorded today (UTC) via `task_request_costs`
+    /// joined with `tasks WHERE autonomous = 1`.
+    pub async fn today_autonomous_tokens(&self) -> Result<u64> {
+        let today_start = Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .expect("valid midnight")
+            .and_utc()
+            .to_rfc3339();
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(c.tokens), 0)
+             FROM task_request_costs c
+             JOIN tasks t ON t.id = c.task_id
+             WHERE t.autonomous = 1 AND t.updated_at >= ?",
+        )
+        .bind(&today_start)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(total.max(0) as u64)
+    }
+
+    /// Count autonomous tasks created in the last 24 hours.
+    pub async fn count_recent_autonomous_runs_24h(&self) -> Result<u32> {
+        let since = (Utc::now() - Duration::hours(24)).to_rfc3339();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tasks WHERE autonomous = 1 AND created_at >= ?",
+        )
+        .bind(&since)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count.max(0) as u32)
+    }
+
+    /// Query 24h/7d token usage and 24h rate-limit counts for a specific provider.
+    pub async fn provider_usage_stats(&self, provider_id: &str) -> Result<ProviderUsageWindowStats> {
+        let now = Utc::now();
+        let since_24h = (now - Duration::hours(24)).to_rfc3339();
+        let since_7d = (now - Duration::days(7)).to_rfc3339();
+
+        let rows = sqlx::query(
+            "SELECT e.timestamp, e.input_tokens, e.output_tokens, e.kind_type, e.kind_json
+             FROM events e
+             LEFT JOIN agent_nodes a ON a.id = e.agent_id
+             LEFT JOIN tasks t ON t.id = e.task_id
+             WHERE e.timestamp >= ?
+               AND COALESCE(
+                   json_extract(a.body, '$.model_binding.profile_id'),
+                   json_extract(t.model_plan_json, '$.assistant.profile_id')
+               ) = ?",
+        )
+        .bind(&since_7d)
+        .bind(provider_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut stats = ProviderUsageWindowStats::default();
+        for row in rows {
+            let ts: String = row.try_get("timestamp")?;
+            let input: i64 = row.try_get("input_tokens")?;
+            let output: i64 = row.try_get("output_tokens")?;
+            let tokens = input.max(0).saturating_add(output.max(0)) as u64;
+            stats.tokens_7d = stats.tokens_7d.saturating_add(tokens);
+            let in_24h = ts >= since_24h;
+            if in_24h {
+                stats.tokens_24h = stats.tokens_24h.saturating_add(tokens);
+                let kind_type: String = row.try_get("kind_type")?;
+                if kind_type == "role_activity" {
+                    let kind_json: String = row.try_get("kind_json")?;
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&kind_json) {
+                        if val.get("status").and_then(|s| s.as_str()) == Some("failed") {
+                            let summary = val
+                                .get("summary")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or_default();
+                            if looks_like_rate_limit(summary) {
+                                stats.rate_limits_24h = stats.rate_limits_24h.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    pub async fn save_host_telemetry_sample(&self, sample: &HostTelemetrySample) -> Result<()> {
+        let sampled_at = sample.sampled_at.timestamp();
+        let cutoff = sampled_at - TELEMETRY_RETENTION_DAYS * 86_400;
+        let body = serde_json::to_string(sample)?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO host_telemetry_samples(sampled_at, weekday, hour, body)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(sampled_at)
+        .bind(i64::from(sample.weekday))
+        .bind(i64::from(sample.hour))
+        .bind(&body)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM host_telemetry_samples WHERE sampled_at < ?")
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn latest_host_telemetry_sample(&self) -> Result<Option<HostTelemetrySample>> {
+        let body: Option<String> = sqlx::query_scalar(
+            "SELECT body FROM host_telemetry_samples ORDER BY sampled_at DESC, id DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        body.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+            .transpose()
+    }
+
+    /// Compute compact weekday×hour historical patterns over stored samples (up to 60 days).
+    pub async fn host_telemetry_patterns(&self) -> Result<Vec<HostTelemetrySlotPattern>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM host_telemetry_samples ORDER BY weekday ASC, hour ASC, sampled_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        #[derive(Default)]
+        struct Acc {
+            count: u32,
+            ac_yes: u32,
+            ac_total: u32,
+            batt_sum: f64,
+            batt_count: u32,
+            load_sum: f64,
+            load_count: u32,
+            mem_sum: f64,
+            mem_count: u32,
+            idle_sum: u128,
+            idle_count: u32,
+            tasks_sum: u64,
+        }
+
+        let mut buckets: BTreeMap<(u8, u8), Acc> = BTreeMap::new();
+        for raw in rows {
+            let Ok(sample) = serde_json::from_str::<HostTelemetrySample>(&raw) else {
+                continue;
+            };
+            let entry = buckets.entry((sample.weekday, sample.hour)).or_default();
+            entry.count += 1;
+            if let Some(ac) = sample.on_ac_power {
+                entry.ac_total += 1;
+                if ac {
+                    entry.ac_yes += 1;
+                }
+            }
+            if let Some(batt) = sample.battery_pct {
+                entry.batt_sum += f64::from(batt);
+                entry.batt_count += 1;
+            }
+            if let Some(load) = sample.cpu_load_1m {
+                entry.load_sum += f64::from(load);
+                entry.load_count += 1;
+            }
+            if let Some(mem) = sample.memory_used_pct {
+                entry.mem_sum += f64::from(mem);
+                entry.mem_count += 1;
+            }
+            if let Some(idle) = sample.user_idle_secs {
+                entry.idle_sum += u128::from(idle);
+                entry.idle_count += 1;
+            }
+            entry.tasks_sum += u64::from(sample.active_tasks);
+        }
+
+        Ok(buckets
+            .into_iter()
+            .map(|((weekday, hour), acc)| HostTelemetrySlotPattern {
+                weekday,
+                hour,
+                sample_count: acc.count,
+                ac_power_ratio: (acc.ac_total > 0)
+                    .then(|| acc.ac_yes as f32 / acc.ac_total as f32),
+                avg_battery_pct: (acc.batt_count > 0)
+                    .then(|| (acc.batt_sum / f64::from(acc.batt_count)) as f32),
+                avg_cpu_load_1m: (acc.load_count > 0)
+                    .then(|| (acc.load_sum / f64::from(acc.load_count)) as f32),
+                avg_memory_used_pct: (acc.mem_count > 0)
+                    .then(|| (acc.mem_sum / f64::from(acc.mem_count)) as f32),
+                avg_user_idle_secs: (acc.idle_count > 0)
+                    .then(|| (acc.idle_sum / u128::from(acc.idle_count)) as u64),
+                avg_active_tasks: acc.tasks_sum as f32 / acc.count.max(1) as f32,
+            })
+            .collect())
+    }
+
+    pub async fn count_active_tasks(&self) -> Result<u32> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tasks WHERE status IN ('pending', 'running')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count.max(0) as u32)
+    }
+
+    pub async fn count_active_autonomous_tasks(&self) -> Result<u32> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tasks WHERE autonomous = 1 AND status IN ('pending', 'running')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count.max(0) as u32)
+    }
+
+    pub async fn active_task_workspaces(&self) -> Result<HashSet<String>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT workspace FROM tasks WHERE status IN ('pending', 'running')",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Find the most recent autonomous onboarding task, if any.
+    pub async fn latest_onboarding_task_id(&self) -> Result<Option<TaskId>> {
+        let item_task: Option<String> = sqlx::query_scalar(
+            "SELECT task_id FROM autonomous_items
+             WHERE kind = 'ask' AND status = 'active' AND task_id IS NOT NULL
+             ORDER BY updated_at DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(raw) = item_task {
+            if let Ok(uuid) = Uuid::parse_str(&raw) {
+                return Ok(Some(TaskId(uuid)));
+            }
+        }
+        let task_id: Option<String> = sqlx::query_scalar(
+            "SELECT t.id FROM tasks t
+             JOIN goals g ON g.id = t.goal_id
+             WHERE t.autonomous = 1 AND g.text LIKE '%[AUTONOMOUS_ONBOARDING]%'
+             ORDER BY t.updated_at DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        task_id
+            .map(|raw| {
+                Uuid::parse_str(&raw)
+                    .map(TaskId)
+                    .map_err(|e| StoreError::Invalid(format!("invalid task_id: {e}")))
+            })
+            .transpose()
+    }
+
+    /// Discover ALL known workspaces across `tasks`, `project_todos`, and `memory_records`
+    /// without excluding older or dormant projects.
+    pub async fn list_known_workspaces(&self) -> Result<Vec<KnownWorkspace>> {
+        let mut map: HashMap<String, KnownWorkspace> = HashMap::new();
+
+        let task_rows = sqlx::query(
+            "SELECT workspace, MAX(updated_at) AS last_at, COUNT(*) AS cnt
+             FROM tasks
+             WHERE workspace IS NOT NULL AND TRIM(workspace) != ''
+             GROUP BY workspace",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for row in task_rows {
+            let workspace: String = row.try_get("workspace")?;
+            let last_at: Option<String> = row.try_get("last_at")?;
+            let cnt: i64 = row.try_get("cnt")?;
+            let last_activity_at = last_at.and_then(|s| {
+                DateTime::parse_from_rfc3339(&s)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc))
+            });
+            map.insert(
+                workspace.clone(),
+                KnownWorkspace {
+                    workspace,
+                    last_activity_at,
+                    total_tasks: cnt.max(0) as u32,
+                    open_todos: 0,
+                    uncertain_memories: 0,
+                },
+            );
+        }
+
+        let todo_rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT workspace, body FROM project_todos")
+                .fetch_all(&self.pool)
+                .await?;
+        for (workspace, body) in todo_rows {
+            let is_open = serde_json::from_str::<ProjectTodo>(&body)
+                .map(|t| !t.closed)
+                .unwrap_or(false);
+            let entry = map.entry(workspace.clone()).or_insert_with(|| KnownWorkspace {
+                workspace,
+                last_activity_at: None,
+                total_tasks: 0,
+                open_todos: 0,
+                uncertain_memories: 0,
+            });
+            if is_open {
+                entry.open_todos += 1;
+            }
+        }
+
+        let mem_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT scope, status FROM memory_records
+             WHERE status IN ('active', 'tentative', 'conflict')",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for (scope, status) in mem_rows {
+            // Project memory scopes are stored as absolute canonical paths (unlike "global"/"user").
+            if !Path::new(&scope).is_absolute() {
+                continue;
+            }
+            let entry = map.entry(scope.clone()).or_insert_with(|| KnownWorkspace {
+                workspace: scope,
+                last_activity_at: None,
+                total_tasks: 0,
+                open_todos: 0,
+                uncertain_memories: 0,
+            });
+            if matches!(status.as_str(), "tentative" | "conflict") {
+                entry.uncertain_memories += 1;
+            }
+        }
+
+        let mut out: Vec<_> = map.into_values().collect();
+        out.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+        Ok(out)
+    }
+
+    pub async fn list_open_project_todos_all_workspaces(&self) -> Result<Vec<ProjectTodo>> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT body FROM project_todos ORDER BY rowid DESC")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut out = Vec::new();
+        for raw in rows {
+            if let Ok(todo) = serde_json::from_str::<ProjectTodo>(&raw) {
+                if !todo.closed {
+                    out.push(todo);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn list_recent_failed_tasks(
+        &self,
+        since_rfc3339: &str,
+        limit: usize,
+    ) -> Result<Vec<(TaskId, String, String, DateTime<Utc>)>> {
+        let rows = sqlx::query(
+            "SELECT t.id, t.workspace, COALESCE(t.title, g.text, '') AS label, t.updated_at
+             FROM tasks t
+             LEFT JOIN goals g ON g.id = t.goal_id
+             LEFT JOIN task_archives a ON a.task_id = t.id
+             WHERE t.status IN ('failed', 'aborted')
+               AND COALESCE(a.temporary, 0) = 0
+               AND t.updated_at >= ?
+             ORDER BY t.updated_at DESC
+             LIMIT ?",
+        )
+        .bind(since_rfc3339)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id_raw: String = row.try_get("id")?;
+            let workspace: String = row.try_get("workspace")?;
+            let label: String = row.try_get("label")?;
+            let updated_raw: String = row.try_get("updated_at")?;
+            let updated_at = DateTime::parse_from_rfc3339(&updated_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            if let Ok(uuid) = Uuid::parse_str(&id_raw) {
+                out.push((TaskId(uuid), workspace, label, updated_at));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn list_uncertain_memories(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<UncertainMemoryCandidate>> {
+        let rows = sqlx::query(
+            "SELECT id, scope, status, body FROM memory_records
+             WHERE status IN ('conflict', 'tentative')
+             ORDER BY rowid DESC
+             LIMIT ?",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let id: String = row.try_get("id")?;
+            let scope: String = row.try_get("scope")?;
+            if !Path::new(&scope).is_absolute() {
+                continue;
+            }
+            let status: String = row.try_get("status")?;
+            let body: String = row.try_get("body")?;
+            let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+            let title = parsed
+                .as_ref()
+                .and_then(|v| v.get("title").and_then(|t| t.as_str()))
+                .unwrap_or(&id)
+                .to_owned();
+            let observed_at = parsed
+                .as_ref()
+                .and_then(|v| v.get("updated_at").and_then(|t| t.as_str()))
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp())
+                .unwrap_or_else(|| Utc::now().timestamp());
+            out.push(UncertainMemoryCandidate {
+                memory_id: id,
+                workspace: scope,
+                title,
+                status,
+                observed_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Return the most recently updated existing workspace directory from task history.
+    pub async fn latest_existing_workspace(&self) -> Result<Option<String>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT workspace FROM tasks ORDER BY updated_at DESC LIMIT 20",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().find(|ws| Path::new(ws).is_dir()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use polaris_core::{Goal, GoalId, ProjectTodo, TaskState, TaskStatus};
+
+    #[tokio::test]
+    async fn schema_migrates_existing_db_without_tasks_autonomous_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+
+        // Create a legacy database containing a `tasks` table without `autonomous`.
+        {
+            let opts = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&db_path)
+                .create_if_missing(true);
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TABLE goals (id TEXT PRIMARY KEY, text TEXT NOT NULL, created_at TEXT NOT NULL)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY,
+                    goal_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    workspace TEXT NOT NULL,
+                    owner_task_id TEXT,
+                    owner_agent_id TEXT,
+                    title TEXT,
+                    round_json TEXT,
+                    initial_images_json TEXT,
+                    model_plan_json TEXT,
+                    memory_enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+
+        let store = Store::open(&db_path).await.unwrap();
+        let cols: Vec<String> = sqlx::query("PRAGMA table_info(tasks)")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get("name"))
+            .collect();
+        assert!(cols.iter().any(|c| c == "autonomous"));
+    }
+
+    #[tokio::test]
+    async fn autonomous_items_feedback_tokens_and_telemetry_patterns_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().to_str().unwrap().to_owned();
+        let store = Store::open(dir.path().join("test.db")).await.unwrap();
+
+        let mut rx = store.subscribe_autonomous_changed();
+
+        // Update settings transactionally.
+        let updated = store
+            .update_autonomous_settings(AutonomousSettingsPatch {
+                enabled: Some(true),
+                host_telemetry_enabled: Some(true),
+                launchpad_style: Some(AutonomousLaunchpadStyle::Dock),
+                daily_token_budget: Some(Some(50_000)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(updated.enabled);
+        assert!(updated.host_telemetry_enabled);
+        assert_eq!(updated.launchpad_style, AutonomousLaunchpadStyle::Dock);
+        assert_eq!(updated.daily_token_budget, Some(50_000));
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+
+        // Reject zero daily budget.
+        assert!(store
+            .update_autonomous_settings(AutonomousSettingsPatch {
+                daily_token_budget: Some(Some(0)),
+                ..Default::default()
+            })
+            .await
+            .is_err());
+
+        // Clear daily budget back to None.
+        let cleared = store
+            .update_autonomous_settings(AutonomousSettingsPatch {
+                daily_token_budget: Some(None),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cleared.daily_token_budget, None);
+
+        // Task autonomous flag + today autonomous tokens.
+        let t1 = store.queue_task("auto task".into(), &workspace, true).await.unwrap();
+        let t2 = store.queue_task("normal task".into(), &workspace, true).await.unwrap();
+        store.set_task_autonomous(t1, true).await.unwrap();
+        assert!(store.is_task_autonomous(t1).await.unwrap());
+        assert!(!store.is_task_autonomous(t2).await.unwrap());
+
+        sqlx::query(
+            "INSERT INTO task_request_costs(task_id, attempt, state, tokens) VALUES (?, 'a1', 'billed', 1200), (?, 'a1', 'billed', 9000)",
+        )
+        .bind(t1.to_string())
+        .bind(t2.to_string())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(store.today_autonomous_tokens().await.unwrap(), 1200);
+
+        let summaries = store.list_task_summaries().await.unwrap();
+        let s1 = summaries.iter().find(|s| s.id == t1).unwrap();
+        let s2 = summaries.iter().find(|s| s.id == t2).unwrap();
+        assert!(s1.autonomous);
+        assert!(!s2.autonomous);
+
+        // Autonomous item CRUD.
+        let now = Utc::now();
+        let item = AutonomousItem {
+            id: Uuid::new_v4(),
+            kind: AutonomousItemKind::Preview,
+            status: AutonomousItemStatus::Active,
+            workspace: Some(workspace.clone()),
+            task_id: Some(t1),
+            title: "Optimize build cache".into(),
+            summary: "Draft ready".into(),
+            cost_summary: Some("1.2k tokens".into()),
+            preview_artifact_id: None,
+            preview_html: Some("<p>Preview</p>".into()),
+            quick_replies: vec!["Ship it".into(), "Skip".into()],
+            commit_sha: None,
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        store.put_autonomous_item(&item).await.unwrap();
+        assert_eq!(store.list_active_autonomous_items().await.unwrap().len(), 1);
+        assert_eq!(store.list_unread_autonomous_items().await.unwrap().len(), 1);
+
+        let read_item = store.mark_autonomous_item_read(item.id).await.unwrap();
+        assert!(!read_item.unread);
+        assert_eq!(store.list_unread_autonomous_items().await.unwrap().len(), 0);
+
+        let accepted = store
+            .update_autonomous_item_status(item.id, AutonomousItemStatus::Accepted, Some(false))
+            .await
+            .unwrap();
+        assert_eq!(accepted.status, AutonomousItemStatus::Accepted);
+        assert!(store.list_active_autonomous_items().await.unwrap().is_empty());
+
+        // Feedback.
+        store
+            .record_autonomous_feedback(
+                Some(item.id),
+                AutonomousFeedbackKind::Accept,
+                "preview",
+                Some(&workspace),
+            )
+            .await
+            .unwrap();
+        let feedback = store.list_recent_autonomous_feedback(0, 10).await.unwrap();
+        assert_eq!(feedback.len(), 1);
+        assert_eq!(feedback[0].kind, AutonomousFeedbackKind::Accept);
+
+        // Host telemetry samples + 60-day pruning + weekday×hour patterns.
+        let old_sample = HostTelemetrySample {
+            sampled_at: now - Duration::days(65),
+            weekday: 3,
+            hour: 20,
+            battery_pct: Some(25),
+            on_ac_power: Some(false),
+            cpu_load_1m: Some(1.0),
+            memory_used_pct: Some(40),
+            user_idle_secs: Some(120),
+            active_tasks: 0,
+        };
+        let thu_sample = HostTelemetrySample {
+            sampled_at: now - Duration::hours(2),
+            weekday: 3,
+            hour: 20,
+            battery_pct: Some(45),
+            on_ac_power: Some(false),
+            cpu_load_1m: Some(2.0),
+            memory_used_pct: Some(60),
+            user_idle_secs: Some(600),
+            active_tasks: 1,
+        };
+        let fri_sample = HostTelemetrySample {
+            sampled_at: now,
+            weekday: 4,
+            hour: 9,
+            battery_pct: Some(100),
+            on_ac_power: Some(true),
+            cpu_load_1m: Some(0.5),
+            memory_used_pct: Some(50),
+            user_idle_secs: Some(30),
+            active_tasks: 0,
+        };
+        store.save_host_telemetry_sample(&old_sample).await.unwrap();
+        store.save_host_telemetry_sample(&thu_sample).await.unwrap();
+        store.save_host_telemetry_sample(&fri_sample).await.unwrap();
+
+        let latest = store.latest_host_telemetry_sample().await.unwrap().unwrap();
+        assert_eq!(latest.weekday, 4);
+        let patterns = store.host_telemetry_patterns().await.unwrap();
+        assert_eq!(patterns.len(), 2);
+        // Old 65-day sample must have been pruned, leaving only 1 sample for Thu 20:00.
+        let thu = patterns.iter().find(|p| p.weekday == 3 && p.hour == 20).unwrap();
+        assert_eq!(thu.sample_count, 1);
+        assert_eq!(thu.ac_power_ratio, Some(0.0));
+        let fri = patterns.iter().find(|p| p.weekday == 4 && p.hour == 9).unwrap();
+        assert_eq!(fri.ac_power_ratio, Some(1.0));
+        assert!(format_host_telemetry_patterns(&patterns).contains("Thu 20:00"));
+
+        // Dormant workspace discovery (task from 120 days ago + open todo).
+        let old_dir = tempfile::tempdir().unwrap();
+        let old_ws = old_dir.path().canonicalize().unwrap().to_string_lossy().into_owned();
+        let old_goal = Goal {
+            id: GoalId::new(),
+            text: "Old project goal".into(),
+        };
+        store.put_goal(&old_goal).await.unwrap();
+        let old_task = TaskState {
+            id: TaskId::new(),
+            goal_id: old_goal.id,
+            status: TaskStatus::Succeeded,
+        };
+        store.put_task(&old_task, &old_ws).await.unwrap();
+        sqlx::query("UPDATE tasks SET updated_at = ?, created_at = ? WHERE id = ?")
+            .bind((now - Duration::days(120)).to_rfc3339())
+            .bind((now - Duration::days(120)).to_rfc3339())
+            .bind(old_task.id.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store
+            .create_project_todo(ProjectTodo {
+                id: Uuid::new_v4(),
+                workspace: old_ws.clone(),
+                title: "Refresh dormant project deps".into(),
+                description: "Update crate versions".into(),
+                source: None,
+                closed: false,
+            })
+            .await
+            .unwrap();
+        let known = store.list_known_workspaces().await.unwrap();
+        let dormant = known.iter().find(|w| w.workspace == old_ws).unwrap();
+        assert_eq!(dormant.open_todos, 1);
+        assert_eq!(dormant.total_tasks, 1);
+    }
+}

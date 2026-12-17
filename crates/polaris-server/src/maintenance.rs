@@ -22,10 +22,11 @@ pub enum Phase {
 pub struct DrainOutcome {
     pub work_drained: bool,
     pub memory_joined: bool,
+    pub autonomous_joined: bool,
 }
 impl DrainOutcome {
     pub fn ready(&self) -> bool {
-        self.work_drained && self.memory_joined
+        self.work_drained && self.memory_joined && self.autonomous_joined
     }
 }
 
@@ -79,14 +80,15 @@ impl Maintenance {
         }).await;
     }
 
-    /// Drain the two independent prerequisites. Only the runtime knows when
-    /// its current maintenance iteration (including a spawned dream) is safe
-    /// to leave, so this waits for the cooperative stop, not a task abort.
+    /// Drain the three independent prerequisites. Only the runtime knows when
+    /// its current maintenance or autonomous iteration is safe to leave, so
+    /// this waits for cooperative stops, not task aborts.
     pub async fn wait_for_update(
         &self,
         memory_job: &mut JoinHandle<()>,
+        autonomous_job: &mut JoinHandle<()>,
         admitted_at: Instant,
-        memory_stop_at: Instant,
+        background_stop_at: Instant,
         max_wait: Duration,
     ) -> DrainOutcome {
         let mut idle = std::pin::pin!(self.idle());
@@ -94,11 +96,12 @@ impl Maintenance {
         tokio::pin!(deadline);
         let mut waiting_for_work = true;
         let mut waiting_for_memory = true;
+        let mut waiting_for_autonomous = true;
         tracing::info!(
             active = *self.active.borrow(),
-            "waiting for admitted work and memory maintenance to drain"
+            "waiting for admitted work, memory maintenance, and autonomous scheduler to drain"
         );
-        while waiting_for_work || waiting_for_memory {
+        while waiting_for_work || waiting_for_memory || waiting_for_autonomous {
             tokio::select! {
                 _ = &mut idle, if waiting_for_work => {
                     waiting_for_work = false;
@@ -109,20 +112,37 @@ impl Maintenance {
                 }
                 result = &mut *memory_job, if waiting_for_memory => {
                     waiting_for_memory = false;
-                    let wait_ms = memory_stop_at.elapsed().as_millis() as u64;
+                    let wait_ms = background_stop_at.elapsed().as_millis() as u64;
                     match result {
                         Ok(()) => tracing::info!(wait_ms, "memory maintenance stopped"),
                         Err(error) => tracing::warn!(%error, wait_ms, "memory maintenance task ended unexpectedly"),
                     }
                 }
+                result = &mut *autonomous_job, if waiting_for_autonomous => {
+                    waiting_for_autonomous = false;
+                    let wait_ms = background_stop_at.elapsed().as_millis() as u64;
+                    match result {
+                        Ok(()) => tracing::info!(wait_ms, "autonomous scheduler stopped"),
+                        Err(error) => tracing::warn!(%error, wait_ms, "autonomous scheduler task ended unexpectedly"),
+                    }
+                }
                 _ = &mut deadline => {
-                    tracing::warn!(active = *self.active.borrow(), waiting_for_work, waiting_for_memory,
-                        "update drain deadline reached; keeping the old service");
+                    tracing::warn!(
+                        active = *self.active.borrow(),
+                        waiting_for_work,
+                        waiting_for_memory,
+                        waiting_for_autonomous,
+                        "update drain deadline reached; keeping the old service"
+                    );
                     break;
                 }
             }
         }
-        DrainOutcome { work_drained: !waiting_for_work, memory_joined: !waiting_for_memory }
+        DrainOutcome {
+            work_drained: !waiting_for_work,
+            memory_joined: !waiting_for_memory,
+            autonomous_joined: !waiting_for_autonomous,
+        }
     }
 
     pub fn closing(&self) -> watch::Receiver<bool> {
@@ -171,8 +191,17 @@ mod tests {
             let (release_memory, held_memory) = tokio::sync::oneshot::channel();
             let mut memory = tokio::spawn(async move { held_memory.await.unwrap() });
             let memory_done = memory.abort_handle();
+            let (release_auto, held_auto) = tokio::sync::oneshot::channel();
+            let mut autonomous = tokio::spawn(async move { held_auto.await.unwrap() });
+            let auto_done = autonomous.abort_handle();
             let now = Instant::now();
-            let mut update = std::pin::pin!(gate.wait_for_update(&mut memory, now, now, Duration::from_secs(30)));
+            let mut update = std::pin::pin!(gate.wait_for_update(
+                &mut memory,
+                &mut autonomous,
+                now,
+                now,
+                Duration::from_secs(30)
+            ));
             assert_pending(update.as_mut()).await;
 
             if memory_first {
@@ -186,8 +215,26 @@ mod tests {
                 .unwrap();
                 assert_pending(update.as_mut()).await;
                 drop(activity);
+                assert_pending(update.as_mut()).await;
+                release_auto.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !auto_done.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
             } else {
                 drop(activity);
+                assert_pending(update.as_mut()).await;
+                release_auto.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !auto_done.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
                 assert_pending(update.as_mut()).await;
                 release_memory.send(()).unwrap();
             }
@@ -210,6 +257,10 @@ mod tests {
             drop(admission);
             let (release, held) = tokio::sync::oneshot::channel();
             let mut memory = tokio::spawn(async move { held.await.unwrap() });
+            let mut autonomous = tokio::spawn(async {});
+            while !autonomous.is_finished() {
+                tokio::task::yield_now().await;
+            }
             let mut release = Some(release);
             let mut activity = Some(activity);
             if memory_first {
@@ -219,10 +270,13 @@ mod tests {
                 drop(activity.take());
             }
             let now = Instant::now();
-            let result = gate.wait_for_update(&mut memory, now, now, Duration::from_millis(30)).await;
+            let result = gate
+                .wait_for_update(&mut memory, &mut autonomous, now, now, Duration::from_millis(30))
+                .await;
             assert!(!result.ready());
             assert_eq!(result.memory_joined, memory_first);
             assert_eq!(result.work_drained, !memory_first);
+            assert!(result.autonomous_joined);
             assert!(!*gate.closing().borrow());
             let mut admission = gate.admission().await;
             gate.set_draining(&mut admission, false);

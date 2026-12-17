@@ -6,6 +6,7 @@
     Ellipsis,
     Folder,
     GitFork,
+    Sparkles,
     Timer,
     Plus,
   } from "@lucide/svelte";
@@ -102,7 +103,7 @@
     selectedRootId === task.id &&
     hasChildren}
   {@const timeText = formatRelativeTime(task.archived_at ?? task.updated_at, nowMs)}
-  {@const tooltip = `${title}\n${taskStatusLabel(task.status)} · ${workspaceShortName(task.workspace)}`}
+  {@const tooltip = `${title}\n${taskStatusLabel(task.status)} · ${workspaceShortName(task.workspace)}${task.autonomous ? ` · ${t("autonomous.sidebar.badge")}` : ""}`}
 
   <div class="task-tree-entry" role="listitem">
     <div
@@ -129,6 +130,7 @@
           class:halted={!archived && task.status === "halted"}
         ></span>
         <span class="task-item-title"><span>{title}</span></span>
+        {#if task.autonomous}<span class="autonomous-mark" title={t("autonomous.sidebar.badge")} aria-label={t("autonomous.sidebar.badge")}><Sparkles size={11} /></span>{/if}
         {#if task.temporary && !archived}<Timer size={12} aria-label={t("app.temporaryTask")} />{/if}
       </button>
 
@@ -584,6 +586,14 @@
   .task-row :global(.task-item.child-selected) {
     background: color-mix(in srgb, var(--bg-surface) 75%, transparent);
     border-color: var(--border-subtle);
+  }
+
+  .autonomous-mark {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    color: var(--status-director);
+    opacity: 0.78;
   }
 
   .task-row-trailing {

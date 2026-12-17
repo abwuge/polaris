@@ -31,3 +31,6 @@ pub use agent::*;
 
 pub mod todo;
 pub use todo::*;
+
+pub mod autonomous;
+pub use autonomous::*;

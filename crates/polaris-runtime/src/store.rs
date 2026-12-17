@@ -121,6 +121,7 @@ impl TaskUpdate {
 pub struct TaskSummary {
     pub id: TaskId,
     pub temporary: bool,
+    pub autonomous: bool,
     pub archived_at: Option<DateTime<Utc>>,
     pub unread: Option<polaris_core::UnreadOutcome>,
     pub owner: Option<TaskOwner>,
@@ -144,6 +145,7 @@ pub struct Store {
     archive_work: Arc<Notify>,
     memory_changed: tokio::sync::watch::Sender<()>,
     memory_work: Arc<Notify>,
+    autonomous_changed: tokio::sync::watch::Sender<()>,
 }
 
 pub(crate) const CHECK_STREAM: &str = "acceptance-checks";
@@ -198,12 +200,14 @@ impl Store {
             archive_work: Arc::new(Notify::new()),
             memory_changed: tokio::sync::watch::channel(()).0,
             memory_work: Arc::new(Notify::new()),
+            autonomous_changed: tokio::sync::watch::channel(()).0,
         };
         store.initialize_schema().await?;
         store.initialize_chat_schema().await?;
         store.initialize_memory_schema().await?;
         crate::acquisition::initialize(&store).await?;
         store.initialize_todo_schema().await?;
+        store.initialize_autonomous_schema().await?;
         Ok(store)
     }
 
@@ -221,6 +225,14 @@ impl Store {
 
     pub fn notify_memory_changed(&self) {
         let _ = self.memory_changed.send(());
+    }
+
+    pub fn subscribe_autonomous_changed(&self) -> tokio::sync::watch::Receiver<()> {
+        self.autonomous_changed.subscribe()
+    }
+
+    pub fn notify_autonomous_changed(&self) {
+        let _ = self.autonomous_changed.send(());
     }
 
     pub(crate) fn notify_memory_work(&self) {
@@ -690,6 +702,28 @@ impl Store {
         Ok(task_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_submitted_autonomous_task_with_digest(
+        &self,
+        id: TaskId,
+        digest: &str,
+        text: String,
+        workspace: &str,
+        use_memory: bool,
+        temporary: bool,
+        status: TaskStatus,
+        images: InitialImages<'_>,
+        model_plan: Option<&crate::llm::models::ModelPlan>,
+    ) -> Result<TaskId> {
+        let task_id = self
+            .create_submitted_task_with_digest(
+                id, digest, text, workspace, use_memory, temporary, status, images, model_plan,
+            )
+            .await?;
+        self.set_task_autonomous(task_id, true).await?;
+        Ok(task_id)
+    }
+
     pub async fn initial_images(&self, task: TaskId) -> Result<Vec<ImageAttachment>> {
         let body: Option<Option<String>> =
             sqlx::query_scalar("SELECT initial_images_json FROM tasks WHERE id=?")
@@ -917,6 +951,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT t.id, t.status, t.workspace, g.text AS goal_text,
                     t.owner_task_id, t.owner_agent_id, t.title, t.updated_at,
+                    COALESCE(t.autonomous, 0) AS autonomous,
                     COALESCE(a.temporary,0) AS temporary, a.archived_at,
                     o.revision AS unread_revision, o.message_id AS unread_message_id
              FROM tasks t
@@ -947,6 +982,7 @@ impl Store {
             out.push(TaskSummary {
                 id: TaskId(parse_uuid(r.get("id"))?),
                 temporary: r.try_get("temporary")?,
+                autonomous: r.try_get::<i64, _>("autonomous")? != 0,
                 archived_at: r.try_get("archived_at")?,
                 unread: match r.try_get::<Option<&str>, _>("unread_revision")? {
                     Some(revision) => Some(polaris_core::UnreadOutcome {

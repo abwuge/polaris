@@ -227,6 +227,11 @@ impl Store {
                 "任务限额必须大于 0；留空表示不设限".into(),
             ));
         }
+        if s.autonomous.daily_token_budget == Some(0) {
+            return Err(StoreError::Invalid(
+                "每日自主 token 上限必须大于 0；留空表示不设限".into(),
+            ));
+        }
         if s.memory.reflection_max_tokens == Some(0) || s.memory.reflection_timeout_secs == 0 {
             return Err(StoreError::Invalid("反思输出上限和超时必须大于 0".into()));
         }

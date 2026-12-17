@@ -1,4 +1,5 @@
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
+import { rootAssistant } from "./chat";
 import { formatDuration } from "./format";
 import { ClipboardImages } from "./clipboard-images.svelte";
 import { DEFAULT_SETTINGS, type ImageAttachment } from "./protocol/generated";
@@ -17,9 +18,14 @@ import {
   taskStatusLabel,
 } from "./i18n";
 import type {
+  AccountLoginMode,
   AgentId,
+  AgentUsageGroup,
   AppSettings,
   AgentNode,
+  AutonomousFeedbackKind,
+  AutonomousLaunchpadStyle,
+  AutonomousSnapshot,
   Command,
   ChatMessage,
   ChatQuote,
@@ -35,6 +41,13 @@ import type {
   ServerEvent,
   TaskRow,
 } from "./protocol/generated";
+
+export type AgentUsageState = {
+  status: "idle" | "loading" | "ready" | "failed";
+  groups: AgentUsageGroup[];
+  error?: string;
+  updatedAt?: number;
+};
 
 type WorkCommand = Extract<Command, { type: "start_task" | "start_project_todo" | "retry_task" | "resume_task" | "send_message" }>;
 type UnconfirmedWork = {
@@ -65,9 +78,26 @@ export type SettingsTab =
   | "models"
   | "execution"
   | "memory"
+  | "autonomous"
   | "runtime"
   | "plugins"
   | "connection";
+
+export class MiniChatState {
+  readonly taskId: string;
+  status = $state("running");
+  goal = $state("");
+  agents = $state<AgentNode[]>([]);
+  messages = $state<ChatMessage[]>([]);
+  readonly generations = new SvelteMap<AgentId, Extract<ServerEvent, { type: "task_generation" }>>();
+  loading = $state(true);
+  sending = $state(false);
+  error = $state("");
+
+  constructor(taskId: string) {
+    this.taskId = taskId;
+  }
+}
 
 export class ChatDraft {
   text = $state("");
@@ -175,6 +205,7 @@ export class Session {
   enabledProtocols = $state<string[]>([]);
   providers = $state<ProviderListItem[]>([]);
   modelCatalogs = $state<Record<string, ModelCatalog>>({});
+  agentUsage = $state<Record<string, AgentUsageState>>({});
   settings = $state<AppSettings | null>(null);
   settingsError = $state("");
   #workspaceChoice = $state<{ profile: string; path: string } | null>(null);
@@ -281,6 +312,8 @@ export class Session {
   openTodoCount = $derived(this.todoList?.workspace === this.projectWorkspace
     ? this.todoList.todos.filter((todo) => !todo.closed).length : 0);
   memory = $state<MemorySnapshot | null>(null);
+  autonomous = $state<AutonomousSnapshot | null>(null);
+  miniChat = $state<MiniChatState | null>(null);
   pendingLogin = $state<PendingAccountLogin | null>(null);
   // Keep the launch draft through a trip to settings, never across servers.
   taskDraft = $state(newTaskDraft());
@@ -349,6 +382,9 @@ export class Session {
   client: PolarisClient | null = null;
   #generation = 0;
   #catalogRevision = 0;
+  #usageRevision = 0;
+  #usageRevisions = new Map<string, number>();
+  #usageInflight = new Map<string, Promise<void>>();
   memoryHistoryRows = $state(0);
   memoryPageRows(): number {
     const style=window.getComputedStyle(document.documentElement);
@@ -364,6 +400,8 @@ export class Session {
     return this.settings?.tuning ?? this.#retryTuning;
   }
   #resuming = false;
+  #suppressTaskStartedNav = 0;
+  #notificationPermissionRequested = false;
   #unconfirmedWork = new Set<UnconfirmedWork>();
   // Project selection is a user preference, not a side effect of a task
   // arriving, completing, or being opened. Child/test workspaces stay local
@@ -454,6 +492,9 @@ export class Session {
     this.settingsError = "";
     this.providers = [];
     this.modelCatalogs = {};
+    this.agentUsage = {};
+    this.#usageInflight.clear();
+    this.#usageRevisions.clear();
     this.enabledProtocols = [];
     this.plugins = [];
     clearPreviewPlugins();
@@ -461,8 +502,12 @@ export class Session {
     this.#rows = [];
     this.#ignored.clear();
     this.todoList = null;
-    if (!resume) this.clearTask();
+    if (!resume) {
+      this.clearTask();
+      this.miniChat = null;
+    }
     this.memory = null;
+    this.autonomous = null;
     this.connection = "connecting";
     this.updating = false;
     this.connectionName = profile.label;
@@ -492,6 +537,7 @@ export class Session {
         onClose: () => {
           if (generation !== this.#generation || !this.client) return;
           this.generations.clear();
+          this.miniChat?.generations.clear();
           this.client = null;
           this.connection = "failed";
           this.error = t("session.error.disconnected");
@@ -511,6 +557,9 @@ export class Session {
       this.detail = "";
       this.#refreshState();
       if (resume?.task && this.selected === resume.task) this.#subscribeTask(resume.task);
+      if (this.miniChat && this.miniChat.taskId !== this.selected) {
+        void this.request({ type: "subscribe_task", task_id: this.miniChat.taskId }).catch(() => {});
+      }
       for (const work of this.#unconfirmedWork) void this.#transmitWork(client, work);
       return true;
     } catch (error) {
@@ -530,6 +579,8 @@ export class Session {
     window.clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = 0;
     this.#inflight.clear();
+    this.#usageInflight.clear();
+    this.#usageRevisions.clear();
     this.client?.close();
     this.client = null;
   }
@@ -559,14 +610,15 @@ export class Session {
     this.#refreshCommand({ type: "list_providers" });
     this.#refreshCommand({ type: "list_plugins" });
     this.#refreshCommand({ type: "get_settings" });
+    this.#refreshCommand({ type: "get_autonomous_snapshot" });
     if (this.view === "memory") void this.perform(() => this.refreshMemory());
   }
-  #refreshCommand(command: Extract<Command, { type: "list_tasks" | "list_providers" | "list_plugins" | "get_settings" }>): void {
+  #refreshCommand(command: Extract<Command, { type: "list_tasks" | "list_providers" | "list_plugins" | "get_settings" | "get_autonomous_snapshot" }>): void {
     void this.#coalesce(command.type, () => this.request(command)).catch((error) => {
       if (command.type === "get_settings")
         this.settingsError =
           error instanceof Error ? error.message : String(error);
-      this.fail(error);
+      if (command.type !== "get_autonomous_snapshot") this.fail(error);
     });
   }
   send(command: Command): void {
@@ -694,6 +746,9 @@ export class Session {
     this.view = "tasks";
     this.sourceMessage = message;
     this.focusTaskGoal = false;
+    if (this.miniChat) {
+      this.closeMiniChat(undefined, this.miniChat.taskId !== id);
+    }
     if (this.selected === id) return;
     if (this.selected)
       this.send({ type: "unsubscribe_task", task_id: this.selected });
@@ -792,21 +847,358 @@ export class Session {
   }
   async saveSettings(settings: AppSettings): Promise<void> {
     const client = this.client;
+    const newlyEnabled = Boolean(settings.autonomous.enabled && !this.settings?.autonomous.enabled);
     await this.request({ type: "save_settings", ...settings });
     // The editor reads the confirmed value before the refresh broadcast.
-    if (client === this.client) this.settings = settings;
+    if (client === this.client) {
+      this.settings = settings;
+      if (newlyEnabled) this.#requestNotificationPermissionLazily();
+      this.#refreshCommand({ type: "get_autonomous_snapshot" });
+    }
   }
-  async login(protocol: string, providerId: string | null = null): Promise<void> {
-    await this.perform(async () => {
-      const result = await this.request({
-        type: "begin_account_login",
-        protocol,
-        provider_id: providerId,
-      });
-      if (result.type === "account_login_started") {
-        this.pendingLogin = { protocol, url: result.url };
-        if (result.url) openExternal(result.url);
+  #requestNotificationPermissionLazily(): void {
+    if (this.#notificationPermissionRequested) return;
+    this.#notificationPermissionRequested = true;
+    try {
+      if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "default") {
+        void Notification.requestPermission().catch(() => {});
       }
+    } catch {
+      // Ignore unsupported notification environments.
+    }
+  }
+  #notifyAutonomousItemReady(payload: unknown): void {
+    try {
+      if (typeof window === "undefined" || !("Notification" in window) || Notification.permission !== "granted") {
+        return;
+      }
+      const record = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+      const title = typeof record?.title === "string" && record.title.trim()
+        ? record.title.trim()
+        : t("autonomous.alert.title");
+      const body = typeof record?.summary === "string" && record.summary.trim()
+        ? record.summary.trim()
+        : t("autonomous.alert.ready");
+      const itemId = typeof record?.item_id === "string"
+        ? record.item_id
+        : typeof record?.id === "string"
+          ? record.id
+          : undefined;
+      new Notification(title, {
+        body,
+        ...(itemId ? { tag: `polaris-autonomous-${itemId}` } : {}),
+      });
+    } catch {
+      // Gracefully ignore unsupported browser or WebView notification APIs.
+    }
+  }
+  async refreshAutonomous(): Promise<void> {
+    await this.#coalesce("get_autonomous_snapshot", () =>
+      this.request({ type: "get_autonomous_snapshot" }),
+    );
+  }
+  async startAutonomousOnboarding(initialMessage?: string): Promise<string | null> {
+    this.#suppressTaskStartedNav++;
+    try {
+      const workspace = this.projectWorkspace.trim();
+      const message = initialMessage?.trim();
+      const result = await this.request({
+        type: "start_autonomous_onboarding",
+        request_id: crypto.randomUUID(),
+        ...(workspace ? { workspace } : {}),
+        ...(message ? { initial_message: message } : {}),
+      });
+      void this.refreshAutonomous().catch(() => {});
+      return result.type === "task_started" ? result.task_id : null;
+    } catch (error) {
+      this.fail(error);
+      return null;
+    } finally {
+      this.#suppressTaskStartedNav = Math.max(0, this.#suppressTaskStartedNav - 1);
+    }
+  }
+  async dismissAutonomousOnboarding(): Promise<boolean> {
+    try {
+      await this.request({ type: "dismiss_autonomous_onboarding" });
+      if (this.autonomous) {
+        this.autonomous = {
+          ...this.autonomous,
+          needs_onboarding: false,
+          settings: { ...this.autonomous.settings, onboarding_dismissed: true },
+        };
+      }
+      if (this.settings) {
+        this.settings = {
+          ...this.settings,
+          autonomous: { ...this.settings.autonomous, onboarding_dismissed: true },
+        };
+      }
+      void this.refreshAutonomous().catch(() => {});
+      return true;
+    } catch (error) {
+      this.fail(error);
+      return false;
+    }
+  }
+  async setAutonomousLaunchpadStyle(style: AutonomousLaunchpadStyle): Promise<boolean> {
+    const prevAutonomous = this.autonomous;
+    const prevSettings = this.settings;
+    if (this.autonomous) {
+      this.autonomous = {
+        ...this.autonomous,
+        settings: { ...this.autonomous.settings, launchpad_style: style },
+      };
+    }
+    if (this.settings) {
+      this.settings = {
+        ...this.settings,
+        autonomous: { ...this.settings.autonomous, launchpad_style: style },
+      };
+    }
+    try {
+      await this.request({ type: "set_autonomous_launchpad_style", style });
+      return true;
+    } catch (error) {
+      if (prevAutonomous) this.autonomous = prevAutonomous;
+      if (prevSettings) this.settings = prevSettings;
+      this.fail(error);
+      return false;
+    }
+  }
+  async actOnAutonomousItem(
+    id: string,
+    action: AutonomousFeedbackKind,
+    note?: string,
+    requestId?: string,
+  ): Promise<string | null> {
+    this.#suppressTaskStartedNav++;
+    try {
+      const result = await this.request({
+        type: "act_on_autonomous_item",
+        id,
+        action,
+        ...(note !== undefined ? { note } : {}),
+        ...(requestId !== undefined ? { request_id: requestId } : {}),
+      });
+      if ((action === "dismiss" || action === "revert") && this.autonomous) {
+        this.autonomous = {
+          ...this.autonomous,
+          items: this.autonomous.items.filter((item) => item.id !== id),
+        };
+      }
+      void this.refreshAutonomous().catch(() => {});
+      return result.type === "task_started" ? result.task_id : null;
+    } catch (error) {
+      this.fail(error);
+      return null;
+    } finally {
+      this.#suppressTaskStartedNav = Math.max(0, this.#suppressTaskStartedNav - 1);
+    }
+  }
+  openMiniChat(taskId: string): void {
+    if (this.miniChat?.taskId === taskId) return;
+    if (this.miniChat) this.closeMiniChat();
+    const state = new MiniChatState(taskId);
+    this.miniChat = state;
+    void this.request({ type: "subscribe_task", task_id: taskId }).catch((error) => {
+      if (this.miniChat === state) {
+        state.loading = false;
+        state.error = connectionDetailLabel(error instanceof Error ? error.message : String(error));
+      }
+    });
+  }
+  closeMiniChat(taskId?: string, unsubscribe = true): void {
+    const current = this.miniChat;
+    if (!current || (taskId && current.taskId !== taskId)) return;
+    this.miniChat = null;
+    if (unsubscribe && this.selected !== current.taskId && this.connected) {
+      this.send({ type: "unsubscribe_task", task_id: current.taskId });
+    }
+  }
+  async sendMiniChatMessage(taskId: string, content: string): Promise<boolean> {
+    const trimmed = content.trim();
+    if (!trimmed || !this.connected || this.updating) return false;
+    const current = this.miniChat?.taskId === taskId ? this.miniChat : null;
+    const assistant = current ? rootAssistant(current.agents) : undefined;
+    if (current) {
+      current.sending = true;
+      current.error = "";
+    }
+    try {
+      await this.request({
+        type: "send_message",
+        task_id: taskId,
+        message_id: crypto.randomUUID(),
+        content: trimmed,
+        recipients: assistant ? [assistant.id] : [],
+        broadcast: false,
+        confirmation: null,
+      });
+      return true;
+    } catch (error) {
+      const msg = connectionDetailLabel(error instanceof Error ? error.message : String(error));
+      if (current) current.error = msg;
+      else this.fail(error);
+      return false;
+    } finally {
+      if (current) current.sending = false;
+    }
+  }
+  #syncAgentUsage(): void {
+    const readyAgents = this.providers.filter(
+      (provider) => provider.ready && this.isAgent(provider.profile.protocol),
+    );
+    const readyIds = new Set(readyAgents.map((provider) => provider.profile.id));
+    for (const id of Object.keys(this.agentUsage)) {
+      if (!readyIds.has(id)) {
+        delete this.agentUsage[id];
+        this.#usageInflight.delete(id);
+        this.#usageRevisions.delete(id);
+      }
+    }
+    for (const provider of readyAgents) {
+      const { id } = provider.profile;
+      if (!this.agentUsage[id] || this.agentUsage[id].status === "idle") {
+        void this.refreshAgentUsage(id);
+      }
+    }
+  }
+  refreshAgentUsage(providerId: string): Promise<void> {
+    const existing = this.#usageInflight.get(providerId);
+    if (existing) return existing;
+    const generation = this.#generation;
+    const revision = ++this.#usageRevision;
+    this.#usageRevisions.set(providerId, revision);
+    const prev = this.agentUsage[providerId];
+    this.agentUsage[providerId] = {
+      status: "loading",
+      groups: prev?.groups ?? [],
+      updatedAt: prev?.updatedAt,
+    };
+    const promise = (async () => {
+      try {
+        const result = await this.request({
+          type: "get_agent_usage",
+          provider_id: providerId,
+        });
+        if (
+          generation !== this.#generation ||
+          this.#usageRevisions.get(providerId) !== revision
+        ) {
+          return;
+        }
+        if (result.type !== "agent_usage" || result.provider_id !== providerId) {
+          throw new Error(t("usage.error.unconfirmed"));
+        }
+        const groups = result.groups.filter((group) => group.buckets.length > 0);
+        this.agentUsage[providerId] = {
+          status: "ready",
+          groups,
+          updatedAt: Date.now(),
+        };
+      } catch (error) {
+        if (
+          generation !== this.#generation ||
+          this.#usageRevisions.get(providerId) !== revision
+        ) {
+          return;
+        }
+        this.agentUsage[providerId] = {
+          status: "failed",
+          groups: [],
+          error:
+            error instanceof Error
+              ? connectionDetailLabel(error.message)
+              : t("usage.error.loadFailed"),
+          updatedAt: prev?.updatedAt,
+        };
+      } finally {
+        if (this.#usageRevisions.get(providerId) === revision) {
+          this.#usageInflight.delete(providerId);
+        }
+      }
+    })();
+    this.#usageInflight.set(providerId, promise);
+    return promise;
+  }
+  usageGroupForModel(
+    providerId: string,
+    modelName: string,
+    modelId?: string,
+  ): AgentUsageGroup | undefined {
+    const groups = this.agentUsage[providerId]?.groups;
+    if (!groups?.length) return undefined;
+    const stripParens = (value: string): string =>
+      value.replace(/\s*\([^)]*\)/g, "").trim().toLowerCase();
+    const normalize = (value: string): string =>
+      stripParens(value).replace(/[-_]+/g, " ").replace(/\s+/g, " ");
+    const rawCandidates = [modelName, modelId]
+      .filter((value): value is string => Boolean(value?.trim()))
+      .map(stripParens);
+    const normCandidates = rawCandidates.map(normalize);
+
+    for (const group of groups) {
+      const models = group.models?.map(stripParens).filter(Boolean) ?? [];
+      const normModels = models.map(normalize);
+      if (
+        models.some((entry) => rawCandidates.some((cand) => entry === cand)) ||
+        normModels.some((entry) => normCandidates.some((cand) => entry === cand))
+      ) {
+        return group;
+      }
+    }
+    for (const group of groups) {
+      const models = group.models?.map(stripParens).filter(Boolean) ?? [];
+      const normModels = models.map(normalize);
+      if (
+        models.some((entry) =>
+          rawCandidates.some((cand) => cand.startsWith(entry) || entry.startsWith(cand)),
+        ) ||
+        normModels.some((entry) =>
+          normCandidates.some((cand) => cand.startsWith(entry) || entry.startsWith(cand)),
+        )
+      ) {
+        return group;
+      }
+    }
+    const joined = normCandidates.join(" ");
+    for (const keyword of ["gemini", "claude", "gpt"]) {
+      if (!joined.includes(keyword)) continue;
+      const matched = groups.find((group) => group.name.toLowerCase().includes(keyword));
+      if (matched) return matched;
+    }
+    if (groups.length === 1) return groups[0];
+    return undefined;
+  }
+  async login(
+    protocol: string,
+    providerId: string | null = null,
+    mode?: AccountLoginMode,
+  ): Promise<void> {
+    await this.perform(async () => {
+      const command: Extract<Command, { type: "begin_account_login" }> = mode
+        ? { type: "begin_account_login", protocol, provider_id: providerId, mode }
+        : { type: "begin_account_login", protocol, provider_id: providerId };
+      const result = await this.request(command);
+      if (result.type === "account_login_started") {
+        this.pendingLogin = {
+          protocol,
+          url: result.url,
+          needs_code: result.needs_code,
+          detected_email: result.detected_email,
+        };
+        if (result.url && !result.needs_code) openExternal(result.url);
+      }
+    });
+  }
+  async submitLoginCode(code: string): Promise<boolean> {
+    const trimmed = code.trim();
+    if (!trimmed) return false;
+    return this.perform(async () => {
+      await this.request({
+        type: "submit_account_login_code",
+        code: trimmed,
+      });
     });
   }
   async cancelLogin(): Promise<void> {
@@ -868,6 +1260,7 @@ export class Session {
             void this.refreshModelCatalog(provider);
           }
         }
+        this.#syncAgentUsage();
         this.enabledProtocols = event.protocols;
         this.pendingLogin = event.pending_login;
         break;
@@ -880,6 +1273,7 @@ export class Session {
         break;
       case "plugin_list":
         this.plugins = event.plugins;
+        this.#syncAgentUsage();
         void syncPreviewPlugins(this);
         void syncServerLocalePlugins(event.plugins, async (id) => {
           const res = await this.request({ type: "get_plugin_web", id });
@@ -892,18 +1286,48 @@ export class Session {
         break;
       case "providers_changed":
         this.#refreshCommand({ type: "list_providers" });
+        this.#refreshCommand({ type: "get_autonomous_snapshot" });
         break;
       case "settings_changed":
         this.#refreshCommand({ type: "get_settings" });
+        this.#refreshCommand({ type: "get_autonomous_snapshot" });
         break;
       case "tasks_changed":
         this.#refreshCommand({ type: "list_tasks" });
         break;
+      case "autonomous_snapshot": {
+        const wasEnabled = this.autonomous?.settings.enabled;
+        this.autonomous = event.snapshot;
+        if (wasEnabled === false && event.snapshot.settings.enabled) {
+          this.#requestNotificationPermissionLazily();
+        }
+        break;
+      }
+      case "autonomous_item_updated": {
+        if (!this.autonomous) {
+          this.#refreshCommand({ type: "get_autonomous_snapshot" });
+          break;
+        }
+        const items = this.autonomous.items;
+        const idx = items.findIndex((item) => item.id === event.item.id);
+        const next = idx >= 0
+          ? items.map((item, i) => (i === idx ? event.item : item))
+          : [event.item, ...items];
+        this.autonomous = { ...this.autonomous, items: next };
+        break;
+      }
+      case "autonomous_changed":
+        this.#refreshCommand({ type: "get_autonomous_snapshot" });
+        break;
       case "task_started":
-        this.archiveOpen = false;
-        this.view = "tasks";
-        this.openTask(event.task_id);
-        this.#refreshCommand({ type: "list_tasks" });
+        if (this.#suppressTaskStartedNav > 0) {
+          this.#refreshCommand({ type: "list_tasks" });
+        } else {
+          this.archiveOpen = false;
+          this.view = "tasks";
+          this.openTask(event.task_id);
+          this.#refreshCommand({ type: "list_tasks" });
+        }
         break;
       case "task_snapshot":
         if (this.selected === event.task_id) {
@@ -922,28 +1346,52 @@ export class Session {
           this.progress = event.progress;
           this.taskMemory = event.use_memory;
         }
+        if (this.miniChat?.taskId === event.task_id) {
+          this.miniChat.generations.clear();
+          this.miniChat.agents = event.agents;
+          this.miniChat.messages = event.messages;
+          this.miniChat.status = event.status;
+          this.miniChat.goal = event.goal_text;
+          this.miniChat.loading = false;
+          this.miniChat.error = "";
+        }
         break;
       case "task_event":
         if (this.selected === event.task_id) {
           const incoming = event.event;
           const next = appendTaskEvent(this.events, incoming, this.#eventLimit);
-          if (next === this.events) break;
-          this.events = next;
-          if (incoming.kind.type === 'task_title_changed') {
-            this.taskTitle = incoming.kind.title;
-          } else if (incoming.kind.type === 'agent_changed') {
-            const node = incoming.kind.node;
-            if (node.status === "succeeded" || node.status === "failed" || node.status === "cancelled") {
-              this.generations.delete(node.id);
+          if (next !== this.events) {
+            this.events = next;
+            if (incoming.kind.type === 'task_title_changed') {
+              this.taskTitle = incoming.kind.title;
+            } else if (incoming.kind.type === 'agent_changed') {
+              const node = incoming.kind.node;
+              if (node.status === "succeeded" || node.status === "failed" || node.status === "cancelled") {
+                this.generations.delete(node.id);
+              }
+              const idx = this.agents.findIndex(n => n.id === node.id);
+              if (idx >= 0) {
+                const nextAgents = [...this.agents];
+                nextAgents[idx] = node;
+                this.agents = nextAgents;
+              } else {
+                this.agents = [...this.agents, node];
+              }
             }
-            const idx = this.agents.findIndex(n => n.id === node.id);
-            if (idx >= 0) {
-              const next = [...this.agents];
-              next[idx] = node;
-              this.agents = next;
-            } else {
-              this.agents = [...this.agents, node];
-            }
+          }
+        }
+        if (this.miniChat?.taskId === event.task_id && event.event.kind.type === "agent_changed") {
+          const node = event.event.kind.node;
+          if (node.status === "succeeded" || node.status === "failed" || node.status === "cancelled") {
+            this.miniChat.generations.delete(node.id);
+          }
+          const idx = this.miniChat.agents.findIndex((n) => n.id === node.id);
+          if (idx >= 0) {
+            const nextAgents = [...this.miniChat.agents];
+            nextAgents[idx] = node;
+            this.miniChat.agents = nextAgents;
+          } else {
+            this.miniChat.agents = [...this.miniChat.agents, node];
           }
         }
         break;
@@ -960,12 +1408,20 @@ export class Session {
           this.#status = event.status;
           if (event.status !== "running") this.generations.clear();
         }
+        if (this.miniChat?.taskId === event.task_id) {
+          this.miniChat.status = event.status;
+          if (event.status !== "running") this.miniChat.generations.clear();
+        }
         break;
       }
       case "task_generation":
         if (this.selected === event.task_id) {
           if (event.status || event.text || event.detail) this.generations.set(event.agent_id, event);
           else this.generations.delete(event.agent_id);
+        }
+        if (this.miniChat?.taskId === event.task_id) {
+          if (event.status || event.text || event.detail) this.miniChat.generations.set(event.agent_id, event);
+          else this.miniChat.generations.delete(event.agent_id);
         }
         break;
       case "task_progress":
@@ -1000,6 +1456,25 @@ export class Session {
             this.messages = [...merged.values()].sort((a, b) => a.seq - b.seq);
           }
         }
+        if (this.miniChat?.taskId === event.task_id && event.messages.length) {
+          const existing = this.miniChat.messages;
+          let lastSeq = existing.at(-1)?.seq ?? -1;
+          let appendOnly = true;
+          for (const message of event.messages) {
+            if (message.seq <= lastSeq) {
+              appendOnly = false;
+              break;
+            }
+            lastSeq = message.seq;
+          }
+          if (appendOnly) {
+            this.miniChat.messages = [...existing, ...event.messages];
+          } else {
+            const merged = new Map(existing.map((message) => [message.id, message]));
+            for (const message of event.messages) merged.set(message.id, message);
+            this.miniChat.messages = [...merged.values()].sort((a, b) => a.seq - b.seq);
+          }
+        }
         break;
       case "memory_snapshot":
         this.memory = event.snapshot;
@@ -1023,8 +1498,16 @@ export class Session {
         if (event.error) this.fail(event.error);
         else if (event.provider_id) {
           delete this.modelCatalogs[event.provider_id];
+          delete this.agentUsage[event.provider_id];
+          this.#usageInflight.delete(event.provider_id);
+          this.#usageRevisions.delete(event.provider_id);
           const existing = this.providers.find((p) => p.profile.id === event.provider_id && p.ready);
-          if (existing) void this.refreshModelCatalog(existing);
+          if (existing) {
+            void this.refreshModelCatalog(existing);
+            if (this.isAgent(existing.profile.protocol)) {
+              void this.refreshAgentUsage(event.provider_id);
+            }
+          }
         }
         break;
       case "alert":
@@ -1032,6 +1515,9 @@ export class Session {
           this.notice = t("session.notice.taskStatus", {
             status: taskStatusLabel((event.payload as { status: string }).status),
           });
+        } else if (event.kind === "autonomous_item_ready") {
+          this.#notifyAutonomousItemReady(event.payload);
+          this.#refreshCommand({ type: "get_autonomous_snapshot" });
         }
         break;
     }

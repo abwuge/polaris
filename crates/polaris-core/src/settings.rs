@@ -182,6 +182,8 @@ pub struct AppSettings {
     pub tuning: crate::RuntimeTuning,
     #[serde(default)]
     pub prompt_overrides: std::collections::BTreeMap<String, crate::PromptProfile>,
+    #[serde(default)]
+    pub autonomous: crate::AutonomousSettings,
     #[serde(deserialize_with = "required_option")]
     pub default_max_revisions: Option<u64>,
 }

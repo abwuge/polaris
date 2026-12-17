@@ -78,6 +78,25 @@ fn advertised_calls_match_executor_operations() {
         ("conversation_await_task", json!({"task_id":id})),
         ("conversation_stop_task", json!({"task_id":id})),
         (
+            "autonomous_publish_item",
+            json!({
+                "kind":"preview",
+                "title":"Draft refactor",
+                "summary":"Interactive preview ready",
+                "quick_replies":["Accept","Dismiss"],
+                "preview_html":"<div>Preview</div>"
+            }),
+        ),
+        (
+            "autonomous_update_settings",
+            json!({
+                "enabled":true,
+                "host_telemetry_enabled":false,
+                "launchpad_style":"orbit",
+                "daily_token_budget":50000
+            }),
+        ),
+        (
             "handoff",
             json!({"reply":"Assigned","handoffs":[{"recipients":[id],"content":"Test"}]}),
         ),
@@ -97,11 +116,24 @@ fn advertised_calls_match_executor_operations() {
         if let Some(action) = name.strip_prefix("conversation_") {
             assert_eq!(value["action"], action);
             assert_eq!(value["step"], "conversation");
+        } else if name.starts_with("autonomous_") {
+            assert_eq!(value["action"], name);
+            assert_eq!(value["step"], "conversation");
         } else {
             assert_eq!(value["step"], name);
         }
         serde_json::from_value::<ExecutorStep>(value).unwrap();
     }
+    // Clearing daily_token_budget with explicit null must also validate.
+    let clear = decision(
+        &call(
+            "autonomous_update_settings",
+            json!({"daily_token_budget": null, "intent": "clear budget"}),
+        ),
+        &all,
+    )
+    .unwrap();
+    serde_json::from_value::<ExecutorStep>(clear).unwrap();
 }
 
 #[test]
@@ -142,6 +174,8 @@ fn native_tools_are_scoped_to_available_capabilities() {
     for tool in &technical {
         assert_ne!(tool["name"], "deliver");
         assert_ne!(tool["name"], "generate_image");
+        assert_ne!(tool["name"], "autonomous_publish_item");
+        assert_ne!(tool["name"], "autonomous_update_settings");
         let fields = &tool["parameters"]["properties"];
         assert!(fields.get("task_title").is_none());
         assert!(fields.get("project_rules").is_none());
