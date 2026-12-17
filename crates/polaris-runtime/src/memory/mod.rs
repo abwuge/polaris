@@ -1,5 +1,6 @@
 //! Autonomous, reversible memory. No human approval states exist here.
 use crate::llm::capacity::{Room,ObservedContext};
+mod adaptation;
 mod decision;
 mod dreaming;
 pub mod embedding;
@@ -265,6 +266,7 @@ impl MemoryService {
             let started_at = tokio::time::Instant::now();
             let mut last_prepare_retry = None;
             let mut last_expire = None;
+            let mut last_fade = None;
             let mut last_dream = started_at;
             let mut dreaming: Option<JoinHandle<()>> = None;
             while !stop.as_ref().is_some_and(|stop| *stop.borrow()) {
@@ -309,6 +311,14 @@ impl MemoryService {
                             if last_expire.is_none_or(|last| elapsed(last, tuning.expiry_interval_secs)) {
                                 last_expire = Some(now);
                                 let _ = this.expire().await;
+                                // Only retry while busy; successful scans are daily, not per recall.
+                                if last_fade.is_none_or(|last| elapsed(last, 86_400)) {
+                                    match this.fade_at(Utc::now()).await {
+                                        Ok(true) => last_fade = Some(now),
+                                        Ok(false) => {}
+                                        Err(error) => tracing::warn!(%error, "memory aging delayed"),
+                                    }
+                                }
                             }
                         }
                         // One record per iteration: queries can jump ahead of background inference.

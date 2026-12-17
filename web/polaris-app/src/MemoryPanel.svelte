@@ -231,6 +231,7 @@
   let historyRowsShown = $state(0);
   let historyOpen = $state(false);
   const currentVersion = $derived(current?.version);
+  const stability = $derived(history?.revisions.find((row) => row.version === currentVersion)?.stability);
   const detailLimit = $derived(historyRowsShown || pageRows);
   const moreHistory = $derived.by(() => {
     if (!snapshot || !historyRows) return false;
@@ -977,6 +978,26 @@
                     <ChevronDown size={14} />
                   </summary>
                   <div class="disclosure-body">
+                    {#if stability}
+                      <div class="sub-list">
+                        <span class="sub-heading">{t("memory.stability")}</span>
+                        <div class="sub-card">
+                          <strong class="tabular">
+                            {t("memory.stabilityScore", {
+                              strength: stability.resistance.toFixed(2),
+                              days: Math.round(stability.half_life_days),
+                            })}
+                          </strong>
+                          <span class="muted">
+                            {t("memory.stabilityEvidence", {
+                              tasks: stability.independent_tasks,
+                              date: formatDateTime(stability.last_supported_at),
+                            })}
+                          </span>
+                          <span>{t("memory.stabilityHint")}</span>
+                        </div>
+                      </div>
+                    {/if}
                     {#if (history?.evidence.length ?? 0) > 0}
                       <div class="sub-list">
                         <span class="sub-heading">{t("memory.sourceEvidence")}</span>

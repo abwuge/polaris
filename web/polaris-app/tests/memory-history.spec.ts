@@ -63,6 +63,26 @@ test('memory history belongs to the selected row even when an earlier request fi
   expect(snapshots).toBe(1);
 });
 
+test('memory stability is computed on demand and shown separately from confidence', async ({ page }) => {
+  const entry = record('Standing rule');
+  await openFixtureApp(page, { command(command) {
+    if (command.type === 'get_memories') return snapshot([entry]);
+    if (command.type === 'get_memory_history') return {
+      type: 'memory_history', memory_id: entry.id, evidence: [], revisions: [{
+        memory_id: entry.id, version: 2, record: entry, actor: 'user', reason: '', created_at: entry.created_at,
+        stability: { resistance: 2.477, half_life_days: 300, independent_tasks: 1, last_supported_at: entry.created_at },
+      }],
+    };
+  }});
+  await page.locator('.sidebar').getByRole('button', { name: 'Memory', exact: true }).click();
+  await page.locator('.mem-card').filter({ hasText: entry.title }).click();
+  await expect(page.getByText('Revision stability')).toHaveCount(0);
+  await page.getByText('Source Evidence & Revision History').click();
+  await expect(page.getByText('Strength 2.48 · Half-life 300 days')).toBeVisible();
+  await expect(page.getByText(/Independent tasks: 1/)).toBeVisible();
+  await expect(page.getByText(/Recall alone does not renew it/)).toBeVisible();
+});
+
 test('a new memory version invalidates edges even when its title and position are unchanged', async ({ page }) => {
   let refresh!: () => void;
   let initial = true;

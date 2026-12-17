@@ -111,7 +111,20 @@ pub struct MemoryRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct MemoryStability {
+    /// Strength in units of evidence, not calibrated probability or certainty.
+    pub resistance: f64,
+    pub half_life_days: f64,
+    pub independent_tasks: u32,
+    pub last_supported_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct MemoryRevision {
+    /// Computed on demand for the current revision. Never part of stored history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stability: Option<MemoryStability>,
     pub memory_id: String,
     pub version: u32,
     pub record: MemoryRecord,

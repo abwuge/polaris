@@ -1,3 +1,5 @@
+#[path = "adaptation_tests.rs"]
+mod adaptation_tests;
 #[path = "decision_tests.rs"]
 mod decision_tests;
 #[path = "decision_preflight_tests.rs"]

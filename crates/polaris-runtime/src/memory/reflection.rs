@@ -804,7 +804,7 @@ impl MemoryService {
             let distinct_from = proposal.distinct_from.clone();
             let Some(witnesses) = self.ground_proposal(&mut proposal).await? else { continue; };
             if let Some((mut record, version, reason)) = self.prepare_proposal(workspace, proposal, &tuning).await? {
-                let reason = self.store.prepare_memory_change(&mut record, version, "agent", &reason).await?;
+                let reason = self.store.prepare_memory_change(&mut record, version, &reason).await?;
                 prepared.push((record, version, reason, direct_sources, witnesses, distinct_from));
             }
         }

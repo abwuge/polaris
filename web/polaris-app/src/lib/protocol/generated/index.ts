@@ -47,6 +47,7 @@ export * from "./MemoryRecord";
 export * from "./MemoryRevision";
 export * from "./MemorySettings";
 export * from "./MemorySnapshot";
+export * from "./MemoryStability";
 export * from "./MemoryUsage";
 export * from "./ModelAssignment";
 export * from "./ModelLimits";

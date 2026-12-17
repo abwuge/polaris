@@ -59,6 +59,7 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_usages(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,body TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_vectors(memory_id TEXT NOT NULL, content_hash TEXT NOT NULL, model_key TEXT NOT NULL, chunk INTEGER NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(memory_id,model_key,chunk))",
             "CREATE TABLE IF NOT EXISTS memory_index_failures(memory_id TEXT NOT NULL,model_key TEXT NOT NULL,next_run INTEGER NOT NULL,PRIMARY KEY(memory_id,model_key))",
+            "CREATE TABLE IF NOT EXISTS memory_confirmations(memory_id TEXT NOT NULL, usage_id TEXT NOT NULL, version INTEGER NOT NULL, task_id TEXT NOT NULL, confirmed_at TEXT NOT NULL, PRIMARY KEY(memory_id,usage_id))",
             "CREATE TABLE IF NOT EXISTS memory_feedback(usage_id TEXT NOT NULL,memory_id TEXT NOT NULL,kind TEXT NOT NULL,note TEXT NOT NULL,PRIMARY KEY(usage_id,memory_id))",
         ] { sqlx::query(sql).execute(&self.pool).await?; }
         Ok(())
@@ -233,7 +234,7 @@ impl Store {
         reason: &str,
         inputs: &[(String, u32)],
     ) -> Result<MemoryChange> {
-        let reason = self.prepare_memory_change(&mut record, expected, actor, reason).await?;
+        let reason = self.prepare_memory_change(&mut record, expected, reason).await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if !inputs.is_empty() {
             super::dreaming::validate_inputs(&mut tx, inputs).await?;
@@ -261,13 +262,12 @@ impl Store {
         &self,
         record: &mut MemoryRecord,
         expected: u32,
-        actor: &str,
         reason: &str,
     ) -> Result<String> {
-        if record.id.starts_with(CHAT_CORRECTION_PREFIX) && (expected == 0 || actor != "user") {
-            return Err(StoreError::Invalid(
-                "chat corrections are user-protected".into(),
-            ));
+        // Only chat ingestion can create this identity. Existing corrections
+        // follow the same revision and lifecycle rules as other memories.
+        if record.id.starts_with(CHAT_CORRECTION_PREFIX) && expected == 0 {
+            return Err(StoreError::Invalid("reserved chat correction identity".into()));
         }
         validate(record)?;
         record.content = self.redact(&record.content).await;
@@ -318,7 +318,8 @@ impl Store {
         sources.extend(record.source_ids.clone());
         sources.sort();
         sources.dedup();
-        if actor != "user" && record.source_ids.is_empty() {
+        let retirement = actor == "lifecycle" && before.is_some() && record.status == "archived";
+        if actor != "user" && !retirement && record.source_ids.is_empty() {
             return Err(StoreError::Invalid(
                 "automatic memory requires evidence".into(),
             ));
@@ -456,6 +457,7 @@ impl Store {
             created_at: record.updated_at.clone(),
         };
         let revision = MemoryRevision {
+            stability: None,
             memory_id: record.id.clone(),
             version: record.version,
             record: record.clone(),
@@ -677,6 +679,16 @@ impl Store {
         let (task, version, project) = Self::usage_item_revision(&mut tx, usage_id, memory_id).await?;
         sqlx::query("INSERT INTO memory_feedback VALUES(?,?,?,?) ON CONFLICT(usage_id,memory_id) DO UPDATE SET kind=excluded.kind,note=excluded.note")
             .bind(usage_id).bind(memory_id).bind(kind).bind(&note).execute(&mut *tx).await?;
+        // One explicit endorsement per receipt. Editing its note is not
+        // further support; changing the judgment retracts it.
+        if kind == "correct" {
+            sqlx::query("INSERT OR IGNORE INTO memory_confirmations VALUES(?,?,?,?,?)")
+                .bind(memory_id).bind(usage_id).bind(version).bind(task.to_string())
+                .bind(Utc::now().to_rfc3339()).execute(&mut *tx).await?;
+        } else {
+            sqlx::query("DELETE FROM memory_confirmations WHERE memory_id=? AND usage_id=?")
+                .bind(memory_id).bind(usage_id).execute(&mut *tx).await?;
+        }
         Self::advance_recall(&mut tx, &project).await?;
         if kind == "error" {
             // A complaint about an older projection cannot revive a deleted claim
@@ -723,10 +735,15 @@ impl Store {
         .bind(limit)
         .fetch_all(&mut *tx)
         .await?;
+        let mut revisions = revisions.iter().map(|body| serde_json::from_str::<MemoryRevision>(body))
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        if let Some(head) = revisions.first_mut().filter(|r| !matches!(r.record.status.as_str(), "archived" | "deleted")) {
+            head.stability = Some(super::adaptation::stability(&mut tx, &head.record, Utc::now()).await?);
+        }
         tx.commit().await?;
 
         Ok((
-            revisions.iter().map(|body| serde_json::from_str(body)).collect::<serde_json::Result<_>>()?,
+            revisions,
             evidence.iter().map(|body| serde_json::from_str(body)).collect::<serde_json::Result<_>>()?,
         ))
     }
