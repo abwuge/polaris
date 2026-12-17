@@ -257,6 +257,15 @@ impl Store {
         if ids.is_empty() {
             return Ok(HashSet::new());
         }
+        Self::matching_chat_corrections(&mut *self.pool.acquire().await?, project, role, &ids).await
+    }
+
+    pub(in crate::memory) async fn matching_chat_corrections(
+        db: &mut sqlx::SqliteConnection,
+        project: &str,
+        role: AgentRole,
+        ids: &[&str],
+    ) -> Result<HashSet<String>> {
         let rows = sqlx::query(
             "SELECT s.memory_id,e.id,e.kind FROM json_each(?) i
              JOIN memory_sources s ON s.memory_id=i.value
@@ -273,7 +282,7 @@ impl Store {
         .bind(PROJECT_KIND)
         .bind(PRIVATE_KIND)
         .bind(project)
-        .fetch_all(&self.pool)
+        .fetch_all(db)
         .await?;
         let mut matching = HashSet::new();
         for row in rows {

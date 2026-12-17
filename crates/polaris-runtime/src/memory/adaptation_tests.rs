@@ -229,3 +229,257 @@ async fn endorsement_is_revision_and_task_scoped_but_recalls_and_links_do_not_re
     assert!(history[0].stability.is_some());
     assert!(history[1..].iter().all(|h| h.stability.is_none()));
 }
+
+fn revision(
+    item: &MemoryRecord,
+    evidence: &MemoryEvidence,
+    intent: RevisionIntent,
+) -> MemoryProposal {
+    MemoryProposal {
+        action: "update".into(),
+        revision: intent,
+        purpose: Some(MemoryPurpose::UserPreference),
+        title: "项目交付".into(),
+        content: "交付时只生成包。".into(),
+        expected_version: item.version,
+        memory_id: item.id.clone(),
+        source_ids: vec![evidence.id.clone()],
+        evidence_quote: evidence.content.clone(),
+        confidence: 1.,
+        reason: "同一项目的交付方式".into(),
+        ..Default::default()
+    }
+}
+
+async fn submit(
+    m: &MemoryService,
+    task: TaskId,
+    project: &str,
+    p: MemoryProposal,
+    existing: &[MemoryRecord],
+) {
+    m.commit_reflection(
+        task,
+        project,
+        vec![p],
+        existing,
+        reflection::EvidenceProgress::Batch {
+            through: None,
+            resume: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn preference(m: &MemoryService, project: &str) -> MemoryRecord {
+    let mut r = record(project, String::new());
+    r.source_ids.clear();
+    r.confidence = 1.0;
+    r.purpose = Some(MemoryPurpose::UserPreference);
+    r.content = "交付时平滑重启。".into();
+    m.store
+        .memory_commit(r, 0, "user", "initial")
+        .await
+        .unwrap()
+        .after
+}
+
+async fn backdate(m: &MemoryService, id: &str, days: i64) {
+    let then = (Utc::now() - TimeDelta::days(days)).to_rfc3339();
+    sqlx::query("UPDATE memory_records SET body=json_set(body,'$.created_at',?,'$.updated_at',?) WHERE id=?")
+        .bind(&then).bind(&then).bind(id).execute(&m.store.pool).await.unwrap();
+    sqlx::query("UPDATE memory_revisions SET body=json_set(body,'$.created_at',?,'$.record.created_at',?,'$.record.updated_at',?) WHERE memory_id=?")
+        .bind(&then).bind(&then).bind(&then).bind(id).execute(&m.store.pool).await.unwrap();
+}
+
+struct Review {
+    proposal: MemoryProposal,
+    private: String,
+}
+#[async_trait::async_trait]
+impl LlmClient for Review {
+    async fn complete(&self, request: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+        let body = &request.messages[1].content;
+        assert!(
+            body.contains(&self.proposal.memory_id),
+            "existing preference never reached reflection"
+        );
+        assert!(!body.contains(&self.private));
+        assert!(!body.contains("private-canary"));
+        assert!(request.system.unwrap().contains("temporary exceptions"));
+        Ok(LlmResponse {
+            text: json!({"changes":[&self.proposal]}).to_string(),
+            tool_calls: vec![],
+            replay: None,
+            usage: TokenUsage::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn reflection_revises_a_chat_correction_without_disclosing_private_or_replaying_stale_evidence(
+) {
+    let (tmp, m, first) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let origin = m
+        .store
+        .queue_task("chat".into(), project, true)
+        .await
+        .unwrap();
+    let item = correction(&m, origin, "完成交付时，请平滑重启并验装。", false).await;
+    let mut private = correction(&m, origin, "private-canary", true).await;
+    private.roles.clear(); // The frozen source still restricts disclosure.
+    let hidden = m
+        .store
+        .memory_commit(private, 1, "user", "edit")
+        .await
+        .unwrap()
+        .after;
+    let stale = m
+        .store
+        .memory_evidence(first, "user_statement", "旧的要求仍然适用")
+        .await
+        .unwrap();
+    let quoted = "今后仅生成安装包，留给我决定何时生效。";
+    let source = m
+        .store
+        .memory_evidence(first, "user_statement", quoted)
+        .await
+        .unwrap();
+    let mut p = revision(&item, &source, RevisionIntent::Correction);
+    p.content = quoted.into();
+    m.store.memory_enqueue(first).await.unwrap();
+    let model = Arc::new(Review {
+        proposal: p,
+        private: hidden.id.clone(),
+    });
+    assert!(m
+        .process_next_job(Some((model, ModelId::from("test"))))
+        .await
+        .unwrap());
+    let revised = m.store.memory_record(&item.id).await.unwrap();
+    assert_eq!(revised.version, 2);
+    assert_eq!(revised.content, quoted);
+    assert!(revised.source_ids.contains(&source.id));
+    assert!(revised.source_ids.contains(&item.source_ids[0]));
+    submit(
+        &m,
+        first,
+        project,
+        revision(&revised, &stale, RevisionIntent::Correction),
+        &[],
+    )
+    .await;
+    assert_eq!(m.store.memory_record(&item.id).await.unwrap().version, 2);
+    let history = m.store.memory_history(&item.id, None).await.unwrap().0;
+    assert!(history[0].reason.contains("变更门槛"));
+    assert_eq!(history[1].record.content, item.content);
+}
+
+#[tokio::test]
+async fn a_weak_challenge_needs_aging_or_independent_corroboration_not_retries() {
+    let (tmp, m, first) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let item = preference(&m, project).await;
+    let independent = task(&m, project).await;
+    let decisive = task(&m, project).await;
+    for (i, t) in [first, first, first, independent, decisive]
+        .into_iter()
+        .enumerate()
+    {
+        let source = m
+            .store
+            .memory_evidence(
+                t,
+                "user_statement",
+                &format!("现在一般只需要打包了，示例 {i}"),
+            )
+            .await
+            .unwrap();
+        let p = revision(&item, &source, RevisionIntent::Ongoing);
+        submit(&m, t, project, p.clone(), &[]).await;
+        if t != decisive {
+            submit(&m, t, project, p, &[]).await;
+            assert_eq!(m.store.memory_record(&item.id).await.unwrap().version, 1);
+        }
+    }
+    let updated = m.store.memory_record(&item.id).await.unwrap();
+    assert_eq!(updated.version, 2);
+    assert_eq!(profile(&m, &item.id).await.independent_tasks, 3);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM memory_challenges")
+            .fetch_one(&m.store.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let aged = preference(&m, project).await;
+    backdate(&m, &aged.id, 370).await;
+    let exception = m
+        .store
+        .memory_evidence(first, "user_statement", "这轮只打包")
+        .await
+        .unwrap();
+    for intent in [RevisionIntent::Exception, RevisionIntent::Observation] {
+        submit(&m, first, project, revision(&aged, &exception, intent), &[]).await;
+    }
+    assert_eq!(m.store.memory_record(&aged.id).await.unwrap().version, 1);
+    let fresh = m
+        .store
+        .memory_evidence(first, "user_statement", "现在一般只需要打包了")
+        .await
+        .unwrap();
+    submit(
+        &m,
+        first,
+        project,
+        revision(&aged, &fresh, RevisionIntent::Ongoing),
+        &[],
+    )
+    .await;
+    assert_eq!(m.store.memory_record(&aged.id).await.unwrap().version, 2);
+}
+
+#[tokio::test]
+async fn a_quote_and_the_original_authority_are_required_even_for_retirement_or_supersession() {
+    let (tmp, m, first) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let item = preference(&m, project).await;
+    backdate(&m, &item.id, 1100).await;
+    let observed = m
+        .store
+        .memory_evidence(first, "tool_observation", "switch to packaging")
+        .await
+        .unwrap();
+    for action in ["archive", "update", "create"] {
+        let mut p = revision(&item, &observed, RevisionIntent::Correction);
+        p.purpose = Some(MemoryPurpose::DesignDecision);
+        p.action = action.into();
+        if action == "create" {
+            p.memory_id.clear();
+            p.expected_version = 0;
+            p.supersedes.push(item.id.clone());
+        }
+        submit(&m, first, project, p, std::slice::from_ref(&item)).await;
+        assert_eq!(m.store.memory_records(None).await.unwrap().len(), 1);
+        assert_eq!(m.store.memory_record(&item.id).await.unwrap().version, 1);
+    }
+    let user = m
+        .store
+        .memory_evidence(first, "user_statement", "以后作废原规则")
+        .await
+        .unwrap();
+    let mut p = revision(&item, &user, RevisionIntent::Correction);
+    p.action = "archive".into();
+    p.purpose = None;
+    p.evidence_quote = "invented".into();
+    submit(&m, first, project, p.clone(), &[]).await;
+    assert_eq!(m.store.memory_record(&item.id).await.unwrap().version, 1);
+    p.evidence_quote = user.content.clone();
+    submit(&m, first, project, p, &[]).await;
+    assert_eq!(
+        m.store.memory_record(&item.id).await.unwrap().status,
+        "archived"
+    );
+}

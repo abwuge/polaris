@@ -18,6 +18,7 @@ use crate::{
 use chrono::Utc;
 use embedding::{cosine, Embeddings};
 use polaris_core::*;
+pub use adaptation::RevisionIntent;
 pub use reflection::MemoryProposal;
 use serde_json::{json, Map, Value};
 use std::{

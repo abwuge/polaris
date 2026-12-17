@@ -3,13 +3,14 @@
 //! evidence. Time can retire a claim, but cannot invent its replacement.
 use super::{dreaming, MemoryService};
 use crate::{
-    adaptive::{Opportunity, Signal},
+    adaptive::{independent_support, Opportunity, Signal},
     store::{Result, StoreError},
     Store,
 };
 use chrono::{DateTime, Utc};
 use polaris_core::{MemoryPurpose, MemoryRecord, MemoryRevision, MemoryStability};
-use sqlx::{Sqlite, Transaction};
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, Sqlite, Transaction};
 use std::{collections::HashSet, time::Duration};
 
 const DAY: u64 = 86_400;
@@ -127,6 +128,226 @@ pub(super) async fn stability(
         at = at.max(date(start)?);
     }
     Ok(estimate(record, manual, tasks.len() as u32, at, now))
+}
+
+/// Semantics supplied by the existing reflection / consolidation pass.
+/// A classification never creates authority: the quoted source must agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevisionIntent {
+    #[default]
+    Observation,
+    Ongoing,
+    Correction,
+    Confirmation,
+    Exception,
+}
+
+pub(super) struct Decision {
+    pub reason: String,
+    /// Witnesses from previous tasks that actually helped reach this result.
+    pub supporting: Vec<String>,
+}
+
+fn weight(kind: &str, intent: RevisionIntent, preference: bool) -> Option<f64> {
+    match kind {
+        "user_statement" | "project_chat_correction" => match intent {
+            RevisionIntent::Correction => Some(5.0),
+            RevisionIntent::Confirmation | RevisionIntent::Ongoing => Some(1.25),
+            RevisionIntent::Observation if !preference => Some(1.25),
+            _ => None,
+        },
+        _ if intent == RevisionIntent::Correction => None,
+        "acceptance_result" if !preference => Some(1.1),
+        "tool_observation" if !preference => Some(0.85),
+        _ => None,
+    }
+}
+
+/// Neither a change to the editable roles nor a workspace move can turn
+/// private chat into maintenance evidence.
+pub(super) async fn public_source(
+    tx: &mut Transaction<'_, Sqlite>,
+    record: &MemoryRecord,
+) -> Result<bool> {
+    if !record.roles.is_empty() {
+        return Ok(false);
+    }
+    if !record.id.starts_with(super::store::CHAT_CORRECTION_PREFIX) {
+        return Ok(true);
+    }
+    Ok(Store::matching_chat_corrections(
+        tx,
+        &record.scope,
+        polaris_core::AgentRole::Executor,
+        &[&record.id],
+    )
+    .await?
+    .contains(&record.id))
+}
+
+pub(super) async fn target(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+    version: u32,
+) -> Result<MemoryRecord> {
+    let body: Option<String> = sqlx::query_scalar(
+        "SELECT body FROM memory_records r WHERE id=? AND version=?
+         AND NOT EXISTS(SELECT 1 FROM memory_sources s
+           LEFT JOIN memory_evidence e ON e.id=s.source_id LEFT JOIN tasks t ON t.id=e.task_id
+           WHERE s.memory_id=r.id AND t.memory_enabled IS NOT 1)",
+    )
+    .bind(id)
+    .bind(version)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let record = serde_json::from_str(
+        &body.ok_or_else(|| StoreError::Invalid("memory or its sources changed".into()))?,
+    )?;
+    if !public_source(tx, &record).await? {
+        return Err(StoreError::Invalid("memory disclosure changed".into()));
+    }
+    Ok(record)
+}
+
+/// Compare a material change with the evidence *for that particular change*
+/// under the writer lock. Store only source references and a fingerprint when
+/// a single observation is insufficient; there is no deferred write to replay.
+pub(super) async fn decide(
+    tx: &mut Transaction<'_, Sqlite>,
+    before: &MemoryRecord,
+    after: &MemoryRecord,
+    intent: RevisionIntent,
+    witnesses: &[String],
+    now: DateTime<Utc>,
+) -> Result<Option<Decision>> {
+    let retiring = before.id != after.id || after.status == "archived";
+    let confirm = intent == RevisionIntent::Confirmation;
+    if intent == RevisionIntent::Exception
+        || before.scope != after.scope
+        || before.roles != after.roles
+        || super::valid(before, now).is_some()
+        || (confirm && (retiring || !same_claim(before, after)))
+    {
+        return Ok(None);
+    }
+    let preference = before.purpose == Some(MemoryPurpose::UserPreference)
+        || before.id.starts_with(super::store::CHAT_CORRECTION_PREFIX)
+        || after.purpose == Some(MemoryPurpose::UserPreference);
+    let profile = stability(tx, before, now).await?;
+    let supported = date(&profile.last_supported_at)?;
+    let candidate = super::hash(&serde_json::to_string(&(
+        retiring,
+        after.status.as_str(),
+        after.purpose,
+        &after.valid_from,
+        &after.valid_until,
+        after.content.trim(),
+        &after.source_locator,
+        after.inference,
+    ))?);
+    // Corroboration is deliberately narrow: different claims, scopes, time
+    // windows and dispositions cannot cast votes for each other.
+    let rows = sqlx::query(
+        "WITH cited(id, prior) AS (
+           SELECT source_id,1 FROM memory_challenges WHERE memory_id=? AND version=? AND proposal=?
+           UNION ALL SELECT value,0 FROM json_each(?))
+         SELECT e.id,e.task_id,e.kind,e.content_hash,t.workspace,
+                json_extract(e.body,'$.created_at') AS observed, MAX(c.prior) AS prior
+         FROM cited c JOIN memory_evidence e ON e.id=c.id JOIN tasks t ON t.id=e.task_id
+         WHERE t.memory_enabled=1
+           AND NOT EXISTS(SELECT 1 FROM memory_sources s WHERE s.memory_id=? AND s.source_id=e.id)
+         GROUP BY e.id",
+    )
+    .bind(&before.id)
+    .bind(before.version)
+    .bind(&candidate)
+    .bind(serde_json::to_string(witnesses)?)
+    .bind(&before.id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut fresh = Vec::new();
+    let mut supporting = Vec::new();
+    let mut signals = Vec::new();
+    for row in rows {
+        let prior: bool = row.get("prior");
+        let kind: &str = row.get("kind");
+        // An ordinary observation must not be promoted to a direct correction
+        // just because a later source was classified as one.
+        let meaning = if prior {
+            RevisionIntent::Ongoing
+        } else {
+            intent
+        };
+        let Some(weight) = weight(kind, meaning, preference) else {
+            continue;
+        };
+        let observed = date(row.get("observed"))?;
+        if observed <= supported || observed > now {
+            continue;
+        }
+        let workspace = super::scope(row.get("workspace"));
+        if before.scope != "global" && workspace != before.scope {
+            continue;
+        }
+        let key = super::hash(&format!(
+            "{}:{}",
+            workspace,
+            row.get::<&str, _>("content_hash")
+        ));
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM memory_blocked_sources WHERE content_hash=?)",
+        )
+        .bind(key)
+        .fetch_one(&mut **tx)
+        .await?;
+        if blocked {
+            continue;
+        }
+        let id: String = row.get("id");
+        if prior {
+            supporting.push(id);
+        } else {
+            fresh.push(id);
+        }
+        let signal = Signal {
+            weight,
+            observed_at: observed.timestamp(),
+            half_life: Duration::from_secs(if meaning == RevisionIntent::Correction {
+                730 * DAY
+            } else {
+                90 * DAY
+            }),
+        };
+        signals.push((row.get::<String, _>("task_id"), signal));
+    }
+    if fresh.is_empty() {
+        return Ok(None);
+    }
+    let pressure = independent_support(now.timestamp(), signals);
+    let cost = if confirm {
+        0.
+    } else {
+        profile.resistance + if retiring { 0.30 } else { 0.10 }
+    };
+    let change = Opportunity {
+        gain: pressure,
+        cost,
+    };
+    if change.intensity() > 0. {
+        return Ok(Some(Decision {
+            reason: format!("证据强度 {pressure:.2}，变更门槛 {cost:.2}"),
+            supporting,
+        }));
+    }
+    sqlx::query("INSERT OR IGNORE INTO memory_challenges SELECT ?,?,?,value FROM json_each(?)")
+        .bind(&before.id)
+        .bind(before.version)
+        .bind(candidate)
+        .bind(serde_json::to_string(&fresh)?)
+        .execute(&mut **tx)
+        .await?;
+    Ok(None)
 }
 
 impl MemoryService {

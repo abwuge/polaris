@@ -59,6 +59,7 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_usages(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,body TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_vectors(memory_id TEXT NOT NULL, content_hash TEXT NOT NULL, model_key TEXT NOT NULL, chunk INTEGER NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(memory_id,model_key,chunk))",
             "CREATE TABLE IF NOT EXISTS memory_index_failures(memory_id TEXT NOT NULL,model_key TEXT NOT NULL,next_run INTEGER NOT NULL,PRIMARY KEY(memory_id,model_key))",
+            "CREATE TABLE IF NOT EXISTS memory_challenges(memory_id TEXT NOT NULL, version INTEGER NOT NULL, proposal TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY(memory_id,version,proposal,source_id))",
             "CREATE TABLE IF NOT EXISTS memory_confirmations(memory_id TEXT NOT NULL, usage_id TEXT NOT NULL, version INTEGER NOT NULL, task_id TEXT NOT NULL, confirmed_at TEXT NOT NULL, PRIMARY KEY(memory_id,usage_id))",
             "CREATE TABLE IF NOT EXISTS memory_feedback(usage_id TEXT NOT NULL,memory_id TEXT NOT NULL,kind TEXT NOT NULL,note TEXT NOT NULL,PRIMARY KEY(usage_id,memory_id))",
         ] { sqlx::query(sql).execute(&self.pool).await?; }
@@ -398,6 +399,11 @@ impl Store {
         }
         sqlx::query("INSERT INTO memory_records VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,version=excluded.version,status=excluded.status,body=excluded.body")
             .bind(&record.id).bind(&record.scope).bind(record.version).bind(&record.status).bind(serde_json::to_string(&record)?).execute(&mut **tx).await?;
+        // Pending counterevidence is tied to the exact revision it challenged.
+        if expected != 0 {
+            sqlx::query("DELETE FROM memory_challenges WHERE memory_id=?")
+                .bind(&record.id).execute(&mut **tx).await?;
+        }
         Self::advance_recall(tx, &record.scope).await?;
         if let Some(old) = before.as_ref().filter(|old| old.scope != record.scope) {
             Self::advance_recall(tx, &old.scope).await?;
@@ -698,13 +704,14 @@ impl Store {
                 .bind(memory_id).bind(version).fetch_optional(&mut *tx).await?;
             if let Some(body) = body {
                 let mut record: MemoryRecord = serde_json::from_str(&body)?;
-                if !note.is_empty() && record.roles.is_empty() && !memory_id.starts_with(CHAT_CORRECTION_PREFIX) {
-                    let evidence = format!("User correction of {memory_id}@{version}: {note}");
-                    Self::insert_evidence(&mut tx, task, "user_statement", &evidence, false).await?;
-                }
+                let learn = !note.is_empty() && super::adaptation::public_source(&mut tx, &record).await?;
                 record.status = "conflict".into();
                 record.confidence = record.confidence.min(super::percent(self.tuning().conflict_confidence_pct));
                 Self::write_memory_change(&mut tx, record, version, "user", "用户指出此版本内容错误".into()).await?;
+                if learn {
+                    let evidence = format!("User correction of {memory_id}@{version}: {note}");
+                    Self::insert_evidence(&mut tx, task, "user_statement", &evidence, false).await?;
+                }
             }
         }
         tx.commit().await?;
