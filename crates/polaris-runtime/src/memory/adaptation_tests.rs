@@ -483,3 +483,155 @@ async fn a_quote_and_the_original_authority_are_required_even_for_retirement_or_
         "archived"
     );
 }
+
+struct Consolidate(serde_json::Value);
+#[async_trait::async_trait]
+impl LlmClient for Consolidate {
+    async fn complete(&self, request: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+        let payload = &request.messages[0].content;
+        assert!(
+            !self.0.is_null(),
+            "private or unrelated context reached consolidation"
+        );
+        assert!(payload.contains("project_chat_correction"));
+        assert!(!payload.contains("private-canary"));
+        assert!(request.system.unwrap().contains("supersede"));
+        Ok(LlmResponse {
+            tool_calls: vec![],
+            replay: None,
+            text: self.0.to_string(),
+            usage: TokenUsage::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn consolidation_only_gives_precedence_to_a_newer_witnessed_same_scope_reversal() {
+    for case in [
+        "valid",
+        "manual",
+        "backwards",
+        "exception",
+        "wrong_source",
+        "invented",
+        "merge",
+        "conflict",
+    ] {
+        let (tmp, m, _) = setup().await;
+        let project = tmp.path().to_str().unwrap();
+        let origin = m
+            .store
+            .queue_task("chat".into(), project, true)
+            .await
+            .unwrap();
+        let old = if case == "manual" {
+            preference(&m, project).await
+        } else {
+            correction(&m, origin, "安装后默认平滑重启。", false).await
+        };
+        let new = correction(&m, origin, "以后我自己重启，安装完成后告诉我。", false).await;
+        idle(&m).await;
+        let (target, other) = if case == "backwards" {
+            (&old, &new)
+        } else {
+            (&new, &old)
+        };
+        let source = if case == "wrong_source" {
+            &other.source_ids[0]
+        } else {
+            &target.source_ids[0]
+        };
+        let answer = json!({
+            "action": if matches!(case, "conflict" | "merge") { case } else { "supersede" },
+            "target": target.id,
+            "other": other.id,
+            "source_id": source,
+            "revision": if case == "exception" { "exception" } else { "correction" },
+            "evidence_quote": if case == "invented" { "made up" } else { target.content.as_str() },
+            "reason": "现在由用户自己重启",
+        });
+        let model = Arc::new(Consolidate(answer));
+        assert!(
+            m.dream_once(Some((model, ModelId::new("test"))))
+                .await
+                .unwrap(),
+            "{case}"
+        );
+        let history = m.snapshot(None, None).await.unwrap();
+        assert!(
+            history
+                .jobs
+                .iter()
+                .any(|j| j.id == "dreaming" && j.status == "completed"),
+            "{case}"
+        );
+        assert_eq!(history.records.len(), 2);
+        let after = m.store.memory_record(&new.id).await.unwrap();
+        assert_eq!(after.source_ids, new.source_ids);
+        assert_eq!(after.content, new.content);
+        assert_eq!(m.store.memory_record(&old.id).await.unwrap().version, 1);
+        if matches!(case, "valid" | "manual") {
+            assert_eq!(after.supersedes, std::slice::from_ref(&old.id), "{case}");
+            let next = task(&m, project).await;
+            let usage = m
+                .compose(next, AgentRole::Executor, "安装后谁重启？")
+                .await
+                .unwrap();
+            assert!(usage.packet.items.iter().any(|i| i.memory_id == new.id));
+            assert!(!usage.packet.items.iter().any(|i| i.memory_id == old.id));
+            let change = history
+                .changes
+                .iter()
+                .find(|c| c.actor == "dreaming")
+                .unwrap();
+            let undo = m
+                .store
+                .memory_undo(&change.id, after.version)
+                .await
+                .unwrap();
+            assert!(undo.after.supersedes.is_empty());
+        } else {
+            assert_eq!(after.version, 1, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn consolidation_preserves_frozen_project_and_private_disclosure_after_metadata_edits() {
+    let (tmp, m, _) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let origin = m
+        .store
+        .queue_task("chat".into(), project, true)
+        .await
+        .unwrap();
+    correction(&m, origin, "安装后默认平滑重启。", false).await;
+    let mut private = correction(&m, origin, "private-canary", true).await;
+    private.roles.clear();
+    m.store
+        .memory_commit(private, 1, "user", "fixture")
+        .await
+        .unwrap();
+    let foreign = tempfile::tempdir().unwrap();
+    let elsewhere = m
+        .store
+        .queue_task("other".into(), foreign.path().to_str().unwrap(), true)
+        .await
+        .unwrap();
+    let mut moved = correction(&m, elsewhere, "安装后默认平滑重启。", false).await;
+    moved.scope = project.into();
+    m.store
+        .memory_commit(moved, 1, "user", "fixture")
+        .await
+        .unwrap();
+    idle(&m).await;
+    for _ in 0..4 {
+        assert!(!m
+            .dream_once(Some((
+                Arc::new(Consolidate(Value::Null)),
+                ModelId::new("test")
+            )))
+            .await
+            .unwrap());
+    }
+}

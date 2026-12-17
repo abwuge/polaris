@@ -218,35 +218,13 @@ impl Store {
     /// All record/path/revision/index/tombstone writes are one atomic transaction.
     pub async fn memory_commit(
         &self,
-        record: MemoryRecord,
-        expected: u32,
-        actor: &str,
-        reason: &str,
-    ) -> Result<MemoryChange> {
-        self.memory_commit_checked(record, expected, actor, reason, &[])
-            .await
-    }
-
-    pub(super) async fn memory_commit_checked(
-        &self,
         mut record: MemoryRecord,
         expected: u32,
         actor: &str,
         reason: &str,
-        inputs: &[(String, u32)],
     ) -> Result<MemoryChange> {
         let reason = self.prepare_memory_change(&mut record, expected, reason).await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !inputs.is_empty() {
-            super::dreaming::validate_inputs(&mut tx, inputs).await?;
-            if expected == 0 {
-                let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_records WHERE scope=? AND json_extract(body,'$.title')=?)")
-                    .bind(&record.scope).bind(&record.title).fetch_one(&mut *tx).await?;
-                if exists {
-                    return Err(StoreError::Invalid("同范围已有同标题记忆".into()));
-                }
-            }
-        }
         record.scope = if record.scope == "global" {
             "global".into()
         } else {
