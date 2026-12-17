@@ -33,6 +33,7 @@
   import ContextSettings from "./ContextSettings.svelte";
   import OptionalNumber from "./OptionalNumber.svelte";
   import type { Theme, ThemeMode } from "../lib/theme.svelte";
+  import { uiPreferences } from "../lib/ui-preferences.svelte";
 
   let {
     session,
@@ -308,6 +309,35 @@
                   {/each}
                 </select>
                 <p class="field-hint">{t("settings.language.hint")}</p>
+              </div>
+            </section>
+
+            <section class="surface-card settings-card">
+              <div class="card-head">
+                <h2>{t("settings.steps.title")}</h2>
+              </div>
+
+              <div class="setting-rows">
+                <label class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-title">
+                      <strong>{t("settings.steps.cascadeCollapse")}</strong>
+                      <InfoHint
+                        text={t("settings.steps.cascadeCollapseHint")}
+                        label={t("common.helpFor", { label: t("settings.steps.cascadeCollapse") })}
+                      />
+                    </span>
+                  </div>
+                  <span class="switch-row">
+                    <input
+                      id="cascade-collapse-steps"
+                      type="checkbox"
+                      role="switch"
+                      checked={uiPreferences.cascadeCollapse}
+                      onchange={(event) => uiPreferences.setCascadeCollapse(event.currentTarget.checked)}
+                    />
+                  </span>
+                </label>
               </div>
             </section>
 
@@ -710,6 +740,41 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
+  }
+
+  .setting-rows {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface-2);
+  }
+
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 12px 14px;
+    cursor: pointer;
+  }
+
+  .setting-info {
+    flex: 1 1 180px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .setting-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .setting-info strong {
+    font-size: 13px;
+    font-weight: 600;
   }
 
   .settings-footer .invalid { color: var(--status-danger); white-space: normal; }

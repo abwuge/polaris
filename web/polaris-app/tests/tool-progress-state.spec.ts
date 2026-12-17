@@ -710,13 +710,20 @@ test('a tab reload preserves live and manual tool choices without storing output
 
   await chapters.last().click();
   await page.locator('.chapter-item').last().locator('.mini-chip').first().click();
+  await expect(page.locator('.chapter-peek')).toContainText('Verification text');
+  await page.reload();
+  await expect(root).toHaveAttribute('aria-expanded', 'true');
+  await expect(chapters.last()).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('.chapter-peek')).toContainText('Verification text');
+
   await root.click();
   running = true;
   await page.reload();
   await expect(root).toHaveAttribute('aria-expanded', 'false');
   await root.click();
+  await expect(chapters.first()).toHaveAttribute('aria-expanded', 'false');
   await expect(chapters.last()).toHaveAttribute('aria-expanded', 'false');
-  await expect(page.locator('.chapter-peek')).toContainText('Verification text');
+  await expect(page.locator('.chapter-peek')).toHaveCount(0);
 
   running = false;
   await page.evaluate(() => {
@@ -732,4 +739,234 @@ test('a tab reload preserves live and manual tool choices without storing output
   await page.reload();
   await root.click();
   await expect(root).toHaveAttribute('aria-expanded', 'true');
+});
+
+test('collapsing parent cascades to children by default and can be toggled in settings to preserve state', async ({ page }) => {
+  let wsSocket: WebSocketRoute | undefined;
+  let serverSeq = 950;
+  let messages: ChatMessage[] = [
+    toolMsg(1, {
+      kind: 'inspect',
+      phase: 'Investigate',
+      intent: 'Inspect workspace',
+      target: 'web/polaris-app',
+      duration_ms: 10,
+      output: 'investigate output',
+    }),
+    toolMsg(2, {
+      kind: 'read',
+      phase: 'Inspect',
+      intent: 'Read config file',
+      target: 'package.json',
+      duration_ms: 8,
+      output: 'peekable config output',
+    }),
+    toolMsg(3, {
+      kind: 'run',
+      phase: 'Verify',
+      intent: 'Run failing check',
+      command: 'npm run check',
+      exit_code: 1,
+      duration_ms: 210,
+      stderr: 'check failed',
+    }),
+  ];
+
+  await openFixtureApp(page, {
+    connect(socket) {
+      wsSocket = socket;
+    },
+    command(command) {
+      if (command.type === 'subscribe_task') {
+        return {
+          type: 'task_snapshot',
+          title: 'Cascade collapse behavior',
+          task_id: taskId,
+          status: 'succeeded',
+          goal_text: runningTask,
+          use_memory: true,
+          initial_images: [],
+          can_resume: false,
+          decisions: [],
+          models: [],
+          agents: [makeAssistant('succeeded')],
+          messages,
+          recent_events: [],
+          progress: { ...emptyProgress, steps: messages.length },
+        };
+      }
+      if (command.type === 'get_task_chat') {
+        return { type: 'task_chat', task_id: taskId, messages };
+      }
+    },
+  });
+
+  await page.locator('.task-item').first().click();
+
+  const summaryBar = page.locator('.rail-summary-bar');
+  const firstChapter = page.locator('.chapter-item').nth(0);
+  const secondChapter = page.locator('.chapter-item').nth(1);
+  const failedChapter = page.locator('.chapter-item').nth(2);
+
+  // Initially open because Chapter 2 has an unhealed failure.
+  await expect(summaryBar).toHaveAttribute('aria-expanded', 'true');
+  await expect(failedChapter.locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'true');
+
+  // Expand Chapter 0 + Step 1, open quick-peek on Chapter 1, and expand Step 3 inside Chapter 2.
+  await firstChapter.locator('.chapter-title-btn').click();
+  const step1 = firstChapter.locator(`#chat-message-${messages[0].id} .rail-step-head`);
+  await step1.click();
+  await expect(step1).toHaveAttribute('aria-expanded', 'true');
+
+  await secondChapter.locator('.mini-chip').first().click();
+  await expect(secondChapter.locator('.chapter-peek')).toContainText('peekable config output');
+
+  const step3 = failedChapter.locator(`#chat-message-${messages[2].id} .rail-step-head`);
+  await step3.click();
+  await expect(step3).toHaveAttribute('aria-expanded', 'true');
+
+  // 1. Default behavior: collapsing Chapter 0 cascades to collapse Step 1, without affecting other chapters.
+  await firstChapter.locator('.chapter-title-btn').click();
+  await expect(firstChapter.locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'false');
+  await expect(failedChapter.locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'true');
+  await expect(step3).toHaveAttribute('aria-expanded', 'true');
+
+  // Reopening Chapter 0 shows Step 1 collapsed.
+  await firstChapter.locator('.chapter-title-btn').click();
+  await expect(step1).toHaveAttribute('aria-expanded', 'false');
+
+  // Re-expand Step 1 before collapsing root.
+  await step1.click();
+  await expect(step1).toHaveAttribute('aria-expanded', 'true');
+
+  // 2. Default behavior: collapsing Root cascades to collapse all chapters (including failed Chapter 2),
+  //    all step details, and all quick-peeks.
+  await summaryBar.click();
+  await expect(summaryBar).toHaveAttribute('aria-expanded', 'false');
+
+  // A new unhealed failing chapter arriving while Root is collapsed must also stay collapsed on reopen.
+  const lateFailed = toolMsg(4, {
+    kind: 'run',
+    phase: 'Deploy',
+    intent: 'Run deploy verification',
+    command: 'npm run deploy',
+    exit_code: 1,
+    duration_ms: 95,
+    stderr: 'deploy failed',
+  });
+  messages = [...messages, lateFailed];
+  pushEvent(wsSocket!, ++serverSeq, {
+    type: 'task_chat',
+    task_id: taskId,
+    messages: [lateFailed],
+  });
+
+  await summaryBar.click();
+  await expect(summaryBar).toHaveAttribute('aria-expanded', 'true');
+  await expect(firstChapter.locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'false');
+  await expect(secondChapter.locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'false');
+  await expect(failedChapter.locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('.chapter-item').nth(3).locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'false');
+  await expect(page.locator('.chapter-peek')).toHaveCount(0);
+
+  // Expanding chapters confirms inner steps were collapsed too.
+  await firstChapter.locator('.chapter-title-btn').click();
+  await expect(step1).toHaveAttribute('aria-expanded', 'false');
+  await failedChapter.locator('.chapter-title-btn').click();
+  await expect(step3).toHaveAttribute('aria-expanded', 'false');
+
+  // 3. Disable cascade collapse in Settings -> Connection & Appearance and verify persistence across reload.
+  await page.locator('.sidebar').getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: 'Connection & Appearance' }).click();
+  const toggle = page.locator('#cascade-collapse-steps');
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+
+  await page.reload();
+  await page.locator('.sidebar').getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: 'Connection & Appearance' }).click();
+  await expect(page.locator('#cascade-collapse-steps')).not.toBeChecked();
+
+  // Return to task and verify legacy preserve-state behavior when option is off.
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
+  await page.locator('.task-item').first().click();
+
+  await expect(summaryBar).toHaveAttribute('aria-expanded', 'true');
+  await expect(firstChapter.locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'true');
+  await step1.click();
+  await expect(step1).toHaveAttribute('aria-expanded', 'true');
+  await secondChapter.locator('.mini-chip').first().click();
+  await expect(secondChapter.locator('.chapter-peek')).toContainText('peekable config output');
+
+  // Collapsing & reopening Chapter 0 preserves Step 1 expanded.
+  await firstChapter.locator('.chapter-title-btn').click();
+  await firstChapter.locator('.chapter-title-btn').click();
+  await expect(step1).toHaveAttribute('aria-expanded', 'true');
+
+  // Collapsing & reopening Root preserves Chapter 0, Step 1, Chapter 1 peek, and Chapter 2.
+  await summaryBar.click();
+  await summaryBar.click();
+  await expect(firstChapter.locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'true');
+  await expect(step1).toHaveAttribute('aria-expanded', 'true');
+  await expect(secondChapter.locator('.chapter-peek')).toContainText('peekable config output');
+  await expect(failedChapter.locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'true');
+});
+
+test('collapsing flat tool rail cascades to collapse step details by default', async ({ page }) => {
+  const messages: ChatMessage[] = [
+    toolMsg(1, {
+      kind: 'read',
+      intent: 'Read first file',
+      target: 'src/a.ts',
+      duration_ms: 5,
+      output: 'file a',
+    }),
+    toolMsg(2, {
+      kind: 'read',
+      intent: 'Read second file',
+      target: 'src/b.ts',
+      duration_ms: 6,
+      output: 'file b',
+    }),
+  ];
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'subscribe_task') {
+        return {
+          type: 'task_snapshot',
+          title: 'Flat rail cascade',
+          task_id: taskId,
+          status: 'succeeded',
+          goal_text: runningTask,
+          use_memory: true,
+          initial_images: [],
+          can_resume: false,
+          decisions: [],
+          models: [],
+          agents: [makeAssistant('succeeded')],
+          messages,
+          recent_events: [],
+          progress: { ...emptyProgress, steps: messages.length },
+        };
+      }
+      if (command.type === 'get_task_chat') {
+        return { type: 'task_chat', task_id: taskId, messages };
+      }
+    },
+  });
+
+  await page.locator('.task-item').first().click();
+  const summaryBar = page.locator('.rail-summary-bar');
+  const firstStep = page.locator(`#chat-message-${messages[0].id} .rail-step-head`);
+
+  await summaryBar.click();
+  await firstStep.click();
+  await expect(firstStep).toHaveAttribute('aria-expanded', 'true');
+
+  // Collapse and reopen flat root -> step detail is collapsed.
+  await summaryBar.click();
+  await summaryBar.click();
+  await expect(firstStep).toHaveAttribute('aria-expanded', 'false');
 });

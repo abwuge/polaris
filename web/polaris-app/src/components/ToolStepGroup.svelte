@@ -18,6 +18,7 @@
   import type { ChatMessage, ChatQuoteSource, ToolStepKind } from "../lib/protocol/generated";
   import { formatShortTime } from "../lib/format";
   import { t } from "../lib/i18n";
+  import { uiPreferences } from "../lib/ui-preferences.svelte";
   import {
     groupToolChapters,
     hasNamedPhases,
@@ -85,14 +86,40 @@
   });
 
   function toggleRoot(): void {
-    expansion.root = !rootOpen;
+    const next = !rootOpen;
+    if (!next && uiPreferences.cascadeCollapse) {
+      for (const key of expansion.chapters.keys()) {
+        expansion.chapters.set(key, false);
+      }
+      if (phaseMode) {
+        for (const chapter of chapters) {
+          expansion.chapters.set(chapter.key, false);
+        }
+      }
+      expansion.peek.clear();
+      expansion.steps.clear();
+    } else if (next && expansion.root === false && uiPreferences.cascadeCollapse && phaseMode) {
+      for (const chapter of chapters) {
+        if (!expansion.chapters.has(chapter.key)) {
+          expansion.chapters.set(chapter.key, false);
+        }
+      }
+    }
+    expansion.root = next;
     expansion.save();
   }
 
   function toggleChapter(chapter: PhaseChapter, index: number): void {
     const next = !isChapterOpen(chapter, index);
     expansion.chapters.set(chapter.key, next);
-    if (next) expansion.peek.delete(chapter.key);
+    if (next) {
+      expansion.peek.delete(chapter.key);
+    } else if (uiPreferences.cascadeCollapse) {
+      expansion.peek.delete(chapter.key);
+      for (const step of chapter.steps) {
+        expansion.steps.delete(step.message.id);
+      }
+    }
     expansion.save();
   }
 
