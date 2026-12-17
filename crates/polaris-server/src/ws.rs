@@ -4024,6 +4024,8 @@ mod memory_protocol_tests {
             roundtrip(&tx, &mut rx, 7, history).await,
             ServerEvent::MemoryHistory { memory_id, revisions, .. }
                 if memory_id == r.id && revisions.len() == 2 && revisions[0].version == 3
+                    && revisions[0].stability.as_ref().is_some_and(|s| s.resistance > 0.0)
+                    && revisions[1].stability.is_none()
         ));
         drop(tx);
         handle.await.unwrap();
