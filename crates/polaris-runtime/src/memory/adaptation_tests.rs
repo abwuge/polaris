@@ -529,7 +529,12 @@ async fn consolidation_only_gives_precedence_to_a_newer_witnessed_same_scope_rev
         } else {
             correction(&m, origin, "安装后默认平滑重启。", false).await
         };
-        let new = correction(&m, origin, "以后我自己重启，安装完成后告诉我。", false).await;
+        let next_task = m
+            .store
+            .queue_task("next".into(), project, true)
+            .await
+            .unwrap();
+        let new = correction(&m, next_task, "以后我自己重启，安装完成后告诉我。", false).await;
         idle(&m).await;
         let (target, other) = if case == "backwards" {
             (&old, &new)
@@ -572,6 +577,7 @@ async fn consolidation_only_gives_precedence_to_a_newer_witnessed_same_scope_rev
         assert_eq!(m.store.memory_record(&old.id).await.unwrap().version, 1);
         if matches!(case, "valid" | "manual") {
             assert_eq!(after.supersedes, std::slice::from_ref(&old.id), "{case}");
+            assert_eq!(profile(&m, &after.id).await.independent_tasks, 1);
             let next = task(&m, project).await;
             let usage = m
                 .compose(next, AgentRole::Executor, "安装后谁重启？")
@@ -739,4 +745,52 @@ async fn different_challenges_and_withdrawn_evidence_do_not_vote_together() {
         .await
         .unwrap();
     assert_eq!(pending, 0);
+}
+
+#[tokio::test]
+async fn repeated_public_statements_reinforce_the_rule_without_copying_chat_evidence() {
+    let (tmp, m, _) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let first = m
+        .store
+        .queue_task("first".into(), project, true)
+        .await
+        .unwrap();
+    let second = m
+        .store
+        .queue_task("second".into(), project, true)
+        .await
+        .unwrap();
+    let rule = "默认平滑重启，并验证安装的版本。";
+    let a = correction(&m, first, rule, false).await;
+    let b = correction(&m, second, rule, false).await;
+    let initial = profile(&m, &a.id).await;
+    let repeated = profile(&m, &b.id).await;
+    idle(&m).await;
+    let answer = json!({"action":"merge", "target":a.id, "other":b.id, "reason":"同一规则在独立任务中被重申"});
+    assert!(m
+        .dream_once(Some((Arc::new(Consolidate(answer)), ModelId::new("test"))))
+        .await
+        .unwrap());
+    let after = m.store.memory_record(&a.id).await.unwrap();
+    assert_eq!(after.supersedes, std::slice::from_ref(&b.id));
+    assert_eq!(after.source_ids, a.source_ids);
+    let reinforced = profile(&m, &a.id).await;
+    assert_eq!(reinforced.independent_tasks, 2);
+    assert_eq!(reinforced.last_supported_at, repeated.last_supported_at);
+    assert!(reinforced.half_life_days > initial.half_life_days);
+    m.store
+        .set_memory_task_enabled(second, false)
+        .await
+        .unwrap();
+    assert_eq!(profile(&m, &a.id).await.independent_tasks, 1);
+    m.store.set_memory_task_enabled(second, true).await.unwrap();
+    assert_eq!(profile(&m, &a.id).await.independent_tasks, 2);
+    let changes = m.snapshot(None, None).await.unwrap().changes;
+    let change = changes.iter().find(|c| c.actor == "dreaming").unwrap();
+    m.store
+        .memory_undo(&change.id, after.version)
+        .await
+        .unwrap();
+    assert_eq!(profile(&m, &a.id).await.independent_tasks, 1);
 }

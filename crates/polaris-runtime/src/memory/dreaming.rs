@@ -1,6 +1,6 @@
 //! Idle, evidence-grounded consolidation over small groups of existing memories.
 use super::{
-    adaptation, RevisionIntent, cosine, lexical_score, new_memory_path, percent, query_words, reflection::maintenance_json,
+    adaptation::{self, preference}, RevisionIntent, cosine, lexical_score, new_memory_path, percent, query_words, reflection::maintenance_json,
     valid, MemoryService,
 };
 use crate::{
@@ -81,11 +81,6 @@ enum Decision {
         content: String,
         reason: String,
     },
-}
-
-fn preference(record: &MemoryRecord) -> bool {
-    record.purpose == Some(MemoryPurpose::UserPreference)
-        || record.id.starts_with(super::store::CHAT_CORRECTION_PREFIX)
 }
 
 pub(super) async fn idle(tx: &mut Transaction<'_, Sqlite>) -> Result<bool> {
@@ -634,6 +629,12 @@ impl MemoryService {
                 };
                 let target = find(&target)?;
                 let other = find(&other)?;
+                // Keep the source-owning or already consolidated record when
+                // the proposed orientation would strand its existing links.
+                let (target, other) = if (merge && !other.supersedes.is_empty() && target.supersedes.is_empty())
+                    || (target.source_ids.is_empty() && !other.source_ids.is_empty()) {
+                    (other, target)
+                } else { (target, other) };
                 if target.id == other.id
                     || !same_roles(target, other)
                     || (target.scope != other.scope && other.scope != "global")
@@ -647,16 +648,12 @@ impl MemoryService {
                 if merge {
                     // Merging is a structural deduplication, never a way to
                     // replace a different claim without evaluating its support.
-                    if target.content.trim() != other.content.trim() || target.purpose != other.purpose {
+                    if !adaptation::same_claim(target, other) {
                         return Ok(false);
                     }
                     if entries.iter().any(|entry| {
                         entry.truncated && (entry.id == target.id || entry.id == other.id)
                     })
-                        || target.scope != other.scope
-                        || target.valid_from != other.valid_from
-                        || target.valid_until != other.valid_until
-                        || target.status != other.status
                         || target.status == "conflict"
                         || !other.supersedes.is_empty()
                     {

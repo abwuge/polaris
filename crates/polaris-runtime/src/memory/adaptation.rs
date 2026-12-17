@@ -28,7 +28,7 @@ fn date(value: &str) -> Result<DateTime<Utc>> {
 
 // Aliases, links and reviewer notes are not a fresh assertion. In particular,
 // repeatedly relating old records must not make them immortal.
-fn same_claim(a: &MemoryRecord, b: &MemoryRecord) -> bool {
+pub(super) fn same_claim(a: &MemoryRecord, b: &MemoryRecord) -> bool {
     a.content == b.content
         && a.purpose == b.purpose
         && a.source_locator == b.source_locator
@@ -40,16 +40,32 @@ fn same_claim(a: &MemoryRecord, b: &MemoryRecord) -> bool {
         && a.inference == b.inference
 }
 
+pub(super) fn preference(record: &MemoryRecord) -> bool {
+    record.purpose == Some(MemoryPurpose::UserPreference)
+        || record.id.starts_with(super::store::CHAT_CORRECTION_PREFIX)
+}
+
+struct Support {
+    manual: bool,
+    at: DateTime<Utc>,
+    tasks: HashSet<String>,
+}
+
 fn estimate(
     record: &MemoryRecord,
-    manual: bool,
-    independent_tasks: u32,
-    at: DateTime<Utc>,
+    support: Support,
     now: DateTime<Utc>,
-) -> MemoryStability {
+) -> Result<MemoryStability> {
+    // A scheduled rule starts aging only once applicable. Its actual
+    // confirmation date is still the one to compare against new evidence.
+    let mut starts = support.at;
+    if let Some(start) = &record.valid_from {
+        starts = starts.max(date(start)?);
+    }
+    let independent_tasks = support.tasks.len() as u32;
     let prior = match record.purpose {
         Some(MemoryPurpose::UserPreference) => 2.5,
-        _ if manual => 2.0,
+        _ if support.manual => 2.0,
         Some(MemoryPurpose::DesignDecision) => 1.4,
         Some(MemoryPurpose::SourceNavigation) => 0.8,
         _ => 1.0,
@@ -67,23 +83,22 @@ fn estimate(
     let half_life_days = (120. * intrinsic * (1. + reinforcement)).max(MIN_HALF_LIFE_DAYS as f64);
     let resistance = Signal {
         weight: intrinsic * (1. + reinforcement / 2.),
-        observed_at: at.timestamp(),
+        observed_at: starts.timestamp(),
         half_life: Duration::from_secs_f64(half_life_days * DAY as f64),
     }
     .at(now.timestamp());
-    MemoryStability {
+    Ok(MemoryStability {
         resistance,
         half_life_days,
         independent_tasks,
-        last_supported_at: at.to_rfc3339(),
-    }
+        last_supported_at: support.at.to_rfc3339(),
+    })
 }
 
-pub(super) async fn stability(
+async fn direct_support(
     tx: &mut Transaction<'_, Sqlite>,
     record: &MemoryRecord,
-    now: DateTime<Utc>,
-) -> Result<MemoryStability> {
+) -> Result<Support> {
     // Sources intentionally survive every edit for provenance. Only count
     // ones introduced for this assertion, not evidence for its opposite.
     let mut history = sqlx::query_scalar::<_, String>(
@@ -130,11 +145,37 @@ pub(super) async fn stability(
         tasks.insert(id);
         latest = latest.max(Some(date(&time)?));
     }
-    at = latest.unwrap_or(at);
-    if let Some(start) = &record.valid_from {
-        at = at.max(date(start)?);
+    Ok(Support {
+        manual,
+        at: latest.unwrap_or(at),
+        tasks,
+    })
+}
+
+pub(super) async fn stability(
+    tx: &mut Transaction<'_, Sqlite>,
+    record: &MemoryRecord,
+    now: DateTime<Utc>,
+) -> Result<MemoryStability> {
+    let mut support = direct_support(tx, record).await?;
+    // Chat evidence belongs to its original ID, including after a duplicate
+    // merge. Count support through a live edge, not by copying that evidence.
+    // Revocation, undo, or a change in either claim severs the corroboration.
+    for id in record
+        .supersedes
+        .iter()
+        .filter(|id| id.starts_with(super::store::CHAT_CORRECTION_PREFIX))
+    {
+        let Some(peer) = current(tx, id).await? else {
+            continue;
+        };
+        if same_claim(record, &peer) && public_source(tx, &peer).await? {
+            let extra = direct_support(tx, &peer).await?;
+            support.at = support.at.max(extra.at);
+            support.tasks.extend(extra.tasks);
+        }
     }
-    Ok(estimate(record, manual, tasks.len() as u32, at, now))
+    estimate(record, support, now)
 }
 
 /// Semantics supplied by the existing reflection / consolidation pass.
@@ -193,24 +234,29 @@ pub(super) async fn public_source(
     .contains(&record.id))
 }
 
-pub(super) async fn target(
-    tx: &mut Transaction<'_, Sqlite>,
-    id: &str,
-    version: u32,
-) -> Result<MemoryRecord> {
+async fn current(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Option<MemoryRecord>> {
     let body: Option<String> = sqlx::query_scalar(
-        "SELECT body FROM memory_records r WHERE id=? AND version=?
+        "SELECT body FROM memory_records r WHERE id=?
          AND NOT EXISTS(SELECT 1 FROM memory_sources s
            LEFT JOIN memory_evidence e ON e.id=s.source_id LEFT JOIN tasks t ON t.id=e.task_id
            WHERE s.memory_id=r.id AND t.memory_enabled IS NOT 1)",
     )
     .bind(id)
-    .bind(version)
     .fetch_optional(&mut **tx)
     .await?;
-    let record = serde_json::from_str(
-        &body.ok_or_else(|| StoreError::Invalid("memory or its sources changed".into()))?,
-    )?;
+    body.map(|b| serde_json::from_str(&b).map_err(StoreError::from))
+        .transpose()
+}
+
+pub(super) async fn target(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+    version: u32,
+) -> Result<MemoryRecord> {
+    let record = current(tx, id)
+        .await?
+        .filter(|r| r.version == version)
+        .ok_or_else(|| StoreError::Invalid("memory or its sources changed".into()))?;
     if !public_source(tx, &record).await? {
         return Err(StoreError::Invalid("memory disclosure changed".into()));
     }
@@ -238,9 +284,7 @@ pub(super) async fn decide(
     {
         return Ok(None);
     }
-    let preference = before.purpose == Some(MemoryPurpose::UserPreference)
-        || before.id.starts_with(super::store::CHAT_CORRECTION_PREFIX)
-        || after.purpose == Some(MemoryPurpose::UserPreference);
+    let preference = preference(before) || preference(after);
     let profile = stability(tx, before, now).await?;
     let supported = date(&profile.last_supported_at)?;
     let candidate = super::hash(&serde_json::to_string(&(
