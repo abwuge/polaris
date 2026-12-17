@@ -972,6 +972,7 @@ async fn simple_task_is_done_by_assistant_without_creating_workers() {
 }
 struct ParallelWorkers {
     barrier: Barrier,
+    check: Option<&'static str>,
     calls: Mutex<Vec<LlmRequest>>,
 }
 #[async_trait]
@@ -979,11 +980,9 @@ impl LlmClient for ParallelWorkers {
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         self.calls.lock().unwrap().push(request.clone());
         let text = request.messages[0].content.clone();
-        if !request
-            .messages
-            .iter()
-            .any(|message| message.content.starts_with("step "))
-        {
+        let steps = request.messages.iter()
+            .filter(|message| message.content.starts_with("step ")).count();
+        if steps == 0 {
             self.barrier.wait().await;
             let file = if text.contains("write left.txt") {
                 "left.txt"
@@ -991,6 +990,8 @@ impl LlmClient for ParallelWorkers {
                 "right.txt"
             };
             Ok(response(edit(file, "done")))
+        } else if let Some(check) = self.check.filter(|_| steps == 1) {
+            Ok(response(verify(check)))
         } else {
             Ok(response(done()))
         }
@@ -1013,6 +1014,7 @@ async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
     let root = Script::new(vec![batch, verify(integration_check), done()]);
     let workers = Arc::new(ParallelWorkers {
         barrier: Barrier::new(2),
+        check: None,
         calls: Mutex::new(vec![]),
     });
     let (runner, store) = setup(
@@ -1055,6 +1057,53 @@ async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
         .all(|r| r.model.id == "gpt-6-luna"));
     assert!(!work.path().join(".git").exists());
 }
+#[tokio::test]
+async fn passing_branch_receipts_cannot_satisfy_a_failing_combined_check() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    // Either checkout reserves one available slot. The combined state is
+    // invalid even though both branch receipts show the identical check passed.
+    let limit = if cfg!(windows) {
+        "if exist left.txt if exist right.txt (exit /b 1)"
+    } else {
+        "test ! -f left.txt || test ! -f right.txt"
+    };
+    let mut batch = delegate(vec![
+        subtask("left","executor","write left.txt",limit),
+        subtask("right","executor","write right.txt",limit),
+    ]);
+    batch["integration_checks"] = json!([limit]);
+    let root = Script::new(vec![verify(limit),batch,verify(limit),done(),done()]);
+    let workers = Arc::new(ParallelWorkers {
+        barrier: Barrier::new(2), check: Some(limit), calls: Mutex::new(vec![]),
+    });
+    let (runner, store) = setup(&work,&db,root.clone(),workers,Script::new(vec![]),Arc::new(Quality)).await;
+    let result = run_checked_fixture(&runner,&store,"Reserve one slot across two branches".into(),dod(&[])).await.unwrap();
+    assert_eq!(result.status,TaskStatus::Failed);
+    let checks = result.verification.unwrap().check_results;
+    assert_eq!(checks.len(),1);
+    assert_eq!(checks[0].command,limit);
+    assert_eq!(checks[0].exit_code,1);
+    let nodes = store.agents(result.task_id).await.unwrap();
+    let events = store.events_after(result.task_id,EventSeq::ZERO).await.unwrap();
+    let exits = |id| events.iter().filter_map(|event| match &event.kind {
+        EventKind::ToolCall(call) if event.agent_id == Some(id) && call.command.as_deref() == Some(limit) => call.exit_code,
+        _ => None,
+    }).collect::<Vec<_>>();
+    let parent = nodes.iter().find(|n| n.role==AgentRole::Assistant).unwrap();
+    assert_eq!(exits(parent.id),[0,1]);
+    let children: Vec<_> = nodes.iter().filter(|n| n.role==AgentRole::Executor).collect();
+    assert_eq!(children.len(),2);
+    for child in children {
+        assert_eq!(child.status,AgentStatus::Succeeded);
+        assert_eq!(exits(child.id),[0]);
+        assert!(events.iter().any(|event| matches!(&event.kind,
+            EventKind::QualityReview { subject, passed:true, .. } if *subject==child.id)));
+    }
+    let calls = root.calls.lock().unwrap();
+    assert!(calls[2].messages.iter().any(|m|m.content.contains("分支副本检查已通过")));
+}
+
 #[tokio::test]
 async fn missing_sibling_fix_blocks_parent_acceptance() {
     let work = tempfile::tempdir().unwrap();
