@@ -645,11 +645,13 @@ async fn planner_can_mix_economical_and_full_assignments_without_extra_inference
         let planner = Script::new(vec![delegate(tasks.clone()),done()]);
         let executors = Script::new(vec![done();tasks.len()]);
         let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
-        let primary = ProviderProfile {
+        let mut primary = ProviderProfile {
             id: "primary".into(), name: "Account".into(), protocol: "antigravity".into(),
-            model_catalog_url: None, endpoint: String::new(), default_model: "gemini-4-neon".into(),
+            model_catalog_url: None, endpoint: String::new(), default_model: "gemini-4-carbon".into(),
         };
         store.put_provider(&primary).await.unwrap();
+        // Match the server's task-local selection without modifying the profile.
+        primary.default_model = "gemini-4-neon".into();
         let provider = Arc::new(EconomyModels {
             planner: planner.clone(), executors: executors.clone(), listed, catalog_calls: AtomicUsize::new(0),
         });

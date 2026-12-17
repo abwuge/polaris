@@ -730,15 +730,17 @@ impl RunContext {
             || !matches!(parent.role, AgentRole::Assistant | AgentRole::TechDirector) {
             return None;
         }
-        let profile = if parent.role == AgentRole::Assistant {
-            selection.primary.clone()
+        let profile_id = if parent.role == AgentRole::Assistant {
+            selection.primary.id.clone()
         } else {
-            let assigned = match &parent.model_binding {
-                Some(assigned) => assigned.clone(),
-                None => self.runner.store.task_model_plan(self.task).await.ok().flatten()?.tech_director,
-            };
-            selection.models.profile(&assigned.profile_id).await.ok()?
+            match &parent.model_binding {
+                Some(assigned) => assigned.profile_id.clone(),
+                None => self.runner.store.task_model_plan(self.task).await.ok().flatten()?.tech_director.profile_id,
+            }
         };
+        // The task's primary may carry a temporary model selection, while the
+        // catalog was loaded using the persisted connection profile.
+        let profile = selection.models.profile(&profile_id).await.ok()?;
         selection.models.economy_worker(&profile, model)
     }
 
