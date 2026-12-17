@@ -724,6 +724,24 @@ impl RunContext {
             .await
     }
 
+    async fn economy_worker(&self, parent: &AgentNode, model: &ModelId) -> Option<RoleSettings> {
+        let selection = self.runner.config.roles.dynamic_models()?;
+        if self.all_roles || selection.settings.executor != RoleSettings::default()
+            || !matches!(parent.role, AgentRole::Assistant | AgentRole::TechDirector) {
+            return None;
+        }
+        let profile = if parent.role == AgentRole::Assistant {
+            selection.primary.clone()
+        } else {
+            let assigned = match &parent.model_binding {
+                Some(assigned) => assigned.clone(),
+                None => self.runner.store.task_model_plan(self.task).await.ok().flatten()?.tech_director,
+            };
+            selection.models.profile(&assigned.profile_id).await.ok()?
+        };
+        selection.models.economy_worker(&profile, model)
+    }
+
     async fn delegated_binding(&self, role: AgentRole, model: &str) -> Result<Option<RoleSettings>> {
         let Some(selection) = self.runner.config.roles.dynamic_models() else {
             return Ok(None);

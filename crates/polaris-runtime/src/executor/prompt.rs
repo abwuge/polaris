@@ -12,6 +12,7 @@ pub(super) struct Policy {
     pub replace_bytes: usize,
     pub title_chars: usize,
     pub phase_chars: usize,
+    pub economy_delegation: bool,
 }
 
 impl Default for Policy {
@@ -64,6 +65,10 @@ impl Executor {
         self.state.prompt = Policy::new(profile, &settings.tuning);
     }
 
+    pub(crate) fn enable_economy_delegation(&mut self) {
+        self.state.prompt.economy_delegation = true;
+    }
+
     pub(super) fn instructions(&self) -> String {
         let format = if self.client.agent().is_some() {
             Format::Agent
@@ -89,6 +94,7 @@ impl Policy {
             replace_bytes: tuning.replace_kib as usize * 1024,
             title_chars: tuning.task_title_chars as usize,
             phase_chars: tuning.phase_chars as usize,
+            economy_delegation: false,
         }
     }
 
@@ -110,6 +116,9 @@ impl Policy {
         if controller {
             text.push('\n');
             text.push_str(include_str!("../../../../prompts/controller.md"));
+            if self.economy_delegation {
+                text.push_str("\nAn economy worker is available. In the same delegate call, set economy: true for a new executor with a settled approach, narrow ownership, and a check that can reject a wrong result. Give it the exact inputs, decision already made, deliverable and check; keep architecture, ambiguous diagnosis, and trade-offs at the planning tier. Do not make a separate model-selection call.\n");
+            }
         }
         text.push('\n');
         text.push_str(include_str!("../../../../prompts/common.md"));

@@ -91,6 +91,14 @@ struct ModelNotes {
     cost_hint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_price: Option<PriceEstimate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    economy_executor: Option<EconomyExecutor>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct EconomyExecutor {
+    model: String,
+    protocols: Vec<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -147,6 +155,25 @@ impl Models {
             }
         }
         Ok(options)
+    }
+
+    /// A known cheaper worker on the planner's connection, with the same effort.
+    /// Use the inventory already loaded while starting the planner. No extra
+    /// model or discovery request just to advertise an optional delegation.
+    pub(crate) fn economy_worker(
+        &self, profile: &ProviderProfile, planner: &crate::llm::ModelId,
+    ) -> Option<RoleSettings> {
+        let candidate = MODEL_CATALOG.get(&planner.id)?.economy_executor.as_ref()?;
+        if !candidate.protocols.contains(&profile.protocol) { return None; }
+        let options = self.cached_catalog(profile)?;
+        let option = options.iter().find(|option| option.id == candidate.model)?;
+        let effort = planner.effort.as_str();
+        if !option.reasoning_efforts.as_ref()?.iter().any(|item| item == effort) {
+            return None;
+        }
+        let mut selected = binding(profile, &option.id);
+        selected.reasoning_effort = Some(planner.effort.clone());
+        Some(selected)
     }
 
     pub async fn choose(

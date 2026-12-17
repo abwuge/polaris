@@ -73,6 +73,7 @@ fn running_step_summary(step: &crate::executor::ExecutorStep) -> Option<String> 
 #[derive(Debug)]
 pub(super) struct ReviewedCompletion {
     summary: String,
+    passed_branch_checks: Vec<String>,
     revision: u64,
     pub(super) preserved_status: Option<TaskStatus>,
 }
@@ -402,6 +403,9 @@ impl RunContext {
         executor.model_limits = limits;
         if let Some(roles) = self.runner.config.roles.dynamic_models() {
             executor.configure_prompt(&roles.settings);
+        }
+        if self.economy_worker(node, &binding.model).await.is_some() {
+            executor.enable_economy_delegation();
         }
         if node.parent_id.is_some() {
             let ids = self.runner.store.context_state(self.task,node.id,"inherited-activity").await?.unwrap_or_default();
@@ -1041,7 +1045,22 @@ impl RunContext {
                             ).await?
                         {
                             executor.clear_preview();
-                            return Ok(ReviewedCompletion { summary, revision: user_seq, preserved_status: answer_status });
+                            let passed_branch_checks = if node.parent_id.is_some() {
+                                // Only repeat the parent's own checks and the
+                                // verified exit codes, not model claims or logs.
+                                let mut checks = Vec::new();
+                                for check in &control.review.acceptance_checks {
+                                    if check.exit_code == 0 && control.review.dod.checks.contains(&check.command)
+                                        && !checks.contains(&check.command)
+                                    {
+                                        checks.push(check.command.clone());
+                                    }
+                                }
+                                checks
+                            } else { Vec::new() };
+                            return Ok(ReviewedCompletion {
+                                summary, revision: user_seq, preserved_status: answer_status, passed_branch_checks,
+                            });
                         }
                         executor.clear_preview();
                         control.review.clear_proposal();
@@ -1098,7 +1117,7 @@ impl RunContext {
         control: &mut ExecutionControl,
     ) -> Result<(String, usize)> {
         let (notice_tx, notices) = tokio::sync::mpsc::unbounded_channel();
-        let delegation = self.delegate(parent, executor.model().effort.clone(), workspace, tasks, Some(notice_tx));
+        let delegation = self.delegate(parent, executor.model().clone(), workspace, tasks, Some(notice_tx));
         self.wait_with_chat(parent, executor, started_at_user_seq, control, delegation, notices).await
     }
 
@@ -1703,7 +1722,7 @@ impl RunContext {
     async fn delegate(
         self: &Arc<Self>,
         parent: &AgentNode,
-        parent_effort: polaris_core::ReasoningEffort,
+        parent_model: ModelId,
         workspace: &std::path::Path,
         delegation: Delegation,
         notices: Option<tokio::sync::mpsc::UnboundedSender<WaitingTrigger>>,
@@ -1712,11 +1731,15 @@ impl RunContext {
         let source = Snapshot::capture_async(workspace.to_owned()).await?;
         let discovery = Discovery::plan(&delegation);
         let tasks = delegation.tasks;
+        let parent_effort = &parent_model.effort;
+        let economy = if tasks.iter().any(|task| task.economy) {
+            self.economy_worker(parent, &parent_model).await
+        } else { None };
         let mut children = tokio::task::JoinSet::new();
         let mut observations = Vec::new();
         let mut reservations = DelegationReservations { active: &self.delegated_in_flight, ids: Vec::new() };
         for task in tasks {
-            if self.all_roles && task.reasoning_effort.as_ref().is_some_and(|effort| effort != &parent_effort) {
+            if self.all_roles && task.reasoning_effort.as_ref().is_some_and(|effort| effort != parent_effort) {
                 observations.push(format!("{}：此任务所有角色的思考强度已固定为 {}，请省略该参数重新委派。",
                     task.title, parent_effort.as_str()));
                 continue;
@@ -1751,7 +1774,16 @@ impl RunContext {
                         continue;
                     }
                 },
-                None => previous.as_ref().and_then(|node| node.model_binding.clone()),
+                None => previous.as_ref().and_then(|node| node.model_binding.clone()).or_else(|| {
+                    if task.economy && task.resume_agent.is_none()
+                        && AgentRole::from(task.role) == AgentRole::Executor
+                        && task.reasoning_effort.as_ref().is_none_or(|effort| effort == parent_effort)
+                    {
+                        economy.clone()
+                    } else {
+                        None
+                    }
+                }),
             };
             // A per-child choice overrides the role plan. A technical director's
             // children inherit the director's own effort, including overrides.
@@ -1769,7 +1801,7 @@ impl RunContext {
                     previous.as_ref().and_then(|node| node.model_binding.as_ref()?.reasoning_effort.clone())
                 });
                 let effective = if let Some(selection) = self.runner.config.roles.dynamic_models() {
-                    selection.models.assigned_model(&binding, &parent_effort).await
+                    selection.models.assigned_model(&binding, parent_effort).await
                         .map_err(|e| RoleError::new(e.to_string()))?.effort
                 } else {
                     binding.reasoning_effort.unwrap_or_else(|| parent_effort.clone())
@@ -1879,13 +1911,24 @@ impl RunContext {
             let mut merge_failed = false;
             let worker_succeeded = result.is_ok();
             let result = match result {
-                Ok(ReviewedCompletion { summary, revision, .. }) if !stop.is_cancelled() => {
+                Ok(ReviewedCompletion { summary, revision, passed_branch_checks, .. }) if !stop.is_cancelled() => {
                     match checkout.integrate_async(workspace.to_owned()).await {
                         Ok(()) => {
                             self.runner.store.complete_role_deliveries(self.task, node.id, revision).await?;
                             merged = true;
                             merged_count += 1;
-                            format!("{summary}\n子任务已合并")
+                            let mut merged_result = format!("{summary}\n子任务已合并");
+                            if !passed_branch_checks.is_empty() {
+                                let mut commands = Vec::with_capacity(passed_branch_checks.len());
+                                for command in &passed_branch_checks {
+                                    commands.push(self.runner.store.redact(command).await);
+                                }
+                                merged_result.push_str(&format!(
+                                    "\n分支副本检查已通过（退出码 0，合入前）：{}",
+                                    serde_json::json!(commands)
+                                ));
+                            }
+                            merged_result
                         },
                         Err(error) => {
                             merge_failed = true;

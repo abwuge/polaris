@@ -226,6 +226,8 @@ pub struct DelegatedTask {
     pub instruction: String,
     pub role: DelegatedRole,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub economy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<polaris_core::ReasoningEffort>,
     pub dod: polaris_core::Verification,

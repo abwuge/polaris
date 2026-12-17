@@ -112,17 +112,29 @@ impl Models {
         Duration::from_secs(self.store.tuning().discovery_timeout_secs.into())
     }
 
+    fn catalog_ttl(&self, profile: &ProviderProfile) -> Duration {
+        let tuning = self.store.tuning();
+        Duration::from_secs(u64::from(if profile.model_catalog_url.is_some() {
+            tuning.external_catalog_ttl_secs
+        } else {
+            tuning.catalog_ttl_secs
+        }))
+    }
+
+    fn cached_catalog(&self, profile: &ProviderProfile) -> Option<Arc<Vec<ModelOption>>> {
+        let signature = serde_json::to_string(profile).ok()?;
+        let ttl = self.catalog_ttl(profile);
+        let inventory = self.inventory.lock().unwrap();
+        let slot = inventory.get(&profile.id).filter(|entry| entry.signature == signature)?;
+        let catalog = slot.catalog.get().filter(|entry| entry.fetched.elapsed() < ttl)?;
+        catalog.options.as_ref().ok().cloned()
+    }
+
     // Each connection shares one in-flight fetch. Invalidating its slot detaches
     // any outstanding fetch, so an old response cannot repopulate the cache.
     async fn catalog(&self, profile: &ProviderProfile) -> Result<Arc<Vec<ModelOption>>> {
         let signature = serde_json::to_string(profile)?;
-        // Detailed catalogs can take longer to download than the standard cache lifetime.
-        let tuning = self.store.tuning();
-        let ttl = Duration::from_secs(u64::from(if profile.model_catalog_url.is_some() {
-            tuning.external_catalog_ttl_secs
-        } else {
-            tuning.catalog_ttl_secs
-        }));
+        let ttl = self.catalog_ttl(profile);
         let slot = {
             let mut inventory = self.inventory.lock().unwrap();
             let entry = inventory.entry(profile.id.clone()).or_insert_with(|| Inventory {

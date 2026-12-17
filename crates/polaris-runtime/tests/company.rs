@@ -582,6 +582,127 @@ async fn native_delegation_uses_discovered_models_per_child() {
     }));
 }
 
+struct EconomyModels {
+    planner: Arc<Script>,
+    executors: Arc<Script>,
+    listed: bool,
+    catalog_calls: AtomicUsize,
+}
+
+#[async_trait]
+impl models::ModelProvider for EconomyModels {
+    fn protocols(&self) -> Vec<&str> { vec!["antigravity"] }
+    async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+        Ok(Arc::new(EconomyClient { planner: self.planner.clone(), executors: self.executors.clone() }))
+    }
+    async fn models(&self, _: &ProviderProfile) -> anyhow::Result<Vec<ModelOption>> {
+        self.catalog_calls.fetch_add(1, Ordering::SeqCst);
+        let mut models = vec![serde_json::from_value(json!({
+            "id":"gemini-4-neon","name":"Neon","reasoning_efforts":["high","xhigh"]
+        }))?];
+        if self.listed {
+            models.push(serde_json::from_value(json!({
+                "id":"gemini-4-hydrogen","name":"Hydrogen","reasoning_efforts":["high"]
+            }))?);
+        }
+        Ok(models)
+    }
+}
+
+struct EconomyClient {
+    planner: Arc<Script>,
+    executors: Arc<Script>,
+}
+
+#[async_trait]
+impl LlmClient for EconomyClient {
+    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse,LlmError> {
+        let system = request.system.as_deref().unwrap_or_default();
+        if system.contains("independent acceptance review") {
+            assert_eq!(request.model.id, "gemini-4-neon");
+            Quality.complete(request).await
+        } else if system.starts_with("The root") {
+            self.planner.complete(request).await
+        } else {
+            self.executors.complete(request).await
+        }
+    }
+}
+
+#[tokio::test]
+async fn planner_can_mix_economical_and_full_assignments_without_extra_inference_or_discovery() {
+    for (listed, manual, pinned) in [(true,false,false),(false,false,false),(true,true,false),(true,false,true)] {
+        let work = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let task = |title: &str, economy, model, effort| json!({
+            "title": title, "instruction": "Verify the assigned artifact", "role": "executor",
+            "economy": economy, "model": model, "reasoning_effort": effort,
+            "dod": {"criteria":["Artifact verified"], "checks":[]}
+        });
+        let mut tasks = vec![task("bounded",true,None,None),task("standard",false,None,None),
+            task("exact",true,Some("gemini-4-neon"),None)];
+        if !pinned { tasks.push(task("explicit-effort",true,None,Some("xhigh"))); }
+        let planner = Script::new(vec![delegate(tasks.clone()),done()]);
+        let executors = Script::new(vec![done();tasks.len()]);
+        let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
+        let primary = ProviderProfile {
+            id: "primary".into(), name: "Account".into(), protocol: "antigravity".into(),
+            model_catalog_url: None, endpoint: String::new(), default_model: "gemini-4-neon".into(),
+        };
+        store.put_provider(&primary).await.unwrap();
+        let provider = Arc::new(EconomyModels {
+            planner: planner.clone(), executors: executors.clone(), listed, catalog_calls: AtomicUsize::new(0),
+        });
+        let models = Arc::new(models::Models::new(store.clone(),vec![provider.clone()]));
+        let high = ReasoningEffort::new("high").unwrap();
+        let locked = RoleSettings {
+            profile_id: primary.id.clone(), model_override: "gemini-4-neon".into(), reasoning_effort: Some(high.clone())
+        };
+        // Construct the real persisted role plan without a separate mock selection call.
+        let settings = AppSettings {
+            executor: if manual { locked.clone() } else { RoleSettings::default() },
+            quality_gate: locked.clone(), ..AppSettings::default()
+        };
+        let mut plan = models::ModelPlan::new(&settings, &primary);
+        plan.reasoning_effort = high.clone();
+        plan.executor = locked.clone();
+        if pinned { plan.pin_to_assistant(); }
+        let assistant = models.binding_with_effort(&locked, &high).await.unwrap();
+        let runner = Orchestrator::new(store.clone(), OrchestratorConfig {
+            workspace: work.path().into(), budget: Budget::default(),
+            context: ContextSettings::default(), files: FileSettings::default(),
+            preview_formats: Vec::new(), max_revisions: Some(2),
+            roles: RoleClients::dynamic(assistant, models, settings, primary, |_| {}),
+        });
+        let id = prepare_checked_fixture(&runner, &store, "Verify the artifacts".into(), Verification::default()).await.unwrap();
+        store.save_task_model_plan(id, &plan).await.unwrap();
+        assert_eq!(runner.run_prepared(id).await.unwrap().status,TaskStatus::Succeeded);
+        let nodes = store.agents(id).await.unwrap();
+        let items = store.events_after(id, EventSeq::ZERO).await.unwrap();
+        let enabled = listed && !manual && !pinned;
+        for assignment in tasks {
+            let title = assignment["title"].as_str().unwrap();
+            let node = nodes.iter().find(|node| node.title == title).unwrap();
+            assert_eq!(node.status, AgentStatus::Succeeded);
+            let expected = if enabled && title == "bounded" { "gemini-4-hydrogen" } else { "gemini-4-neon" };
+            assert!(items.iter().any(|event| event.agent_id == Some(node.id)
+                && matches!(&event.kind,EventKind::RoleActivity { model, status: RoleStatus::Completed, .. } if model == expected)));
+            if enabled && title == "bounded" {
+                let binding = node.model_binding.as_ref().unwrap();
+                assert_eq!(binding.profile_id,"primary");
+                assert_eq!(binding.reasoning_effort,Some(high.clone()));
+            }
+            if title == "explicit-effort" {
+                assert_eq!(node.model_binding.as_ref().unwrap().reasoning_effort.as_ref().unwrap().as_str(),"xhigh");
+            }
+        }
+        let calls = planner.calls.lock().unwrap();
+        assert_eq!(calls.len(),2);
+        assert_eq!(calls[0].system.as_deref().unwrap().contains("An economy worker is available"),enabled);
+        assert_eq!(provider.catalog_calls.load(Ordering::SeqCst),1);
+    }
+}
+
 #[tokio::test]
 async fn delegated_roles_receive_the_assignment_once_and_see_project_coordination() {
     let work = tempfile::tempdir().unwrap();
@@ -595,7 +716,7 @@ async fn delegated_roles_receive_the_assignment_once_and_see_project_coordinatio
         json!({"passed":true,"reason":"Verified worker"}),
         json!({"passed":true,"reason":"Verified integration"}),
     ]);
-    let (runner, store) = setup(&work, &db, root.clone(), worker.clone(), root, quality.clone()).await;
+    let (runner, store) = setup(&work, &db, root.clone(), worker.clone(), root.clone(), quality.clone()).await;
     let peer = store.queue_task("Own the schema".into(),work.path().to_str().unwrap(),true).await.unwrap();
     let task = runner.prepare("Coordinate fixture work".into()).await.unwrap();
     let result = runner.run_prepared(task).await.unwrap();
@@ -616,6 +737,8 @@ async fn delegated_roles_receive_the_assignment_once_and_see_project_coordinatio
     assert_eq!(context(&calls[1]).matches("Own the schema").count(), 1);
     let reviews = quality.calls.lock().unwrap();
     assert_eq!(context(&reviews[0]).matches(instruction).count(), 1);
+    let root_calls = root.calls.lock().unwrap();
+    assert!(context(root_calls.last().unwrap()).contains("分支副本检查已通过（退出码 0，合入前）"));
 }
 
 #[tokio::test]

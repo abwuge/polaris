@@ -54,6 +54,7 @@ impl Discovery {
                 t.resume_agent.is_some()
                     || t.role != first.role
                     || t.model != first.model
+                    || t.economy != first.economy
                     || t.reasoning_effort != first.reasoning_effort
             })
         {
