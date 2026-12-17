@@ -237,7 +237,6 @@ impl Store {
             } else {
                 vec![]
             },
-            locked: true,
             created_at: String::new(),
             updated_at: String::new(),
             paths: vec![],

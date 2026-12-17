@@ -3953,7 +3953,6 @@ mod memory_protocol_tests {
             valid_until: None,
             supersedes: vec![],
             roles: vec![],
-            locked: false,
             created_at: String::new(),
             updated_at: String::new(),
             paths: vec![],
@@ -3973,7 +3972,6 @@ mod memory_protocol_tests {
             ServerEvent::Err { .. }
         ));
         let mut r = store.memory_record(&r.id).await.unwrap();
-        r.locked = true;
         r.content = "当前更正".into();
         assert!(matches!(
             roundtrip(

@@ -103,7 +103,6 @@ pub struct MemoryRecord {
     pub valid_until: Option<String>,
     pub supersedes: Vec<String>,
     pub roles: Vec<AgentRole>,
-    pub locked: bool,
     pub created_at: String,
     pub updated_at: String,
     /// All aliases address this same ID.

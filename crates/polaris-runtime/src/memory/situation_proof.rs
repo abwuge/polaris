@@ -121,7 +121,6 @@ async fn situation_never_forwards_linked_replies_or_observation_passages() {
     record.source_ids = vec![ev.id.clone()];
     record.purpose = None;
     record.version = 0;
-    record.locked = false;
     let ordinary =
         s.m.store
             .memory_commit(record, 0, "user", "outcome")

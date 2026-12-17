@@ -3985,7 +3985,7 @@ async fn ordinary_read_reconsiders_planned_batch_effect_before_it_runs() {
                 version: 0, scope: workspace.clone(), title: format!("Prior incident #{i}"), content,
                 status: "active".into(), confidence: 0.9, source_ids: vec![source.id.clone()],
                 inference: false, scope_reason: "test workspace".into(), valid_from: None,
-                valid_until: None, supersedes: vec![], roles: vec![], locked: false,
+                valid_until: None, supersedes: vec![], roles: vec![],
                 created_at: String::new(), updated_at: String::new(), paths: vec![], related_ids: vec![],
             }, 0, "user", "synthetic fixture").await.unwrap();
         }

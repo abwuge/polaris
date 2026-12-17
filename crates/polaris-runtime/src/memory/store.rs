@@ -303,10 +303,10 @@ impl Store {
         if actor != "user"
             && before
                 .as_ref()
-                .is_some_and(|r| r.locked || r.status == "deleted")
+                .is_some_and(|r| r.status == "deleted")
         {
             return Err(StoreError::Invalid(
-                "memory is protected by the user".into(),
+                "cannot revive a deleted memory automatically".into(),
             ));
         }
         let existing_sources: Vec<String> =

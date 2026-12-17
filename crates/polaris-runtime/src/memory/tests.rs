@@ -60,7 +60,6 @@ fn record(scope: &str, source: String) -> MemoryRecord {
         valid_until: None,
         supersedes: vec![],
         roles: vec![],
-        locked: false,
         created_at: String::new(),
         updated_at: String::new(),
         paths: vec![MemoryPath {
@@ -1060,7 +1059,7 @@ async fn remote_embedding_checks_wire_contract_indices_and_dimensions() {
 }
 
 #[tokio::test]
-async fn locks_conflicts_and_superseding_do_not_leak_old_facts() {
+async fn conflicts_and_superseding_do_not_leak_old_facts() {
     let (tmp, m, t) = setup().await;
     let e = m
         .store
@@ -1094,31 +1093,11 @@ async fn locks_conflicts_and_superseding_do_not_leak_old_facts() {
         .unwrap();
     assert!(!usage.packet.items.iter().any(|i| i.memory_id == old.id));
     assert_eq!(usage.packet.items[0].status, "conflict");
-    let mut locked = replacement.clone();
-    locked.locked = true;
-    let locked = m
-        .store
-        .memory_commit(locked, replacement.version, "user", "锁定")
-        .await
-        .unwrap()
-        .after;
-    let p = MemoryProposal {
-        action: "update".into(),
-        memory_id: locked.id.clone(),
-        expected_version: locked.version,
-        source_ids: vec![e.id],
-        reason: "自动修改".into(),
-        ..Default::default()
-    };
-    assert!(m
-        .prepare_proposal(tmp.path().to_str().unwrap(), p, &m.store.tuning())
-        .await
-        .is_err());
-    let mut a = locked.clone();
-    a.related_ids = vec![locked.id.clone()];
+    let mut a = replacement.clone();
+    a.related_ids = vec![replacement.id.clone()];
     assert!(m
         .store
-        .memory_commit(a, locked.version, "user", "self relation")
+        .memory_commit(a, replacement.version, "user", "self relation")
         .await
         .is_err());
 }

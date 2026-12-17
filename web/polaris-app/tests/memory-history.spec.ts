@@ -6,7 +6,7 @@ function record(id: string, version = 2, overrides: Partial<MemoryRecord> = {}):
   return {
     id, version, scope: 'global', title: id, content: `${id} v${version}`,
     status: 'active', confidence: 1, source_ids: [], inference: false, scope_reason: '',
-    valid_from: null, valid_until: null, supersedes: [], roles: [], locked: false,
+    valid_from: null, valid_until: null, supersedes: [], roles: [],
     created_at: '2026-11-01', updated_at: '2026-11-01', paths: [], related_ids: [],
     ...overrides,
   };
@@ -81,14 +81,14 @@ test('a new memory version invalidates edges even when its title and position ar
   await expect(page.locator('.edge-group.supersedes')).toHaveCount(1);
 });
 
-test('memory panel uses compact icon chrome, health dot vs warning pills, card badges, and header lock toggle', async ({ page }) => {
+test('memory panel uses compact icon chrome, health dot vs warning pills, card badges, and editable memories', async ({ page }) => {
   const saved: MemoryRecord[] = [];
   await openFixtureApp(page, { command(command) {
     if (command.type === 'get_memories') {
       return snapshot(
         [
-          record('LockedActive', 2, { status: 'active', locked: true, confidence: 0.85 }),
-          record('TentativeRule', 1, { status: 'tentative', locked: false, confidence: 0.6 }),
+          record('DirectPreference', 2, { status: 'active', confidence: 0.85 }),
+          record('TentativeRule', 1, { status: 'tentative', confidence: 0.6 }),
         ],
         { index_status: 'ready · indexed 2/2 · retries 0' },
       );
@@ -122,11 +122,10 @@ test('memory panel uses compact icon chrome, health dot vs warning pills, card b
   await expect(healthDot).toHaveAttribute('aria-label', /Auto-maintenance active.*ready · indexed 2\/2/);
   await expect(page.locator('.mem-badges .pill')).toHaveCount(0);
 
-  // Active card omits 'Active' pill, shows pure lock icon without text, and icon+number stats
-  const activeCard = page.locator('.mem-card').filter({ hasText: 'LockedActive' });
+  // Active card omits 'Active' pill, shows icon+number stats
+  const activeCard = page.locator('.mem-card').filter({ hasText: 'DirectPreference' });
   await expect(activeCard.locator('.pill')).toHaveCount(0);
-  await expect(activeCard.locator('.mem-lock-icon')).toBeVisible();
-  await expect(activeCard.locator('.mem-lock-icon')).toHaveText('');
+  await expect(activeCard.locator('.mem-lock-icon')).toHaveCount(0);
   await expect(activeCard.locator('.mem-card-meta')).not.toContainText('Locked');
   await expect(activeCard.locator('.mem-card-meta')).not.toContainText('Active');
   await expect(activeCard).not.toContainText('Confidence');
@@ -136,17 +135,12 @@ test('memory panel uses compact icon chrome, health dot vs warning pills, card b
   const tentativeCard = page.locator('.mem-card').filter({ hasText: 'TentativeRule' });
   await expect(tentativeCard.locator('.pill')).toHaveText('Tentative');
 
-  // Lock switch moved into editor inspector header bar
   await activeCard.click();
-  await expect(page.locator('.toggle-strip')).not.toContainText('Locked');
-  const lockBtn = page.locator('.inspector-bar').getByRole('button', { name: 'Lock memory', exact: true });
-  await expect(lockBtn).toHaveAttribute('aria-pressed', 'true');
-  await expect(lockBtn).toHaveAttribute('title', /Locked/);
-  await lockBtn.click();
-  await expect(lockBtn).toHaveAttribute('aria-pressed', 'false');
-  await expect(lockBtn).toHaveAttribute('title', /Click to lock/);
+  await expect(page.getByRole('button', { name: /Lock memory|Locked/ })).toHaveCount(0);
+  await page.locator('#mem-content').fill('New evidence and a revised preference.');
   await page.getByRole('button', { name: 'Save Memory', exact: true }).click();
-  await expect.poll(() => saved.at(-1)?.locked).toBe(false);
+  await expect.poll(() => saved.at(-1)?.content).toBe('New evidence and a revised preference.');
+  expect(saved.at(-1)).not.toHaveProperty('locked');
 
   // Clicking the health dot opens settings memory tab
   await healthDot.click();

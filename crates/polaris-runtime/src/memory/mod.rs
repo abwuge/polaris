@@ -370,8 +370,7 @@ impl MemoryService {
         let due: Vec<String> = sqlx::query_scalar(
             "SELECT body FROM memory_records WHERE status IN ('active','tentative','conflict')
              AND json_extract(body,'$.valid_until') IS NOT NULL
-             AND julianday(json_extract(body,'$.valid_until')) <= julianday('now')
-             AND json_extract(body,'$.locked')=0",
+             AND julianday(json_extract(body,'$.valid_until')) <= julianday('now')",
         ).fetch_all(&self.store.pool).await?;
         for body in due {
             let mut record: MemoryRecord = serde_json::from_str(&body)?;
@@ -1809,7 +1808,7 @@ mod maintenance_loop {
             "id": "test", "version": 1, "scope": "global", "title": "test",
             "content": "test content", "status": "active", "confidence": 1.0,
             "source_ids": [], "inference": false, "scope_reason": "test",
-            "supersedes": [], "roles": [], "locked": false, "created_at": "",
+            "supersedes": [], "roles": [], "created_at": "",
             "updated_at": "", "paths": [], "related_ids": [],
         });
         sqlx::query("INSERT INTO memory_records VALUES('test','global',1,'active',?)")

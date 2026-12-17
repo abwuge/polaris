@@ -39,7 +39,6 @@ struct Entry {
     truncated: bool,
     status: String,
     inference: bool,
-    locked: bool,
     valid_from: Option<String>,
     valid_until: Option<String>,
     sources: Vec<Witness>,
@@ -393,7 +392,6 @@ impl MemoryService {
             content,
             status: record.status.clone(),
             inference: record.inference,
-            locked: record.locked,
             valid_from: record.valid_from.clone(),
             valid_until: record.valid_until.clone(),
             sources,
@@ -539,7 +537,6 @@ impl MemoryService {
                 record.scope_reason = reason.clone();
                 record.valid_from = None;
                 record.valid_until = None;
-                record.locked = false;
                 record.related_ids = support
                     .iter()
                     .filter(|r| r.scope == record.scope || r.scope == "global")
@@ -572,17 +569,16 @@ impl MemoryService {
                 let target = find(&target)?;
                 let other = find(&other)?;
                 if target.id == other.id
-                    || target.locked
                     || !same_roles(target, other)
                     || (target.scope != other.scope && other.scope != "global")
                 {
-                    return Err(StoreError::Invalid("记忆受保护或适用范围不匹配".into()));
+                    return Err(StoreError::Invalid("记忆相同或适用范围不匹配".into()));
                 }
                 let mut record = target.clone();
                 if merge {
                     if entries.iter().any(|entry| {
                         entry.truncated && (entry.id == target.id || entry.id == other.id)
-                    }) || other.locked
+                    })
                         || target.scope != other.scope
                         || target.valid_from != other.valid_from
                         || target.valid_until != other.valid_until
@@ -616,8 +612,7 @@ impl MemoryService {
                         record.related_ids.push(other.id.clone());
                     }
                     if conflict {
-                        if other.locked
-                            || target.scope != other.scope
+                        if target.scope != other.scope
                             || target.valid_from != other.valid_from
                             || target.valid_until != other.valid_until
                             || target.status == "conflict"

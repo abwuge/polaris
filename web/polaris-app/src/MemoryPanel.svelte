@@ -21,8 +21,6 @@
     SlidersHorizontal,
     WifiOff,
     ArrowUpRight,
-    Lock,
-    LockOpen,
     Gauge,
     List,
     Network,
@@ -73,7 +71,7 @@
   let tab = $state<"library" | "changes" | "recall" | "jobs">("library");
   let libraryView = $state<"list" | "graph">("list");
   let scopeFilter = $state("all");
-  let statusFilter = $state<"all" | "active" | "tentative" | "conflict" | "locked" | "archived">("all");
+  let statusFilter = $state<"all" | "active" | "tentative" | "conflict" | "archived">("all");
   let sortBy = $state<"updated" | "recalls" | "confidence">("updated");
   let search = $state("");
   let pageLimit = $state(0);
@@ -160,7 +158,6 @@
         if (!["archived", "deleted"].includes(r.status)) return false;
       } else {
         if (["archived", "deleted"].includes(r.status)) return false;
-        if (statusFilter === "locked" && !r.locked) return false;
         if (
           (statusFilter === "active" ||
             statusFilter === "tentative" ||
@@ -199,7 +196,6 @@
       (recallCounts.get(r.id) ?? 0) * 4 +
       r.related_ids.length * 2 +
       (r.status === "conflict" ? 10 : 0) +
-      (r.locked ? 3 : 0) +
       r.confidence;
     return [...filteredRecords].sort((a, b) => score(b) - score(a)).slice(0, pageLimit);
   });
@@ -301,7 +297,6 @@
       valid_until: null,
       supersedes: [],
       roles: [],
-      locked: false,
       created_at: "",
       updated_at: "",
       paths: [],
@@ -705,14 +700,6 @@
                 <button
                   type="button"
                   class="filter-chip"
-                  class:active={statusFilter === "locked"}
-                  onclick={() => (statusFilter = "locked")}
-                >
-                  {t("memory.filter.locked")}
-                </button>
-                <button
-                  type="button"
-                  class="filter-chip"
                   class:active={statusFilter === "archived"}
                   onclick={() => (statusFilter = "archived")}
                 >
@@ -779,15 +766,6 @@
                           {#if record.status !== "active"}
                             <span class={`pill sm-pill ${statusTone(record.status)}`}>
                               {statuses[record.status] ?? record.status}
-                            </span>
-                          {/if}
-                          {#if record.locked}
-                            <span
-                              class="mem-lock-icon"
-                              title={t("memory.locked")}
-                              aria-label={t("memory.locked")}
-                            >
-                              <Lock size={11} />
                             </span>
                           {/if}
                         </div>
@@ -870,25 +848,6 @@
                 {/if}
               </div>
               <div class="inspector-actions">
-                <button
-                  type="button"
-                  class="icon-btn lock-toggle-btn"
-                  class:is-locked={draft.locked}
-                  aria-label={t("memory.lockLabel")}
-                  aria-pressed={draft.locked}
-                  title={draft.locked
-                    ? t("memory.lockedHint")
-                    : t("memory.unlockedHint")}
-                  onclick={() => {
-                    if (draft) draft.locked = !draft.locked;
-                  }}
-                >
-                  {#if draft.locked}
-                    <Lock size={14} />
-                  {:else}
-                    <LockOpen size={14} />
-                  {/if}
-                </button>
                 <button
                   type="button"
                   class="icon-btn"
@@ -1924,13 +1883,6 @@
     font-family: var(--font-mono);
   }
 
-  .mem-lock-icon {
-    display: inline-flex;
-    align-items: center;
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
   .meta-stat {
     display: inline-flex;
     align-items: center;
@@ -1999,11 +1951,6 @@
     display: inline-flex;
     align-items: center;
     gap: 2px;
-  }
-
-  .lock-toggle-btn.is-locked {
-    color: var(--accent);
-    background: var(--accent-soft);
   }
 
   .editor-scroll {

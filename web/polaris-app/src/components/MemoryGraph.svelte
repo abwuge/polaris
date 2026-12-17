@@ -496,10 +496,6 @@
                 <circle class="orbit-ring" r={node.radius + 5} />
               {/if}
 
-              {#if record.locked}
-                <circle class="lock-ring" r={node.radius + 2.8} />
-              {/if}
-
               <circle
                 class="membrane"
                 r={node.radius}
@@ -538,18 +534,6 @@
                   r={cRadius}
                   fill-opacity={isSelected || isHovered ? 0.96 : coreOpacity(record)}
                 />
-              {/if}
-
-              {#if record.locked}
-                {@const lx = node.radius * 0.72}
-                {@const ly = -node.radius * 0.72}
-                <g class="lock-badge" transform={`translate(${lx.toFixed(1)}, ${ly.toFixed(1)})`} aria-hidden="true">
-                  <circle r="6" class="lock-badge-bg" />
-                  <path
-                    class="lock-glyph"
-                    d="M -2.2 -0.4 V -1.7 A 2.2 2.2 0 0 1 2.2 -1.7 V -0.4 M -2.8 -0.4 H 2.8 V 3 H -2.8 Z"
-                  />
-                </g>
               {/if}
 
               <text
@@ -773,14 +757,6 @@
     pointer-events: none;
   }
 
-  .lock-ring {
-    fill: none;
-    stroke: var(--text-primary);
-    stroke-width: 0.95;
-    stroke-opacity: 0.34;
-    pointer-events: none;
-  }
-
   .membrane {
     fill: var(--bg-surface);
     stroke: var(--text-primary);
@@ -852,20 +828,6 @@
   .core-faded {
     fill: var(--text-muted);
     fill-opacity: 0.45;
-  }
-
-  .lock-badge-bg {
-    fill: var(--bg-canvas);
-    stroke: var(--text-secondary);
-    stroke-width: 0.9;
-  }
-
-  .lock-glyph {
-    fill: none;
-    stroke: var(--text-primary);
-    stroke-width: 1.1;
-    stroke-linecap: round;
-    stroke-linejoin: round;
   }
 
   .node-label {

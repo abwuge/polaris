@@ -103,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
         title: "Rust 验收经验".into(), content: "情境：Rust 项目验收。做法：运行 cargo test。结果：实际测试通过。限制：只通过编译不能代替测试。".into(),
         status: "active".into(), confidence: 0.95, source_ids: vec![source.id],
         inference: false, scope_reason: "本工作区的实际测试结果".into(),
-        valid_from: None, valid_until: None, supersedes: vec![], roles: vec![], locked: false,
+        valid_from: None, valid_until: None, supersedes: vec![], roles: vec![],
         created_at: String::new(), updated_at: String::new(), paths: vec![], related_ids: vec![],
     };
     let record = store

@@ -286,7 +286,6 @@ export function layoutMemoryGraph(
     const aliases = Math.log1p(record.paths.length);
     const recency = timeSpan > 0 && times[i] > 0 ? (times[i] - minTime) / timeSpan : 0.5;
     const confidence = clamp(Number.isFinite(record.confidence) ? record.confidence : 0.5, 0, 1);
-    const lockBoost = record.locked ? 0.45 : 0;
     const statusFactor =
       record.status === "archived" || record.status === "deleted"
         ? 0.62
@@ -303,8 +302,7 @@ export function layoutMemoryGraph(
         richness * 0.5 +
         maturity * 0.42 +
         aliases * 0.25 +
-        recency * 0.48 +
-        lockBoost) *
+        recency * 0.48) *
       (0.62 + confidence * 0.48) *
       statusFactor;
     rawScores.set(record.id, raw);

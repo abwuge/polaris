@@ -6,7 +6,7 @@ Polaris is in personal development. Implement only the current interfaces, confi
 
 ## Product participation principle
 
-Allow users to participate throughout, or leave the whole process to Polaris. Memory extraction, revision, conflict handling and maintenance run autonomously without approval queues. Keep inspection, editing, undo, locking and task opt-out available; defaults must not require user setup.
+Allow users to participate throughout, or leave the whole process to Polaris. Memory extraction, revision, conflict handling and maintenance run autonomously without approval queues. Keep inspection, editing, undo, restoration and task opt-out available; defaults must not require user setup.
 
 ## Commit workflow
 
@@ -24,7 +24,7 @@ Keep the Polaris frontend (`web/polaris-app/src/`) visually quiet and avoid intr
 
 - Default states stay silent; reserve high-contrast badges or short text for abnormal, blocked, waiting, or conflict states.
 - Use the unified status dot visual language (pulsing blue = running, green = online/done/enabled, amber = paused/waiting/tentative, red = failed/conflict/danger, gray/dashed/slash = off/archived/disconnected).
-- Keep icon semantics single-purpose across the app (`Lock` exclusively for lock protection, `User` for member DM, `BrainCircuit` for memory, `Users` for team/all-roles, `Activity` for run details, `ShieldCheck` for QA, `FolderOpen` for workspace, `Trash2` for delete/uninstall, `RotateCcw` for retry/restore).
+- Keep icon semantics single-purpose across the app (`User` for member DM, `BrainCircuit` for memory, `Users` for team/all-roles, `Activity` for run details, `ShieldCheck` for QA, `FolderOpen` for workspace, `Trash2` for delete/uninstall, `RotateCcw` for retry/restore).
 - Use L0 → L1 → L2 progressive disclosure: minimal L0 chrome with inline unit suffixes, L1 hover/focus tooltips (including shortcuts), hover-reveal secondary actions, and `InfoHint` (`ⓘ`) popovers for technical notes, and L2 contextual inputs/warnings only when triggered.
 - Keep concise text for high-risk irreversible impact boundaries, error diagnostics/recovery actions, entity/verdict names, and core setting labels. Preserve full `aria-label`s, keyboard focus rings, and `@media (hover: none)` reachability for all icon-only or hover-revealed controls.
 

@@ -158,7 +158,6 @@ async fn ordinary_evidence_indexes_only_verified_utf8_witness_not_command_or_oth
     r.source_ids=vec![evidence.id.clone()];
     r.purpose=None;
     r.version=0;
-    r.locked=false;
     let r=s.m.store.memory_commit(r,0,"user","incident").await.unwrap().after;
     let rows=[r.clone()];
     assert!(s.cues(&rows).await.is_empty());
