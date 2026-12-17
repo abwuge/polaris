@@ -3,14 +3,45 @@
 //! synthesized from the operation log.
 use super::*;
 use crate::executor::SharedReads;
+use crate::llm::{durable::SharedWindow, FunctionCall};
 use polaris_plugin_sdk::agent::{AgentClient, AgentEvent, AgentInput, SharedSession};
+use serde_json::Value;
 use std::collections::HashSet;
+
+mod native;
 
 pub(super) struct Discovery(Mutex<Phase>);
 enum Phase {
     Pending(String),
     Independent,
-    Ready { seed: Arc<SharedSession>, model: ModelId, reads: SharedReads },
+    Ready {
+        seed: Seed,
+        model: ModelId,
+        binding: Option<RoleSettings>,
+        identity: Option<u64>,
+        reads: SharedReads,
+    },
+}
+
+enum Seed {
+    Provider(Arc<SharedSession>),
+    Native(SharedWindow),
+}
+
+#[derive(Default)]
+struct Queries {
+    calls: HashSet<String>,
+    observed: usize,
+}
+
+impl Queries {
+    fn outcome(&self, complete: bool) -> (bool, String) {
+        if complete && self.observed > 0 {
+            (true, format!("共同调查完成（{} 次工作区查询），分叉执行", self.observed))
+        } else {
+            (false, "共同调查未取得材料，改为独立执行".into())
+        }
+    }
 }
 
 impl Discovery {
@@ -42,9 +73,6 @@ impl Discovery {
         binding: &RoleClient,
         executor: &mut Executor,
     ) -> Result<()> {
-        let Some(client) = binding.client.agent() else {
-            return Ok(());
-        };
         // This lock belongs only to the current delegation. The first admitted
         // worker collects evidence; the others perform no inference yet.
         let mut phase = match self.0.try_lock() {
@@ -73,9 +101,24 @@ impl Discovery {
             .with_context(run.runner.config.context.clone())
             .with_durable_context(run.runner.store.clone(), run.task, node.id);
             scout.model_limits = executor.model_limits;
-            match run.gather(node, client, &mut scout, &question).await {
-                Ok(next) => *phase = next,
-                Err(OrchestratorError::Role(_)) => {
+            // The scout has no private messages, guidance or memory. These
+            // enter each worker's own pipeline only after the split.
+            let result = match binding.client.agent() {
+                Some(client) => run.gather(node, client, &mut scout, &question).await,
+                None => run.gather_native(node, binding, &mut scout, &question).await,
+            };
+            match result {
+                Ok(Some(seed)) => {
+                    *phase = Phase::Ready {
+                        seed,
+                        model: binding.model.clone(),
+                        binding: node.model_binding.clone(),
+                        identity: binding.client.execution_identity(),
+                        reads: scout.shared_reads()?,
+                    };
+                }
+                Ok(None) => {}
+                Err(OrchestratorError::Role(error)) if !error.budget_blocked => {
                     run.role_event(
                         node,
                         &binding.model,
@@ -88,9 +131,14 @@ impl Discovery {
                 Err(error) => return Err(error),
             }
         }
-        if let Phase::Ready { seed, model, reads } = &*phase {
-            if model == &binding.model {
-                executor.inherit_discovery(seed, reads)?;
+        if let Phase::Ready { seed, model, binding: assigned, identity, reads } = &*phase {
+            if model == &binding.model && assigned == &node.model_binding
+                && *identity == binding.client.execution_identity()
+            {
+                match seed {
+                    Seed::Provider(session) => executor.inherit_discovery(session, reads)?,
+                    Seed::Native(window) => executor.fork_discovery(window, reads).await?,
+                }
             }
         }
         Ok(())
@@ -98,20 +146,45 @@ impl Discovery {
 }
 
 impl RunContext {
+    async fn observe_shared(
+        &self,
+        node: &AgentNode,
+        scout: &mut Executor,
+        queries: &mut Queries,
+        call: FunctionCall,
+        tools: &[Value],
+    ) -> Result<AgentInput> {
+        if call.call_id.trim().is_empty() || !queries.calls.insert(call.call_id.clone()) {
+            return Err(RoleError::new("共同调查工具调用标识为空或重复").into());
+        }
+        self.check_budget().await?;
+        self.check_request_admission()?;
+        let (event, reply) = scout.discovery_tool(call, tools).await.map_err(RoleError::new)?;
+        if matches!(&reply, AgentInput::ToolResult { is_error: false, .. }) {
+            queries.observed += 1;
+        }
+        self.charge(TokenUsage::default(), 1).await?;
+        self.emit(node.id, event.kind, event.intent).await?;
+        if let Some(message) = self.activity_draft(node, scout).await {
+            self.runner.store.append_chat(message).await?;
+        }
+        Ok(reply)
+    }
+
     async fn gather(
         &self,
         node: &AgentNode,
         client: &dyn AgentClient,
         scout: &mut Executor,
         question: &str,
-    ) -> Result<Phase> {
+    ) -> Result<Option<Seed>> {
         self.check_request_admission()?;
         let request = scout.discovery_request(question);
         let tools = request.tools.clone();
         // Use the selected provider directly: branch guidance, memory,
         // private messages and goals enter only after the split.
         let Some(seed) = client.start_shared(request).await.map_err(provider)? else {
-            return Ok(Phase::Independent);
+            return Ok(None);
         };
         self.role_event(
             node,
@@ -121,8 +194,7 @@ impl RunContext {
             TokenUsage::default(),
         )
         .await?;
-        let mut calls = HashSet::new();
-        let mut observed = 0;
+        let mut queries = Queries::default();
         loop {
             self.check_budget().await?;
             let mut events = seed.session.poll().await.map_err(provider)?.into_iter();
@@ -133,39 +205,12 @@ impl RunContext {
                     AgentEvent::Finished { usage } => {
                         let usage = usage.unwrap_or_default();
                         self.charge(usage, 1).await?;
-                        let ready = observed > 0 && events.len() == 0;
-                        let label = if ready {
-                            format!("共同调查完成（{observed} 次工作区查询），分叉执行")
-                        } else {
-                            "共同调查未取得材料，改为独立执行".into()
-                        };
+                        let (ready, label) = queries.outcome(events.len() == 0);
                         self.role_event(node, scout.model(), RoleStatus::Completed, label, usage).await?;
-                        return if ready {
-                            Ok(Phase::Ready {
-                                seed: Arc::new(seed),
-                                model: scout.model().clone(),
-                                reads: scout.shared_reads()?,
-                            })
-                        } else {
-                            Ok(Phase::Independent)
-                        };
+                        return Ok(ready.then(|| Seed::Provider(Arc::new(seed))));
                     }
                     AgentEvent::Tool(call) => {
-                        if call.call_id.trim().is_empty() || !calls.insert(call.call_id.clone()) {
-                            return Err(RoleError::new("共同调查工具调用标识为空或重复").into());
-                        }
-                        self.check_budget().await?;
-                        self.check_request_admission()?;
-                        let (event, reply) =
-                            scout.discovery_tool(call, &tools).await.map_err(RoleError::new)?;
-                        if matches!(&reply, AgentInput::ToolResult { is_error: false, .. }) {
-                            observed += 1;
-                        }
-                        self.charge(TokenUsage::default(), 1).await?;
-                        self.emit(node.id, event.kind, event.intent).await?;
-                        if let Some(message) = self.activity_draft(node, scout).await {
-                            self.runner.store.append_chat(message).await?;
-                        }
+                        let reply = self.observe_shared(node, scout, &mut queries, call, &tools).await?;
                         seed.session.input(reply).await.map_err(provider)?;
                     }
                 }

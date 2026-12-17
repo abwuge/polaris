@@ -411,7 +411,10 @@ impl RunContext {
         if self.memory_enabled().await { executor.enable_memory(); }
         let request_title = is_root && !self.review_saved_work;
         let has_saved = executor.restore_context().await?;
-        if let Some(shared) = discovery.filter(|_| !has_saved && self.allowance.is_none()) {
+        // Native generation reserves each call against the task allowance.
+        // An external agent session only reports a total when it finishes.
+        let can_share = !has_saved && (self.allowance.is_none() || binding.client.agent().is_none());
+        if let Some(shared) = discovery.filter(|_| can_share) {
             self.wait(Some(stop), Box::pin(shared.join(self, node, &binding, &mut executor))).await?;
         }
         if has_saved {

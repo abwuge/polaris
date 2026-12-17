@@ -1,5 +1,5 @@
-//! The shared phase has its own short-lived executor. Its raw provider
-//! transcript belongs to the provider; only read versions cross into Polaris.
+//! The shared phase has its own short-lived executor. The provider or the
+//! durable model window owns its transcript; the executor inherits read guards.
 use super::*;
 use polaris_plugin_sdk::{
     agent::{AgentAssignment, AgentInput, SharedSession},
@@ -21,14 +21,17 @@ impl Executor {
         tools.retain(|tool| matches!(tool["name"].as_str(), Some("read" | "inspect")));
         AgentAssignment {
             model: self.model.clone(),
-            instructions: concat!(
-                "Investigate the workspace question common to the parallel assignments. ",
-                "Use read and inspect up to the point where their paths diverge. ",
-                "Leave branch-specific files to the individual workers. ",
-                "When ready to split, finish this turn with READY. ",
-                "The independent assignments and their own tools follow in separate sessions."
-            )
-            .into(),
+            instructions: {
+                let finish = if has_functions(self.client.as_ref()) {
+                    "When ready to split, finish this turn with READY."
+                } else {
+                    r#"Reply with one JSON object per turn: {"step":"read","file":"path","intent":"why"}, {"step":"inspect","path":".","pattern":"literal","intent":"why"} (omit pattern to list), or {"step":"ready"} to split. Use offset for paging."#
+                };
+                format!("Investigate the workspace question common to the parallel assignments. \
+                    Use read and inspect up to the point where their paths diverge. \
+                    Leave branch-specific files to the individual workers. {finish} \
+                    These instructions end at the split; follow your next assignment and its tools.")
+            },
             goal: question.into(),
             images: Vec::new(),
             tools,
@@ -76,8 +79,29 @@ impl Executor {
         seed: &Arc<SharedSession>,
         reads: &SharedReads,
     ) -> io::Result<()> {
+        let files = self.rebase_reads(reads)?;
+        self.pending_fork = Some(PendingFork { seed: seed.clone(), files });
+        Ok(())
+    }
+
+    pub(crate) async fn fork_discovery(
+        &mut self,
+        seed: &crate::llm::durable::SharedWindow,
+        reads: &SharedReads,
+    ) -> io::Result<()> {
+        let files = self.rebase_reads(reads)?;
+        let (store, task, agent) = self.durable.as_ref()
+            .ok_or_else(|| io::Error::other("共同调查需要持久化执行窗口"))?;
+        seed.fork(store, *task, *agent, &self.prompt_cache_key).await.map_err(io::Error::other)?;
+        for file in files {
+            self.observe_file(file.path, file.target, file.version);
+        }
+        Ok(())
+    }
+
+    fn rebase_reads(&self, reads: &SharedReads) -> io::Result<Vec<FileObservation>> {
         let root = self.state.workspace.canonicalize()?;
-        let files = reads
+        Ok(reads
             .0
             .iter()
             .map(|file| FileObservation {
@@ -85,9 +109,7 @@ impl Executor {
                 target: root.join(&file.target),
                 version: file.version.clone(),
             })
-            .collect();
-        self.pending_fork = Some(PendingFork { seed: seed.clone(), files });
-        Ok(())
+            .collect())
     }
 
     /// Commit read guards with the provider's first acknowledged session key.

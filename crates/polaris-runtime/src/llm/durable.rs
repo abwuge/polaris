@@ -1,6 +1,7 @@
 //! The only owner of a model's active context. Callers supply new items;
 //! neither execution records nor retrieval metadata can replace the prefix.
 mod window;
+pub(crate) use window::SharedWindow;
 
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, ReplayHistory, Role, TokenUsage};
 use crate::{Store, memory::MemoryEnricher};
@@ -141,6 +142,10 @@ where F: std::future::Future<Output=Result<LlmResponse,LlmError>> {
 #[derive(Default, Serialize, Deserialize)]
 struct Timeline {
     version: Uuid,
+    // The provider's cache lineage can be common while every branch retains
+    // its own role-local stream, turn receipts and contributor cursors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_cache: Option<Uuid>,
     #[serde(skip)]
     system: Option<String>,
     instruction_hash: Option<String>,
@@ -472,6 +477,10 @@ impl DurableTransport {
         if state.measured.as_ref().is_some_and(|u|u.model != addition.model.id)
             || state.replay.as_ref().is_some_and(|r|r.parameters["model"].as_str().is_some_and(|m|m != addition.model.id)) {
             return Err(LlmError::Provider("模型已改变；需要显式开启新的模型窗口，原窗口未改写".into()));
+        }
+        let mut addition = addition;
+        if let Some(id) = state.shared_cache {
+            addition.prompt_cache_key = Some(SharedWindow::key(id));
         }
         let model = addition.model.clone();
         let instruction_hash = addition.system.as_deref().map(crate::util::hash);

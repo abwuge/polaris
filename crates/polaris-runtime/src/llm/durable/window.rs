@@ -5,6 +5,12 @@ use super::*;
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Batch {
+    // Only the first batch of a new role can reference a sealed investigation.
+    // Its owner is in this task; compaction materializes a standalone window.
+    Fork {
+        owner: AgentId,
+        version: Uuid,
+    },
     // A fresh window, compaction, revocation, or changed provider envelope
     // carries its own exact scope and parameters. Never read the audit log.
     Native(ReplayHistory),
@@ -18,6 +24,66 @@ enum Batch {
         messages: Vec<Message>,
         items: Vec<Value>,
     },
+}
+
+/// A private, one-use stream in the first worker's scope. Its producer drops
+/// the transport before handing the handle to any sibling.
+pub(crate) struct SharedWindow {
+    owner: AgentId,
+    id: Uuid,
+}
+
+impl SharedWindow {
+    pub(crate) fn new(owner: AgentId) -> Self {
+        Self {
+            owner,
+            id: Uuid::new_v4(),
+        }
+    }
+
+    pub(super) fn key(id: Uuid) -> String {
+        format!("polaris:shared:{id}")
+    }
+
+    pub(crate) fn cache_key(&self) -> String {
+        Self::key(self.id)
+    }
+
+    pub(crate) async fn fork(
+        &self,
+        store: &Store,
+        task: TaskId,
+        child: AgentId,
+        key: &str,
+    ) -> Result<(), LlmError> {
+        let source = format!("model:{}", self.cache_key());
+        let mut state = store
+            .context_state::<Timeline>(task, self.owner, &source)
+            .await
+            .map_err(storage)?
+            .filter(|s| s.shared_cache.is_none() && s.has_history() && s.receipt.is_some())
+            .ok_or_else(|| LlmError::Parse("共同调查缺少已提交的上下文".into()))?;
+        let fork = Batch::Fork {
+            owner: self.owner,
+            version: state.version,
+        };
+        state.version = Uuid::new_v4();
+        state.receipt = None;
+        state.shared_cache = Some(self.id);
+        // CAS against a missing stream. Never overwrite a resumed child.
+        store
+            .commit_model_turn(
+                task,
+                child,
+                &format!("model:{key}"),
+                ("fork", &fork),
+                &state,
+                &BTreeMap::new(),
+                (true, None, &fork),
+            )
+            .await
+            .map_err(storage)
+    }
 }
 
 #[derive(Default)]
@@ -170,11 +236,32 @@ impl DurableTransport {
         else {
             return Ok(Timeline::default());
         };
-        let batches = self
+        let mut batches = self
             .store
             .context_batches(self.task, self.agent, stream)
             .await
             .map_err(storage)?;
+        if let Some(Batch::Fork { owner, version }) = batches.first() {
+            let id = state
+                .shared_cache
+                .ok_or_else(|| LlmError::Parse("分叉窗口缺少缓存键".into()))?;
+            let source = format!("model:{}", SharedWindow::key(id));
+            let mut prefix = self
+                .store
+                .context_batches(self.task, *owner, &source)
+                .await
+                .map_err(storage)?;
+            let committed = self
+                .store
+                .context_state_text_field(self.task, *owner, &source, "$.version")
+                .await
+                .map_err(storage)?;
+            if prefix.is_empty() || committed != Some(version.to_string()) {
+                return Err(LlmError::Parse("分叉引用的共同调查已改变".into()));
+            }
+            prefix.extend(batches.into_iter().skip(1));
+            batches = prefix;
+        }
         if Some(state.version) != self.version(stream).await? {
             return Err(LlmError::Provider("模型上下文已更新，请重试".into()));
         }
@@ -266,6 +353,138 @@ mod tests {
             *n = sent_len;
             assert!(Timeline::default().restore(vec![read(0), invalid]).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn fork_is_pinned_durable_and_independent_after_compaction_or_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.db");
+        let store = Arc::new(Store::open(&path).await.unwrap());
+        let task = store.queue_task("split".into(), ".", false).await.unwrap();
+        let owner = AgentId::new();
+        let peer = AgentId::new();
+        let seed = SharedWindow::new(owner);
+        let provider = Arc::new(NativeFixture::default());
+        let transport = |store: &Arc<Store>, agent| {
+            DurableTransport::new(provider.clone(), store.clone(), task, agent, None, None)
+        };
+        let request = |key: &str, text: &str| {
+            crate::roles::message_request(
+                &"test".into(),
+                "instructions",
+                Some(key.into()),
+                vec![Message {
+                    role: Role::User,
+                    content: text.to_owned(),
+                    images: vec![],
+                }],
+            )
+        };
+        let stream = "model:branch";
+        let source = seed.cache_key();
+        transport(&store, owner)
+            .complete(request(&source, "original observation"))
+            .await
+            .unwrap();
+        let common = provider.windows.lock().unwrap()[0].clone();
+        for child in [owner, peer] {
+            seed.fork(&store, task, child, "branch").await.unwrap();
+            assert!(seed.fork(&store, task, child, "branch").await.is_err());
+            let state = transport(&store, child)
+                .window(stream, false)
+                .await
+                .unwrap();
+            assert!(state.receipt.is_none());
+            assert_eq!(state.replay.as_ref(), Some(&common));
+            let batches = store
+                .context_batches::<Batch>(task, child, stream)
+                .await
+                .unwrap();
+            assert!(matches!(batches.as_slice(), [Batch::Fork { .. }]));
+        }
+        transport(&store, peer)
+            .complete(request("branch", "private to peer"))
+            .await
+            .unwrap();
+        let private = provider.windows.lock().unwrap()[1].clone();
+        let reopened = Arc::new(Store::open(&path).await.unwrap());
+        assert_eq!(
+            transport(&reopened, peer)
+                .window(stream, false)
+                .await
+                .unwrap()
+                .replay,
+            Some(private)
+        );
+        assert_eq!(
+            transport(&reopened, owner)
+                .window(stream, false)
+                .await
+                .unwrap()
+                .replay,
+            Some(common)
+        );
+        let settings = ContextSettings {
+            trigger_bytes: Some(1),
+            ..Default::default()
+        };
+        let compact = transport(&reopened, peer);
+        let (result, _, compacted) = complete_window(
+            &settings,
+            None,
+            Uuid::new_v4(),
+            compact.complete(request("branch", "after compact")),
+        )
+        .await;
+        result.unwrap();
+        assert!(compacted);
+        let current = transport(&reopened, peer)
+            .window(stream, false)
+            .await
+            .unwrap()
+            .replay
+            .unwrap();
+        assert_eq!(current.input[0]["type"], "compaction");
+        assert_eq!(current.parameters["prompt_cache_key"], source);
+        assert!(!serde_json::to_string(&current)
+            .unwrap()
+            .contains("original observation"));
+        // A mutated source must never silently replace the sealed parent.
+        transport(&store, owner)
+            .complete(request(&source, "changed"))
+            .await
+            .unwrap();
+        assert!(transport(&store, owner)
+            .window(stream, false)
+            .await
+            .is_err());
+        assert_eq!(
+            transport(&store, peer)
+                .window(stream, false)
+                .await
+                .unwrap()
+                .replay,
+            Some(current)
+        );
+        in_turn(transport(&store, owner).execute(
+            request("branch", "fresh"),
+            &BTreeMap::new(),
+            Some("revoked"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+        let fresh = transport(&store, owner)
+            .window(stream, false)
+            .await
+            .unwrap()
+            .replay
+            .unwrap();
+        assert_eq!(fresh.parameters["prompt_cache_key"], "branch");
+        assert!(!serde_json::to_string(&fresh)
+            .unwrap()
+            .contains("original observation"));
     }
 
     #[tokio::test]

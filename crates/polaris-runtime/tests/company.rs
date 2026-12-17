@@ -12,6 +12,8 @@ use tokio::sync::{Barrier, Notify};
 
 #[path = "company/shared_context.rs"]
 mod shared_context;
+#[path = "company/native_discovery.rs"]
+mod native_discovery;
 
 fn response(value: Value) -> LlmResponse {
     LlmResponse { tool_calls: vec![], replay: None,
@@ -322,6 +324,7 @@ impl LlmClient for Quality {
 struct MeteredFixture(Arc<dyn LlmClient>);
 #[async_trait]
 impl LlmClient for MeteredFixture {
+    fn supports_native_tools(&self) -> bool { self.0.supports_native_tools() }
     fn agent(&self) -> Option<&dyn polaris_plugin_sdk::agent::AgentClient> { self.0.agent() }
     // Every text response constructed by this suite bills seven input tokens
     // independent of its text. The test provider can state that contract.
