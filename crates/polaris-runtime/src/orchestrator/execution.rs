@@ -404,9 +404,7 @@ impl RunContext {
         if let Some(roles) = self.runner.config.roles.dynamic_models() {
             executor.configure_prompt(&roles.settings);
         }
-        if self.economy_worker(node, &binding.model).await.is_some() {
-            executor.enable_economy_delegation();
-        }
+        executor.set_economy_worker(self.economy_worker(node, &binding.model).await);
         if node.parent_id.is_some() {
             let ids = self.runner.store.context_state(self.task,node.id,"inherited-activity").await?.unwrap_or_default();
             executor.inherit_activity(ids);
@@ -1117,7 +1115,10 @@ impl RunContext {
         control: &mut ExecutionControl,
     ) -> Result<(String, usize)> {
         let (notice_tx, notices) = tokio::sync::mpsc::unbounded_channel();
-        let delegation = self.delegate(parent, executor.model().clone(), workspace, tasks, Some(notice_tx));
+        // Honor the choice we advertised when this role began, even if
+        // the model inventory ages out while it plans the assignment.
+        let delegation = self.delegate(parent, executor.model().effort.clone(), workspace, tasks,
+            executor.economy_worker(), Some(notice_tx));
         self.wait_with_chat(parent, executor, started_at_user_seq, control, delegation, notices).await
     }
 
@@ -1722,19 +1723,17 @@ impl RunContext {
     async fn delegate(
         self: &Arc<Self>,
         parent: &AgentNode,
-        parent_model: ModelId,
+        parent_effort: polaris_core::ReasoningEffort,
         workspace: &std::path::Path,
         delegation: Delegation,
+        economy: Option<RoleSettings>,
         notices: Option<tokio::sync::mpsc::UnboundedSender<WaitingTrigger>>,
     ) -> Result<(String, usize)> {
         let stop = self.runner.active_roles.token(parent.id).expect("delegating role is active");
         let source = Snapshot::capture_async(workspace.to_owned()).await?;
         let discovery = Discovery::plan(&delegation);
         let tasks = delegation.tasks;
-        let parent_effort = &parent_model.effort;
-        let economy = if tasks.iter().any(|task| task.economy) {
-            self.economy_worker(parent, &parent_model).await
-        } else { None };
+        let parent_effort = &parent_effort;
         let mut children = tokio::task::JoinSet::new();
         let mut observations = Vec::new();
         let mut reservations = DelegationReservations { active: &self.delegated_in_flight, ids: Vec::new() };

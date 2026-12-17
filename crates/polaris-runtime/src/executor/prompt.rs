@@ -65,8 +65,13 @@ impl Executor {
         self.state.prompt = Policy::new(profile, &settings.tuning);
     }
 
-    pub(crate) fn enable_economy_delegation(&mut self) {
-        self.state.prompt.economy_delegation = true;
+    pub(crate) fn set_economy_worker(&mut self, worker: Option<polaris_core::RoleSettings>) {
+        self.state.prompt.economy_delegation = worker.is_some();
+        self.economy_worker = worker;
+    }
+
+    pub(crate) fn economy_worker(&self) -> Option<polaris_core::RoleSettings> {
+        self.economy_worker.clone()
     }
 
     pub(super) fn instructions(&self) -> String {

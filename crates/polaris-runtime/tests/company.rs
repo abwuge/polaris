@@ -586,6 +586,7 @@ struct EconomyModels {
     planner: Arc<Script>,
     executors: Arc<Script>,
     listed: bool,
+    age_catalog: bool,
     catalog_calls: AtomicUsize,
 }
 
@@ -593,7 +594,7 @@ struct EconomyModels {
 impl models::ModelProvider for EconomyModels {
     fn protocols(&self) -> Vec<&str> { vec!["antigravity"] }
     async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
-        Ok(Arc::new(EconomyClient { planner: self.planner.clone(), executors: self.executors.clone() }))
+        Ok(Arc::new(EconomyClient { planner: self.planner.clone(), executors: self.executors.clone(), age_catalog: self.age_catalog }))
     }
     async fn models(&self, _: &ProviderProfile) -> anyhow::Result<Vec<ModelOption>> {
         self.catalog_calls.fetch_add(1, Ordering::SeqCst);
@@ -612,6 +613,7 @@ impl models::ModelProvider for EconomyModels {
 struct EconomyClient {
     planner: Arc<Script>,
     executors: Arc<Script>,
+    age_catalog: bool,
 }
 
 #[async_trait]
@@ -622,6 +624,8 @@ impl LlmClient for EconomyClient {
             assert_eq!(request.model.id, "gemini-4-neon");
             Quality.complete(request).await
         } else if system.starts_with("The root") {
+            let first = self.planner.calls.lock().unwrap().is_empty();
+            if first && self.age_catalog { tokio::time::sleep(Duration::from_millis(1100)).await; }
             self.planner.complete(request).await
         } else {
             self.executors.complete(request).await
@@ -631,7 +635,10 @@ impl LlmClient for EconomyClient {
 
 #[tokio::test]
 async fn planner_can_mix_economical_and_full_assignments_without_extra_inference_or_discovery() {
-    for (listed, manual, pinned) in [(true,false,false),(false,false,false),(true,true,false),(true,false,true)] {
+    for (listed, manual, pinned, age_catalog) in [
+        (true,false,false,false),(false,false,false,false),(true,true,false,false),
+        (true,false,true,false),(true,false,false,true),
+    ] {
         let work = tempfile::tempdir().unwrap();
         let db = tempfile::tempdir().unwrap();
         let task = |title: &str, economy, model, effort| json!({
@@ -653,7 +660,7 @@ async fn planner_can_mix_economical_and_full_assignments_without_extra_inference
         // Match the server's task-local selection without modifying the profile.
         primary.default_model = "gemini-4-neon".into();
         let provider = Arc::new(EconomyModels {
-            planner: planner.clone(), executors: executors.clone(), listed, catalog_calls: AtomicUsize::new(0),
+            planner: planner.clone(), executors: executors.clone(), listed, age_catalog, catalog_calls: AtomicUsize::new(0),
         });
         let models = Arc::new(models::Models::new(store.clone(),vec![provider.clone()]));
         let high = ReasoningEffort::new("high").unwrap();
@@ -661,10 +668,14 @@ async fn planner_can_mix_economical_and_full_assignments_without_extra_inference
             profile_id: primary.id.clone(), model_override: "gemini-4-neon".into(), reasoning_effort: Some(high.clone())
         };
         // Construct the real persisted role plan without a separate mock selection call.
-        let settings = AppSettings {
+        let mut settings = AppSettings {
             executor: if manual { locked.clone() } else { RoleSettings::default() },
             quality_gate: locked.clone(), ..AppSettings::default()
         };
+        if age_catalog {
+            settings.tuning.catalog_ttl_secs = 1;
+            store.save_app_settings(&settings).await.unwrap();
+        }
         let mut plan = models::ModelPlan::new(&settings, &primary);
         plan.reasoning_effort = high.clone();
         plan.executor = locked.clone();
@@ -701,7 +712,7 @@ async fn planner_can_mix_economical_and_full_assignments_without_extra_inference
         let calls = planner.calls.lock().unwrap();
         assert_eq!(calls.len(),2);
         assert_eq!(calls[0].system.as_deref().unwrap().contains("An economy worker is available"),enabled);
-        assert_eq!(provider.catalog_calls.load(Ordering::SeqCst),1);
+        assert_eq!(provider.catalog_calls.load(Ordering::SeqCst), if age_catalog { 2 } else { 1 });
     }
 }
 
