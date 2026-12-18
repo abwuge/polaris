@@ -12,9 +12,6 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use tokio::sync::{broadcast, Mutex};
 
-pub(crate) const AGENT_CONTEXT_REVOKED: &str =
-    "记忆或来源权限已变更，代理会话已停止。请继续任务以重新获取授权范围内的资料。";
-
 pub(crate) const AGENT_CURSORS_MISSING: &str = "原生会话的授权游标缺失或不一致";
 const CURSOR_STREAM: &str = "agent-cursors";
 
@@ -41,7 +38,6 @@ struct ContextState {
     store: Arc<Store>,
     task: TaskId,
     agent: AgentId,
-    inner: Arc<dyn LlmClient>,
     session_key: Option<String>,
     guidance: bool,
     memory: Option<Arc<MemoryEnricher>>,
@@ -87,12 +83,6 @@ impl ContextState {
         Ok(())
     }
 
-    async fn clear_persisted_session(&self) {
-        if let (Some(key), Some(client)) = (&self.session_key, self.inner.agent()) {
-            let _ = forget_session(&self.store, self.task, self.agent, client, key).await;
-        }
-    }
-
     async fn guide(
         &self,
         request: &mut LlmRequest,
@@ -129,12 +119,9 @@ impl ContextState {
         self.guide(&mut request, &mut staged, frame.as_mut())
             .await?;
         let result = if let Some(memory) = &self.memory {
-            let enrich = memory.with_context(request, &staged, |request, cursors, revoked, _| {
+            let enrich = memory.with_context(request, &staged, |request, cursors, _revoked, _| {
                 let send = &send;
                 async move {
-                    if revoked.is_some() {
-                        return Err(LlmError::Provider(AGENT_CONTEXT_REVOKED.into()));
-                    }
                     let result = send(request).await.map_err(provider)?;
                     Ok(((result, cursors), false))
                 }
@@ -143,14 +130,7 @@ impl ContextState {
                 Some(frame) => crate::acquisition::FRAME.scope(frame, enrich).await,
                 None => enrich.await,
             };
-            let ((result, cursors), _, memory_usage) = match outcome {
-                Ok(value) => value,
-                Err(LlmError::Provider(message)) if message == AGENT_CONTEXT_REVOKED => {
-                    self.clear_persisted_session().await;
-                    return Err(LlmError::Provider(message).into());
-                }
-                Err(error) => return Err(error.into()),
-            };
+            let ((result, cursors), _, memory_usage) = outcome?;
             self.memory_usage.add(memory_usage);
             self.commit_cursors(cursors).await?;
             result
@@ -230,7 +210,6 @@ impl AgentClient for TurnPipeline {
             store: self.transport.store.clone(),
             task,
             agent,
-            inner: self.transport.inner.clone(),
             session_key: session_key.clone(),
             guidance: self.guidance,
             memory: self.memory.clone(),
@@ -307,14 +286,6 @@ impl ScopedSession {
         let mut cursors = state.cursors.clone();
         state.guide(&mut request, &mut cursors, None).await?;
         if !request.messages.is_empty() {
-            if let Some(memory) = &state.memory {
-                let key = request.prompt_cache_key.as_deref().context(AGENT_CURSORS_MISSING)?;
-                let cursor = cursors.get(&format!("memory:{key}")).context(AGENT_CURSORS_MISSING)?;
-                if !memory.authorized_cursor(cursor).await? {
-                    state.clear_persisted_session().await;
-                    return Err(LlmError::Provider(AGENT_CONTEXT_REVOKED.into()).into());
-                }
-            }
             let (text, images) = join(request.messages);
             self.session
                 .input(AgentInput::Message { text, images })

@@ -150,6 +150,7 @@ impl History {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn antecedents_authorized(
         &self,
         store: &Store,

@@ -156,6 +156,7 @@ pub(crate) async fn record_reads(
 
 /// The exact delivered snapshot stays in the model transcript. Authorization
 /// is independent of relevance, available room, and the current file revision.
+#[cfg(test)]
 pub(crate) async fn sources_authorized(
     service: &MemoryService,
     task: TaskId,
@@ -172,8 +173,7 @@ pub(crate) async fn sources_authorized(
         // A handoff locator refers only to a same-task public tool anchor.
         // Revalidate its metadata without loading the observation body.
         if source.directory_entry {
-            if !nodes.iter().any(|n| n.id == source.node_id && n.public && n.owner == owner)
-                || service.store.redact(&source.message.content).await != source.message.content {
+            if !nodes.iter().any(|n| n.id == source.node_id && n.public && n.owner == owner) {
                 return Ok(false);
             }
             continue;
@@ -195,13 +195,9 @@ pub(crate) async fn sources_authorized(
                     let end = usize::try_from(range.get(1)?.as_u64()?).ok()?;
                     original.content.get(start..end)
                 }).unwrap_or(&original.content);
-                if original_text != text || service.store.redact(text).await != text { return Ok(false); }
+                if original_text != text { return Ok(false); }
             }
         }
-        if let Some(text) = payload["content"].as_str() {
-            if service.store.redact(text).await != text { return Ok(false); }
-        }
-        if service.store.redact(&source.message.content).await != source.message.content { return Ok(false); }
     }
     Ok(true)
 }
@@ -765,9 +761,6 @@ async fn project_source(
                 let Ok(full) = std::str::from_utf8(&bytes) else {
                     return Ok(None);
                 };
-                if store.redact(full).await != full {
-                    return Ok(None);
-                }
                 let text = full;
                 files.insert(file.path.clone());
                 file_read = Some(file.clone());
@@ -789,11 +782,7 @@ async fn project_source(
             if &hash(&m.content) != digest {
                 return Ok(None);
             }
-            let redacted = store.redact(&m.content).await;
-            if redacted != m.content {
-                return Ok(None);
-            }
-            let Some(text) = redacted.get(*start..*end) else {
+            let Some(text) = m.content.get(*start..*end) else {
                 return Ok(None);
             };
             if !need.contains(id.as_str())

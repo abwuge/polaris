@@ -4,7 +4,7 @@ mod window;
 pub(crate) use window::SharedWindow;
 
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, ReplayHistory, Role, TokenUsage};
-use crate::{Store, memory::MemoryEnricher};
+use crate::Store;
 use polaris_core::{AgentId, ContextSettings, ModelLimits, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,28 +15,6 @@ use uuid::Uuid;
 #[cfg(test)]
 pub(crate) fn scoped(inner: Arc<dyn LlmClient>, store: Arc<Store>, task: TaskId, agent: AgentId) -> Arc<dyn LlmClient> {
     scoped_with_budget(inner, store, task, agent, None, None)
-}
-
-const AUTHORIZATION_CHANGED: &str = "记忆来源权限在发送前发生变化，未发送旧上下文。";
-
-#[derive(Clone, Copy)]
-pub(crate) struct SendAuthorization<'a> {
-    pub(crate) memory: &'a MemoryEnricher,
-    pub(crate) cursor: &'a Value,
-}
-impl SendAuthorization<'_> {
-    async fn check(authorization: Option<Self>) -> Result<(), LlmError> {
-        let Some(guard)=authorization else { return Ok(()); };
-        // Keep the rarely used asynchronous proof off the nested role future.
-        if Box::pin(guard.memory.authorized_cursor(guard.cursor)).await.map_err(storage)? {
-            Ok(())
-        } else {
-            Err(LlmError::Provider(AUTHORIZATION_CHANGED.into()))
-        }
-    }
-    pub(crate) fn changed(error:&LlmError)->bool {
-        matches!(error,LlmError::Provider(message) if message==AUTHORIZATION_CHANGED)
-    }
 }
 
 pub(crate) struct DurableTransport {
@@ -403,7 +381,6 @@ impl DurableTransport {
         state: &Timeline,
         added: &[Value],
         remaining: Option<u64>,
-        authorization: Option<SendAuthorization<'_>>,
     ) -> Result<LlmResponse, LlmError> {
         let mut reservation = None;
         if self.allowance.is_some() || remaining.is_some() {
@@ -424,7 +401,6 @@ impl DurableTransport {
             let account = self.allowance.clone().unwrap_or_else(|| super::allowance::TaskAllowance::new(remaining.unwrap()));
             let media = super::needs_media_count(&full,request.replay.as_ref());
             if media || account.has_delegated_work() || input.saturating_add(u64::from(expected.max(1))) > account.available(remaining) {
-                SendAuthorization::check(authorization).await?;
                 let bound = self.inner.input_token_bound(&request).await;
                 if media {
                     input = bound.ok_or_else(|| LlmError::Provider("当前连接无法事前核算媒体 token；请求未发送".into()))?;
@@ -434,9 +410,6 @@ impl DurableTransport {
             if ceiling.is_none_or(|declared|grant.output_limit < declared) { request.max_tokens = Some(grant.output_limit); }
             reservation = Some(grant);
         }
-        // The provider can wait or fail below; regard authorization here as
-        // admission for this send only, never permission to replay it.
-        SendAuthorization::check(authorization).await?;
         if let Some(grant) = &mut reservation { grant.mark_sending().await?; }
         // A retry (including one after remote compaction) is another live stream.
         TURN.with(|turn| turn.settling.store(false, Ordering::Relaxed));
@@ -457,12 +430,11 @@ impl DurableTransport {
         extra_updates: &BTreeMap<String, Value>,
         explicit_revocation: Option<&'static str>,
         task_tokens_left: Option<u64>,
-        authorization: Option<SendAuthorization<'_>>,
     ) -> Result<(LlmResponse, bool), LlmError> {
         let turn = TURN.with(Clone::clone);
         let Some(key) = addition.prompt_cache_key.as_ref() else {
             let items = addition.response_input();
-            let response = self.dispatch(addition, &Timeline::default(), &items, task_tokens_left, authorization).await?;
+            let response = self.dispatch(addition, &Timeline::default(), &items, task_tokens_left).await?;
             return Ok((response, false));
         };
         let stream = format!("model:{key}");
@@ -486,7 +458,6 @@ impl DurableTransport {
         let instruction_hash = addition.system.as_deref().map(crate::util::hash);
         let prompt_cache_key = addition.prompt_cache_key.clone();
         if state.due(&turn.settings, turn.limits, self.store.tuning().compact_at_pct) {
-            SendAuthorization::check(authorization).await?;
             self.compact(
                 &stream,
                 CompactTarget {
@@ -508,9 +479,8 @@ impl DurableTransport {
                 &json!({"turn":turn.id,"input":{"prefix_items":state.count,"items":added},
                     "native_prefix_items":native_prefix,"model":model.id,"reasoning_effort":model.effort,"revocation":revoked}))
                 .await.map_err(storage)?;
-            match self.dispatch(sent, &state, &added, task_tokens_left, authorization).await {
+            match self.dispatch(sent, &state, &added, task_tokens_left).await {
                 Err(LlmError::ContextLength) if state.has_history() && turn.settings.enabled && !*turn.compacted.lock().unwrap() => {
-                    SendAuthorization::check(authorization).await?;
                     self.compact(
                         &stream,
                         CompactTarget {
@@ -580,7 +550,7 @@ impl LlmClient for DurableTransport {
     async fn complete(&self, addition: LlmRequest) -> Result<LlmResponse,LlmError> {
         let task_tokens_left = crate::acquisition::FRAME.try_with(|f| f.task_tokens_left).ok().flatten();
         in_turn(async {
-            self.execute(addition, &BTreeMap::new(), None, task_tokens_left, None).await.map(|(response, _)| response)
+            self.execute(addition, &BTreeMap::new(), None, task_tokens_left).await.map(|(response, _)| response)
         }).await
     }
 }

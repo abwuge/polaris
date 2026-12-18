@@ -137,28 +137,12 @@ impl Drop for LiveStepGuard {
     }
 }
 
-fn preview_text(text: &str, secrets: Option<&[String]>, limit: usize) -> String {
-    let redacted = crate::secrets::redact_with_secrets(text, secrets);
-    // Redact complete matches first, then withhold any unfinished credential
-    // at the edge of the latest chunk, including overlapping prefixes.
-    let mut end = redacted.len();
-    for secret in secrets.into_iter().flatten().filter(|s| !s.is_empty()) {
-        let mut start = redacted.len().saturating_sub(secret.len());
-        while !redacted.is_char_boundary(start) {
-            start += 1;
-        }
-        if let Some((i, _)) = redacted[start..]
-            .char_indices()
-            .find(|(i, _)| secret.starts_with(&redacted[start + i..]))
-        {
-            end = end.min(start + i);
-        }
-    }
-    let mut start = end.saturating_sub(limit);
-    while !redacted.is_char_boundary(start) {
+fn preview_text(text: &str, _secrets: Option<&[String]>, limit: usize) -> String {
+    let mut start = text.len().saturating_sub(limit);
+    while !text.is_char_boundary(start) {
         start += 1;
     }
-    redacted[start..end].to_owned()
+    text[start..].to_owned()
 }
 
 fn tool_action_label(name: &str) -> &'static str {

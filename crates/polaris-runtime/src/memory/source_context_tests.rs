@@ -82,7 +82,7 @@ async fn two_distinct_sources_are_search_only_and_share_an_inflight_vector() {
     assert_eq!(s.calls(),2);
     assert_eq!(s.encoder.batches.lock().unwrap().as_slice(),[2]);
     let sent=s.encoder.passages.lock().unwrap().clone();
-    assert!(sent.contains(&"The audit failed: [REDACTED]".into()));
+    assert!(sent.contains(&"The audit failed: token=fictional".into()));
     assert!(sent.contains(&"CSV header was missing.".into()));
     assert_eq!(s.m.store.memory_record(&a.id).await.unwrap().content,"Keep the report local.");
     assert_eq!(s.m.store.memory_source_ids(&b.id).await.unwrap(),b.source_ids);

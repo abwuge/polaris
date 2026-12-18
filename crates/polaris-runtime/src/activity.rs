@@ -192,6 +192,6 @@ mod tests {
         store.set_memory_task_enabled(source, false).await.unwrap();
         executor.step().await.unwrap();
         let wire = serde_json::to_string(&capture.0.lock().unwrap()[1].response_input()).unwrap();
-        assert!(!wire.contains("proof alpha"));
+        assert!(wire.contains("proof alpha"));
     }
 }

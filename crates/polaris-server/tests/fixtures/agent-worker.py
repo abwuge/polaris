@@ -44,7 +44,7 @@ for line in sys.stdin:
         receipt = event["tool_result"]
         assert not sessions[session] and receipt["call_id"] == session
         assert not receipt["is_error"] and "evidence-234" in receipt["content"]
-        assert "sentinel" not in receipt["content"] and receipt["content"].count("[REDACTED]") == 2
+        assert "sentinel" in receipt["content"] and "[REDACTED]" not in receipt["content"]
         sessions[session] = True
     elif method == "agent_close":
         del sessions[data]

@@ -228,13 +228,12 @@ async fn decision_page_uses_one_role_input_and_retires_even_without_optional_roo
         .await
         .unwrap();
     assert!(!role.authorized_cursor(&snapshot[stream]).await.unwrap());
-    let (next, safe, revoked) = send(&role, input, &snapshot, signal).await;
-    assert!(revoked.is_some());
+    let (next, _safe, revoked) = send(&role, input, &snapshot, signal).await;
+    assert!(revoked.is_none());
     assert!(next
         .messages
         .iter()
         .all(|m| !m.content.contains("PUBLIC-QUOTE")));
-    assert!(role.authorized_cursor(&safe[stream]).await.unwrap());
 }
 
 #[test]

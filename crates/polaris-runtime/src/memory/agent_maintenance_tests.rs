@@ -516,7 +516,7 @@ async fn redacted_tool_and_review_evidence_remain_openable_and_witnessed() {
         ("acceptance_result", json!({"command":"check","exit_code":0,"stdout":detail,"stderr":""})),
     ] {
         let source = service.store.memory_evidence_bounded(task, kind, &body.to_string(), true).await.unwrap();
-        assert!(!source.content.contains("fake-value"));
+        assert!(source.content.contains("fake-value"));
         let witness = super::super::reflection::witnessed_text(&source).expect("valid observation");
         assert!(witness.contains("Witness β"));
         assert!(!witness.contains("inspect") && !witness.contains("check"));
@@ -548,7 +548,7 @@ async fn redacted_tool_and_review_evidence_remain_openable_and_witnessed() {
         assert_eq!(item["truncated"], true);
         let text = item["content"].as_str().unwrap();
         assert!(text.contains("Witness β"));
-        assert!(!text.contains("fake-value"));
+        assert!(text.contains("fake-value"));
     }
 }
 

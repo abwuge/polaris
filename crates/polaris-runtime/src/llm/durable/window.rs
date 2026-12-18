@@ -471,7 +471,6 @@ mod tests {
             &BTreeMap::new(),
             Some("revoked"),
             None,
-            None,
         ))
         .await
         .unwrap();
@@ -575,7 +574,6 @@ mod tests {
                 &BTreeMap::new(),
                 revoked,
                 None,
-                None,
             ))
             .await;
             assert!(
@@ -619,7 +617,6 @@ mod tests {
             request("new epoch".into()),
             &BTreeMap::new(),
             Some("revoked"),
-            None,
             None,
         ))
         .await

@@ -3,7 +3,7 @@
 //! state. Only a verified public antecedent can accompany a decision candidate.
 
 use super::{embedding::normalize, hash, reflection::witnessed_text, retrieval, scope, store, valid, MemoryService};
-use crate::{secrets::redact_with_secrets, store::Result};
+use crate::store::Result;
 use chrono::Utc;
 use polaris_core::{EmbeddingSettings, MemoryEvidence, MemoryRecord};
 use sqlx::Row;
@@ -141,8 +141,7 @@ impl crate::Store {
         let ids = serde_json::to_string(&ids)?;
         let rows = sqlx::query(LINKS).bind(&ids).fetch_all(&self.pool).await?;
         if rows.is_empty() { return Ok(HashMap::new()); }
-        let Some(secrets) = self.cached_secrets().await else { return Ok(HashMap::new()) };
-        let clean = |s: &str| redact_with_secrets(s, Some(&secrets));
+        let clean = |s: &str| s.to_owned();
         let mut pieces = BTreeMap::<usize,Vec<(String, String)>>::new();
         let mut keys = Vec::new();
         let mut antecedents = HashMap::new();
@@ -298,6 +297,7 @@ impl MemoryService {
 }
 
 impl SourceViews {
+    #[cfg(test)]
     pub(super) async fn recheck_disclosures(
         store: &crate::Store, task: polaris_core::TaskId, agent: polaris_core::AgentId, records: &[&MemoryRecord],
     ) -> Result<HashMap<String,Situation>> {

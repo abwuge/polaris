@@ -554,8 +554,92 @@ async fn delivered_shared_evidence_survives_query_change_restart_and_native_comp
     req.messages=vec![Message {role:Role::User,images:vec![],content:"after revocation".into()}];
     FRAME.scope(frame,client.complete(req)).await.unwrap();
     let requests = provider.requests.lock().unwrap();
-    assert!(requests[3].replay.is_none());
-    assert!(!serde_json::to_string(&requests[3].response_input()).unwrap().contains("UNIQUE_WIRE_MARKER"));
+    assert_eq!(requests[3].replay.as_ref(), Some(&third));
+}
+
+#[tokio::test]
+async fn bearer_code_snippet_in_historical_message_survives_json_envelope_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("bearer.db")).await.unwrap());
+    let workspace = dir.path().to_str().unwrap();
+    let service = MemoryService::new(store.clone(), dir.path().into());
+    let mut settings = store.load_app_settings().await.unwrap();
+    settings.memory.embedding.provider = None;
+    store.save_app_settings(&settings).await.unwrap();
+
+    let owner = store.queue_task("inspect auth code".into(), workspace, true).await.unwrap();
+    let owner_agent = store.agents(owner).await.unwrap()[0].id;
+    let code = "let bearer = value.strip_prefix(\"Bearer \");\nfn check(token: &str) -> bool { !token.is_empty() }";
+    let msg = store
+        .role_message(owner, owner_agent, vec![], polaris_core::ChatKind::Tool, code.into(), None)
+        .await
+        .unwrap();
+    let mut conn = store.pool.acquire().await.unwrap();
+    remember_tool(
+        &mut conn,
+        &msg,
+        ToolAcquisition {
+            file: None,
+            history: vec![],
+            intent: "读取 bearer token 校验代码".into(),
+        },
+    )
+    .await
+    .unwrap();
+    drop(conn);
+
+    let task = store.queue_task("inspect auth code".into(), workspace, true).await.unwrap();
+    let agent = store.agents(task).await.unwrap()[0].id;
+    let request = LlmRequest {
+        model: ModelId::new("test"),
+        system: None,
+        messages: vec![Message { role: Role::User, images: vec![], content: "读取 bearer token 校验代码".into() }],
+        tools: vec![],
+        replay: None,
+        context_items: vec![],
+        prompt_cache_key: Some("k".into()),
+        temperature: None,
+        max_tokens: None,
+    };
+    let acquired = FRAME
+        .scope(
+            Frame {
+                workspace: dir.path().into(),
+                need: "读取 bearer token 校验代码".into(),
+                ..Default::default()
+            },
+            prepare(
+                &service,
+                PrepareContext {
+                    task,
+                    agent,
+                    goal_id: store.get_task(task).await.unwrap().0.goal_id,
+                    workspace,
+                    settings: &settings.memory,
+                    enabled: true,
+                    cache: &DemandCache::default(),
+                    previous: &[],
+                },
+                &request,
+                Some(&MemoryLookup::Search {
+                    query: "读取 bearer token 校验代码".into(),
+                    after: None,
+                }),
+                crate::llm::capacity::Room {
+                    bytes: 64 * 1024,
+                    chars: 16 * 1024,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(!acquired.sources.is_empty());
+    assert!(acquired.sources[0].message.content.contains(r#"strip_prefix(\"Bearer \")"#));
+    assert!(
+        sources_authorized(&service, task, &acquired.sources, &settings.memory)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]

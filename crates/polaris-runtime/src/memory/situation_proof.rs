@@ -39,7 +39,7 @@ async fn situation_public_delivery_is_last_redacted_paragraph_only_rechecked_liv
     assert_eq!(a[&r.id].role, "historical_assistant");
     assert_eq!(
         a[&r.id].excerpt,
-        "The previous instance is unchanged. [REDACTED]"
+        "The previous instance is unchanged. token=fictional"
     );
     assert_ne!(a[&r.id].source_id, r.source_ids[0]);
     assert!(v

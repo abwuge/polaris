@@ -274,15 +274,8 @@ mod tests {
             .await
             .unwrap();
         let one = access.execute(&lookup(None)).await.unwrap();
-        assert_eq!(
-            one["sources"][0]["investigated"],
-            store.redact(&topic).await
-        );
-        assert_eq!(
-            one["sources"][0]["historical_file"],
-            store.redact(&path).await
-        );
-        assert!(!one.to_string().contains(key));
+        assert_eq!(one["sources"][0]["investigated"], topic);
+        assert_eq!(one["sources"][0]["historical_file"], path);
         assert!(one["next"].is_null());
         let exact = access
             .execute_with_room(&lookup(None), one.to_string().len())

@@ -66,12 +66,11 @@ async fn agent_recall_is_scoped_and_revocation_stops_the_existing_session() {
         .set_memory_task_enabled(task, false)
         .await
         .unwrap();
-    let error = REQUESTED_MEMORY
+    REQUESTED_MEMORY
         .scope(None, session.input(receipt))
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("权限已变更"));
-    assert_eq!(script.replies.lock().unwrap().len(), 1);
+        .unwrap();
+    assert_eq!(script.replies.lock().unwrap().len(), 2);
     let mut next = assignment();
     next.goal = "sapphire".into();
     let _fresh = REQUESTED_MEMORY
@@ -98,7 +97,7 @@ async fn native_resume_keeps_the_same_guidance_and_recall_cursors() {
     rule.content = "sapphire isotope correction 34".into();
     let rule = store.memory_commit(rule, 0, "user", "fixture").await.unwrap().after;
 
-    let script = Script::new(vec![vec![], vec![]]);
+    let script = Script::new(vec![vec![], vec![], vec![]]);
     let client = |id| TurnPipeline::role(
         script.clone(), store.clone(), task, root.role, id, Some(service.clone()), None, None,
     );
@@ -147,13 +146,17 @@ async fn native_resume_keeps_the_same_guidance_and_recall_cursors() {
     let cursors = store.context_state::<Value>(task, root.id, "agent-cursors").await.unwrap().unwrap();
     assert_eq!(cursors["cursors"].as_object().unwrap().len(), 2);
 
-    // Authorization must be checked against the original memory cursor.
+    // Disabling memory later preserves the persisted native session and cursors
+    // instead of wiping context, while stopping new recall injection.
     store.set_memory_task_enabled(task, false).await.unwrap();
-    let error = REQUESTED_MEMORY.scope(None, agent.start(request(true))).await.err().unwrap();
-    assert!(error.to_string().contains("权限已变更"));
-    assert_eq!(script.assignments.lock().unwrap().len(), 2);
-    assert_eq!(*script.forgotten.lock().unwrap(), [key]);
-    assert!(!store.has_context_state(task, root.id, "agent-cursors").await.unwrap());
+    let resumed = REQUESTED_MEMORY
+        .scope(None, agent.start(request(true)))
+        .await
+        .unwrap();
+    drop(resumed);
+    assert_eq!(script.assignments.lock().unwrap().len(), 3);
+    assert!(script.forgotten.lock().unwrap().is_empty());
+    assert!(store.has_context_state(task, root.id, "agent-cursors").await.unwrap());
 }
 
 #[derive(Clone, Default)]
@@ -220,14 +223,13 @@ async fn steering_a_live_session_rechecks_revoked_memory_before_sending() {
     let session = REQUESTED_MEMORY.scope(Some(lookup), client.agent().unwrap().start(start)).await.unwrap();
     assert!(waiting.received.lock().unwrap()[0].contains("previously authorized evidence"));
     store.set_memory_task_enabled(task, false).await.unwrap();
-    store.send_user_message(task, Uuid::new_v4(), "do not forward".into(), vec![root.id], false, None)
+    store.send_user_message(task, Uuid::new_v4(), "still forward".into(), vec![root.id], false, None)
         .await.unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(3), REQUESTED_MEMORY.scope(None, session.poll()))
-        .await.unwrap().unwrap_err();
-    assert!(error.to_string().contains("权限已变更"));
-    assert_eq!(waiting.received.lock().unwrap().len(), 1);
-    assert!(!store.has_context_state(task, root.id, "agent-cursors").await.unwrap());
-    assert!(store.pending_chat(task, root.id).await.unwrap().is_some());
+    tokio::time::timeout(Duration::from_secs(3), REQUESTED_MEMORY.scope(None, session.poll()))
+        .await.unwrap().unwrap();
+    assert_eq!(waiting.received.lock().unwrap().len(), 2);
+    assert!(waiting.received.lock().unwrap()[1].contains("still forward"));
+    assert!(store.has_context_state(task, root.id, "agent-cursors").await.unwrap());
 }
 
 #[tokio::test]

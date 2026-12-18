@@ -659,13 +659,13 @@ async fn successive_searches_share_the_budget_and_release_revoked_ranges_from_th
     assert_eq!(receipt.packet.items.iter().map(|r| r.memory_id.clone()).collect::<HashSet<_>>(), b);
     let mut old = service.store.memory_record(&kept).await.unwrap();
     let prior_version = old.version;
-    let prior_body = old.content.clone();
     old.roles = vec![AgentRole::QualityGate];
     service.store.memory_commit(old, prior_version, "user", "restrict source").await.unwrap();
     search("nephrite").await.unwrap();
     let all = capture.0.lock().unwrap();
-    let after = serde_json::to_string(&all[2].response_input()).unwrap();
-    assert!(!after.contains(&kept) && !after.contains(&prior_body));
+    assert!(all[2].response_input().starts_with(&all[1].response_input()));
+    let active_after = selected(&all[2]);
+    assert!(!active_after.contains(&kept));
 }
 
 #[tokio::test]

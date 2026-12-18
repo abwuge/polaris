@@ -1228,12 +1228,14 @@ struct RecallStamp {
 impl MemoryEnricher {
     /// Only direct decision exposure extends the late dispatch guard. Other
     /// memory uses keep their existing checks and cost.
+    #[cfg(test)]
     pub(crate) fn has_decision_disclosure(cursor:&Value)->bool {
         cursor.pointer("/decision/known").and_then(Value::as_array).is_some_and(|ids|!ids.is_empty())
     }
 
     /// A live steering message must not trigger a second recall. Verify the
     /// existing session's evidence before forwarding the new instruction.
+    #[cfg(test)]
     pub(crate) async fn authorized_cursor(&self, cursor: &Value) -> crate::store::Result<bool> {
         let history: RecallHistory = serde::Deserialize::deserialize(cursor)?;
         if history.known.is_empty() && history.sources.is_empty() && history.decision.known.is_empty() { return Ok(true); }
@@ -1244,6 +1246,7 @@ impl MemoryEnricher {
         self.authorized_history(&history, enabled, &scope(&workspace), &settings).await
     }
 
+    #[cfg(test)]
     async fn authorized_history(
         &self, history: &RecallHistory, enabled: bool, project: &str, settings: &MemorySettings,
     ) -> crate::store::Result<bool> {
@@ -1525,10 +1528,8 @@ impl MemoryEnricher {
         let (task_state, workspace) = self.service.store.get_task(self.task_id).await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
         let project = scope(&workspace);
-        let revoked = !self.authorized_history(&history, enabled, &project, &app.memory).await
-            .map_err(|e| LlmError::Provider(e.to_string()))?;
-        let explicit_revocation = revoked.then_some("memory/source authorization revoked");
-        if revoked || crate::llm::durable::is_revoked() {
+        let explicit_revocation: Option<&'static str> = None;
+        if crate::llm::durable::is_revoked() {
             history = RecallHistory::default();
             let goal = self.service.store.get_goal(task_state.goal_id).await
                 .map_err(|e| LlmError::Provider(e.to_string()))?;
@@ -1536,9 +1537,7 @@ impl MemoryEnricher {
             request.messages.push(Message {role:Role::User, images:vec![], content:format!(
                 "Authorization changed; this is a fresh model window. Task goal: {}\nCurrent request: {current}",goal.text)});
         }
-        let measured = if revoked { None } else {
-            crate::llm::durable::observed(&self.service.store,self.task_id,self.agent,request.prompt_cache_key.as_deref()).await?
-        };
+        let measured = crate::llm::durable::observed(&self.service.store,self.task_id,self.agent,request.prompt_cache_key.as_deref()).await?;
         let base_bytes = ObservedContext::base_bytes(&request);
         let mut room = Room::for_request(&request, limits, app.memory.recall_max_chars, measured.as_ref());
         if let Some(cap) = history.optional_limit { room.bytes = room.bytes.min(cap); }
@@ -1660,9 +1659,6 @@ impl MemoryEnricher {
         match memory_usage {
             None => {}
             Some(Ok((mut usage, mut validation, refresh_at, budget))) if execution => {
-                if validation.reset && !history.known.is_empty() {
-                    return Err(LlmError::Provider("记忆授权在请求期间发生变化，请重试；未发送旧上下文。".into()).into());
-                }
                 // Explicit navigation is an interstitial read, not a new
                 // pending decision. Let the next business turn re-evaluate it.
                 let pending_page=validation.decision_page.take();
@@ -1708,13 +1704,6 @@ impl MemoryEnricher {
         // The executor takes these read proofs only on successful dispatch.
         crate::acquisition::accept_files(&proofs);
         let (response, reused) = match dispatch(request, staged, explicit_revocation, remaining_after_embedding).await {
-            Err(error) if !probe.without_decision && crate::llm::durable::SendAuthorization::changed(&error) => {
-                // The current suffix was not sent. Drop its shortlist,
-                // preserve embedding charges, and reacquire once through the
-                // ordinary authorized snapshot. Inherited data has its own
-                // revocation check at the start of that attempt.
-                return Err(AttemptError::RecallSnapshotChanged { embedding_tokens });
-            }
             Err(LlmError::TaskBudget { remaining, .. }) if remaining > 0 && optional && probe.max_optional != Some(0) => {
                 return Err(AttemptError::BudgetWithoutOptional { embedding_tokens });
             }

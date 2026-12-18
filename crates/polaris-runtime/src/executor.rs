@@ -1056,14 +1056,6 @@ impl Executor {
                         }
                         continue;
                     }
-                    Err(LlmError::Provider(message))
-                        if message == crate::llm::pipeline::agent::AGENT_CONTEXT_REVOKED =>
-                    {
-                        self.assignment = None;
-                        self.state.agent_session = None;
-                        self.checkpoint(None::<&()>, None).await?;
-                        return Err(LlmError::Provider(message).into());
-                    }
                     Err(LlmError::Transient {
                         kind,
                         retry_after,

@@ -8,7 +8,7 @@ use polaris_core::{AgentId, AgentRole, TaskId};
 use serde_json::Value;
 
 use super::allowance::TaskAllowance;
-use super::durable::{DurableTransport,SendAuthorization};
+use super::durable::DurableTransport;
 use super::{LlmClient, LlmError, LlmRequest, LlmResponse, ModelId};
 use crate::memory::{MemoryEnricher, MemoryService};
 use crate::Store;
@@ -83,11 +83,6 @@ impl TurnPipeline {
         revoked: Option<&'static str>,
         task_tokens_left: Option<u64>,
     ) -> Result<(LlmResponse, bool), LlmError> {
-        let authorization = self.memory.as_deref().zip(request.prompt_cache_key.as_ref())
-            .and_then(|(memory,key)| {
-                let cursor=staged.get(&format!("memory:{key}"))?;
-                MemoryEnricher::has_decision_disclosure(cursor).then_some(SendAuthorization{memory,cursor})
-            });
         if self.retry {
             // Each retransmission crosses the same durable pre-dispatch boundary.
             super::retry::retry(
@@ -99,14 +94,13 @@ impl TurnPipeline {
                         staged,
                         revoked,
                         task_tokens_left,
-                        authorization,
                     )
                 },
             )
             .await
         } else {
             self.transport
-                .execute(request, staged, revoked, task_tokens_left, authorization)
+                .execute(request, staged, revoked, task_tokens_left)
                 .await
         }
     }

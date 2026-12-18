@@ -295,10 +295,13 @@ mod tests {
         let same = peers.iter().find(|peer| peer.task_id == same).unwrap();
         assert_eq!(same.status, PeerStatus::Running);
         assert!(same.same_workspace);
-        assert!(same.goal.starts_with("Review [REDACTED] "));
+        assert!(same.goal.starts_with("Review password=example-secret "));
         assert_eq!(same.goal.chars().count(), 160);
         assert!(same.goal.ends_with('…'));
-        assert_eq!(same.title.as_deref(), Some("Fix [REDACTED]"));
+        assert_eq!(
+            same.title.as_deref(),
+            Some("Fix Bearer example-title-secret")
+        );
         let linked = peers.iter().find(|peer| peer.task_id == linked).unwrap();
         assert_eq!(linked.status, PeerStatus::Running);
         assert!(!linked.same_workspace);

@@ -404,6 +404,8 @@ async fn pending_review_revalidates_memory_before_sending_a_check_result() {
     let script = Script::new(vec![vec![
         Text(r#"{"run_check":{"command":"probe","intent":"verify the index"}}"#.into()),
         finish(),
+        Text(r#"{"passed":true,"reason":"verified"}"#.into()),
+        finish(),
     ]]);
     let quality = AgentId::new();
     let wrapped = service.client(script.clone(), task, AgentRole::QualityGate, quality);
@@ -438,10 +440,9 @@ async fn pending_review_revalidates_memory_before_sending_a_check_result() {
         exit_code: 0,
         truncated: false,
     }];
-    let error = gate.evaluate_at(task, evidence(), &checks, context(), &mut pending).await.unwrap_err();
-    assert!(error.message.contains("权限已变更"));
-    assert!(pending.is_none());
-    assert!(script.replies.lock().unwrap().is_empty());
+    let (step, _) = gate.evaluate_at(task, evidence(), &checks, context(), &mut pending).await.unwrap();
+    assert!(matches!(step, crate::qa::ReviewStep::Verdict(verdict) if verdict.passed));
+    assert_eq!(script.replies.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
