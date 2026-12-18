@@ -2,7 +2,7 @@
 //! execution when the main window is closed.
 
 use std::mem::{size_of, zeroed};
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 use std::sync::OnceLock;
 
 use tao::event_loop::EventLoopProxy;
@@ -55,12 +55,12 @@ impl WindowsTray {
                 0,
                 0,
                 0,
-                null_mut(),
-                null_mut(),
+                0,
+                0,
                 hinstance,
                 null(),
             );
-            if hwnd.is_null() {
+            if hwnd == 0 {
                 return None;
             }
 
@@ -70,7 +70,7 @@ impl WindowsTray {
             nid.uID = TRAY_ICON_ID;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = TRAY_CALLBACK_MSG;
-            nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+            nid.hIcon = LoadIconW(0, IDI_APPLICATION);
             let tip = wide_null("Polaris — Running in Background");
             let len = tip.len().min(nid.szTip.len());
             nid.szTip[..len].copy_from_slice(&tip[..len]);
@@ -142,7 +142,7 @@ unsafe extern "system" fn tray_wnd_proc(
 
 unsafe fn show_context_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
-    if menu.is_null() {
+    if menu == 0 {
         return;
     }
     let _ = AppendMenuW(
