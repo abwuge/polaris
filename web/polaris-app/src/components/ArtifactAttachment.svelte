@@ -246,7 +246,14 @@
 </figure>
 
 {#if visual && url}
-  <dialog bind:this={dialog} aria-label={artifact.name} class="original">
+  <dialog
+    bind:this={dialog}
+    aria-label={artifact.name}
+    class="original"
+    onclick={(event) => {
+      if (event.target === dialog) dialog?.close();
+    }}
+  >
     <div class="original-header">
       <strong>{artifact.name}</strong>
       <button type="button" class="sm ghost" aria-label={t("artifact.closeOriginal")} onclick={() => dialog?.close()}>

@@ -791,8 +791,12 @@ async fn info_handler(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+const MAX_WS_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
+
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
+    ws.max_frame_size(MAX_WS_PAYLOAD_BYTES)
+        .max_message_size(MAX_WS_PAYLOAD_BYTES)
+        .on_upgrade(move |socket| handle_ws(socket, state))
 }
 
 fn init_tracing() {

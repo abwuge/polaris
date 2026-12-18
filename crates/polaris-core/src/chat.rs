@@ -38,8 +38,8 @@ pub struct ChatQuote {
     pub text: String,
 }
 
-pub const MAX_IMAGE_COUNT: usize = 4;
-pub const MAX_IMAGE_ENCODED_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_IMAGE_COUNT: usize = 12;
+pub const MAX_IMAGE_ENCODED_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -82,13 +82,13 @@ impl ImageAttachment {
 
 pub fn validate_images(images: &[ImageAttachment]) -> Result<(), &'static str> {
     if images.len() > MAX_IMAGE_COUNT {
-        return Err("每条消息最多可附加 4 张图片");
+        return Err("每条消息最多可附加 12 张图片");
     }
     if images.iter().map(|image| image.data.len()).sum::<usize>() > MAX_IMAGE_ENCODED_BYTES {
-        return Err("图片编码后合计不能超过 2 MiB；请缩小图片或移除部分图片");
+        return Err("图片编码后合计不能超过 64 MiB；请缩小图片或移除部分图片");
     }
     for image in images {
-        let invalid = "图片无效或尺寸过大；请重新粘贴不超过 4096 × 4096 的 PNG、JPEG 或 WebP 图片";
+        let invalid = "图片无效或尺寸过大；请重新粘贴不超过 16384 × 16384 的 PNG、JPEG 或 WebP 图片";
         let bytes = STANDARD.decode(&image.data).map_err(|_| invalid)?;
         let format = image.mime.format();
         if image::guess_format(&bytes).ok() != Some(format) {
@@ -96,9 +96,9 @@ pub fn validate_images(images: &[ImageAttachment]) -> Result<(), &'static str> {
         }
         let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        limits.max_alloc = Some(64 * 1024 * 1024);
+        limits.max_image_width = Some(16384);
+        limits.max_image_height = Some(16384);
+        limits.max_alloc = Some(256 * 1024 * 1024);
         reader.limits(limits);
         reader.decode().map_err(|_| invalid)?;
     }
@@ -266,7 +266,7 @@ mod image_tests {
         };
         assert!(validate_images(&[large.clone(), large])
             .unwrap_err()
-            .contains("2 MiB"));
+            .contains("64 MiB"));
         assert!(validate_images(&[ImageAttachment {
             mime: ImageMime::Jpeg,
             ..valid.clone()
@@ -277,5 +277,36 @@ mod image_tests {
             ..valid
         }])
         .is_err());
+    }
+
+    #[test]
+    fn accepts_valid_images_exceeding_two_mib_encoded() {
+        // Generate an incompressible 900x900 RGB PNG (> 2 MiB base64 encoded).
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let width = 900u32;
+        let height = 900u32;
+        let mut raw = vec![0u8; (width * height * 3) as usize];
+        for byte in &mut raw {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = (state >> 56) as u8;
+        }
+        let img = image::RgbImage::from_raw(width, height, raw).unwrap();
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let encoded = STANDARD.encode(&png_bytes);
+        assert!(
+            encoded.len() > 2 * 1024 * 1024,
+            "expected > 2 MiB encoded PNG, got {} bytes",
+            encoded.len()
+        );
+        let attachment = ImageAttachment {
+            mime: ImageMime::Png,
+            data: encoded,
+        };
+        assert!(validate_images(&[attachment]).is_ok());
     }
 }
