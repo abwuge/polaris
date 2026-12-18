@@ -237,7 +237,7 @@ export class ToolGroupState {
 }
 
 export class Session {
-  view = $state<View>("tasks");
+  #view = $state<View>("tasks");
   settingsTab = $state<SettingsTab>("models");
   connection = $state<"idle" | "connecting" | "connected" | "failed">("idle");
   connectionName = $state("");
@@ -259,10 +259,35 @@ export class Session {
   #status = $state("");
   #ignored = new SvelteMap<string, string>();
   selected = $state<string | null>(null);
-  archiveOpen = $state(false);
+  #archiveOpen = $state(false);
+  #navigationRevision = 0;
   sourceMessage = $state<string | null>(null);
   focusTaskGoal = $state(false);
   updating = $state(false);
+
+  get view(): View {
+    return this.#view;
+  }
+  set view(next: View) {
+    if (this.#view !== next) {
+      this.#view = next;
+      this.#navigationRevision++;
+    }
+  }
+
+  get archiveOpen(): boolean {
+    return this.#archiveOpen;
+  }
+  set archiveOpen(next: boolean) {
+    if (this.#archiveOpen !== next) {
+      this.#archiveOpen = next;
+      this.#navigationRevision++;
+    }
+  }
+
+  get navigationRevision(): number {
+    return this.#navigationRevision;
+  }
 
   // Only project the current outcome as completed; never change execution history.
   tasks = $derived(this.#rows.map((row): TaskRow =>
@@ -466,7 +491,6 @@ export class Session {
   #seenAutonomousProfile = "";
   #seenAutonomousIds = new Set<string>();
   #seenAutonomousSeeded = false;
-  #suppressTaskStartedNav = 0;
   #notificationPermissionRequested = false;
   #unconfirmedWork = new Set<UnconfirmedWork>();
   // Project selection is a user preference, not a side effect of a task
@@ -782,6 +806,9 @@ export class Session {
     }
   }
   clearTask(): void {
+    if (this.selected !== null) {
+      this.#navigationRevision++;
+    }
     this.selected = null;
     this.taskMemory = null;
     this.#chatRefresh = null;
@@ -810,6 +837,7 @@ export class Session {
     this.view = "settings";
   }
   newTask(): void {
+    this.#navigationRevision++;
     this.archiveOpen = false;
     if (this.selected) {
       this.send({ type: "unsubscribe_task", task_id: this.selected });
@@ -818,6 +846,7 @@ export class Session {
     this.view = "tasks";
   }
   openTask(id: string, message: string | null = null): void {
+    this.#navigationRevision++;
     this.view = "tasks";
     this.sourceMessage = message;
     this.focusTaskGoal = false;
@@ -1068,6 +1097,7 @@ export class Session {
     this.autonomousAlert = null;
   }
   openAutonomousItem(itemId?: string | null): void {
+    this.#navigationRevision++;
     this.autonomousAlert = null;
     this.view = "tasks";
     this.archiveOpen = false;
@@ -1288,7 +1318,6 @@ export class Session {
     );
   }
   async startAutonomousOnboarding(initialMessage?: string): Promise<string | null> {
-    this.#suppressTaskStartedNav++;
     try {
       const workspace = this.projectWorkspace.trim();
       const message = initialMessage?.trim();
@@ -1303,8 +1332,6 @@ export class Session {
     } catch (error) {
       this.fail(error);
       return null;
-    } finally {
-      this.#suppressTaskStartedNav = Math.max(0, this.#suppressTaskStartedNav - 1);
     }
   }
   async dismissAutonomousOnboarding(): Promise<boolean> {
@@ -1361,7 +1388,6 @@ export class Session {
     note?: string,
     requestId?: string,
   ): Promise<string | null> {
-    this.#suppressTaskStartedNav++;
     try {
       const result = await this.request({
         type: "act_on_autonomous_item",
@@ -1381,8 +1407,6 @@ export class Session {
     } catch (error) {
       this.fail(error);
       return null;
-    } finally {
-      this.#suppressTaskStartedNav = Math.max(0, this.#suppressTaskStartedNav - 1);
     }
   }
   #subscribeMiniChat(state: MiniChatState): void {
@@ -1818,14 +1842,7 @@ export class Session {
         this.#refreshCommand({ type: "get_autonomous_snapshot" });
         break;
       case "task_started":
-        if (this.#suppressTaskStartedNav > 0) {
-          this.#refreshCommand({ type: "list_tasks" });
-        } else {
-          this.archiveOpen = false;
-          this.view = "tasks";
-          this.openTask(event.task_id);
-          this.#refreshCommand({ type: "list_tasks" });
-        }
+        this.#refreshCommand({ type: "list_tasks" });
         break;
       case "task_snapshot":
         if (this.selected === event.task_id) {

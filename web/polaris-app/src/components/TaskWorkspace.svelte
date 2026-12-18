@@ -321,12 +321,21 @@
     if (!taskId || !session.ready || retrying) return;
     retrying = true;
     retryError = "";
+    const nav = session.navigationRevision;
     try {
-      await session.request({
+      const result = await session.request({
         type: session.status === "failed" ? "retry_task" : "resume_task",
         request_id: crypto.randomUUID(),
         task_id: taskId,
       });
+      if (
+        result.type === "task_started" &&
+        result.task_id !== taskId &&
+        session.navigationRevision === nav &&
+        session.selected === taskId
+      ) {
+        onOpen(result.task_id);
+      }
     } catch (error) {
       retryError = connectionDetailLabel(
         error instanceof Error ? error.message : String(error),

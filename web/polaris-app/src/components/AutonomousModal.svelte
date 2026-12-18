@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import {
     ArrowUp,
     ArrowUpRight,
@@ -378,12 +378,18 @@
     }
   }
 
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+  });
+
   async function handleDecisionSubmit(): Promise<void> {
     if (!liveItem || busy) return;
     const submission = submissionPreview;
 
     if (liveItem.kind === "preview") {
       busy = true;
+      const nav = session.navigationRevision;
       try {
         const action = hasCustomNoteOnly ? "reply" : "accept";
         const started = await session.actOnAutonomousItem(
@@ -392,8 +398,8 @@
           submission,
           crypto.randomUUID(),
         );
-        onClose();
-        if (started) onOpen(started);
+        if (!destroyed) onClose();
+        if (started && !destroyed && session.navigationRevision === nav) onOpen(started);
       } finally {
         busy = false;
       }
@@ -406,6 +412,7 @@
         return;
       }
       busy = true;
+      const nav = session.navigationRevision;
       try {
         const started = await session.actOnAutonomousItem(
           liveItem.id,
@@ -413,8 +420,8 @@
           submission,
           crypto.randomUUID(),
         );
-        onClose();
-        if (started) onOpen(started);
+        if (!destroyed) onClose();
+        if (started && !destroyed && session.navigationRevision === nav) onOpen(started);
       } finally {
         busy = false;
       }
@@ -428,6 +435,7 @@
       return;
     }
     busy = true;
+    const nav = session.navigationRevision;
     try {
       const started = await session.actOnAutonomousItem(
         liveItem.id,
@@ -435,8 +443,8 @@
         undefined,
         crypto.randomUUID(),
       );
-      onClose();
-      if (started) onOpen(started);
+      if (!destroyed) onClose();
+      if (started && !destroyed && session.navigationRevision === nav) onOpen(started);
     } finally {
       busy = false;
     }

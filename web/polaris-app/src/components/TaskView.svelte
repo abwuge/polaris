@@ -110,8 +110,10 @@
     if (!canStart) return;
     const submitted = draft;
     submitted.busy = true;
-    const ok = await session.perform(() =>
-      session.request({
+    const nav = session.navigationRevision;
+    let startedTaskId: string | null = null;
+    const ok = await session.perform(async () => {
+      const result = await session.request({
         type: "start_task",
         request_id: crypto.randomUUID(),
         goal: submitted.goal.trim(),
@@ -120,14 +122,26 @@
         temporary: submitted.temporary,
         reasoning,
         ...(clipboard.images.length ? { images: [...clipboard.images] } : {}),
-      }),
-    );
+      });
+      if (result.type === "task_started") {
+        startedTaskId = result.task_id;
+      }
+    });
     if (ok) {
       submitted.goal = "";
       submitted.clipboard.clear();
       submitted.useMemory = true;
       submitted.temporary = false;
       submitted.allRoles = false;
+      if (
+        startedTaskId &&
+        session.navigationRevision === nav &&
+        session.view === "tasks" &&
+        session.selected === null
+      ) {
+        session.archiveOpen = false;
+        onOpen(startedTaskId);
+      }
     }
     submitted.busy = false;
   }
