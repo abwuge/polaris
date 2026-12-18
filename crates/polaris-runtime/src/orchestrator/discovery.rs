@@ -238,7 +238,9 @@ impl RunContext {
                                 delay_ms = wait.delay.as_millis(),
                                 "retrying shared discovery start after transient failure"
                             );
-                            tokio::time::sleep(wait.delay).await;
+                            if !crate::llm::retry::sleep_for_retry(wait.delay).await {
+                                return Err(OrchestratorError::PausedForUpdate);
+                            }
                             continue;
                         }
                         return Err(RoleError::new(LlmError::transient_with_retry(kind, retry_after, detail).to_string()).into());
@@ -337,7 +339,9 @@ impl RunContext {
             }
             if let Some(delay) = retry_delay {
                 drop(seed);
-                tokio::time::sleep(delay).await;
+                if !crate::llm::retry::sleep_for_retry(delay).await {
+                    return Err(OrchestratorError::PausedForUpdate);
+                }
                 continue;
             }
         }

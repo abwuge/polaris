@@ -96,7 +96,12 @@ pub(super) async fn review(
                         );
                         *session = None;
                         next_input = submission(true);
-                        tokio::time::sleep(wait.delay).await;
+                        if !crate::llm::retry::sleep_for_retry(wait.delay).await {
+                            return Err(RoleError::from_model(
+                                LlmError::transient_with_retry(kind, retry_after, detail),
+                                total_usage,
+                            ));
+                        }
                         continue;
                     }
                     Err(error) => {
@@ -153,7 +158,12 @@ pub(super) async fn review(
                                 delay_ms = wait.delay.as_millis(),
                                 "retrying quality gate agent start"
                             );
-                            tokio::time::sleep(wait.delay).await;
+                            if !crate::llm::retry::sleep_for_retry(wait.delay).await {
+                                return Err(RoleError::from_model(
+                                    LlmError::transient_with_retry(kind, retry_after, detail),
+                                    total_usage,
+                                ));
+                            }
                             continue;
                         }
                         Err(error) => return Err(RoleError::from_model(error, total_usage)),
@@ -191,7 +201,12 @@ pub(super) async fn review(
                     );
                     *session = None;
                     next_input = submission(true);
-                    tokio::time::sleep(wait.delay).await;
+                    if !crate::llm::retry::sleep_for_retry(wait.delay).await {
+                        return Err(RoleError::from_model(
+                            LlmError::transient_with_retry(kind, retry_after, detail),
+                            total_usage,
+                        ));
+                    }
                     continue;
                 }
                 Err(error @ LlmError::Incomplete { usage }) => {

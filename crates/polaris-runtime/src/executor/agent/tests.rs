@@ -836,3 +836,125 @@ async fn transient_failure_during_boundary_acknowledgement_preserves_validated_s
     assert_eq!(executor.terminal_summary().as_deref(), Some("all good"));
     assert_eq!(client.assignments.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn live_session_empty_followup_after_boundary_sends_continuation_message_instead_of_deadlocking() {
+    use polaris_plugin_sdk::agent::{AgentAssignment, AgentClient, AgentSession};
+    use std::sync::Mutex;
+    use tokio::sync::mpsc;
+
+    struct TurnGatedSession {
+        inputs: Arc<Mutex<Vec<AgentInput>>>,
+        turn_tx: Mutex<Option<mpsc::UnboundedSender<()>>>,
+        turn_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<()>>,
+        turns: Arc<Mutex<VecDeque<Vec<AgentEvent>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentSession for TurnGatedSession {
+        async fn input(&self, input: AgentInput) -> anyhow::Result<()> {
+            let starts_turn = matches!(input, AgentInput::Message { .. } | AgentInput::ToolResult { .. });
+            self.inputs.lock().unwrap().push(input);
+            if starts_turn {
+                if let Some(tx) = self.turn_tx.lock().unwrap().as_ref() {
+                    let _ = tx.send(());
+                }
+            }
+            Ok(())
+        }
+
+        async fn poll(&self) -> anyhow::Result<Vec<AgentEvent>> {
+            // Only yield events when a prompt/tool-result turn is actually in flight,
+            // matching real agy ACP behavior where idle sessions block on messages.recv().
+            let _ = self.turn_rx.lock().await.recv().await;
+            let batch = self.turns.lock().unwrap().pop_front().unwrap_or_default();
+            Ok(batch)
+        }
+    }
+
+    struct TurnGatedClient {
+        starts: Arc<Mutex<Vec<AgentAssignment>>>,
+        inputs: Arc<Mutex<Vec<AgentInput>>>,
+        turns: Arc<Mutex<VecDeque<Vec<AgentEvent>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::LlmClient for TurnGatedClient {
+        async fn complete(&self, _: crate::llm::LlmRequest) -> std::result::Result<crate::llm::LlmResponse, LlmError> {
+            unreachable!()
+        }
+        fn agent(&self) -> Option<&dyn AgentClient> {
+            Some(self)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentClient for TurnGatedClient {
+        async fn start(&self, assignment: AgentAssignment) -> anyhow::Result<Box<dyn AgentSession>> {
+            self.starts.lock().unwrap().push(assignment);
+            let (turn_tx, turn_rx) = mpsc::unbounded_channel();
+            // `start()` submits the initial prompt.
+            turn_tx.send(()).unwrap();
+            Ok(Box::new(TurnGatedSession {
+                inputs: self.inputs.clone(),
+                turn_tx: Mutex::new(Some(turn_tx)),
+                turn_rx: tokio::sync::Mutex::new(turn_rx),
+                turns: self.turns.clone(),
+            }))
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let client = Arc::new(TurnGatedClient {
+        starts: Arc::new(Mutex::new(Vec::new())),
+        inputs: Arc::new(Mutex::new(Vec::new())),
+        turns: Arc::new(Mutex::new(VecDeque::from([
+            // Turn 1: agent submits `done`.
+            vec![tool("done-1", "done", json!({"summary":"first submission"}))],
+            // Boundary ack finishes Turn 1 cleanly.
+            vec![finish()],
+            // Turn 2: after proposal cleared (e.g. request_revision changed with empty pending_input),
+            // agent must receive a continuation message so Turn 2 starts and completes.
+            vec![tool("done-2", "done", json!({"summary":"second submission"}))],
+            vec![finish()],
+        ]))),
+    });
+
+    let mut executor = Executor::new(
+        client.clone(),
+        ModelId::new("agent"),
+        work.path().into(),
+        "test role".into(),
+        vec![],
+    );
+
+    // Step 1: `done` runs acknowledge_boundary -> live session is now idle (turn_active=false).
+    let (plan1, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        executor.decide_step(None),
+    )
+    .await
+    .expect("first turn must not hang")
+    .unwrap();
+    assert!(matches!(plan1.steps.as_slice(), [ExecutorStep::Done { summary }] if summary == "first submission"));
+
+    // Simulate orchestrator clearing proposal and looping back with no pending_input / no pending_call.
+    let (plan2, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        executor.decide_step(None),
+    )
+    .await
+    .expect("empty follow-up on live idle session must not deadlock")
+    .unwrap();
+    assert!(matches!(plan2.steps.as_slice(), [ExecutorStep::Done { summary }] if summary == "second submission"));
+
+    assert_eq!(client.starts.lock().unwrap().len(), 1, "must reuse the live session");
+    let inputs = client.inputs.lock().unwrap();
+    assert!(
+        inputs.iter().any(|input| matches!(
+            input,
+            AgentInput::Message { text, .. } if text == "Continue from the current state."
+        )),
+        "expected continuation message on empty follow-up, got: {inputs:?}"
+    );
+}

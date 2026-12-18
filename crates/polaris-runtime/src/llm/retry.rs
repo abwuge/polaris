@@ -4,15 +4,68 @@ use super::{CompactResponse, LlmClient, LlmRequest, LlmResponse};
 #[cfg(test)]
 use async_trait::async_trait;
 use polaris_core::{AgentId, RuntimeTuning, TaskId};
-#[cfg(test)]
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::{
     future::Future,
     hash::{BuildHasher, RandomState},
     time::Duration,
 };
+use tokio::sync::watch;
 #[cfg(test)]
 use tokio::time::{sleep_until, Instant};
+
+#[derive(Clone)]
+pub(crate) struct UpdateScope {
+    signal: watch::Receiver<bool>,
+    interrupted: Arc<AtomicBool>,
+}
+
+impl UpdateScope {
+    pub(crate) fn new(signal: watch::Receiver<bool>) -> Self {
+        Self {
+            signal,
+            interrupted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn take_interrupted(&self) -> bool {
+        self.interrupted.swap(false, Ordering::AcqRel)
+    }
+}
+
+tokio::task_local! {
+    static UPDATE_SCOPE: UpdateScope;
+}
+
+pub(crate) async fn scope_update<F: Future>(scope: UpdateScope, future: F) -> F::Output {
+    UPDATE_SCOPE.scope(scope, future).await
+}
+
+/// Sleep for `delay` before a retry attempt. Returns `false` immediately if a
+/// graceful Polaris update begins draining, marking the current `UpdateScope`
+/// so callers yield `PausedForUpdate` instead of marking the task failed.
+pub(crate) async fn sleep_for_retry(delay: Duration) -> bool {
+    let scope = UPDATE_SCOPE.try_with(Clone::clone).ok();
+    let Some(mut scope) = scope else {
+        tokio::time::sleep(delay).await;
+        return true;
+    };
+    if *scope.signal.borrow() {
+        scope.interrupted.store(true, Ordering::Release);
+        return false;
+    }
+    tokio::select! {
+        biased;
+        Ok(_) = scope.signal.wait_for(|updating| *updating) => {
+            scope.interrupted.store(true, Ordering::Release);
+            false
+        }
+        _ = tokio::time::sleep(delay) => true,
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn scoped(
@@ -239,7 +292,9 @@ pub(crate) async fn retry<T, F: Future<Output = Result<T, LlmError>>>(
             "retrying model request"
         );
         super::stream_event(super::StreamEvent::Retry(wait.notice));
-        tokio::time::sleep(wait.delay).await;
+        if !sleep_for_retry(wait.delay).await {
+            break;
+        }
         // Keep the fallback inside the same retry budget.
         result = if wait.use_http_fallback {
             super::HTTP_FALLBACK.scope((), attempt()).await
@@ -296,6 +351,42 @@ mod tests {
             assert_eq!(serde_json::to_value(result.unwrap_err()).unwrap(), original);
             assert_eq!(Instant::now(), start);
         }
+    }
+
+    #[tokio::test]
+    async fn retry_backoff_yields_immediately_when_update_signal_fires() {
+        let (tx, rx) = watch::channel(false);
+        let scope = UpdateScope::new(rx);
+        let check = scope.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_task = calls.clone();
+        let policy = RuntimeTuning {
+            max_retries: 5,
+            retry_delay_ms: 10_000,
+            retry_cap_secs: 60,
+            retry_jitter_pct: 0,
+            ..RuntimeTuning::default()
+        };
+        let handle = tokio::spawn(scope_update(scope, async move {
+            retry::<(), _>(policy, None, || {
+                calls_for_task.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err(LlmError::Transient {
+                    kind: TransientKind::Timeout,
+                    retry_after: Some(Duration::from_secs(300)),
+                    detail: Some("simulated slow backoff".into()),
+                }))
+            })
+            .await
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send_replace(true);
+        let result = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("retry backoff must exit promptly on update signal")
+            .unwrap();
+        assert!(matches!(result, Err(LlmError::Transient { .. })));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(check.take_interrupted());
     }
 
     #[tokio::test(start_paused = true)]

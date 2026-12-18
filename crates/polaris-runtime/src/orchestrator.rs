@@ -942,6 +942,8 @@ impl RunContext {
         future: F,
     ) -> Result<T> {
         self.check_budget().await?;
+        let update_scope = crate::llm::retry::UpdateScope::new(self.runner.updating.clone());
+        let check_scope = update_scope.clone();
         let deadline = async {
             loop {
                 let Some(at) = self.wall_clock_deadline() else {
@@ -959,12 +961,16 @@ impl RunContext {
                 None => self.runner.cancel.cancelled().await,
             }
         };
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = role_stopped => Err(OrchestratorError::Cancelled),
-            result = future => result,
+            result = crate::llm::retry::scope_update(update_scope, future) => result,
             error = deadline => Err(error),
+        };
+        if check_scope.take_interrupted() {
+            return Err(OrchestratorError::PausedForUpdate);
         }
+        result
     }
 
     async fn call<T, F: Future<Output = RoleResult<T>>>(
@@ -1000,6 +1006,7 @@ impl RunContext {
                     .await?;
                 Ok(value)
             }
+            Err(e @ OrchestratorError::PausedForUpdate) => Err(e),
             Err(e) => {
                 self.role_event(
                     node,

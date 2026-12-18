@@ -1092,7 +1092,9 @@ impl Executor {
                                 }
                             }
                         }
-                        tokio::time::sleep(wait.delay).await;
+                        if !crate::llm::retry::sleep_for_retry(wait.delay).await {
+                            return Err(LlmError::transient_with_retry(kind, retry_after, detail).into());
+                        }
                         continue;
                     }
                     Err(error) => return Err(error.into()),

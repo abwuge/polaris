@@ -339,3 +339,269 @@ fn server_only_update_flag_skips_desktop_restart() -> Result<()> {
     stop_server_in(&home);
     Ok(())
 }
+
+#[test]
+fn graceful_update_resumes_in_flight_task_on_replacement_server() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let workspace = home.join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+    std::fs::create_dir_all(home.join("logs"))?;
+    let bin = server_bin();
+
+    // Local mock Ollama NDJSON server: holds request #1 in flight until the test
+    // triggers `polaris-server update`, then lets the old server finish step 1,
+    // drain the task to Pending, and hand off to the replacement server process.
+    let llm_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let llm_port = llm_listener.local_addr()?.port();
+    let first_entered = Arc::new(AtomicBool::new(false));
+    let release_first = Arc::new(AtomicBool::new(false));
+    let llm_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop_llm = Arc::new(AtomicBool::new(false));
+
+    let first_entered_t = first_entered.clone();
+    let release_first_t = release_first.clone();
+    let llm_calls_t = llm_calls.clone();
+    let stop_llm_t = stop_llm.clone();
+    let llm_thread = std::thread::spawn(move || {
+        llm_listener.set_nonblocking(true).unwrap();
+        while !stop_llm_t.load(Ordering::Acquire) {
+            match llm_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut content_len = 0usize;
+                    let mut body_start = None;
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if body_start.is_none() {
+                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let headers = String::from_utf8_lossy(&req[..pos]);
+                                content_len = headers
+                                    .lines()
+                                    .find_map(|line| {
+                                        line.to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .and_then(|v| v.trim().parse().ok())
+                                    })
+                                    .unwrap_or(0);
+                                body_start = Some(pos + 4);
+                            }
+                        }
+                        if let Some(start) = body_start {
+                            if req.len() >= start + content_len {
+                                break;
+                            }
+                        }
+                    }
+
+                    let req_line = String::from_utf8_lossy(&req)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    if req_line.starts_with("GET ") {
+                        let body = r#"{"models":[{"name":"mock-model"}]}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.flush();
+                        continue;
+                    }
+
+                    let call_idx = llm_calls_t.fetch_add(1, Ordering::SeqCst);
+                    let content = match call_idx {
+                        0 => {
+                            first_entered_t.store(true, Ordering::Release);
+                            let wait_deadline = Instant::now() + Duration::from_secs(15);
+                            while !release_first_t.load(Ordering::Acquire)
+                                && Instant::now() < wait_deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            r#"{"step":"edit","file":"handoff-proof.txt","contents":"written-once","intent":"create proof file"}"#
+                        }
+                        1 => {
+                            r#"{"step":"done","summary":"completed automatically after graceful update"}"#
+                        }
+                        _ => {
+                            r#"{"passed":true,"criteria":[],"reason":"verified"}"#
+                        }
+                    };
+                    let body = [
+                        serde_json::json!({"message":{"content":content},"done":false}).to_string(),
+                        serde_json::json!({"done":true,"done_reason":"stop","prompt_eval_count":10,"eval_count":5}).to_string(),
+                    ]
+                    .join("\n")
+                        + "\n";
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Seed provider + queued task in polaris.db before launching initial server.
+    // The initial server immediately picks it up and transitions it to Running.
+    let task_id = rt.block_on(async {
+        let store = polaris_runtime::Store::open(home.join("polaris.db")).await?;
+        store
+            .put_provider(&polaris_core::ProviderProfile {
+                id: "local-mock".into(),
+                name: "Local Mock".into(),
+                protocol: "ollama".into(),
+                model_catalog_url: None,
+                endpoint: format!("http://127.0.0.1:{llm_port}/v1/"),
+                default_model: "mock-model".into(),
+            })
+            .await?;
+        let mut settings = store.load_app_settings().await?;
+        settings.memory.enabled = false;
+        settings.autonomous.enabled = false;
+        store.save_app_settings(&settings).await?;
+        let task_id = store
+            .queue_task(
+                "Create handoff-proof.txt and finish".into(),
+                workspace.to_str().unwrap(),
+                false,
+            )
+            .await?;
+        anyhow::Ok(task_id)
+    })?;
+
+    let _initial = ChildGuard::new(
+        Command::new(&bin)
+            .args(["--bind", "127.0.0.1:0", "--data-dir"])
+            .arg(&home)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(home.join("logs/server.log"))?,
+            ))
+            .spawn()?,
+    );
+
+    let first = wait_for_server_json(&home, Duration::from_secs(10), |info| {
+        info["port"].as_u64().is_some() && info["pid"].as_u64().is_some()
+    })?;
+    let old_pid = first["pid"].as_u64().unwrap() as u32;
+    let old_port = first["port"].as_u64().unwrap() as u16;
+    let old_server_id = first["server_id"].as_str().unwrap().to_string();
+
+    // Wait until the task is genuinely Running in flight on the initial server.
+    let entered_deadline = Instant::now() + Duration::from_secs(15);
+    while !first_entered.load(Ordering::Acquire) && Instant::now() < entered_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        first_entered.load(Ordering::Acquire),
+        "initial server never started the in-flight task; server.log:\n{}",
+        std::fs::read_to_string(home.join("logs/server.log")).unwrap_or_default()
+    );
+    let in_flight_status = rt.block_on(async {
+        let store = polaris_runtime::Store::open(home.join("polaris.db")).await?;
+        anyhow::Ok(store.get_task(task_id).await?.0.status)
+    })?;
+    assert_eq!(in_flight_status, polaris_core::TaskStatus::Running);
+
+    // Trigger real `polaris-server update --server-only` while the task is actively Running!
+    let update_out = Command::new(&bin)
+        .arg("--data-dir")
+        .arg(&home)
+        .arg("update")
+        .arg("--server-only")
+        .arg("--binary")
+        .arg(&bin)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .output()?;
+    assert!(
+        update_out.status.success(),
+        "polaris-server update failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&update_out.stdout),
+        String::from_utf8_lossy(&update_out.stderr)
+    );
+
+    // Release the in-flight model call so the old server completes step 1 and drains to Pending.
+    release_first.store(true, Ordering::Release);
+
+    // Wait for the replacement server process to come up on the same port.
+    let replacement = wait_for_server_json(&home, Duration::from_secs(20), |info| {
+        info["pid"].as_u64().is_some_and(|p| p as u32 != old_pid)
+            && info["server_id"]
+                .as_str()
+                .is_some_and(|id| id != old_server_id)
+    })?;
+    assert_eq!(replacement["port"].as_u64().unwrap() as u16, old_port);
+
+    // Wait for the replacement server to automatically resume and complete the task
+    // WITHOUT any manual Continue action.
+    let done_deadline = Instant::now() + Duration::from_secs(20);
+    let mut final_status = polaris_core::TaskStatus::Pending;
+    while Instant::now() < done_deadline {
+        final_status = rt.block_on(async {
+            let store = polaris_runtime::Store::open(home.join("polaris.db")).await?;
+            anyhow::Ok(store.get_task(task_id).await?.0.status)
+        })?;
+        if !matches!(
+            final_status,
+            polaris_core::TaskStatus::Pending | polaris_core::TaskStatus::Running
+        ) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    stop_llm.store(true, Ordering::Release);
+    let _ = llm_thread.join();
+    let log = std::fs::read_to_string(home.join("logs/server.log")).unwrap_or_default();
+    stop_server_in(&home);
+
+    assert_eq!(
+        final_status,
+        polaris_core::TaskStatus::Succeeded,
+        "in-flight task must automatically resume and succeed after graceful update; llm_calls={} server.log:\n{log}",
+        llm_calls.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("handoff-proof.txt"))?,
+        "written-once"
+    );
+    assert!(
+        llm_calls.load(Ordering::SeqCst) >= 2,
+        "replacement server must have continued execution with subsequent model calls"
+    );
+    assert!(
+        !log.contains("orphaned running task"),
+        "graceful update must not leave orphaned running tasks:\n{log}"
+    );
+    assert!(
+        !log.contains("update drain deadline reached"),
+        "graceful update must drain cleanly without timeout:\n{log}"
+    );
+    Ok(())
+}

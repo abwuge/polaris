@@ -14,6 +14,7 @@ pub(super) struct Assignment {
     queued: VecDeque<AgentEvent>,
     seen: HashSet<String>,
     pub(super) failed: bool,
+    turn_active: bool,
 }
 
 fn provider(error: anyhow::Error) -> LlmError {
@@ -129,7 +130,10 @@ impl Assignment {
         .await?;
         loop {
             match self.next().await? {
-                AgentEvent::Finished { usage } => return Ok(Some(usage.unwrap_or_default())),
+                AgentEvent::Finished { usage } => {
+                    self.turn_active = false;
+                    return Ok(Some(usage.unwrap_or_default()));
+                }
                 AgentEvent::Text(_) | AgentEvent::Progress => {}
                 AgentEvent::Tool(call) => {
                     self.input(AgentInput::ToolResult {
@@ -147,6 +151,11 @@ impl Assignment {
     }
 
     async fn action(&mut self, preview: &mut stream::Preview) -> AgentResult<DecisionInput> {
+        if !self.turn_active {
+            return Err(LlmError::Provider(
+                "代理会话当前没有活跃请求，无法继续等待事件".into(),
+            ));
+        }
         let mut text = String::new();
         loop {
             match self.next().await? {
@@ -164,6 +173,7 @@ impl Assignment {
                     });
                 }
                 AgentEvent::Finished { usage } => {
+                    self.turn_active = false;
                     if text.trim().is_empty() {
                         return Err(LlmError::Incomplete { usage });
                     }
@@ -235,6 +245,7 @@ impl Executor {
                         is_error,
                     })
                     .await?;
+                active.turn_active = true;
                 if !images.is_empty() {
                     active
                         .input(AgentInput::Message {
@@ -243,8 +254,16 @@ impl Executor {
                         })
                         .await?;
                 }
-            } else if !text.is_empty() || !images.is_empty() {
+            } else {
+                // After a boundary acknowledgement or plain-text reply the live
+                // agent has no in-flight prompt. Always send a message so
+                // ScopedSession delivers unread guidance and starts a new turn
+                // rather than polling an idle process indefinitely.
+                if text.trim().is_empty() && images.is_empty() {
+                    text.push_str("Continue from the current state.");
+                }
                 active.input(AgentInput::Message { text, images }).await?;
+                active.turn_active = true;
             }
             return Ok(());
         }
@@ -288,6 +307,7 @@ impl Executor {
             queued: VecDeque::new(),
             seen: HashSet::new(),
             failed: false,
+            turn_active: true,
         });
         Ok(())
     }

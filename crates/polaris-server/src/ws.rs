@@ -2152,6 +2152,112 @@ mod memory_protocol_tests {
     }
 
     #[tokio::test]
+    async fn maintenance_drains_task_sleeping_in_retry_backoff_and_resumes_to_succeeded() {
+        use polaris_runtime::llm::{
+            models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse, TransientKind,
+        };
+        use tokio::{sync::Notify, time::{sleep, timeout, Duration}};
+
+        #[derive(Clone, Default)]
+        struct RetryModel {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            entered_retry: Arc<Notify>,
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for RetryModel {
+            fn protocols(&self) -> Vec<&str> { vec!["test"] }
+            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+                Ok(Arc::new(self.clone()))
+            }
+        }
+        #[async_trait::async_trait]
+        impl LlmClient for RetryModel {
+            async fn complete(&self, _request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                match self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => {
+                        self.entered_retry.notify_one();
+                        Err(LlmError::Transient {
+                            kind: TransientKind::Timeout,
+                            retry_after: Some(Duration::from_secs(300)),
+                            detail: Some("simulated outage backoff".into()),
+                        })
+                    }
+                    1 => Ok(LlmResponse {
+                        tool_calls: vec![],
+                        replay: None,
+                        text: r#"{"step":"done","summary":"recovered after update"}"#.into(),
+                        usage: Default::default(),
+                    }),
+                    2 => Ok(LlmResponse {
+                        tool_calls: vec![],
+                        replay: None,
+                        text: r#"{"passed":true,"criteria":[],"reason":"verified"}"#.into(),
+                        usage: Default::default(),
+                    }),
+                    n => panic!("unexpected model request {n}"),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let db = dir.path().join("test.db");
+        let store = Arc::new(Store::open(&db).await.unwrap());
+        store.put_provider(&ProviderProfile {
+            id: "test".into(), name: "Test".into(), protocol: "test".into(),
+            model_catalog_url: None, endpoint: String::new(), default_model: "main".into(),
+        }).await.unwrap();
+        let model = RetryModel::default();
+        let make_state = |store: Arc<Store>| AppState {
+            models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![Arc::new(model.clone())])),
+            memory: polaris_runtime::memory::MemoryService::new(store.clone(), workspace.clone()),
+            store, plugins: None, login: Default::default(), pool: Default::default(),
+            global_tx: broadcast::channel(16).0, token: "token".into(),
+            server_id: Uuid::new_v4(), server_version: "test".into(),
+        };
+        let old = make_state(store.clone());
+        let task_id = start_checked_fixture(
+            &old,
+            "finish despite transient outage".into(),
+            polaris_core::Verification::default(),
+            workspace.clone(),
+        ).await.unwrap();
+
+        timeout(Duration::from_secs(3), model.entered_retry.notified()).await.unwrap();
+        // Give the runtime a moment to enter the 300s retry backoff sleep.
+        sleep(Duration::from_millis(30)).await;
+        {
+            let mut admission = old.pool.maintenance.admission().await;
+            old.pool.maintenance.set_draining(&mut admission, true);
+        }
+        // Must drain immediately (well under 300s) and preserve task as Pending, not Failed/Halted.
+        timeout(Duration::from_secs(3), old.pool.maintenance.idle()).await.unwrap();
+        assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Pending);
+        assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        old.pool.maintenance.seal(old.pool.maintenance.admission().await);
+        drop(old);
+        drop(store);
+
+        let store = Arc::new(Store::open(&db).await.unwrap());
+        assert_eq!(store.reconcile_orphaned_tasks().await.unwrap(), 0);
+        let replacement = make_state(store.clone());
+        restore_queued_work(&replacement).await.unwrap();
+        timeout(Duration::from_secs(6), async {
+            loop {
+                match store.get_task(task_id).await.unwrap().0.status {
+                    TaskStatus::Succeeded => break,
+                    TaskStatus::Pending | TaskStatus::Running => sleep(Duration::from_millis(20)).await,
+                    status => panic!("resumed task ended unexpectedly with {status:?}"),
+                }
+            }
+            replacement.pool.maintenance.idle().await;
+        }).await.unwrap();
+        assert!(store.chat_messages(task_id).await.unwrap().iter().any(|m| m.content == "recovered after update"));
+    }
+
+    #[tokio::test]
     async fn retry_keeps_task_and_passes_saved_history() {
         recovery_passes_saved_history(false).await;
     }
